@@ -76,6 +76,8 @@ const MAX_JOB_PLATFORM_CHARS: usize = 64;
 const MAX_JOB_TARGET_CHARS: usize = 256;
 /// Maximum characters retained in a sanitized dashboard validation error.
 const MAX_VALIDATION_MESSAGE_CHARS: usize = 512;
+/// Maximum characters retained in a redacted dashboard error log line.
+const MAX_LOG_ERROR_CHARS: usize = 512;
 /// Default number of memory entries returned by `GET /api/memory`.
 const DEFAULT_MEMORY_LIMIT: usize = 50;
 /// Maximum number of memory entries returned by `GET /api/memory`.
@@ -630,21 +632,145 @@ fn parse_memory_scope(raw: &str) -> Option<MemoryScope> {
     }
 }
 
+/// Return true for default-ignorable, zero-width, bidi, variation-selector, and
+/// assigned format (`Cf`) code points that can hide, reorder, or split
+/// otherwise visible text.
 fn is_forbidden_memory_char(character: char) -> bool {
     matches!(
         character,
         '\u{0085}'
             | '\u{00ad}'
             | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
             | '\u{061c}'
-            | '\u{180e}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'..='\u{202f}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e01ef}'
+            | '\u{e01f0}'..='\u{e0fff}'
     )
+}
+
+/// Strip every default-ignorable, zero-width, bidi, variation-selector, and
+/// assigned format (`Cf`) character covered by
+/// [`is_forbidden_memory_char`].
+#[cfg(any(unix, test))]
+fn clean_invisible_chars(text: &str) -> String {
+    text.chars()
+        .filter(|character| !is_forbidden_memory_char(*character))
+        .collect()
+}
+
+/// Minimum normalized secret length retained for split-secret scanning.
+#[cfg(any(unix, test))]
+const MIN_NORMALIZED_SECRET_CHARS: usize = 4;
+
+/// Remove invisible formatting characters directly from raw bytes without a
+/// lossy UTF-8 conversion.
+///
+/// Valid UTF-8 chunks contribute their non-forbidden characters unchanged, and
+/// invalid byte slices pass through verbatim. The result is therefore never
+/// longer than `bytes`, which keeps every normalized scan within the original
+/// payload limit.
+#[cfg(any(unix, test))]
+fn normalize_scan_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            if is_forbidden_memory_char(character) {
+                continue;
+            }
+            let mut encoded = [0_u8; 4];
+            normalized.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+        }
+        normalized.extend_from_slice(chunk.invalid());
+    }
+    normalized
+}
+
+/// Build a scope whose values have invisible characters stripped so scanning
+/// normalized file bytes can match secrets that were configured with the same
+/// formatting characters.
+///
+/// Values shorter than [`MIN_NORMALIZED_SECRET_CHARS`] are omitted to keep the
+/// normalized scan from rejecting on very short, common byte sequences.
+#[cfg(any(unix, test))]
+fn normalized_secret_scope(scope: Option<&SecretScope>) -> Option<SecretScope> {
+    let scope = scope?;
+    if scope.allows_process_env_fallback() {
+        normalized_secret_scope_with_env(scope, std::env::vars())
+    } else {
+        normalized_secret_scope_with_env(scope, std::iter::empty())
+    }
+}
+
+/// Build a normalized scope from every stored value plus known process-environment
+/// secret values not already configured in `scope`.
+///
+/// An environment entry is consulted only when [`SecretScope::allows_process_env_fallback`]
+/// is true and the key is absent from `scope`, matching
+/// [`SecretScope::get_respecting_empty`] so an explicitly stored empty `.env`
+/// entry suppresses the process-environment fallback.
+#[cfg(any(unix, test))]
+fn normalized_secret_scope_with_env<I>(scope: &SecretScope, env_entries: I) -> Option<SecretScope>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let stored_keys: BTreeSet<String> = scope.keys().into_iter().collect();
+    let mut values = BTreeSet::new();
+    for value in scope.redaction_values() {
+        values.insert(value.as_str().to_owned());
+    }
+    for key in &stored_keys {
+        if let Some(value) = scope.get_respecting_empty(key)
+            && !value.is_empty()
+        {
+            values.insert(value.as_str().to_owned());
+        }
+    }
+    if scope.allows_process_env_fallback() {
+        for (key, env_value) in env_entries {
+            if env_value.is_empty()
+                || !hermes_core::is_known_env_secret_key(&key)
+                || stored_keys.contains(&key)
+            {
+                continue;
+            }
+            values.insert(env_value);
+        }
+    }
+
+    let mut normalized = SecretScope::in_memory();
+    let mut inserted = false;
+    for (index, value) in values.into_iter().enumerate() {
+        let cleaned = clean_invisible_chars(&value);
+        if cleaned.chars().count() < MIN_NORMALIZED_SECRET_CHARS {
+            continue;
+        }
+        let key = format!("DASHBOARD_NORMALIZED_SECRET_{index}");
+        if normalized.set(key.as_str(), cleaned).is_ok() {
+            inserted = true;
+        }
+    }
+    inserted.then_some(normalized)
 }
 
 fn validate_memory_key(raw: &str) -> Result<String, Response> {
@@ -700,8 +826,44 @@ fn enforce_managed_write(state: &RuntimeState) -> Result<(), Response> {
     Ok(())
 }
 
-fn store_failure(error: &HermesError) -> Response {
-    tracing::warn!(%error, "dashboard storage operation failed");
+/// Redact and bound one error string before it reaches tracing output.
+///
+/// Every remaining control character is replaced with a space before the
+/// length bound so a crafted error cannot inject forged multiline tracing
+/// records.
+fn sanitize_log_text(
+    text: &str,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> String {
+    redact_cleaned_text(text, gateway_secrets, profile_secrets)
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(MAX_LOG_ERROR_CHARS)
+        .collect()
+}
+
+fn sanitize_log_error(
+    error: &HermesError,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> String {
+    sanitize_log_text(&error.to_string(), gateway_secrets, profile_secrets)
+}
+
+fn store_failure(
+    error: &HermesError,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> Response {
+    let sanitized = sanitize_log_error(error, gateway_secrets, profile_secrets);
+    tracing::warn!(error = %sanitized, "dashboard storage operation failed");
     let (status, message) = match error {
         HermesError::Validation(_) | HermesError::Protocol(_) => {
             (StatusCode::BAD_REQUEST, "Invalid request")
@@ -785,13 +947,19 @@ async fn capabilities() -> Response {
 }
 
 async fn list_toolsets(State(state): State<Arc<RuntimeState>>) -> Response {
-    let secrets = state.secrets();
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (raw_name, raw_tools) in state.agent.toolset_catalog() {
-        let name = Redactor::redact_text(&raw_name, secrets);
+        let name = redact_cleaned_text(&raw_name, gateway_secrets, profile_secrets);
         let entry = grouped.entry(name).or_default();
         for raw_tool in raw_tools {
-            entry.insert(Redactor::redact_text(&raw_tool, secrets));
+            entry.insert(redact_cleaned_text(
+                &raw_tool,
+                gateway_secrets,
+                profile_secrets,
+            ));
         }
     }
     let mut total_tools = 0_usize;
@@ -820,60 +988,90 @@ async fn list_toolsets(State(state): State<Arc<RuntimeState>>) -> Response {
         .into_response()
 }
 
-fn sanitize_catalog_field(raw: &str, secrets: Option<&SecretScope>, max_chars: usize) -> String {
-    let initial = Redactor::redact_text(raw, secrets);
+fn sanitize_catalog_field(
+    raw: &str,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+    max_chars: usize,
+) -> String {
+    let initial = redact_text_with_scopes(raw, gateway_secrets, profile_secrets);
     let stripped: String = initial
         .chars()
         .filter(|character| !character.is_control() && !is_forbidden_memory_char(*character))
         .collect();
-    Redactor::redact_text(&stripped, secrets)
+    redact_text_with_scopes(&stripped, gateway_secrets, profile_secrets)
         .trim()
         .chars()
         .take(max_chars)
         .collect()
 }
 
-fn redact_memory_entry(entry: &mut MemoryEntry, secrets: Option<&SecretScope>) {
-    entry.id = redact_cleaned_text(&entry.id, secrets);
-    entry.key = redact_cleaned_text(&entry.key, secrets);
-    entry.content = redact_cleaned_text(&entry.content, secrets);
+fn redact_memory_entry(
+    entry: &mut MemoryEntry,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) {
+    entry.id = redact_cleaned_text(&entry.id, gateway_secrets, profile_secrets);
+    entry.key = redact_cleaned_text(&entry.key, gateway_secrets, profile_secrets);
+    entry.content = redact_cleaned_text(&entry.content, gateway_secrets, profile_secrets);
     for tag in &mut entry.tags {
-        *tag = redact_cleaned_text(tag.as_str(), secrets);
+        *tag = redact_cleaned_text(tag.as_str(), gateway_secrets, profile_secrets);
     }
 }
 
-fn redact_cron_job(job: &mut CronJobRecord, secrets: Option<&SecretScope>) {
-    job.id = redact_cleaned_text(&job.id, secrets);
-    job.name = redact_cleaned_text(&job.name, secrets);
-    job.schedule = redact_cleaned_text(&job.schedule, secrets);
-    job.prompt = redact_cleaned_text(&job.prompt, secrets);
-    job.platform = redact_cleaned_text(&job.platform, secrets);
+fn redact_cron_job(
+    job: &mut CronJobRecord,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) {
+    job.id = redact_cleaned_text(&job.id, gateway_secrets, profile_secrets);
+    job.name = redact_cleaned_text(&job.name, gateway_secrets, profile_secrets);
+    job.schedule = redact_cleaned_text(&job.schedule, gateway_secrets, profile_secrets);
+    job.prompt = redact_cleaned_text(&job.prompt, gateway_secrets, profile_secrets);
+    job.platform = redact_cleaned_text(&job.platform, gateway_secrets, profile_secrets);
     if let Some(target) = job.target.as_mut() {
-        *target = redact_cleaned_text(target.as_str(), secrets);
+        *target = redact_cleaned_text(target.as_str(), gateway_secrets, profile_secrets);
     }
     if let Some(status) = job.last_status.as_mut() {
-        *status = redact_cleaned_text(status.as_str(), secrets);
+        *status = redact_cleaned_text(status.as_str(), gateway_secrets, profile_secrets);
     }
 }
 
 fn redact_session_metadata(
     session: &mut hermes_core::SessionMetadata,
-    secrets: Option<&SecretScope>,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
 ) {
-    session.title = redact_cleaned_text(&session.title, secrets);
-    session.cwd = redact_cleaned_text(&session.cwd, secrets);
+    session.title = redact_cleaned_text(&session.title, gateway_secrets, profile_secrets);
+    session.cwd = redact_cleaned_text(&session.cwd, gateway_secrets, profile_secrets);
 }
 
-/// Redact `text`, strip zero-width, bidi, and control obfuscation, then redact
-/// the cleaned result again.
+/// Apply every configured secret scope to `text` once.
+fn redact_text_with_scopes(
+    text: &str,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> String {
+    let gateway_pass = Redactor::redact_text(text, gateway_secrets);
+    Redactor::redact_text(&gateway_pass, profile_secrets)
+}
+
+/// Redact `text` with both scopes, strip zero-width, bidi, and control
+/// obfuscation, then redact the cleaned result with both scopes again.
 ///
 /// The first pass removes configured secrets exactly as supplied, including
-/// values that themselves contain invisible characters. Cleaning then
+/// values that themselves contain invisible characters. One cleaning pass then
 /// neutralizes obfuscation inserted into an otherwise plain secret, and the
-/// second pass catches the now-exposed value. Surviving newline, carriage
+/// second pass catches the now-exposed value. Both scopes run before and after
+/// that single cleaning pass so a character removed for one value cannot hide a
+/// differently split value from the other scope. Surviving newline, carriage
 /// return, and tab characters keep messages readable.
-fn redact_cleaned_text(text: &str, secrets: Option<&SecretScope>) -> String {
-    let first_pass = Redactor::redact_text(text, secrets);
+fn redact_cleaned_text(
+    text: &str,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> String {
+    let first_pass = redact_text_with_scopes(text, gateway_secrets, profile_secrets);
     let cleaned: String = first_pass
         .chars()
         .filter(|character| {
@@ -881,7 +1079,7 @@ fn redact_cleaned_text(text: &str, secrets: Option<&SecretScope>) -> String {
                 && (!character.is_control() || matches!(*character, '\n' | '\r' | '\t'))
         })
         .collect();
-    Redactor::redact_text(&cleaned, secrets)
+    redact_text_with_scopes(&cleaned, gateway_secrets, profile_secrets)
 }
 
 /// Redact secrets from every string and object key of a JSON value.
@@ -891,7 +1089,11 @@ fn redact_cleaned_text(text: &str, secrets: Option<&SecretScope>) -> String {
 /// `null` for adversarial payloads. Object keys are redacted like values, and
 /// distinct keys that collide after redaction keep the first occurrence while
 /// later duplicates are dropped.
-fn redact_json_strings(value: &mut serde_json::Value, secrets: Option<&SecretScope>) {
+fn redact_json_strings(
+    value: &mut serde_json::Value,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) {
     let mut pending: Vec<(usize, &mut serde_json::Value)> = vec![(0_usize, value)];
     let mut visited = 0_usize;
     while let Some((depth, current)) = pending.pop() {
@@ -902,7 +1104,7 @@ fn redact_json_strings(value: &mut serde_json::Value, secrets: Option<&SecretSco
         }
         match current {
             serde_json::Value::String(text) => {
-                *text = redact_cleaned_text(text.as_str(), secrets);
+                *text = redact_cleaned_text(text.as_str(), gateway_secrets, profile_secrets);
             }
             serde_json::Value::Array(items) => {
                 for item in items.iter_mut() {
@@ -913,7 +1115,7 @@ fn redact_json_strings(value: &mut serde_json::Value, secrets: Option<&SecretSco
                 let source = std::mem::take(entries);
                 let mut redacted = serde_json::Map::new();
                 for (key, child) in source {
-                    let cleaned_key = redact_cleaned_text(&key, secrets);
+                    let cleaned_key = redact_cleaned_text(&key, gateway_secrets, profile_secrets);
                     if redacted.contains_key(&cleaned_key) {
                         continue;
                     }
@@ -930,34 +1132,49 @@ fn redact_json_strings(value: &mut serde_json::Value, secrets: Option<&SecretSco
     }
 }
 
-fn redact_message(message: &mut Message, secrets: Option<&SecretScope>) {
-    message.content = redact_cleaned_text(&message.content, secrets);
+fn redact_message(
+    message: &mut Message,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) {
+    message.content = redact_cleaned_text(&message.content, gateway_secrets, profile_secrets);
     if let Some(reasoning) = message.reasoning.as_mut() {
-        *reasoning = redact_cleaned_text(reasoning.as_str(), secrets);
+        *reasoning = redact_cleaned_text(reasoning.as_str(), gateway_secrets, profile_secrets);
     }
     if let Some(tool_call_id) = message.tool_call_id.as_mut() {
-        *tool_call_id = redact_cleaned_text(tool_call_id.as_str(), secrets);
+        *tool_call_id =
+            redact_cleaned_text(tool_call_id.as_str(), gateway_secrets, profile_secrets);
     }
     if let Some(name) = message.name.as_mut() {
-        *name = redact_cleaned_text(name.as_str(), secrets);
+        *name = redact_cleaned_text(name.as_str(), gateway_secrets, profile_secrets);
     }
     if let Some(display_kind) = message.display_kind.as_mut() {
-        *display_kind = redact_cleaned_text(display_kind.as_str(), secrets);
+        *display_kind =
+            redact_cleaned_text(display_kind.as_str(), gateway_secrets, profile_secrets);
     }
     for call in &mut message.tool_calls {
-        call.id = redact_cleaned_text(&call.id, secrets);
-        call.name = redact_cleaned_text(&call.name, secrets);
-        redact_json_strings(&mut call.arguments, secrets);
+        call.id = redact_cleaned_text(&call.id, gateway_secrets, profile_secrets);
+        call.name = redact_cleaned_text(&call.name, gateway_secrets, profile_secrets);
+        redact_json_strings(&mut call.arguments, gateway_secrets, profile_secrets);
     }
 }
 
-fn detached_delivery_failure(error: &HermesError, secrets: Option<&SecretScope>) -> Response {
+fn detached_delivery_failure(
+    error: &HermesError,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> Response {
     match error {
         HermesError::NotFound(_) => {
             crate::server::error_response(StatusCode::NOT_FOUND, "Session not found")
         }
         HermesError::Validation(message) => {
-            let sanitized = sanitize_catalog_field(message, secrets, MAX_VALIDATION_MESSAGE_CHARS);
+            let sanitized = sanitize_catalog_field(
+                message,
+                gateway_secrets,
+                profile_secrets,
+                MAX_VALIDATION_MESSAGE_CHARS,
+            );
             let sanitized = if sanitized.is_empty() {
                 "Invalid request".to_owned()
             } else {
@@ -966,7 +1183,8 @@ fn detached_delivery_failure(error: &HermesError, secrets: Option<&SecretScope>)
             crate::server::error_response(StatusCode::BAD_REQUEST, sanitized)
         }
         _ => {
-            tracing::warn!(%error, "detached dashboard delivery failed");
+            let sanitized = sanitize_log_error(error, gateway_secrets, profile_secrets);
+            tracing::warn!(error = %sanitized, "detached dashboard delivery failed");
             crate::server::error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal server error",
@@ -976,6 +1194,9 @@ fn detached_delivery_failure(error: &HermesError, secrets: Option<&SecretScope>)
 }
 
 async fn list_skills(State(state): State<Arc<RuntimeState>>) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let agent = Arc::clone(&state.agent);
     let entries = match crate::server::run_blocking_storage(&state.storage_permits, move || {
         agent.skills_catalog()
@@ -983,19 +1204,34 @@ async fn list_skills(State(state): State<Arc<RuntimeState>>) -> Response {
     .await
     {
         Ok(entries) => entries,
-        Err(error) => return store_failure(&error),
+        Err(error) => return store_failure(&error, gateway_secrets, profile_secrets),
     };
-    let secrets = state.secrets();
     let mut catalog: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
     for (raw_name, raw_description, raw_category) in entries {
-        let name = sanitize_catalog_field(&raw_name, secrets, MAX_SKILL_LABEL_CHARS);
+        let name = sanitize_catalog_field(
+            &raw_name,
+            gateway_secrets,
+            profile_secrets,
+            MAX_SKILL_LABEL_CHARS,
+        );
         if name.is_empty() {
             continue;
         }
-        let description =
-            sanitize_catalog_field(&raw_description, secrets, MAX_SKILL_DESCRIPTION_CHARS);
+        let description = sanitize_catalog_field(
+            &raw_description,
+            gateway_secrets,
+            profile_secrets,
+            MAX_SKILL_DESCRIPTION_CHARS,
+        );
         let category = raw_category
-            .map(|value| sanitize_catalog_field(&value, secrets, MAX_SKILL_LABEL_CHARS))
+            .map(|value| {
+                sanitize_catalog_field(
+                    &value,
+                    gateway_secrets,
+                    profile_secrets,
+                    MAX_SKILL_LABEL_CHARS,
+                )
+            })
             .filter(|value| !value.is_empty());
         catalog.entry(name).or_insert((description, category));
     }
@@ -1021,6 +1257,9 @@ async fn set_session_model(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let session_id = match parse_session_id(&id) {
         Ok(session_id) => session_id,
         Err(response) => return response,
@@ -1046,14 +1285,14 @@ async fn set_session_model(
         Ok(false) => {
             return crate::server::error_response(StatusCode::NOT_FOUND, "Session not found");
         }
-        Err(error) => return store_failure(&error),
+        Err(error) => return store_failure(&error, gateway_secrets, profile_secrets),
     }
     match state.agent.set_model(&model) {
         Ok(()) => (
             StatusCode::OK,
             Json(SetSessionModelResponse {
                 session_id: session_id.0,
-                model: Redactor::redact_text(&model, state.secrets()),
+                model: redact_cleaned_text(&model, gateway_secrets, profile_secrets),
                 scope: "agent",
             }),
         )
@@ -1064,7 +1303,7 @@ async fn set_session_model(
         Err(HermesError::Conflict(_)) => {
             crate::server::error_response(StatusCode::CONFLICT, "Conflict")
         }
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1073,6 +1312,9 @@ async fn deliver_detached_result(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let session_id = match parse_session_id(&id) {
         Ok(session_id) => session_id,
         Err(response) => return response,
@@ -1086,11 +1328,12 @@ async fn deliver_detached_result(
     let Ok(display_kind) = DetachedDisplayKind::parse(&request.display_kind) else {
         return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid display_kind");
     };
+    let content = redact_cleaned_text(&request.content, gateway_secrets, profile_secrets);
     let delivery = DetachedDeliveryRequest {
         result_key: request.result_key,
         session_id,
         display_kind,
-        content: request.content,
+        content,
         recorded_at: None,
     };
     match state.detached_dispatcher().deliver(delivery).await {
@@ -1134,7 +1377,7 @@ async fn deliver_detached_result(
             })),
         )
             .into_response(),
-        Err(error) => detached_delivery_failure(&error, state.secrets()),
+        Err(error) => detached_delivery_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1142,6 +1385,9 @@ async fn prepare_session_action(
     state: &RuntimeState,
     id: &str,
 ) -> Result<(SessionId, tokio::sync::OwnedSemaphorePermit), Response> {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     if crate::server::shutdown_requested(state.shutdown.as_ref()) {
         return Err(crate::server::error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1168,7 +1414,7 @@ async fn prepare_session_action(
             StatusCode::NOT_FOUND,
             "Session not found",
         )),
-        Err(error) => Err(store_failure(&error)),
+        Err(error) => Err(store_failure(&error, gateway_secrets, profile_secrets)),
     }
 }
 
@@ -1176,6 +1422,9 @@ async fn compact_session(
     State(state): State<Arc<RuntimeState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let (session_id, _turn_permit) = match prepare_session_action(&state, &id).await {
         Ok(ready) => ready,
         Err(response) => return response,
@@ -1211,7 +1460,7 @@ async fn compact_session(
         Err(HermesError::Cancelled(_)) => {
             crate::server::error_response(StatusCode::CONFLICT, "Session compaction cancelled")
         }
-        Err(other) => store_failure(&other),
+        Err(other) => store_failure(&other, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1219,6 +1468,9 @@ async fn undo_session(
     State(state): State<Arc<RuntimeState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let (session_id, _turn_permit) = match prepare_session_action(&state, &id).await {
         Ok(ready) => ready,
         Err(response) => return response,
@@ -1254,11 +1506,14 @@ async fn undo_session(
             StatusCode::BAD_REQUEST,
             "Checkpoint rollback is unavailable",
         ),
-        Err(other) => store_failure(&other),
+        Err(other) => store_failure(&other, gateway_secrets, profile_secrets),
     }
 }
 
 async fn api_status(State(state): State<Arc<RuntimeState>>) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let store = Arc::clone(&state.store);
     let counts = crate::server::run_blocking_storage(&state.storage_permits, move || {
         let session_count = store.count_sessions()?;
@@ -1316,7 +1571,7 @@ async fn api_status(State(state): State<Arc<RuntimeState>>) -> Response {
             )
                 .into_response()
         }
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1442,6 +1697,9 @@ fn load_config_for_mcp(hermes_home: &Path) -> HermesResult<Option<HermesConfig>>
 }
 
 async fn list_mcp(State(state): State<Arc<RuntimeState>>) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let Some(hermes_home) = state.hermes_home.clone() else {
         return (
             StatusCode::OK,
@@ -1461,7 +1719,7 @@ async fn list_mcp(State(state): State<Arc<RuntimeState>>) -> Response {
     .await
     {
         Ok(config) => config,
-        Err(error) => return store_failure(&error),
+        Err(error) => return store_failure(&error, gateway_secrets, profile_secrets),
     };
     let Some(config) = loaded else {
         return (
@@ -1476,7 +1734,6 @@ async fn list_mcp(State(state): State<Arc<RuntimeState>>) -> Response {
         )
             .into_response();
     };
-    let secrets = state.secrets();
     let total_count = config.mcp_servers.len();
     let truncated = total_count > MAX_MCP_LIST_ENTRIES;
     let servers: Vec<McpServerSummary> = config
@@ -1484,8 +1741,18 @@ async fn list_mcp(State(state): State<Arc<RuntimeState>>) -> Response {
         .iter()
         .take(MAX_MCP_LIST_ENTRIES)
         .map(|(raw_name, server)| McpServerSummary {
-            name: sanitize_catalog_field(raw_name, secrets, MAX_SKILL_LABEL_CHARS),
-            transport: sanitize_catalog_field(&server.transport, secrets, MAX_SKILL_LABEL_CHARS),
+            name: sanitize_catalog_field(
+                raw_name,
+                gateway_secrets,
+                profile_secrets,
+                MAX_SKILL_LABEL_CHARS,
+            ),
+            transport: sanitize_catalog_field(
+                &server.transport,
+                gateway_secrets,
+                profile_secrets,
+                MAX_SKILL_LABEL_CHARS,
+            ),
             enabled: server.enabled,
             has_command: server.command.is_some(),
             argument_count: server.args.len(),
@@ -1641,6 +1908,9 @@ fn read_profiles_for_home(hermes_home: &Path, limit: usize) -> HermesResult<Prof
 }
 
 async fn list_profiles(State(state): State<Arc<RuntimeState>>) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let Some(hermes_home) = state.hermes_home.clone() else {
         return (
             StatusCode::OK,
@@ -1659,11 +1929,14 @@ async fn list_profiles(State(state): State<Arc<RuntimeState>>) -> Response {
     .await
     {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
 async fn managed_lock_state(state: &RuntimeState) -> bool {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let Some(hermes_home) = state.hermes_home.clone() else {
         return true;
     };
@@ -1675,7 +1948,11 @@ async fn managed_lock_state(state: &RuntimeState) -> bool {
     {
         Ok(locked) => locked,
         Err(error) => {
-            tracing::warn!(%error, "unable to determine managed lock state");
+            let sanitized = sanitize_log_error(&error, gateway_secrets, profile_secrets);
+            tracing::warn!(
+                error = %sanitized,
+                "unable to determine managed lock state"
+            );
             true
         }
     }
@@ -1685,6 +1962,9 @@ async fn list_sessions(
     State(state): State<Arc<RuntimeState>>,
     Query(query): Query<LimitQuery>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let limit = match parse_limit(&query, DEFAULT_SESSION_LIMIT, MAX_SESSION_LIMIT) {
         Ok(limit) => limit,
         Err(response) => return response,
@@ -1698,13 +1978,12 @@ async fn list_sessions(
     .await;
     match sessions {
         Ok(mut sessions) => {
-            let secrets = state.secrets();
             for session in &mut sessions {
-                redact_session_metadata(session, secrets);
+                redact_session_metadata(session, gateway_secrets, profile_secrets);
             }
             Json(SessionsResponse { sessions }).into_response()
         }
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1712,6 +1991,9 @@ async fn get_session(
     State(state): State<Arc<RuntimeState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let session_id = match parse_session_id(&id) {
         Ok(session_id) => session_id,
         Err(response) => return response,
@@ -1724,11 +2006,11 @@ async fn get_session(
     .await;
     match session {
         Ok(Some(mut session)) => {
-            redact_session_metadata(&mut session, state.secrets());
+            redact_session_metadata(&mut session, gateway_secrets, profile_secrets);
             Json(json!({ "session": session })).into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1736,6 +2018,9 @@ async fn delete_session(
     State(state): State<Arc<RuntimeState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let session_id = match parse_session_id(&id) {
         Ok(session_id) => session_id,
         Err(response) => return response,
@@ -1747,7 +2032,7 @@ async fn delete_session(
     match deleted {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1756,6 +2041,9 @@ async fn session_messages(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<LimitQuery>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let session_id = match parse_session_id(&id) {
         Ok(session_id) => session_id,
         Err(response) => return response,
@@ -1771,14 +2059,13 @@ async fn session_messages(
     .await;
     match messages {
         Ok(Some(mut messages)) => {
-            let secrets = state.secrets();
             for message in &mut messages {
-                redact_message(message, secrets);
+                redact_message(message, gateway_secrets, profile_secrets);
             }
             Json(MessagesResponse { messages }).into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1805,6 +2092,9 @@ async fn fork_session(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let source_id = match parse_session_id(&id) {
         Ok(source_id) => source_id,
         Err(response) => return response,
@@ -1838,35 +2128,40 @@ async fn fork_session(
     .await;
     match forked {
         Ok(mut session) => {
-            redact_session_metadata(&mut session, state.secrets());
+            redact_session_metadata(&mut session, gateway_secrets, profile_secrets);
             (StatusCode::CREATED, Json(json!({ "session": session }))).into_response()
         }
         Err(HermesError::NotFound(_)) => {
             crate::server::error_response(StatusCode::NOT_FOUND, "Session not found")
         }
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
 async fn list_jobs(State(state): State<Arc<RuntimeState>>) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let store = Arc::clone(&state.store);
     let jobs =
         crate::server::run_blocking_storage(&state.storage_permits, move || store.list_cron_jobs())
             .await;
     match jobs {
         Ok(jobs) => {
-            let secrets = state.secrets();
             let mut jobs: Vec<_> = jobs.into_iter().take(MAX_JOB_LIST_LIMIT).collect();
             for job in &mut jobs {
-                redact_cron_job(job, secrets);
+                redact_cron_job(job, gateway_secrets, profile_secrets);
             }
             Json(JobsResponse { jobs }).into_response()
         }
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
 async fn create_job(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
@@ -1893,10 +2188,10 @@ async fn create_job(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Resp
     .await;
     match created {
         Ok(mut job) => {
-            redact_cron_job(&mut job, state.secrets());
+            redact_cron_job(&mut job, gateway_secrets, profile_secrets);
             (StatusCode::CREATED, Json(JobResponse { job })).into_response()
         }
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1904,6 +2199,9 @@ async fn delete_job(
     State(state): State<Arc<RuntimeState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     if let Err(response) = validate_job_id(&id) {
         return response;
     }
@@ -1917,7 +2215,7 @@ async fn delete_job(
     match deleted {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => crate::server::error_response(StatusCode::NOT_FOUND, "Job not found"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1926,6 +2224,9 @@ async fn job_runs(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<LimitQuery>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     if let Err(response) = validate_job_id(&id) {
         return response;
     }
@@ -1943,14 +2244,13 @@ async fn job_runs(
     .await;
     match runs {
         Ok(Some(mut runs)) => {
-            let secrets = state.secrets();
             for run in &mut runs {
-                run.summary = redact_cleaned_text(&run.summary, secrets);
+                run.summary = redact_cleaned_text(&run.summary, gateway_secrets, profile_secrets);
             }
             Json(JobRunsResponse { runs }).into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Job not found"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -1958,6 +2258,9 @@ async fn list_memory(
     State(state): State<Arc<RuntimeState>>,
     Query(query): Query<MemoryQuery>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let scope = match query.scope.as_deref() {
         Some(raw) => match parse_memory_scope(raw) {
             Some(scope) => Some(scope),
@@ -1990,14 +2293,13 @@ async fn list_memory(
     .await;
     match memories {
         Ok(Some(mut memories)) => {
-            let secrets = state.secrets();
             for memory in &mut memories {
-                redact_memory_entry(memory, secrets);
+                redact_memory_entry(memory, gateway_secrets, profile_secrets);
             }
             Json(MemoryListResponse { memories }).into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Memory is disabled"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -2005,6 +2307,9 @@ async fn search_memory(
     State(state): State<Arc<RuntimeState>>,
     Query(query): Query<MemorySearchQuery>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let Some(raw_query) = query.q.as_deref() else {
         return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid search query");
     };
@@ -2062,19 +2367,21 @@ async fn search_memory(
     .await;
     match entries {
         Ok(Some(mut entries)) => {
-            let secrets = state.secrets();
             for entry in &mut entries {
-                redact_memory_entry(entry, secrets);
+                redact_memory_entry(entry, gateway_secrets, profile_secrets);
             }
             let count = entries.len();
             Json(MemorySearchResponse { entries, count }).into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Memory is disabled"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
 async fn upsert_memory(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     if let Err(response) = enforce_managed_write(&state) {
         return response;
     }
@@ -2118,11 +2425,11 @@ async fn upsert_memory(State(state): State<Arc<RuntimeState>>, body: Bytes) -> R
     .await;
     match saved {
         Ok(Some(mut memory)) => {
-            redact_memory_entry(&mut memory, state.secrets());
+            redact_memory_entry(&mut memory, gateway_secrets, profile_secrets);
             Json(MemoryResponse { memory }).into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Memory is disabled"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -2130,6 +2437,9 @@ async fn delete_memory(
     State(state): State<Arc<RuntimeState>>,
     AxumPath((raw_scope, raw_key)): AxumPath<(String, String)>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     let Some(scope) = parse_memory_scope(&raw_scope) else {
         return crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid memory scope");
     };
@@ -2152,7 +2462,7 @@ async fn delete_memory(
         Ok(Some(true)) => StatusCode::NO_CONTENT.into_response(),
         Ok(Some(false)) => crate::server::error_response(StatusCode::NOT_FOUND, "Memory not found"),
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Memory is disabled"),
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -2427,6 +2737,9 @@ async fn resume_job(
 }
 
 async fn set_job_enabled(state: Arc<RuntimeState>, id: String, enabled: bool) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     if let Err(response) = validate_job_id(&id) {
         return response;
     }
@@ -2447,7 +2760,7 @@ async fn set_job_enabled(state: Arc<RuntimeState>, id: String, enabled: bool) ->
         Err(HermesError::NotFound(_)) => {
             crate::server::error_response(StatusCode::NOT_FOUND, "Job not found")
         }
-        Err(error) => store_failure(&error),
+        Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -2455,6 +2768,9 @@ async fn run_job(
     State(state): State<Arc<RuntimeState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    let gateway_secrets = state.secrets();
+    let profile_secrets = state.agent.profile_secrets();
+    let profile_secrets = profile_secrets.as_deref();
     if let Err(response) = validate_job_id(&id) {
         return response;
     }
@@ -2467,13 +2783,14 @@ async fn run_job(
             "Too many concurrent requests",
         );
     };
-    run_job_now_response(state.cron.as_ref(), &id, state.secrets()).await
+    run_job_now_response(state.cron.as_ref(), &id, gateway_secrets, profile_secrets).await
 }
 
 async fn run_job_now_response(
     cron: &hermes_cron::CronScheduler,
     id: &str,
-    secrets: Option<&SecretScope>,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
 ) -> Response {
     match cron.run_now(id).await {
         Ok(record) => {
@@ -2485,7 +2802,7 @@ async fn run_job_now_response(
                 status,
                 summary,
             } = record;
-            let summary = Redactor::redact_text(&summary, secrets);
+            let summary = redact_cleaned_text(&summary, gateway_secrets, profile_secrets);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -2501,12 +2818,17 @@ async fn run_job_now_response(
             )
                 .into_response()
         }
-        Err(error) => job_run_failure(&error),
+        Err(error) => job_run_failure(&error, gateway_secrets, profile_secrets),
     }
 }
 
-fn job_run_failure(error: &HermesError) -> Response {
-    tracing::warn!(%error, "dashboard manual cron run failed");
+fn job_run_failure(
+    error: &HermesError,
+    gateway_secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> Response {
+    let sanitized = sanitize_log_error(error, gateway_secrets, profile_secrets);
+    tracing::warn!(error = %sanitized, "dashboard manual cron run failed");
     match error {
         HermesError::NotFound(_) => {
             crate::server::error_response(StatusCode::NOT_FOUND, "Job not found")
@@ -2523,7 +2845,7 @@ fn job_run_failure(error: &HermesError) -> Response {
             StatusCode::GATEWAY_TIMEOUT,
             "Cron job execution timed out",
         ),
-        _ => store_failure(error),
+        _ => store_failure(error, gateway_secrets, profile_secrets),
     }
 }
 
@@ -2550,7 +2872,7 @@ mod files_api {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use base64::Engine;
-    use hermes_core::HermesError;
+    use hermes_core::{HermesError, SecretScope};
     use hermes_security::{
         OutboundPathDenial, OutboundSafetyPolicy, OutboundUploadScanner, PathPolicy,
         UploadScanOutcome,
@@ -2560,7 +2882,8 @@ mod files_api {
 
     use super::{
         DASHBOARD_FILES_MAX_BYTES, DASHBOARD_FILES_MAX_ENTRIES, DASHBOARD_FILES_MAX_PATH_BYTES,
-        DASHBOARD_FILES_MAX_PROFILES, check_managed_write_allowed,
+        DASHBOARD_FILES_MAX_PROFILES, check_managed_write_allowed, normalize_scan_bytes,
+        normalized_secret_scope,
     };
     use crate::server::{RuntimeState, run_blocking_storage};
 
@@ -2578,6 +2901,25 @@ mod files_api {
     /// Register `POST /api/files/upload`, which needs its own body limit.
     pub(super) fn upload_routes() -> Router<Arc<RuntimeState>> {
         Router::new().route("/api/files/upload", post(upload_file))
+    }
+
+    /// Scan normalized bytes and fail closed on every rejection reason.
+    ///
+    /// The normalized buffer can never be larger than the already bounded
+    /// payload, so any unexpected scanner error is a contract violation and
+    /// must not let the file through.
+    fn scan_normalized_payload(
+        scanner: &OutboundUploadScanner<'_>,
+        normalized: &[u8],
+        scope: Option<&SecretScope>,
+    ) -> Result<(), FilesFailure> {
+        match scanner.scan_bytes_with_scope(normalized, scope) {
+            Ok(()) => Ok(()),
+            Err("private_key_material" | "scoped_secret_match" | "redactor_secret_match") => {
+                Err(FilesFailure::Forbidden)
+            }
+            Err(_) => Err(FilesFailure::Internal),
+        }
     }
 
     /// Neutral, path-redacted failure returned by every files handler.
@@ -2850,6 +3192,18 @@ mod files_api {
                     Ok(()) => {}
                     Err("payload_too_large") => return Err(FilesFailure::TooLarge),
                     Err(_) => return Err(FilesFailure::Forbidden),
+                }
+            }
+            // Invisible formatting characters can split a configured secret
+            // across otherwise harmless UTF-8 bytes. Scan normalized bytes
+            // that are never longer than the original bounded payload against
+            // both the configured scopes and scopes whose values were cleaned
+            // the same way. Benign files keep their exact bytes.
+            let normalized = normalize_scan_bytes(&payload.bytes);
+            for scope in [Some(secrets.as_ref()), profile_secrets.as_deref()] {
+                scan_normalized_payload(&scanner, &normalized, scope)?;
+                if let Some(cleaned_scope) = normalized_secret_scope(scope) {
+                    scan_normalized_payload(&scanner, &normalized, Some(&cleaned_scope))?;
                 }
             }
             let mime_type = sniff_mime_type(&payload.bytes);
@@ -4631,6 +4985,254 @@ mod tests {
         assert!(!searched.to_string().contains(secret));
     }
 
+    async fn profile_secret_fixture() -> (DashboardFixture, &'static str) {
+        let secret = "opaque-profile-value-a31c";
+        let split_secret = "opaque-profile-\u{206a}value-a31c";
+        assert_eq!(clean_invisible_chars(split_secret), secret);
+
+        let mut profile = SecretScope::in_memory();
+        profile.set("PROFILE_OPAQUE_SECRET", secret).unwrap();
+        let agent: Arc<dyn GatewayAgent> = Arc::new(
+            ConfigurableAgent::new("hermes", Vec::new()).with_profile_secrets(Arc::new(profile)),
+        );
+        let fixture = spawn_agent_fixture_with_options(
+            agent,
+            Some("dashboard-token"),
+            true,
+            TestRouterOptions::default(),
+        )
+        .await;
+        let store = Arc::clone(&fixture.store);
+        let now = OffsetDateTime::now_utc();
+
+        let mut session = test_session();
+        session.id = SessionId("profile-leak-session".to_owned());
+        session.title = format!("profile title {split_secret}");
+        session.cwd = format!("/workspace/{secret}/repo");
+        store.create_session(&session).unwrap();
+        store
+            .append_message(&session.id, &Message::user(format!("plain {secret}")))
+            .unwrap();
+        store
+            .append_message(
+                &session.id,
+                &Message::assistant(
+                    format!("split {split_secret}"),
+                    Some(format!("reasoning {split_secret}")),
+                    vec![ToolCall {
+                        id: "call-profile-leak".to_owned(),
+                        name: "lookup".to_owned(),
+                        arguments: json!({"query": format!("argument {split_secret}")}),
+                    }],
+                ),
+            )
+            .unwrap();
+
+        let mut job = test_job();
+        job.id = "profile-leak-job".to_owned();
+        job.name = format!("job {split_secret}");
+        job.prompt = format!("prompt {split_secret}");
+        store.upsert_cron_job(&job).unwrap();
+        store
+            .record_cron_run(&CronRunRecord {
+                id: 0,
+                job_id: job.id.clone(),
+                started_at: now,
+                finished_at: Some(now),
+                status: "success".to_owned(),
+                summary: format!("summary {split_secret}"),
+            })
+            .unwrap();
+
+        store.set_memory_policy(true, 20);
+        store
+            .upsert_memory(
+                MemoryScope::User,
+                "profile-note",
+                &format!("memory {split_secret}"),
+                &[format!("tag-{split_secret}")],
+            )
+            .unwrap();
+
+        (fixture, secret)
+    }
+
+    #[tokio::test]
+    async fn dashboard_session_responses_redact_profile_secrets() {
+        let (fixture, secret) = profile_secret_fixture().await;
+        let client = test_client();
+
+        let sessions: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let listed_session = sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|session| session["id"] == "profile-leak-session")
+            .unwrap();
+        assert_eq!(listed_session["title"], "profile title [REDACTED]");
+        assert_eq!(listed_session["cwd"], "/workspace/[REDACTED]/repo");
+        assert!(!sessions.to_string().contains(secret));
+        assert!(!sessions.to_string().contains('\u{206a}'));
+
+        let single: Value = client
+            .get(format!(
+                "{}/api/sessions/profile-leak-session",
+                fixture.base
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(single["session"]["title"], "profile title [REDACTED]");
+        assert_eq!(single["session"]["cwd"], "/workspace/[REDACTED]/repo");
+
+        let messages: Value = client
+            .get(format!(
+                "{}/api/sessions/profile-leak-session/messages",
+                fixture.base
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rendered_messages = messages.to_string();
+        assert!(!rendered_messages.contains(secret));
+        assert!(!rendered_messages.contains('\u{206a}'));
+        let message_list = messages["messages"].as_array().unwrap();
+        assert!(
+            message_list
+                .iter()
+                .any(|message| message["content"] == "plain [REDACTED]")
+        );
+        let assistant = message_list
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["content"], "split [REDACTED]");
+        assert_eq!(assistant["reasoning"], "reasoning [REDACTED]");
+        assert_eq!(
+            assistant["tool_calls"][0]["arguments"]["query"],
+            "argument [REDACTED]"
+        );
+
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn dashboard_job_responses_redact_profile_secrets() {
+        let (fixture, secret) = profile_secret_fixture().await;
+        let client = test_client();
+
+        let jobs: Value = client
+            .get(format!("{}/api/jobs", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let listed_job = jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"] == "profile-leak-job")
+            .unwrap();
+        assert_eq!(listed_job["name"], "job [REDACTED]");
+        assert_eq!(listed_job["prompt"], "prompt [REDACTED]");
+        assert!(!jobs.to_string().contains(secret));
+        assert!(!jobs.to_string().contains('\u{206a}'));
+
+        let runs: Value = client
+            .get(format!("{}/api/jobs/profile-leak-job/runs", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(runs["runs"][0]["summary"], "summary [REDACTED]");
+        assert!(!runs.to_string().contains(secret));
+        assert!(!runs.to_string().contains('\u{206a}'));
+
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    async fn dashboard_memory_responses_redact_profile_secrets() {
+        let (fixture, secret) = profile_secret_fixture().await;
+        let client = test_client();
+
+        let memories: Value = client
+            .get(format!("{}/api/memory", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let listed_memory = memories["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["key"] == "profile-note")
+            .unwrap();
+        assert_eq!(listed_memory["content"], "memory [REDACTED]");
+        assert_eq!(listed_memory["tags"][0], "tag-[REDACTED]");
+        assert!(!memories.to_string().contains(secret));
+        assert!(!memories.to_string().contains('\u{206a}'));
+
+        let searched: Value = client
+            .get(format!("{}/api/memory/search", fixture.base))
+            .bearer_auth("dashboard-token")
+            .query(&[("q", "memory")])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(searched["entries"][0]["content"], "memory [REDACTED]");
+        assert_eq!(searched["entries"][0]["tags"][0], "tag-[REDACTED]");
+        assert!(!searched.to_string().contains(secret));
+        assert!(!searched.to_string().contains('\u{206a}'));
+
+        let upserted: Value = client
+            .put(format!("{}/api/memory", fixture.base))
+            .bearer_auth("dashboard-token")
+            .json(&json!({
+                "scope": "user",
+                "key": "profile-upsert",
+                "content": format!("upsert {secret}"),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(upserted["memory"]["content"], "upsert [REDACTED]");
+        assert!(!upserted.to_string().contains(secret));
+
+        fixture.server.abort();
+    }
+
     #[tokio::test]
     async fn detached_validation_error_redacts_secret_and_control_characters() {
         let secret = concat!("detached-validation-", "fixture-value");
@@ -4639,6 +5241,7 @@ mod tests {
         let response = detached_delivery_failure(
             &HermesError::Validation(format!("bad result_key {secret}\u{0007}\u{202e}")),
             Some(&scope),
+            None,
         );
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -4670,7 +5273,7 @@ mod tests {
                 }),
             }],
         );
-        redact_message(&mut message, Some(&scope));
+        redact_message(&mut message, Some(&scope), None);
         let arguments = &message.tool_calls[0].arguments;
         let object = arguments.as_object().unwrap();
         // The secret used as an object key is redacted, and the colliding
@@ -4716,7 +5319,7 @@ mod tests {
                 name: "lookup".to_owned(),
                 arguments: json!(format!("argument {obfuscated}")),
             }];
-            redact_message(&mut message, Some(&scope));
+            redact_message(&mut message, Some(&scope), None);
             assert_eq!(message.content, "leak [REDACTED]");
             assert_eq!(message.reasoning.as_deref(), Some("think [REDACTED]"));
             assert_eq!(message.tool_call_id.as_deref(), Some("tool-[REDACTED]"));
@@ -4734,7 +5337,7 @@ mod tests {
                 tags: vec![format!("tag-{obfuscated}")],
                 updated_at: OffsetDateTime::now_utc(),
             };
-            redact_memory_entry(&mut entry, Some(&scope));
+            redact_memory_entry(&mut entry, Some(&scope), None);
             assert_eq!(entry.id, "[REDACTED]");
             assert_eq!(entry.key, "key-[REDACTED]");
             assert_eq!(entry.content, "remember [REDACTED]");
@@ -4744,7 +5347,7 @@ mod tests {
             job.id = obfuscated.clone();
             job.name = format!("job {obfuscated}");
             job.prompt = format!("run {obfuscated}");
-            redact_cron_job(&mut job, Some(&scope));
+            redact_cron_job(&mut job, Some(&scope), None);
             assert_eq!(job.id, "[REDACTED]");
             assert_eq!(job.name, "job [REDACTED]");
             assert_eq!(job.prompt, "run [REDACTED]");
@@ -4752,23 +5355,23 @@ mod tests {
             let mut session = test_session();
             session.title = format!("title {obfuscated}");
             session.cwd = format!("/workspace/{obfuscated}/repo");
-            redact_session_metadata(&mut session, Some(&scope));
+            redact_session_metadata(&mut session, Some(&scope), None);
             assert_eq!(session.title, "title [REDACTED]");
             assert_eq!(session.cwd, "/workspace/[REDACTED]/repo");
 
             let mut arguments = json!({ obfuscated.clone(): "kept" });
-            redact_json_strings(&mut arguments, Some(&scope));
+            redact_json_strings(&mut arguments, Some(&scope), None);
             assert_eq!(arguments, json!({ "[REDACTED]": "kept" }));
         }
 
         // Readability characters survive cleaning; other control characters and
         // forbidden memory characters are stripped before redaction.
         assert_eq!(
-            redact_cleaned_text("line one\nline two\tend\r\n", None),
+            redact_cleaned_text("line one\nline two\tend\r\n", None, None),
             "line one\nline two\tend\r\n"
         );
         assert_eq!(
-            redact_cleaned_text("bad\u{0007}text\u{200b}here\u{202e}!", None),
+            redact_cleaned_text("bad\u{0007}text\u{200b}here\u{202e}!", None, None),
             "badtexthere!"
         );
     }
@@ -4782,11 +5385,15 @@ mod tests {
         scope.set("PLAIN_SECRET", plain_secret).unwrap();
 
         assert_eq!(
-            redact_cleaned_text(embedded_secret, Some(&scope)),
+            redact_cleaned_text(embedded_secret, Some(&scope), None),
             "[REDACTED]"
         );
         assert_eq!(
-            redact_cleaned_text(&format!("leaked {embedded_secret} value"), Some(&scope)),
+            redact_cleaned_text(
+                &format!("leaked {embedded_secret} value"),
+                Some(&scope),
+                None
+            ),
             "leaked [REDACTED] value"
         );
 
@@ -4794,12 +5401,259 @@ mod tests {
             "plain\u{200b}-secret-value".to_owned(),
             "plain-secret\u{00ad}-value".to_owned(),
             "plain\u{202e}-secret-value".to_owned(),
+            "plain-secret-\u{206a}value".to_owned(),
         ] {
             assert_eq!(
-                redact_cleaned_text(&format!("leaked {obfuscated} value"), Some(&scope)),
+                redact_cleaned_text(&format!("leaked {obfuscated} value"), Some(&scope), None),
                 "leaked [REDACTED] value"
             );
         }
+    }
+
+    #[test]
+    fn forbidden_memory_characters_cover_unicode_default_ignorables() {
+        for character in [
+            '\u{0085}',
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{0600}',
+            '\u{0605}',
+            '\u{061c}',
+            '\u{06dd}',
+            '\u{070f}',
+            '\u{0890}',
+            '\u{0891}',
+            '\u{08e2}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180e}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{202f}',
+            '\u{2060}',
+            '\u{2065}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{3164}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{110bd}',
+            '\u{110cd}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e01ef}',
+            '\u{e01f0}',
+            '\u{e0fff}',
+        ] {
+            assert!(
+                is_forbidden_memory_char(character),
+                "U+{:04X}",
+                u32::from(character)
+            );
+        }
+        for character in ['a', 'Z', ' ', '\n', '\r', '\t', '\u{1f600}'] {
+            assert!(
+                !is_forbidden_memory_char(character),
+                "U+{:04X}",
+                u32::from(character)
+            );
+        }
+    }
+
+    #[test]
+    fn new_default_ignorables_are_rejected_and_stripped_by_text_guards() {
+        for character in [
+            '\u{1d173}',
+            '\u{0600}',
+            '\u{13430}',
+            '\u{1bca0}',
+            '\u{e01f0}',
+            '\u{fff0}',
+        ] {
+            let wrapped = format!("ok{character}text");
+            assert!(
+                is_forbidden_memory_char(character),
+                "U+{:04X}",
+                u32::from(character)
+            );
+            assert_eq!(clean_invisible_chars(&wrapped), "oktext");
+            assert_eq!(redact_cleaned_text(&wrapped, None, None), "oktext");
+            assert_eq!(sanitize_catalog_field(&wrapped, None, None, 64), "oktext");
+            assert!(validate_memory_key(&wrapped).is_err());
+            assert!(validate_memory_tags(vec![wrapped.clone()]).is_err());
+            assert!(validate_memory_search_query(&wrapped).is_err());
+            assert!(validate_model_name(&wrapped).is_err());
+            assert!(validate_fork_title(&wrapped).is_err());
+            assert!(validate_job_prompt(&wrapped).is_err());
+            assert!(validate_job_text_field(&wrapped, "name", MAX_JOB_NAME_CHARS).is_err());
+            assert!(
+                sanitize_log_text(&wrapped, None, None)
+                    .chars()
+                    .all(|text_character| { !is_forbidden_memory_char(text_character) })
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_scan_bytes_strips_invisibles_without_lossy_expansion() {
+        let mut bytes = b"ok\xff".to_vec();
+        bytes.extend_from_slice("\u{1d173}visible\u{1bca0}".as_bytes());
+        let normalized = normalize_scan_bytes(&bytes);
+        assert!(normalized.len() <= bytes.len());
+        assert_eq!(normalized.as_slice(), &b"ok\xffvisible"[..]);
+
+        let invalid = [0xff_u8; 1_024];
+        assert_eq!(
+            normalize_scan_bytes(&invalid).as_slice(),
+            invalid.as_slice()
+        );
+    }
+
+    #[test]
+    fn normalized_secret_scope_strips_invisible_secret_characters() {
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("EMBEDDED_SECRET", "opaque\u{200b}secret-value")
+            .unwrap();
+        scope.set("SHORT_SECRET", "\u{200b}abc").unwrap();
+
+        let normalized = normalized_secret_scope(Some(&scope)).unwrap();
+        assert!(normalized.contains_secret_bytes(b"opaquesecret-value"));
+        assert!(!normalized.contains_secret_bytes(b"abc"));
+        assert!(normalized_secret_scope(None).is_none());
+    }
+
+    fn write_dashboard_env_fixture(contents: &str) -> (TempDir, std::path::PathBuf) {
+        let directory = tempdir().unwrap();
+        let env_path = directory.path().join(".env");
+        std::fs::write(&env_path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        (directory, env_path)
+    }
+
+    #[test]
+    fn normalized_secret_scope_with_env_includes_process_fallback_secret() {
+        let (_directory, env_path) = write_dashboard_env_fixture("");
+        let mut scope = SecretScope::load(&env_path, true).unwrap();
+        assert!(scope.allows_process_env_fallback());
+        // Keep the injected fallback value exclusive even if the test host
+        // happens to provide an ambient `OPENAI_API_KEY_FILE` mount.
+        scope.remove("OPENAI_API_KEY");
+
+        let normalized = normalized_secret_scope_with_env(
+            &scope,
+            [(
+                "OPENAI_API_KEY".to_owned(),
+                "opaque\u{200b}secret-value".to_owned(),
+            )],
+        )
+        .unwrap();
+        assert!(normalized.contains_secret_bytes(b"opaquesecret-value"));
+        let split_secret = normalize_scan_bytes("opaq\u{206a}ue\u{200b}secret-value".as_bytes());
+        assert!(normalized.contains_secret_bytes(&split_secret));
+    }
+
+    #[test]
+    fn normalized_secret_scope_with_env_respects_explicit_empty_override() {
+        let (_directory, env_path) = write_dashboard_env_fixture("OPENAI_API_KEY=\n");
+        let scope = SecretScope::load(&env_path, true).unwrap();
+        assert!(scope.allows_process_env_fallback());
+        assert!(
+            scope
+                .keys()
+                .iter()
+                .any(|key| key.as_str() == "OPENAI_API_KEY")
+        );
+        assert!(
+            scope
+                .get_respecting_empty("OPENAI_API_KEY")
+                .is_some_and(|value| value.is_empty())
+        );
+
+        let normalized = normalized_secret_scope_with_env(
+            &scope,
+            [(
+                "OPENAI_API_KEY".to_owned(),
+                "opaque\u{200b}secret-value".to_owned(),
+            )],
+        );
+        let split_secret = normalize_scan_bytes("opaq\u{206a}ue\u{200b}secret-value".as_bytes());
+        assert!(
+            normalized
+                .as_ref()
+                .is_none_or(|normalized| !normalized.contains_secret_bytes(&split_secret))
+        );
+    }
+
+    #[test]
+    fn normalized_secret_scope_with_env_ignores_fallback_when_disabled() {
+        let (_directory, env_path) = write_dashboard_env_fixture("");
+        let scope = SecretScope::load(&env_path, false).unwrap();
+        assert!(!scope.allows_process_env_fallback());
+
+        let normalized = normalized_secret_scope_with_env(
+            &scope,
+            [(
+                "OPENAI_API_KEY".to_owned(),
+                "opaque\u{200b}secret-value".to_owned(),
+            )],
+        );
+        assert!(normalized.is_none());
+        assert!(normalized_secret_scope(Some(&scope)).is_none());
+    }
+
+    #[test]
+    fn sanitize_log_text_replaces_multiline_controls() {
+        let sanitized = sanitize_log_text("ok\nWARN forged\r\nnext\tfield", None, None);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\t'));
+        assert!(sanitized.contains("ok WARN forged"));
+    }
+
+    #[test]
+    fn sanitize_log_text_redacts_scopes_and_bounds_length() {
+        let gateway_secret = "gateway-log-secret-9a2b";
+        let profile_secret = "profile-log-secret-4c7d";
+        let gateway_split = "gateway-log-\u{206a}secret-9a2b";
+        let profile_split = "profile-log-\u{206a}secret-4c7d";
+        let mut gateway = SecretScope::in_memory();
+        gateway.set("GATEWAY_LOG_SECRET", gateway_secret).unwrap();
+        let mut profile = SecretScope::in_memory();
+        profile.set("PROFILE_LOG_SECRET", profile_secret).unwrap();
+
+        let text = format!(
+            "request failed with {gateway_split} and {profile_split} {}",
+            "é".repeat(MAX_LOG_ERROR_CHARS)
+        );
+        let sanitized = sanitize_log_text(&text, Some(&gateway), Some(&profile));
+        assert!(!sanitized.contains(gateway_secret));
+        assert!(!sanitized.contains(profile_secret));
+        assert!(!sanitized.contains('\u{206a}'));
+        assert_eq!(sanitized.chars().count(), MAX_LOG_ERROR_CHARS);
+        assert!(std::str::from_utf8(sanitized.as_bytes()).is_ok());
     }
 
     #[test]
@@ -4813,7 +5667,7 @@ mod tests {
             value = json!({ "nested": value });
         }
 
-        redact_json_strings(&mut value, Some(&scope));
+        redact_json_strings(&mut value, Some(&scope), None);
 
         let mut over_depth = &value;
         for _ in 0..MAX_JSON_REDACT_DEPTH {
@@ -4838,7 +5692,7 @@ mod tests {
         }
         let mut value = Value::Array(nodes);
 
-        redact_json_strings(&mut value, Some(&scope));
+        redact_json_strings(&mut value, Some(&scope), None);
 
         let nodes = value.as_array().unwrap();
         assert_eq!(nodes.len(), MAX_JSON_REDACT_NODES + 1);
@@ -4859,9 +5713,11 @@ mod tests {
         for payload in [
             json!({"name": "bad\u{0007}name", "schedule": "0 8 * * *", "prompt": "ok"}),
             json!({"name": "bad\u{202e}name", "schedule": "0 8 * * *", "prompt": "ok"}),
+            json!({"name": "bad\u{206a}name", "schedule": "0 8 * * *", "prompt": "ok"}),
             json!({"name": "a".repeat(MAX_JOB_NAME_CHARS + 1), "schedule": "0 8 * * *", "prompt": "ok"}),
             json!({"name": "valid", "schedule": "0 8 * * *", "prompt": "ok", "platform": "cli\u{0007}"}),
             json!({"name": "valid", "schedule": "0 8 * * *", "prompt": "ok", "target": "target\u{202e}"}),
+            json!({"name": "valid", "schedule": "0 8 * * *", "prompt": "ok", "target": "target\u{206a}"}),
             json!({"name": "valid", "schedule": "0 8 * * *", "prompt": "p".repeat(MAX_JOB_PROMPT_BYTES + 1)}),
         ] {
             let response = client
@@ -4893,7 +5749,7 @@ mod tests {
         let created: Value = created.json().await.unwrap();
         assert_eq!(created["job"]["prompt"], "line one\nline two\tend");
 
-        for title in ["bad\u{0007}title", "bad\u{202e}title"] {
+        for title in ["bad\u{0007}title", "bad\u{202e}title", "bad\u{206a}title"] {
             let response = client
                 .post(format!(
                     "{}/api/sessions/{}/fork",
@@ -5446,7 +6302,8 @@ mod tests {
                     let cron = Arc::clone(&cron);
                     let secret_scope = Arc::clone(&secret_scope);
                     async move {
-                        run_job_now_response(cron.as_ref(), &id, Some(secret_scope.as_ref())).await
+                        run_job_now_response(cron.as_ref(), &id, Some(secret_scope.as_ref()), None)
+                            .await
                     }
                 }
             }),
@@ -5476,6 +6333,36 @@ mod tests {
         assert_eq!(value["run"]["status"], "success");
         assert_eq!(value["run"]["summary"], "completed with token [REDACTED]");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn dashboard_manual_job_run_redacts_profile_secret_summary() {
+        let secret = "opaque-profile-run-value-7d2a";
+        let split_secret = "opaque-profile-\u{206a}run-value-7d2a";
+        let mut gateway = SecretScope::in_memory();
+        gateway
+            .set("GATEWAY_RUN_SECRET", "gateway-run-secret-3f5c")
+            .unwrap();
+        let mut profile = SecretScope::in_memory();
+        profile.set("PROFILE_RUN_SECRET", secret).unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        store.upsert_cron_job(&test_job()).unwrap();
+        let cron = CronScheduler::new(Arc::clone(&store), 2, MissedRunPolicy::RunOnce)
+            .unwrap()
+            .with_executor(Arc::new(SecretSummaryExecutor {
+                secret: split_secret.to_owned(),
+            }));
+
+        let response =
+            run_job_now_response(&cron, "dashboard-job", Some(&gateway), Some(&profile)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["run"]["summary"], "completed with token [REDACTED]");
+        assert!(!value.to_string().contains(secret));
+        assert!(!value.to_string().contains('\u{206a}'));
     }
 
     type SkillCatalogTuple = (String, String, Option<String>);
@@ -7420,7 +8307,19 @@ mod tests {
         let root = workspace.path();
         std::fs::write(root.join("profile.txt"), b"custom-profile-value-9f8e7d").unwrap();
         std::fs::write(root.join("gateway.txt"), b"dashboard-token").unwrap();
+        std::fs::write(
+            root.join("profile-split.txt"),
+            "custom-profile-val\u{200b}ue-9f8e7d".as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("gateway-split.txt"),
+            "dashboard-\u{206a}token".as_bytes(),
+        )
+        .unwrap();
         std::fs::write(root.join("plain.txt"), b"ordinary workspace text").unwrap();
+        let benign = "ordinary\u{206a}workspace text";
+        std::fs::write(root.join("benign-format.txt"), benign.as_bytes()).unwrap();
 
         let mut profile = SecretScope::in_memory();
         profile
@@ -7441,7 +8340,12 @@ mod tests {
         .await;
         let client = test_client();
 
-        for path in ["/profile.txt", "/gateway.txt"] {
+        for path in [
+            "/profile.txt",
+            "/gateway.txt",
+            "/profile-split.txt",
+            "/gateway-split.txt",
+        ] {
             assert_eq!(
                 client
                     .get(format!("{}/api/files/read", fixture.base))
@@ -7466,6 +8370,146 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plain["mime_type"], "text/plain");
+
+        // A formatting character alone must not block or alter a benign file.
+        let accepted: Value = client
+            .get(format!("{}/api/files/read", fixture.base))
+            .query(&[("path", "/benign-format.txt")])
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted["size"].as_u64(),
+            Some(u64::try_from(benign.len()).unwrap())
+        );
+        assert_eq!(
+            accepted["data_url"],
+            data_url("text/plain", benign.as_bytes())
+        );
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn dashboard_files_read_rejects_normalized_secrets_and_private_keys() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(
+            root.join("profile-split-1d173.txt"),
+            "custom-profile-val\u{1d173}ue-9f8e7d".as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("embedded-secret-split.txt"),
+            "opaq\u{206a}ue\u{200b}secret-value".as_bytes(),
+        )
+        .unwrap();
+        let split_private_key = concat!(
+            "-----BEGIN PRIV",
+            "\u{206a}",
+            "ATE KEY-----\n",
+            "synthetic-body-not-a-real-key\n",
+            "-----END PRIV",
+            "ATE KEY-----\n",
+        );
+        std::fs::write(root.join("private-key-split.txt"), split_private_key).unwrap();
+        let benign = "ordinary\u{1bca0}workspace text";
+        std::fs::write(root.join("benign-format.txt"), benign.as_bytes()).unwrap();
+
+        let mut profile = SecretScope::in_memory();
+        profile
+            .set("CUSTOM_PROFILE_VALUE", "custom-profile-value-9f8e7d")
+            .unwrap();
+        profile
+            .set("EMBEDDED_PROFILE_SECRET", "opaque\u{200b}secret-value")
+            .unwrap();
+        let agent: Arc<dyn GatewayAgent> = Arc::new(
+            ConfigurableAgent::new("hermes", Vec::new()).with_profile_secrets(Arc::new(profile)),
+        );
+        let fixture = spawn_agent_fixture_with_options(
+            agent,
+            Some("dashboard-token"),
+            false,
+            TestRouterOptions {
+                workspace_root: Some(root.to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .await;
+        let client = test_client();
+
+        for path in [
+            "/profile-split-1d173.txt",
+            "/embedded-secret-split.txt",
+            "/private-key-split.txt",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{}/api/files/read", fixture.base))
+                    .query(&[("path", path)])
+                    .bearer_auth("dashboard-token")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+
+        let accepted: Value = client
+            .get(format!("{}/api/files/read", fixture.base))
+            .query(&[("path", "/benign-format.txt")])
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted["data_url"],
+            data_url("text/plain", benign.as_bytes())
+        );
+        fixture.server.abort();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn dashboard_files_read_rejects_split_secret_in_near_max_invalid_utf8() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let split_secret = "dashboard-\u{206a}token";
+        let mut payload = vec![0xff_u8; DASHBOARD_FILES_MAX_BYTES - split_secret.len()];
+        payload.extend_from_slice(split_secret.as_bytes());
+        assert_eq!(payload.len(), DASHBOARD_FILES_MAX_BYTES);
+        std::fs::write(root.join("binary-secret.bin"), &payload).unwrap();
+
+        let agent: Arc<dyn GatewayAgent> = Arc::new(DashboardAgent);
+        let fixture = spawn_agent_fixture_with_options(
+            agent,
+            Some("dashboard-token"),
+            false,
+            TestRouterOptions {
+                workspace_root: Some(root.to_path_buf()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .await;
+        let client = test_client();
+
+        let response = client
+            .get(format!("{}/api/files/read", fixture.base))
+            .query(&[("path", "/binary-secret.bin")])
+            .bearer_auth("dashboard-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         fixture.server.abort();
     }
 
