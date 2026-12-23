@@ -29,7 +29,7 @@ use crate::stream::ReplySegmentTracker;
 const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum concatenated UTF-8 bytes accepted for one `session/prompt` request (256 KiB).
 const MAX_ACP_PROMPT_BYTES: usize = 256 * 1024;
-/// Maximum number of sessions created on a single ACP connection.
+/// Maximum number of sessions that may ever be created on a single ACP connection.
 const MAX_ACP_SESSIONS: usize = 128;
 /// Maximum concurrently pending blocking control workers per ACP connection.
 const MAX_ACP_CONTROL_WORKERS: usize = 32;
@@ -142,6 +142,7 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     let cancel_slots: CancelSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
     let mut tasks = JoinSet::new();
     let mut initialized = false;
+    let mut created_sessions_total = 0usize;
     let mut loop_error: Option<HermesError> = None;
 
     loop {
@@ -182,6 +183,7 @@ async fn serve_acp_io_inner<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                         &agent,
                         &sessions,
                         &pending_sessions,
+                        &mut created_sessions_total,
                         &active_sessions,
                         &controls,
                         &control_slots,
@@ -398,6 +400,7 @@ impl SessionReservation {
         sessions: &Arc<Mutex<HashSet<SessionId>>>,
         active_sessions: &ActiveSessions,
         pending_sessions: &PendingSessions,
+        created_sessions_total: usize,
         tasks_len: usize,
         session_id: SessionId,
     ) -> Result<Self, AcpError> {
@@ -413,6 +416,12 @@ impl SessionReservation {
         let mut pending = pending_sessions
             .lock()
             .map_err(|_| (-32603, "Session registry is unavailable"))?;
+        // Creation is cumulative: closing a session releases live capacity but
+        // never another `session/new` attempt. A reservation stays counted until
+        // its creation commits or rolls back.
+        if created_sessions_total.saturating_add(pending.len()) >= MAX_ACP_SESSIONS {
+            return Err(too_many_sessions());
+        }
         let detached = active
             .keys()
             .filter(|session_id| !sessions.contains(*session_id))
@@ -432,7 +441,11 @@ impl SessionReservation {
         })
     }
 
-    fn commit(mut self, sessions: &Arc<Mutex<HashSet<SessionId>>>) -> Result<(), AcpError> {
+    fn commit(
+        mut self,
+        sessions: &Arc<Mutex<HashSet<SessionId>>>,
+        created_sessions_total: &mut usize,
+    ) -> Result<(), AcpError> {
         let mut sessions = sessions
             .lock()
             .map_err(|_| (-32603, "Session registry is unavailable"))?;
@@ -442,6 +455,7 @@ impl SessionReservation {
             .map_err(|_| (-32603, "Session registry is unavailable"))?;
         sessions.insert(self.session_id.clone());
         pending.remove(&self.session_id);
+        *created_sessions_total = (*created_sessions_total).saturating_add(1);
         self.committed = true;
         Ok(())
     }
@@ -899,6 +913,7 @@ async fn handle_request(
     agent: &Arc<dyn GatewayAgent>,
     sessions: &Arc<Mutex<HashSet<SessionId>>>,
     pending_sessions: &PendingSessions,
+    created_sessions_total: &mut usize,
     active_sessions: &ActiveSessions,
     controls: &Arc<TurnControls>,
     control_slots: &ControlSlots,
@@ -980,6 +995,7 @@ async fn handle_request(
                 agent,
                 sessions,
                 pending_sessions,
+                created_sessions_total,
                 active_sessions,
                 controls,
                 control_slots,
@@ -1223,6 +1239,7 @@ async fn handle_new_session(
     agent: &Arc<dyn GatewayAgent>,
     sessions: &Arc<Mutex<HashSet<SessionId>>>,
     pending_sessions: &PendingSessions,
+    created_sessions_total: &mut usize,
     active_sessions: &ActiveSessions,
     controls: &Arc<TurnControls>,
     control_slots: &ControlSlots,
@@ -1282,6 +1299,7 @@ async fn handle_new_session(
         sessions,
         active_sessions,
         pending_sessions,
+        *created_sessions_total,
         tasks_len,
         session_id.clone(),
     ) {
@@ -1397,7 +1415,7 @@ async fn handle_new_session(
             });
         }
     }
-    if let Err((code, message)) = reservation.commit(sessions) {
+    if let Err((code, message)) = reservation.commit(sessions, created_sessions_total) {
         cleanup_orphaned_session(
             agent,
             controls,
@@ -2095,25 +2113,65 @@ const ACP_ASSIGNMENT_SECRET_TRIGGERS: &[&str] = &[
 
 const ACP_AUTH_SECRET_TRIGGERS: &[&str] = &["authorization:", "bearer", "basic"];
 
+/// Whether a PEM header label is within the redactor's private-key scope.
+///
+/// Mirrors `-----BEGIN[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----` from
+/// `hermes-security`'s redactor, where `label` is the text between `-----BEGIN`
+/// and the closing `-----` of the header line.
+fn pem_label_is_private_key(label: &str) -> bool {
+    if !label
+        .bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b' ')
+    {
+        return false;
+    }
+    label
+        .strip_suffix("PRIVATE KEY BLOCK")
+        .or_else(|| label.strip_suffix("PRIVATE KEY"))
+        .is_some_and(|prefix| !prefix.is_empty())
+}
+
+/// Return the earliest offset of a `-----BEGIN ` marker that must be retained.
+///
+/// `Redactor` has already removed complete private-key PEM blocks, so any
+/// remaining private-key header is incomplete or malformed and is retained
+/// until the stream finishes. An incomplete header is retained because it may
+/// still grow into a private key. Complete benign headers such as `CERTIFICATE`
+/// or `PUBLIC KEY` are skipped so their blocks stream through even when larger
+/// than the delta buffer, while later markers in the buffer are still checked.
 fn incomplete_pem_block_start(pending: &str) -> Option<usize> {
+    let marker = b"-----BEGIN";
+    let bytes = pending.as_bytes();
     let mut search = 0;
-    while let Some(relative_begin) = pending[search..].find("-----BEGIN ") {
+    while search < bytes.len() {
+        let relative_begin = bytes[search..]
+            .windows(marker.len())
+            .position(|window| window.eq_ignore_ascii_case(marker))?;
         let begin = search + relative_begin;
-        let block = &pending[begin..];
-        let mut cursor = 0;
-        let mut closed = false;
-        while let Some(relative_end) = block[cursor..].find("-----END ") {
-            let end = cursor + relative_end;
-            if block[end + "-----END ".len()..].contains("-----") {
-                closed = true;
-                break;
+        let label_start = begin + marker.len();
+        let rest = &pending[label_start..];
+        let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+        let Some(header_close) = rest.find("-----") else {
+            if line_end < rest.len() {
+                // The line ended without the header's closing delimiter, so
+                // this marker can never match the redactor's PEM pattern.
+                search = label_start;
+                continue;
             }
-            cursor = end + "-----END ".len();
+            return Some(begin);
+        };
+        if header_close > line_end {
+            // The closing delimiter only appears on a later line, which no PEM
+            // header can span.
+            search = label_start;
+            continue;
         }
-        if !closed {
+        if pem_label_is_private_key(&rest[..header_close]) {
             return Some(begin);
         }
-        search = begin + "-----BEGIN ".len();
+        // Resume inside this header so a `-----BEGIN ` marker immediately
+        // following the benign one is never skipped.
+        search = label_start;
     }
     None
 }
@@ -2371,14 +2429,7 @@ impl AcpSessionUpdates {
                     }));
                 }
             }
-            _ => {
-                if let Some(text) = self.flush_text(session_id, stream, reply_prefix, secrets) {
-                    notifications.push(text);
-                }
-                if let Some(reasoning) = self.flush_reasoning(session_id, secrets) {
-                    notifications.push(reasoning);
-                }
-            }
+            _ => {}
         }
         notifications
     }
@@ -2706,6 +2757,7 @@ mod tests {
         agent: Arc<dyn GatewayAgent>,
         sessions: Arc<Mutex<HashSet<SessionId>>>,
         pending_sessions: PendingSessions,
+        created_sessions_total: usize,
         active_sessions: ActiveSessions,
         controls: Arc<TurnControls>,
         control_slots: ControlSlots,
@@ -2724,6 +2776,7 @@ mod tests {
                 agent,
                 sessions: Arc::new(Mutex::new(HashSet::new())),
                 pending_sessions: Arc::new(Mutex::new(HashSet::new())),
+                created_sessions_total: 0,
                 active_sessions: Arc::new(Mutex::new(HashMap::new())),
                 controls: Arc::new(TurnControls::default()),
                 control_slots: Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS)),
@@ -2754,6 +2807,7 @@ mod tests {
                 &self.agent,
                 &self.sessions,
                 &self.pending_sessions,
+                &mut self.created_sessions_total,
                 &self.active_sessions,
                 &self.controls,
                 &self.control_slots,
@@ -3520,6 +3574,7 @@ mod tests {
             &context.agent,
             &context.sessions,
             &context.pending_sessions,
+            &mut context.created_sessions_total,
             &context.active_sessions,
             &context.controls,
             &context.control_slots,
@@ -3621,11 +3676,13 @@ mod tests {
         let empty = list(true, &json!({}), json!(6), true).unwrap();
         assert_eq!(empty["result"]["sessions"].as_array().unwrap().len(), 0);
         let mut session_ids = Vec::new();
+        let mut created_sessions_total = 0_usize;
         for id in 7..9 {
             let created = handle_new_session(
                 &agent,
                 &sessions,
                 &pending_sessions,
+                &mut created_sessions_total,
                 &active_sessions,
                 &controls,
                 &control_slots,
@@ -4504,6 +4561,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_close_churn_cannot_replenish_cumulative_session_budget() {
+        let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
+        let initialized = context
+            .request(Some(0), "initialize", json!({}))
+            .await
+            .unwrap();
+        assert!(initialized.get("result").is_some(), "{initialized}");
+
+        for id in (1_i64..).take(MAX_ACP_SESSIONS) {
+            let created = context
+                .request(Some(id), "session/new", json!({}))
+                .await
+                .unwrap();
+            let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+            let closed = context
+                .request(
+                    Some(id + 1000),
+                    "session/close",
+                    json!({ "sessionId": session_id }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(closed["result"], json!({}), "{closed}");
+            assert!(context.sessions.lock().unwrap().is_empty());
+            assert!(context.active_sessions.lock().unwrap().is_empty());
+        }
+
+        assert_eq!(context.created_sessions_total, MAX_ACP_SESSIONS);
+        let rejected = context
+            .request(Some(10_000), "session/new", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(rejected["error"]["code"], -32029, "{rejected}");
+        assert_eq!(rejected["error"]["message"], "Too many ACP sessions");
+        assert_eq!(context.created_sessions_total, MAX_ACP_SESSIONS);
+        assert!(context.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn rpc_error_redacts_secret_scope_and_eof_cancels_only_active_sessions() {
         let mut scope = SecretScope::in_memory();
         let secret = "acp_custom_secret_token_9988";
@@ -4903,6 +4999,86 @@ mod tests {
         assert!(!text.contains(secret), "{text}");
     }
 
+    #[test]
+    fn non_stream_events_do_not_flush_split_text_secret_state() {
+        let first_half = "a".repeat(8);
+        let second_half = "b".repeat(16);
+        let secret = format!("sk-{first_half}{second_half}");
+        let session_id = SessionId("s-non-stream-secret".to_owned());
+        let mut stream = ReplySegmentTracker::default();
+        let mut updates = AcpSessionUpdates::new(None);
+        let mut notifications = updates.push(
+            &session_id,
+            &AgentEvent::TextDelta {
+                delta: format!("sk-{first_half}"),
+            },
+            &mut stream,
+            "reply",
+            None,
+        );
+        assert!(notifications.is_empty(), "{notifications:?}");
+
+        notifications.extend(updates.push(
+            &session_id,
+            &AgentEvent::ToolStarted {
+                call_id: "call-1".to_owned(),
+                name: "synthetic".to_owned(),
+                summary: "synthetic".to_owned(),
+            },
+            &mut stream,
+            "reply",
+            None,
+        ));
+        assert!(notifications.is_empty(), "{notifications:?}");
+
+        notifications.extend(updates.push(
+            &session_id,
+            &AgentEvent::TextDelta {
+                delta: second_half.clone(),
+            },
+            &mut stream,
+            "reply",
+            None,
+        ));
+        notifications.extend(updates.finish(&session_id, &mut stream, "reply", None));
+
+        let text = notifications
+            .iter()
+            .filter_map(|notification| notification["params"]["update"]["content"]["text"].as_str())
+            .collect::<String>();
+        assert_eq!(text, "[REDACTED]");
+        assert!(!text.contains(secret.as_str()), "{text}");
+        assert!(!text.contains(first_half.as_str()), "{text}");
+        assert!(!text.contains(second_half.as_str()), "{text}");
+    }
+
+    #[test]
+    fn malformed_pem_end_marker_does_not_release_retained_key_body() {
+        let pem_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let pem_end = concat!("-----END ", "PRIVATE KEY-----");
+        let body = "A".repeat(80);
+        let padding = "padding ".repeat(16);
+        let malformed = format!("{pem_begin}\n{body}\n-----END X-----\n{padding}");
+        let mut redactor = AcpDeltaRedactor::new(None);
+        let mut streamed = String::new();
+
+        if let Some(part) = redactor.push(&malformed, None) {
+            streamed.push_str(&part);
+        }
+        assert!(!streamed.contains(body.as_str()), "{streamed}");
+
+        if let Some(part) = redactor.push(pem_end, None) {
+            streamed.push_str(&part);
+        }
+        if let Some(part) = redactor.finish(None) {
+            streamed.push_str(&part);
+        }
+
+        assert_eq!(streamed, "[REDACTED]");
+        assert!(!streamed.contains(body.as_str()), "{streamed}");
+        assert!(!streamed.contains("PRIVATE KEY"), "{streamed}");
+    }
+
     fn redacted_delta_stream(chunks: &[&str], secrets: Option<&SecretScope>) -> String {
         let mut redactor = AcpDeltaRedactor::new(secrets);
         let mut output = String::new();
@@ -4977,6 +5153,75 @@ mod tests {
         assert_eq!(streamed, "[REDACTED]");
         assert!(!streamed.contains("password"), "{streamed}");
         assert!(!streamed.contains("a a a"), "{streamed}");
+    }
+
+    #[test]
+    fn oversized_benign_pem_blocks_stream_intact() {
+        let certificate_begin = concat!("-----BEGIN ", "CERTIFICATE-----");
+        let certificate_end = concat!("-----END ", "CERTIFICATE-----");
+        let certificate_body = "A".repeat(MAX_ACP_DELTA_BUFFER_BYTES + 1024);
+        let certificate = format!("{certificate_begin}\n{certificate_body}\n{certificate_end}\n");
+        let trailing = "trailing text after the certificate";
+        let expected = format!("{certificate}{trailing}");
+
+        let streamed = redacted_delta_stream(&[expected.as_str()], None);
+
+        assert!(streamed == expected, "benign certificate stream changed");
+        assert!(!streamed.contains("[REDACTED]"), "{streamed}");
+        assert!(streamed.ends_with(trailing), "{streamed}");
+    }
+
+    #[test]
+    fn benign_pem_prefix_does_not_hide_a_split_private_key_block() {
+        let certificate_begin = concat!("-----BEGIN ", "CERTIFICATE-----");
+        let certificate_end = concat!("-----END ", "CERTIFICATE-----");
+        let key_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let key_end = concat!("-----END ", "PRIVATE KEY-----");
+        let certificate_body = "A".repeat(80);
+        let key_body = "B".repeat(80);
+        let certificate = format!("{certificate_begin}\n{certificate_body}\n{certificate_end}\n");
+
+        let streamed = redacted_delta_stream(
+            &[
+                certificate.as_str(),
+                key_begin,
+                "\n",
+                key_body.as_str(),
+                "\n",
+                key_end,
+                " trailing",
+            ],
+            None,
+        );
+
+        assert_eq!(streamed, format!("{certificate}[REDACTED] trailing"));
+        assert!(!streamed.contains(key_body.as_str()), "{streamed}");
+        assert!(!streamed.contains("PRIVATE KEY"), "{streamed}");
+    }
+
+    #[test]
+    fn leading_padding_does_not_bypass_split_private_key_retention() {
+        let key_begin = concat!("-----BEGIN ", "RSA PRIVATE KEY-----");
+        let key_end = concat!("-----END ", "RSA PRIVATE KEY-----");
+        let padding = "leading benign padding ".repeat(8);
+        let key_body = "C".repeat(80);
+
+        let streamed = redacted_delta_stream(
+            &[
+                padding.as_str(),
+                key_begin,
+                "\n",
+                key_body.as_str(),
+                "\n",
+                key_end,
+                " trailing",
+            ],
+            None,
+        );
+
+        assert_eq!(streamed, format!("{padding}[REDACTED] trailing"));
+        assert!(!streamed.contains(key_body.as_str()), "{streamed}");
+        assert!(!streamed.contains("PRIVATE KEY"), "{streamed}");
     }
 
     #[tokio::test]
@@ -5565,10 +5810,12 @@ mod tests {
         let active_sessions: ActiveSessions = Arc::new(Mutex::new(HashMap::new()));
         let control_slots: ControlSlots = Arc::new(Semaphore::new(MAX_ACP_CONTROL_WORKERS));
         let session_id = SessionId("s-race-timeout".to_owned());
+        let mut created_sessions_total = 0usize;
         let reservation = SessionReservation::acquire(
             &sessions,
             &active_sessions,
             &pending_sessions,
+            created_sessions_total,
             0,
             session_id.clone(),
         )
@@ -5635,6 +5882,7 @@ mod tests {
             &sessions,
             &active_sessions,
             &pending_sessions,
+            created_sessions_total,
             0,
             claimed_id.clone(),
         )
@@ -5651,7 +5899,10 @@ mod tests {
         )
         .await;
         assert!(outcome.is_ok());
-        reservation.commit(&sessions).unwrap();
+        reservation
+            .commit(&sessions, &mut created_sessions_total)
+            .unwrap();
+        assert_eq!(created_sessions_total, 1);
         tokio::time::timeout(Duration::from_secs(2), async {
             while control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS {
                 tokio::time::sleep(Duration::from_millis(1)).await;
