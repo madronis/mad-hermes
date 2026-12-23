@@ -2707,22 +2707,6 @@ pub(crate) trait GatewayAgent: Send + Sync {
         self.execute_turn(session_id, prompt, events, cancel).await
     }
 
-    /// Execute one turn whose opening row carries `display_metadata`.
-    ///
-    /// Backends that do not persist presentation metadata keep the ordinary
-    /// turn behavior. The local agent uses it to name the row a handed-back
-    /// queued correction became.
-    async fn execute_turn_named(
-        &self,
-        session_id: &SessionId,
-        prompt: &str,
-        _display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
-        events: Option<EventSender>,
-        cancel: watch::Receiver<bool>,
-    ) -> HermesResult<TurnOutput> {
-        self.execute_turn(session_id, prompt, events, cancel).await
-    }
-
     fn fork_session(
         &self,
         store: &StateStore,
@@ -3137,27 +3121,6 @@ impl GatewayAgent for AIAgent {
             events,
             cancel,
             hermes_agent::TurnExecutionContext::default(),
-        )
-        .await
-    }
-
-    async fn execute_turn_named(
-        &self,
-        session_id: &SessionId,
-        prompt: &str,
-        display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
-        events: Option<EventSender>,
-        cancel: watch::Receiver<bool>,
-    ) -> HermesResult<TurnOutput> {
-        self.execute_turn_with_context(
-            session_id,
-            prompt,
-            events,
-            cancel,
-            hermes_agent::TurnExecutionContext {
-                display_metadata,
-                ..hermes_agent::TurnExecutionContext::default()
-            },
         )
         .await
     }
@@ -5486,6 +5449,45 @@ async fn run_control_command(
     }
 }
 
+async fn admit_compression_hold(
+    agent: &Arc<dyn GatewayAgent>,
+    controls: &Arc<TurnControls>,
+    session_id: &SessionId,
+    cancel: &watch::Receiver<bool>,
+) -> HermesResult<(
+    Option<hermes_agent::DeferredCompression>,
+    Option<crate::compression_lock::DetachedHygiene>,
+)> {
+    let Some(gate) = controls.compression_hold_gate() else {
+        return Ok((None, None));
+    };
+    let (provider, base_url) = agent.hermes_config().map_or_else(
+        || (String::new(), None),
+        |config| {
+            (
+                hermes_providers::canonical_provider_name(&config.provider),
+                config.base_url.clone(),
+            )
+        },
+    );
+    let route = hermes_agent::DeferredRoute::new(provider, base_url, agent.current_model());
+    let detached_hygiene = gate
+        .publish_detached_hygiene_for(session_id.as_str(), &route)
+        .await;
+    let deferred_compression = gate.defer_in_place_turn(session_id.as_str(), &route).await;
+    if deferred_compression.is_none() {
+        let displacement = CancelWatchDisplacement {
+            cancel: cancel.clone(),
+        };
+        if !gate.hold(session_id.as_str(), &displacement).await.admits() || *cancel.borrow() {
+            return Err(HermesError::Cancelled(
+                "turn stopped during compression hold".to_owned(),
+            ));
+        }
+    }
+    Ok((deferred_compression, detached_hygiene))
+}
+
 async fn run_controlled_turn_traced(
     agent: Arc<dyn GatewayAgent>,
     controls: Arc<TurnControls>,
@@ -5523,46 +5525,8 @@ async fn run_controlled_turn_traced(
     }
     // A fitting turn may proceed beside a confirmed live fenced attempt. Every
     // other fresh turn waits, then loads the history that attempt commits.
-    let mut deferred_compression = None;
-    let mut detached_hygiene = None;
-    if let Some(gate) = controls.compression_hold_gate() {
-        // The engine's final send builds its route from the live provider's
-        // name, which production constructs from the canonicalized preset id
-        // rather than the raw configured spelling. Canonicalize the configured
-        // provider the same way here, so an accepted alias (`"qwen"`, `" Qwen "`,
-        // mixed case) yields one route identity at admission and at send;
-        // otherwise the detached marker never matches and valid turns are
-        // suppressed while their fenced compression runs.
-        let (provider, base_url) = agent.hermes_config().map_or_else(
-            || (String::new(), None),
-            |config| {
-                (
-                    hermes_providers::canonical_provider_name(&config.provider),
-                    config.base_url.clone(),
-                )
-            },
-        );
-        let route = hermes_agent::DeferredRoute::new(provider, base_url, agent.current_model());
-        // Publish the live fenced holder's hygiene hook first, so this turn's
-        // admission genuinely runs through the registered detached path
-        // instead of falling back to the ordinary hold. The guard is held for
-        // the turn: its marker gates the final send while the attempt stays
-        // live, and dropping it removes only this turn's registration.
-        detached_hygiene = gate
-            .publish_detached_hygiene_for(session_id.as_str(), &route)
-            .await;
-        deferred_compression = gate.defer_in_place_turn(session_id.as_str(), &route).await;
-        if deferred_compression.is_none() {
-            let displacement = CancelWatchDisplacement {
-                cancel: cancel.clone(),
-            };
-            if !gate.hold(session_id.as_str(), &displacement).await.admits() || *cancel.borrow() {
-                return Err(HermesError::Cancelled(
-                    "turn stopped during compression hold".to_owned(),
-                ));
-            }
-        }
-    }
+    let (deferred_compression, detached_hygiene) =
+        admit_compression_hold(&agent, &controls, &session_id, &cancel).await?;
     // Only a turn that owns the session may drain its steering queue: a refused
     // begin must leave every queued instruction untouched, and a drain must
     // never be stamped as delivered when nothing ran. Instructions bound to
