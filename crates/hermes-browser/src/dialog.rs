@@ -9,6 +9,7 @@
 #![allow(clippy::unnecessary_literal_bound)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
@@ -88,14 +89,16 @@ impl<'de> Deserialize<'de> for PendingDialog {
         D: serde::Deserializer<'de>,
     {
         let fields = PendingDialogFields::deserialize(deserializer)?;
-        Ok(PendingDialog::new(
+        PendingDialog::new(
             fields.id,
             fields.dialog_type,
             fields.message,
             fields.default_prompt,
             fields.url,
             fields.target_id,
-        ))
+        )
+        .bounded()
+        .map_err(serde::de::Error::custom)
     }
 }
 
@@ -233,6 +236,13 @@ fn sanitize_dialog_url(text: &str, secrets: Option<&SecretScope>) -> String {
         fallback()
     } else {
         match url::Url::parse(trimmed) {
+            // Opaque-path URLs (`blob:`, `mailto:`, …) embed userinfo, query,
+            // and fragment data inside a path the component mutators below
+            // cannot reach, so they are redacted wholesale like any other
+            // untrusted shape instead of leaking those parts verbatim.
+            Ok(parsed) if parsed.cannot_be_a_base() && trimmed.contains(['@', '?', '#']) => {
+                fallback()
+            }
             Ok(mut parsed) => {
                 let had_explicit_path = trimmed.split_once("://").is_some_and(|(_, rest)| {
                     rest.find(['/', '?', '#'])
@@ -383,6 +393,7 @@ struct QueuedDialog {
     dialog: PendingDialog,
     transport: Option<Arc<dyn CdpTransport>>,
     in_flight: bool,
+    claim_id: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -395,9 +406,16 @@ enum DialogSelectionError {
 const MAX_DIALOG_REGISTRY_SESSIONS: usize = 64;
 
 /// Per-session registry of pending dialogs and the transports that reported them.
+///
+/// Every enqueued entry carries a monotonic `claim_id` so a claim, finish, or
+/// restore operation can only ever act on the exact enqueued generation it
+/// observed: a dialog id re-enqueued after a `clear`, `close_target`, or
+/// `remove_transport` removal cannot be finished or restored by a stale claim
+/// (ABA prevention).
 #[derive(Default)]
 pub struct DialogRegistry {
     queues: StdMutex<BTreeMap<String, VecDeque<QueuedDialog>>>,
+    next_claim_id: AtomicU64,
 }
 
 impl std::fmt::Debug for DialogRegistry {
@@ -464,6 +482,7 @@ impl DialogRegistry {
             dialog,
             transport,
             in_flight: false,
+            claim_id: self.next_claim_id.fetch_add(1, Ordering::SeqCst),
         });
         Ok(())
     }
@@ -539,13 +558,16 @@ impl DialogRegistry {
         Ok(entry.clone())
     }
 
-    fn finish(&self, session_id: &str, dialog_id: &str) {
+    fn finish(&self, session_id: &str, dialog_id: &str, claim_id: u64) {
         let mut queues = self.lock_queues();
         let empty = {
             let Some(queue) = queues.get_mut(session_id) else {
                 return;
             };
-            if let Some(index) = queue.iter().position(|entry| entry.dialog.id == dialog_id) {
+            if let Some(index) = queue
+                .iter()
+                .position(|entry| entry.dialog.id == dialog_id && entry.claim_id == claim_id)
+            {
                 queue.remove(index);
             }
             queue.is_empty()
@@ -555,12 +577,13 @@ impl DialogRegistry {
         }
     }
 
-    fn restore(&self, session_id: &str, dialog_id: &str) {
+    fn restore(&self, session_id: &str, dialog_id: &str, claim_id: u64) {
         let mut queues = self.lock_queues();
-        if let Some(entry) = queues
-            .get_mut(session_id)
-            .and_then(|queue| queue.iter_mut().find(|entry| entry.dialog.id == dialog_id))
-            && entry.in_flight
+        if let Some(entry) = queues.get_mut(session_id).and_then(|queue| {
+            queue
+                .iter_mut()
+                .find(|entry| entry.dialog.id == dialog_id && entry.claim_id == claim_id)
+        }) && entry.in_flight
         {
             entry.in_flight = false;
         }
@@ -602,20 +625,25 @@ impl DialogRegistry {
 
 /// Drop-safe claim on a dialog: restores it to the queue unless the owning
 /// tool future finishes or restores it first, so a cancelled future cannot
-/// strand a dialog in the `in_flight` state.
+/// strand a dialog in the `in_flight` state. The recorded `claim_id` ties the
+/// guard to the exact enqueued generation, so a dialog re-enqueued with the
+/// same id after the queue was cleared can never be restored or finished by
+/// a stale claim.
 struct ClaimGuard<'a> {
     dialogs: &'a DialogRegistry,
     session_id: String,
     dialog_id: String,
+    claim_id: u64,
     armed: bool,
 }
 
 impl<'a> ClaimGuard<'a> {
-    fn new(dialogs: &'a DialogRegistry, session_id: &str, dialog_id: &str) -> Self {
+    fn new(dialogs: &'a DialogRegistry, session_id: &str, dialog_id: &str, claim_id: u64) -> Self {
         Self {
             dialogs,
             session_id: session_id.to_owned(),
             dialog_id: dialog_id.to_owned(),
+            claim_id,
             armed: true,
         }
     }
@@ -628,7 +656,8 @@ impl<'a> ClaimGuard<'a> {
 impl Drop for ClaimGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.dialogs.restore(&self.session_id, &self.dialog_id);
+            self.dialogs
+                .restore(&self.session_id, &self.dialog_id, self.claim_id);
         }
     }
 }
@@ -696,21 +725,25 @@ impl BrowserDialogTool {
         let transports = self.sessions.transports_for_session(session_id).await;
         for transport in &transports {
             for dialog in transport.take_pending_dialogs() {
-                let result = self.dialogs.enqueue_with_transport(
+                let target_id = dialog.target_id.clone();
+                if let Err(error) = self.dialogs.enqueue_with_transport(
                     session_id,
-                    dialog.clone(),
+                    dialog,
                     Some(Arc::clone(transport)),
-                );
-                if let Err(error) = result {
+                ) {
+                    if matches!(error, HermesError::Conflict(_)) {
+                        // A duplicate id means the live dialog for this target
+                        // is already queued: dismissing it here would answer
+                        // the legitimate dialog, so the duplicate is dropped.
+                        tracing::warn!(%error, "dropping a captured dialog that is already queued");
+                        continue;
+                    }
                     tracing::warn!(%error, "auto-dismissing an unqueueable captured dialog");
-                    let transport = Arc::clone(transport);
-                    drop(tokio::spawn(async move {
-                        if let Err(error) =
-                            transport.dismiss_overflow_dialog(&dialog.target_id).await
-                        {
-                            tracing::warn!(%error, "failed to auto-dismiss a captured dialog");
-                        }
-                    }));
+                    // Awaited inline so the dismissal settles before this
+                    // tool claims a dialog on the same target.
+                    if let Err(error) = transport.dismiss_overflow_dialog(&target_id).await {
+                        tracing::warn!(%error, "failed to auto-dismiss a captured dialog");
+                    }
                 }
             }
         }
@@ -788,10 +821,11 @@ impl BrowserDialogTool {
         };
 
         let dialog = selection.dialog.clone();
-        let mut claim = ClaimGuard::new(&self.dialogs, session_id, &dialog.id);
+        let claim_id = selection.claim_id;
+        let mut claim = ClaimGuard::new(&self.dialogs, session_id, &dialog.id, claim_id);
         let Some(transport) = Self::choose_transport(selection.transport, &transports, &dialog)
         else {
-            self.dialogs.finish(session_id, &dialog.id);
+            self.dialogs.finish(session_id, &dialog.id, claim_id);
             claim.defuse();
             return Self::failure(
                 "the CDP target that opened this dialog is closed or unavailable",
@@ -809,14 +843,14 @@ impl BrowserDialogTool {
                 HermesError::Io(_) | HermesError::Provider(_) | HermesError::Timeout(_)
             ) && !transport.is_closed();
             if retryable {
-                self.dialogs.restore(session_id, &dialog.id);
+                self.dialogs.restore(session_id, &dialog.id, claim_id);
             } else {
-                self.dialogs.finish(session_id, &dialog.id);
+                self.dialogs.finish(session_id, &dialog.id, claim_id);
             }
             claim.defuse();
             return Self::failure(error.to_string(), ctx);
         }
-        self.dialogs.finish(session_id, &dialog.id);
+        self.dialogs.finish(session_id, &dialog.id, claim_id);
         claim.defuse();
 
         let value = json!({
@@ -966,6 +1000,7 @@ mod tests {
     struct MockDialogTransport {
         commands: StdMutex<Vec<(String, Value)>>,
         failure: StdMutex<Option<String>>,
+        pending: StdMutex<Vec<PendingDialog>>,
         closed: AtomicBool,
         block_next: AtomicBool,
         started: tokio::sync::Notify,
@@ -979,6 +1014,10 @@ mod tests {
 
         fn fail_with(&self, message: &str) {
             *self.failure.lock().unwrap() = Some(message.to_owned());
+        }
+
+        fn queue_pending(&self, dialog: PendingDialog) {
+            self.pending.lock().unwrap().push(dialog);
         }
 
         fn block_next(&self) {
@@ -1013,6 +1052,10 @@ mod tests {
 
         fn is_closed(&self) -> bool {
             self.closed.load(Ordering::SeqCst)
+        }
+
+        fn take_pending_dialogs(&self) -> Vec<PendingDialog> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
         }
 
         fn dialog_target_id(&self) -> Option<&str> {
@@ -1357,14 +1400,19 @@ mod tests {
             registry.pending_dialogs("session-1"),
             Vec::<PendingDialog>::new()
         );
-        drop(ClaimGuard::new(&registry, "session-1", &claimed.dialog.id));
+        drop(ClaimGuard::new(
+            &registry,
+            "session-1",
+            &claimed.dialog.id,
+            claimed.claim_id,
+        ));
         let pending = registry.pending_dialogs("session-1");
         assert_eq!(pending.len(), 1, "{pending:?}");
         assert_eq!(pending[0].id, "d-1");
 
-        registry.claim("session-1", Some("d-1")).unwrap();
-        let mut guard = ClaimGuard::new(&registry, "session-1", "d-1");
-        registry.finish("session-1", "d-1");
+        let reclaimed = registry.claim("session-1", Some("d-1")).unwrap();
+        let mut guard = ClaimGuard::new(&registry, "session-1", "d-1", reclaimed.claim_id);
+        registry.finish("session-1", "d-1", reclaimed.claim_id);
         guard.defuse();
         drop(guard);
         assert_eq!(
@@ -1372,6 +1420,61 @@ mod tests {
             Vec::<PendingDialog>::new()
         );
         assert!(registry.is_empty("session-1"));
+    }
+
+    #[test]
+    fn claim_ids_prevent_aba_across_queue_removals_and_reenqueue() {
+        let registry = DialogRegistry::new();
+        let transport: Arc<dyn CdpTransport> = Arc::new(MockDialogTransport::default());
+
+        for removal in ["clear", "close-target", "remove-transport"] {
+            registry
+                .enqueue_with_transport(
+                    "session-1",
+                    dialog("d-1", "alert", "First"),
+                    Some(Arc::clone(&transport)),
+                )
+                .unwrap();
+            let stale = registry.claim("session-1", Some("d-1")).unwrap();
+            match removal {
+                "clear" => registry.clear("session-1"),
+                "close-target" => registry.close_target("session-1", "target-1"),
+                _ => registry.remove_transport("session-1", &transport),
+            }
+            assert!(registry.is_empty("session-1"), "{removal} drops the entry");
+
+            // The same dialog id is re-enqueued as a new generation.
+            registry
+                .enqueue("session-1", dialog("d-1", "alert", "Second"))
+                .unwrap();
+            let fresh = registry.claim("session-1", Some("d-1")).unwrap();
+            assert_ne!(stale.claim_id, fresh.claim_id, "{removal}");
+
+            // Stale finish and guard-drop operations against the removed
+            // generation must neither remove nor un-claim the fresh one.
+            registry.finish("session-1", "d-1", stale.claim_id);
+            drop(ClaimGuard::new(
+                &registry,
+                "session-1",
+                "d-1",
+                stale.claim_id,
+            ));
+            assert_eq!(
+                registry.pending_dialogs("session-1").len(),
+                0,
+                "{removal}: a stale claim must not un-claim the fresh generation"
+            );
+            registry.restore("session-1", "d-1", fresh.claim_id);
+            assert_eq!(
+                registry.len("session-1"),
+                1,
+                "{removal}: a stale finish must not remove the fresh generation"
+            );
+
+            // The current generation still finishes exactly itself.
+            registry.finish("session-1", "d-1", fresh.claim_id);
+            assert!(registry.is_empty("session-1"), "{removal}");
+        }
     }
 
     #[tokio::test]
@@ -1400,6 +1503,61 @@ mod tests {
         let pending = tool.pending_dialogs(session_id);
         assert_eq!(pending.len(), 1, "{pending:?}");
         assert_eq!(pending[0].id, "d-1");
+    }
+
+    #[tokio::test]
+    async fn duplicate_captured_dialogs_are_dropped_without_dismissing() {
+        let directory = TempDir::new().unwrap();
+        let session_id = "dialog-session";
+        let ctx = context(directory.path(), session_id);
+        let (transport, tool) = attached_tool(directory.path(), session_id).await;
+        tool.enqueue_dialog(session_id, dialog("d-1", "alert", "Queued first"))
+            .unwrap();
+        // The transport reports a second capture with the same id as the
+        // already-queued dialog: the duplicate must be dropped instead of
+        // dismissed, so the legitimate queued dialog stays answerable.
+        transport.queue_pending(dialog("d-1", "alert", "Captured duplicate"));
+
+        let value = output(&tool, &ctx, json!({"action": "accept", "dialog_id": "d-1"})).await;
+        assert_eq!(value["success"], true, "{value}");
+        let commands = transport.commands();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert_eq!(commands[0].0, "Page.handleJavaScriptDialog");
+        assert_eq!(commands[0].1["accept"], true);
+        assert_eq!(
+            tool.pending_dialogs(session_id),
+            Vec::<PendingDialog>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn unqueueable_captured_dialogs_are_dismissed_before_claiming() {
+        let directory = TempDir::new().unwrap();
+        let session_id = "dialog-session";
+        let ctx = context(directory.path(), session_id);
+        let (transport, tool) = attached_tool(directory.path(), session_id).await;
+        // Fill the per-session queue so the captured dialog cannot be enqueued.
+        for index in 0..MAX_PENDING_DIALOGS {
+            tool.enqueue_dialog(session_id, dialog(&format!("d-{index}"), "alert", "Queued"))
+                .unwrap();
+        }
+        transport.queue_pending(dialog("d-overflow", "alert", "Captured late"));
+
+        let value = output(&tool, &ctx, json!({"action": "dismiss"})).await;
+        assert_eq!(value["success"], false, "{value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap()
+                .contains("pending JavaScript dialogs"),
+            "{value}"
+        );
+        // The overflow dialog was dismissed inline during absorption, before
+        // the claim was attempted: exactly one dismissal command was sent.
+        let commands = transport.commands();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert_eq!(commands[0].0, "Page.handleJavaScriptDialog");
+        assert_eq!(commands[0].1["accept"], false);
     }
 
     #[test]
@@ -1561,7 +1719,17 @@ mod tests {
                 "file://alice:pass@host/p?code=SECRET#frag",
                 "file://[REDACTED_URL]",
             ),
-            ("about:blank?q=secret#frag", "about:blank?q=[REDACTED]"),
+            // Opaque-path URLs cannot have their userinfo, query, or fragment
+            // stripped component-wise, so any delimiter data is redacted
+            // wholesale instead of leaking into the stored dialog URL.
+            (
+                "blob:https://user:secret@example.test/uuid",
+                "blob://[REDACTED_URL]",
+            ),
+            ("mailto:user:secret@example.test", "mailto:[REDACTED_URL]"),
+            ("about:blank?q=secret#frag", "about:[REDACTED_URL]"),
+            ("data:text/html,page?token=secret", "data:[REDACTED_URL]"),
+            ("data:text/plain,hello", "data:text/plain,hello"),
         ] {
             let dialog = PendingDialog::new("d-url", "alert", "Message", "", raw_url, "target-1")
                 .bounded()
@@ -1588,6 +1756,56 @@ mod tests {
         assert_eq!(deserialized.url, expected_url);
         assert!(deserialized.original_text.is_some());
         assert_eq!(deserialized.redacted_value(None)["url"], expected_url);
+
+        // Opaque-path URLs redact wholesale through the deserialization path
+        // as well, so untrusted JSON cannot smuggle their userinfo through.
+        let deserialized_opaque: PendingDialog = serde_json::from_value(json!({
+            "id": "d-url",
+            "dialog_type": "alert",
+            "message": "Message",
+            "default_prompt": "",
+            "url": "blob:https://user:secret@example.test/uuid",
+            "target_id": "target-1"
+        }))
+        .unwrap();
+        assert_eq!(deserialized_opaque.url, "blob://[REDACTED_URL]");
+        assert_eq!(
+            deserialized_opaque.redacted_value(None)["url"],
+            "blob://[REDACTED_URL]"
+        );
+    }
+
+    #[test]
+    fn deserialized_dialogs_are_validated_and_bounded_like_constructed_ones() {
+        // Untrusted JSON must not bypass the identifier, type, and bound
+        // checks that constructed dialogs pass through.
+        for (field, value) in [("id", "bad dialog id!"), ("dialog_type", "explode")] {
+            let mut payload = json!({
+                "id": "d-ok",
+                "dialog_type": "alert",
+                "message": "Message",
+                "default_prompt": "",
+                "url": "https://example.test/",
+                "target_id": "target-1"
+            });
+            payload[field] = json!(value);
+            assert!(
+                serde_json::from_value::<PendingDialog>(payload).is_err(),
+                "invalid {field} must be rejected on deserialization"
+            );
+        }
+
+        let oversized_target = "t".repeat(MAX_DIALOG_TEXT_BYTES + 1);
+        let dialog: PendingDialog = serde_json::from_value(json!({
+            "id": "d-ok",
+            "dialog_type": "alert",
+            "message": "Message",
+            "default_prompt": "",
+            "url": "https://example.test/",
+            "target_id": oversized_target
+        }))
+        .unwrap();
+        assert!(dialog.target_id.len() <= MAX_DIALOG_TEXT_BYTES);
     }
 
     #[test]

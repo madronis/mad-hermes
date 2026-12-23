@@ -103,8 +103,8 @@ impl Default for Viewport {
 pub struct DialogState {
     /// Whether an alert, confirmation, prompt, or before-unload dialog is open.
     pub open: bool,
-    /// CDP dialog kind when known.
-    #[serde(serialize_with = "serialize_capped_text")]
+    /// CDP dialog kind when known, redacted like the other text fields.
+    #[serde(serialize_with = "serialize_redacted_text")]
     pub kind: Option<String>,
     /// Redacted dialog message when known.
     #[serde(serialize_with = "serialize_redacted_text")]
@@ -143,7 +143,7 @@ impl DialogState {
     fn sanitized(self) -> Self {
         Self {
             open: self.open,
-            kind: self.kind.map(|kind| cap_session_text(&kind)),
+            kind: self.kind.map(|kind| redact_session_text(&kind)),
             message: self.message.map(|message| redact_session_text(&message)),
             default_prompt: self
                 .default_prompt
@@ -1099,8 +1099,11 @@ fn malformed_url_continuation_end(
 /// a host-like authority: both `@localhost` and `@localhost?code=...` rejoin
 /// the damaged URL so the userinfo, query, and fragment are stripped with it.
 /// Query and fragment continuations with content (`?code=abc`, `#frag`) also
-/// rejoin a bare authority, while bare `?` and `#` punctuation do not. Without
-/// the `@`, other tokens must look unambiguously host-like: a bracketed host
+/// rejoin a bare authority, while bare `?` and `#` punctuation do not. A
+/// leading `/` joins only when it carries query or fragment data
+/// (`/cb?code=abc`, `/p#frag`), so a whitespace-split path never leaks its
+/// query or fragment, while a bare path (`/tmp`) does not rejoin. Without the
+/// `@`, other tokens must look unambiguously host-like: a bracketed host
 /// literal, a dotted or `host:port` authority, or a single-label host carrying
 /// a path with query or fragment markers, or a query or fragment with content
 /// (`host?code=abc`, `host#frag`). A trailing prose question mark with nothing
@@ -1115,6 +1118,9 @@ fn looks_like_malformed_url_continuation(token: &str) -> bool {
     };
     if matches!(first, b'?' | b'#') {
         return body.len() > 1;
+    }
+    if first == b'/' {
+        return body.contains(['?', '#']);
     }
     if !(first.is_ascii_alphanumeric() || first == b'[') {
         return false;
@@ -1246,11 +1252,6 @@ fn redact_session_text(text: &str) -> String {
     truncate_utf8_bounded(&redacted, MAX_SESSION_TEXT_BYTES).to_owned()
 }
 
-/// Bound text to [`MAX_SESSION_TEXT_BYTES`] on a UTF-8 character boundary.
-fn cap_session_text(text: &str) -> String {
-    truncate_utf8_bounded(text, MAX_SESSION_TEXT_BYTES).to_owned()
-}
-
 /// Truncate to at most `maximum` bytes without splitting a UTF-8 character.
 fn truncate_utf8_bounded(text: &str, maximum: usize) -> &str {
     if text.len() <= maximum {
@@ -1281,17 +1282,6 @@ where
 {
     match value {
         Some(text) => serializer.serialize_some(&redact_session_text(text)),
-        None => serializer.serialize_none(),
-    }
-}
-
-#[allow(clippy::ref_option)]
-fn serialize_capped_text<S>(value: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match value {
-        Some(text) => serializer.serialize_some(&cap_session_text(text)),
         None => serializer.serialize_none(),
     }
 }
@@ -2707,5 +2697,70 @@ mod tests {
             strip_malformed_url_token("http://alice:s3cr3t@example.test:99999\\path?token=secret"),
             "http://example.test:99999\\path"
         );
+    }
+
+    #[test]
+    fn slash_leading_malformed_url_continuations_are_scrubbed() {
+        for raw in [
+            "Malformed https://example.com /path?token=one-time-secret#frag tail",
+            "Malformed https://alice:s3cr3t@example.com /path?token=one-time-secret#frag tail",
+            "Malformed https://example.com\n/path?token=one-time-secret#frag tail",
+            "Malformed https://alice:s3cr3t@example.com\r\n/path?token=one-time-secret#frag tail",
+        ] {
+            let stripped = strip_url_sensitive_parts(raw);
+            for secret in ["alice", "s3cr3t", "token=one-time-secret", "#frag"] {
+                assert!(!stripped.contains(secret), "{secret} leaked in {stripped}");
+            }
+            assert!(stripped.starts_with("Malformed "), "{stripped}");
+            assert!(stripped.ends_with(" tail"), "{stripped}");
+        }
+
+        // A path continuation without query or fragment data never rejoins.
+        assert_eq!(
+            strip_url_sensitive_parts("see https://example.com /tmp for details"),
+            "see https://example.com/ /tmp for details"
+        );
+
+        // Stored session text fields scrub the same split shapes.
+        let redacted = redact_session_text("kind https://example.com /path?token=one-time-secret");
+        assert!(!redacted.contains("token=one-time-secret"), "{redacted}");
+    }
+
+    #[test]
+    fn dialog_state_kind_is_redacted_like_message_and_default_prompt() {
+        let raw =
+            "kind password=hunter2secret https://alice:s3cr3t@example.test/cb?code=secret#frag";
+        let dialog: DialogState = serde_json::from_value(json!({
+            "open": true,
+            "kind": raw,
+            "message": raw,
+            "default_prompt": raw
+        }))
+        .unwrap();
+        for value in [
+            dialog.kind.as_deref(),
+            dialog.message.as_deref(),
+            dialog.default_prompt.as_deref(),
+        ] {
+            let value = value.unwrap();
+            for secret in ["alice", "s3cr3t", "hunter2secret", "code=secret", "#frag"] {
+                assert!(!value.contains(secret), "{secret} leaked in {value:?}");
+            }
+        }
+        assert_eq!(dialog.kind, dialog.message);
+        assert_eq!(dialog.message, dialog.default_prompt);
+
+        // Serialization re-redacts a hand-built value that was never sanitized.
+        let crafted = DialogState {
+            open: true,
+            kind: Some(raw.to_owned()),
+            message: None,
+            default_prompt: None,
+        };
+        let serialized = serde_json::to_value(&crafted).unwrap();
+        let rendered = serialized.to_string();
+        for secret in ["hunter2secret", "s3cr3t", "code=secret"] {
+            assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+        }
     }
 }
