@@ -12,6 +12,7 @@
 //! ([`Redactor::constant_time_eq`]) so signature comparisons do not leak timing
 //! information.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -82,6 +83,15 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Maximum response-body preview included in transport errors.
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
+/// Maximum UTF-8 byte length accepted in one generic webhook text payload.
+const MAX_WEBHOOK_TEXT_BYTES: usize = 64 * 1024;
+
+/// Maximum UTF-8 byte length accepted for one generic webhook channel identifier.
+const MAX_WEBHOOK_CHANNEL_ID_BYTES: usize = 1_024;
+
+/// Marker emitted when credential redaction replaces a secret span.
+const REDACTED_MARKER: &str = "[REDACTED]";
+
 /// Minimum length for individual URL path segments or query values to be added
 /// as standalone webhook redaction candidates (avoiding trivial tokens like `v1`).
 const MIN_WEBHOOK_SECRET_SEGMENT_LEN: usize = 4;
@@ -95,6 +105,13 @@ const TELEGRAM_MESSAGE_MAX_CHARS: usize = 4_096;
 
 /// Maximum number of rich Markdown chunks sent for one response.
 pub const TELEGRAM_MAX_RICH_CHUNKS: usize = 20;
+
+/// Maximum characters across all plain-text chunks sent for one Telegram reply.
+const TELEGRAM_MAX_PLAIN_CHARS: usize =
+    TELEGRAM_MAX_RICH_CHUNKS.saturating_mul(TELEGRAM_MESSAGE_MAX_CHARS);
+
+/// Suffix appended when a Telegram reply exceeds its bounded chunk budget.
+const TELEGRAM_TRUNCATION_NOTICE: &str = "\n\n[truncated]";
 
 /// Default minimum delay between Telegram streaming-draft updates.
 pub const DEFAULT_DRAFT_EDIT_INTERVAL_MS: u64 = 500;
@@ -1152,12 +1169,14 @@ impl TelegramAdapter {
         if text.is_empty() {
             return Ok(());
         }
+        let bounded = bound_telegram_plain_text(text);
         let mut streamer = PrefixStableStreamer::for_telegram();
         let mut chunks = Vec::new();
-        if let Some(chunk) = streamer.push_delta(text) {
+        if let Some(chunk) = streamer.push_delta(bounded.as_ref()) {
             chunks.push(chunk);
         }
         chunks.extend(streamer.flush());
+        cap_rich_chunks(&mut chunks);
         for chunk in chunks {
             self.send_message_plain(chat_id, &chunk, message_thread_id)
                 .await?;
@@ -1988,18 +2007,36 @@ fn draft_preview(markdown: &str, max_chars: usize) -> String {
     preview
 }
 
+/// Bound a plain Telegram reply to the same character budget used by rich
+/// chunking, truncating only a pathological over-limit prefix on a UTF-8
+/// boundary and appending the standard notice.
+fn bound_telegram_plain_text(text: &str) -> Cow<'_, str> {
+    if text.char_indices().nth(TELEGRAM_MAX_PLAIN_CHARS).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let notice_chars = markdown_char_count(TELEGRAM_TRUNCATION_NOTICE);
+    let keep = TELEGRAM_MAX_PLAIN_CHARS.saturating_sub(notice_chars);
+    let (head, _) = split_at_markdown_chars(text, keep);
+    let mut bounded =
+        String::with_capacity(head.len().saturating_add(TELEGRAM_TRUNCATION_NOTICE.len()));
+    bounded.push_str(head);
+    bounded.push_str(TELEGRAM_TRUNCATION_NOTICE);
+    Cow::Owned(bounded)
+}
+
 fn cap_rich_chunks(chunks: &mut Vec<String>) {
-    const NOTICE: &str = "\n\n[truncated]";
     if chunks.len() <= TELEGRAM_MAX_RICH_CHUNKS {
         return;
     }
     chunks.truncate(TELEGRAM_MAX_RICH_CHUNKS);
     if let Some(last) = chunks.last_mut() {
-        let keep = TELEGRAM_MESSAGE_MAX_CHARS.saturating_sub(markdown_char_count(NOTICE));
+        let keep = TELEGRAM_MESSAGE_MAX_CHARS
+            .saturating_sub(markdown_char_count(TELEGRAM_TRUNCATION_NOTICE));
         let (head, _) = split_at_markdown_chars(last, keep);
-        let mut final_chunk = String::with_capacity(head.len() + NOTICE.len());
+        let mut final_chunk =
+            String::with_capacity(head.len().saturating_add(TELEGRAM_TRUNCATION_NOTICE.len()));
         final_chunk.push_str(head);
-        final_chunk.push_str(NOTICE);
+        final_chunk.push_str(TELEGRAM_TRUNCATION_NOTICE);
         *last = final_chunk;
     }
 }
@@ -3275,7 +3312,7 @@ impl PlatformAdapter for WebhookAdapter {
     }
 
     async fn send(&self, msg: OutboundMessage) -> HermesResult<()> {
-        ensure_outbound(&msg, WEBHOOK_PLATFORM, usize::MAX)?;
+        ensure_webhook_outbound(&msg)?;
         ensure_no_media_for_media_unaware_adapter(&msg, WEBHOOK_PLATFORM)?;
         normalize_endpoint(&self.endpoint, self.allow_private)?;
         post_validated_json(&self.endpoint, self.allow_private, &msg, "webhook delivery").await
@@ -3487,6 +3524,25 @@ fn ensure_outbound(
     Ok(())
 }
 
+/// Validate a generic webhook message against explicit text and channel-id
+/// byte ceilings before any JSON serialization or network I/O.
+fn ensure_webhook_outbound(msg: &OutboundMessage) -> HermesResult<()> {
+    ensure_outbound(msg, WEBHOOK_PLATFORM, MAX_WEBHOOK_TEXT_BYTES)?;
+    if msg.text.len() > MAX_WEBHOOK_TEXT_BYTES {
+        return Err(HermesError::Validation(format!(
+            "outbound webhook text is {} bytes; the limit is {MAX_WEBHOOK_TEXT_BYTES}",
+            msg.text.len()
+        )));
+    }
+    if msg.channel_id.len() > MAX_WEBHOOK_CHANNEL_ID_BYTES {
+        return Err(HermesError::Validation(format!(
+            "outbound webhook channel id is {} bytes; the limit is {MAX_WEBHOOK_CHANNEL_ID_BYTES}",
+            msg.channel_id.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Reject outbound media for adapters that cannot deliver attachments.
 ///
 /// Any nonempty `msg.media` fails closed with a validation error before the
@@ -3660,17 +3716,80 @@ fn collect_webhook_candidates(url: &str) -> Vec<String> {
     sorted
 }
 
+/// Canonicalize only the hex digits of valid `%HH` escapes to lowercase,
+/// preserving byte offsets and leaving every non-escape character untouched.
+fn canonicalize_webhook_percent_escapes(text: &str) -> Cow<'_, str> {
+    if !text.contains('%') {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut canonical = bytes.to_vec();
+    let mut index = 0usize;
+    while let Some(byte) = bytes.get(index).copied() {
+        if byte == b'%'
+            && let (Some(high), Some(low)) =
+                (bytes.get(index + 1).copied(), bytes.get(index + 2).copied())
+            && hex_nibble(high).is_some()
+            && hex_nibble(low).is_some()
+        {
+            if let Some(slot) = canonical.get_mut(index + 1) {
+                *slot = high.to_ascii_lowercase();
+            }
+            if let Some(slot) = canonical.get_mut(index + 2) {
+                *slot = low.to_ascii_lowercase();
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&canonical).into_owned())
+}
+
+/// Find exact candidate spans while treating only the hex digits inside valid
+/// `%HH` escapes as ASCII-case-insensitive.
+fn find_candidate_spans(text: &str, candidate: &str) -> Vec<(usize, usize)> {
+    if candidate.is_empty() {
+        return Vec::new();
+    }
+    if !candidate.contains('%') {
+        return text
+            .match_indices(candidate)
+            .map(|(start, matched)| (start, start + matched.len()))
+            .collect();
+    }
+    let canonical_text = canonicalize_webhook_percent_escapes(text);
+    let canonical_candidate = canonicalize_webhook_percent_escapes(candidate);
+    canonical_text
+        .as_ref()
+        .match_indices(canonical_candidate.as_ref())
+        .map(|(start, matched)| (start, start + matched.len()))
+        .collect()
+}
+
 /// Replace all occurrences of `candidates` in `text` with `"[REDACTED]"` using a
 /// single non-overlapping pass over the original input so replacement markers are
-/// never re-scanned.
+/// never re-scanned. Only candidate spans wholly contained inside an existing
+/// marker are skipped, so a second pass cannot corrupt an earlier redaction while
+/// a credential that encloses or extends beyond a marker is still redacted.
 fn replace_candidates_single_pass(text: &str, candidates: &[String]) -> String {
+    let marker_spans: Vec<(usize, usize)> = text
+        .match_indices(REDACTED_MARKER)
+        .map(|(start, marker)| (start, start + marker.len()))
+        .collect();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for candidate in candidates {
         if candidate.is_empty() {
             continue;
         }
-        for (start, matched) in text.match_indices(candidate.as_str()) {
-            spans.push((start, start + matched.len()));
+        for (start, end) in find_candidate_spans(text, candidate) {
+            if marker_spans
+                .iter()
+                .any(|(marker_start, marker_end)| start >= *marker_start && end <= *marker_end)
+            {
+                continue;
+            }
+            spans.push((start, end));
         }
     }
     if spans.is_empty() {
@@ -3691,28 +3810,47 @@ fn replace_candidates_single_pass(text: &str, candidates: &[String]) -> String {
             idx += 1;
         }
         out.push_str(&text[cursor..start]);
-        out.push_str("[REDACTED]");
+        out.push_str(REDACTED_MARKER);
         cursor = end;
     }
     out.push_str(&text[cursor..]);
     out
 }
 
-/// Redact the complete webhook URL and any credential-bearing URL components in a
-/// single non-overlapping pass, then apply shape-based redaction and strip control
-/// characters.
+/// Maximum fixed-point redaction passes applied to one webhook text phase.
+const MAX_WEBHOOK_REDACTION_PASSES: usize = 8;
+
+/// Apply URL-candidate replacement and shape-based redaction in one pass.
+fn apply_webhook_redaction(text: &str, candidates: &[String]) -> String {
+    let replaced = replace_candidates_single_pass(text, candidates);
+    Redactor::redact_text(&replaced, None)
+}
+
+/// Repeat webhook redaction until reaching a fixed point, failing closed if a
+/// cyclic or deeper adversarial credential chain still triggers after the cap.
+fn redact_webhook_to_fixed_point(text: &str, candidates: &[String]) -> String {
+    let mut current = text.to_owned();
+    for _ in 0..MAX_WEBHOOK_REDACTION_PASSES {
+        let next = apply_webhook_redaction(&current, candidates);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    if apply_webhook_redaction(&current, candidates) != current {
+        return REDACTED_MARKER.to_owned();
+    }
+    current
+}
+
+/// Redact the complete webhook URL and any credential-bearing URL components,
+/// strip control and invisible formatting characters, then redact to a fixed
+/// point again so secrets split or chained across markers cannot survive.
 fn scrub_webhook_text(text: &str, url: &str) -> String {
     let candidates = collect_webhook_candidates(url);
-    let replaced = replace_candidates_single_pass(text, &candidates);
-    let redacted = Redactor::redact_text(&replaced, None);
-    redacted
-        .chars()
-        .filter_map(|ch| match ch {
-            '\r' | '\n' | '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
+    let redacted = redact_webhook_to_fixed_point(text, &candidates);
+    let cleaned = crate::telegram_media::sanitize_telegram_inline_text(&redacted, redacted.len());
+    redact_webhook_to_fixed_point(&cleaned, &candidates)
 }
 
 #[derive(Deserialize)]
@@ -4408,6 +4546,31 @@ mod tests {
     }
 
     #[test]
+    fn scrub_webhook_text_redacts_credentials_that_contain_marker_text() {
+        use super::scrub_webhook_text;
+
+        let url = "https://example.invalid/hooks/prefix%5BREDACTED%5Dsuffix";
+        let raw = "failed for prefix[REDACTED]suffix";
+        let scrubbed = scrub_webhook_text(raw, url);
+
+        assert!(!scrubbed.contains("prefix"), "{scrubbed}");
+        assert!(!scrubbed.contains("suffix"), "{scrubbed}");
+        assert!(!scrubbed.contains("prefix[REDACTED]suffix"), "{scrubbed}");
+        assert_eq!(scrubbed, "failed for [REDACTED]");
+
+        // A short candidate wholly inside an existing marker must not rewrite it.
+        let short_secret_url = "https://example.invalid/EDACT";
+        assert_eq!(
+            scrub_webhook_text(&scrubbed, short_secret_url),
+            "failed for [REDACTED]"
+        );
+
+        // Chained marker-forming credentials must converge to [REDACTED].
+        let chained_url = "https://example.invalid/SECRET/a%5BREDACTED%5Db/x%5BREDACTED%5Dy";
+        assert_eq!(scrub_webhook_text("xaSECRETby", chained_url), "[REDACTED]");
+    }
+
+    #[test]
     fn scrub_webhook_text_redacts_url_components_and_strips_controls() {
         use super::scrub_webhook_text;
 
@@ -4432,6 +4595,133 @@ mod tests {
         assert!(scrubbed.starts_with("api v1 "), "{scrubbed}");
         assert!(!scrubbed.chars().any(char::is_control), "{scrubbed:?}");
         assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn scrub_webhook_text_redacts_secrets_reconstructed_after_control_stripping() {
+        use super::scrub_webhook_text;
+
+        let url = "https://example.invalid/hooks/synthetic-secret-value?access_token=synthetic-query-value";
+        let raw = "delivery failed: synthetic-\0secret-value synthetic-query-\u{200B}value";
+        let scrubbed = scrub_webhook_text(raw, url);
+
+        assert!(!scrubbed.contains("synthetic-secret-value"), "{scrubbed}");
+        assert!(!scrubbed.contains("synthetic-query-value"), "{scrubbed}");
+        assert!(!scrubbed.chars().any(char::is_control), "{scrubbed:?}");
+        assert!(!scrubbed.contains('\u{200B}'), "{scrubbed:?}");
+        assert!(scrubbed.starts_with("delivery failed: "), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
+    }
+
+    #[test]
+    fn scrub_webhook_text_redacts_mixed_case_percent_escapes_without_case_folding_text() {
+        use super::scrub_webhook_text;
+
+        let url = "https://example.invalid/hooks/synthetic%2Fsecret%3Avalue?access_token=synthetic%2Fquery%3Avalue";
+        let raw = "delivery failed: synthetic%2fsecret%3Avalue synthetic%2Fquery%3avalue";
+        let scrubbed = scrub_webhook_text(raw, url);
+
+        assert!(
+            !scrubbed.contains("synthetic%2fsecret%3Avalue"),
+            "{scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains("synthetic%2Fquery%3avalue"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.starts_with("delivery failed: "), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
+
+        let case_mismatch = "SYNTHETIC%2fsecret%3Avalue";
+        assert_eq!(scrub_webhook_text(case_mismatch, url), case_mismatch);
+    }
+
+    #[tokio::test]
+    async fn webhook_send_bounds_text_and_channel_id_before_serialization() {
+        use super::{
+            MAX_WEBHOOK_CHANNEL_ID_BYTES, MAX_WEBHOOK_TEXT_BYTES, OutboundMessage, PlatformAdapter,
+            WebhookAdapter,
+        };
+
+        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/hook",
+            post(move |Json(payload): Json<Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(payload);
+                    Json(json!({ "ok": true }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let adapter =
+            WebhookAdapter::with_private_access(format!("http://{addr}/hook"), "pairing-key", true)
+                .unwrap();
+
+        adapter
+            .send(OutboundMessage::new(
+                "webhook",
+                "channel-1",
+                "hello webhook",
+            ))
+            .await
+            .unwrap();
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["platform"], "webhook");
+            assert_eq!(calls[0]["channel_id"], "channel-1");
+            assert_eq!(calls[0]["text"], "hello webhook");
+        }
+
+        let oversized_text = "x".repeat(MAX_WEBHOOK_TEXT_BYTES + 1);
+        let error = adapter
+            .send(OutboundMessage::new("webhook", "channel-1", oversized_text))
+            .await
+            .unwrap_err();
+        let rendered = error.to_string();
+        assert!(matches!(error, HermesError::Validation(_)));
+        assert!(rendered.contains("webhook"), "{rendered}");
+
+        let oversized_utf8_text = "é".repeat(MAX_WEBHOOK_TEXT_BYTES / 2 + 1);
+        let error = adapter
+            .send(OutboundMessage::new(
+                "webhook",
+                "channel-1",
+                oversized_utf8_text,
+            ))
+            .await
+            .unwrap_err();
+        let rendered = error.to_string();
+        assert!(matches!(error, HermesError::Validation(_)));
+        assert!(rendered.contains("text is"), "{rendered}");
+
+        let oversized_channel_id = "c".repeat(MAX_WEBHOOK_CHANNEL_ID_BYTES + 1);
+        let error = adapter
+            .send(OutboundMessage::new(
+                "webhook",
+                oversized_channel_id,
+                "hello",
+            ))
+            .await
+            .unwrap_err();
+        let rendered = error.to_string();
+        assert!(matches!(error, HermesError::Validation(_)));
+        assert!(rendered.contains("channel id"), "{rendered}");
+
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "rejected webhook messages must not be serialized or sent"
+        );
+
+        server.abort();
     }
 
     #[tokio::test]
@@ -5270,6 +5560,68 @@ mod tests {
                 .is_err()
         );
         assert!(state.calls.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_chunked_in_thread_bounds_oversized_plain_replies() {
+        use super::{
+            TELEGRAM_MAX_PLAIN_CHARS, TELEGRAM_MAX_RICH_CHUNKS, TELEGRAM_MESSAGE_MAX_CHARS,
+            TELEGRAM_TRUNCATION_NOTICE, TelegramAdapter,
+        };
+
+        let state = RichApiState::default();
+        let app = Router::new()
+            .route("/bot{token}/{method}", post(rich_api_request))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let adapter = TelegramAdapter::with_loopback_api_base(
+            "123456:plain_Chunks-9",
+            format!("http://{addr}"),
+            "pairing-key",
+        )
+        .unwrap();
+
+        let oversized = "é".repeat(TELEGRAM_MAX_PLAIN_CHARS.saturating_add(1));
+        adapter
+            .send_chunked_in_thread("42", &oversized, Some(77))
+            .await
+            .unwrap();
+        {
+            let calls = state.calls.lock().unwrap();
+            assert_eq!(calls.len(), TELEGRAM_MAX_RICH_CHUNKS);
+            assert!(calls.iter().all(|(method, payload)| {
+                method == "sendMessage"
+                    && payload["message_thread_id"] == 77
+                    && payload.get("parse_mode").is_none()
+                    && payload["text"]
+                        .as_str()
+                        .is_some_and(|text| text.chars().count() <= TELEGRAM_MESSAGE_MAX_CHARS)
+            }));
+            assert!(
+                calls.last().unwrap().1["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(TELEGRAM_TRUNCATION_NOTICE)
+            );
+        }
+
+        state.calls.lock().unwrap().clear();
+        adapter
+            .send_chunked_in_thread("42", "plain reply", Some(77))
+            .await
+            .unwrap();
+        {
+            let calls = state.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].1["text"], "plain reply");
+            assert!(calls[0].1.get("parse_mode").is_none());
+        }
+
         server.abort();
     }
 
