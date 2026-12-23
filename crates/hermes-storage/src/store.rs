@@ -10,6 +10,7 @@
 //! Exact readers and write barriers stay on the writer connection, so work a
 //! request starts but does not await still observes every committed token.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -200,20 +201,34 @@ pub enum DetachedStoreOutcome {
     DigestConflict,
 }
 
-/// Row disposition of a watermark-fenced in-place compaction
-/// ([`StateStore::replace_messages_in_place_compressed`]).
+/// Row disposition of an in-place compaction
+/// ([`StateStore::replace_messages_in_place_compressed`] and its named-coverage
+/// form).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InPlaceCompactionOutcome {
-    /// Covered rows below or at the watermark that no retained message claimed,
-    /// archived out of the live transcript as summarized history.
+    /// Covered rows that no retained message claimed, archived out of the
+    /// live transcript as summarized history.
     pub archived_rows: usize,
-    /// Covered rows below or at the watermark a retained message claimed; each
-    /// stays live, rewritten in place to stand for its carried copy.
+    /// Covered rows a retained message claimed; each stays live, rewritten in
+    /// place to stand for its carried copy.
     pub claimed_rows: usize,
-    /// Rows appended after the watermark, kept untouched as live concurrent tail.
+    /// Rows outside the coverage - appended after the watermark, or never
+    /// named - kept as the live concurrent tail of the final transcript.
     pub concurrent_tail_rows: usize,
     /// Summary and unclaimed retained messages inserted as fresh rows.
     pub inserted_rows: usize,
+}
+
+/// Disposition of one [`StateStore::append_message_once`] write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendOnceOutcome {
+    /// SQLite row ID holding the message: the row just inserted, or the row
+    /// the session already held under the message's durable uid.
+    pub row_id: i64,
+    /// Whether a new row was written. `false` means the session already held
+    /// a row under the message's durable uid and that row was rewritten in
+    /// place with the live body instead.
+    pub inserted: bool,
 }
 
 /// Internal conversion error attached to `rusqlite` column failures.
@@ -2314,6 +2329,63 @@ impl StateStore {
         Ok(row_id)
     }
 
+    /// Append `msg` to `session_id`'s transcript once per durable identity,
+    /// settling a write whose first attempt raised.
+    ///
+    /// The early save of a turn's input can commit without its
+    /// acknowledgement, and a rolled-back compaction can restore an in-memory
+    /// list whose rows the store already holds. A plain retry would insert a
+    /// second copy: by then the live message may no longer byte-match the
+    /// stored row, so content cannot stop the resave. Identity can. A message
+    /// carrying a non-empty `message_uid` is written once per session: when
+    /// the session already holds a row under that uid, the newest such row is
+    /// adopted by address and rewritten in place with the live body, keeping
+    /// its row ID and transcript position, and only a confirmed absence
+    /// inserts. An adoption rewrites a row the session already counted, so the
+    /// message count and recency stay untouched. A message without a uid has
+    /// no identity to stop anything and always inserts, and a row under the
+    /// same uid in another session never stops this write, so a flush to
+    /// another session still stores its copy. The lookup and the write share
+    /// one `IMMEDIATE` transaction, and a failed lookup writes nothing: while
+    /// the outcome of the first attempt is unknown, nothing is written over
+    /// the stored row.
+    pub fn append_message_once(
+        &self,
+        session_id: &SessionId,
+        msg: &Message,
+    ) -> HermesResult<AppendOnceOutcome> {
+        validate_message_for_storage(msg)?;
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        if let Some(uid) = msg.uid.as_deref().filter(|uid| !uid.is_empty())
+            && let Some((row_id, seq)) = transaction
+                .query_row(
+                    "SELECT id, seq FROM messages \
+                     WHERE session_id = ?1 AND message_uid = ?2 \
+                     ORDER BY id DESC LIMIT 1",
+                    params![session_id.as_str(), uid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .storage()?
+        {
+            rewrite_message_row(&transaction, row_id, msg, seq)?;
+            transaction.commit().storage()?;
+            return Ok(AppendOnceOutcome {
+                row_id,
+                inserted: false,
+            });
+        }
+        let row_id = insert_message_in_tx(&transaction, session_id, msg)?;
+        transaction.commit().storage()?;
+        Ok(AppendOnceOutcome {
+            row_id,
+            inserted: true,
+        })
+    }
+
     /// Atomically import one complete session and its transcript.
     ///
     /// Inside a single `IMMEDIATE` transaction this checks whether `meta.id`
@@ -2701,6 +2773,65 @@ impl StateStore {
         lock_holder: &str,
         summary_note: &str,
     ) -> HermesResult<InPlaceCompactionOutcome> {
+        self.replace_messages_in_place_inner(
+            session_id,
+            summary,
+            retained,
+            &InPlaceCoverage::Through(watermark),
+            lock_holder,
+            summary_note,
+        )
+    }
+
+    /// Like [`StateStore::replace_messages_in_place_compressed`], with the
+    /// coverage named by row identity instead of bounded by a watermark.
+    ///
+    /// The watermark form asserts the pass read every live row up to the
+    /// bound, but a turn's history load cannot assert that: a delivery
+    /// mirrored between the load and the early save of the input gets a row
+    /// below the saved input, and treating everything up to the input as read
+    /// archives a row no request ever saw. This form archives exactly the
+    /// named rows and re-appends every other live row after the compacted
+    /// transcript, so a row the pass never read keeps its place in the live
+    /// chat whether it sits before, between, or after the named ones. Claims
+    /// still resolve only against the named rows, so a retained carry can
+    /// never claim a row outside the coverage. A named row that is not live
+    /// is simply not covered, and empty coverage is rejected before any
+    /// change. The lease, audit, and transaction rules are the watermark
+    /// form's.
+    pub fn replace_messages_in_place_compressed_covering(
+        &self,
+        session_id: &SessionId,
+        summary: &[Message],
+        retained: &[Message],
+        covered_rows: &[i64],
+        lock_holder: &str,
+        summary_note: &str,
+    ) -> HermesResult<InPlaceCompactionOutcome> {
+        if covered_rows.is_empty() {
+            return Err(HermesError::Validation(
+                "in-place compaction coverage must name at least one row".to_owned(),
+            ));
+        }
+        self.replace_messages_in_place_inner(
+            session_id,
+            summary,
+            retained,
+            &InPlaceCoverage::Rows(covered_rows.iter().copied().collect()),
+            lock_holder,
+            summary_note,
+        )
+    }
+
+    fn replace_messages_in_place_inner(
+        &self,
+        session_id: &SessionId,
+        summary: &[Message],
+        retained: &[Message],
+        coverage: &InPlaceCoverage,
+        lock_holder: &str,
+        summary_note: &str,
+    ) -> HermesResult<InPlaceCompactionOutcome> {
         validate_messages_for_storage(summary)?;
         validate_messages_for_storage(retained)?;
         let mut connection = self.lock()?;
@@ -2722,15 +2853,19 @@ impl StateStore {
         let transcript = load_compaction_rows(&transaction, session_id)?;
         let before_count = transcript.len();
         // The concurrent tail is never claimable coverage, whatever it holds.
-        let tail: Vec<i64> = transcript
-            .iter()
-            .filter(|row| row.id > watermark)
-            .map(|row| row.id)
-            .collect();
-        let covered: Vec<CompactionRow> = transcript
-            .into_iter()
-            .filter(|row| row.id <= watermark)
-            .collect();
+        let mut covered: Vec<CompactionRow> = Vec::new();
+        let mut tail: Vec<i64> = Vec::new();
+        for row in transcript {
+            let is_covered = match coverage {
+                InPlaceCoverage::Through(bound) => row.id <= *bound,
+                InPlaceCoverage::Rows(named) => named.contains(&row.id),
+            };
+            if is_covered {
+                covered.push(row);
+            } else {
+                tail.push(row.id);
+            }
+        }
         let claims = resolve_retained_claims(&covered, retained);
         let claimed: Vec<i64> = claims.iter().copied().flatten().collect();
 
@@ -5041,6 +5176,21 @@ fn insert_message_at_seq(
         )
         .storage()?;
     Ok(())
+}
+
+/// The live rows one in-place compaction pass claims as its coverage.
+///
+/// The watermark form bounds coverage by a row id; the named form carries the
+/// row identities a pass actually read, so a row that landed between the
+/// history load and the early save of the input stays outside the archive.
+enum InPlaceCoverage {
+    /// Every live row with id at or below the bound; every later row is a
+    /// concurrent append the pass never read and must keep.
+    Through(i64),
+    /// Exactly the named rows. Rows the pass never read survive as concurrent
+    /// tail wherever they sit, and named rows that are not live are not
+    /// covered.
+    Rows(BTreeSet<i64>),
 }
 
 /// One live transcript row as an in-place compaction sees it.
@@ -7795,6 +7945,252 @@ mod tests {
             Err(HermesError::Validation(_))
         ));
         assert_eq!(live_bodies(&store, &session_id).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn append_once_settles_a_resave_on_the_row_the_session_already_holds() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("append-once-settles".to_owned());
+        store.create_session(&session("append-once-settles", None))?;
+        let mut input = Message::user("please continue");
+        input.uid = Some("uid-input".to_owned());
+        let first = store.append_message_once(&session_id, &input)?;
+        assert!(first.inserted);
+        // A later turn joined the transcript before the failed save was retried.
+        store.append_message(
+            &session_id,
+            &Message::assistant("later turn", None, Vec::new()),
+        )?;
+        // The retry carries injected context by now, so its body no longer
+        // matches the stored row: only identity can stop the second insert.
+        let mut retry = input.clone();
+        retry.content.push_str(" with injected context");
+        let settled = store.append_message_once(&session_id, &retry)?;
+        assert!(!settled.inserted);
+        assert_eq!(settled.row_id, first.row_id);
+        let stored = store.load_messages(&session_id)?;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].content, retry.content);
+        assert_eq!(stored[0].uid.as_deref(), Some("uid-input"));
+        assert_eq!(stored[0].created_at, retry.created_at);
+        assert_eq!(stored[1].content, "later turn");
+        // The adoption rewrote a row the session already counted: no second
+        // row, and the adopted copy keeps its transcript position.
+        assert_eq!(
+            store
+                .get_session(&session_id)?
+                .map_or(0, |meta| meta.message_count),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn append_once_adoption_keeps_full_text_search_in_step() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("append-once-fts".to_owned());
+        store.create_session(&session("append-once-fts", None))?;
+        let mut input = Message::user("zebrau original body");
+        input.uid = Some("uid-fts".to_owned());
+        assert!(store.append_message_once(&session_id, &input)?.inserted);
+        let mut retry = input.clone();
+        retry.content = "quokka rewritten body".to_owned();
+        assert!(!store.append_message_once(&session_id, &retry)?.inserted);
+        // The adopted row's FTS entry follows the rewrite: the new tokens
+        // match and the old ones stop matching.
+        let rewritten: Vec<SessionId> = store
+            .search_sessions("quokka", 10)?
+            .into_iter()
+            .map(|hit| hit.session_id)
+            .collect();
+        assert_eq!(rewritten, vec![session_id]);
+        assert_eq!(store.search_sessions("zebrau", 10)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn append_once_writes_the_same_uid_in_another_session_and_writes_uid_less_copies()
+    -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let first_id = SessionId("append-once-first".to_owned());
+        let second_id = SessionId("append-once-second".to_owned());
+        store.create_session(&session("append-once-first", None))?;
+        store.create_session(&session("append-once-second", None))?;
+        let mut input = Message::user("shared identity");
+        input.uid = Some("uid-shared".to_owned());
+        assert!(store.append_message_once(&first_id, &input)?.inserted);
+        // Identity stops the resave only in the session that holds the row: a
+        // flush to another session still writes its copy.
+        assert!(store.append_message_once(&second_id, &input)?.inserted);
+        // Two identical prompts without a uid stay two rows.
+        let anonymous = Message::user("same text");
+        assert!(store.append_message_once(&first_id, &anonymous)?.inserted);
+        assert!(store.append_message_once(&first_id, &anonymous)?.inserted);
+        assert_eq!(store.load_messages(&first_id)?.len(), 3);
+        assert_eq!(store.load_messages(&second_id)?.len(), 1);
+        // A missing session is still not found through the settling path.
+        let missing = SessionId("append-once-missing".to_owned());
+        assert!(matches!(
+            store.append_message_once(&missing, &input),
+            Err(HermesError::NotFound(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_covering_keeps_an_unread_delivery_between_read_rows() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-covered-ids".to_owned());
+        store.create_session(&session("in-place-covered-ids", None))?;
+        // The turn's history load read exactly these rows.
+        let mut read_ask = Message::user("history ask");
+        read_ask.uid = Some("uid-read-ask".to_owned());
+        let mut read_reply = Message::assistant("history reply", None, Vec::new());
+        read_reply.uid = Some("uid-read-reply".to_owned());
+        let read_ask_row = store.append_message_once(&session_id, &read_ask)?.row_id;
+        let read_reply_row = store.append_message_once(&session_id, &read_reply)?.row_id;
+        // A mirrored delivery lands between the history load and the early
+        // save of the input: no request of this turn ever read it.
+        let delivery_row =
+            store.append_message(&session_id, &Message::user("mirrored delivery"))?;
+        // The turn saves its input early under a durable identity.
+        let mut input = Message::user("live ask");
+        input.uid = Some("uid-input".to_owned());
+        let input_row = store.append_message_once(&session_id, &input)?.row_id;
+
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let retained = vec![input.clone()];
+        let holder = "in-place-attempt";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        let outcome = store.replace_messages_in_place_compressed_covering(
+            &session_id,
+            &summary,
+            &retained,
+            &[read_ask_row, read_reply_row, input_row],
+            holder,
+            "in-place summary",
+        )?;
+        // Exactly the named rows are coverage: the read rows the retained
+        // tail does not carry are archived, and the input carry claims the
+        // saved input row by identity.
+        assert_eq!(outcome.claimed_rows, 1);
+        assert_eq!(outcome.archived_rows, 2);
+        // The unread delivery was never named, so it survives as concurrent
+        // tail, repositioned after the compacted transcript.
+        assert_eq!(outcome.concurrent_tail_rows, 1);
+        assert_eq!(
+            live_bodies(&store, &session_id),
+            vec![
+                ("assistant".to_owned(), "summary".to_owned()),
+                ("user".to_owned(), "live ask".to_owned()),
+                ("user".to_owned(), "mirrored delivery".to_owned()),
+            ]
+        );
+        // The delivery row itself is untouched, not cloned or replaced.
+        let connection = store.lock()?;
+        let kept: (i64, String) = connection
+            .query_row(
+                "SELECT id, content FROM messages WHERE id = ?1",
+                params![delivery_row],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .storage()?;
+        drop(connection);
+        assert_eq!(kept, (delivery_row, "mirrored delivery".to_owned()));
+        // The retained carry kept the input's durable identity on its row.
+        let stored = store.load_messages(&session_id)?;
+        assert_eq!(stored[1].uid.as_deref(), Some("uid-input"));
+        assert_eq!(store.list_compressions(&session_id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_covering_ignores_rows_it_cannot_name_and_rejects_empty_coverage() -> HermesResult<()>
+    {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-covered-foreign".to_owned());
+        let other_id = SessionId("in-place-covered-other".to_owned());
+        store.create_session(&session("in-place-covered-foreign", None))?;
+        store.create_session(&session("in-place-covered-other", None))?;
+        let mut read_ask = Message::user("history ask");
+        read_ask.uid = Some("uid-foreign-ask".to_owned());
+        let read_ask_row = store.append_message_once(&session_id, &read_ask)?.row_id;
+        let mut input = Message::user("live ask");
+        input.uid = Some("uid-foreign-input".to_owned());
+        let input_row = store.append_message_once(&session_id, &input)?.row_id;
+        // Another session's row id names a live row this transcript never held.
+        let other_row = store.append_message(&other_id, &Message::user("other session row"))?;
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let holder = "in-place-attempt";
+
+        // Empty coverage is rejected before any change, without a lease.
+        assert!(matches!(
+            store.replace_messages_in_place_compressed_covering(
+                &session_id,
+                &summary,
+                &[input.clone()],
+                &[],
+                holder,
+                "refused"
+            ),
+            Err(HermesError::Validation(_))
+        ));
+
+        // A named row that is not this session's is simply not covered.
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        let outcome = store.replace_messages_in_place_compressed_covering(
+            &session_id,
+            &summary,
+            &[input.clone()],
+            &[read_ask_row, input_row, other_row],
+            holder,
+            "in-place summary",
+        )?;
+        assert_eq!(outcome.claimed_rows, 1);
+        assert_eq!(outcome.archived_rows, 1);
+        assert_eq!(outcome.concurrent_tail_rows, 0);
+        assert_eq!(
+            live_bodies(&store, &session_id),
+            vec![
+                ("assistant".to_owned(), "summary".to_owned()),
+                ("user".to_owned(), "live ask".to_owned()),
+            ]
+        );
+        // The other session's transcript is untouched by the commit.
+        assert_eq!(
+            live_bodies(&store, &other_id),
+            vec![("user".to_owned(), "other session row".to_owned())]
+        );
+        assert_eq!(store.list_compressions(&session_id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_covering_requires_the_live_lease_holder() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-covered-lease".to_owned());
+        store.create_session(&session("in-place-covered-lease", None))?;
+        let mut input = Message::user("live ask");
+        input.uid = Some("uid-covered-lease".to_owned());
+        let input_row = store.append_message_once(&session_id, &input)?.row_id;
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+
+        // Without a lease the named-coverage commit refuses without touching
+        // the transcript or recording an audit row.
+        assert!(matches!(
+            store.replace_messages_in_place_compressed_covering(
+                &session_id,
+                &summary,
+                &[input.clone()],
+                &[input_row],
+                "in-place-attempt",
+                "refused"
+            ),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(live_bodies(&store, &session_id).len(), 1);
+        assert_eq!(store.list_compressions(&session_id)?.len(), 0);
         Ok(())
     }
 
