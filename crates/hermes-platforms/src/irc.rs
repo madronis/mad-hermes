@@ -80,6 +80,9 @@ pub const IRC_MAX_CHANNEL_BYTES: usize = 64;
 /// Maximum outbound text length accepted for one message, in bytes.
 const MAX_OUTBOUND_BYTES: usize = 256 * 1024;
 
+/// Maximum number of `PRIVMSG` frames produced from one outbound message.
+const IRC_MAX_OUTBOUND_CHUNKS: usize = 32;
+
 /// Maximum credential or webhook-secret length, in characters.
 const MAX_SECRET_CHARS: usize = 1_024;
 
@@ -803,8 +806,9 @@ fn inbound_message_from_irc(message: &IrcMessage, own_nick: &str) -> Option<Inbo
 /// `PRIVMSG <target> :`; no line contains CR, LF, or NUL.
 ///
 /// # Errors
-/// Returns a validation error for a malformed target or for text containing
-/// CR, NUL, or control characters other than the line-separating LF.
+/// Returns a validation error for a malformed target, for text containing
+/// CR, NUL, or control characters other than the line-separating LF, or when
+/// the text would produce more than the bounded number of frames.
 pub fn format_privmsg(target: &str, text: &str) -> HermesResult<Vec<String>> {
     let target = validate_irc_target(target)?;
     if text.len() > MAX_OUTBOUND_BYTES {
@@ -853,6 +857,11 @@ pub fn format_privmsg(target: &str, text: &str) -> HermesResult<Vec<String>> {
                     return Err(HermesError::Validation(
                         "IRC formatted line exceeds the protocol limit".to_owned(),
                     ));
+                }
+                if lines.len() >= IRC_MAX_OUTBOUND_CHUNKS {
+                    return Err(HermesError::Validation(format!(
+                        "IRC outbound message exceeds {IRC_MAX_OUTBOUND_CHUNKS} chunks"
+                    )));
                 }
                 lines.push(line);
             }
@@ -2198,6 +2207,41 @@ mod tests {
             format_privmsg(target, "\n\n").unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    #[tokio::test]
+    async fn formatter_bounds_newline_amplification_without_network_io() {
+        let target = "#operations";
+        let at_limit = "a\n".repeat(IRC_MAX_OUTBOUND_CHUNKS);
+        assert!(at_limit.len() <= MAX_OUTBOUND_BYTES);
+        let lines = format_privmsg(target, &at_limit).unwrap();
+        assert_eq!(lines.len(), IRC_MAX_OUTBOUND_CHUNKS);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.as_str() == "PRIVMSG #operations :a"),
+            "{lines:?}"
+        );
+
+        let server = MockServer::spawn(StatusCode::OK).await;
+        let adapter = loopback_adapter(&server);
+        adapter.send_message(target, &at_limit).await.unwrap();
+        let calls = server.captured();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].body["lines"].as_array().unwrap().len(),
+            IRC_MAX_OUTBOUND_CHUNKS
+        );
+
+        for line_count in [IRC_MAX_OUTBOUND_CHUNKS + 1, 1_000] {
+            let text = "a\n".repeat(line_count);
+            assert!(text.len() <= MAX_OUTBOUND_BYTES);
+            let error = adapter.send_message(target, &text).await.unwrap_err();
+            assert!(matches!(error, HermesError::Validation(_)), "{error}");
+            assert!(error.to_string().contains("chunks"), "{error}");
+        }
+        // Both over-limit sends failed before issuing any further request.
+        assert_eq!(server.captured().len(), 1);
     }
 
     #[test]

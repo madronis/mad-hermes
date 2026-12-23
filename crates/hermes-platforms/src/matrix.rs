@@ -687,6 +687,12 @@ pub const MATRIX_MAX_BACKFILL_PAGES: usize = 4;
 /// Maximum events inspected while recovering one limited timeline.
 pub const MATRIX_MAX_BACKFILL_EVENTS: usize = 200;
 
+/// Maximum backfill page requests issued across one sync recovery.
+const MATRIX_MAX_BACKFILL_PAGES_PER_SYNC: usize = 32;
+
+/// Maximum events inspected across one sync recovery.
+const MATRIX_MAX_BACKFILL_EVENTS_PER_SYNC: usize = MATRIX_MAX_SYNC_EVENTS;
+
 /// Maximum inbound Matrix message body length in bytes.
 pub const MATRIX_MAX_INBOUND_TEXT_BYTES: usize = 64 * 1024;
 
@@ -1181,6 +1187,10 @@ impl MatrixNativeLoop {
 
     /// Recover omitted events for every limited room before dispatching.
     ///
+    /// Every limited room shares one sync-wide backfill page and event budget,
+    /// so a sync response with many gaps cannot multiply the per-room limits.
+    /// Budget exhaustion fails closed before the cursor can advance.
+    ///
     /// Returns `Ok(false)` when the shutdown channel is set or its sender is
     /// dropped before or during recovery, so the caller stops without
     /// advancing the cursor.
@@ -1194,6 +1204,7 @@ impl MatrixNativeLoop {
         batch: &mut MatrixSyncBatch,
     ) -> HermesResult<bool> {
         let mut recovered = Vec::new();
+        let mut budget = MatrixBackfillBudget::new();
         for gap in &batch.gaps {
             if *shutdown.borrow() {
                 return Ok(false);
@@ -1209,10 +1220,10 @@ impl MatrixNativeLoop {
                     base,
                     client,
                     auth_header,
-                    &gap.room_id,
-                    prev_batch,
+                    (&gap.room_id, prev_batch),
                     since,
                     shutdown,
+                    &mut budget,
                 )
                 .await?
             else {
@@ -1223,6 +1234,17 @@ impl MatrixNativeLoop {
                     "matrix limited timeline backfill reached its bounded recovery limit"
                 );
             }
+            batch
+                .events
+                .len()
+                .checked_add(recovered.len())
+                .and_then(|total| total.checked_add(backfill.events.len()))
+                .filter(|total| *total <= MATRIX_MAX_SYNC_EVENTS)
+                .ok_or_else(|| {
+                    HermesError::Validation(format!(
+                        "matrix limited timeline recovery exceeds {MATRIX_MAX_SYNC_EVENTS} events per sync"
+                    ))
+                })?;
             recovered.extend(backfill.events);
         }
         recovered.append(&mut batch.events);
@@ -1232,6 +1254,9 @@ impl MatrixNativeLoop {
 
     /// Fetch a bounded backwards history window until a seen event overlaps.
     ///
+    /// Every page request and inspected event is charged against the shared
+    /// sync-wide `budget`, so one sync cannot exceed its aggregate allowance.
+    ///
     /// Returns `Ok(None)` when the shutdown channel is set or its sender is
     /// dropped before or during any page request, cancelling an in-flight
     /// backfill immediately.
@@ -1240,10 +1265,10 @@ impl MatrixNativeLoop {
         base: &str,
         client: &reqwest::Client,
         auth_header: &HeaderValue,
-        room_id: &str,
-        prev_batch: &str,
+        (room_id, prev_batch): (&str, &str),
         since: &str,
         shutdown: &mut watch::Receiver<bool>,
+        budget: &mut MatrixBackfillBudget,
     ) -> HermesResult<Option<MatrixBackfill>> {
         let mut token = validate_matrix_next_batch(prev_batch)?.to_owned();
         let mut events = Vec::new();
@@ -1257,6 +1282,7 @@ impl MatrixNativeLoop {
                 return Ok(None);
             }
             let payload = loop {
+                budget.charge_page()?;
                 let result = tokio::select! {
                     biased;
                     changed = shutdown.changed() => {
@@ -1308,6 +1334,7 @@ impl MatrixNativeLoop {
                 break;
             }
             for event in chunk {
+                budget.charge_events(1)?;
                 inspected = inspected.saturating_add(1);
                 if inspected > MATRIX_MAX_BACKFILL_EVENTS {
                     break;
@@ -1421,6 +1448,68 @@ impl MatrixNativeLoop {
                 *guard = next_batch;
             }
         }
+    }
+}
+
+/// Sync-wide resource budget shared by every limited-timeline recovery.
+///
+/// A single sync response can report many limited rooms, so per-room limits
+/// alone would multiply into unbounded backfill traffic. This budget bounds
+/// the aggregate page requests and inspected events for one sync response.
+struct MatrixBackfillBudget {
+    pages_used: usize,
+    events_inspected: usize,
+}
+
+impl MatrixBackfillBudget {
+    /// Start a fresh budget for one sync response.
+    fn new() -> Self {
+        Self {
+            pages_used: 0,
+            events_inspected: 0,
+        }
+    }
+
+    /// Charge one backfill HTTP request, including adaptive-capacity retries.
+    fn charge_page(&mut self) -> HermesResult<()> {
+        let pages_used = self
+            .pages_used
+            .checked_add(1)
+            .ok_or_else(Self::page_budget_error)?;
+        self.pages_used = pages_used;
+        if pages_used > MATRIX_MAX_BACKFILL_PAGES_PER_SYNC {
+            return Err(Self::page_budget_error());
+        }
+        Ok(())
+    }
+
+    /// Charge inspected events against the sync-wide event budget.
+    fn charge_events(&mut self, count: usize) -> HermesResult<()> {
+        let events_inspected = self
+            .events_inspected
+            .checked_add(count)
+            .ok_or_else(Self::event_budget_error)?;
+        self.events_inspected = events_inspected;
+        if events_inspected > MATRIX_MAX_BACKFILL_EVENTS_PER_SYNC {
+            return Err(Self::event_budget_error());
+        }
+        Ok(())
+    }
+
+    /// Bounded error for page-budget exhaustion.
+    fn page_budget_error() -> HermesError {
+        HermesError::Validation(
+            "matrix limited timeline recovery exceeded its sync-wide backfill page budget"
+                .to_owned(),
+        )
+    }
+
+    /// Bounded error for event-budget exhaustion.
+    fn event_budget_error() -> HermesError {
+        HermesError::Validation(
+            "matrix limited timeline recovery exceeded its sync-wide backfill event budget"
+                .to_owned(),
+        )
     }
 }
 
@@ -1795,11 +1884,12 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
+    use axum::Json;
     use axum::Router;
     use axum::body::Bytes;
     use axum::extract::Path;
     use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::put;
+    use axum::routing::{get, put};
     use serde_json::Value;
     use tokio::net::TcpListener;
 
@@ -1875,6 +1965,112 @@ mod tests {
     /// Adapter wired to the loopback mock server.
     fn loopback_adapter(address: &SocketAddr) -> MatrixAdapter {
         MatrixAdapter::new(loopback_config(address)).expect("loopback matrix adapter is valid")
+    }
+
+    /// Spawn a loopback Axum server that answers every Matrix `/messages`
+    /// request with `events_per_page` synthetic events and an advancing token.
+    async fn spawn_backfill_mock(events_per_page: usize) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_handler = captured.clone();
+        let app = Router::new().route(
+            "/_matrix/client/v3/rooms/{room_id}/messages",
+            get(move |Path(room_id): Path<String>| {
+                let log = captured_for_handler.clone();
+                async move {
+                    let index = {
+                        let mut log = log.lock().expect("mock backfill log is not poisoned");
+                        log.push(room_id);
+                        log.len() - 1
+                    };
+                    let chunk: Vec<Value> = (0..events_per_page)
+                        .map(|event| {
+                            serde_json::json!({
+                                "type": "m.room.message",
+                                "event_id": format!("$backfill-{index}-{event}:example.org"),
+                                "sender": "@alice:example.org",
+                                "origin_server_ts": 1_700_000_000_000_i64,
+                                "content": { "msgtype": "m.text", "body": "hello" }
+                            })
+                        })
+                        .collect();
+                    Json(serde_json::json!({
+                        "chunk": chunk,
+                        "end": format!("end-{index}")
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock backfill server binds a loopback port");
+        let address = listener
+            .local_addr()
+            .expect("mock backfill server reports its address");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("mock backfill server serves until the test ends");
+        });
+        (address, captured)
+    }
+
+    /// Build the native loop and pinned HTTP pieces used to drive one
+    /// limited-timeline recovery against the loopback mock.
+    async fn backfill_loop(
+        address: &SocketAddr,
+        rooms: &[String],
+    ) -> (MatrixNativeLoop, String, reqwest::Client, HeaderValue) {
+        let adapter = loopback_adapter(address);
+        let native_config = MatrixNativeConfig::new(
+            rooms.to_vec(),
+            "@bot:example.org",
+            vec!["@alice:example.org".to_owned()],
+        )
+        .expect("native matrix config is valid");
+        let native = MatrixNativeLoop::new(adapter, native_config);
+        let allow_private = native.adapter.config().allow_private();
+        let base =
+            normalize_homeserver_url(native.adapter.config().homeserver_url(), allow_private)
+                .expect("loopback homeserver URL is valid");
+        let token = validate_access_token(native.adapter.config().access_token.as_str())
+            .expect("loopback access token is valid");
+        let (resolved, addrs) = resolve_and_validate(&base, allow_private)
+            .await
+            .expect("loopback homeserver resolves");
+        let client =
+            pinned_http_client(resolved.domain(), &addrs).expect("pinned loopback client builds");
+        let auth_header = native_bearer_header(token).expect("matrix bearer header builds");
+        (native, base, client, auth_header)
+    }
+
+    /// Build a sync batch with one limited-timeline gap per room.
+    fn limited_backfill_batch(rooms: &[String]) -> MatrixSyncBatch {
+        MatrixSyncBatch {
+            next_batch: "s1".to_owned(),
+            events: Vec::new(),
+            gaps: rooms
+                .iter()
+                .enumerate()
+                .map(|(index, room_id)| MatrixTimelineGap {
+                    room_id: room_id.clone(),
+                    prev_batch: Some(format!("prev-{index}")),
+                })
+                .collect(),
+        }
+    }
+
+    /// Run one limited-timeline recovery pass with a live shutdown channel.
+    async fn recover_once(
+        native: &MatrixNativeLoop,
+        base: &str,
+        client: &reqwest::Client,
+        auth_header: &HeaderValue,
+        batch: &mut MatrixSyncBatch,
+    ) -> HermesResult<bool> {
+        let (_shutdown_tx, mut shutdown) = tokio::sync::watch::channel(false);
+        native
+            .recover_limited_timelines(base, client, auth_header, "s0", &mut shutdown, batch)
+            .await
     }
 
     #[test]
@@ -2400,5 +2596,160 @@ mod tests {
         );
         assert!(!detail.contains(token), "{detail}");
         assert!(detail.contains("[REDACTED]"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn limited_timeline_page_budget_is_sync_wide_and_fails_closed() {
+        let rooms: Vec<String> = (0..9)
+            .map(|index| format!("!page-{index}:example.org"))
+            .collect();
+        let (address, captured) = spawn_backfill_mock(1).await;
+        let (native, base, client, auth_header) = backfill_loop(&address, &rooms).await;
+        native
+            .set_next_batch(Some("s0".to_owned()))
+            .expect("initial cursor is valid");
+        let mut batch = limited_backfill_batch(&rooms);
+
+        let Err(error) = recover_once(&native, &base, &client, &auth_header, &mut batch).await
+        else {
+            panic!("sync-wide page budget exhaustion must fail closed");
+        };
+
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("page budget"), "{error}");
+        // Eight rooms consume four pages each; room nine is rejected before
+        // issuing the request that would exceed the shared budget.
+        assert_eq!(
+            captured
+                .lock()
+                .expect("mock backfill log is not poisoned")
+                .len(),
+            MATRIX_MAX_BACKFILL_PAGES_PER_SYNC
+        );
+        assert_eq!(native.next_batch().as_deref(), Some("s0"));
+        assert_eq!(batch.next_batch, "s1");
+        assert!(batch.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn limited_timeline_event_budget_is_sync_wide_and_fails_closed() {
+        let rooms: Vec<String> = (0..3)
+            .map(|index| format!("!event-{index}:example.org"))
+            .collect();
+        let (address, captured) = spawn_backfill_mock(MATRIX_MAX_BACKFILL_EVENTS).await;
+        let (native, base, client, auth_header) = backfill_loop(&address, &rooms).await;
+        native
+            .set_next_batch(Some("s0".to_owned()))
+            .expect("initial cursor is valid");
+        let mut batch = limited_backfill_batch(&rooms);
+
+        let Err(error) = recover_once(&native, &base, &client, &auth_header, &mut batch).await
+        else {
+            panic!("sync-wide event budget exhaustion must fail closed");
+        };
+
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("event budget"), "{error}");
+        // Two rooms fit inside the shared event budget; the third is inspected
+        // until the aggregate allowance is exhausted and then rejected.
+        assert_eq!(
+            captured
+                .lock()
+                .expect("mock backfill log is not poisoned")
+                .len(),
+            3
+        );
+        assert_eq!(native.next_batch().as_deref(), Some("s0"));
+        assert_eq!(batch.next_batch, "s1");
+        assert!(batch.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn limited_timeline_recovery_enforces_the_aggregate_event_cap() {
+        let rooms: Vec<String> = vec!["!aggregate:example.org".to_owned()];
+        let (address, captured) = spawn_backfill_mock(1).await;
+        let (native, base, client, auth_header) = backfill_loop(&address, &rooms).await;
+        native
+            .set_next_batch(Some("s0".to_owned()))
+            .expect("initial cursor is valid");
+        let mut batch = limited_backfill_batch(&rooms);
+        batch.events = (0..MATRIX_MAX_SYNC_EVENTS)
+            .map(|index| MatrixPollEvent {
+                message: InboundMessage::new(
+                    MATRIX_PLATFORM,
+                    "!aggregate:example.org",
+                    "@alice:example.org",
+                    "existing",
+                ),
+                event_id: format!("$existing-{index}:example.org"),
+            })
+            .collect();
+
+        let Err(error) = recover_once(&native, &base, &client, &auth_header, &mut batch).await
+        else {
+            panic!("aggregate event cap overflow must fail closed");
+        };
+
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("events per sync"), "{error}");
+        // The single room yields a full per-room recovery window before the
+        // aggregate cap rejects the combined event count.
+        assert_eq!(
+            captured
+                .lock()
+                .expect("mock backfill log is not poisoned")
+                .len(),
+            MATRIX_MAX_BACKFILL_PAGES
+        );
+        // The sync batch keeps every original event and gains no partial page.
+        assert_eq!(native.next_batch().as_deref(), Some("s0"));
+        assert_eq!(batch.events.len(), MATRIX_MAX_SYNC_EVENTS);
+        assert_eq!(batch.next_batch, "s1");
+    }
+
+    #[tokio::test]
+    async fn limited_timeline_recovery_preserves_order_within_budget() {
+        let rooms: Vec<String> = (0..2)
+            .map(|index| format!("!ordered-{index}:example.org"))
+            .collect();
+        let (address, captured) = spawn_backfill_mock(1).await;
+        let (native, base, client, auth_header) = backfill_loop(&address, &rooms).await;
+        native
+            .set_next_batch(Some("s0".to_owned()))
+            .expect("initial cursor is valid");
+        let mut batch = limited_backfill_batch(&rooms);
+
+        let recovered = recover_once(&native, &base, &client, &auth_header, &mut batch)
+            .await
+            .expect("recovery within the aggregate limits succeeds");
+
+        assert!(recovered);
+        assert_eq!(
+            captured
+                .lock()
+                .expect("mock backfill log is not poisoned")
+                .len(),
+            rooms.len() * MATRIX_MAX_BACKFILL_PAGES
+        );
+        // Each room's pages are reversed into chronological order; rooms stay
+        // in gap order and the sync batch's own events follow the recovery.
+        let event_ids: Vec<&str> = batch
+            .events
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect();
+        assert_eq!(
+            event_ids,
+            vec![
+                "$backfill-3-0:example.org",
+                "$backfill-2-0:example.org",
+                "$backfill-1-0:example.org",
+                "$backfill-0-0:example.org",
+                "$backfill-7-0:example.org",
+                "$backfill-6-0:example.org",
+                "$backfill-5-0:example.org",
+                "$backfill-4-0:example.org",
+            ]
+        );
     }
 }
