@@ -3,8 +3,10 @@
 //! The notes cover what happened after the model last spoke: a turn-end card's
 //! answer, a job removed with Undo, or an interrupted/unsaved outcome. They are
 //! keyed by session id because the process that answers a card is not
-//! necessarily the process that serves the chat. Reading drains the queue, so a
-//! note is delivered once and the cached conversation prefix never changes.
+//! necessarily the process that serves the chat. Reading drains the queue, so
+//! a note is delivered once and the cached conversation prefix never changes.
+//! A note reaches the prompt whole up to the tool-result limit; a longer one
+//! keeps both ends around a counted, visible notice naming what was cut.
 //!
 //! Persistence is deliberately conservative: notes live beside the cron store,
 //! are capped per session, are sanitized before they reach a terminal, and are
@@ -36,7 +38,11 @@ pub const MAX_UNDO_ENTRIES: usize = 200;
 const NOTES_FILE_NAME: &str = "session_notes.json";
 const UNDO_FILE_NAME: &str = "session_undo.json";
 const LOCK_FILE_NAME: &str = ".session_notes.lock";
-const MAX_NOTE_BYTES: usize = 16 * 1024;
+/// Whole-text ceiling for one queued job note, the tool-result limit.
+///
+/// A note reaches a chat's next turn whole up to this limit; a longer one
+/// keeps both ends around a counted, visible notice naming what was cut.
+const MAX_NOTE_CHARS: usize = hermes_core::DEFAULT_RESULT_SIZE_CHARS;
 const MAX_SESSION_ID_BYTES: usize = 1024;
 const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STORE_BYTES_U64: u64 = 8 * 1024 * 1024;
@@ -515,14 +521,11 @@ pub fn sanitize_session_note(note: &str) -> String {
 
 fn prepare_note(note: &str) -> String {
     let sanitized = sanitize_session_note(note);
-    let mut bounded = String::with_capacity(sanitized.len().min(MAX_NOTE_BYTES));
-    for ch in sanitized.chars() {
-        if bounded.len().saturating_add(ch.len_utf8()) > MAX_NOTE_BYTES {
-            break;
-        }
-        bounded.push(ch);
-    }
-    bounded
+    // Job context reaches the prompt whole up to the tool-result limit;
+    // beyond it both ends survive around a counted, visible notice, so the
+    // prompt always names how much of the full text was cut instead of
+    // silently losing the middle.
+    hermes_core::elide_long_text(&sanitized, MAX_NOTE_CHARS, "CRON CONTEXT")
 }
 
 fn validate_session_id(session_id: &str) -> SessionNoteResult<()> {
@@ -1041,6 +1044,44 @@ mod tests {
         assert_eq!(
             must(store.pop_session_notes("session")),
             "hello red\nthere    indented"
+        );
+    }
+
+    #[test]
+    fn job_context_reaches_the_prompt_whole_up_to_the_tool_result_limit() {
+        let (_directory, store) = test_store();
+
+        // A note the old 16 KiB head-only cut silently shortened now reaches
+        // the chat's next turn whole.
+        let mid = "n".repeat(20_000);
+        must(store.add_session_note("session", &mid));
+        assert_eq!(must(store.pop_session_notes("session")), mid);
+
+        // Past the tool-result limit the note keeps both ends around a
+        // counted, visible notice naming what was cut.
+        let total = MAX_NOTE_CHARS + 2_000;
+        let long = format!("BEGIN{}END", "x".repeat(total - 10));
+        must(store.add_session_note("session", &long));
+        let popped = must(store.pop_session_notes("session"));
+        assert!(
+            popped.chars().count() <= MAX_NOTE_CHARS,
+            "{}",
+            popped.chars().count()
+        );
+        assert!(popped.starts_with("BEGIN"), "{popped}");
+        assert!(popped.ends_with("END"), "{popped}");
+        assert!(
+            popped.contains("[CRON CONTEXT TRUNCATED - ")
+                && popped.contains(" chars omitted out of "),
+            "{popped}"
+        );
+
+        // Sanitization still applies before the whole-text rule.
+        let dirty = format!("start{}\u{1B}[31mred\u{1B}[0mend", "y".repeat(50));
+        must(store.add_session_note("session", &dirty));
+        assert_eq!(
+            must(store.pop_session_notes("session")),
+            format!("start{}redend", "y".repeat(50))
         );
     }
 

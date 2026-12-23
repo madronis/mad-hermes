@@ -432,7 +432,9 @@ pub fn verify_client_state(secret: &[u8], provided: &str) -> bool {
 /// A `value` array larger than
 /// [`crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS`] yields an empty vector
 /// without inspecting items. Items without bounded text or a bounded event id
-/// are skipped.
+/// are skipped. The notification text a model reads arrives whole up to the
+/// tool-result limit and, past it, as both ends around a visible, counted
+/// notice - never silently dropped for its size or cut without a marker.
 #[must_use]
 pub fn parse_notifications(
     payload: &Value,
@@ -453,7 +455,7 @@ pub fn parse_notifications(
             }
         }
         let resource = item.get("resourceData").unwrap_or(item);
-        let Some(text) = crate::webhook::bounded_text(
+        let Some(text) = crate::webhook::agent_payload_text(
             resource
                 .pointer("/body/content")
                 .or_else(|| resource.get("content"))
@@ -495,7 +497,7 @@ pub fn parse_notifications(
             chat_type: crate::webhook::session_chat_type(raw_chat_type),
             reported_chat_type: crate::webhook::reported_chat_type(raw_chat_type),
             event_id: Some(event_id),
-            text: text.to_owned(),
+            text,
             timestamp: notification_timestamp(resource.get("createdDateTime")),
         });
         if messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES {
@@ -888,7 +890,29 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)), "{error}");
 
-        let oversized_text = "a".repeat(crate::webhook::MAX_WEBHOOK_TEXT_BYTES + 1);
+        // Text an agent reads is never dropped for its size: just past the
+        // old 64 KiB normalizer cap it now arrives whole, because the
+        // agent-readable limit is the tool-result limit.
+        let just_over_old_cap = "a".repeat(crate::webhook::MAX_WEBHOOK_TEXT_BYTES + 1);
+        let whole_payload = json!({
+            "value": [{
+                "resourceData": {
+                    "id": "text-1",
+                    "body": { "content": just_over_old_cap }
+                }
+            }]
+        });
+        let messages = parse_notifications(&whole_payload, None);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].text.len(),
+            crate::webhook::MAX_WEBHOOK_TEXT_BYTES + 1
+        );
+
+        // Past the tool-result limit the notification keeps both ends
+        // around a visible, counted notice instead of a silent cut.
+        let total = crate::webhook::MAX_AGENT_TEXT_CHARS + 5_000;
+        let oversized_text = format!("START{}END", "b".repeat(total - 10));
         let text_payload = json!({
             "value": [{
                 "resourceData": {
@@ -897,7 +921,21 @@ mod tests {
                 }
             }]
         });
-        assert!(parse_notifications(&text_payload, None).is_empty());
+        let messages = parse_notifications(&text_payload, None);
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0].text;
+        assert!(
+            text.chars().count() <= crate::webhook::MAX_AGENT_TEXT_CHARS,
+            "{}",
+            text.chars().count()
+        );
+        assert!(text.starts_with("START"), "{text}");
+        assert!(text.ends_with("END"), "{text}");
+        assert!(
+            text.contains("[WEBHOOK PAYLOAD TRUNCATED - ")
+                && text.contains(" chars omitted out of "),
+            "{text}"
+        );
 
         let oversized_id = "e".repeat(crate::webhook::MAX_WEBHOOK_EVENT_ID_BYTES + 1);
         let id_payload = json!({
@@ -909,6 +947,16 @@ mod tests {
             }]
         });
         assert!(parse_notifications(&id_payload, None).is_empty());
+
+        let blank_payload = json!({
+            "value": [{
+                "resourceData": {
+                    "id": "event-1",
+                    "body": { "content": "   " }
+                }
+            }]
+        });
+        assert!(parse_notifications(&blank_payload, None).is_empty());
 
         let bounded = json!({
             "value": [{

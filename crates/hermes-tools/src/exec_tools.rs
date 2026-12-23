@@ -683,7 +683,7 @@ fn render_poll(snapshot: &ProcessPoll, secrets: &SecretScope) -> ToolResult {
     // backend change can never leak a secret or an oversized body here. The
     // identifier is echoed unredacted because the registry mints it as a
     // fresh UUID rather than accepting caller text.
-    let (output, clamped) = bounded_redacted_text(&snapshot.output, HARD_MAX_OUTPUT_BYTES, secrets);
+    let (output, clamped) = hard_capped_redacted_text(&snapshot.output, secrets);
     ToolResult {
         output,
         is_error: false,
@@ -706,6 +706,7 @@ fn render_log(snapshot: &ProcessLog, secrets: &SecretScope) -> ToolResult {
     // The registry already bounds slices; re-bound locally so a backend change
     // can never expand this response past the documented 64 KiB ceiling.
     let mut output = Redactor::redact_text(&snapshot.output, Some(secrets));
+    let redacted_len = output.len();
     let clamped = truncate_string_to_boundary(&mut output, snapshot.limit.min(DEFAULT_LOG_LIMIT));
     // When the local clamp shortened the slice, the registry cursor still
     // counts the dropped bytes, so the continuation offset is recomputed from
@@ -717,6 +718,17 @@ fn render_log(snapshot: &ProcessLog, secrets: &SecretScope) -> ToolResult {
     } else {
         snapshot.next_offset
     };
+    if clamped {
+        // The cursor advanced by the returned data only; the counted notice
+        // rides after it and never moves the continuation offset.
+        let omitted = redacted_len.saturating_sub(output.len());
+        output.push_str(&hermes_core::truncation_notice(
+            omitted,
+            redacted_len,
+            "OUTPUT",
+            "bytes",
+        ));
+    }
     ToolResult {
         output,
         is_error: false,
@@ -737,7 +749,7 @@ fn render_log(snapshot: &ProcessLog, secrets: &SecretScope) -> ToolResult {
 }
 
 fn render_wait(snapshot: &ProcessWait, timeout_ms: u64, secrets: &SecretScope) -> ToolResult {
-    let (output, clamped) = bounded_redacted_text(&snapshot.output, HARD_MAX_OUTPUT_BYTES, secrets);
+    let (output, clamped) = hard_capped_redacted_text(&snapshot.output, secrets);
     ToolResult {
         output,
         is_error: false,
@@ -1074,6 +1086,23 @@ fn bounded_background_job(
 /// partially redacted echo.
 fn bounded_redacted_text(text: &str, max_bytes: usize, secrets: &SecretScope) -> (String, bool) {
     bounded_request_redacted_text(text, max_bytes, secrets, &[])
+}
+
+/// Redact a captured stream, then enforce the 1 MiB hard cap keeping both
+/// ends of the text around a visible, counted notice.
+///
+/// The registry is expected to bound its own slices; this local clamp only
+/// fires on a backend change, and when it does the subprocess output is
+/// announced as cut instead of silently losing its middle.
+fn hard_capped_redacted_text(text: &str, secrets: &SecretScope) -> (String, bool) {
+    let redacted = redact_request_text(text, secrets, &[]);
+    if redacted.len() <= HARD_MAX_OUTPUT_BYTES {
+        return (redacted, false);
+    }
+    (
+        hermes_core::elide_long_bytes(&redacted, HARD_MAX_OUTPUT_BYTES, "OUTPUT"),
+        true,
+    )
 }
 
 /// Redact a string with both the request scope and its short sensitive values
@@ -2026,13 +2055,16 @@ fn parse_env(args: &Value, secrets: &SecretScope) -> HermesResult<BTreeMap<Strin
 /// captured stream.
 ///
 /// Both streams are redacted with the request's secret scope and its short
-/// sensitive `env` values before any sizing. The returned text is guaranteed
-/// to be at most [`HARD_MAX_OUTPUT_BYTES`]; the boolean reports whether this
-/// renderer (rather than the backend) truncated the body to enforce that hard
-/// cap. When both streams are present and together overflow the body budget,
-/// a fair share of at least one third of the budget is reserved for `stderr`,
+/// sensitive `env` values before any sizing, so a secret is never bisected by
+/// a later cut. The returned text is guaranteed to be at most
+/// [`HARD_MAX_OUTPUT_BYTES`]; the boolean reports whether this renderer
+/// (rather than the backend) truncated the body to enforce that hard cap.
+/// When both streams are present and together overflow the body budget, a
+/// fair share of at least one third of the budget is reserved for `stderr`,
 /// with any unused share returned to `stdout`, so a noisy `stdout` can never
-/// drop `stderr` entirely (and vice versa).
+/// drop `stderr` entirely (and vice versa). A clamped stream keeps its start
+/// and its end around a counted notice, so subprocess output that was cut is
+/// always announced instead of silently losing its middle.
 fn render_exec_output(
     output: &ExecOutput,
     secrets: &SecretScope,
@@ -2083,13 +2115,15 @@ fn render_exec_output(
         let (stdout_part, stderr_part) = if needed > body_budget {
             // Fair sharing under the hard cap: reserve at least a third of
             // the body budget for `stderr` and hand any unused share back to
-            // `stdout` so neither stream can starve the other.
+            // `stdout` so neither stream can starve the other. Each clamped
+            // stream keeps its start and its end around a counted notice.
             let stderr_share = stderr.len().min(body_budget / 3);
             let stdout_share = body_budget.saturating_sub(stderr_share + header_len);
-            let (stdout_slice, stdout_cut) = truncate_utf8(&stdout, stdout_share);
-            let (stderr_slice, stderr_cut) = truncate_utf8(&stderr, stderr_share);
-            clamped = stdout_cut || stderr_cut;
-            (stdout_slice.to_owned(), stderr_slice.to_owned())
+            clamped = true;
+            (
+                hermes_core::elide_long_bytes(&stdout, stdout_share, "STDOUT"),
+                hermes_core::elide_long_bytes(&stderr, stderr_share, "STDERR"),
+            )
         } else {
             (stdout, stderr)
         };
@@ -2103,15 +2137,22 @@ fn render_exec_output(
         // Stderr alone keeps its section header so the stream stays labeled
         // exactly as it is when both streams are present; the header is
         // reserved from the body budget rather than risked to the clamp.
-        let (stderr_part, stderr_cut) =
-            truncate_utf8(&stderr, body_budget.saturating_sub(STDERR_HEADER.len()));
-        clamped = stderr_cut;
+        let stderr_budget = body_budget.saturating_sub(STDERR_HEADER.len());
+        clamped = stderr.len() > stderr_budget;
         rendered.push_str(STDERR_HEADER);
-        rendered.push_str(stderr_part);
+        rendered.push_str(&hermes_core::elide_long_bytes(
+            &stderr,
+            stderr_budget,
+            "STDERR",
+        ));
     } else {
         // At most stdout is present, so a single clamp preserves it.
-        rendered.push_str(&stdout);
-        clamped = truncate_string_to_boundary(&mut rendered, body_budget);
+        clamped = stdout.len() > body_budget;
+        rendered.push_str(&hermes_core::elide_long_bytes(
+            &stdout,
+            body_budget,
+            "STDOUT",
+        ));
     }
     if clamped && local_marker {
         append_marker(&mut markers, TRUNCATION_MARKER);
@@ -3833,6 +3874,70 @@ mod tests {
     }
 
     #[test]
+    fn render_exec_output_announces_each_cut_stream_with_counted_notices() {
+        // Both streams overflow the shared body budget, so each clamped
+        // stream keeps its start and its end around a counted notice naming
+        // what was dropped; the response stays within the hard cap and the
+        // marker block still terminates it.
+        let output = ExecOutput {
+            exit_code: 0,
+            stdout: "S".repeat(HARD_MAX_OUTPUT_BYTES - 8),
+            stderr: "E".repeat(400_000),
+            truncated: false,
+            timed_out: false,
+            duration_ms: 0,
+        };
+        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default(), &[]);
+        assert!(clamped, "oversized streams must report local clamping");
+        assert!(
+            rendered.len() <= HARD_MAX_OUTPUT_BYTES,
+            "{}",
+            rendered.len()
+        );
+        assert!(rendered.starts_with("SSSS"), "{rendered}");
+        assert!(
+            rendered.contains("[STDOUT TRUNCATED - ") && rendered.contains(" bytes omitted"),
+            "{rendered}"
+        );
+        // The stderr share is below its own length, so it is elided too, with
+        // its own counted notice and both of its ends kept.
+        assert!(rendered.contains("[STDERR TRUNCATED - "), "{rendered}");
+        let stderr_section = rendered.find("[stderr]\n");
+        assert!(stderr_section.is_some(), "{rendered}");
+        let before_header = &rendered[..stderr_section.unwrap_or_default()];
+        assert!(
+            before_header.trim_end().ends_with('S'),
+            "the stdout tail must survive the clamp: {before_header}"
+        );
+        assert!(rendered.contains("EEEE"), "{rendered}");
+        assert!(rendered.ends_with("[output truncated]"));
+
+        // A single oversized stream keeps its own ends around its notice.
+        let stdout_only = ExecOutput {
+            exit_code: 0,
+            stdout: "A".repeat(HARD_MAX_OUTPUT_BYTES + 128),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            duration_ms: 0,
+        };
+        let (rendered, clamped) =
+            super::render_exec_output(&stdout_only, &SecretScope::default(), &[]);
+        assert!(clamped);
+        assert!(
+            rendered.len() <= HARD_MAX_OUTPUT_BYTES,
+            "{}",
+            rendered.len()
+        );
+        assert!(rendered.starts_with("AAAA"), "{rendered}");
+        assert!(
+            rendered.contains("AAAA\n\n... [STDOUT TRUNCATED - "),
+            "{rendered}"
+        );
+        assert!(rendered.ends_with("AAAA\n[output truncated]"), "{rendered}");
+    }
+
+    #[test]
     fn schemas_forbid_additional_properties() {
         let terminal = TerminalTool::new().parameters_schema();
         assert_eq!(terminal["additionalProperties"], json!(false));
@@ -4342,6 +4447,16 @@ mod tests {
         let rendered = super::render_poll(&poll, &SecretScope::default());
         assert!(rendered.output.len() <= HARD_MAX_OUTPUT_BYTES);
         assert_eq!(rendered.metadata["truncated"], json!(true));
+        // The hard cap keeps the subprocess output's start and its end
+        // around a counted notice instead of silently losing the middle.
+        assert!(rendered.output.starts_with("xxxx"), "{}", rendered.output);
+        assert!(rendered.output.ends_with("xxxx"), "{}", rendered.output);
+        assert!(
+            rendered.output.contains("[OUTPUT TRUNCATED - ")
+                && rendered.output.contains(" bytes omitted out of "),
+            "{}",
+            rendered.output
+        );
 
         let wait = ProcessWait {
             id: "job-2".to_owned(),
@@ -4358,6 +4473,13 @@ mod tests {
         let rendered = super::render_wait(&wait, 100, &SecretScope::default());
         assert!(rendered.output.len() <= HARD_MAX_OUTPUT_BYTES);
         assert_eq!(rendered.metadata["truncated"], json!(true));
+        assert!(rendered.output.starts_with("xxxx") && rendered.output.ends_with("xxxx"));
+        assert!(
+            rendered.output.contains("[OUTPUT TRUNCATED - ")
+                && rendered.output.contains(" bytes omitted out of "),
+            "{}",
+            rendered.output
+        );
     }
 
     #[test]
@@ -4380,12 +4502,25 @@ mod tests {
             truncated: false,
         };
         let rendered = super::render_log(&log, &SecretScope::default());
-        assert!(rendered.output.len() <= DEFAULT_LOG_LIMIT);
+        // The clamp keeps the data bytes only; the counted notice rides after
+        // them and never moves the continuation cursor.
+        assert!(rendered.output.starts_with(&"y".repeat(DEFAULT_LOG_LIMIT)));
+        let expected_notice =
+            hermes_core::truncation_notice(512, DEFAULT_LOG_LIMIT + 512, "OUTPUT", "bytes");
+        assert!(
+            rendered.output.contains(expected_notice.trim()),
+            "{}",
+            rendered.output
+        );
+        assert_eq!(
+            rendered.output.len(),
+            DEFAULT_LOG_LIMIT + expected_notice.len()
+        );
         assert_eq!(rendered.metadata["truncated"], json!(true));
         assert_eq!(
             rendered.metadata["next_offset"].as_u64(),
-            Some(u64::try_from(rendered.output.len()).unwrap()),
-            "next_offset must match the bytes actually returned"
+            Some(u64::try_from(DEFAULT_LOG_LIMIT).unwrap()),
+            "next_offset must match the data bytes returned, not the notice"
         );
 
         // Without local clamping the registry cursor is passed through.
@@ -4405,18 +4540,20 @@ mod tests {
         let rendered = super::render_log(&small, &SecretScope::default());
         assert_eq!(rendered.metadata["next_offset"], json!(13));
         assert_eq!(rendered.metadata["truncated"], json!(false));
+        assert_eq!(rendered.output, "abc");
     }
 
     #[test]
     fn log_limit_below_the_first_character_still_advances_the_cursor() {
         // A limit smaller than the first character must still return that
         // whole character: an empty slice reporting truncation at the same
-        // offset would pin pagination to that position forever.
+        // offset would pin pagination to that position forever. The counted
+        // notice rides after the data and never moves the cursor.
         let log = ProcessLog {
             id: "job-1".to_owned(),
             state: ProcessState::Running,
             exit_code: None,
-            output: "🦀hello".to_owned(),
+            output: "🦀abc".to_owned(),
             offset: 0,
             limit: 1,
             next_offset: None,
@@ -4426,7 +4563,14 @@ mod tests {
             truncated: false,
         };
         let rendered = super::render_log(&log, &SecretScope::default());
-        assert_eq!(rendered.output, "🦀");
+        assert!(rendered.output.starts_with("🦀"), "{}", rendered.output);
+        assert!(
+            rendered
+                .output
+                .contains("[OUTPUT TRUNCATED - 3 bytes omitted out of 7 total]"),
+            "{}",
+            rendered.output
+        );
         assert_eq!(rendered.metadata["truncated"], json!(true));
         assert_eq!(rendered.metadata["next_offset"], json!(4));
         assert!(

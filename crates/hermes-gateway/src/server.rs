@@ -13289,7 +13289,7 @@ fn webhook_text(payload: &Value) -> Option<String> {
         .or_else(|| payload.pointer("/entry/0/changes/0/value/messages/0/text/body"))
         .or_else(|| payload.pointer("/value/0/resourceData/body/content"))
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
+        .map(hermes_platforms::webhook::agent_readable_text)
 }
 
 pub(crate) fn webhook_session(
@@ -21978,6 +21978,53 @@ mod tests {
         fn drop(&mut self) {
             self.task.abort();
         }
+    }
+
+    #[test]
+    fn webhook_text_delivers_whole_up_to_the_tool_result_limit_with_a_visible_cut() {
+        // An agent's prompt carries the payload whole up to the tool-result
+        // limit, so a reader never sees less than before the limit rose.
+        let whole = json!({ "text": "p".repeat(50_000) });
+        assert_eq!(
+            webhook_text(&whole),
+            Some("p".repeat(50_000)),
+            "text under the limit must arrive whole"
+        );
+        let over_old_cap = json!({ "text": "q".repeat(65_537) });
+        assert_eq!(
+            webhook_text(&over_old_cap),
+            Some("q".repeat(65_537)),
+            "text the old caps cut must still arrive whole"
+        );
+
+        // Past the tool-result limit both ends survive around a counted,
+        // visible notice; the payload is never silently dropped.
+        let total = hermes_platforms::webhook::MAX_AGENT_TEXT_CHARS + 3_000;
+        let long = json!({ "text": format!("HEAD{}TAIL", "m".repeat(total - 8)) });
+        let rendered = webhook_text(&long).unwrap_or_default();
+        assert!(
+            rendered.chars().count() <= hermes_platforms::webhook::MAX_AGENT_TEXT_CHARS,
+            "{}",
+            rendered.chars().count()
+        );
+        assert!(rendered.starts_with("HEAD"), "{rendered}");
+        assert!(rendered.ends_with("TAIL"), "{rendered}");
+        assert!(
+            rendered.contains("[WEBHOOK PAYLOAD TRUNCATED - ")
+                && rendered.contains(" chars omitted out of "),
+            "{rendered}"
+        );
+
+        // Field discovery and missing text behave as before.
+        assert_eq!(
+            webhook_text(&json!({ "content": "hi" })),
+            Some("hi".to_owned())
+        );
+        assert_eq!(webhook_text(&json!({})), None);
+        assert_eq!(
+            webhook_text(&json!({ "text": "  " })),
+            Some("  ".to_owned())
+        );
     }
 
     #[tokio::test]

@@ -11,9 +11,7 @@ use std::time::Duration;
 use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult, SecretScope, SessionId, ToolCall};
 use hermes_security::{PathPolicy, Redactor, strip_windows_verbatim_drive};
-use hermes_terminal::{
-    build_clean_env, capture_bounded, kill_optional_process_group, wait_and_cleanup_group,
-};
+use hermes_terminal::{build_clean_env, kill_optional_process_group, wait_and_cleanup_group};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -24,7 +22,12 @@ use hermes_tools::trait_def::ToolResult;
 /// Maximum number of hooks retained by one interceptor.
 pub const MAX_SHELL_HOOKS: usize = 16;
 const MAX_HOOK_STDIN_BYTES: usize = 256 * 1024;
-const MAX_DECISION_TEXT_BYTES: usize = 4 * 1024;
+/// Whole-text ceiling for a hook's block reason or context message.
+///
+/// The agent reads the hook's own instruction, so it follows the tool-result
+/// limit [`hermes_core::DEFAULT_RESULT_SIZE_CHARS`] rather than a preview
+/// cap: whole up to the limit, past it a visible, counted cut.
+const MAX_DECISION_TEXT_CHARS: usize = hermes_core::DEFAULT_RESULT_SIZE_CHARS;
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
 /// Tool lifecycle event delivered to a shell hook.
@@ -340,7 +343,11 @@ impl ShellHookInterceptor {
         // characters prevents split credentials (e.g. `secret\u{200B}-value`)
         // from being reassembled and leaked verbatim.
         let second_pass = Redactor::redact_text(&sanitized, Some(self.secrets.as_ref()));
-        capture_bounded(second_pass.as_bytes(), MAX_DECISION_TEXT_BYTES).0
+        // The agent reads this text as the hook's instruction, so it arrives
+        // whole up to the tool-result limit; past that a counted, visible
+        // notice replaces the dropped middle. Redaction always happens
+        // before the cut, so a secret is never bisected by it.
+        hermes_core::elide_long_text(&second_pass, MAX_DECISION_TEXT_CHARS, "HOOK OUTPUT")
     }
 }
 
@@ -1235,5 +1242,61 @@ mod tests {
                 assert!(!rendered.contains(splitter), "{rendered}");
             }
         }
+    }
+
+    #[test]
+    fn bounded_redacted_follows_the_tool_result_limit_with_a_visible_cut() {
+        let directory = tempfile::tempdir().unwrap();
+        let hook = interceptor(
+            &directory,
+            config("true"),
+            Arc::new(SecretScope::in_memory()),
+        );
+
+        // A reason the old 4 KiB decision cap cut to a head-only preview now
+        // arrives whole: the agent reads the hook's whole instruction.
+        let mid = format!("BEGIN{}END", "e".repeat(19_995));
+        assert_eq!(hook.bounded_redacted(&mid), mid);
+
+        // Past the tool-result limit the reason keeps both ends around a
+        // counted, visible notice instead of silently losing its middle.
+        let total = hermes_core::DEFAULT_RESULT_SIZE_CHARS + 5_000;
+        let long = format!("START{}FINISH", "y".repeat(total - 11));
+        let rendered = hook.bounded_redacted(&long);
+        assert!(
+            rendered.chars().count() <= hermes_core::DEFAULT_RESULT_SIZE_CHARS,
+            "{}",
+            rendered.chars().count()
+        );
+        assert!(rendered.starts_with("START"), "{rendered}");
+        assert!(rendered.ends_with("FINISH"), "{rendered}");
+        assert!(
+            rendered.contains("[HOOK OUTPUT TRUNCATED - ")
+                && rendered.contains(" chars omitted out of "),
+            "{rendered}"
+        );
+        // The notice's own counts must describe exactly what is missing.
+        let notice = rendered
+            .lines()
+            .find(|line| line.contains("TRUNCATED"))
+            .unwrap_or_default();
+        let omitted: usize = notice
+            .split("TRUNCATED - ")
+            .nth(1)
+            .unwrap_or_default()
+            .split(" chars omitted")
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap_or_default();
+        let kept_y = rendered.matches('y').count();
+        assert_eq!(
+            kept_y.saturating_add(omitted),
+            total - 11,
+            "kept plus omitted must equal the whole reason"
+        );
     }
 }

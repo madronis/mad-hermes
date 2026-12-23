@@ -624,11 +624,15 @@ impl KanbanStore {
 
     /// Retrieve one card by ID.
     ///
+    /// The persisted board is reloaded from disk under the cross-process lock
+    /// first, so cards created by another [`KanbanStore`] handle after this
+    /// one was opened are still found.
+    ///
     /// # Errors
     ///
     /// Returns [`HermesError::NotFound`] when no card on the board matches `id`.
     pub fn get_card(&self, id: &str) -> HermesResult<KanbanCard> {
-        let board = self.lock_board()?;
+        let board = self.reload_locked()?;
         board
             .cards
             .iter()
@@ -736,6 +740,16 @@ impl KanbanStore {
         atomic_write_private(&self.path, &bytes)?;
         *guard = next;
         Ok(outcome)
+    }
+
+    /// Reload the persisted board under the cross-process lock and publish it
+    /// into this store's in-memory snapshot.
+    fn reload_locked(&self) -> HermesResult<KanbanBoard> {
+        let mut guard = self.lock_board()?;
+        let _lock_file = lock_file(&self.path)?;
+        let board = load_board_from_disk(&self.path)?;
+        *guard = board.clone();
+        Ok(board)
     }
 
     #[cfg(test)]
@@ -1546,16 +1560,82 @@ fn redact_card(mut card: KanbanCard, secrets: Option<&SecretScope>) -> KanbanCar
     card
 }
 
+/// Per-field byte budgets tried, largest first, when a whole card cannot fit
+/// the serialized output ceiling.
+///
+/// Only a card this large falls back to these caps: every long text field is
+/// shortened around a counted notice, so the reader always sees the whole
+/// task up to the ceiling and learns exactly what a shorter field omitted.
+const COMPACT_FIELD_BUDGETS: [usize; 5] = [4_096, 2_048, 1_024, 512, 256];
+
+/// Metadata note attached when a card had to be compacted to fit.
+const COMPACT_TRUNCATION_NOTE: &str = "long text fields were shortened to fit the tool-result \
+     limit; each field's notice names how much was omitted and the board store \
+     holds the whole card";
+
 fn card_tool_result(
     action: &str,
     card: KanbanCard,
     secrets: Option<&SecretScope>,
 ) -> HermesResult<ToolResult> {
     let card = redact_card(card, secrets);
+    // The whole task first: a reader gets the entire card unless the
+    // serialized result cannot fit the output ceiling.
+    if let Ok(result) = json_tool_result(json!({
+        "action": action,
+        "card": &card,
+    })) {
+        return Ok(result);
+    }
+    // A larger card is shortened field by field around counted notices
+    // instead of failing the call: the reader still receives every section
+    // and every field's notice names what was omitted.
+    for budget in COMPACT_FIELD_BUDGETS {
+        let compact = compact_card_for_output(&card, budget);
+        if let Ok(result) = json_tool_result(json!({
+            "action": action,
+            "card": &compact,
+            "truncated": true,
+            "truncation_note": COMPACT_TRUNCATION_NOTE,
+        })) {
+            return Ok(result);
+        }
+    }
+    // Every budget above still overflowed (a pathological board): the
+    // id-only envelope always fits and still names what happened.
     json_tool_result(json!({
         "action": action,
-        "card": card,
+        "card": { "id": card.id },
+        "truncated": true,
+        "truncation_note": COMPACT_TRUNCATION_NOTE,
     }))
+}
+
+/// Copy of `card` with its long text fields shortened around counted
+/// notices so the serialized result fits the output ceiling.
+fn compact_card_for_output(card: &KanbanCard, field_budget: usize) -> KanbanCard {
+    let mut compact = card.clone();
+    compact.description =
+        hermes_core::elide_long_bytes(&card.description, field_budget, "DESCRIPTION");
+    if let Some(review_note) = card.review_note.as_deref() {
+        compact.review_note = Some(hermes_core::elide_long_bytes(
+            review_note,
+            field_budget,
+            "REVIEW NOTE",
+        ));
+    }
+    if let Some(blocked_reason) = card.blocked_reason.as_deref() {
+        compact.blocked_reason = Some(hermes_core::elide_long_bytes(
+            blocked_reason,
+            field_budget,
+            "BLOCKED REASON",
+        ));
+    }
+    for (index, comment) in card.comments.iter().enumerate() {
+        compact.comments[index].body =
+            hermes_core::elide_long_bytes(&comment.body, field_budget, "COMMENT");
+    }
+    compact
 }
 
 fn list_tool_result(cards: &[KanbanCard]) -> HermesResult<ToolResult> {
@@ -1925,6 +2005,108 @@ mod tests {
         assert!(!listed.output.contains("quoted"));
         let listed_parsed: Value = serde_json::from_str(&listed.output).unwrap();
         assert_eq!(listed_parsed, listed.metadata);
+    }
+
+    #[tokio::test]
+    async fn show_compacts_a_long_task_with_counted_notices_instead_of_failing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("kanban.json");
+        let store = KanbanStore::open(&path).unwrap();
+        let description = format!("acceptance criteria: {}", "c".repeat(8_000));
+        let created = store
+            .create_card(
+                "Long task",
+                &description,
+                KanbanColumn::Backlog,
+                KanbanPriority::Medium,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        for index in 0..MAX_COMMENTS_PER_CARD {
+            let body = format!("worker note {index:02}: {}", "n".repeat(1_984));
+            store.add_comment(&created.id, &body, None).unwrap();
+        }
+        let card = store.get_card(&created.id).unwrap();
+
+        // The whole serialized card is over the output ceiling.
+        let whole = serde_json::to_string(&json!({
+            "action": "show",
+            "card": &card,
+        }))
+        .unwrap();
+        assert!(whole.len() > MAX_LIST_OUTPUT_BYTES, "{}", whole.len());
+
+        let tool = KanbanTool::open(&path).unwrap();
+        let shown = tool
+            .execute_with_secrets(
+                json!({"action": "show", "id": card.id}),
+                Arc::new(SecretScope::in_memory()),
+            )
+            .await
+            .unwrap();
+        // The call no longer fails: long fields are shortened around
+        // counted notices and every comment survives.
+        assert!(
+            shown.output.len() <= MAX_LIST_OUTPUT_BYTES,
+            "{}",
+            shown.output.len()
+        );
+        assert!(
+            shown.output.contains("[DESCRIPTION TRUNCATED - "),
+            "{}",
+            shown.output
+        );
+        assert!(
+            shown.output.contains("[COMMENT TRUNCATED - "),
+            "{}",
+            shown.output
+        );
+        assert_eq!(shown.metadata["truncated"], json!(true));
+        assert_eq!(
+            shown.metadata["truncation_note"],
+            json!(COMPACT_TRUNCATION_NOTE)
+        );
+        let comments = shown.metadata["card"]["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), MAX_COMMENTS_PER_CARD);
+        for comment in comments {
+            assert!(
+                comment["body"].as_str().unwrap().contains("TRUNCATED"),
+                "{}",
+                comment["body"]
+            );
+        }
+
+        // The stored board keeps the whole task untouched.
+        let stored = KanbanStore::open(&path)
+            .unwrap()
+            .get_card(&card.id)
+            .unwrap();
+        assert_eq!(stored.description, description);
+        assert_eq!(stored.comments.len(), MAX_COMMENTS_PER_CARD);
+        assert!(stored.comments[0].body.starts_with("worker note 00: "));
+        assert_eq!(stored.comments[0].body.len(), 2_000);
+
+        // A card that fits is still returned whole, with no compaction.
+        let small = store
+            .create_card(
+                "Small task",
+                "fits",
+                KanbanColumn::Backlog,
+                KanbanPriority::Medium,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        let result = tool
+            .execute_with_secrets(
+                json!({"action": "show", "id": small.id}),
+                Arc::new(SecretScope::in_memory()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["card"]["description"], json!("fits"));
+        assert!(result.metadata.get("truncated").is_none());
     }
 
     #[test]

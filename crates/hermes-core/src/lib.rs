@@ -7,6 +7,7 @@ pub mod config;
 pub mod context;
 pub mod display_kinds;
 pub mod effect_fence;
+pub mod elision;
 pub mod error;
 pub mod i18n;
 pub mod paths;
@@ -43,6 +44,9 @@ pub use effect_fence::{
     MAX_EFFECT_FENCE_RECORD_BYTES, MAX_REFUSED_PER_SESSION, MAX_TRACKED_SESSIONS,
     MAX_TRACKED_SUBAGENTS, PendingToolCall, UncertainEffectCall, fence_note, operation_digest,
     operation_identity, pending_calls, uncertain_calls,
+};
+pub use elision::{
+    DEFAULT_RESULT_SIZE_CHARS, elide_long_bytes, elide_long_text, truncation_notice,
 };
 pub use error::{HermesError, HermesResult};
 pub use i18n::{I18nCatalog, normalize_language};

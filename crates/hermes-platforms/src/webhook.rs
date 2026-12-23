@@ -19,6 +19,21 @@ pub(crate) const MAX_WEBHOOK_EVENT_ID_BYTES: usize = 256;
 /// Maximum inbound webhook text length accepted, in bytes (64 KiB).
 pub(crate) const MAX_WEBHOOK_TEXT_BYTES: usize = 64 * 1024;
 
+/// Characters of one inbound webhook text field an agent reads whole before a
+/// visible, counted cut takes over (the tool-result limit).
+pub const MAX_AGENT_TEXT_CHARS: usize = hermes_core::DEFAULT_RESULT_SIZE_CHARS;
+
+/// Text a model reads from an inbound webhook payload.
+///
+/// Whole up to [`MAX_AGENT_TEXT_CHARS`]; past it both ends survive around a
+/// visible, counted notice. An agent-readable payload is never silently
+/// dropped for its size and never cut without a marker, so a reader always
+/// sees at least as much as before the limit rose.
+#[must_use]
+pub fn agent_readable_text(text: &str) -> String {
+    hermes_core::elide_long_text(text, MAX_AGENT_TEXT_CHARS, "WEBHOOK PAYLOAD")
+}
+
 /// One parsed platform message before transport-specific dispatch.
 #[derive(Debug, Clone)]
 pub struct InboundWebhook {
@@ -227,6 +242,16 @@ pub(crate) fn bounded_text(value: Option<&Value>) -> Option<&str> {
     (!text.trim().is_empty() && text.len() <= MAX_WEBHOOK_TEXT_BYTES).then_some(text)
 }
 
+/// Return the non-empty text field of an inbound payload an agent reads.
+///
+/// Unlike [`bounded_text`] the text is never skipped for its size: it arrives
+/// whole up to [`MAX_AGENT_TEXT_CHARS`] and, past that, as both ends around a
+/// visible, counted notice.
+pub(crate) fn agent_payload_text(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?;
+    (!text.trim().is_empty()).then(|| agent_readable_text(text))
+}
+
 /// Parse a Unix timestamp expressed in milliseconds, falling back to now.
 pub(crate) fn unix_millis_timestamp(raw: Option<&Value>) -> OffsetDateTime {
     let millis = raw.and_then(|value| {
@@ -264,4 +289,72 @@ pub(crate) fn reported_chat_type(raw: Option<&str>) -> Option<String> {
         "dm" | "im" | "direct" | "private" | "oneonone" | "one_on_one" => "private".to_owned(),
         other => other.to_owned(),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn agent_readable_text_stays_whole_under_the_tool_result_limit() {
+        let text = "p".repeat(MAX_AGENT_TEXT_CHARS);
+        assert_eq!(agent_readable_text(&text), text);
+        // Text the old 64 KiB normalizer cap dropped now arrives whole, so a
+        // reader never sees less than before the limit rose.
+        let over_old_cap = "q".repeat(MAX_WEBHOOK_TEXT_BYTES + 1);
+        assert_eq!(agent_readable_text(&over_old_cap), over_old_cap);
+    }
+
+    #[test]
+    fn agent_readable_text_past_the_limit_keeps_both_ends_and_a_marker() {
+        let total = MAX_AGENT_TEXT_CHARS + 4_096;
+        let text = format!("HEAD{}TAIL", "z".repeat(total - 8));
+        let rendered = agent_readable_text(&text);
+        assert!(
+            rendered.chars().count() <= MAX_AGENT_TEXT_CHARS,
+            "{}",
+            rendered.chars().count()
+        );
+        assert!(rendered.starts_with("HEAD"), "{rendered}");
+        assert!(rendered.ends_with("TAIL"), "{rendered}");
+        assert!(
+            rendered.contains("[WEBHOOK PAYLOAD TRUNCATED - ")
+                && rendered.contains(" chars omitted out of "),
+            "{rendered}"
+        );
+        // The notice's own counts describe exactly what is missing: the kept
+        // `z` characters (a letter absent from the notice itself) plus the
+        // reported omitted amount is the whole text.
+        let notice = rendered
+            .lines()
+            .find(|line| line.contains("TRUNCATED"))
+            .unwrap_or_default();
+        let omitted: usize = notice
+            .split("TRUNCATED - ")
+            .nth(1)
+            .unwrap_or_default()
+            .split(" chars omitted")
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap_or_default();
+        let kept = rendered.matches('z').count();
+        assert_eq!(kept.saturating_add(omitted), total - 8);
+    }
+
+    #[test]
+    fn agent_payload_text_skips_blank_but_never_oversized_values() {
+        assert_eq!(agent_payload_text(None), None);
+        assert_eq!(agent_payload_text(Some(&json!("   "))), None);
+        assert_eq!(agent_payload_text(Some(&json!(42))), None);
+        let oversized = json!("z".repeat(MAX_AGENT_TEXT_CHARS + 10));
+        let rendered = agent_payload_text(Some(&oversized)).unwrap_or_default();
+        assert!(rendered.contains("TRUNCATED"), "{rendered}");
+    }
 }
