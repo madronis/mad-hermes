@@ -29,44 +29,74 @@ pub const MAX_DIALOG_TEXT_BYTES: usize = 16 * 1024;
 /// Maximum ASCII byte length of a dialog identifier.
 pub const MAX_DIALOG_ID_BYTES: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const MAX_RAW_DIALOG_INPUT_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
 struct OriginalDialogText {
     message: String,
     default_prompt: String,
     url: String,
 }
 
+impl OriginalDialogText {
+    fn new(message: &str, default_prompt: &str, url: &str) -> Self {
+        Self {
+            message: bounded_dialog_input(message),
+            default_prompt: bounded_dialog_input(default_prompt),
+            url: bounded_dialog_input(url),
+        }
+    }
+}
+
 /// One native JavaScript dialog waiting for an agent response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct PendingDialog {
     /// Stable queue identifier used by `dialog_id`.
     pub id: String,
     /// CDP dialog type: `alert`, `confirm`, `prompt`, or `beforeunload`.
-    #[serde(alias = "type")]
     pub dialog_type: String,
     /// Page-supplied dialog message, redacted on ingress and egress.
-    #[serde(
-        serialize_with = "serialize_dialog_text",
-        deserialize_with = "deserialize_dialog_text"
-    )]
+    #[serde(serialize_with = "serialize_dialog_text")]
     pub message: String,
     /// Page-supplied initial `prompt()` value, redacted on ingress and egress.
-    #[serde(
-        serialize_with = "serialize_dialog_text",
-        deserialize_with = "deserialize_dialog_text"
-    )]
+    #[serde(serialize_with = "serialize_dialog_text")]
     pub default_prompt: String,
-    /// Page URL that opened the dialog, with credentials/query/fragment
-    /// stripped and remaining credential shapes redacted.
-    #[serde(
-        serialize_with = "serialize_dialog_text",
-        deserialize_with = "deserialize_dialog_text"
-    )]
+    /// Page URL that opened the dialog, with credentials/fragments stripped,
+    /// query values redacted, and remaining credential shapes redacted.
+    #[serde(serialize_with = "serialize_dialog_url")]
     pub url: String,
     /// Attached CDP target/session identifier that reported the dialog.
     pub target_id: String,
     #[serde(skip)]
     original_text: Option<OriginalDialogText>,
+}
+
+#[derive(Deserialize)]
+struct PendingDialogFields {
+    id: String,
+    #[serde(alias = "type")]
+    dialog_type: String,
+    message: String,
+    default_prompt: String,
+    url: String,
+    target_id: String,
+}
+
+impl<'de> Deserialize<'de> for PendingDialog {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = PendingDialogFields::deserialize(deserializer)?;
+        Ok(PendingDialog::new(
+            fields.id,
+            fields.dialog_type,
+            fields.message,
+            fields.default_prompt,
+            fields.url,
+            fields.target_id,
+        ))
+    }
 }
 
 impl PendingDialog {
@@ -83,40 +113,31 @@ impl PendingDialog {
         let message = message.into();
         let default_prompt = default_prompt.into();
         let url = url.into();
+        let original_text = OriginalDialogText::new(&message, &default_prompt, &url);
         Self {
             id: id.into(),
             dialog_type: dialog_type.into(),
-            message: redact_dialog_baseline(&message),
-            default_prompt: redact_dialog_baseline(&default_prompt),
-            url: redact_dialog_baseline(&url),
+            message: redact_dialog_text(&original_text.message, None),
+            default_prompt: redact_dialog_text(&original_text.default_prompt, None),
+            url: sanitize_dialog_url(&original_text.url, None),
             target_id: target_id.into(),
-            original_text: None,
+            original_text: Some(original_text),
         }
     }
 
-    /// Validate the identifier and type, retaining full text for invocation-scoped redaction.
+    /// Validate the identifier and type, retaining bounded text for invocation-scoped redaction.
     pub fn bounded(mut self) -> HermesResult<Self> {
         validate_dialog_id(&self.id)?;
         validate_dialog_type(&self.dialog_type)?;
-        let message = redact_dialog_baseline(&self.message);
-        let default_prompt = redact_dialog_baseline(&self.default_prompt);
-        let url = redact_dialog_baseline(&self.url);
-        if self.original_text.is_none()
-            && [&message, &default_prompt, &url]
-                .iter()
-                .any(|text| text.len() > MAX_DIALOG_TEXT_BYTES)
-        {
-            self.original_text = Some(OriginalDialogText {
-                message: message.clone(),
-                default_prompt: default_prompt.clone(),
-                url: url.clone(),
-            });
-        }
-        truncate_utf8(&message, MAX_DIALOG_TEXT_BYTES).clone_into(&mut self.message);
-        truncate_utf8(&default_prompt, MAX_DIALOG_TEXT_BYTES).clone_into(&mut self.default_prompt);
-        truncate_utf8(&url, MAX_DIALOG_TEXT_BYTES).clone_into(&mut self.url);
+        let original_text = self.original_text.take().unwrap_or_else(|| {
+            OriginalDialogText::new(&self.message, &self.default_prompt, &self.url)
+        });
+        self.message = redact_dialog_text(&original_text.message, None);
+        self.default_prompt = redact_dialog_text(&original_text.default_prompt, None);
+        self.url = sanitize_dialog_url(&original_text.url, None);
         let bounded_target_id = truncate_utf8(&self.target_id, MAX_DIALOG_TEXT_BYTES).to_owned();
         self.target_id = bounded_target_id;
+        self.original_text = Some(original_text);
         Ok(self)
     }
 
@@ -139,9 +160,26 @@ impl PendingDialog {
             "dialog_type": redact(&self.dialog_type),
             "message": redact(message),
             "default_prompt": redact(default_prompt),
-            "url": redact(url),
+            "url": sanitize_dialog_url(url, secrets),
             "target_id": redact(&self.target_id),
         })
+    }
+}
+
+impl std::fmt::Debug for PendingDialog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingDialog")
+            .field("id", &redact_dialog_text(&self.id, None))
+            .field("dialog_type", &redact_dialog_text(&self.dialog_type, None))
+            .field("message", &redact_dialog_text(&self.message, None))
+            .field(
+                "default_prompt",
+                &redact_dialog_text(&self.default_prompt, None),
+            )
+            .field("url", &sanitize_dialog_url(&self.url, None))
+            .field("target_id", &redact_dialog_text(&self.target_id, None))
+            .finish_non_exhaustive()
     }
 }
 
@@ -154,12 +192,82 @@ fn validate_dialog_type(dialog_type: &str) -> HermesResult<()> {
     ))
 }
 
-fn redact_dialog_baseline(text: &str) -> String {
-    Redactor::redact_text(text, None)
+fn bounded_dialog_input(text: &str) -> String {
+    truncate_utf8(text, MAX_RAW_DIALOG_INPUT_BYTES).to_owned()
 }
 
 fn redact_dialog_text(text: &str, secrets: Option<&SecretScope>) -> String {
     let redacted = Redactor::redact_text(text, secrets);
+    let sanitized = crate::url_policy::redact_display_text(&redacted);
+    truncate_utf8(&sanitized, MAX_DIALOG_TEXT_BYTES).to_owned()
+}
+
+fn sanitize_dialog_url(text: &str, secrets: Option<&SecretScope>) -> String {
+    let scoped = Redactor::redact_text(text, secrets);
+    let trimmed = scoped.trim();
+    let fallback = || {
+        let stripped = crate::session::strip_url_sensitive_parts(&scoped);
+        if let Some((scheme, _)) = trimmed.split_once(':')
+            && scheme
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+            && trimmed.contains(['@', '?', '#'])
+        {
+            let scheme = scheme.to_ascii_lowercase();
+            return if trimmed.contains("://") {
+                format!("{scheme}://[REDACTED_URL]")
+            } else {
+                format!("{scheme}:[REDACTED_URL]")
+            };
+        }
+        stripped
+    };
+    let sanitized = if trimmed
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        fallback()
+    } else {
+        match url::Url::parse(trimmed) {
+            Ok(mut parsed) => {
+                let had_explicit_path = trimmed.split_once("://").is_some_and(|(_, rest)| {
+                    rest.find(['/', '?', '#'])
+                        .is_some_and(|index| rest.as_bytes().get(index).copied() == Some(b'/'))
+                });
+                if !parsed.cannot_be_a_base() {
+                    let _ = parsed.set_username("");
+                    let _ = parsed.set_password(None);
+                }
+                parsed.set_fragment(None);
+                let redacted_query = parsed.query().map(|query| {
+                    query
+                        .split('&')
+                        .map(|segment| match segment.split_once('=') {
+                            Some((key, _)) => format!("{key}=[REDACTED]"),
+                            None => "[REDACTED]".to_owned(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("&")
+                });
+                if let Some(query) = redacted_query {
+                    parsed.set_query(Some(&query));
+                }
+                let remove_synthetic_path =
+                    !had_explicit_path && parsed.path() == "/" && parsed.query().is_none();
+                let mut sanitized = parsed.as_str().to_owned();
+                if remove_synthetic_path && sanitized.ends_with('/') {
+                    sanitized.pop();
+                }
+                sanitized
+            }
+            _ => fallback(),
+        }
+    };
+    let redacted = Redactor::redact_text(&sanitized, None);
     truncate_utf8(&redacted, MAX_DIALOG_TEXT_BYTES).to_owned()
 }
 
@@ -171,20 +279,19 @@ where
     serializer.serialize_str(&redact_dialog_text(value, None))
 }
 
-fn deserialize_dialog_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+#[allow(clippy::ptr_arg)]
+fn serialize_dialog_url<S>(value: &String, serializer: S) -> Result<S::Ok, S::Error>
 where
-    D: serde::Deserializer<'de>,
+    S: serde::Serializer,
 {
-    let value = String::deserialize(deserializer)?;
-    Ok(redact_dialog_baseline(&value))
+    serializer.serialize_str(&sanitize_dialog_url(value, None))
 }
 
 /// Validate one bounded ASCII dialog identifier.
 pub fn validate_dialog_id(id: &str) -> HermesResult<()> {
     let bytes = id.as_bytes();
-    let valid = !bytes.is_empty()
-        && bytes.len() <= MAX_DIALOG_ID_BYTES
-        && bytes[0].is_ascii_alphanumeric()
+    let valid = bytes.len() <= MAX_DIALOG_ID_BYTES
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
         && bytes
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
@@ -416,7 +523,7 @@ impl DialogRegistry {
                 .iter()
                 .position(|entry| !entry.in_flight && entry.dialog.id == dialog_id)
                 .ok_or(DialogSelectionError::Unknown { known: available })?;
-            let entry = &mut queue[index];
+            let entry = queue.get_mut(index).ok_or(DialogSelectionError::Empty)?;
             entry.in_flight = true;
             return Ok(entry.clone());
         }
@@ -427,7 +534,7 @@ impl DialogRegistry {
             .iter()
             .position(|entry| !entry.in_flight)
             .ok_or(DialogSelectionError::Empty)?;
-        let entry = &mut queue[index];
+        let entry = queue.get_mut(index).ok_or(DialogSelectionError::Empty)?;
         entry.in_flight = true;
         Ok(entry.clone())
     }
@@ -826,7 +933,7 @@ fn truncate_utf8(input: &str, maximum: usize) -> &str {
     while end > 0 && !input.is_char_boundary(end) {
         end -= 1;
     }
-    &input[..end]
+    input.get(..end).unwrap_or("")
 }
 
 fn structured_result(value: Value, is_error: bool) -> HermesResult<ToolResult> {
@@ -1391,6 +1498,123 @@ mod tests {
         let error = error["error"].as_str().unwrap();
         assert!(error.len() <= MAX_DIALOG_TEXT_BYTES, "{error}");
         assert!(!error.contains(&secret[..12]), "{error}");
+    }
+
+    #[test]
+    fn active_secret_redaction_precedes_baseline_pattern_redaction() {
+        let suffix = ".SUFFIX_LEAK_GUARD";
+        let secret = format!("sk-{}{}", "A".repeat(16), suffix);
+        let mut scope = SecretScope::in_memory();
+        scope.set("DIALOG_RAW_SECRET", &secret).unwrap();
+        let direct = PendingDialog::new(
+            "d-raw-secret",
+            "prompt",
+            &secret,
+            &secret,
+            &secret,
+            "target-1",
+        )
+        .bounded()
+        .unwrap();
+        let deserialized: PendingDialog = serde_json::from_value(json!({
+            "id": "d-raw-secret",
+            "dialog_type": "prompt",
+            "message": &secret,
+            "default_prompt": &secret,
+            "url": &secret,
+            "target_id": "target-1"
+        }))
+        .unwrap();
+
+        for dialog in [direct, deserialized] {
+            assert!(dialog.original_text.is_some());
+            assert!(dialog.message.ends_with(suffix), "{}", dialog.message);
+            let value = dialog.redacted_value(Some(&scope));
+            for field in ["message", "default_prompt", "url"] {
+                let text = value[field].as_str().unwrap();
+                assert!(!text.contains(suffix), "{text}");
+                assert!(!text.contains(&secret), "{text}");
+                assert!(text.contains("[REDACTED]"), "{text}");
+            }
+            assert!(!format!("{dialog:?}").contains(&secret));
+            assert!(!serde_json::to_string(&dialog).unwrap().contains(&secret));
+        }
+    }
+
+    #[test]
+    fn direct_and_deserialized_dialog_urls_sanitize_sensitive_parts() {
+        for (raw_url, expected_url) in [
+            ("https://example.invalid", "https://example.invalid"),
+            (
+                "https://example.test/?token=secret123456",
+                "https://example.test/?token=[REDACTED]",
+            ),
+            (
+                "https://alice:pass@example.test/p?opaque=val1&k=val2#frag",
+                "https://example.test/p?opaque=[REDACTED]&k=[REDACTED]",
+            ),
+            (
+                "file:///tmp/page.html?code=SECRET#frag",
+                "file:///tmp/page.html?code=[REDACTED]",
+            ),
+            (
+                "file://alice:pass@host/p?code=SECRET#frag",
+                "file://[REDACTED_URL]",
+            ),
+            ("about:blank?q=secret#frag", "about:blank?q=[REDACTED]"),
+        ] {
+            let dialog = PendingDialog::new("d-url", "alert", "Message", "", raw_url, "target-1")
+                .bounded()
+                .unwrap();
+            assert_eq!(dialog.url, expected_url);
+            assert_eq!(dialog.redacted_value(None)["url"], expected_url);
+        }
+
+        let raw_url = concat!(
+            "https://user:",
+            "pass@example.test/p",
+            "?token=value#fragment"
+        );
+        let expected_url = "https://example.test/p?token=[REDACTED]";
+        let deserialized: PendingDialog = serde_json::from_value(json!({
+            "id": "d-url",
+            "dialog_type": "alert",
+            "message": "Message",
+            "default_prompt": "",
+            "url": raw_url,
+            "target_id": "target-1"
+        }))
+        .unwrap();
+        assert_eq!(deserialized.url, expected_url);
+        assert!(deserialized.original_text.is_some());
+        assert_eq!(deserialized.redacted_value(None)["url"], expected_url);
+    }
+
+    #[test]
+    fn oversized_dialog_input_is_capped_before_registry_retention() {
+        let oversized = "x".repeat(4 * 1024 * 1024 + 1);
+        let dialog = PendingDialog::new(
+            "d-oversized",
+            "alert",
+            oversized,
+            "",
+            "https://example.test/",
+            "target-1",
+        );
+        assert!(dialog.message.len() <= MAX_DIALOG_TEXT_BYTES);
+        let raw = dialog.original_text.as_ref().unwrap();
+        assert_eq!(raw.message.len(), MAX_RAW_DIALOG_INPUT_BYTES);
+
+        let registry = DialogRegistry::new();
+        registry.enqueue("session-1", dialog).unwrap();
+        let retained = registry.pending_dialogs("session-1");
+        assert_eq!(retained.len(), 1);
+        let dialog = retained.first().unwrap();
+        assert!(dialog.message.len() <= MAX_DIALOG_TEXT_BYTES);
+        let raw = dialog.original_text.as_ref().unwrap();
+        assert_eq!(raw.message.len(), MAX_RAW_DIALOG_INPUT_BYTES);
+        assert!(raw.default_prompt.len() <= MAX_RAW_DIALOG_INPUT_BYTES);
+        assert!(raw.url.len() <= MAX_RAW_DIALOG_INPUT_BYTES);
     }
 
     #[test]

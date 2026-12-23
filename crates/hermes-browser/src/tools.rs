@@ -3,6 +3,7 @@
 #![allow(clippy::unnecessary_literal_bound)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
@@ -11,9 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::cdp::{
-    BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated, truncate_chars_checked,
-};
+use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
 use crate::run_steps::{
     BatchStep, LeaseFence, MAX_BATCH_STEPS, SessionLeaseFence, StepBatch, StepDispatcher,
     StepErrorKind, StepVerdict, run_steps as execute_steps,
@@ -53,6 +52,324 @@ const fn raw_dom_snapshot_bytes(max_chars: usize) -> usize {
         scaled
     } else {
         MAX_RAW_DOM_SNAPSHOT_BYTES
+    }
+}
+
+/// Extra DOM characters read beyond `max_chars` before redaction so a secret
+/// straddling the truncation boundary is captured in full.
+///
+/// The lookahead is bounded by [`RAW_DOM_HEADROOM_BYTES`] worth of characters,
+/// including the shared CDP slice headroom, so the existing pre-redaction byte
+/// cap still accepts every accepted slice.
+const SECRET_LOOKAHEAD_CHARS: usize = 15 * 1024;
+/// How far back from a truncation boundary to look for a straddling credential
+/// marker or token prefix.
+const CREDENTIAL_LOOKBACK_BYTES: usize = 4 * 1024;
+/// Truncation marker used by the shared character truncator.
+const TRUNCATION_MARKER: &str = "\n…[truncated]";
+
+/// Credential and token markers which must not be left cut mid-prefix at a
+/// truncation boundary.
+const INCOMPLETE_CREDENTIAL_MARKERS: &[&str] = &[
+    "-----BEGIN ",
+    "-----BEGIN",
+    "-----END ",
+    "-----END",
+    "sk-",
+    "pk-",
+    "rk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "eyJ",
+];
+
+/// Truncate an already-redacted DOM snapshot without bisecting a secret or an
+/// incomplete credential prefix at the cut.
+///
+/// The cut is first moved left by [`clamp_split_for_secret_values`] using the
+/// complete combined secret surface of the configured and invocation scopes, so
+/// a complete secret, its percent-encoded or base64-encoded variant, or a
+/// trailing prefix of a secret still arriving from the read window is never
+/// split — even when the secret comes only from the configured scope. It is
+/// then moved left again when a recognized credential/PEM header or token prefix
+/// straddles the cut, so the model never sees an incomplete structured
+/// credential to complete later.
+fn truncate_redacted_snapshot(
+    input: &str,
+    secret_values: &[String],
+    maximum: usize,
+) -> (String, bool) {
+    let count = input.chars().count();
+    if count <= maximum {
+        return (input.to_owned(), false);
+    }
+    let marker_len = TRUNCATION_MARKER.chars().count();
+    if maximum <= marker_len {
+        return (TRUNCATION_MARKER.chars().take(maximum).collect(), true);
+    }
+    let content_chars = maximum.saturating_sub(marker_len);
+    let cut = char_boundary_after(input, content_chars);
+    let cut = clamp_split_for_secret_values(input, cut, secret_values);
+    let cut = strip_trailing_incomplete_credential(input, cut);
+    let mut output = input.get(..cut).unwrap_or_default().to_owned();
+    output.push_str(TRUNCATION_MARKER);
+    (output, true)
+}
+
+fn char_boundary_after(input: &str, char_count: usize) -> usize {
+    input
+        .char_indices()
+        .nth(char_count)
+        .map_or(input.len(), |(index, _)| index)
+}
+
+/// Move `split` left so the visible prefix cannot end inside any secret value
+/// or any trailing prefix of a secret value that has not fully arrived yet.
+///
+/// Every complete occurrence that starts before `split` contributes an
+/// interval, and overlapping or adjacent occurrences are merged into maximal
+/// covered intervals before the cut is adjusted. A trailing prefix of a value
+/// at the end of `input` (the bounded read window) is merged in as well, so a
+/// secret longer than the remaining lookahead moves the cut to its start rather
+/// than exposing an incomplete prefix. The returned index is always a UTF-8
+/// character boundary and never exceeds the requested split.
+fn clamp_split_for_secret_values(input: &str, split: usize, secret_values: &[String]) -> usize {
+    let mut split = input.floor_char_boundary(split.min(input.len()));
+    if split == 0 {
+        return 0;
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for secret in secret_values {
+        if secret.is_empty() {
+            continue;
+        }
+        let mut search = 0_usize;
+        while let Some(found) = input
+            .get(search..)
+            .and_then(|rest| rest.find(secret.as_str()))
+        {
+            let start = search.saturating_add(found);
+            if start >= split {
+                break;
+            }
+            let Some(end) = start.checked_add(secret.len()) else {
+                break;
+            };
+            spans.push((start, end));
+            let advance = input
+                .get(start..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(1, char::len_utf8);
+            search = start.saturating_add(advance);
+        }
+        if let Some(start) = trailing_secret_prefix_start(input, secret)
+            && start < split
+        {
+            spans.push((start, input.len()));
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Option<(usize, usize)> = None;
+    for (start, end) in spans {
+        match merged {
+            Some((merged_start, merged_end)) if start <= merged_end => {
+                merged = Some((merged_start, merged_end.max(end)));
+            }
+            _ => {
+                if let Some((merged_start, merged_end)) = merged.take()
+                    && merged_start < split
+                    && split < merged_end
+                {
+                    split = merged_start;
+                }
+                merged = Some((start, end));
+            }
+        }
+    }
+    if let Some((merged_start, merged_end)) = merged
+        && merged_start < split
+        && split < merged_end
+    {
+        split = merged_start;
+    }
+    split
+}
+
+/// Return the byte start of the longest non-empty prefix of `secret` that is a
+/// suffix of `input`, or `None` when no such prefix exists.
+///
+/// The longest prefix is found with the same linear-time prefix-table scan used
+/// by the scope boundary clamp, which keeps a very long secret that is still
+/// arriving from triggering a quadratic suffix comparison.
+fn trailing_secret_prefix_start(input: &str, secret: &str) -> Option<usize> {
+    let needle = secret.as_bytes();
+    if needle.is_empty() || input.is_empty() {
+        return None;
+    }
+    let mut prefix = vec![0_usize; needle.len()];
+    let mut border = 0_usize;
+    for index in 1..needle.len() {
+        let Some(&current) = needle.get(index) else {
+            break;
+        };
+        while border > 0 {
+            match needle.get(border) {
+                Some(&previous) if current != previous => {
+                    border = prefix.get(border.saturating_sub(1)).copied().unwrap_or(0);
+                }
+                _ => break,
+            }
+        }
+        if needle
+            .get(border)
+            .is_some_and(|&previous| current == previous)
+        {
+            border += 1;
+        }
+        if let Some(slot) = prefix.get_mut(index) {
+            *slot = border;
+        }
+    }
+    let mut matched = 0_usize;
+    for (index, byte) in input.bytes().enumerate() {
+        while matched > 0 {
+            match needle.get(matched) {
+                Some(&expected) if byte != expected => {
+                    matched = prefix.get(matched.saturating_sub(1)).copied().unwrap_or(0);
+                }
+                _ => break,
+            }
+        }
+        if needle
+            .get(matched)
+            .is_some_and(|&expected| byte == expected)
+        {
+            matched += 1;
+        }
+        if matched == needle.len() && index + 1 < input.len() {
+            matched = prefix.get(matched.saturating_sub(1)).copied().unwrap_or(0);
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    let start = input.len().checked_sub(matched)?;
+    let suffix = input.get(start..)?;
+    secret.starts_with(suffix).then_some(start)
+}
+
+/// Move `cut` left to the start of a credential token whose prefix is the last
+/// visible text, so truncation cannot leave `-----BEGIN`, `sk-`, `ghp_`, or a
+/// similar marker dangling for a later step to complete.
+fn strip_trailing_incomplete_credential(input: &str, cut: usize) -> usize {
+    if cut == 0 || cut >= input.len() {
+        return cut;
+    }
+    let window_start = input.floor_char_boundary(cut.saturating_sub(CREDENTIAL_LOOKBACK_BYTES));
+    let Some(window) = input.get(window_start..cut) else {
+        return cut;
+    };
+    let mut best = cut;
+    for &marker in INCOMPLETE_CREDENTIAL_MARKERS {
+        let mut search = 0_usize;
+        while let Some(found) = window.get(search..).and_then(|rest| rest.find(marker)) {
+            let start = window_start.saturating_add(search).saturating_add(found);
+            if start >= cut {
+                break;
+            }
+            let token_end = credential_token_end(input, start, marker);
+            if token_end > cut {
+                best = best.min(start);
+            }
+            search = search.saturating_add(found).saturating_add(1);
+            if search >= window.len() {
+                break;
+            }
+        }
+        for length in (3..marker.len()).rev() {
+            let Some(prefix) = marker.get(..length) else {
+                continue;
+            };
+            if window.ends_with(prefix) {
+                best = best.min(cut.saturating_sub(length));
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn credential_token_end(input: &str, start: usize, marker: &str) -> usize {
+    let Some(rest) = input.get(start..) else {
+        return start;
+    };
+    if marker.starts_with("-----") {
+        return rest
+            .find('\n')
+            .map_or(input.len(), |offset| start.saturating_add(offset));
+    }
+    rest.char_indices()
+        .find(|(_, character)| character.is_whitespace())
+        .map_or(input.len(), |(offset, _)| start.saturating_add(offset))
+}
+
+/// RAII guard for a tab created by [`BrowserContextRegistry::open_tab`] but not
+/// yet registered with the session manager.
+///
+/// Arming the guard immediately after the target is created closes the transport
+/// best-effort if the registration future is cancelled before
+/// [`BrowserSessionManager::open_session`] inserts it. On the normal or ordinary
+/// error path the caller disarms the guard and keeps the existing explicit
+/// close/fallback behavior.
+struct PendingTabRegistration {
+    transport: Arc<dyn CdpTransport>,
+    armed: bool,
+}
+
+impl PendingTabRegistration {
+    fn arm(transport: Arc<dyn CdpTransport>) -> Self {
+        Self {
+            transport,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingTabRegistration {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let transport = Arc::clone(&self.transport);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let _close = handle.spawn(async move {
+                    let _ = tokio::time::timeout(CDP_CLOSE_TIMEOUT, transport.close()).await;
+                });
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cancelled tab registration dropped outside a runtime; skipping transport close"
+                );
+            }
+        }
     }
 }
 
@@ -152,15 +469,20 @@ impl BrowserTool {
                 Some(self.sessions.dialog_registry()),
             )
             .await?;
+        let mut pending = PendingTabRegistration::arm(Arc::clone(&transport));
         match self
             .sessions
             .open_session(session_id, tab, Arc::clone(&transport))
             .await
         {
-            Ok(_) => Ok(transport),
+            Ok(_) => {
+                pending.disarm();
+                Ok(transport)
+            }
             Err(error) => {
                 // A concurrent action may have registered this tab first; prefer its transport.
                 let existing = self.sessions.transport(session_id, tab).await;
+                pending.disarm();
                 let _ = tokio::time::timeout(CDP_CLOSE_TIMEOUT, transport.close()).await;
                 match existing {
                     Ok(existing) => Ok(existing),
@@ -231,15 +553,20 @@ impl BrowserTool {
                 Some(self.sessions.dialog_registry()),
             )
             .await?;
+        let mut pending = PendingTabRegistration::arm(Arc::clone(&transport));
         let opened = match self
             .sessions
             .open_session(session_id, &tab, Arc::clone(&transport))
             .await
         {
-            Ok(_) => true,
+            Ok(_) => {
+                pending.disarm();
+                true
+            }
             Err(error) => {
                 // A concurrent action may have registered this tab first; prefer its transport.
                 let existing = self.sessions.transport(session_id, &tab).await;
+                pending.disarm();
                 let _ = tokio::time::timeout(CDP_CLOSE_TIMEOUT, transport.close()).await;
                 if existing.is_err() {
                     return Err(error);
@@ -301,16 +628,25 @@ impl BrowserTool {
         let transport = self.ensure_transport(ctx.session_id.as_str(), &tab).await?;
         // Redact before truncating so neither caller-controlled `max_chars` nor
         // `MAX_DOM_SNAPSHOT_CHARS` can slice a secret mid-value and bypass matching.
-        // The raw read is capped first so a multi-megabyte DOM bomb is rejected
+        // Read a bounded secret-length lookahead past `max_chars` so a long secret
+        // straddling the cut is redacted in full, while the raw read stays inside
+        // the same pre-redaction byte cap that rejects a multi-megabyte DOM bomb
         // before the redaction scan or any truncation clone can allocate.
+        let read_chars = max_chars
+            .saturating_add(SECRET_LOOKAHEAD_CHARS)
+            .min(MAX_DOM_SNAPSHOT_CHARS);
         let raw_html = dom_snapshot_untruncated(
             transport.as_ref(),
-            max_chars,
+            read_chars,
             raw_dom_snapshot_bytes(max_chars),
         )
         .await?;
         let redacted_html = self.redactor.redact_with_scope(&raw_html, &ctx.secrets);
-        let (html, truncated) = truncate_chars_checked(&redacted_html, max_chars);
+        let (html, truncated) = truncate_redacted_snapshot(
+            &redacted_html,
+            &self.redactor.combined_secret_values(&ctx.secrets),
+            max_chars,
+        );
         let session_id = self
             .redactor
             .redact_with_scope(ctx.session_id.as_str(), &ctx.secrets);
@@ -800,20 +1136,95 @@ impl DesktopBackend for BrowserDesktopBackend {
     async fn annotate_preview(&self, annotation: &str, full_page: bool) -> HermesResult<String> {
         let annotation = required_text_value(annotation, "annotation", MAX_ANNOTATION_CHARS)?;
         let encoded = serde_json::to_string(annotation)?;
+        let element_id = next_annotation_element_id();
         let install = format!(
-            "(()=>{{const old=document.getElementById('hermes-preview-annotation');if(old)old.remove();const note=document.createElement('div');note.id='hermes-preview-annotation';note.textContent={encoded};note.style.cssText='position:fixed;left:12px;top:12px;z-index:2147483647;max-width:80vw;padding:8px 12px;background:#111;color:#fff;border:1px solid #aaa;font:14px sans-serif;white-space:pre-wrap';document.documentElement.appendChild(note);return true;}})()"
+            "(()=>{{const old=document.getElementById('{element_id}');if(old)old.remove();const note=document.createElement('div');note.id='{element_id}';note.textContent={encoded};note.style.cssText='position:fixed;left:12px;top:12px;z-index:2147483647;max-width:80vw;padding:8px 12px;background:#111;color:#fff;border:1px solid #aaa;font:14px sans-serif;white-space:pre-wrap';document.documentElement.appendChild(note);return true;}})()"
         );
+        // Arm cleanup before installing the overlay: cancellation during install
+        // or the screenshot await must still remove this invocation's element.
+        let mut cleanup = AnnotationCleanupGuard::arm(Arc::clone(&self.transport), element_id);
         self.transport.evaluate_js(&install).await?;
         let screenshot = self.screenshot(full_page).await;
-        let cleanup = self
-            .transport
-            .evaluate_js(
-                "(()=>{const note=document.getElementById('hermes-preview-annotation');if(note)note.remove();return true;})()",
-            )
-            .await;
-        match (screenshot, cleanup) {
-            (Ok(image), Ok(_)) => Ok(image),
+        let cleanup_result = cleanup.cleanup().await;
+        match (screenshot, cleanup_result) {
+            (Ok(image), Ok(())) => Ok(image),
             (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        }
+    }
+}
+
+/// Return a process-unique overlay element ID so concurrent previews cannot
+/// remove or replace each other's annotation.
+fn next_annotation_element_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "hermes-preview-annotation-{}",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn annotation_cleanup_expression(element_id: &str) -> String {
+    format!(
+        "(()=>{{const note=document.getElementById('{element_id}');if(note)note.remove();return true;}})()"
+    )
+}
+
+/// RAII cleanup for one annotation preview overlay.
+///
+/// It is armed before the overlay is installed, keeps the awaited cleanup on the
+/// normal and error paths, and disarms only after that cleanup succeeds. If the
+/// preview future is cancelled first, dropping the guard spawns a bounded
+/// best-effort removal of exactly this invocation's element ID.
+struct AnnotationCleanupGuard {
+    transport: Arc<dyn CdpTransport>,
+    element_id: String,
+    armed: bool,
+}
+
+impl AnnotationCleanupGuard {
+    fn arm(transport: Arc<dyn CdpTransport>, element_id: String) -> Self {
+        Self {
+            transport,
+            element_id,
+            armed: true,
+        }
+    }
+
+    async fn cleanup(&mut self) -> HermesResult<()> {
+        if !self.armed {
+            return Ok(());
+        }
+        let expression = annotation_cleanup_expression(&self.element_id);
+        let result = self.transport.evaluate_js(&expression).await.map(|_| ());
+        if result.is_ok() {
+            self.armed = false;
+        }
+        result
+    }
+}
+
+impl Drop for AnnotationCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let transport = Arc::clone(&self.transport);
+        let expression = annotation_cleanup_expression(&self.element_id);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let _cleanup = handle.spawn(async move {
+                    let _ =
+                        tokio::time::timeout(CDP_CLOSE_TIMEOUT, transport.evaluate_js(&expression))
+                            .await;
+                });
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cancelled annotation preview dropped outside a runtime; skipping overlay cleanup"
+                );
+            }
         }
     }
 }
@@ -826,6 +1237,9 @@ pub struct ComputerUseTool {
     redactor: VaultPreviewRedactor,
     lease_fence: Arc<dyn LeaseFence>,
     session_lease: Option<Arc<SessionLeaseFence>>,
+    /// Serializes single input actions against whole batches so backend
+    /// verdicts cannot be stolen across overlapping invocations.
+    input_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ComputerUseTool {
@@ -844,6 +1258,7 @@ impl ComputerUseTool {
             redactor: VaultPreviewRedactor::new(),
             lease_fence: Arc::clone(&session_lease) as Arc<dyn LeaseFence>,
             session_lease: Some(session_lease),
+            input_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -923,6 +1338,15 @@ impl ComputerUseTool {
                 | "key"
                 | "scroll"
         );
+        // Hold the exclusive input lock across the lease check, backend dispatch,
+        // and verdict drain so a single input can never interleave with a batch
+        // or another single input. `run_steps` acquires the same lock inside
+        // `run_steps_action`; the batch's inner dispatches stay unlocked.
+        let _input_guard = if input_action {
+            Some(self.input_lock.lock().await)
+        } else {
+            None
+        };
         if input_action {
             self.check_lease()?;
         }
@@ -975,6 +1399,10 @@ impl ComputerUseTool {
     }
 
     async fn run_steps_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        // Hold the exclusive input lock for the whole batch, including the
+        // initial verdict drain, so backend actions stay contiguous and no
+        // single input or other batch can steal a step verdict.
+        let _input_guard = self.input_lock.lock().await;
         // Drain any verdict left by an earlier action so it cannot leak into step 1.
         let _ = self.backend.take_last_verdict();
         let batch = StepBatch::preflight(args, self.viewport)
@@ -1484,85 +1912,133 @@ fn redact_browser_error(
 /// even when they match no registered secret. The scheme, host, and explicit
 /// port are retained for diagnostics.
 fn scrub_url_credentials(message: &str) -> String {
-    let mut sanitized = message.to_owned();
-    for candidate in url_candidates(message) {
-        if let Ok(url) = Url::parse(&candidate) {
-            let scrubbed = match (url.host_str(), url.port()) {
-                (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
-                (Some(host), None) => format!("{}://{host}", url.scheme()),
-                _ => format!("{}://[REDACTED_URL]", url.scheme()),
-            };
-            sanitized = sanitized.replace(&candidate, &scrubbed);
+    let spans = url_spans(message);
+    if spans.is_empty() {
+        return message.to_owned();
+    }
+    let mut sanitized = String::with_capacity(message.len());
+    let mut cursor = 0_usize;
+    for (start, end) in spans {
+        if start < cursor {
+            continue;
         }
+        if let Some(prefix) = message.get(cursor..start) {
+            sanitized.push_str(prefix);
+        }
+        let rendered = match message.get(start..end) {
+            Some(candidate) => scrub_one_url(candidate),
+            None => "[REDACTED_URL]".to_owned(),
+        };
+        sanitized.push_str(&rendered);
+        cursor = end;
+    }
+    if let Some(tail) = message.get(cursor..) {
+        sanitized.push_str(tail);
     }
     sanitized
 }
 
-/// Return the URL-shaped substrings of `message` that begin with one of the
-/// supported URL scheme prefixes.
+fn scrub_one_url(candidate: &str) -> String {
+    match Url::parse(candidate) {
+        Ok(url) => match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+            (Some(host), None) => format!("{}://{host}", url.scheme()),
+            _ => format!("{}://[REDACTED_URL]", url.scheme()),
+        },
+        // A matched URL span that still fails to parse must fail closed rather
+        // than leave its raw userinfo, query, or malformed authority visible.
+        Err(_) => "[REDACTED_URL]".to_owned(),
+    }
+}
+
+const URL_SCHEMES: &[&str] = &[
+    "http://",
+    "https://",
+    "ws://",
+    "wss://",
+    "ftp://",
+    "socks5://",
+    "file://",
+];
+const URL_SPLIT_PREDECESSORS: [char; 9] = [',', ';', ')', ']', '}', '>', '"', '\'', '('];
+
+/// Return the ordered, non-overlapping byte spans of URL-shaped substrings in
+/// `message` in one left-to-right scan.
 ///
 /// Whitespace-delimited tokens are scanned for every supported scheme
 /// occurrence, ASCII case-insensitively (`HTTPS://` matches `https://`).
-/// Trailing punctuation (`'`, `"`, `>`, `,`, `;`, `.`, `:`, `?`, `!`,
-/// `` ` ``) is stripped from each candidate. A closing bracket (`]`, `)`, or
-/// `}`) is stripped only while it closes a bracket that is not balanced by an
-/// opening bracket inside the candidate, so a bare IPv6 authority
-/// (`https://user:pass@[::1]`) and balanced path parentheses survive intact.
-/// One token may carry several URLs — a scheme occurrence preceded by a
-/// separator (`,`, `;`, `)`, `]`, `}`, `>`, `"`, `'`, `(`) starts a new
-/// candidate, so `https://a:b@h1,https://c:d@h2` yields two candidates while
-/// a scheme nested inside a longer URL (`?url=` in a query) keeps the token
-/// intact for exact parsing.
-fn url_candidates(message: &str) -> Vec<String> {
-    const SUPPORTED_SCHEMES: [&str; 6] = [
-        "http://",
-        "https://",
-        "ws://",
-        "wss://",
-        "ftp://",
-        "socks5://",
-    ];
-    const SPLIT_PREDECESSORS: [char; 9] = [',', ';', ')', ']', '}', '>', '"', '\'', '('];
-
-    let mut candidates = Vec::new();
-    for token in message.split_whitespace() {
-        // ASCII-lowercasing preserves byte offsets, so scheme positions found
-        // in the lowered copy index the original token exactly.
-        let lowered = token.to_ascii_lowercase();
-        let mut starts: Vec<usize> = Vec::new();
-        let mut cursor = 0_usize;
-        while let Some(offset) = SUPPORTED_SCHEMES
-            .into_iter()
-            .filter_map(|scheme| {
-                lowered
-                    .get(cursor..)
-                    .and_then(|rest| rest.find(scheme))
-                    .map(|found| cursor + found)
-            })
-            .min()
-        {
-            let splits = starts.is_empty()
-                || token[..offset]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|previous| SPLIT_PREDECESSORS.contains(&previous));
-            if splits {
-                starts.push(offset);
+/// A scheme occurrence preceded by a separator (`,`, `;`, `)`, `]`, `}`, `>`,
+/// `"`, `'`, `(`) starts a new candidate, so `https://a:b@h1,https://c:d@h2`
+/// yields two spans while a scheme nested inside a longer URL (`?url=` in a
+/// query) keeps the token intact for exact parsing.
+fn url_spans(message: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut in_token = false;
+    let mut starts: Vec<usize> = Vec::new();
+    let mut previous: Option<char> = None;
+    for (index, character) in message.char_indices() {
+        if character.is_whitespace() {
+            if in_token {
+                push_token_url_spans(message, index, &starts, &mut spans);
             }
-            cursor = offset + 1;
+            in_token = false;
+            starts.clear();
+            previous = None;
+            continue;
         }
-        for (index, &start) in starts.iter().enumerate() {
-            let end = starts.get(index + 1).copied().unwrap_or(token.len());
-            let Some(candidate) = token.get(start..end) else {
-                continue;
-            };
-            let candidate = trim_url_candidate(candidate);
-            if !candidate.is_empty() {
-                candidates.push(candidate.to_owned());
+        in_token = true;
+        if url_scheme_at(message, index) {
+            let splits = starts.is_empty()
+                || previous.is_some_and(|previous| URL_SPLIT_PREDECESSORS.contains(&previous));
+            if splits {
+                starts.push(index);
             }
+        }
+        previous = Some(character);
+    }
+    if in_token {
+        push_token_url_spans(message, message.len(), &starts, &mut spans);
+    }
+    spans
+}
+
+fn push_token_url_spans(
+    message: &str,
+    token_end: usize,
+    starts: &[usize],
+    spans: &mut Vec<(usize, usize)>,
+) {
+    for (index, &start) in starts.iter().enumerate() {
+        let candidate_end = starts.get(index + 1).copied().unwrap_or(token_end);
+        let Some(candidate) = message.get(start..candidate_end) else {
+            continue;
+        };
+        let candidate = trim_url_candidate(candidate);
+        if candidate.is_empty() {
+            continue;
+        }
+        let end = start.saturating_add(candidate.len());
+        if start < end {
+            spans.push((start, end));
         }
     }
-    candidates
+}
+
+fn url_scheme_at(message: &str, offset: usize) -> bool {
+    URL_SCHEMES.iter().any(|scheme| {
+        message
+            .get(offset..)
+            .and_then(|rest| rest.as_bytes().get(..scheme.len()))
+            .is_some_and(|bytes| bytes.eq_ignore_ascii_case(scheme.as_bytes()))
+    })
+}
+
+#[cfg(test)]
+fn url_candidates(message: &str) -> Vec<String> {
+    url_spans(message)
+        .into_iter()
+        .filter_map(|(start, end)| message.get(start..end).map(str::to_owned))
+        .collect()
 }
 
 /// Trim trailing sentence punctuation from one candidate URL while preserving
@@ -1984,6 +2460,42 @@ mod tests {
         }
     }
 
+    /// CDP transport serving a fixed DOM while honoring the in-page
+    /// `max_chars + 512` UTF-16 slice cap from the evaluated expression.
+    struct SliceCapDomTransport {
+        dom: String,
+    }
+
+    #[async_trait]
+    impl CdpTransport for SliceCapDomTransport {
+        async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
+            match method {
+                "Runtime.evaluate" => {
+                    let expression = params
+                        .get("expression")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let value = match expression_slice_limit(expression) {
+                        Some(limit) => self.dom.chars().take(limit).collect(),
+                        None => self.dom.clone(),
+                    };
+                    Ok(json!({"result": {"type": "string", "value": value}}))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    fn expression_slice_limit(expression: &str) -> Option<usize> {
+        let rest = expression.split_once("h.length>")?.1;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    }
+
     /// CDP transport returning one fixed base64 screenshot payload.
     struct ScreenshotTransport {
         data: String,
@@ -2018,6 +2530,113 @@ mod tests {
 
         async fn close(&self) -> HermesResult<()> {
             Ok(())
+        }
+    }
+
+    /// CDP transport counting best-effort closes.
+    #[derive(Default)]
+    struct CloseCountingTransport {
+        closes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl CdpTransport for CloseCountingTransport {
+        async fn command(&self, _method: &str, _params: Value) -> HermesResult<Value> {
+            Ok(json!({}))
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// CDP transport which records evaluations and never finishes a screenshot.
+    #[derive(Default)]
+    struct HangingScreenshotTransport {
+        evaluations: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl CdpTransport for HangingScreenshotTransport {
+        async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
+            match method {
+                "Runtime.evaluate" => {
+                    let expression = params
+                        .get("expression")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.evaluations.lock().unwrap().push(expression);
+                    Ok(json!({"result": {"type": "boolean", "value": true}}))
+                }
+                "Page.captureScreenshot" => std::future::pending::<HermesResult<Value>>().await,
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Desktop backend with observable action order and a per-action verdict.
+    #[derive(Default)]
+    struct SerializingBackend {
+        actions: std::sync::Mutex<Vec<String>>,
+        last_verdict: std::sync::atomic::AtomicU8,
+    }
+
+    #[async_trait]
+    impl DesktopBackend for SerializingBackend {
+        async fn mouse_move(&self, _x: f64, _y: f64) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn click(
+            &self,
+            _x: f64,
+            _y: f64,
+            _button: MouseButton,
+            _click_count: u8,
+        ) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn type_text(&self, text: &str) -> HermesResult<()> {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            self.actions.lock().unwrap().push(format!("type:{text}"));
+            let verdict = u8::from(text.starts_with('A'));
+            self.last_verdict.store(verdict, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn key(&self, _key: &str) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn scroll(&self, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn screenshot(&self, _full_page: bool) -> HermesResult<String> {
+            Ok(String::new())
+        }
+
+        async fn annotate_preview(
+            &self,
+            _annotation: &str,
+            _full_page: bool,
+        ) -> HermesResult<String> {
+            Ok(String::new())
+        }
+
+        fn take_last_verdict(&self) -> StepVerdict {
+            if self.last_verdict.swap(0, Ordering::SeqCst) == 1 {
+                StepVerdict::Verified
+            } else {
+                StepVerdict::Ok
+            }
         }
     }
 
@@ -2462,6 +3081,277 @@ mod tests {
             rendered.matches("https://example.invalid").count(),
             2,
             "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_redacts_long_secret_straddling_max_chars() {
+        let directory = TempDir::new().unwrap();
+        let secret = "z".repeat(700);
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("LONG_STRADDLE_SECRET", secret.clone()).unwrap();
+        let ctx = test_context(directory.path(), secrets);
+        let dom = format!("{}{}{}", "a".repeat(40), secret, "b".repeat(200));
+        let sessions = Arc::new(BrowserSessionManager::default());
+        sessions
+            .open_session(
+                ctx.session_id.as_str(),
+                "main",
+                Arc::new(StaticDomTransport { dom }),
+            )
+            .await
+            .unwrap();
+        let tool = BrowserTool::new(sessions, BrowserUrlPolicy::new_allow_private());
+        let snapshot = tool
+            .execute(json!({"action": "snapshot", "max_chars": 130}), &ctx)
+            .await
+            .unwrap();
+        let html = snapshot.metadata["html"].as_str().unwrap();
+        let secret_prefix: String = secret.chars().take(64).collect();
+        let secret_prefix = secret_prefix.as_str();
+        assert!(html.chars().count() <= 130, "{html}");
+        assert!(!html.contains(secret_prefix), "{html}");
+        assert_eq!(snapshot.metadata["truncated"], true);
+
+        // The boundary clamp alone must move a raw secret entirely out of the
+        // visible prefix, even when it is longer than the old 512-char headroom.
+        let raw = format!("{}{}{}", "a".repeat(40), secret, "b".repeat(200));
+        let secret_values = VaultPreviewRedactor::new().combined_secret_values(&ctx.secrets);
+        let (clamped, truncated) = truncate_redacted_snapshot(&raw, &secret_values, 130);
+        assert!(truncated);
+        assert!(!clamped.contains(secret_prefix), "{clamped}");
+        let expected_prefix = "a".repeat(40);
+        assert!(clamped.starts_with(expected_prefix.as_str()), "{clamped}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_configured_only_secret_beyond_lookahead_moves_truncation_cut() {
+        let directory = TempDir::new().unwrap();
+        let secret = "z".repeat(20_000);
+        let mut configured = SecretScope::in_memory();
+        configured
+            .set("CONFIGURED_ONLY_LONG_SECRET", secret.clone())
+            .unwrap();
+        let redactor = VaultPreviewRedactor::with_secrets(Arc::new(configured));
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let dom = format!("{}{}{}", "a".repeat(40), secret, "b".repeat(200));
+        let sessions = Arc::new(BrowserSessionManager::default());
+        sessions
+            .open_session(
+                ctx.session_id.as_str(),
+                "main",
+                Arc::new(SliceCapDomTransport { dom }),
+            )
+            .await
+            .unwrap();
+        let tool = BrowserTool::new(sessions, BrowserUrlPolicy::new_allow_private())
+            .with_redactor(redactor);
+        let snapshot = tool
+            .execute(json!({"action": "snapshot", "max_chars": 130}), &ctx)
+            .await
+            .unwrap();
+        let html = snapshot.metadata["html"].as_str().unwrap();
+        let secret_prefix: String = secret.chars().take(64).collect();
+        assert!(html.chars().count() <= 130, "{html}");
+        assert!(!html.contains(secret_prefix.as_str()), "{html}");
+        assert!(!html.contains('z'), "{html}");
+        assert_eq!(snapshot.metadata["truncated"], true);
+        let expected_prefix = "a".repeat(40);
+        assert!(html.starts_with(expected_prefix.as_str()), "{html}");
+    }
+
+    #[test]
+    fn truncation_strips_incomplete_pem_header_at_boundary() {
+        let header = concat!("-----BEGIN ", "PRIVATE KEY-----\n");
+        let text = format!("{}{}", "a".repeat(30), header);
+        let (rendered, truncated) = truncate_redacted_snapshot(&text, &[], 48);
+        assert!(truncated);
+        assert!(!rendered.contains("-----BEGIN"), "{rendered}");
+        assert!(!rendered.contains("PRIVATE"), "{rendered}");
+        let expected_prefix = "a".repeat(30);
+        assert!(rendered.starts_with(expected_prefix.as_str()), "{rendered}");
+    }
+
+    #[test]
+    fn truncation_respects_non_bmp_character_boundaries() {
+        let text = format!("{}{}", "😀".repeat(40), "secret-value-123456");
+        let (rendered, truncated) = truncate_redacted_snapshot(&text, &[], 30);
+        assert!(truncated);
+        assert!(rendered.chars().count() <= 30, "{rendered}");
+        let expected_prefix = "😀".repeat(17);
+        assert!(rendered.starts_with(expected_prefix.as_str()), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_pending_tab_registration_closes_transport() {
+        let transport = Arc::new(CloseCountingTransport::default());
+        let inner = Arc::clone(&transport) as Arc<dyn CdpTransport>;
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), async move {
+            let _pending = PendingTabRegistration::arm(inner);
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(cancelled.is_err());
+        for _ in 0..100 {
+            if transport.closes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(transport.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn annotation_preview_cancellation_removes_its_unique_overlay() {
+        let transport = Arc::new(HangingScreenshotTransport::default());
+        let backend = BrowserDesktopBackend::new(Arc::clone(&transport) as Arc<dyn CdpTransport>);
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            backend.annotate_preview("preview note", false),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        let mut evaluations = Vec::new();
+        for _ in 0..100 {
+            evaluations = transport.evaluations.lock().unwrap().clone();
+            if evaluations.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(evaluations.len() >= 2, "{evaluations:?}");
+        let install = &evaluations[0];
+        let cleanup = &evaluations[1];
+        assert!(
+            install.contains("note.id='hermes-preview-annotation-"),
+            "{install}"
+        );
+        assert!(
+            cleanup.contains("getElementById") && cleanup.contains("note.remove()"),
+            "{cleanup}"
+        );
+        let install_id = install
+            .split("note.id='")
+            .nth(1)
+            .and_then(|tail| tail.split('\'').next())
+            .unwrap();
+        let cleanup_id = cleanup
+            .split("getElementById('")
+            .nth(1)
+            .and_then(|tail| tail.split('\'').next())
+            .unwrap();
+        assert_eq!(install_id, cleanup_id);
+    }
+
+    #[test]
+    fn annotation_element_ids_are_unique() {
+        assert_ne!(next_annotation_element_id(), next_annotation_element_id());
+    }
+
+    #[test]
+    fn scrub_url_credentials_handles_overlapping_malformed_and_multiple_urls() {
+        let overlapping = "first https://h/a second https://h/abc?private=opaque";
+        let rendered = scrub_url_credentials(overlapping);
+        assert!(!rendered.contains("private"), "{rendered}");
+        assert!(!rendered.contains("opaque"), "{rendered}");
+        assert_eq!(rendered.matches("https://h").count(), 2, "{rendered}");
+
+        let malformed = concat!(
+            "dial https://svc",
+            ":",
+            "s3cr3t@",
+            "example.invalid:bad now"
+        );
+        let rendered = scrub_url_credentials(malformed);
+        assert!(rendered.contains("[REDACTED_URL]"), "{rendered}");
+        assert!(!rendered.contains("svc"), "{rendered}");
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("example.invalid"), "{rendered}");
+
+        let multiple = concat!(
+            "first https://svc",
+            ":",
+            "one@",
+            "one.invalid/x?q=1",
+            " second https://svc",
+            ":",
+            "two@",
+            "two.invalid:8443"
+        );
+        let rendered = scrub_url_credentials(multiple);
+        assert!(!rendered.contains("one@"), "{rendered}");
+        assert!(!rendered.contains("two@"), "{rendered}");
+        assert!(!rendered.contains("q=1"), "{rendered}");
+        assert!(rendered.contains("https://one.invalid"), "{rendered}");
+        assert!(rendered.contains("https://two.invalid:8443"), "{rendered}");
+    }
+
+    #[test]
+    fn url_scrubbing_scales_linearly_with_repeated_schemes_and_urls() {
+        let repeated_schemes = "http://".repeat(5_000);
+        let repeated_urls = "https://h/a?private=x ".repeat(5_000);
+        let started = std::time::Instant::now();
+        assert_eq!(url_candidates(&repeated_schemes).len(), 1);
+        let rendered = scrub_url_credentials(&repeated_urls);
+        let elapsed = started.elapsed();
+        assert_eq!(rendered.matches("https://h").count(), 5_000);
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn computer_use_input_lock_serializes_batches_and_isolates_verdicts() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(SerializingBackend::default());
+        let tool = Arc::new(ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::new(100, 100).unwrap(),
+        ));
+        let batch_a = json!({
+            "action": "run_steps",
+            "steps": [
+                {"action": "type", "text": "A1"},
+                {"action": "type", "text": "A2"}
+            ]
+        });
+        let batch_b = json!({
+            "action": "run_steps",
+            "steps": [
+                {"action": "type", "text": "B1"},
+                {"action": "type", "text": "B2"}
+            ]
+        });
+
+        let (result_a, result_b) =
+            tokio::join!(tool.execute(batch_a, &ctx), tool.execute(batch_b, &ctx),);
+        let result_a = result_a.unwrap();
+        let result_b = result_b.unwrap();
+        assert_eq!(result_a.metadata["steps"][0]["verdict"], "verified");
+        assert_eq!(result_a.metadata["steps"][1]["verdict"], "verified");
+        assert_eq!(result_b.metadata["steps"][0]["verdict"], "ok");
+        assert_eq!(result_b.metadata["steps"][1]["verdict"], "ok");
+
+        let actions = backend.actions.lock().unwrap().clone();
+        assert_eq!(actions.len(), 4, "{actions:?}");
+        let a_positions: Vec<usize> = actions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, action)| action.starts_with("type:A").then_some(index))
+            .collect();
+        let b_positions: Vec<usize> = actions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, action)| action.starts_with("type:B").then_some(index))
+            .collect();
+        assert_eq!(a_positions.len(), 2, "{actions:?}");
+        assert_eq!(b_positions.len(), 2, "{actions:?}");
+        let a_last = *a_positions.last().unwrap();
+        let b_last = *b_positions.last().unwrap();
+        let a_first = *a_positions.first().unwrap();
+        let b_first = *b_positions.first().unwrap();
+        assert!(
+            a_last < b_first || b_last < a_first,
+            "batches interleaved: {actions:?}"
         );
     }
 }

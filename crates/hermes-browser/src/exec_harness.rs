@@ -54,6 +54,44 @@ pub const MAX_EXEC_ENV_KEY_BYTES: usize = 256;
 /// Maximum UTF-8 bytes in one environment value.
 pub const MAX_EXEC_ENV_VALUE_BYTES: usize = 4096;
 
+/// Extra bytes retained per stream beyond [`MAX_EXEC_OUTPUT_BYTES`] when an
+/// invocation carries a redaction scope.
+///
+/// The lookahead gives the redactor enough of a secret straddling the
+/// model-visible cap to recognize and substitute it before the captured stream
+/// is cut. A secret longer than this window is still handled by the trailing
+/// prefix clamp at the cut.
+const EXEC_REDACTION_LOOKAHEAD_BYTES: usize = 4 * 1024;
+/// How far back from a redaction cut to look for a straddling credential
+/// marker or token prefix.
+const EXEC_CREDENTIAL_LOOKBACK_BYTES: usize = 4 * 1024;
+
+/// Credential and token markers which must not be left cut mid-prefix at an
+/// output truncation boundary.
+const EXEC_INCOMPLETE_CREDENTIAL_MARKERS: &[&str] = &[
+    "-----BEGIN ",
+    "-----BEGIN",
+    "-----END ",
+    "-----END",
+    "sk-",
+    "pk-",
+    "rk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "eyJ",
+];
+
 const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPE_CHUNK_BYTES: usize = 8192;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(1);
@@ -103,6 +141,10 @@ pub fn derive_sidecar_name(name: &str) -> HermesResult<String> {
         ));
     }
     if name.len() <= 57
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -186,16 +228,17 @@ pub fn resolve_and_read_script(
 
 /// Anonymous executable copy of the exact byte buffer approved by the operator.
 ///
-/// The sealed descriptor keeps `FD_CLOEXEC` for its entire lifetime; no
-/// descriptor flag is ever mutated with a post-open `fcntl`. Direct-exec
+/// The sealed descriptor keeps `FD_CLOEXEC` for its entire lifetime; its
+/// flags are never mutated with a post-open `fcntl`. Direct-exec
 /// formats spawn through the sealed descriptor's `/proc/self/fd` path (the
 /// kernel resolves it during `execve` before closing close-on-exec
 /// descriptors), and `#!` interpreter scripts spawn through a per-invocation
-/// read-only descriptor opened without `O_CLOEXEC` atomically at open time
-/// under `SCRIPT_SPAWN_LOCK` (see `spawn_program` on Linux).
+/// read-only descriptor opened with `O_CLOEXEC` and cleared only under
+/// `SCRIPT_SPAWN_LOCK` (see `spawn_program` on Linux).
 #[derive(Clone, Debug)]
 pub struct MaterializedApprovedScript {
     path: PathBuf,
+    sha256: String,
     #[cfg(target_os = "linux")]
     #[cfg_attr(not(test), allow(dead_code))]
     descriptor: Arc<OwnedFd>,
@@ -221,27 +264,41 @@ impl MaterializedApprovedScript {
     /// inherits no descriptor at all. `#!` interpreter scripts are the
     /// exception, because the interpreter reopens the script path inside the
     /// child after `execve`; for those this opens a fresh read-only
-    /// descriptor without `O_CLOEXEC` atomically at open time — under
-    /// [`SCRIPT_SPAWN_LOCK`], so no concurrent spawn on any other thread can
-    /// inherit it — returns its `/proc/self/fd` path as the child program,
-    /// and the caller drops the descriptor as soon as the spawn completes,
-    /// so the inheritable descriptor exists only for the single serialized
-    /// spawn that needs it.
+    /// descriptor with `O_CLOEXEC`, clears that flag only while
+    /// [`SCRIPT_SPAWN_LOCK`] is held, returns its `/proc/self/fd` path as the
+    /// child program, and the caller drops the descriptor as soon as the
+    /// spawn completes, so the inheritable descriptor exists only for the
+    /// single serialized spawn that needs it.
     #[cfg(target_os = "linux")]
     fn spawn_program(&self) -> HermesResult<Option<(PathBuf, OwnedFd)>> {
         use std::os::fd::AsRawFd as _;
 
         use rustix::fs::{CWD, Mode, OFlags, openat};
+        use rustix::io::{FdFlags, fcntl_setfd};
 
         if !self.interpreter_script {
             return Ok(None);
         }
-        let descriptor =
-            openat(CWD, self.path.as_path(), OFlags::RDONLY, Mode::empty()).map_err(|error| {
-                HermesError::Tool(format!(
-                    "failed to prepare approved script descriptor: {error}"
-                ))
-            })?;
+        let descriptor = openat(
+            CWD,
+            self.path.as_path(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            HermesError::Tool(format!(
+                "failed to prepare approved script descriptor: {error}"
+            ))
+        })?;
+        // `prepare_approved_spawn` holds SCRIPT_SPAWN_LOCK across this clear,
+        // the serialized spawn, and the descriptor drop, so no other spawning
+        // thread can inherit the transient descriptor after its close-on-exec
+        // flag is removed.
+        fcntl_setfd(&descriptor, FdFlags::empty()).map_err(|error| {
+            HermesError::Tool(format!(
+                "failed to enable approved script inheritance: {error}"
+            ))
+        })?;
         let path = PathBuf::from(format!("/proc/self/fd/{}", descriptor.as_raw_fd()));
         Ok(Some((path, descriptor)))
     }
@@ -249,7 +306,7 @@ impl MaterializedApprovedScript {
 
 impl PartialEq for MaterializedApprovedScript {
     fn eq(&self, other: &Self) -> bool {
-        self.path == other.path
+        self.path == other.path && self.sha256 == other.sha256
     }
 }
 
@@ -303,6 +360,7 @@ pub fn materialize_approved_script(
     let path = PathBuf::from(format!("/proc/self/fd/{}", descriptor.as_raw_fd()));
     Ok(MaterializedApprovedScript {
         path,
+        sha256: script.sha256().to_owned(),
         descriptor,
         interpreter_script: script.bytes().starts_with(b"#!"),
     })
@@ -548,15 +606,15 @@ impl ExecTabOwnership {
 
     /// Forget a manually closed target so teardown cannot close it again.
     pub fn remove_created(&mut self, target_id: &str) -> bool {
-        let removed = self.created.remove(target_id);
+        if !self.created.remove(target_id) {
+            return false;
+        }
         if self.current.as_deref() == Some(target_id) {
             self.current = None;
         }
-        removed
-            && self
-                .registry
-                .release(self.scope_id, target_id)
-                .is_ok_and(|released| released)
+        self.registry
+            .release(self.scope_id, target_id)
+            .is_ok_and(|released| released)
     }
 
     /// Atomically detach and return only targets still attributed to this owner.
@@ -568,11 +626,11 @@ impl ExecTabOwnership {
             .is_some_and(|current| created.contains(current))
         {
             self.current = None;
-        } else if let Some(current) = self.current.as_deref() {
-            // A current target that survives teardown is kept as a record
-            // only; the claim its pointer took is released with the teardown.
-            let _ = self.registry.release(self.scope_id, current);
         }
+        // A current target that was never created survives as a record and
+        // keeps its registry claim: clearing the pointer would make the
+        // registry release it here, while keeping an unclaimed pointer would
+        // violate the ownership invariant. Drop releases that final claim.
         created
             .into_iter()
             .filter(|target_id| {
@@ -587,6 +645,9 @@ impl ExecTabOwnership {
 impl Drop for ExecTabOwnership {
     fn drop(&mut self) {
         let _ = self.drain_owned_for_teardown();
+        if let Some(current) = self.current.as_deref() {
+            let _ = self.registry.release(self.scope_id, current);
+        }
     }
 }
 
@@ -687,6 +748,9 @@ fn call_identity_key(request: &ExecApprovalRequest) -> CallIdentityKey {
 #[derive(Debug)]
 struct GrantStoreInner {
     grants: BTreeMap<ExecApprovalRequest, GrantEntry>,
+    /// Absolute monotonic deadline after which each closed call identity may be
+    /// re-issued. Expiration is stored forward from the close so a fresh-boot
+    /// monotonic clock never needs to represent a time before process start.
     closed: BTreeMap<CallIdentityKey, Instant>,
     ttl: Duration,
 }
@@ -795,9 +859,15 @@ impl ExecGrantStore {
     /// and a consumed invocation is recorded as closed so it can never be
     /// re-issued or consumed again.
     pub fn consume(&self, request: &ExecApprovalRequest) -> HermesResult<ExecApprovalGrant> {
+        validate_approval_request(request)?;
         let mut inner = self.lock()?;
         let now = Instant::now();
         prune_grants(&mut inner, now);
+        if inner.closed.contains_key(&call_identity_key(request)) {
+            return Err(HermesError::Security(
+                "the approval call identity is already closed".to_owned(),
+            ));
+        }
         let entry = inner.grants.get(request).cloned().ok_or_else(|| {
             HermesError::Security("no unconsumed approval grant matches this invocation".to_owned())
         })?;
@@ -845,6 +915,12 @@ impl ExecGrantStore {
         let now = Instant::now();
         prune_grants(&mut inner, now);
         let request = find_script_request(&inner, session_id, canonical_workspace_root, call_id)?;
+        validate_approval_request(&request)?;
+        if inner.closed.contains_key(&call_identity_key(&request)) {
+            return Err(HermesError::Security(
+                "the approval call identity is already closed".to_owned(),
+            ));
+        }
         if request.invocation_sha256 != invocation_sha256 {
             return Err(HermesError::Security(
                 "browser_exec invocation does not match its approved argument digest".to_owned(),
@@ -969,15 +1045,29 @@ fn canonical_workspace_root(ctx: &ToolContext) -> HermesResult<PathBuf> {
 
 fn prune_grants(inner: &mut GrantStoreInner, now: Instant) {
     let ttl = inner.ttl;
-    inner
-        .grants
-        .retain(|_, entry| now.saturating_duration_since(entry.issued_at) < ttl);
+    let mut expired_identities = Vec::new();
+    inner.grants.retain(|request, entry| {
+        let expired = now.saturating_duration_since(entry.issued_at) >= ttl;
+        if expired {
+            expired_identities.push(call_identity_key(request));
+        }
+        !expired
+    });
+    // An expired grant must still tombstone its call identity: without this,
+    // the same `call_id` could be replayed with an altered payload inside the
+    // 24-hour replay window after its original grant ages out.
+    for identity in expired_identities {
+        let expires_at = now.checked_add(CLOSED_TOMBSTONE_RETENTION).unwrap_or(now);
+        inner
+            .closed
+            .entry(identity)
+            .and_modify(|existing| *existing = (*existing).max(expires_at))
+            .or_insert(expires_at);
+    }
     // Closed identities block re-issue only inside their bounded replay
     // window; beyond it they are pruned so the tombstone set cannot grow
     // without bound and permanently deny new issuance.
-    inner.closed.retain(|_, closed_at| {
-        now.saturating_duration_since(*closed_at) < CLOSED_TOMBSTONE_RETENTION
-    });
+    inner.closed.retain(|_, expires_at| now < *expires_at);
 }
 
 /// Record `request` as closed by call identity so a revoked or consumed
@@ -998,8 +1088,18 @@ fn record_closed(
     request: &ExecApprovalRequest,
     now: Instant,
 ) -> HermesResult<()> {
+    validate_approval_request(request)?;
     let identity = call_identity_key(request);
-    let reserved = inner.grants.remove(request).is_some();
+    // Grants are keyed by the complete request, but a call identity is closed
+    // by `(session, workspace, call_id)`. Remove every grant carrying the
+    // identity, including one with a mismatched invocation digest, so a
+    // revocation can never leave a live grant behind under a different key.
+    let mut reserved = false;
+    inner.grants.retain(|existing, _| {
+        let matches = call_identity_key(existing) == identity;
+        reserved |= matches;
+        !matches
+    });
     if !reserved && !inner.closed.contains_key(&identity) {
         prune_grants(inner, now);
         if inner.closed.len().saturating_add(inner.grants.len()) >= MAX_CLOSED_TOMBSTONES {
@@ -1007,8 +1107,20 @@ fn record_closed(
                 "closed execution approval tombstone limit of {MAX_CLOSED_TOMBSTONES} has been reached"
             )));
         }
+        // A revocation for an identity that was never issued only needs to
+        // survive one grant TTL, not the full consumed-grant replay window.
+        // Expire forward so a fresh-boot monotonic clock can always represent
+        // the deadline.
+        let expires_at = now.checked_add(inner.ttl).unwrap_or(now);
+        inner.closed.insert(identity.clone(), expires_at);
+    } else if reserved {
+        let expires_at = now.checked_add(CLOSED_TOMBSTONE_RETENTION).unwrap_or(now);
+        inner
+            .closed
+            .entry(identity.clone())
+            .and_modify(|existing| *existing = (*existing).max(expires_at))
+            .or_insert(expires_at);
     }
-    inner.closed.insert(identity.clone(), now);
     evict_closed_overflow(inner, &identity, now);
     Ok(())
 }
@@ -1025,16 +1137,14 @@ fn record_closed(
 /// can produce.
 fn evict_closed_overflow(inner: &mut GrantStoreInner, keep: &CallIdentityKey, now: Instant) {
     // Evicted tombstones prefer already-expired entries first, then the
-    // oldest remaining entry; `keep` is never evicted.
-    let expired = |closed_at: &&Instant| {
-        now.saturating_duration_since(**closed_at) >= CLOSED_TOMBSTONE_RETENTION
-    };
+    // entry with the earliest expiration; `keep` is never evicted.
+    let expired = |expires_at: &&Instant| now >= **expires_at;
     while inner.closed.len() > MAX_CLOSED_TOMBSTONES {
         let oldest = inner
             .closed
             .iter()
             .filter(|(key, _)| *key != keep)
-            .min_by_key(|(_, closed_at)| (!expired(closed_at), **closed_at))
+            .min_by_key(|(_, expires_at)| (!expired(expires_at), **expires_at))
             .map(|(key, _)| (*key).clone());
         match oldest {
             Some(key) => {
@@ -1274,6 +1384,7 @@ struct PreparedExecInvocation {
 fn prepare_exec_invocation(
     args: &Value,
     ctx: &ToolContext,
+    script_path: &Path,
     script_sha256: &str,
 ) -> HermesResult<PreparedExecInvocation> {
     let cwd = optional_exec_string(args, "cwd")?.unwrap_or(".");
@@ -1289,6 +1400,7 @@ fn prepare_exec_invocation(
     let timeout_secs = exec_timeout_secs(args)?;
     let max_output_bytes = exec_output_cap(args)?;
     let invocation_sha256 = canonical_invocation_sha256(
+        script_path,
         script_sha256,
         &script_args,
         &cwd,
@@ -1315,6 +1427,7 @@ fn hash_invocation_field(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 fn canonical_invocation_sha256(
+    script_path: &Path,
     script_sha256: &str,
     script_args: &[String],
     canonical_cwd: &Path,
@@ -1324,6 +1437,7 @@ fn canonical_invocation_sha256(
 ) -> String {
     let mut hasher = Sha256::new();
     hash_invocation_field(&mut hasher, b"hermes-browser-exec-invocation-v1");
+    hash_invocation_field(&mut hasher, script_path.as_os_str().as_encoded_bytes());
     hash_invocation_field(&mut hasher, script_sha256.as_bytes());
     let argument_count = u64::try_from(script_args.len()).unwrap_or(u64::MAX);
     hasher.update(argument_count.to_be_bytes());
@@ -1344,7 +1458,7 @@ fn canonical_invocation_sha256(
 }
 
 /// One direct argv invocation with a clean environment and bounded pipes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ScriptInvocation {
     /// Executable followed by literal arguments; no command string is interpreted.
     pub argv: Vec<OsString>,
@@ -1357,6 +1471,8 @@ pub struct ScriptInvocation {
     /// Combined standard output and standard error retention limit.
     pub max_output_bytes: usize,
     approved_script: Option<MaterializedApprovedScript>,
+    redaction_scope: Option<Arc<SecretScope>>,
+    capture_limit: usize,
 }
 
 impl ScriptInvocation {
@@ -1370,6 +1486,8 @@ impl ScriptInvocation {
             env_allowlist: Vec::new(),
             max_output_bytes: MAX_EXEC_OUTPUT_BYTES,
             approved_script: None,
+            redaction_scope: None,
+            capture_limit: MAX_EXEC_OUTPUT_BYTES,
         }
     }
 
@@ -1377,9 +1495,28 @@ impl ScriptInvocation {
         self.approved_script = Some(approved_script);
         self
     }
+
+    fn with_redaction_scope(mut self, scope: Arc<SecretScope>) -> Self {
+        self.redaction_scope = Some(scope);
+        self.capture_limit = MAX_EXEC_OUTPUT_BYTES.saturating_add(EXEC_REDACTION_LOOKAHEAD_BYTES);
+        self
+    }
 }
 
-/// Captured direct-child result with raw output bounded before UTF-8 decoding.
+impl PartialEq for ScriptInvocation {
+    fn eq(&self, other: &Self) -> bool {
+        self.argv == other.argv
+            && self.cwd == other.cwd
+            && self.timeout == other.timeout
+            && self.env_allowlist == other.env_allowlist
+            && self.max_output_bytes == other.max_output_bytes
+            && self.approved_script == other.approved_script
+    }
+}
+
+impl Eq for ScriptInvocation {}
+
+/// Captured direct-child result with bounded, optionally redacted streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptOutput {
@@ -1409,18 +1546,33 @@ impl ScriptOutput {
     }
 
     /// Enforce a deterministic combined cap, retaining standard output first.
+    ///
+    /// A valid UTF-8 stream is cut only on a character boundary, while a
+    /// non-UTF-8 byte stream falls back to the exact byte cap.
     #[must_use]
     pub fn bounded(mut self, max_output_bytes: usize) -> Self {
         let original_len = self.stdout.len().saturating_add(self.stderr.len());
         if self.stdout.len() > max_output_bytes {
-            self.stdout.truncate(max_output_bytes);
+            truncate_output_bytes(&mut self.stdout, max_output_bytes);
             self.stderr.clear();
         } else {
             let remaining = max_output_bytes.saturating_sub(self.stdout.len());
-            self.stderr.truncate(remaining);
+            truncate_output_bytes(&mut self.stderr, remaining);
         }
         self.truncated = self.truncated || original_len > max_output_bytes;
         self
+    }
+}
+
+fn truncate_output_bytes(bytes: &mut Vec<u8>, max_bytes: usize) {
+    if bytes.len() <= max_bytes {
+        return;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let bounded = truncate_utf8_bytes(text, max_bytes).len();
+        bytes.truncate(bounded);
+    } else {
+        bytes.truncate(max_bytes);
     }
 }
 
@@ -1437,28 +1589,43 @@ pub trait ScriptRunner: Send + Sync {
 /// cancellation, and spawn errors release all owned resources, with best-effort
 /// descendant containment as described at the module level.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct TokioScriptRunner;
+pub struct TokioScriptRunner {
+    require_approved_script: bool,
+}
 
 impl TokioScriptRunner {
     /// Construct a process-group-contained runner.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            require_approved_script: false,
+        }
+    }
+
+    /// Construct a runner that refuses invocations without a materialized
+    /// approved script snapshot.
+    #[must_use]
+    pub const fn requiring_approved_script() -> Self {
+        Self {
+            require_approved_script: true,
+        }
     }
 }
 
 /// Serializes every approved spawn window.
 ///
-/// A `#!` script's per-spawn descriptor is opened without `O_CLOEXEC`
-/// because the child's interpreter reopens the script through it after
-/// `execve`, so any other spawn racing on another thread would inherit that
-/// descriptor. [`prepare_approved_spawn`] therefore takes this lock for
+/// A `#!` script's per-spawn descriptor is opened with `O_CLOEXEC` and then
+/// has that flag cleared because the child's interpreter reopens the script
+/// through it after `execve`, so any other spawn racing on another thread
+/// could inherit that descriptor. [`prepare_approved_spawn`] therefore takes
+/// this lock for
 /// every spawn — interpreter and direct-exec alike — and holds it from
 /// before any descriptor is opened until the spawn completes and the
 /// descriptor is dropped, so concurrent `TokioScriptRunner::run` calls on
 /// other Tokio threads can never inherit an approved script's descriptor.
-/// The module forbids `unsafe`, so the close-on-exec flag cannot be flipped
-/// in a `pre_exec`; the narrow lock is the confinement boundary instead.
+/// The module forbids `unsafe`, so the close-on-exec flag cannot be changed
+/// in a `pre_exec`; clearing it just before the serialized spawn makes the
+/// narrow lock the confinement boundary instead.
 #[cfg(target_os = "linux")]
 static SCRIPT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1480,8 +1647,8 @@ struct ScriptSpawnWindow {
 /// Serialize one approved spawn, opening its per-spawn descriptor.
 ///
 /// Every spawn — interpreter or direct-exec — acquires
-/// [`SCRIPT_SPAWN_LOCK`] before any inheritable descriptor is opened and
-/// keeps it across the whole open-descriptor, `command.spawn()`,
+/// [`SCRIPT_SPAWN_LOCK`] before the per-spawn descriptor is opened and keeps
+/// it across the whole open, flag-clear, `command.spawn()`, and
 /// drop-descriptor window, so a spawn racing on another thread can never
 /// inherit an open non-`O_CLOEXEC` descriptor. An interpreter script's argv
 /// program is additionally replaced with its per-spawn descriptor path; the
@@ -1498,7 +1665,10 @@ fn prepare_approved_spawn(invocation: &mut ScriptInvocation) -> HermesResult<Scr
     };
     match spawned {
         Some((path, descriptor)) => {
-            invocation.argv[0] = path.into_os_string();
+            let program = invocation.argv.first_mut().ok_or_else(|| {
+                HermesError::Validation("script invocation argv must not be empty".to_owned())
+            })?;
+            *program = path.into_os_string();
             Ok(ScriptSpawnWindow {
                 descriptor: Some(descriptor),
                 _guard: guard,
@@ -1535,6 +1705,11 @@ impl ScriptRunner for TokioScriptRunner {
         if !cfg!(target_os = "linux") {
             return Err(HermesError::Security(
                 "process-group-contained approved execution is supported only on Linux".to_owned(),
+            ));
+        }
+        if self.require_approved_script && invocation.approved_script.is_none() {
+            return Err(HermesError::Security(
+                "approved script execution requires a materialized approved script".to_owned(),
             ));
         }
         validate_invocation(&invocation)?;
@@ -1574,9 +1749,12 @@ impl ScriptRunner for TokioScriptRunner {
         let stderr = child.stderr.take().ok_or_else(|| {
             HermesError::Tool("approved script standard error pipe was unavailable".to_owned())
         })?;
-        let capture = Arc::new(AsyncMutex::new(OutputCapture::new(
-            invocation.max_output_bytes,
-        )));
+        let capture_limit = if invocation.redaction_scope.is_some() {
+            invocation.capture_limit
+        } else {
+            invocation.max_output_bytes
+        };
+        let capture = Arc::new(AsyncMutex::new(OutputCapture::new(capture_limit)));
         let mut stdout_task =
             tokio::spawn(drain_pipe(stdout, PipeKind::Stdout, Arc::clone(&capture)));
         let mut stderr_task =
@@ -1599,7 +1777,7 @@ impl ScriptRunner for TokioScriptRunner {
         drain_readers(&mut stdout_task, &mut stderr_task, &capture).await?;
         reader_cleanup.disarm();
         let output = capture.lock().await.finish(status, timed_out);
-        Ok(output.bounded(invocation.max_output_bytes))
+        Ok(finish_script_output(output, &invocation))
     }
 }
 
@@ -1659,14 +1837,12 @@ fn kill_exec_process_group(_group_id: u32) {}
 /// Wait for the direct child while keeping it unreaped, signal surviving group
 /// members while the leader still pins the process-group ID, then reap.
 ///
-/// Invariant: the guard is disarmed before the leader is reaped on every
-/// path, so a reaped process-group ID (which the kernel may already have
-/// recycled onto an unrelated process group) is never signaled afterwards.
-/// On the unreaped-exit path the group is killed (which disarms the guard)
-/// before the reap. On the direct-wait fallback, when `waitid(WNOWAIT)`
-/// cannot observe the exit, the guard is disarmed without signaling before
-/// `child.wait()` reaps: containment degrades rather than racing a kill
-/// against group-ID recycling.
+/// Invariant: the guard stays armed while `child.wait()` is pending and is
+/// disarmed immediately after that wait returns, so teardown can still signal
+/// the group on timeout or cancellation while never signaling a reaped
+/// process-group ID that the kernel may have recycled onto an unrelated
+/// process group. On the unreaped-exit path the group is killed (which
+/// disarms the guard) before the reap.
 #[cfg(all(
     unix,
     not(any(
@@ -1687,25 +1863,23 @@ async fn wait_and_cleanup_group(
     let target = child
         .id()
         .filter(|&id| pgid == Some(id) && id > 1)
-        .and_then(|id| {
-            i32::try_from(id)
-                .ok()
-                .and_then(Pid::from_raw)
-                .map(|pid| (id, pid))
-        });
-    if let Some((raw_pid, pid)) = target
+        .and_then(|id| i32::try_from(id).ok().and_then(Pid::from_raw));
+    if let Some(pid) = target
         && wait_for_exit_unreaped(pid).await
     {
-        kill_exec_process_group(raw_pid);
         process_group.kill_group();
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
     }
-    // Direct-wait fallback: the leader is about to be reaped unseen, so the
-    // guard must be disarmed first (see the invariant above).
+    // Keep the guard armed while the direct wait is pending: a timeout or
+    // cancellation may drop this future while the child is still alive, and
+    // teardown must still be able to kill its whole process group. Disarm
+    // immediately after the leader is reaped, before any later signal can
+    // target a recycled process-group ID.
+    let status = child.wait().await;
     process_group.disarm();
-    child.wait().await
+    status
 }
 
 #[cfg(not(all(
@@ -1722,10 +1896,11 @@ async fn wait_and_cleanup_group(
     child: &mut Child,
     process_group: &mut ProcessGroupGuard,
 ) -> std::io::Result<ExitStatus> {
-    // Group signaling is unavailable here anyway; disarming keeps the
-    // never-signal-after-reap invariant uniform across platforms.
+    // Group signaling is unavailable here anyway, but keep the same
+    // never-signal-after-reap ordering: disarm only after the wait returns.
+    let status = child.wait().await;
     process_group.disarm();
-    child.wait().await
+    status
 }
 
 #[cfg(all(
@@ -1747,7 +1922,8 @@ async fn wait_for_exit_unreaped(pid: rustix::process::Pid) -> bool {
     let Ok(mut sigchld) = signal(SignalKind::child()) else {
         loop {
             match waitid(WaitId::Pid(pid), options) {
-                Ok(status) => return status.is_some(),
+                Ok(Some(_)) => return true,
+                Ok(None) => tokio::time::sleep(Duration::from_millis(10)).await,
                 Err(Errno::INTR) => {}
                 Err(_) => return false,
             }
@@ -1787,6 +1963,15 @@ fn validate_invocation(invocation: &ScriptInvocation) -> HermesResult<()> {
             "script invocation has an empty program or too many arguments".to_owned(),
         ));
     }
+    if invocation
+        .argv
+        .iter()
+        .any(|argument| argument.as_encoded_bytes().contains(&0))
+    {
+        return Err(HermesError::Validation(
+            "script invocation arguments must not contain NUL".to_owned(),
+        ));
+    }
     let argument_bytes = invocation.argv.iter().try_fold(0_usize, |total, argument| {
         let total = total.saturating_add(argument.len());
         (total <= MAX_EXEC_ARGUMENT_BYTES).then_some(total)
@@ -1812,14 +1997,18 @@ fn validate_invocation(invocation: &ScriptInvocation) -> HermesResult<()> {
             "script output cap must be between 1 and {MAX_EXEC_OUTPUT_BYTES} bytes"
         )));
     }
-    if invocation.env_allowlist.len() > MAX_EXEC_ENVIRONMENT_ENTRIES {
+    validate_environment(&invocation.env_allowlist)
+}
+
+fn validate_environment(environment: &[(OsString, OsString)]) -> HermesResult<()> {
+    if environment.len() > MAX_EXEC_ENVIRONMENT_ENTRIES {
         return Err(HermesError::Validation(format!(
             "script environment exceeds {MAX_EXEC_ENVIRONMENT_ENTRIES} entries"
         )));
     }
     let mut seen = BTreeSet::new();
     let mut environment_bytes = 0_usize;
-    for (key, value) in &invocation.env_allowlist {
+    for (key, value) in environment {
         let key_text = key.to_str().ok_or_else(|| {
             HermesError::Validation("script environment keys must be UTF-8".to_owned())
         })?;
@@ -1895,6 +2084,405 @@ impl OutputCapture {
             timed_out,
         }
     }
+}
+
+/// Redact both complete captured streams in place.
+///
+/// Redaction runs over everything the capture retained, including the
+/// lookahead beyond [`MAX_EXEC_OUTPUT_BYTES`], so a secret straddling the
+/// caller's cap is substituted before any truncation is applied.
+fn redact_script_output(mut output: ScriptOutput, scope: &SecretScope) -> ScriptOutput {
+    let redactor = VaultPreviewRedactor::new();
+    let stdout = redactor.redact_with_scope(&String::from_utf8_lossy(&output.stdout), scope);
+    let stderr = redactor.redact_with_scope(&String::from_utf8_lossy(&output.stderr), scope);
+    output.stdout = stdout.into_bytes();
+    output.stderr = stderr.into_bytes();
+    output
+}
+
+/// Redact a complete captured result, then bound it without splitting a
+/// secret, an encoded secret variant, or a structured credential prefix.
+///
+/// The pre-redaction byte length is retained so a stream that exceeded the
+/// caller's cap keeps reporting truncation even when redaction made the
+/// visible text shorter, and the combined secret surface is collected once
+/// for both the redaction pass and the trailing-prefix clamp.
+fn finish_redacted_script_output(
+    output: ScriptOutput,
+    scope: &SecretScope,
+    max_output_bytes: usize,
+) -> ScriptOutput {
+    let redactor = VaultPreviewRedactor::new();
+    let secret_values = redactor.combined_secret_values(scope);
+    let raw_output_bytes = output.stdout.len().saturating_add(output.stderr.len());
+    let capture_truncated = output.truncated;
+    let output = redact_script_output(output, scope);
+    bounded_redacted_script_output(
+        output,
+        max_output_bytes,
+        &secret_values,
+        capture_truncated,
+        raw_output_bytes,
+    )
+}
+
+/// Redact the complete captured streams before applying the caller's output
+/// cap, so varying that cap cannot bisect a secret and leak its prefix.
+///
+/// Without a redaction scope this delegates directly to
+/// [`ScriptOutput::bounded`] and preserves its byte-for-byte behavior.
+fn finish_script_output(output: ScriptOutput, invocation: &ScriptInvocation) -> ScriptOutput {
+    match invocation.redaction_scope.as_deref() {
+        Some(scope) => finish_redacted_script_output(output, scope, invocation.max_output_bytes),
+        None => output.bounded(invocation.max_output_bytes),
+    }
+}
+
+/// Apply [`ScriptOutput::bounded`] semantics to already-redacted streams while
+/// moving every cut left off a secret payload.
+///
+/// Output remains prioritized over error output exactly as in
+/// [`ScriptOutput::bounded`]: when standard output exceeds the cap, standard
+/// error is discarded; otherwise it receives the remaining budget. Every cut
+/// is passed through [`safe_redacted_cut`], and the result is marked truncated
+/// whenever capture, redaction, or either cut omitted bytes.
+fn bounded_redacted_script_output(
+    mut output: ScriptOutput,
+    max_output_bytes: usize,
+    secret_values: &[String],
+    capture_truncated: bool,
+    raw_output_bytes: usize,
+) -> ScriptOutput {
+    let original_stdout_len = output.stdout.len();
+    let original_stderr_len = output.stderr.len();
+    let original_len = original_stdout_len.saturating_add(original_stderr_len);
+
+    let Ok(stdout_text) = std::str::from_utf8(&output.stdout) else {
+        return output.bounded(max_output_bytes);
+    };
+    let stdout_cut = safe_redacted_cut(
+        stdout_text,
+        original_stdout_len.min(max_output_bytes),
+        secret_values,
+        capture_truncated,
+    );
+    let mut trimmed = stdout_cut < original_stdout_len;
+    let stdout = stdout_text
+        .get(..stdout_cut)
+        .unwrap_or_default()
+        .to_owned()
+        .into_bytes();
+
+    let stderr = if original_stdout_len > max_output_bytes {
+        trimmed |= original_stderr_len > 0;
+        Vec::new()
+    } else {
+        let remaining = max_output_bytes.saturating_sub(original_stdout_len);
+        let Ok(stderr_text) = std::str::from_utf8(&output.stderr) else {
+            return output.bounded(max_output_bytes);
+        };
+        let stderr_cut = safe_redacted_cut(
+            stderr_text,
+            original_stderr_len.min(remaining),
+            secret_values,
+            capture_truncated,
+        );
+        trimmed |= stderr_cut < original_stderr_len;
+        stderr_text
+            .get(..stderr_cut)
+            .unwrap_or_default()
+            .to_owned()
+            .into_bytes()
+    };
+
+    output.stdout = stdout;
+    output.stderr = stderr;
+    output.truncated = capture_truncated
+        || raw_output_bytes > max_output_bytes
+        || original_len > max_output_bytes
+        || trimmed;
+    output
+}
+
+/// Return the safe byte cut for an already-redacted stream.
+///
+/// A cut inside the retained text is moved left off complete secret
+/// occurrences, trailing incomplete secret prefixes, and straddling
+/// credential/PEM markers. A cut at the end of the retained text is also
+/// moved left when capture itself was truncated, because that end is then an
+/// arbitrary byte boundary inside a possibly longer secret or credential.
+fn safe_redacted_cut(
+    input: &str,
+    desired_cut: usize,
+    secret_values: &[String],
+    capture_truncated: bool,
+) -> usize {
+    let desired = input.floor_char_boundary(desired_cut.min(input.len()));
+    if desired < input.len() {
+        let cut = clamp_split_for_secret_values(input, desired, secret_values);
+        strip_trailing_incomplete_credential(input, cut)
+    } else if capture_truncated {
+        clamp_truncated_redacted_tail(input, secret_values)
+    } else {
+        desired
+    }
+}
+
+/// Move the end of a capture-truncated stream left past any trailing secret
+/// prefix or unterminated credential marker.
+fn clamp_truncated_redacted_tail(input: &str, secret_values: &[String]) -> usize {
+    let mut cut = input.len();
+    for secret in secret_values {
+        if let Some(start) = trailing_secret_prefix_start(input, secret) {
+            cut = cut.min(start);
+        }
+    }
+    let mut cut = strip_truncated_credential_tail(input, cut);
+    loop {
+        let next = clamp_split_for_secret_values(input, cut, secret_values);
+        let next = strip_trailing_incomplete_credential(input, next);
+        if next == cut {
+            return cut;
+        }
+        cut = next;
+        if cut == 0 {
+            return 0;
+        }
+    }
+}
+
+/// Move `split` left so the visible prefix cannot end inside any secret value
+/// or any trailing prefix of a secret value that has not fully arrived yet.
+///
+/// Mirrors the browser preview invariant: every complete occurrence that
+/// starts before `split` contributes an interval, overlapping or adjacent
+/// occurrences are merged into maximal covered intervals, and a trailing
+/// prefix of a value at the end of `input` (the bounded capture window) is
+/// merged in as well. A secret longer than the lookahead therefore moves the
+/// cut to its start instead of exposing an incomplete prefix. The returned
+/// index is always a UTF-8 character boundary and never exceeds `split`.
+fn clamp_split_for_secret_values(input: &str, split: usize, secret_values: &[String]) -> usize {
+    let mut split = input.floor_char_boundary(split.min(input.len()));
+    if split == 0 {
+        return 0;
+    }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for secret in secret_values {
+        if secret.is_empty() {
+            continue;
+        }
+        let mut search = 0_usize;
+        while let Some(found) = input
+            .get(search..)
+            .and_then(|rest| rest.find(secret.as_str()))
+        {
+            let start = search.saturating_add(found);
+            if start >= split {
+                break;
+            }
+            let Some(end) = start.checked_add(secret.len()) else {
+                break;
+            };
+            spans.push((start, end));
+            let advance = input
+                .get(start..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(1, char::len_utf8);
+            search = start.saturating_add(advance);
+        }
+        if let Some(start) = trailing_secret_prefix_start(input, secret)
+            && start < split
+        {
+            spans.push((start, input.len()));
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Option<(usize, usize)> = None;
+    for (start, end) in spans {
+        match merged {
+            Some((merged_start, merged_end)) if start <= merged_end => {
+                merged = Some((merged_start, merged_end.max(end)));
+            }
+            _ => {
+                if let Some((merged_start, merged_end)) = merged.take()
+                    && merged_start < split
+                    && split < merged_end
+                {
+                    split = merged_start;
+                }
+                merged = Some((start, end));
+            }
+        }
+    }
+    if let Some((merged_start, merged_end)) = merged
+        && merged_start < split
+        && split < merged_end
+    {
+        split = merged_start;
+    }
+    split
+}
+
+/// Return the byte start of the longest non-empty prefix of `secret` that is a
+/// suffix of `input`, or `None` when no such prefix exists.
+///
+/// The prefix table keeps a very long secret that is still arriving from
+/// triggering a quadratic suffix comparison.
+fn trailing_secret_prefix_start(input: &str, secret: &str) -> Option<usize> {
+    let needle = secret.as_bytes();
+    if needle.is_empty() || input.is_empty() {
+        return None;
+    }
+    let mut prefix = vec![0_usize; needle.len()];
+    let mut border = 0_usize;
+    for index in 1..needle.len() {
+        let Some(&current) = needle.get(index) else {
+            break;
+        };
+        while border > 0 {
+            match needle.get(border) {
+                Some(&previous) if current != previous => {
+                    border = prefix.get(border.saturating_sub(1)).copied().unwrap_or(0);
+                }
+                _ => break,
+            }
+        }
+        if needle
+            .get(border)
+            .is_some_and(|&previous| current == previous)
+        {
+            border += 1;
+        }
+        if let Some(slot) = prefix.get_mut(index) {
+            *slot = border;
+        }
+    }
+    let mut matched = 0_usize;
+    for (index, byte) in input.bytes().enumerate() {
+        while matched > 0 {
+            match needle.get(matched) {
+                Some(&expected) if byte != expected => {
+                    matched = prefix.get(matched.saturating_sub(1)).copied().unwrap_or(0);
+                }
+                _ => break,
+            }
+        }
+        if needle
+            .get(matched)
+            .is_some_and(|&expected| byte == expected)
+        {
+            matched += 1;
+        }
+        if matched == needle.len() && index.saturating_add(1) < input.len() {
+            matched = prefix.get(matched.saturating_sub(1)).copied().unwrap_or(0);
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    let start = input.len().checked_sub(matched)?;
+    let suffix = input.get(start..)?;
+    secret.starts_with(suffix).then_some(start)
+}
+
+/// Move `cut` left to the start of a credential token whose prefix straddles
+/// the cut, so truncation cannot leave `-----BEGIN`, `sk-`, `ghp_`, `AKIA`,
+/// or a similar marker dangling for a later step to complete.
+fn strip_trailing_incomplete_credential(input: &str, cut: usize) -> usize {
+    if cut == 0 || cut >= input.len() {
+        return cut;
+    }
+    let window_start =
+        input.floor_char_boundary(cut.saturating_sub(EXEC_CREDENTIAL_LOOKBACK_BYTES));
+    let Some(window) = input.get(window_start..cut) else {
+        return cut;
+    };
+    let mut best = cut;
+    for &marker in EXEC_INCOMPLETE_CREDENTIAL_MARKERS {
+        let mut search = 0_usize;
+        while let Some(found) = window.get(search..).and_then(|rest| rest.find(marker)) {
+            let start = window_start.saturating_add(search).saturating_add(found);
+            if start >= cut {
+                break;
+            }
+            let token_end = credential_token_end(input, start, marker);
+            if token_end > cut {
+                best = best.min(start);
+            }
+            search = search.saturating_add(found).saturating_add(1);
+            if search >= window.len() {
+                break;
+            }
+        }
+        for length in (3..marker.len()).rev() {
+            let Some(prefix) = marker.get(..length) else {
+                continue;
+            };
+            if window.ends_with(prefix) {
+                best = best.min(cut.saturating_sub(length));
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Move `cut` left past an unterminated credential token at a capture-truncated
+/// stream end, where the missing terminator is itself evidence of truncation.
+fn strip_truncated_credential_tail(input: &str, cut: usize) -> usize {
+    let cut = input.floor_char_boundary(cut.min(input.len()));
+    if cut == 0 {
+        return 0;
+    }
+    let window_start =
+        input.floor_char_boundary(cut.saturating_sub(EXEC_CREDENTIAL_LOOKBACK_BYTES));
+    let Some(window) = input.get(window_start..cut) else {
+        return cut;
+    };
+    let mut best = cut;
+    for &marker in EXEC_INCOMPLETE_CREDENTIAL_MARKERS {
+        for length in (3..marker.len()).rev() {
+            let Some(prefix) = marker.get(..length) else {
+                continue;
+            };
+            if window.ends_with(prefix) {
+                best = best.min(cut.saturating_sub(length));
+                break;
+            }
+        }
+        let mut search = 0_usize;
+        while let Some(found) = window.get(search..).and_then(|rest| rest.find(marker)) {
+            let start = window_start.saturating_add(search).saturating_add(found);
+            if start >= cut {
+                break;
+            }
+            let token_end = credential_token_end(input, start, marker);
+            if token_end >= cut {
+                best = best.min(start);
+            }
+            search = search.saturating_add(found).saturating_add(1);
+            if search >= window.len() {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Return the byte offset at which the credential token starting at `start`
+/// ends, or the input length when no terminator is present.
+fn credential_token_end(input: &str, start: usize, marker: &str) -> usize {
+    let Some(rest) = input.get(start..) else {
+        return start;
+    };
+    if marker.starts_with("-----") {
+        return rest
+            .find('\n')
+            .map_or(input.len(), |offset| start.saturating_add(offset));
+    }
+    rest.char_indices()
+        .find(|(_, character)| character.is_whitespace())
+        .map_or(input.len(), |(offset, _)| start.saturating_add(offset))
 }
 
 async fn drain_pipe<R>(
@@ -2032,15 +2620,21 @@ fn is_credential_env_key(key: &str) -> bool {
         .any(|word| uppercase.contains(word))
 }
 
+/// Explicit marker appended when the environment preview omits any content.
+const ENV_PREVIEW_TRUNCATION_MARKER: &str = "[truncated]";
+
 fn redacted_env_preview(
     environment: &[(OsString, OsString)],
     secrets: &SecretScope,
 ) -> Vec<String> {
+    let content_budget = MAX_ENV_PREVIEW_BYTES.saturating_sub(ENV_PREVIEW_TRUNCATION_MARKER.len());
     let mut preview = Vec::new();
     let mut used = 0_usize;
+    let mut truncated = false;
     for (key, value) in environment {
-        let remaining = MAX_ENV_PREVIEW_BYTES.saturating_sub(used);
+        let remaining = content_budget.saturating_sub(used);
         if remaining == 0 {
+            truncated = true;
             break;
         }
         let key_text = key.to_string_lossy();
@@ -2056,11 +2650,35 @@ fn redacted_env_preview(
             let line = format!("{}={}", key_text, value.to_string_lossy());
             Redactor::redact_text(&line, Some(secrets))
         };
-        let line = truncate_utf8_bytes(&line, remaining).to_owned();
+        if line.len() > remaining {
+            let mut line = truncate_utf8_bytes(&line, remaining).to_owned();
+            trim_partial_redaction_marker(&mut line);
+            preview.push(line);
+            truncated = true;
+            break;
+        }
         used = used.saturating_add(line.len());
         preview.push(line);
     }
+    if truncated {
+        preview.push(ENV_PREVIEW_TRUNCATION_MARKER.to_owned());
+    }
     preview
+}
+
+/// Drop a trailing fragment of `[REDACTED]` so truncation never turns a
+/// complete redaction marker into an apparently unredacted prefix.
+fn trim_partial_redaction_marker(text: &mut String) {
+    const MARKER: &str = "[REDACTED]";
+    let Some(start) = text.rfind('[') else {
+        return;
+    };
+    let Some(suffix) = text.get(start..) else {
+        return;
+    };
+    if suffix.len() < MARKER.len() && MARKER.starts_with(suffix) {
+        text.truncate(start);
+    }
 }
 
 /// Approval-gated browser script tool.
@@ -2082,7 +2700,10 @@ impl BrowserExecTool {
     /// Construct the tool with the process-group-contained Tokio runner.
     #[must_use]
     pub fn with_tokio_runner(approvals: impl Into<Arc<ExecApprovalGate>>) -> Self {
-        Self::new(Arc::new(TokioScriptRunner::new()), approvals)
+        Self::new(
+            Arc::new(TokioScriptRunner::requiring_approved_script()),
+            approvals,
+        )
     }
 
     /// Return the shared approval gate used to issue bound grants.
@@ -2197,7 +2818,8 @@ impl Tool for BrowserExecTool {
             &ctx.path_policy,
             Path::new(script_path),
         )?);
-        let prepared_invocation = prepare_exec_invocation(args, ctx, script.sha256())?;
+        let prepared_invocation =
+            prepare_exec_invocation(args, ctx, Path::new(script_path), script.sha256())?;
         let env_keys: Vec<_> = prepared_invocation
             .environment
             .iter()
@@ -2257,14 +2879,36 @@ impl Tool for BrowserExecTool {
             &workspace_root,
             call_id,
         )?;
-        let prepared_invocation =
-            prepare_exec_invocation(&args, ctx, &approved_request.script_sha256)?;
-        let grant = self.approvals.consume_script(
+        let prepared_invocation = (|| -> HermesResult<PreparedExecInvocation> {
+            let script_path = required_exec_string(&args, "script")?;
+            prepare_exec_invocation(
+                &args,
+                ctx,
+                Path::new(script_path),
+                &approved_request.script_sha256,
+            )
+        })();
+        let prepared_invocation = match prepared_invocation {
+            Ok(prepared_invocation) => prepared_invocation,
+            Err(error) => {
+                // A preparation failure after the grant was peeked must close
+                // the identity, or the single-use approval could be retried.
+                let _ = self.approvals.store().revoke(&approved_request);
+                return Err(error);
+            }
+        };
+        let grant = match self.approvals.consume_script(
             ctx.session_id.as_str(),
             &workspace_root,
             call_id,
             &prepared_invocation.invocation_sha256,
-        )?;
+        ) {
+            Ok(grant) => grant,
+            Err(error) => {
+                let _ = self.approvals.store().revoke(&approved_request);
+                return Err(error);
+            }
+        };
         let script = grant.script().ok_or_else(|| {
             HermesError::Security("approved execution grant has no script snapshot".to_owned())
         })?;
@@ -2300,9 +2944,12 @@ impl Tool for BrowserExecTool {
         invocation.timeout = Duration::from_secs(prepared_invocation.timeout_secs);
         invocation.max_output_bytes = prepared_invocation.max_output_bytes;
         invocation.env_allowlist = prepared_invocation.environment;
-        invocation = invocation.with_approved_script(materialized);
+        invocation = invocation
+            .with_approved_script(materialized)
+            .with_redaction_scope(Arc::clone(&ctx.secrets));
         let output_cap = invocation.max_output_bytes;
-        let output = self.runner.run(invocation).await?.bounded(output_cap);
+        let output = self.runner.run(invocation).await?;
+        let output = finish_redacted_script_output(output, &ctx.secrets, output_cap);
 
         let metadata = VaultPreviewRedactor::new().redact_json_with_scope(
             &json!({
@@ -2505,10 +3152,9 @@ fn exec_environment(args: &Value) -> HermesResult<Vec<(OsString, OsString)>> {
         })?;
         environment.insert(OsString::from(key), OsString::from(value));
     }
-    let mut probe = ScriptInvocation::new(vec![OsString::from("probe")], std::env::temp_dir());
-    probe.env_allowlist = environment.into_iter().collect();
-    validate_invocation(&probe)?;
-    Ok(probe.env_allowlist)
+    let environment = environment.into_iter().collect::<Vec<_>>();
+    validate_environment(&environment)?;
+    Ok(environment)
 }
 
 /// Deterministic test runner which records invocations and never retries.
@@ -2561,7 +3207,7 @@ impl ScriptRunner for MockScriptRunner {
             HermesError::Tool("deterministic runner state is unavailable".to_owned())
         })?;
         match result.clone() {
-            MockScriptResult::Output(output) => Ok(output.bounded(invocation.max_output_bytes)),
+            MockScriptResult::Output(output) => Ok(finish_script_output(output, &invocation)),
             MockScriptResult::Cancelled => Err(HermesError::Cancelled(
                 "deterministic script invocation cancelled".to_owned(),
             )),
@@ -2572,6 +3218,13 @@ impl ScriptRunner for MockScriptRunner {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use hermes_core::{ApprovalConfig, ApprovalMode, HermesHome, SessionId};
+    use hermes_security::ApprovalEngine;
+    use hermes_skills::SkillManager;
+    use hermes_storage::StateStore;
+    use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
+    use serde_json::json;
+
     use super::*;
 
     fn request(root: &Path, call_id: &str) -> ExecApprovalRequest {
@@ -2582,6 +3235,31 @@ mod tests {
             "11".repeat(32),
             call_id,
         )
+    }
+
+    fn tool_context(root: &Path, call_id: &str, secrets: SecretScope) -> ToolContext {
+        let home = HermesHome::new(root, "default").unwrap();
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
+        ToolContext {
+            call_id: Some(call_id.to_owned()),
+            workspace_root: root.to_path_buf(),
+            path_policy: PathPolicy::new(root).unwrap(),
+            approval: ApprovalEngine::new(ApprovalConfig {
+                mode: ApprovalMode::Yolo,
+                ..ApprovalConfig::default()
+            })
+            .unwrap(),
+            store: Arc::new(StateStore::open_in_memory().unwrap()),
+            skills: Arc::new(SkillManager::new(&home, Vec::new())),
+            hermes_home: home,
+            terminal,
+            bg_processes: Arc::new(BackgroundProcessRegistry::new(root.to_path_buf())),
+            session_id: SessionId("session".to_owned()),
+            secrets: Arc::new(secrets),
+            delegation_depth: 0,
+            max_delegation_depth: 2,
+            subagent_runner: None,
+        }
     }
 
     #[test]
@@ -2631,6 +3309,286 @@ mod tests {
     }
 
     #[test]
+    fn script_output_bounded_preserves_utf8_character_boundaries() {
+        let output = ScriptOutput::completed(Some(0), "éé".as_bytes().to_vec(), Vec::new());
+        let bounded = output.bounded(3);
+        assert_eq!(bounded.stdout, "é".as_bytes().to_vec());
+        assert!(bounded.truncated);
+
+        let output = ScriptOutput::completed(Some(0), b"ok".to_vec(), "éé".as_bytes().to_vec());
+        let bounded = output.bounded(4);
+        assert_eq!(bounded.stderr, "é".as_bytes().to_vec());
+        assert!(bounded.truncated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_wait_keeps_the_process_group_armed_until_teardown() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let mut process_group = ProcessGroupGuard::new(child.id());
+        assert!(process_group.pgid.is_some());
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            wait_and_cleanup_group(&mut child, &mut process_group),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert!(
+            process_group.pgid.is_some(),
+            "a cancelled direct wait must leave the group armed for teardown"
+        );
+
+        let status = terminate_and_reap(&mut child, &mut process_group).await;
+        assert!(status.is_some());
+        assert!(process_group.pgid.is_none());
+    }
+
+    #[test]
+    fn sidecar_names_starting_with_punctuation_are_hashed() {
+        for name in ["-leading", ".leading", "_leading"] {
+            let derived = derive_sidecar_name(name).unwrap();
+            assert!(derived.starts_with('h'), "{derived}");
+            assert_eq!(derived.len(), 64, "{derived}");
+            assert!(
+                derived
+                    .get(1..)
+                    .is_some_and(|digest| digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                "{derived}"
+            );
+        }
+        assert_eq!(derive_sidecar_name("safe-name").unwrap(), "safe-name");
+    }
+
+    #[test]
+    fn environment_preview_marks_truncation_and_never_cuts_a_redaction_token() {
+        let environment = vec![(
+            OsString::from("BIG_VALUE"),
+            OsString::from("x".repeat(MAX_ENV_PREVIEW_BYTES.saturating_mul(2))),
+        )];
+        let preview = redacted_env_preview(&environment, &SecretScope::in_memory());
+        assert_eq!(
+            preview.last().map(String::as_str),
+            Some(ENV_PREVIEW_TRUNCATION_MARKER)
+        );
+        assert!(preview.iter().map(String::len).sum::<usize>() <= MAX_ENV_PREVIEW_BYTES);
+
+        let mut partial = String::from("PASSWORD=[REDA");
+        trim_partial_redaction_marker(&mut partial);
+        assert_eq!(partial, "PASSWORD=");
+        let mut complete = String::from("PASSWORD=[REDACTED]");
+        trim_partial_redaction_marker(&mut complete);
+        assert_eq!(complete, "PASSWORD=[REDACTED]");
+    }
+
+    #[test]
+    fn invocation_validation_rejects_nul_in_any_argument() {
+        let directory = tempfile::tempdir().unwrap();
+        let invocation = ScriptInvocation::new(
+            vec![OsString::from("program"), OsString::from("bad\0argument")],
+            directory.path().to_path_buf(),
+        );
+        let error = validate_invocation(&invocation).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("NUL")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn environment_validation_is_independent_of_the_process_temp_directory() {
+        let environment = vec![(OsString::from("SAFE_KEY"), OsString::from("safe"))];
+        assert!(validate_environment(&environment).is_ok());
+        let args = json!({"env": {"SAFE_KEY": "safe"}});
+        assert_eq!(exec_environment(&args).unwrap(), environment);
+    }
+
+    #[test]
+    fn redaction_runs_before_the_caller_selected_output_cap() {
+        let secret = "s3cr3t-active-value";
+        let mut scope = SecretScope::in_memory();
+        scope.set("EXEC_ACTIVE_SECRET", secret).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut invocation = ScriptInvocation::new(
+            vec![OsString::from("program")],
+            directory.path().to_path_buf(),
+        )
+        .with_redaction_scope(Arc::new(scope));
+        invocation.max_output_bytes = 12;
+        let output = ScriptOutput::completed(
+            Some(0),
+            format!("{secret} stdout").into_bytes(),
+            format!("{secret} stderr").into_bytes(),
+        );
+
+        let bounded = finish_script_output(output, &invocation);
+        assert!(bounded.stdout.len() <= 12);
+        assert!(
+            !String::from_utf8_lossy(&bounded.stdout).contains(&secret[..6]),
+            "{}",
+            String::from_utf8_lossy(&bounded.stdout)
+        );
+        assert_eq!(bounded.stderr, [] as [u8; 0]);
+    }
+
+    fn exec_redaction_invocation(scope: SecretScope) -> ScriptInvocation {
+        let mut invocation =
+            ScriptInvocation::new(vec![OsString::from("program")], std::env::temp_dir())
+                .with_redaction_scope(Arc::new(scope));
+        invocation.max_output_bytes = MAX_EXEC_OUTPUT_BYTES;
+        invocation
+    }
+
+    #[test]
+    fn redaction_lookahead_removes_a_secret_straddling_the_output_cap() {
+        let secret = "z".repeat(32);
+        assert_eq!(secret.len(), 32);
+        let mut scope = SecretScope::in_memory();
+        scope.set("EXEC_BOUNDARY_SECRET", secret.as_str()).unwrap();
+        let invocation = exec_redaction_invocation(scope);
+
+        let filler_len = MAX_EXEC_OUTPUT_BYTES.saturating_sub(secret.len().saturating_sub(1));
+        assert_eq!(filler_len, 65_505);
+        let mut payload = vec![b'#'; filler_len];
+        payload.extend_from_slice(secret.as_bytes());
+        assert_eq!(payload.len(), MAX_EXEC_OUTPUT_BYTES + 1);
+
+        let mut capture = OutputCapture::new(invocation.capture_limit);
+        assert!(capture.push(PipeKind::Stdout, &payload));
+        assert!(!capture.truncated);
+        let output = capture.finish(None, false);
+        let output = finish_script_output(output, &invocation);
+
+        let mut expected = vec![b'#'; filler_len];
+        expected.extend_from_slice(b"[REDACTED]");
+        assert!(output.truncated);
+        assert_eq!(output.stdout, expected);
+        assert_eq!(output.stderr, Vec::<u8>::new());
+        assert!(
+            !output
+                .stdout
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+        );
+    }
+
+    #[test]
+    fn redaction_removes_a_secret_straddling_the_error_output_cap() {
+        let secret = "y".repeat(32);
+        assert_eq!(secret.len(), 32);
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("EXEC_STDERR_BOUNDARY_SECRET", secret.as_str())
+            .unwrap();
+        let invocation = exec_redaction_invocation(scope);
+
+        let filler_len = MAX_EXEC_OUTPUT_BYTES.saturating_sub(secret.len().saturating_sub(1));
+        let mut payload = vec![b'#'; filler_len];
+        payload.extend_from_slice(secret.as_bytes());
+        assert_eq!(payload.len(), MAX_EXEC_OUTPUT_BYTES + 1);
+
+        let mut capture = OutputCapture::new(invocation.capture_limit);
+        assert!(capture.push(PipeKind::Stderr, &payload));
+        assert!(!capture.truncated);
+        let output = capture.finish(None, false);
+        let output = finish_script_output(output, &invocation);
+
+        let mut expected = vec![b'#'; filler_len];
+        expected.extend_from_slice(b"[REDACTED]");
+        assert!(output.truncated);
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        assert_eq!(output.stderr, expected);
+    }
+
+    #[test]
+    fn redaction_removes_a_secret_longer_than_the_lookahead_window() {
+        let secret = "q".repeat(5 * 1024);
+        let mut scope = SecretScope::in_memory();
+        scope.set("EXEC_LONG_SECRET", secret.as_str()).unwrap();
+        let invocation = exec_redaction_invocation(scope);
+
+        let filler_len = MAX_EXEC_OUTPUT_BYTES.saturating_sub(31);
+        let mut payload = vec![b'#'; filler_len];
+        payload.extend_from_slice(secret.as_bytes());
+        assert!(payload.len() > invocation.capture_limit);
+
+        let mut capture = OutputCapture::new(invocation.capture_limit);
+        assert!(!capture.push(PipeKind::Stdout, &payload));
+        assert!(capture.truncated);
+        let output = capture.finish(None, false);
+        assert_eq!(output.stdout.len(), invocation.capture_limit);
+        let output = finish_script_output(output, &invocation);
+
+        assert!(output.truncated);
+        assert_eq!(output.stderr, Vec::<u8>::new());
+        assert_eq!(output.stdout, vec![b'#'; filler_len]);
+    }
+
+    #[test]
+    fn redacted_output_at_the_exact_cap_is_not_truncated() {
+        let invocation = exec_redaction_invocation(SecretScope::in_memory());
+        let payload = vec![b'x'; MAX_EXEC_OUTPUT_BYTES];
+        let mut capture = OutputCapture::new(invocation.capture_limit);
+        assert!(capture.push(PipeKind::Stdout, &payload));
+        assert!(!capture.truncated);
+
+        let output = capture.finish(None, false);
+        let output = finish_script_output(output, &invocation);
+
+        assert_eq!(output.stdout, payload);
+        assert_eq!(output.stderr, Vec::<u8>::new());
+        assert!(!output.truncated);
+    }
+
+    #[test]
+    fn redaction_strips_an_incomplete_credential_prefix_at_the_output_cap() {
+        let invocation = exec_redaction_invocation(SecretScope::in_memory());
+        let filler_len = MAX_EXEC_OUTPUT_BYTES.saturating_sub(8);
+        let mut payload = vec![b'#'; filler_len];
+        let pem_header = concat!("-----BEGIN ", "PRIVATE KEY-----\n");
+        payload.extend_from_slice(pem_header.as_bytes());
+        let output = ScriptOutput::completed(Some(0), payload, Vec::new());
+
+        let output = finish_script_output(output, &invocation);
+        assert!(output.truncated);
+        assert_eq!(output.stdout, vec![b'#'; filler_len]);
+        assert_eq!(output.stderr, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn canonical_invocation_digest_binds_the_script_path() {
+        let environment = Vec::new();
+        let first = canonical_invocation_sha256(
+            Path::new("/workspace/first.sh"),
+            &"00".repeat(32),
+            &[],
+            Path::new("/workspace"),
+            &environment,
+            30,
+            1024,
+        );
+        let second = canonical_invocation_sha256(
+            Path::new("/workspace/second.sh"),
+            &"00".repeat(32),
+            &[],
+            Path::new("/workspace"),
+            &environment,
+            30,
+            1024,
+        );
+        assert_ne!(first, second);
+    }
+
+    #[test]
     fn grant_drop_revokes_and_ttl_expires() {
         let directory = tempfile::tempdir().unwrap();
         let store = ExecGrantStore::default();
@@ -2645,15 +3603,127 @@ mod tests {
         let _grant = store.issue(expiring.clone()).unwrap();
         {
             let mut inner = store.inner.lock().unwrap();
-            let entry = inner.grants.get_mut(&expiring).unwrap();
-            entry.issued_at = Instant::now()
-                .checked_sub(DEFAULT_GRANT_TTL.saturating_add(Duration::from_secs(1)))
-                .unwrap();
+            inner.ttl = Duration::ZERO;
         }
         assert!(matches!(
             store.consume(&expiring),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[test]
+    fn expired_grants_leave_a_replay_blocking_tombstone() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let original = request(directory.path(), "expired-replay");
+        let issued = store.issue(original.clone()).unwrap();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            inner.ttl = Duration::ZERO;
+        }
+
+        let mut replay = original;
+        replay.invocation_sha256 = "22".repeat(32);
+        let error = store.issue(replay.clone()).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+        let inner = store.inner.lock().unwrap();
+        assert!(inner.closed.contains_key(&call_identity_key(&replay)));
+        drop(inner);
+        drop(issued);
+    }
+
+    #[test]
+    fn unissued_revocation_expires_after_one_grant_ttl() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let revoked = request(directory.path(), "unissued-ttl");
+        let before_revoke = Instant::now();
+        store.revoke(&revoked).unwrap();
+
+        let now = Instant::now();
+        let tolerance = Duration::from_secs(1);
+        let mut inner = store.inner.lock().unwrap();
+        let identity = call_identity_key(&revoked);
+        let expires_at = *inner.closed.get(&identity).unwrap();
+        assert!(
+            expires_at
+                <= before_revoke
+                    .checked_add(DEFAULT_GRANT_TTL.saturating_add(tolerance))
+                    .unwrap()
+        );
+        assert!(expires_at < now.checked_add(CLOSED_TOMBSTONE_RETENTION).unwrap());
+
+        prune_grants(&mut inner, now);
+        assert!(inner.closed.contains_key(&identity));
+
+        let after_ttl = now
+            .checked_add(DEFAULT_GRANT_TTL.saturating_add(tolerance))
+            .unwrap();
+        prune_grants(&mut inner, after_ttl);
+        assert!(!inner.closed.contains_key(&identity));
+    }
+
+    #[test]
+    fn key_mismatched_revocation_closes_the_identity_and_blocks_consume() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let original = request(directory.path(), "key-mismatch-close");
+        let issued = store.issue(original.clone()).unwrap();
+        let mut altered = original.clone();
+        altered.invocation_sha256 = "77".repeat(32);
+
+        store.revoke(&altered).unwrap();
+
+        assert!(store.consume(&original).is_err());
+        let inner = store.inner.lock().unwrap();
+        assert!(
+            !inner
+                .grants
+                .keys()
+                .any(|request| call_identity_key(request) == call_identity_key(&original))
+        );
+        assert!(inner.closed.contains_key(&call_identity_key(&original)));
+        drop(inner);
+        drop(issued);
+    }
+
+    #[test]
+    fn consume_rejects_an_explicitly_closed_identity_without_removing_its_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let original = request(directory.path(), "explicitly-closed");
+        let issued = store.issue(original.clone()).unwrap();
+        store.inner.lock().unwrap().closed.insert(
+            call_identity_key(&original),
+            Instant::now()
+                .checked_add(CLOSED_TOMBSTONE_RETENTION)
+                .unwrap(),
+        );
+
+        let error = store.consume(&original).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("already closed")),
+            "{error}"
+        );
+        assert!(store.inner.lock().unwrap().grants.contains_key(&original));
+        drop(issued);
+    }
+
+    #[test]
+    fn invalid_unissued_revocation_is_rejected_before_any_tombstone() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let invalid = ExecApprovalRequest::new(
+            "session",
+            std::fs::canonicalize(directory.path()).unwrap(),
+            "not-a-digest",
+            "11".repeat(32),
+            "invalid-revocation",
+        );
+
+        let error = store.revoke(&invalid).unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(store.inner.lock().unwrap().closed.is_empty());
     }
 
     #[test]
@@ -2751,28 +3821,27 @@ mod tests {
         // Inside the replay window the closed identity still blocks re-issue.
         {
             let mut inner = store.inner.lock().unwrap();
-            let closed_at = inner
+            let expires_at = inner
                 .closed
                 .get_mut(&call_identity_key(&initial_request))
                 .unwrap();
-            *closed_at = Instant::now()
-                .checked_sub(DEFAULT_GRANT_TTL.saturating_add(Duration::from_hours(1)))
+            *expires_at = Instant::now()
+                .checked_add(CLOSED_TOMBSTONE_RETENTION)
                 .unwrap();
         }
         let error = store.issue(initial_request.clone()).unwrap_err();
         assert!(matches!(error, HermesError::Conflict(_)), "{error}");
 
         // Beyond the retention window the tombstone is pruned instead of
-        // wedging issuance forever.
+        // wedging issuance forever. `Instant::now()` is representable even on
+        // a freshly booted monotonic clock.
         {
             let mut inner = store.inner.lock().unwrap();
-            let closed_at = inner
+            let expires_at = inner
                 .closed
                 .get_mut(&call_identity_key(&initial_request))
                 .unwrap();
-            *closed_at = Instant::now()
-                .checked_sub(CLOSED_TOMBSTONE_RETENTION.saturating_add(Duration::from_secs(1)))
-                .unwrap();
+            *expires_at = Instant::now();
         }
         store
             .issue(request(directory.path(), "post-prune"))
@@ -2791,7 +3860,9 @@ mod tests {
             for index in 0..MAX_CLOSED_TOMBSTONES {
                 inner.closed.insert(
                     call_identity_key(&request(directory.path(), &format!("noise-{index}"))),
-                    Instant::now(),
+                    Instant::now()
+                        .checked_add(CLOSED_TOMBSTONE_RETENTION)
+                        .unwrap(),
                 );
             }
         }
@@ -2857,15 +3928,9 @@ mod tests {
         {
             let mut inner = store.inner.lock().unwrap();
             assert!(inner.closed.contains_key(&call_identity_key(&request)));
+            // A consumed-grant tombstone expires on its own retention window,
+            // independent of the grant TTL.
             inner.ttl = Duration::ZERO;
-            // Where the monotonic clock starts at boot, a recently started
-            // machine cannot represent a moment this old; the zero TTL above
-            // already puts the closed identity past its lifetime there.
-            if let Some(long_ago) = Instant::now()
-                .checked_sub(DEFAULT_GRANT_TTL.saturating_add(Duration::from_hours(24)))
-            {
-                inner.closed.insert(call_identity_key(&request), long_ago);
-            }
         }
 
         let error = store.issue(request.clone()).unwrap_err();
@@ -2950,7 +4015,9 @@ mod tests {
             for index in 0..MAX_CLOSED_TOMBSTONES {
                 inner.closed.insert(
                     call_identity_key(&request(directory.path(), &format!("noise-{index}"))),
-                    Instant::now(),
+                    Instant::now()
+                        .checked_add(CLOSED_TOMBSTONE_RETENTION)
+                        .unwrap(),
                 );
             }
         }
@@ -3005,6 +4072,26 @@ mod tests {
             vec!["owned".to_owned()]
         );
         assert_eq!(ownership.current(), Some("sibling"));
+    }
+
+    #[test]
+    fn removing_a_non_created_target_keeps_the_current_claim_until_drop() {
+        let registry = Arc::new(TabOwnershipRegistry::default());
+        let mut first = ExecTabOwnership::with_registry("owner-a", Arc::clone(&registry)).unwrap();
+        let mut second = ExecTabOwnership::with_registry("owner-b", Arc::clone(&registry)).unwrap();
+        first.set_current("current-only").unwrap();
+
+        assert!(!first.remove_created("not-created"));
+        assert_eq!(first.current(), Some("current-only"));
+        let error = second.set_current("current-only").unwrap_err();
+        assert!(
+            matches!(error, HermesError::Conflict(_)),
+            "a refused creation removal must not release the current claim: {error}"
+        );
+
+        drop(first);
+        second.set_current("current-only").unwrap();
+        assert_eq!(second.current(), Some("current-only"));
     }
 
     #[test]
@@ -3205,6 +4292,90 @@ mod tests {
         assert_eq!(consumed.request(), &exact);
         assert!(gate.store().consume(&exact).is_err());
     }
+
+    #[tokio::test]
+    async fn browser_exec_rejects_a_tampered_script_and_revokes_the_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("approved.sh"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(directory.path().join("tampered.sh"), b"#!/bin/sh\nexit 1\n").unwrap();
+        let ctx = tool_context(
+            directory.path(),
+            "tampered-script",
+            SecretScope::in_memory(),
+        );
+        let gate = Arc::new(ExecApprovalGate::default());
+        let tool = BrowserExecTool::new(
+            Arc::new(MockScriptRunner::new(ScriptOutput::completed(
+                Some(0),
+                Vec::new(),
+                Vec::new(),
+            ))),
+            Arc::clone(&gate),
+        );
+        let approved_args = json!({"script": "approved.sh"});
+        let prepared = tool
+            .prepare_approval(&approved_args, &ctx)
+            .unwrap()
+            .unwrap();
+        prepared.grant.issue().unwrap();
+
+        let error = tool
+            .execute(json!({"script": "tampered.sh"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let inner = gate.store().inner.lock().unwrap();
+        assert!(inner.grants.is_empty());
+        assert!(
+            inner
+                .closed
+                .keys()
+                .any(|(session, _, call)| session == "session" && call == "tampered-script")
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_exec_revokes_the_grant_when_preparation_fails_after_peek() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("approved.sh"), b"#!/bin/sh\nexit 0\n").unwrap();
+        let ctx = tool_context(
+            directory.path(),
+            "failed-preparation",
+            SecretScope::in_memory(),
+        );
+        let gate = Arc::new(ExecApprovalGate::default());
+        let tool = BrowserExecTool::new(
+            Arc::new(MockScriptRunner::new(ScriptOutput::completed(
+                Some(0),
+                Vec::new(),
+                Vec::new(),
+            ))),
+            Arc::clone(&gate),
+        );
+        let approved_args = json!({"script": "approved.sh"});
+        let prepared = tool
+            .prepare_approval(&approved_args, &ctx)
+            .unwrap()
+            .unwrap();
+        prepared.grant.issue().unwrap();
+
+        assert!(
+            tool.execute(
+                json!({"script": "approved.sh", "cwd": "missing-directory"}),
+                &ctx
+            )
+            .await
+            .is_err()
+        );
+        let inner = gate.store().inner.lock().unwrap();
+        assert!(inner.grants.is_empty());
+        assert!(
+            inner
+                .closed
+                .keys()
+                .any(|(session, _, call)| session == "session" && call == "failed-preparation")
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -3228,9 +4399,9 @@ mod memfd_tests {
             "the sealed descriptor must keep close-on-exec for its lifetime"
         );
 
-        // A `#!` script spawns through a transient descriptor opened without
-        // close-on-exec atomically at open time; the sealed descriptor is
-        // never mutated and keeps its flags after the transient one drops.
+        // A `#!` script spawns through a transient descriptor opened with
+        // close-on-exec and cleared only under the spawn lock; the sealed
+        // descriptor is never mutated and keeps its flags after it drops.
         let (path, descriptor) = materialized.spawn_program().unwrap().unwrap();
         assert!(path.starts_with("/proc/self/fd/"));
         assert_eq!(
@@ -3259,6 +4430,21 @@ mod memfd_tests {
             materialized_direct.spawn_program().unwrap().is_none(),
             "non-interpreter scripts spawn through the sealed descriptor itself"
         );
+    }
+
+    #[test]
+    fn materialized_script_equality_binds_the_approved_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let script = resolve_and_read_script(&policy, Path::new("run.sh")).unwrap();
+        let materialized = materialize_approved_script(&script).unwrap();
+        let clone = materialized.clone();
+        assert_eq!(materialized, clone);
+
+        let mut distinct = materialized.clone();
+        distinct.sha256 = "11".repeat(32);
+        assert_ne!(materialized, distinct);
     }
 
     #[test]
@@ -3338,5 +4524,22 @@ mod memfd_tests {
             seal_and_verify_memfd(file, expected_bytes, &expected_sha256),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn approved_script_runner_refuses_unapproved_invocation() {
+        let directory = tempfile::tempdir().unwrap();
+        let runner = TokioScriptRunner::requiring_approved_script();
+        let invocation = ScriptInvocation::new(
+            vec![
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("true"),
+            ],
+            directory.path().to_path_buf(),
+        );
+        let error = runner.run(invocation).await.unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
     }
 }

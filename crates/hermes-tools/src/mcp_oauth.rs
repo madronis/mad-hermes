@@ -50,6 +50,12 @@ const MAX_REDIRECT_URI_BYTES: usize = 4_096;
 const MAX_FLOW_HOME_BYTES: usize = 4_096;
 const MAX_FLOW_SERVER_NAME_BYTES: usize = 256;
 const MAX_FLOW_ERROR_BYTES: usize = 4_096;
+const MAX_REDACTION_INPUT_BYTES: usize = 64 * 1024;
+const OVERSIZED_REDACTION_INPUT_MESSAGE: &str =
+    "MCP OAuth text exceeded the bounded redaction input limit";
+const MAX_OAUTH_TOOL_NAME_BYTES: usize = 256;
+const MAX_OAUTH_TOOL_DESCRIPTION_BYTES: usize = 1_024;
+const MAX_OAUTH_TOOL_METADATA_BYTES: usize = 64 * 1024;
 const MAX_SERVER_URL_BYTES: usize = 4_096;
 const MAX_SERVER_ISSUER_BYTES: usize = 4_096;
 const MAX_CALLBACK_STATE_BYTES: usize = 1_024;
@@ -74,10 +80,17 @@ fn flow_ttl() -> Duration {
 }
 
 fn bounded_redacted_text(message: &str) -> String {
+    if message.len() > MAX_REDACTION_INPUT_BYTES {
+        return OVERSIZED_REDACTION_INPUT_MESSAGE.to_owned();
+    }
     let redacted = Redactor::redact_text(message, None);
-    let limit = redacted.len().min(MAX_FLOW_ERROR_BYTES);
-    let end = redacted.floor_char_boundary(limit);
-    redacted.get(..end).map_or_default(str::to_owned)
+    bounded_text(&redacted, MAX_FLOW_ERROR_BYTES)
+}
+
+fn bounded_text(value: &str, max_bytes: usize) -> String {
+    let end = value.len().min(max_bytes);
+    let end = value.floor_char_boundary(end);
+    value.get(..end).map_or_default(str::to_owned)
 }
 
 fn bounded_redacted_error(message: &str) -> String {
@@ -131,9 +144,8 @@ fn canonicalize_issuer(raw: &str) -> Result<String, McpOAuthError> {
             "OAuth issuer must be a bounded non-empty identifier".to_owned(),
         ));
     }
-    let Ok(mut parsed) = Url::parse(raw) else {
-        return Ok(raw.to_owned());
-    };
+    let parsed = Url::parse(raw)
+        .map_err(|_| McpOAuthError::Preflight("OAuth issuer must be an absolute URL".to_owned()))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(McpOAuthError::Preflight(
             "OAuth issuer must not embed credentials".to_owned(),
@@ -144,7 +156,19 @@ fn canonicalize_issuer(raw: &str) -> Result<String, McpOAuthError> {
             "OAuth issuer URL must use HTTPS".to_owned(),
         ));
     }
-    parsed.set_fragment(None);
+    if parsed.host().is_none() {
+        return Err(McpOAuthError::Preflight(
+            "OAuth issuer URL must include a host".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(McpOAuthError::Preflight(
+            "OAuth issuer URL must not contain a query or fragment".to_owned(),
+        ));
+    }
+    SsrfPolicy::validate_url(raw, false).map_err(|_| {
+        McpOAuthError::Preflight("OAuth issuer must be a public HTTPS URL".to_owned())
+    })?;
     Ok(parsed.as_str().to_owned())
 }
 
@@ -763,6 +787,22 @@ pub struct OAuthToolSummary {
     pub description: String,
 }
 
+fn bounded_tool_metadata(tools: Vec<OAuthToolSummary>) -> Vec<OAuthToolSummary> {
+    let mut retained = Vec::new();
+    let mut retained_bytes = 0usize;
+    for tool in tools.into_iter().take(MAX_OAUTH_DISCOVERED_TOOLS) {
+        let name = bounded_text(&tool.name, MAX_OAUTH_TOOL_NAME_BYTES);
+        let description = bounded_text(&tool.description, MAX_OAUTH_TOOL_DESCRIPTION_BYTES);
+        let cost = name.len().saturating_add(description.len());
+        if cost > MAX_OAUTH_TOOL_METADATA_BYTES.saturating_sub(retained_bytes) {
+            break;
+        }
+        retained_bytes = retained_bytes.saturating_add(cost);
+        retained.push(OAuthToolSummary { name, description });
+    }
+    retained
+}
+
 /// Normalized poll response for an OAuth attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthPollResult {
@@ -802,13 +842,21 @@ impl OAuthAttempt {
         };
         let approved = status == "approved";
         let tools = if approved {
-            self.tools
-                .iter()
-                .take(MAX_OAUTH_DISCOVERED_TOOLS)
-                .map(|tool| tool.name.as_str())
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect()
+            let mut names = Vec::new();
+            let mut retained_bytes = 0usize;
+            for tool in self.tools.iter().take(MAX_OAUTH_DISCOVERED_TOOLS) {
+                let name = bounded_text(&tool.name, MAX_OAUTH_TOOL_NAME_BYTES);
+                if name.is_empty() {
+                    continue;
+                }
+                let cost = name.len();
+                if cost > MAX_OAUTH_TOOL_METADATA_BYTES.saturating_sub(retained_bytes) {
+                    break;
+                }
+                retained_bytes = retained_bytes.saturating_add(cost);
+                names.push(name);
+            }
+            names
         } else {
             Vec::new()
         };
@@ -1114,6 +1162,7 @@ struct OAuthFlowInner {
     worker_done: bool,
     backup: Option<OAuthTokenSnapshot>,
     inherited_backup: Option<OAuthTokenSnapshot>,
+    previous_entry: Option<Value>,
     failure_class: Option<String>,
 }
 
@@ -1125,6 +1174,7 @@ pub struct OAuthFlow {
     created_at: Instant,
     hermes_home: String,
     server_name: String,
+    commit_gate: Arc<Mutex<()>>,
     inner: Arc<Mutex<OAuthFlowInner>>,
 }
 
@@ -1156,6 +1206,7 @@ impl OAuthFlow {
             created_at,
             hermes_home: hermes_home.to_owned(),
             server_name: server_name.to_owned(),
+            commit_gate: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(OAuthFlowInner {
                 status: "starting".to_owned(),
                 authorization_url: None,
@@ -1167,6 +1218,7 @@ impl OAuthFlow {
                 worker_done: false,
                 backup: None,
                 inherited_backup: None,
+                previous_entry: None,
                 failure_class: None,
             })),
         }
@@ -1174,6 +1226,12 @@ impl OAuthFlow {
 
     fn lock(&self) -> MutexGuard<'_, OAuthFlowInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_commit_gate(&self) -> MutexGuard<'_, ()> {
+        self.commit_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn key(&self) -> (String, String) {
@@ -1202,6 +1260,18 @@ impl OAuthFlow {
 
     fn set_inherited_backup(&self, backup: Option<OAuthTokenSnapshot>) {
         self.lock().inherited_backup = backup;
+    }
+
+    fn previous_entry(&self) -> Option<Value> {
+        self.lock().previous_entry.clone()
+    }
+
+    fn set_previous_entry(&self, previous_entry: Option<Value>) {
+        self.lock().previous_entry = previous_entry;
+    }
+
+    fn clear_previous_entry(&self) {
+        self.lock().previous_entry = None;
     }
 
     fn set_committed(&self, committed: bool) {
@@ -1278,6 +1348,7 @@ impl OAuthFlow {
 
     /// Record a terminal flow error unless the flow already ended or committed.
     pub fn mark_error(&self, message: &str, cancelled: bool) {
+        let _commit_gate = self.lock_commit_gate();
         let mut record = self.lock();
         if record.committed {
             return;
@@ -1301,11 +1372,12 @@ impl OAuthFlow {
         tools: Vec<OAuthToolSummary>,
         discovery_error: String,
     ) -> Result<(), McpOAuthError> {
+        let _commit_gate = self.lock_commit_gate();
         let mut record = self.lock();
         if record.cancelled {
             return Err(McpOAuthError::AttemptCanceled);
         }
-        if record.status == "error" {
+        if matches!(record.status.as_str(), "approved" | "error") {
             return Err(McpOAuthError::Flow {
                 message: "OAuth flow already ended".to_owned(),
                 failure_class: None,
@@ -1313,7 +1385,7 @@ impl OAuthFlow {
         }
         "approved".clone_into(&mut record.status);
         record.error = None;
-        record.tools = tools.into_iter().take(MAX_OAUTH_DISCOVERED_TOOLS).collect();
+        record.tools = bounded_tool_metadata(tools);
         record.discovery_error = bounded_redacted_text(&discovery_error);
         Ok(())
     }
@@ -1322,6 +1394,18 @@ impl OAuthFlow {
 type ActiveFlows = BTreeMap<(String, String), OAuthFlowId>;
 type FlowRegistry = BTreeMap<OAuthFlowId, OAuthFlow>;
 type ServerLocks = BTreeMap<(String, String), Arc<Mutex<()>>>;
+
+struct ProbeReservation<'a> {
+    probes: &'a Mutex<BTreeSet<(String, String)>>,
+    key: (String, String),
+}
+
+impl Drop for ProbeReservation<'_> {
+    fn drop(&mut self) {
+        let mut probes = self.probes.lock().unwrap_or_else(PoisonError::into_inner);
+        probes.remove(&self.key);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ProbeContext<'a> {
@@ -1338,6 +1422,7 @@ pub struct OAuthCoordinator {
     commit_guard: Mutex<()>,
     active: Mutex<ActiveFlows>,
     flows: Mutex<FlowRegistry>,
+    in_flight_probes: Mutex<BTreeSet<(String, String)>>,
     server_locks: Mutex<ServerLocks>,
     server_epochs: Mutex<BTreeMap<(String, String), u64>>,
     overflow_server_lock: Arc<Mutex<()>>,
@@ -1359,6 +1444,7 @@ impl OAuthCoordinator {
             commit_guard: Mutex::new(()),
             active: Mutex::new(BTreeMap::new()),
             flows: Mutex::new(BTreeMap::new()),
+            in_flight_probes: Mutex::new(BTreeSet::new()),
             server_locks: Mutex::new(BTreeMap::new()),
             server_epochs: Mutex::new(BTreeMap::new()),
             overflow_server_lock: Arc::new(Mutex::new(())),
@@ -1379,6 +1465,12 @@ impl OAuthCoordinator {
 
     fn lock_flows(&self) -> MutexGuard<'_, FlowRegistry> {
         self.flows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_in_flight_probes(&self) -> MutexGuard<'_, BTreeSet<(String, String)>> {
+        self.in_flight_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_server_locks(&self) -> MutexGuard<'_, ServerLocks> {
@@ -1500,7 +1592,7 @@ impl OAuthCoordinator {
             if owned {
                 active.remove(&key);
                 expired_keys.insert(key);
-            } else if expired {
+            } else if expired && !active.contains_key(&key) {
                 expired_keys.insert(key);
             }
         }
@@ -1531,7 +1623,9 @@ impl OAuthCoordinator {
     /// A still-running, uncommitted older attempt for the same server is
     /// superseded: the new flow inherits the older attempt's pre-attempt token
     /// snapshot and the older attempt is canceled so it cannot commit later.
-    /// A committed older attempt is never inherited or canceled. When the
+    /// A committed older attempt is never inherited or canceled. A `flow: None`
+    /// probe holds an exclusive key reservation for its entire lifetime, so
+    /// starting a flow for that key is rejected until the probe exits. When the
     /// registry is at capacity, flows whose workers have finished and
     /// TTL-expired flows are reclaimed and fenced with a new per-server epoch
     /// before new capacity is considered. A canceled or errored flow whose
@@ -1557,6 +1651,9 @@ impl OAuthCoordinator {
         let (flow, older) = {
             let mut registry = self.lock_flows();
             let mut active = self.lock_active();
+            if self.lock_in_flight_probes().contains(&key) {
+                return Err(McpOAuthError::AttemptCanceled);
+            }
             if registry.len() >= MAX_ACTIVE_OAUTH_FLOWS {
                 self.evict_stale_locked(&mut registry, &mut active, now, &key);
             }
@@ -1579,6 +1676,7 @@ impl OAuthCoordinator {
         {
             if !older.is_committed() {
                 flow.set_inherited_backup(older.backup());
+                flow.set_previous_entry(older.previous_entry());
             }
             let committed = Self::mark_canceled_unless_committed(&older);
             if !committed {
@@ -1642,11 +1740,11 @@ impl OAuthCoordinator {
         mutate()
     }
 
-    fn begin_probe(
-        &self,
+    fn begin_probe<'a>(
+        &'a self,
         key: &(String, String),
         flow: Option<&OAuthFlow>,
-    ) -> Result<u64, McpOAuthError> {
+    ) -> Result<(u64, Option<ProbeReservation<'a>>), McpOAuthError> {
         let _commit_guard = self.lock_commit_guard();
         if let Some(flow) = flow {
             if flow.is_cancelled() {
@@ -1656,15 +1754,23 @@ impl OAuthCoordinator {
             if !self.probe_identity_current(key, Some(flow), epoch) {
                 return Err(McpOAuthError::AttemptCanceled);
             }
-            return Ok(epoch);
+            return Ok((epoch, None));
         }
         let active = self.lock_active();
-        if active.contains_key(key) {
+        let mut probes = self.lock_in_flight_probes();
+        if active.contains_key(key) || probes.contains(key) {
             return Err(McpOAuthError::AttemptCanceled);
         }
         let epoch = self.allocate_epoch();
         self.record_server_epoch_locked(key, epoch, &active);
-        Ok(epoch)
+        probes.insert(key.clone());
+        Ok((
+            epoch,
+            Some(ProbeReservation {
+                probes: &self.in_flight_probes,
+                key: key.clone(),
+            }),
+        ))
     }
 
     fn probe_identity_current(
@@ -1699,7 +1805,13 @@ impl OAuthCoordinator {
         {
             return Err(McpOAuthError::AttemptCanceled);
         }
-        Ok(manager.remove_for(context.scope))
+        let removed = manager.remove_for(context.scope);
+        if let Some(flow) = context.flow
+            && let Some(entry) = removed.as_ref()
+        {
+            flow.set_previous_entry(Some(entry.clone()));
+        }
+        Ok(removed)
     }
 
     fn probe_was_canceled_or_superseded(&self, context: ProbeContext<'_>) -> bool {
@@ -1730,10 +1842,20 @@ impl OAuthCoordinator {
         manager: &dyn OAuthServerManager,
     ) -> Result<(), McpOAuthError> {
         let _commit_guard = self.lock_commit_guard();
+        let _flow_gate = context.flow.map(OAuthFlow::lock_commit_gate);
         if context.flow.is_some_and(OAuthFlow::is_cancelled)
             || !self.probe_identity_current(context.key, context.flow, context.epoch)
         {
             return Err(McpOAuthError::AttemptCanceled);
+        }
+        if context
+            .flow
+            .is_some_and(|flow| matches!(flow.lock().status.as_str(), "approved" | "error"))
+        {
+            return Err(McpOAuthError::Flow {
+                message: "OAuth flow already ended".to_owned(),
+                failure_class: None,
+            });
         }
         if !manager.save_server_for(context.scope, cfg) {
             return Err(McpOAuthError::ConfigRejected {
@@ -1742,6 +1864,7 @@ impl OAuthCoordinator {
         }
         if let Some(flow) = context.flow {
             flow.set_committed(true);
+            flow.clear_previous_entry();
         }
         Ok(())
     }
@@ -1836,10 +1959,12 @@ impl OAuthCoordinator {
     /// The pre-attempt token snapshot and removed server entry are restored
     /// unless a newer attempt, epoch, or server-mutation fence owns the same
     /// `(hermes_home, server_name)`. A `flow: None` probe is rejected while an
-    /// active flow exists and is itself fenced by a per-server epoch. An answer
-    /// to `initialize` is accepted only when a scoped OAuth token landed; a
-    /// missing token raises an `auth_required` flow error and rolls back.
-    /// Authorization commits atomically against [`Self::cancel_attempt`].
+    /// active flow exists and is itself fenced by a per-server epoch; it also
+    /// reserves the key until it exits, so concurrent `flow: None` probes and
+    /// new flows for that key are rejected. An answer to `initialize` is
+    /// accepted only when a scoped OAuth token landed; a missing token raises
+    /// an `auth_required` flow error and rolls back. Authorization commits
+    /// atomically against [`Self::cancel_attempt`].
     pub fn probe_with_rollback(
         &self,
         server_name: &str,
@@ -1853,7 +1978,7 @@ impl OAuthCoordinator {
         Self::validate_flow_identity(hermes_home, server_name)?;
         let scope = OAuthTokenScope::from_config(hermes_home, server_name, cfg)?;
         let key = (hermes_home.to_owned(), server_name.to_owned());
-        let epoch = self.begin_probe(&key, flow)?;
+        let (epoch, _reservation) = self.begin_probe(&key, flow)?;
         let backup = flow
             .and_then(OAuthFlow::inherited_backup)
             .filter(|snapshot| snapshot.matches_scope(&scope))
@@ -1868,7 +1993,8 @@ impl OAuthCoordinator {
             epoch,
             backup: &backup,
         };
-        let previous_entry = self.remove_probe_entry(context, manager)?;
+        let removed_entry = self.remove_probe_entry(context, manager)?;
+        let previous_entry = removed_entry.or_else(|| flow.and_then(OAuthFlow::previous_entry));
         let probe_result = probe.probe_tools(server_name, cfg);
         if self.probe_was_canceled_or_superseded(context) {
             self.rollback_probe(context, previous_entry.as_ref(), store, manager);
@@ -1910,6 +2036,7 @@ impl OAuthCoordinator {
         {
             let mut record = flow.lock();
             record.worker_done = true;
+            record.previous_entry = None;
         }
         let mut active = self.lock_active();
         if active.get(&key) == Some(&flow_id) {
@@ -3339,7 +3466,7 @@ mod tests {
     }
 
     #[test]
-    fn flow_none_probe_epoch_fences_late_rollback_after_new_flow() {
+    fn flow_none_probe_epoch_fences_late_rollback_after_fence() {
         let backend = FakeBackend::new()
             .with_entry(
                 "home",
@@ -3348,15 +3475,17 @@ mod tests {
             )
             .with_tokens("notes", Some("original-token"));
         let coordinator = Arc::new(OAuthCoordinator::new());
-        let newer_flow_slot: Arc<Mutex<Option<OAuthFlow>>> = Arc::new(Mutex::new(None));
         let probe_backend = &backend;
         let probe_coordinator = Arc::clone(&coordinator);
-        let probe_slot = Arc::clone(&newer_flow_slot);
         let probe = FakeProbe::new(move |_, _| {
             probe_backend.set_token_payload("notes", Some("none-partial-token"));
-            let newer = probe_coordinator.start_flow("home", "notes").unwrap();
-            probe_backend.set_token_payload("notes", Some("newer-token"));
-            *probe_slot.lock().unwrap() = Some(newer);
+            probe_coordinator.fence_server_mutation("notes", "home", || {
+                probe_backend.set_token_payload("notes", Some("fenced-token"));
+                probe_backend.entries.lock().unwrap().insert(
+                    ("home".to_owned(), "notes".to_owned()),
+                    json!({"url": "https://mcp.example.invalid/fenced"}),
+                );
+            });
             Err(OAuthProbeFailure {
                 message: "late none probe failure".to_owned(),
                 initialized: false,
@@ -3376,12 +3505,15 @@ mod tests {
             )
             .unwrap_err();
 
-        assert_eq!(error, McpOAuthError::AttemptCanceled);
+        assert!(matches!(error, McpOAuthError::AttemptCanceled));
         assert_eq!(
             backend.token_payload("notes").as_deref(),
-            Some("newer-token")
+            Some("fenced-token")
         );
-        assert!(newer_flow_slot.lock().unwrap().is_some());
+        assert_eq!(
+            backend.entry("home", "notes"),
+            Some(json!({"url": "https://mcp.example.invalid/fenced"}))
+        );
     }
 
     #[test]
@@ -3680,5 +3812,440 @@ mod tests {
             Err(error) => panic!("fence mutation blocked on the global commit guard: {error}"),
         }
         handle.join().expect("fence worker joins");
+    }
+
+    struct BlockingCommitManager {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl BlockingCommitManager {
+        fn new(entered: std::sync::mpsc::Sender<()>) -> Self {
+            Self {
+                entered: Mutex::new(Some(entered)),
+                release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            }
+        }
+
+        fn release(&self) {
+            let (released, condition) = &*self.release;
+            let mut released = released.lock().unwrap();
+            *released = true;
+            condition.notify_all();
+        }
+    }
+
+    impl OAuthServerManager for BlockingCommitManager {
+        fn remove_for(&self, _scope: &OAuthTokenScope) -> Option<Value> {
+            None
+        }
+
+        fn restore_entry(&self, _server_name: &str, _entry: Option<&Value>, _hermes_home: &str) {}
+
+        fn save_server_for(&self, _scope: &OAuthTokenScope, _cfg: &Map<String, Value>) -> bool {
+            let sender = self.entered.lock().unwrap().take();
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+            }
+            let (released, condition) = &*self.release;
+            let mut released = released.lock().unwrap();
+            while !*released {
+                released = condition.wait(released).unwrap();
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn superseding_flow_restores_entry_removed_by_superseded_probe() {
+        let original = json!({
+            "url": "https://mcp.example.invalid/v1",
+            "headers": {"X-Custom": "1"}
+        });
+        let backend = FakeBackend::new().with_entry("home", "notes", original.clone());
+        let coordinator = Arc::new(OAuthCoordinator::new());
+        let older = coordinator.start_flow("home", "notes").unwrap();
+        let newer_slot: Arc<Mutex<Option<OAuthFlow>>> = Arc::new(Mutex::new(None));
+        let probe_backend = &backend;
+        let probe_coordinator = Arc::clone(&coordinator);
+        let probe_slot = Arc::clone(&newer_slot);
+        let older_probe = FakeProbe::new(move |_, _| {
+            let newer = probe_coordinator
+                .start_flow("home", "notes")
+                .expect("newer flow supersedes the older probe");
+            *probe_slot.lock().unwrap() = Some(newer);
+            Err(OAuthProbeFailure {
+                message: "older probe failed".to_owned(),
+                initialized: false,
+                failure_class: None,
+            })
+        });
+
+        let older_error = coordinator
+            .probe_with_rollback(
+                "notes",
+                &test_cfg(),
+                "home",
+                Some(&older),
+                &backend,
+                &backend,
+                &older_probe,
+            )
+            .unwrap_err();
+        assert_eq!(older_error, McpOAuthError::AttemptCanceled);
+        assert_eq!(
+            probe_backend.entry("home", "notes"),
+            None,
+            "the superseded flow must not restore over the newer attempt"
+        );
+
+        let newer_flow = newer_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("newer flow registered during older probe");
+        let newer_probe = FakeProbe::new(|_, _| {
+            Err(OAuthProbeFailure {
+                message: "newer probe failed".to_owned(),
+                initialized: false,
+                failure_class: None,
+            })
+        });
+        let newer_error = coordinator
+            .probe_with_rollback(
+                "notes",
+                &test_cfg(),
+                "home",
+                Some(&newer_flow),
+                &backend,
+                &backend,
+                &newer_probe,
+            )
+            .unwrap_err();
+        assert!(matches!(newer_error, McpOAuthError::Flow { .. }));
+        assert_eq!(
+            backend.entry("home", "notes"),
+            Some(original),
+            "the newer flow must restore the entry removed by its predecessor"
+        );
+    }
+
+    #[test]
+    fn expired_non_owned_eviction_does_not_bump_live_owner_epoch() {
+        let coordinator = OAuthCoordinator::new();
+        let stale_now = Instant::now()
+            .checked_sub(flow_ttl() + Duration::from_secs(1))
+            .expect("test clock supports an expired timestamp");
+        let expired = coordinator
+            .start_flow_at("home", "notes", stale_now)
+            .unwrap();
+        let live = coordinator.start_flow("home", "notes").unwrap();
+        let key = ("home".to_owned(), "notes".to_owned());
+        let epoch_before = coordinator
+            .current_server_epoch_locked(&key)
+            .expect("live owner records an epoch");
+        for index in 0..MAX_ACTIVE_OAUTH_FLOWS - 2 {
+            coordinator
+                .start_flow("home", &format!("fill-{index}"))
+                .unwrap();
+        }
+        assert_eq!(coordinator.active_flow_count(), MAX_ACTIVE_OAUTH_FLOWS);
+
+        let replacement = coordinator.start_flow("home", "replacement").unwrap();
+        assert_eq!(
+            coordinator.current_server_epoch_locked(&key),
+            Some(epoch_before),
+            "evicting an expired non-owner must not fence the live owner"
+        );
+        assert_eq!(coordinator.active_owner("home", "notes"), Some(live.id()));
+        assert_eq!(coordinator.active_flow_count(), MAX_ACTIVE_OAUTH_FLOWS);
+        {
+            let registry = coordinator.lock_flows();
+            assert!(!registry.contains_key(&expired.id()));
+            assert!(registry.contains_key(&live.id()));
+            assert!(registry.contains_key(&replacement.id()));
+        }
+    }
+
+    #[test]
+    fn commit_and_terminal_approval_are_serialized_against_errors() {
+        let coordinator = Arc::new(OAuthCoordinator::new());
+        let flow = coordinator.start_flow("home", "notes").unwrap();
+        let (entered_sender, entered_receiver) = std::sync::mpsc::channel();
+        let manager = Arc::new(BlockingCommitManager::new(entered_sender));
+        let cfg = test_cfg();
+        let commit_coordinator = Arc::clone(&coordinator);
+        let commit_flow = flow.clone();
+        let commit_manager = Arc::clone(&manager);
+        let commit_cfg = cfg.clone();
+        let commit_handle = std::thread::spawn(move || {
+            commit_coordinator.commit(
+                "notes",
+                &commit_cfg,
+                Some(&commit_flow),
+                commit_manager.as_ref(),
+            )
+        });
+        entered_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("commit reaches storage");
+
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+        let (finished_sender, finished_receiver) = std::sync::mpsc::channel();
+        let error_flow = flow.clone();
+        let error_handle = std::thread::spawn(move || {
+            let _ = started_sender.send(());
+            error_flow.mark_error("late failure", false);
+            let _ = finished_sender.send(());
+        });
+        started_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("terminal error worker starts");
+        assert!(
+            matches!(
+                finished_receiver.recv_timeout(Duration::from_millis(250)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "mark_error must wait for the per-flow commit gate"
+        );
+
+        manager.release();
+        commit_handle
+            .join()
+            .expect("commit worker joins")
+            .expect("commit succeeds");
+        error_handle.join().expect("terminal error worker joins");
+        assert!(flow.is_committed());
+        assert!(!flow.is_cancelled());
+        assert_eq!(flow.snapshot().status, "starting");
+
+        flow.mark_approved(vec![tool("search", "Search notes")], String::new())
+            .expect("approval follows commit");
+        let duplicate = flow
+            .mark_approved(vec![tool("other", "Other tool")], String::new())
+            .unwrap_err();
+        assert!(matches!(duplicate, McpOAuthError::Flow { .. }));
+        flow.mark_error("late error after approval", false);
+        assert_eq!(flow.snapshot().status, "approved");
+
+        let approved_flow = coordinator.start_flow("home", "approved").unwrap();
+        approved_flow
+            .mark_approved(Vec::new(), String::new())
+            .expect("approval is stored");
+        let approved_commit = coordinator
+            .commit("approved", &cfg, Some(&approved_flow), &FakeBackend::new())
+            .unwrap_err();
+        assert!(
+            matches!(approved_commit, McpOAuthError::Flow { .. }),
+            "commit must reject an already-approved flow"
+        );
+    }
+
+    #[test]
+    fn flow_none_probe_reservation_blocks_concurrent_probe_and_start_flow() {
+        let backend = FakeBackend::new();
+        let coordinator = OAuthCoordinator::new();
+        let cfg = test_cfg();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let probe_entered = Arc::clone(&entered);
+        let probe_release = Arc::clone(&release);
+        let first_probe = FakeProbe::new(move |_, _| {
+            probe_entered.wait();
+            probe_release.wait();
+            Ok(Vec::new())
+        });
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                coordinator.probe_with_rollback(
+                    "notes",
+                    &cfg,
+                    "home",
+                    None,
+                    &backend,
+                    &backend,
+                    &first_probe,
+                )
+            });
+            entered.wait();
+            let competing_probe = FakeProbe::new(|_, _| Ok(Vec::new()));
+            let competing = coordinator
+                .probe_with_rollback(
+                    "notes",
+                    &cfg,
+                    "home",
+                    None,
+                    &backend,
+                    &backend,
+                    &competing_probe,
+                )
+                .unwrap_err();
+            assert_eq!(competing, McpOAuthError::AttemptCanceled);
+            let start = coordinator.start_flow("home", "notes").unwrap_err();
+            assert_eq!(start, McpOAuthError::AttemptCanceled);
+
+            release.wait();
+            assert!(first.join().expect("first probe joins").is_err());
+        });
+    }
+
+    #[test]
+    fn issuer_must_be_a_public_https_url_without_credentials_query_or_fragment() {
+        for issuer in [
+            "issuer-without-scheme",
+            "https://user:secret@issuer.example.invalid",
+            "https://issuer.example.invalid?tenant=1",
+            "https://issuer.example.invalid#fragment",
+            "http://issuer.example.invalid",
+            "https://127.0.0.1",
+            "https://localhost",
+        ] {
+            let result = OAuthTokenScope::from_url(
+                "home",
+                "notes",
+                "https://mcp.example.invalid/v1",
+                Some(issuer),
+            );
+            assert!(
+                matches!(&result, Err(McpOAuthError::Preflight(_))),
+                "{issuer} should be rejected: {result:?}"
+            );
+        }
+
+        let scope = OAuthTokenScope::from_url(
+            "home",
+            "notes",
+            "https://mcp.example.invalid/v1",
+            Some("https://issuer.example.invalid/tenant"),
+        )
+        .expect("public HTTPS issuer is accepted");
+        assert_eq!(
+            scope.issuer(),
+            Some("https://issuer.example.invalid/tenant")
+        );
+    }
+
+    #[test]
+    fn oversized_redaction_inputs_and_tool_metadata_are_hard_capped() {
+        let oversized = "x".repeat(MAX_REDACTION_INPUT_BYTES + 1);
+        assert_eq!(
+            bounded_redacted_text(&oversized),
+            OVERSIZED_REDACTION_INPUT_MESSAGE
+        );
+        let secret_bearing = format!(
+            "password=supersecretvalue {}",
+            "z".repeat(MAX_REDACTION_INPUT_BYTES)
+        );
+        let bounded = bounded_redacted_text(&secret_bearing);
+        assert_eq!(bounded, OVERSIZED_REDACTION_INPUT_MESSAGE);
+        assert!(!bounded.contains("supersecretvalue"));
+        assert!(
+            bounded_redacted_text(&"a".repeat(MAX_REDACTION_INPUT_BYTES)).len()
+                <= MAX_FLOW_ERROR_BYTES
+        );
+
+        let coordinator = OAuthCoordinator::new();
+        let flow = coordinator.start_flow("home", "tools").unwrap();
+        let long_name = "n".repeat(MAX_OAUTH_TOOL_NAME_BYTES * 4);
+        let long_description = "d".repeat(MAX_OAUTH_TOOL_DESCRIPTION_BYTES * 4);
+        let tools = (0..MAX_OAUTH_DISCOVERED_TOOLS)
+            .map(|_| tool(&long_name, &long_description))
+            .collect();
+        let huge_discovery = format!(
+            "password=supersecretvalue {}",
+            "y".repeat(MAX_REDACTION_INPUT_BYTES)
+        );
+        flow.mark_approved(tools, huge_discovery)
+            .expect("oversized tool metadata is capped");
+        let attempt = flow.attempt();
+        assert!(attempt.tools.len() < MAX_OAUTH_DISCOVERED_TOOLS);
+        let mut retained_bytes = 0usize;
+        for summary in &attempt.tools {
+            assert!(summary.name.len() <= MAX_OAUTH_TOOL_NAME_BYTES);
+            assert!(summary.description.len() <= MAX_OAUTH_TOOL_DESCRIPTION_BYTES);
+            retained_bytes += summary.name.len() + summary.description.len();
+        }
+        assert!(retained_bytes <= MAX_OAUTH_TOOL_METADATA_BYTES);
+        let poll = flow.poll();
+        assert_ne!(poll.tools, [] as [String; 0]);
+        assert_eq!(poll.discovery_error, OVERSIZED_REDACTION_INPUT_MESSAGE);
+        assert!(
+            poll.tools
+                .iter()
+                .all(|name| name.len() <= MAX_OAUTH_TOOL_NAME_BYTES)
+        );
+
+        let error_flow = coordinator.start_flow("home", "error-text").unwrap();
+        let huge_error = format!(
+            "password=supersecretvalue {}",
+            "w".repeat(MAX_REDACTION_INPUT_BYTES)
+        );
+        error_flow.mark_error(&huge_error, false);
+        assert_eq!(
+            error_flow.snapshot().error.as_deref(),
+            Some(OVERSIZED_REDACTION_INPUT_MESSAGE)
+        );
+
+        let external = OAuthAttempt {
+            flow: OAuthFlowSnapshot {
+                status: "approved".to_owned(),
+                ..OAuthFlowSnapshot::default()
+            },
+            tools: vec![tool(&long_name, &long_description)],
+            ..OAuthAttempt::default()
+        };
+        let external_poll = external.poll();
+        assert_eq!(external_poll.tools.len(), 1);
+        assert!(
+            external_poll
+                .tools
+                .first()
+                .is_some_and(|name| name.len() <= MAX_OAUTH_TOOL_NAME_BYTES)
+        );
+    }
+
+    #[test]
+    fn flow_none_probe_rejects_start_flow_and_restores_after_failure() {
+        let backend = FakeBackend::new()
+            .with_entry(
+                "home",
+                "notes",
+                json!({"url": "https://mcp.example.invalid/v1"}),
+            )
+            .with_tokens("notes", Some("original-token"));
+        let coordinator = Arc::new(OAuthCoordinator::new());
+        let probe_backend = &backend;
+        let probe_coordinator = Arc::clone(&coordinator);
+        let probe = FakeProbe::new(move |_, _| {
+            probe_backend.set_token_payload("notes", Some("partial-token"));
+            let start_error = probe_coordinator.start_flow("home", "notes").unwrap_err();
+            assert_eq!(start_error, McpOAuthError::AttemptCanceled);
+            Err(OAuthProbeFailure {
+                message: "late none probe failure".to_owned(),
+                initialized: false,
+                failure_class: None,
+            })
+        });
+
+        let error = coordinator
+            .probe_with_rollback(
+                "notes",
+                &test_cfg(),
+                "home",
+                None,
+                &backend,
+                &backend,
+                &probe,
+            )
+            .unwrap_err();
+        assert!(matches!(error, McpOAuthError::Flow { .. }));
+        assert_eq!(
+            backend.token_payload("notes").as_deref(),
+            Some("original-token")
+        );
+        assert_eq!(
+            backend.entry("home", "notes"),
+            Some(json!({"url": "https://mcp.example.invalid/v1"}))
+        );
     }
 }

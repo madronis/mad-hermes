@@ -128,10 +128,15 @@ const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Page.setInterceptFileChooserDialog",
     "Page.setDocumentContent",
     "Page.addScriptToEvaluateOnNewDocument",
+    "Page.addScriptToEvaluateOnLoad",
+    "Page.createIsolatedWorld",
+    "Page.captureSnapshot",
     "Page.getResourceContent",
     "Page.printToPDF",
     "Page.navigate",
     "Page.navigateToHistoryEntry",
+    "Input.dispatchDragEvent",
+    "Input.setInterceptDrags",
     "Network.getResponseBody",
     "Network.getAllCookies",
     "Network.getCookies",
@@ -143,12 +148,21 @@ const PRIVILEGED_CDP_METHODS: &[&str] = &[
     "Network.setCacheDisabled",
     "Network.setRequestInterception",
     "Network.setExtraHTTPHeaders",
+    "Network.loadNetworkResource",
     "Runtime.runIfWaitingForDebugger",
     "Runtime.callFunctionOn",
     "Runtime.compileScript",
     "Runtime.runScript",
     "DOM.setFileInputFiles",
+    "DOM.getFileInfo",
+    "DOM.setOuterHTML",
+    "DOM.setNodeValue",
+    "DOM.setAttributeValue",
 ];
+
+/// Maximum accepted UTF-8 byte length of a CSS selector passed to the DOM
+/// helper path.
+const MAX_SELECTOR_BYTES: usize = 4_096;
 
 /// Browser executable suggested when Hermes launches or discovers a browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -183,18 +197,20 @@ impl BrowserBinary {
 /// enable both browser-level (`sessionId` omitted) and per-target `Fetch`
 /// interception and re-validate every paused request URL (and any 3xx
 /// `Location` redirect target) via [`BrowserUrlPolicy::resolve_and_validate_url`]
-/// immediately before calling `Fetch.continueRequest`, and pin the first
-/// validated resolution of every host for the connection's lifetime: a host
-/// that later resolves to a different address set — the signature of a DNS
-/// rebinding attack — is refused fail-closed instead of continued, and hosts
-/// beyond the per-connection pin cap are never resolved unpinned. CDP's
+/// immediately before calling `Fetch.continueRequest`, and pin validated host
+/// resolutions in a bounded table: a host that later resolves to a different
+/// address set — the signature of a DNS rebinding attack — is refused
+/// fail-closed instead of continued. Both a per-registrable-group cap and a
+/// global cap fail closed without evicting an existing pin, so a flooding
+/// subdomain family cannot exhaust the table for unrelated origins and no
+/// pinned host can ever rebind later. CDP's
 /// `Fetch.continueRequest` still cannot inject the pinned TCP address into
 /// Chromium, so a rebinding server that flips its answer between the very
 /// first validation and Chromium's own lookup on that first request remains
 /// possible; immunity against that residual first-use window requires
 /// launching Chromium with `--host-resolver-rules` or routing browser egress
 /// through a DNS-pinning proxy or isolated network namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CdpConfig {
     /// HTTP(S) browser discovery endpoint, normally `http://127.0.0.1:9222`.
     pub endpoint: String,
@@ -265,8 +281,41 @@ impl CdpConfig {
     }
 }
 
+impl<'de> Deserialize<'de> for CdpConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawCdpConfig {
+            endpoint: String,
+            #[serde(with = "duration_millis")]
+            timeout: Duration,
+            max_payload_bytes: usize,
+            headless: bool,
+            binary_hint: BrowserBinary,
+            #[serde(default)]
+            allow_loopback: bool,
+        }
+
+        let raw = RawCdpConfig::deserialize(deserializer)?;
+        let config = Self {
+            endpoint: raw.endpoint,
+            timeout: raw.timeout,
+            max_payload_bytes: raw.max_payload_bytes,
+            headless: raw.headless,
+            binary_hint: raw.binary_hint,
+            allow_loopback: raw.allow_loopback,
+        };
+        config
+            .validate()
+            .map_err(|error| serde::de::Error::custom(error.to_string()))?;
+        Ok(config)
+    }
+}
+
 /// Browser-level information returned by `/json/version`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct CdpVersion {
     /// Browser product and version string.
     #[serde(rename = "Browser", default)]
@@ -279,8 +328,55 @@ pub struct CdpVersion {
     pub web_socket_debugger_url: Option<String>,
 }
 
+impl std::fmt::Debug for CdpVersion {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CdpVersion")
+            .field("browser", &self.browser)
+            .field("protocol_version", &self.protocol_version)
+            .field(
+                "web_socket_debugger_url",
+                &self
+                    .web_socket_debugger_url
+                    .as_deref()
+                    .map(redact_web_socket_debugger_url),
+            )
+            .finish()
+    }
+}
+
+impl Serialize for CdpVersion {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("CdpVersion", 3)?;
+        state.serialize_field("Browser", &self.browser)?;
+        state.serialize_field("Protocol-Version", &self.protocol_version)?;
+        state.serialize_field(
+            "webSocketDebuggerUrl",
+            &self
+                .web_socket_debugger_url
+                .as_deref()
+                .map(redact_web_socket_debugger_url),
+        )?;
+        state.end()
+    }
+}
+
+impl CdpVersion {
+    /// Return the raw browser-level WebSocket debugger URL for transport
+    /// origin validation. Display and serialization paths always redact it.
+    #[must_use]
+    pub fn web_socket_debugger_url(&self) -> Option<&str> {
+        self.web_socket_debugger_url.as_deref()
+    }
+}
+
 /// A page or other target returned by `/json/list`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct CdpTarget {
     /// Stable browser target identifier.
     pub id: String,
@@ -288,18 +384,10 @@ pub struct CdpTarget {
     #[serde(rename = "type")]
     pub kind: String,
     /// Last known target title, redacted on ingress and egress.
-    #[serde(
-        default,
-        serialize_with = "serialize_redacted_target_field",
-        deserialize_with = "deserialize_redacted_target_field"
-    )]
+    #[serde(default, deserialize_with = "deserialize_redacted_target_field")]
     pub title: String,
     /// Last known target URL, stripped of credentials/query/fragment and redacted.
-    #[serde(
-        default,
-        serialize_with = "serialize_redacted_target_field",
-        deserialize_with = "deserialize_redacted_target_field"
-    )]
+    #[serde(default, deserialize_with = "deserialize_redacted_target_url")]
     pub url: String,
     /// Target-level WebSocket debugger URL.
     ///
@@ -312,10 +400,35 @@ pub struct CdpTarget {
     #[serde(
         rename = "webSocketDebuggerUrl",
         default,
-        serialize_with = "serialize_redacted_optional_target_field",
         deserialize_with = "deserialize_redacted_optional_target_field"
     )]
     pub web_socket_debugger_url: Option<String>,
+}
+
+impl Serialize for CdpTarget {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("CdpTarget", 5)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("type", &self.kind)?;
+        state.serialize_field(
+            "title",
+            &crate::url_policy::redact_display_text(&self.title),
+        )?;
+        state.serialize_field("url", &redact_target_url(&self.url))?;
+        state.serialize_field(
+            "webSocketDebuggerUrl",
+            &self
+                .web_socket_debugger_url
+                .as_deref()
+                .map(redact_web_socket_debugger_url),
+        )?;
+        state.end()
+    }
 }
 
 impl std::fmt::Debug for CdpTarget {
@@ -328,7 +441,7 @@ impl std::fmt::Debug for CdpTarget {
                 "title",
                 &crate::url_policy::redact_display_text(&self.title),
             )
-            .field("url", &crate::url_policy::redact_display_text(&self.url))
+            .field("url", &redact_target_url(&self.url))
             .field(
                 "web_socket_debugger_url",
                 &self
@@ -340,26 +453,24 @@ impl std::fmt::Debug for CdpTarget {
     }
 }
 
-#[allow(clippy::ptr_arg)]
-fn serialize_redacted_target_field<S>(value: &String, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.serialize_str(&crate::url_policy::redact_display_text(value))
-}
-
-#[allow(clippy::ref_option)]
-fn serialize_redacted_optional_target_field<S>(
-    value: &Option<String>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match value {
-        Some(value) => serializer.serialize_some(&redact_web_socket_debugger_url(value)),
-        None => serializer.serialize_none(),
-    }
+/// Strip URL userinfo, query strings, and fragments from target metadata before
+/// applying display redaction. A parseable URL is normalized directly,
+/// including opaque (`cannot_be_a_base`) URLs such as `about:` or `data:`,
+/// whose query and fragment can still carry secrets; prose or a malformed
+/// embedded URL still passes through the shared bounded URL stripper.
+fn redact_target_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = Url::parse(trimmed).ok().map_or_else(
+        || crate::session::strip_url_sensitive_parts(trimmed),
+        |mut url| {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.as_str().to_owned()
+        },
+    );
+    crate::url_policy::redact_display_text(&stripped)
 }
 
 /// Redact a WebSocket debugger URL for display.
@@ -396,9 +507,13 @@ fn redact_web_socket_debugger_url(raw: &str) -> String {
 /// userinfo removed and truncation at the first path separator, query, or
 /// fragment; strings without a recognized WebSocket scheme are redacted
 /// wholesale. WHATWG URL parsing treats `\` as a path separator for special
-/// schemes like `ws`/`wss`, so both `/` and `\` truncate the authority. The
-/// scheme slashes were already split off before this point, so the first
-/// remaining `/` or `\` is always the start of the path.
+/// schemes like `ws`/`wss`, so both `/` and `\` truncate the authority.
+///
+/// Ambiguity is refused rather than guessed at: if the authority-and-path
+/// remainder contains both an `@` and a path separator, it is unknowable
+/// whether the `@` delimits userinfo or belongs to the path (for example a
+/// capability token embedded in `/devtools/browser/...`), so the whole URL is
+/// replaced with a redacted placeholder instead of risking a path leak.
 fn strip_malformed_web_socket_url(raw: &str) -> String {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return "[REDACTED]".to_owned();
@@ -408,13 +523,22 @@ fn strip_malformed_web_socket_url(raw: &str) -> String {
     }
     let cut = rest.find(['?', '#']).unwrap_or(rest.len());
     let before_query = rest.get(..cut).unwrap_or(rest);
-    let authority_end = before_query.find(['/', '\\']).unwrap_or(before_query.len());
-    let authority = before_query.get(..authority_end).unwrap_or(before_query);
-    let after_userinfo = authority
-        .rfind('@')
-        .and_then(|at| authority.get(at + 1..))
-        .unwrap_or(authority);
-    format!("{scheme}://{after_userinfo}")
+    let has_userinfo_separator = before_query.contains('@');
+    let has_path_separator = before_query.contains(['/', '\\']);
+    if has_userinfo_separator && has_path_separator {
+        return format!("{scheme}://[REDACTED_URL]");
+    }
+    let authority = if has_userinfo_separator {
+        // Userinfo with no path separator: strip everything through the last
+        // `@`, which keeps only the host[:port] authority.
+        before_query
+            .rsplit_once('@')
+            .map_or(before_query, |(_, authority)| authority)
+    } else {
+        let authority_end = before_query.find(['/', '\\']).unwrap_or(before_query.len());
+        before_query.get(..authority_end).unwrap_or(before_query)
+    };
+    format!("{scheme}://{authority}")
 }
 
 fn deserialize_redacted_target_field<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -423,6 +547,14 @@ where
 {
     let value = String::deserialize(deserializer)?;
     Ok(crate::url_policy::redact_display_text(&value))
+}
+
+fn deserialize_redacted_target_url<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(redact_target_url(&value))
 }
 
 fn deserialize_redacted_optional_target_field<'de, D>(
@@ -455,9 +587,14 @@ const MAX_AUTO_DISMISSED_TARGETS: usize = 128;
 const MAX_CONCURRENT_EVENT_TASKS: usize = 64;
 const MAX_FETCH_FAIL_FALLBACK_TASKS: usize = 64;
 /// Maximum distinct hosts whose resolved addresses stay pinned per
-/// connection; a host beyond the cap is refused fail-closed rather than
-/// allowed to resolve unpinned.
-const MAX_DNS_PINNED_HOSTS: usize = 1024;
+/// connection. Once full, the table refuses every new host fail-closed; an
+/// existing pin is never evicted, so a hostname can never rebind to a
+/// different address set after its first validated resolution.
+const MAX_DNS_PINS: usize = 1024;
+/// Maximum distinct hosts a single registrable-host group may pin. This keeps
+/// one flooding subdomain family from exhausting [`MAX_DNS_PINS`] and wedging
+/// unrelated origins; the group simply fails closed at its own cap.
+const MAX_DNS_PINS_PER_GROUP: usize = 64;
 
 #[derive(Debug)]
 struct OwnedTarget {
@@ -492,6 +629,10 @@ struct CdpShared {
     browser_fetch_lock: Mutex<()>,
     default_session_id: StdMutex<Option<String>>,
     url_policy: StdMutex<Option<BrowserUrlPolicy>>,
+    /// Monotonic policy generation. Bumped whenever the URL policy is replaced
+    /// while `dns_pins` is held, so an in-flight `Fetch` task that started DNS
+    /// resolution under an older policy cannot commit stale pins afterwards.
+    policy_epoch: AtomicU64,
     dialog_queue: StdMutex<DialogQueue>,
     auto_dismissed_dialogs: StdMutex<HashMap<String, u64>>,
     attached_sessions: StdMutex<HashMap<String, BTreeSet<String>>>,
@@ -616,7 +757,8 @@ impl CdpClient {
         config.validate()?;
         let socket_url = discover_version(&config)
             .await?
-            .web_socket_debugger_url
+            .web_socket_debugger_url()
+            .map(str::to_owned)
             .ok_or_else(|| {
                 HermesError::NotFound(
                     "CDP /json/version exposes no browser WebSocket debugger URL".to_owned(),
@@ -664,11 +806,22 @@ impl CdpClient {
     /// events arriving on this socket (failing closed when violated).
     #[must_use]
     pub fn with_url_policy(self, policy: BrowserUrlPolicy) -> Self {
+        // Hold the policy lock across the epoch bump and pin clear so a
+        // concurrent `handle_fetch_event` can never observe the new policy
+        // without also observing the new generation. Lock order is
+        // `url_policy` then `dns_pins` and is the only place both are taken.
         let mut current = match self.shared.url_policy.lock() {
             Ok(current) => current,
             Err(poisoned) => poisoned.into_inner(),
         };
         *current = Some(policy);
+        let mut pins = match self.shared.dns_pins.lock() {
+            Ok(pins) => pins,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.shared.policy_epoch.fetch_add(1, Ordering::SeqCst);
+        pins.clear();
+        drop(pins);
         drop(current);
         self
     }
@@ -744,6 +897,7 @@ impl CdpClient {
             browser_fetch_lock: Mutex::new(()),
             default_session_id: StdMutex::new(None),
             url_policy: StdMutex::new(Some(url_policy.unwrap_or_default())),
+            policy_epoch: AtomicU64::new(0),
             dialog_queue: StdMutex::new(DialogQueue::new()),
             auto_dismissed_dialogs: StdMutex::new(HashMap::new()),
             attached_sessions: StdMutex::new(HashMap::new()),
@@ -1136,49 +1290,108 @@ impl CdpShared {
     /// set for the lifetime of the connection; every later navigation and
     /// paused-request continuation must resolve to exactly the pinned set or
     /// the request is refused fail-closed. Address-set equality ignores
-    /// resolver ordering, and hosts past [`MAX_DNS_PINNED_HOSTS`] are refused
-    /// rather than allowed to resolve unpinned. `about:blank` and other
-    /// non-network destinations carry no addresses and always pass.
+    /// resolver ordering. Empty address sets are accepted only for inline
+    /// non-network schemes (`about`, `data`, and `blob`); a network URL that
+    /// resolves to no addresses is refused before it can be continued.
     ///
-    /// This eliminates post-pin rebinding and redirect rebinding within
-    /// CDP's protocol surface: `Fetch.continueRequest` takes only a
-    /// `requestId`, never a resolved address, so every continued request
-    /// re-validates against the pin table first. It cannot close the
-    /// first-use window, because a host that flips its DNS answer between
-    /// the very first validated resolution and Chromium's own lookup for
-    /// that first request is indistinguishable at the protocol level;
-    /// defense against first-use resolution relies on Chromium,
-    /// proxy, or network-layer DNS pinning (for example
-    /// `--host-resolver-rules` or a DNS-pinning egress proxy).
+    /// Both a per-group cap and a global cap fail closed without ever evicting
+    /// an existing pin. A single registrable-host group may pin at most
+    /// [`MAX_DNS_PINS_PER_GROUP`] distinct hosts, so one flooding subdomain
+    /// family cannot exhaust the table for unrelated origins; the whole table
+    /// may pin at most [`MAX_DNS_PINS`] distinct hosts. Because an inserted pin
+    /// is immutable for the connection's lifetime, a hostname can never rebind
+    /// to a different address set after its first validated resolution. This
+    /// eliminates post-pin rebinding and redirect rebinding within CDP's
+    /// protocol surface: `Fetch.continueRequest` takes only a `requestId`,
+    /// never a resolved address, so every continued request re-validates
+    /// against the pin table first. It cannot close the first-use window,
+    /// because a host that flips its DNS answer between the very first
+    /// validated resolution and Chromium's own lookup for that first request is
+    /// indistinguishable at the protocol level; defense against first-use
+    /// resolution relies on Chromium, proxy, or network-layer DNS pinning (for
+    /// example `--host-resolver-rules` or a DNS-pinning egress proxy).
     fn enforce_dns_pin(&self, url: &Url, addresses: &[SocketAddr]) -> bool {
-        if addresses.is_empty() {
-            return true;
-        }
-        let Some(host) = url.host_str() else {
-            return false;
-        };
-        let key = host.trim_end_matches('.').to_ascii_lowercase();
-        let resolved = addresses
-            .iter()
-            .map(SocketAddr::ip)
-            .collect::<BTreeSet<_>>();
+        let epoch = self.policy_epoch.load(Ordering::SeqCst);
+        self.enforce_dns_pins(epoch, std::iter::once((url, addresses)))
+    }
+
+    /// Validate and commit a group of related URL resolutions atomically.
+    ///
+    /// For a redirect chain, every URL must validate before any new pin is
+    /// inserted. A failure in any later URL therefore cannot leave an
+    /// intermediate redirect origin pinned. `expected_epoch` must match the
+    /// current policy generation under the pin lock, so a resolution that
+    /// began before `with_url_policy` replaced the policy cannot commit stale
+    /// pins.
+    fn enforce_dns_pins<'a, I>(&self, expected_epoch: u64, entries: I) -> bool
+    where
+        I: IntoIterator<Item = (&'a Url, &'a [SocketAddr])>,
+    {
         let mut pins = match self.dns_pins.lock() {
             Ok(pins) => pins,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(pinned) = pins.get(&key) {
-            *pinned == resolved
-        } else {
-            if pins.len() >= MAX_DNS_PINNED_HOSTS {
+        if self.policy_epoch.load(Ordering::SeqCst) != expected_epoch {
+            tracing::warn!(
+                "CDP URL policy changed while a DNS resolution was in flight; refusing to commit stale pins"
+            );
+            return false;
+        }
+        let mut proposed: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+        let mut group_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for key in pins.keys() {
+            *group_counts.entry(dns_pin_group(key)).or_default() += 1;
+        }
+        for (url, addresses) in entries {
+            let resolved = addresses
+                .iter()
+                .map(SocketAddr::ip)
+                .collect::<BTreeSet<_>>();
+            if resolved.is_empty() {
+                if matches!(url.scheme(), "about" | "data" | "blob") {
+                    continue;
+                }
                 tracing::warn!(
-                    host = %sanitize_cdp_error_text(&key),
-                    "CDP DNS pin table is full; refusing to resolve an unpinned host"
+                    scheme = %sanitize_cdp_error_text(url.scheme()),
+                    "CDP network URL resolved to no addresses; refusing it"
                 );
                 return false;
             }
-            pins.insert(key, resolved);
-            true
+            let Some(host) = url.host_str() else {
+                return false;
+            };
+            let key = host.trim_end_matches('.').to_ascii_lowercase();
+            let expected = if let Some(proposed) = proposed.get(&key) {
+                Some(proposed)
+            } else {
+                pins.get(&key)
+            };
+            if let Some(pinned) = expected {
+                if *pinned != resolved {
+                    return false;
+                }
+                continue;
+            }
+            let group = dns_pin_group(&key);
+            if group_counts.get(&group).copied().unwrap_or_default() >= MAX_DNS_PINS_PER_GROUP {
+                tracing::warn!(
+                    host = %sanitize_cdp_error_text(&key),
+                    "CDP DNS pin group is at capacity; refusing to pin another host in this group"
+                );
+                return false;
+            }
+            if pins.len().saturating_add(proposed.len()) >= MAX_DNS_PINS {
+                tracing::warn!(
+                    host = %sanitize_cdp_error_text(&key),
+                    "CDP DNS pin table is full; refusing to pin an additional host"
+                );
+                return false;
+            }
+            *group_counts.entry(group).or_default() += 1;
+            proposed.insert(key, resolved);
         }
+        pins.extend(proposed);
+        true
     }
 
     /// Remove one pending command, returning `true` when the id was still
@@ -1198,17 +1411,26 @@ impl CdpShared {
     /// target that must still be reaped.
     fn record_cancelled_command(&self, id: u64, method: &str) {
         if method == "Target.createTarget" {
-            let mut cancelled = match self.cancelled_create_targets.lock() {
-                Ok(cancelled) => cancelled,
-                Err(poisoned) => poisoned.into_inner(),
+            let overflow = {
+                let mut cancelled = match self.cancelled_create_targets.lock() {
+                    Ok(cancelled) => cancelled,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if cancelled.len() >= MAX_IN_FLIGHT_COMMANDS {
+                    true
+                } else {
+                    cancelled.insert(id);
+                    false
+                }
             };
-            if cancelled.len() >= MAX_IN_FLIGHT_COMMANDS {
+            if overflow {
                 tracing::warn!(
-                    "cancelled target-creation table is full; cannot track one more late reply"
+                    "cancelled target-creation table is full; closing the connection rather than leaking a late created target"
                 );
-                return;
+                self.terminate(HermesError::Protocol(
+                    "CDP cancelled target-creation tracking capacity exhausted".to_owned(),
+                ));
             }
-            cancelled.insert(id);
             return;
         }
         let mut cancelled = match self.cancelled_commands.lock() {
@@ -1240,18 +1462,40 @@ impl CdpShared {
     }
 
     fn fail_pending(&self, error: &CdpCommandError) {
-        let senders = {
+        let socket_stays_open = !self.closed.load(Ordering::SeqCst);
+        let commands = {
             let mut pending = match self.pending.lock() {
                 Ok(pending) => pending,
                 Err(poisoned) => poisoned.into_inner(),
             };
             std::mem::take(&mut *pending)
-                .into_values()
-                .map(|command| command.sender)
+                .into_iter()
                 .collect::<Vec<_>>()
         };
-        for sender in senders {
-            let _ = sender.send(Err(clone_command_error(error)));
+        let mut cancelled_overflow = false;
+        if socket_stays_open {
+            let mut cancelled = match self.cancelled_create_targets.lock() {
+                Ok(cancelled) => cancelled,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for (id, command) in &commands {
+                if command.method != "Target.createTarget" {
+                    continue;
+                }
+                if cancelled.len() >= MAX_IN_FLIGHT_COMMANDS {
+                    cancelled_overflow = true;
+                    break;
+                }
+                cancelled.insert(*id);
+            }
+        }
+        for (_, command) in commands {
+            let _ = command.sender.send(Err(clone_command_error(error)));
+        }
+        if cancelled_overflow {
+            self.terminate(HermesError::Protocol(
+                "CDP cancelled target-creation tracking capacity exhausted".to_owned(),
+            ));
         }
     }
 
@@ -1263,6 +1507,9 @@ impl CdpShared {
         }
         if let Ok(mut cancelled) = self.cancelled_create_targets.lock() {
             cancelled.clear();
+        }
+        if let Ok(mut sessions) = self.attached_sessions.lock() {
+            sessions.clear();
         }
         drop(self.take_pending_dialogs_for_target(None));
         let binding = match self.dialog_registry.lock() {
@@ -1433,6 +1680,62 @@ impl CdpShared {
     }
 }
 
+/// Second-level labels that, directly under a 2-letter ccTLD, denote a shared
+/// public suffix such as `co.uk` or `com.au` rather than a registrable domain.
+const COMMON_SHARED_SECOND_LEVEL_LABELS: &[&str] = &[
+    "co", "com", "org", "net", "gov", "edu", "ac", "mil", "ne", "or", "go", "gr", "ed", "ad", "lg",
+    "sch", "nhs", "police", "mod", "plc", "ltd", "me", "nic", "gob", "jus", "tur", "web", "info",
+    "biz", "pro", "nom", "id",
+];
+
+/// Multi-tenant cloud/hosting suffixes under which each direct child is an
+/// independent registrable origin.
+const CLOUD_SHARED_PUBLIC_SUFFIXES: &[&str] = &[
+    "github.io",
+    "gitlab.io",
+    "pages.dev",
+    "workers.dev",
+    "appspot.com",
+    "cloudfront.net",
+    "amazonaws.com",
+    "azurewebsites.net",
+    "herokuapp.com",
+    "vercel.app",
+    "netlify.app",
+    "fly.dev",
+    "r2.dev",
+    "googleapis.com",
+];
+
+/// Approximate registrable-host grouping for the per-group DNS-pin cap.
+///
+/// This deliberately recognizes only a small built-in set of shared public
+/// suffixes rather than adding a public suffix-list dependency. It is used only
+/// to bound how many distinct hosts one group may pin; exact pin identity and
+/// equality remain per host. Single-label and IP-literal hosts group by
+/// themselves.
+fn dns_pin_group(host: &str) -> String {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.parse::<IpAddr>().is_ok() {
+        return normalized;
+    }
+    let labels = normalized.split('.').collect::<Vec<_>>();
+    let len = labels.len();
+    if len < 2 {
+        return normalized;
+    }
+    let last = labels[len - 1];
+    let second_last = labels[len - 2];
+    let trailing_pair = format!("{second_last}.{last}");
+    let shared_suffix = len >= 3
+        && (CLOUD_SHARED_PUBLIC_SUFFIXES.contains(&trailing_pair.as_str())
+            || (last.len() == 2
+                && last.bytes().all(|b| b.is_ascii_alphabetic())
+                && COMMON_SHARED_SECOND_LEVEL_LABELS.contains(&second_last)));
+    let group_start = if shared_suffix { len - 3 } else { len - 2 };
+    labels[group_start..].join(".")
+}
+
 fn clone_command_error(error: &CdpCommandError) -> CdpCommandError {
     CdpCommandError {
         error: clone_hermes_error(&error.error),
@@ -1542,6 +1845,26 @@ impl CdpShared {
         true
     }
 
+    /// Spawn a cleanup task under the event budget first and the bounded
+    /// fail-closed fallback budget second. Returns `false` only when both
+    /// bounded pools are exhausted.
+    fn spawn_event_task_or_fallback<F>(&self, task: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let permit = Arc::clone(&self.event_task_permits)
+            .try_acquire_owned()
+            .or_else(|_| Arc::clone(&self.fetch_fail_fallback_permits).try_acquire_owned());
+        let Ok(permit) = permit else {
+            return false;
+        };
+        drop(tokio::spawn(async move {
+            let _permit = permit;
+            task.await;
+        }));
+        true
+    }
+
     fn record_dialog_opening(&self, opened: DialogOpenedEvent) -> Option<String> {
         let DialogOpenedEvent {
             dialog_type,
@@ -1578,66 +1901,58 @@ impl CdpShared {
             if target_id.is_empty() {
                 tracing::warn!(
                     %error,
-                    "ignoring an unqueueable CDP JavaScript dialog with no session"
+                    "auto-dismissing an unqueueable CDP JavaScript dialog with no session"
                 );
-                return None;
+            } else {
+                tracing::warn!(%error, "auto-dismissing an unqueueable CDP JavaScript dialog");
             }
-            tracing::warn!(%error, "auto-dismissing an unqueueable CDP JavaScript dialog");
-            let mut dismissed = match self.auto_dismissed_dialogs.lock() {
-                Ok(dismissed) => dismissed,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            increment_auto_dismissed(&mut dismissed, &target_id);
+            // The empty target is significant: the caller can still issue a
+            // browser-level dismissal and later account for its close event.
             return Some(target_id);
         }
         None
     }
 
     fn record_dialog_closed(&self, session_id: Option<&str>) {
-        if let Some(target_id) = session_id {
-            let auto_dismissed = {
-                let mut dismissed = match self.auto_dismissed_dialogs.lock() {
-                    Ok(dismissed) => dismissed,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                if let Some(count) = dismissed.get_mut(target_id)
-                    && *count > 0
-                {
-                    *count -= 1;
-                    if *count == 0 {
-                        dismissed.remove(target_id);
-                    }
-                    true
-                } else {
-                    false
-                }
-            };
-            if auto_dismissed {
-                return;
-            }
-        }
-        let default_session = if session_id.is_none() {
-            match self.default_session_id.lock() {
-                Ok(session) => session.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
-            }
-        } else {
-            None
+        let default_session = match self.default_session_id.lock() {
+            Ok(session) => session.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         };
+        let effective_target = session_id
+            .filter(|session| !session.trim().is_empty())
+            .or(default_session.as_deref())
+            .or_else(|| session_id.map(|_| ""))
+            .unwrap_or_default();
+        let auto_dismissed = {
+            let mut dismissed = match self.auto_dismissed_dialogs.lock() {
+                Ok(dismissed) => dismissed,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(count) = dismissed.get_mut(effective_target)
+                && *count > 0
+            {
+                *count -= 1;
+                if *count == 0 {
+                    dismissed.remove(effective_target);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if auto_dismissed {
+            return;
+        }
         let removed = {
             let mut queue = match self.dialog_queue.lock() {
                 Ok(queue) => queue,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            queue.remove_first_matching(|dialog| match session_id {
-                Some(session) => dialog.target_id == session,
-                None => {
-                    dialog.target_id.is_empty()
-                        || default_session
-                            .as_deref()
-                            .is_some_and(|session| dialog.target_id == session)
-                }
-            })
+            if effective_target.is_empty() {
+                queue.remove_first_matching(|dialog| dialog.target_id.is_empty())
+            } else {
+                queue.remove_first_matching(|dialog| dialog.target_id == effective_target)
+            }
         };
         if let Some(dialog) = removed {
             self.close_registered_dialog(&dialog.target_id);
@@ -1646,8 +1961,8 @@ impl CdpShared {
                 session_id = session_id.unwrap_or_default(),
                 "CDP dialog closed event matched no queued dialog"
             );
-            if let Some(target_id) = session_id {
-                self.close_registered_dialog(target_id);
+            if !effective_target.is_empty() {
+                self.close_registered_dialog(effective_target);
             }
         }
     }
@@ -1709,10 +2024,33 @@ impl CdpShared {
         for target in &targets {
             sessions.remove(target);
         }
+        sessions.retain(|_, children| {
+            for target in &targets {
+                children.remove(target);
+            }
+            !children.is_empty()
+        });
         drop(sessions);
         for target in targets {
             self.close_registered_dialog(&target);
         }
+    }
+}
+
+/// Record and asynchronously dismiss a dialog that could not be queued.
+///
+/// The auto-dismissed count is recorded only after the bounded event task is
+/// actually spawned, so task-permit exhaustion cannot create a phantom count
+/// that later consumes an unrelated dialog-close event.
+fn handle_dialog_opened(shared: &Arc<CdpShared>, opened: DialogOpenedEvent) {
+    let Some(target_id) = shared.record_dialog_opening(opened) else {
+        return;
+    };
+    let dismiss = dismiss_untracked_dialog(Arc::clone(shared), target_id.clone());
+    if shared.spawn_event_task(dismiss) {
+        shared.note_auto_dismissed(&target_id);
+    } else {
+        tracing::warn!("CDP event task limit reached; cannot auto-dismiss an unqueueable dialog");
     }
 }
 
@@ -1732,13 +2070,32 @@ fn increment_auto_dismissed(dismissed: &mut HashMap<String, u64>, target_id: &st
     dismissed.insert(target_id.to_owned(), 1);
 }
 
+/// Best-effort detach of a child session whose mandatory security setup failed.
+async fn detach_attached_target_best_effort(shared: &CdpShared, child_session_id: &str) {
+    let budget = shared.config.timeout.min(CDP_SECURITY_SETUP_TIMEOUT);
+    if let Err(error) = shared
+        .command_internal_with_budget(
+            None,
+            "Target.detachFromTarget",
+            json!({"sessionId": child_session_id}),
+            budget,
+        )
+        .await
+    {
+        tracing::warn!(
+            %error,
+            child_session_id,
+            "failed to detach an unconfigured auto-attached CDP session"
+        );
+    }
+}
+
 async fn configure_attached_target(
     shared: Arc<CdpShared>,
-    parent_session_id: Option<String>,
+    _parent_session_id: Option<String>,
     child_session_id: String,
     browser_context_id: Option<String>,
 ) {
-    shared.record_attached_session(parent_session_id.as_deref(), &child_session_id);
     for (method, params) in [
         ("Page.enable", json!({})),
         ("Fetch.enable", fetch_enable_params()),
@@ -1749,19 +2106,22 @@ async fn configure_attached_target(
             .await;
         if let Err(error) = result {
             tracing::warn!(%error, method, child_session_id, "failed to initialize auto-attached CDP session");
+            detach_attached_target_best_effort(&shared, &child_session_id).await;
+            shared.reap_target(&child_session_id);
             return;
         }
     }
     // Download denial is required on the child context as well: a failure
-    // fails closed by leaving the child paused (its
-    // `Runtime.runIfWaitingForDebugger` resume is never issued) instead of
-    // resuming a target whose downloads are not denied.
+    // fails closed by detaching the still-paused child instead of resuming a
+    // target whose downloads are not denied.
     if let Err(error) = deny_downloads(&shared, browser_context_id.as_deref()).await {
         tracing::warn!(
             %error,
             child_session_id,
-            "failed to deny downloads for an auto-attached CDP session; leaving it paused"
+            "failed to deny downloads for an auto-attached CDP session; detaching it"
         );
+        detach_attached_target_best_effort(&shared, &child_session_id).await;
+        shared.reap_target(&child_session_id);
         return;
     }
     // Sent only after Fetch interception is armed on the child session: any
@@ -1775,7 +2135,9 @@ async fn configure_attached_target(
         )
         .await;
     if let Err(error) = result {
-        tracing::warn!(%error, method = "Runtime.runIfWaitingForDebugger", child_session_id, "failed to initialize auto-attached CDP session");
+        tracing::warn!(%error, method = "Runtime.runIfWaitingForDebugger", child_session_id, "failed to initialize auto-attached CDP session; detaching it");
+        detach_attached_target_best_effort(&shared, &child_session_id).await;
+        shared.reap_target(&child_session_id);
     }
 }
 
@@ -1819,10 +2181,10 @@ fn queue_target_attached_event(
     parent_session_id: Option<String>,
     browser_context_id: Option<String>,
 ) -> bool {
-    let parent_session_id = parent_session_id.or_else(|| match shared.default_session_id.lock() {
-        Ok(session) => session.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    });
+    // Record the relationship synchronously so a concurrent close/reap cannot
+    // race the spawned setup task. Missing `parentSessionId` means the target is
+    // an independent root or sibling tab, never a child of the default tab.
+    shared.record_attached_session(parent_session_id.as_deref(), &session_id);
     shared.spawn_event_task(configure_attached_target(
         Arc::clone(shared),
         parent_session_id,
@@ -1853,6 +2215,9 @@ async fn fail_fetch_request_best_effort(
             %error,
             "failed to fail closed a paused CDP request after event task exhaustion"
         );
+        shared.terminate(HermesError::Protocol(
+            "CDP paused request could not be failed closed".to_owned(),
+        ));
     }
 }
 
@@ -1890,34 +2255,62 @@ async fn dismiss_untracked_dialog(shared: Arc<CdpShared>, target_id: String) {
     }
 }
 
-async fn validate_fetch_url(shared: &CdpShared, policy: &BrowserUrlPolicy, url: &str) -> bool {
+async fn resolve_fetch_url_until(
+    policy: &BrowserUrlPolicy,
+    url: &str,
+    deadline: Instant,
+) -> Option<ValidatedBrowserUrl> {
     if policy.validate_url(url).is_err() {
-        return false;
+        return None;
     }
-    let budget = shared.config.timeout.min(FETCH_POLICY_TIMEOUT);
-    match timeout(budget, policy.resolve_and_validate_url(url)).await {
-        Ok(Ok(validated)) => shared.enforce_dns_pin(validated.url(), validated.addresses()),
-        _ => false,
+    let remaining = remaining_until(deadline);
+    if remaining.is_zero() {
+        return None;
+    }
+    match timeout(remaining, policy.resolve_and_validate_url(url)).await {
+        Ok(Ok(validated)) => Some(validated),
+        _ => None,
     }
 }
 
 async fn handle_fetch_event(shared: Arc<CdpShared>, paused: FetchPausedEvent) {
-    let policy = match shared.url_policy.lock() {
-        Ok(policy) => policy.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    };
-    let mut allowed = false;
-    if let (Some(policy), Some(url)) = (policy.as_ref(), paused.url.as_deref())
-        && validate_fetch_url(&shared, policy, url).await
-    {
-        allowed = true;
+    let total_budget = shared.config.timeout.min(FETCH_POLICY_TIMEOUT);
+    let deadline = Instant::now()
+        .checked_add(total_budget)
+        .unwrap_or_else(Instant::now);
+    let validation = async {
+        // Capture the generation together with the policy while holding the
+        // policy lock. `with_url_policy` replaces both under that lock, so the
+        // epoch read here always matches the policy cloned here.
+        let (epoch, policy) = match shared.url_policy.lock() {
+            Ok(policy) => (shared.policy_epoch.load(Ordering::SeqCst), policy.clone()),
+            Err(poisoned) => (
+                shared.policy_epoch.load(Ordering::SeqCst),
+                poisoned.into_inner().clone(),
+            ),
+        };
+        let (Some(policy), Some(url)) = (policy.as_ref(), paused.url.as_deref()) else {
+            return false;
+        };
+        let Some(first) = resolve_fetch_url_until(policy, url, deadline).await else {
+            return false;
+        };
+        let mut validated = vec![first];
         for redirect_url in &paused.redirect_urls {
-            if !validate_fetch_url(&shared, policy, redirect_url).await {
-                allowed = false;
-                break;
-            }
+            let Some(redirect) = resolve_fetch_url_until(policy, redirect_url, deadline).await
+            else {
+                return false;
+            };
+            validated.push(redirect);
         }
-    }
+        shared.enforce_dns_pins(
+            epoch,
+            validated
+                .iter()
+                .map(|validated| (validated.url(), validated.addresses())),
+        )
+    };
+    let allowed = timeout_at(deadline, validation).await.unwrap_or(false);
     let (method, params) = if allowed {
         (
             "Fetch.continueRequest",
@@ -1943,6 +2336,9 @@ async fn handle_fetch_event(shared: Arc<CdpShared>, paused: FetchPausedEvent) {
         .map_err(CdpCommandError::into_error);
     if let Err(error) = result {
         tracing::warn!(%error, method, "failed to settle a paused CDP request");
+        shared.terminate(HermesError::Protocol(
+            "CDP paused request could not be settled".to_owned(),
+        ));
     }
 }
 
@@ -1973,10 +2369,13 @@ fn reap_cancelled_create_target(shared: &Arc<CdpShared>, result: HermesResult<Va
             );
         }
     };
-    if !shared.spawn_event_task(reap) {
+    if !shared.spawn_event_task_or_fallback(reap) {
         tracing::warn!(
-            "CDP event task limit reached; cannot reap the target created by a cancelled command"
+            "CDP cleanup capacity exhausted; closing the connection after a cancelled target creation"
         );
+        shared.terminate(HermesError::Protocol(
+            "CDP cancelled target cleanup capacity exhausted".to_owned(),
+        ));
     }
 }
 
@@ -2025,16 +2424,24 @@ impl Drop for CreatedTargetGuard {
             }
         };
         match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                // Detached best-effort cleanup: dropping the join handle lets
-                // the task run on the current runtime after the caller returns.
-                let _close = handle.spawn(close);
+            Ok(_) => {
+                if !self.shared.spawn_event_task_or_fallback(close) {
+                    tracing::warn!(
+                        "CDP cleanup capacity exhausted; closing the connection after a cancelled attach"
+                    );
+                    self.shared.terminate(HermesError::Protocol(
+                        "CDP created-target cleanup capacity exhausted".to_owned(),
+                    ));
+                }
             }
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "created-target guard dropped outside a runtime; skipping Target.closeTarget"
+                    "created-target guard dropped outside a runtime; closing the connection"
                 );
+                self.shared.terminate(HermesError::Protocol(
+                    "CDP created-target cleanup has no runtime".to_owned(),
+                ));
             }
         }
     }
@@ -2161,18 +2568,21 @@ async fn read_socket(mut reader: CdpSocketStream, shared: Weak<CdpShared>) {
                 parent_session_id,
                 browser_context_id,
             })) => {
-                let _ = queue_target_attached_event(
+                if !queue_target_attached_event(
                     &shared,
                     session_id,
                     parent_session_id,
                     browser_context_id,
-                );
+                ) {
+                    shared.terminate(HermesError::Protocol(
+                        "CDP attached target setup capacity exhausted; closing connection"
+                            .to_owned(),
+                    ));
+                    return;
+                }
             }
             Ok(SocketMessage::Event(InboundMessage::DialogOpened(opened))) => {
-                if let Some(target_id) = shared.record_dialog_opening(opened) {
-                    let _ = shared
-                        .spawn_event_task(dismiss_untracked_dialog(Arc::clone(&shared), target_id));
-                }
+                handle_dialog_opened(&shared, opened);
             }
             Ok(SocketMessage::Event(InboundMessage::DialogClosed { session_id })) => {
                 shared.record_dialog_closed(session_id.as_deref());
@@ -2225,7 +2635,11 @@ pub trait CdpTransport: Send + Sync {
         accept: bool,
         prompt_text: Option<&str>,
     ) -> HermesResult<()> {
-        if !self.owns_dialog_target(target_id) {
+        // The default implementation can only forward to the root dialog
+        // handler, so it must require an exact root-session match. Transports
+        // with auto-attached children override this method and route the child
+        // session explicitly.
+        if self.dialog_target_id() != Some(target_id) {
             return Err(HermesError::NotFound(
                 "dialog does not belong to this CDP target".to_owned(),
             ));
@@ -2262,20 +2676,7 @@ pub trait CdpTransport: Send + Sync {
     /// response is credential-redacted before it reaches callers, so a
     /// secret-bearing expression can never leak through either path.
     async fn evaluate_js(&self, expression: &str) -> HermesResult<Value> {
-        let mut response = self
-            .command(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "awaitPromise": true,
-                    "returnByValue": true,
-                    "userGesture": false,
-                    "allowUnsafeEvalBlockedByCSP": false
-                }),
-            )
-            .await?;
-        redact_json_string_values(&mut response);
-        Ok(response)
+        evaluate_js_impl(self, expression, true).await
     }
 
     /// Return the page DOM redacted and truncated to at most `max_chars`
@@ -2292,7 +2693,7 @@ pub trait CdpTransport: Send + Sync {
             )));
         }
         let expression = dom_snapshot_expression(max_chars);
-        let response = self.evaluate_js(&expression).await?;
+        let response = evaluate_js_impl(self, &expression, false).await?;
         let html = evaluation_string(&response)?;
         let redacted = Redactor::redact_text(&html, None);
         Ok(truncate_chars(&redacted, max_chars))
@@ -2307,7 +2708,15 @@ pub trait CdpTransport: Send + Sync {
     /// verify the decoded PNG signature.
     async fn screenshot_png_base64(&self, full_page: bool) -> HermesResult<String> {
         let params = if full_page {
-            let metrics = self.command("Page.getLayoutMetrics", json!({})).await.ok();
+            let metrics = match self.command("Page.getLayoutMetrics", json!({})).await {
+                Ok(metrics) => Some(metrics),
+                Err(error) => {
+                    if matches!(&error, HermesError::Timeout(_) | HermesError::Cancelled(_)) {
+                        return Err(error);
+                    }
+                    None
+                }
+            };
             json!({
                 "format": "png",
                 "fromSurface": true,
@@ -2361,6 +2770,11 @@ pub trait CdpTransport: Send + Sync {
 
     /// Find a CSS selector, scroll it into view, and click its center.
     async fn click_selector(&self, selector: &str) -> HermesResult<()> {
+        if selector.len() > MAX_SELECTOR_BYTES {
+            return Err(HermesError::Validation(format!(
+                "CSS selector must not exceed {MAX_SELECTOR_BYTES} bytes"
+            )));
+        }
         let raw_selector = selector.trim();
         if raw_selector.is_empty() {
             return Err(HermesError::Validation(
@@ -2371,7 +2785,7 @@ pub trait CdpTransport: Send + Sync {
         let expression = format!(
             "(()=>{{const e=document.querySelector({encoded});if(!e)return null;e.scrollIntoView({{block:'center',inline:'center'}});const r=e.getBoundingClientRect();return {{x:r.x+r.width/2,y:r.y+r.height/2}};}})()"
         );
-        let response = self.evaluate_js(&expression).await?;
+        let response = evaluate_js_impl(self, &expression, false).await?;
         let point = evaluation_value(&response)?;
         if point.is_null() {
             let redacted = crate::url_policy::redact_display_text(raw_selector);
@@ -2409,6 +2823,33 @@ pub trait CdpTransport: Send + Sync {
         self.command("Page.handleJavaScriptDialog", params).await?;
         Ok(())
     }
+}
+
+/// Shared `Runtime.evaluate` implementation whose promise-await behavior is
+/// explicit. Synchronous DOM helpers pass `false` so a page-controlled
+/// Thenable cannot keep the command pending until transport teardown.
+async fn evaluate_js_impl<T>(
+    transport: &T,
+    expression: &str,
+    await_promise: bool,
+) -> HermesResult<Value>
+where
+    T: CdpTransport + ?Sized,
+{
+    let mut response = transport
+        .command(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "awaitPromise": await_promise,
+                "returnByValue": true,
+                "userGesture": false,
+                "allowUnsafeEvalBlockedByCSP": false
+            }),
+        )
+        .await?;
+    redact_json_string_values(&mut response);
+    Ok(response)
 }
 
 #[async_trait]
@@ -4025,7 +4466,7 @@ pub(crate) async fn dom_snapshot_untruncated(
     max_raw_bytes: usize,
 ) -> HermesResult<String> {
     let expression = dom_snapshot_untruncated_expression(max_chars);
-    let response = transport.evaluate_js(&expression).await?;
+    let response = evaluate_js_impl(transport, &expression, false).await?;
     let html = evaluation_string(&response)?;
     if html.len() > max_raw_bytes {
         return Err(HermesError::Protocol(format!(
@@ -4391,15 +4832,27 @@ mod tests {
         assert!(shared.enforce_dns_pin(&other, &rebound));
 
         let saturated = shared_for_dialog_routing();
-        for index in 0..MAX_DNS_PINNED_HOSTS {
-            let url = Url::parse(&format!("https://host{index}.example.test/")).unwrap();
+        for index in 0..MAX_DNS_PINS {
+            let url = Url::parse(&format!("https://host{index}.test/")).unwrap();
             assert!(saturated.enforce_dns_pin(&url, &first));
         }
-        let overflow = Url::parse("https://overflow.example.test/").unwrap();
+        let overflow = Url::parse("https://overflow.test/").unwrap();
         assert!(
             !saturated.enforce_dns_pin(&overflow, &first),
-            "hosts beyond the pin cap must be refused, not resolved unpinned"
+            "hosts beyond the global pin cap must be refused, not resolved unpinned"
         );
+        {
+            let pins = saturated.dns_pins.lock().unwrap();
+            assert_eq!(
+                pins.len(),
+                MAX_DNS_PINS,
+                "a refused host must not evict an existing pin"
+            );
+            assert!(
+                pins.contains_key("host0.test"),
+                "the first pinned host must survive every later rejection"
+            );
+        }
 
         let blank = Url::parse("about:blank").unwrap();
         assert!(shared.enforce_dns_pin(&blank, &[]));
@@ -4746,6 +5199,7 @@ mod tests {
             browser_fetch_lock: Mutex::new(()),
             default_session_id: StdMutex::new(None),
             url_policy: StdMutex::new(None),
+            policy_epoch: AtomicU64::new(0),
             dialog_queue: StdMutex::new(DialogQueue::new()),
             auto_dismissed_dialogs: StdMutex::new(HashMap::new()),
             attached_sessions: StdMutex::new(HashMap::new()),
@@ -4834,7 +5288,11 @@ mod tests {
             queue_dialog(&untracked, &format!("d-{index}"), "");
         }
         let sessionless = untracked.record_dialog_opening(dialog_opened_event(None));
-        assert_eq!(sessionless, None);
+        assert_eq!(sessionless, Some(String::new()));
+        assert!(
+            untracked.auto_dismissed_dialogs.lock().unwrap().is_empty(),
+            "recording an opening signal must not count a dismissal before its task is spawned"
+        );
     }
 
     #[test]
@@ -6000,6 +6458,22 @@ mod tests {
             ("SystemInfo.getInfo", json!({})),
             ("SystemInfo.getProcessInfo", json!({})),
             ("IO.read", json!({"handle": "h"})),
+            ("Page.addScriptToEvaluateOnLoad", json!({"source": "0"})),
+            ("Page.createIsolatedWorld", json!({"frameId": "frame"})),
+            ("Page.captureSnapshot", json!({})),
+            ("Input.dispatchDragEvent", json!({"type": "dragEnter"})),
+            ("Input.setInterceptDrags", json!({"enabled": true})),
+            ("DOM.getFileInfo", json!({"objectId": "node"})),
+            ("DOM.setOuterHTML", json!({"nodeId": 1, "outerHTML": "x"})),
+            ("DOM.setNodeValue", json!({"nodeId": 1, "value": "x"})),
+            (
+                "DOM.setAttributeValue",
+                json!({"nodeId": 1, "name": "id", "value": "x"}),
+            ),
+            (
+                "Network.loadNetworkResource",
+                json!({"url": "https://example.test/"}),
+            ),
         ];
         let baseline = server.commands().await.len();
         for (method, params) in &blocked {
@@ -6288,10 +6762,18 @@ mod tests {
         assert_eq!(held.len(), MAX_CONCURRENT_EVENT_TASKS);
 
         client.command("Hermes.emitFetch", json!({})).await.unwrap();
-        client
+        let attach_error = client
             .command("Hermes.emitAttach", json!({}))
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(
+            matches!(
+                attach_error,
+                HermesError::Cancelled(_) | HermesError::Protocol(_)
+            ),
+            "permit exhaustion must terminate the connection: {attach_error}"
+        );
+        assert!(client.is_closed());
 
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -6311,7 +6793,7 @@ mod tests {
         .unwrap();
         assert!(
             client.shared.attached_sessions.lock().unwrap().is_empty(),
-            "permit exhaustion must not record attached sessions"
+            "permit exhaustion must terminate and clear attached-session tracking"
         );
 
         drop(held);
@@ -6459,9 +6941,12 @@ mod tests {
         }
 
         // A ws/wss URL too malformed to parse still loses its userinfo,
-        // path, query, and fragment.
+        // path, query, and fragment. When userinfo and a path separator are
+        // both present the `@` is ambiguous, so the whole URL is redacted
+        // rather than risking a path capability leak.
         let rendered = redact_web_socket_debugger_url("ws://alice:top_secret_pw@ho st/p?q=1#f");
-        assert_eq!(rendered, "ws://ho st");
+        assert_eq!(rendered, "ws://[REDACTED_URL]");
+        assert!(!rendered.contains("top_secret_pw"), "{rendered}");
         // Without userinfo the path is still truncated at its first `/`,
         // which never aliases the scheme slashes already split off.
         let rendered = redact_web_socket_debugger_url("ws://ho st/devtools/page/1?q=1");
@@ -6476,7 +6961,7 @@ mod tests {
         let rendered = redact_web_socket_debugger_url(
             "wss://user:pass@ho st\\devtools\\browser\\secret-id?k=v",
         );
-        assert_eq!(rendered, "wss://ho st");
+        assert_eq!(rendered, "wss://[REDACTED_URL]");
         assert!(!rendered.contains("user:pass"), "{rendered}");
         assert!(!rendered.contains("devtools"), "{rendered}");
         assert!(!rendered.contains("secret-id"), "{rendered}");
@@ -7113,5 +7598,845 @@ mod tests {
         assert!(!client.is_closed());
         client.close().await.unwrap();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn expanded_privileged_methods_are_blocked_on_public_command() {
+        let client = CdpClient {
+            shared: Arc::new(shared_for_dialog_routing()),
+            default_session_id: None,
+            owned_target: Mutex::new(None),
+        };
+        for method in [
+            "Page.addScriptToEvaluateOnLoad",
+            "Page.createIsolatedWorld",
+            "Page.captureSnapshot",
+            "Input.dispatchDragEvent",
+            "Input.setInterceptDrags",
+            "DOM.getFileInfo",
+            "DOM.setOuterHTML",
+            "DOM.setNodeValue",
+            "DOM.setAttributeValue",
+            "Network.loadNetworkResource",
+        ] {
+            let error = client.command(method, json!({})).await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Security(_)),
+                "{method}: {error}"
+            );
+            assert!(
+                reject_privileged_cdp_method(method).is_err(),
+                "{method} must remain privileged"
+            );
+        }
+        for method in [
+            "Page.captureScreenshot",
+            "Page.getLayoutMetrics",
+            "Runtime.evaluate",
+            "Input.insertText",
+            "DOM.getDocument",
+        ] {
+            assert!(reject_privileged_cdp_method(method).is_ok(), "{method}");
+        }
+    }
+
+    #[test]
+    fn cdp_version_redacts_debug_and_serialized_websocket_url() {
+        let raw = "ws://example-user:example-password@example.test:9222/devtools/browser/00000000-0000-4000-8000-000000000000";
+        let version = CdpVersion {
+            browser: "ExampleBrowser/1.0".to_owned(),
+            protocol_version: "1.3".to_owned(),
+            web_socket_debugger_url: Some(raw.to_owned()),
+        };
+        assert_eq!(version.web_socket_debugger_url(), Some(raw));
+        let debug = format!("{version:?}");
+        let serialized = serde_json::to_string(&version).unwrap();
+        for rendered in [&debug, &serialized] {
+            assert!(!rendered.contains("example-user"), "{rendered}");
+            assert!(!rendered.contains("example-password"), "{rendered}");
+            assert!(!rendered.contains("00000000-0000-4000"), "{rendered}");
+            assert!(!rendered.contains("/devtools/"), "{rendered}");
+            assert!(rendered.contains("ws://example.test:9222/"), "{rendered}");
+        }
+        assert!(
+            serialized.contains("\"webSocketDebuggerUrl\""),
+            "{serialized}"
+        );
+    }
+
+    #[test]
+    fn dns_pins_fail_closed_on_empty_network_resolutions() {
+        let shared = shared_for_dialog_routing();
+        for raw in [
+            "http://example.test/",
+            "https://example.test/",
+            "ws://example.test/socket",
+            "wss://example.test/socket",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                !shared.enforce_dns_pin(&url, &[]),
+                "empty resolution for {raw} must fail closed"
+            );
+        }
+        for raw in [
+            "about:blank",
+            "data:text/plain,inline",
+            "blob:https://example.test/id",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                shared.enforce_dns_pin(&url, &[]),
+                "inline non-network URL {raw} must be admitted"
+            );
+        }
+    }
+
+    #[test]
+    fn cdp_target_url_strips_userinfo_query_and_fragment_on_serde_and_debug() {
+        let raw = "https://example-user:example-password@example.test/private/path?token=example-query-token#example-fragment";
+        let target = CdpTarget {
+            id: "target-url".to_owned(),
+            kind: "page".to_owned(),
+            title: "Page".to_owned(),
+            url: raw.to_owned(),
+            web_socket_debugger_url: None,
+        };
+        let serialized = serde_json::to_string(&target).unwrap();
+        let debug = format!("{target:?}");
+        for rendered in [&serialized, &debug] {
+            for secret in [
+                "example-user",
+                "example-password",
+                "example-query-token",
+                "example-fragment",
+            ] {
+                assert!(!rendered.contains(secret), "{secret}: {rendered}");
+            }
+            assert!(
+                rendered.contains("https://example.test/private/path"),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_url_strips_query_and_fragment_from_opaque_urls() {
+        let about = redact_target_url("about:blank?q=plain-query#plain-fragment");
+        assert_eq!(about, "about:blank");
+        assert!(!about.contains("plain-query"), "{about}");
+        assert!(!about.contains("plain-fragment"), "{about}");
+
+        let data = redact_target_url("data:text/plain,payload?q=plain-query#plain-fragment");
+        assert_eq!(data, "data:text/plain,payload");
+        assert!(!data.contains("plain-query"), "{data}");
+        assert!(!data.contains("plain-fragment"), "{data}");
+    }
+
+    #[test]
+    fn strip_malformed_websocket_url_fails_closed_on_ambiguous_userinfo_and_path() {
+        let capability =
+            strip_malformed_web_socket_url("ws://ho st/devtools/browser/x@capability-token");
+        assert_eq!(capability, "ws://[REDACTED_URL]");
+        assert!(
+            !capability.contains("capability-token"),
+            "path capability text must not leak: {capability}"
+        );
+
+        let credentials = strip_malformed_web_socket_url(
+            "ws://user/slash:pass@example.test/devtools/browser/uuid",
+        );
+        assert_eq!(credentials, "ws://[REDACTED_URL]");
+        for secret in ["user", "slash", "pass", "uuid"] {
+            assert!(
+                !credentials.contains(secret),
+                "{secret} must not survive: {credentials}"
+            );
+        }
+
+        let userinfo_only = strip_malformed_web_socket_url("ws://user:pass@example.test");
+        assert_eq!(userinfo_only, "ws://example.test");
+        for secret in ["user", "pass"] {
+            assert!(
+                !userinfo_only.contains(secret),
+                "{secret} must not survive: {userinfo_only}"
+            );
+        }
+
+        let path_only = strip_malformed_web_socket_url("ws://ho st/devtools/browser/uuid");
+        assert_eq!(path_only, "ws://ho st");
+        assert!(!path_only.contains("uuid"), "{path_only}");
+    }
+
+    #[test]
+    fn dns_pin_flood_is_capped_per_group_without_evicting_or_wedging_other_groups() {
+        let shared = shared_for_dialog_routing();
+        let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let first = Url::parse("https://first.example.test/").unwrap();
+        assert!(shared.enforce_dns_pin(&first, &[address]));
+        // `first.example.test` already occupies one slot in the
+        // `example.test` group, so the loop fills the remaining per-group
+        // capacity with sibling subdomains.
+        for index in 0..(MAX_DNS_PINS_PER_GROUP - 1) {
+            let url = Url::parse(&format!("https://host{index}.example.test/")).unwrap();
+            assert!(
+                shared.enforce_dns_pin(&url, &[address]),
+                "group A host {index} must fit within the per-group cap"
+            );
+        }
+        let flooded = Url::parse("https://overflow.example.test/").unwrap();
+        assert!(
+            !shared.enforce_dns_pin(&flooded, &[address]),
+            "group A must fail closed at its per-group cap"
+        );
+        let unrelated = Url::parse("https://unrelated.test/").unwrap();
+        assert!(
+            shared.enforce_dns_pin(&unrelated, &[address]),
+            "a capped group must not wedge unrelated origins"
+        );
+        assert!(
+            shared.enforce_dns_pin(&first, &[address]),
+            "an existing pin stays valid after unrelated insertions"
+        );
+        let rebound: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        assert!(
+            !shared.enforce_dns_pin(&first, &[rebound]),
+            "an existing pin is never evicted or allowed to rebind"
+        );
+        let pins = shared.dns_pins.lock().unwrap();
+        assert!(pins.contains_key("host0.example.test"));
+        assert!(pins.contains_key("unrelated.test"));
+        assert!(!pins.contains_key("overflow.example.test"));
+        assert_eq!(pins.len(), MAX_DNS_PINS_PER_GROUP + 1);
+    }
+
+    #[test]
+    fn dns_pin_multi_label_public_suffix_groups_distinct_registrable_domains() {
+        let shared = shared_for_dialog_routing();
+        let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        for index in 0..MAX_DNS_PINS_PER_GROUP {
+            let url = Url::parse(&format!("https://host{index}.attacker.co.uk/")).unwrap();
+            assert!(
+                shared.enforce_dns_pin(&url, &[address]),
+                "attacker host {index} must fit within its per-group cap"
+            );
+        }
+        let overflow = Url::parse("https://overflow.attacker.co.uk/").unwrap();
+        assert!(
+            !shared.enforce_dns_pin(&overflow, &[address]),
+            "the attacker.co.uk group must fail closed at its per-group cap"
+        );
+        let victim = Url::parse("https://victim.co.uk/").unwrap();
+        assert!(
+            shared.enforce_dns_pin(&victim, &[address]),
+            "a capped attacker.co.uk group must not wedge victim.co.uk"
+        );
+        let victim_subdomain = Url::parse("https://app.victim.co.uk/").unwrap();
+        assert!(
+            shared.enforce_dns_pin(&victim_subdomain, &[address]),
+            "a capped attacker.co.uk group must not wedge app.victim.co.uk"
+        );
+        let pins = shared.dns_pins.lock().unwrap();
+        assert!(pins.contains_key("host0.attacker.co.uk"));
+        assert!(pins.contains_key("victim.co.uk"));
+        assert!(pins.contains_key("app.victim.co.uk"));
+        assert!(!pins.contains_key("overflow.attacker.co.uk"));
+        assert_eq!(pins.len(), MAX_DNS_PINS_PER_GROUP + 2);
+    }
+
+    #[test]
+    fn cdp_config_deserialization_runs_validation() {
+        let valid: CdpConfig =
+            serde_json::from_value(serde_json::to_value(CdpConfig::default()).unwrap()).unwrap();
+        assert_eq!(valid, CdpConfig::default());
+
+        let invalid = CdpConfig {
+            max_payload_bytes: 0,
+            ..CdpConfig::default()
+        };
+        let raw = serde_json::to_value(&invalid).unwrap();
+        let error = serde_json::from_value::<CdpConfig>(raw).unwrap_err();
+        assert!(error.to_string().contains("CDP max payload"), "{error}");
+    }
+
+    #[test]
+    fn with_url_policy_clears_stale_dns_pins() {
+        let client = CdpClient {
+            shared: Arc::new(shared_for_dialog_routing()),
+            default_session_id: None,
+            owned_target: Mutex::new(None),
+        };
+        let url = Url::parse("https://example.test/").unwrap();
+        let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        assert!(client.shared.enforce_dns_pin(&url, &[address]));
+        assert!(!client.shared.dns_pins.lock().unwrap().is_empty());
+        let client = client.with_url_policy(BrowserUrlPolicy::new());
+        assert!(
+            client.shared.dns_pins.lock().unwrap().is_empty(),
+            "replacing the policy must clear resolutions bound to the old policy"
+        );
+    }
+
+    #[test]
+    fn stale_epoch_dns_pin_commit_fails_closed_after_policy_replacement() {
+        let client = CdpClient {
+            shared: Arc::new(shared_for_dialog_routing()),
+            default_session_id: None,
+            owned_target: Mutex::new(None),
+        };
+        let stale_epoch = client.shared.policy_epoch.load(Ordering::SeqCst);
+        let url = Url::parse("https://stale.example.test/").unwrap();
+        let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let addresses = [address];
+        assert!(
+            client
+                .shared
+                .enforce_dns_pins(stale_epoch, [(&url, addresses.as_slice())])
+        );
+        let client = client.with_url_policy(BrowserUrlPolicy::new());
+        assert!(
+            client.shared.dns_pins.lock().unwrap().is_empty(),
+            "replacing the policy must clear resolutions bound to the old policy"
+        );
+        assert!(
+            !client
+                .shared
+                .enforce_dns_pins(stale_epoch, [(&url, addresses.as_slice())]),
+            "a resolution captured under the old epoch must fail closed"
+        );
+        assert!(
+            client.shared.dns_pins.lock().unwrap().is_empty(),
+            "a stale-epoch resolution must not reinsert pins after the policy swap"
+        );
+        let current_epoch = client.shared.policy_epoch.load(Ordering::SeqCst);
+        assert!(
+            client
+                .shared
+                .enforce_dns_pins(current_epoch, [(&url, addresses.as_slice())]),
+            "the current epoch may still pin the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_target_without_parent_is_not_default_child() {
+        let shared = Arc::new(shared_for_dialog_routing());
+        *shared.default_session_id.lock().unwrap() = Some("root-session".to_owned());
+        assert!(queue_target_attached_event(
+            &shared,
+            "sibling-session".to_owned(),
+            None,
+            None,
+        ));
+        assert!(
+            !shared
+                .attached_sessions
+                .lock()
+                .unwrap()
+                .contains_key("root-session"),
+            "a target without parentSessionId must not become a default-session child"
+        );
+        assert!(
+            shared.attached_sessions.lock().unwrap().is_empty(),
+            "independent siblings carry no parent relationship"
+        );
+    }
+
+    #[test]
+    fn reap_target_prunes_dead_child_ids_from_every_parent() {
+        let shared = shared_for_dialog_routing();
+        shared.record_attached_session(Some("root"), "child");
+        shared.record_attached_session(Some("other"), "child");
+        shared.record_attached_session(Some("other"), "live");
+        shared.reap_target("root");
+        let sessions = shared.attached_sessions.lock().unwrap();
+        assert!(!sessions.contains_key("root"));
+        assert!(!sessions.contains_key("child"));
+        let other = sessions.get("other").expect("live parent must remain");
+        assert!(!other.contains("child"));
+        assert!(other.contains("live"));
+    }
+
+    #[test]
+    fn redirect_pin_commit_is_atomic_across_the_chain() {
+        let shared = shared_for_dialog_routing();
+        let first_url = Url::parse("https://first.example.test/").unwrap();
+        let redirect_url = Url::parse("https://redirect.example.test/").unwrap();
+        let first: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let rebound: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let first_addresses = [first];
+        let rebound_addresses = [rebound];
+        assert!(shared.enforce_dns_pin(&redirect_url, &first_addresses));
+        let epoch = shared.policy_epoch.load(Ordering::SeqCst);
+        assert!(!shared.enforce_dns_pins(
+            epoch,
+            [
+                (&first_url, first_addresses.as_slice()),
+                (&redirect_url, rebound_addresses.as_slice()),
+            ],
+        ));
+        let pins = shared.dns_pins.lock().unwrap();
+        assert!(
+            !pins.contains_key("first.example.test"),
+            "a failed redirect validation must not leave an intermediate pin"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_resolution_budget_and_settlement_failure_are_fail_closed() {
+        let shared = Arc::new(shared_for_dialog_routing());
+        let policy = BrowserUrlPolicy::new();
+        let expired =
+            resolve_fetch_url_until(&policy, "https://8.8.8.8/resource", Instant::now()).await;
+        assert!(expired.is_none());
+
+        handle_fetch_event(
+            Arc::clone(&shared),
+            FetchPausedEvent {
+                request_id: "blocked-request".to_owned(),
+                url: Some("https://8.8.8.8/resource".to_owned()),
+                redirect_urls: Vec::new(),
+                session_id: None,
+            },
+        )
+        .await;
+        assert!(
+            shared.closed.load(Ordering::SeqCst),
+            "a request that cannot be failed closed must terminate the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_pending_tracks_inflight_create_targets_only_while_open() {
+        let shared = shared_for_dialog_routing();
+        let (create_sender, mut create_receiver) = tokio::sync::oneshot::channel();
+        let (other_sender, _other_receiver) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = shared.pending.lock().unwrap();
+            pending.insert(
+                7,
+                PendingCommand {
+                    method: "Target.createTarget".to_owned(),
+                    sender: create_sender,
+                },
+            );
+            pending.insert(
+                8,
+                PendingCommand {
+                    method: "Hermes.ping".to_owned(),
+                    sender: other_sender,
+                },
+            );
+        }
+        shared.fail_pending(&CdpCommandError::sent(HermesError::Protocol(
+            "peer error".to_owned(),
+        )));
+        assert!(
+            matches!(create_receiver.try_recv(), Ok(Err(_))),
+            "the createTarget sender must be failed"
+        );
+        assert!(shared.cancelled_create_targets.lock().unwrap().contains(&7));
+        assert!(
+            !shared.cancelled_create_targets.lock().unwrap().contains(&8),
+            "only cancelled createTarget replies need target reaping"
+        );
+
+        let closed = shared_for_dialog_routing();
+        let (closed_sender, _closed_receiver) = tokio::sync::oneshot::channel();
+        closed.pending.lock().unwrap().insert(
+            9,
+            PendingCommand {
+                method: "Target.createTarget".to_owned(),
+                sender: closed_sender,
+            },
+        );
+        closed.closed.store(true, Ordering::SeqCst);
+        closed.fail_pending(&CdpCommandError::transport(HermesError::Cancelled(
+            "closed".to_owned(),
+        )));
+        assert!(
+            !closed.cancelled_create_targets.lock().unwrap().contains(&9),
+            "a closed socket must not keep a cancellation table alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_dismissed_dialog_counting_requires_spawn_and_matches_default_close() {
+        let shared = Arc::new(shared_for_dialog_routing());
+        *shared.default_session_id.lock().unwrap() = Some("root-session".to_owned());
+        for index in 0..MAX_PENDING_DIALOGS {
+            queue_dialog(&shared, &format!("d-{index}"), "root-session");
+        }
+        let permits = Arc::clone(&shared.event_task_permits);
+        let mut held = Vec::new();
+        while let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
+            held.push(permit);
+        }
+        handle_dialog_opened(&shared, dialog_opened_event(None));
+        assert!(
+            shared.auto_dismissed_dialogs.lock().unwrap().is_empty(),
+            "a failed spawn must not record a phantom auto-dismissed dialog"
+        );
+        drop(held);
+        handle_dialog_opened(&shared, dialog_opened_event(None));
+        assert_eq!(
+            shared
+                .auto_dismissed_dialogs
+                .lock()
+                .unwrap()
+                .get("root-session")
+                .copied(),
+            Some(1)
+        );
+        let before = shared.pending_dialogs().len();
+        shared.record_dialog_closed(None);
+        assert_eq!(
+            shared.pending_dialogs().len(),
+            before,
+            "a session-less close must consume the auto-dismissed count, not a queued dialog"
+        );
+        assert!(shared.auto_dismissed_dialogs.lock().unwrap().is_empty());
+        shared.record_dialog_closed(None);
+        assert_eq!(shared.pending_dialogs().len(), before - 1);
+
+        let sessionless = Arc::new(shared_for_dialog_routing());
+        for index in 0..MAX_PENDING_DIALOGS {
+            queue_dialog(&sessionless, &format!("d-{index}"), "");
+        }
+        handle_dialog_opened(&sessionless, dialog_opened_event(None));
+        assert_eq!(
+            sessionless
+                .auto_dismissed_dialogs
+                .lock()
+                .unwrap()
+                .get("")
+                .copied(),
+            Some(1),
+            "an empty target still needs close-event accounting"
+        );
+        let before = sessionless.pending_dialogs().len();
+        sessionless.record_dialog_closed(None);
+        assert_eq!(sessionless.pending_dialogs().len(), before);
+    }
+
+    #[tokio::test]
+    async fn cancelled_target_tracking_and_reaping_fail_closed_at_capacity() {
+        let shared = shared_for_dialog_routing();
+        {
+            let mut cancelled = shared.cancelled_create_targets.lock().unwrap();
+            for id in 0..MAX_IN_FLIGHT_COMMANDS {
+                cancelled.insert(id as u64);
+            }
+        }
+        shared.record_cancelled_command(MAX_IN_FLIGHT_COMMANDS as u64, "Target.createTarget");
+        assert!(shared.closed.load(Ordering::SeqCst));
+
+        let reaping = Arc::new(shared_for_dialog_routing());
+        let event_permits = Arc::clone(&reaping.event_task_permits);
+        let mut held = Vec::new();
+        while let Ok(permit) = Arc::clone(&event_permits).try_acquire_owned() {
+            held.push(permit);
+        }
+        reap_cancelled_create_target(&reaping, Ok(json!({"targetId": "orphan-target"})));
+        assert!(
+            !reaping.closed.load(Ordering::SeqCst),
+            "the bounded fallback permit pool must absorb event permit exhaustion"
+        );
+        drop(held);
+
+        let exhausted = Arc::new(shared_for_dialog_routing());
+        let mut event = Vec::new();
+        while let Ok(permit) = Arc::clone(&exhausted.event_task_permits).try_acquire_owned() {
+            event.push(permit);
+        }
+        let mut fallback = Vec::new();
+        while let Ok(permit) =
+            Arc::clone(&exhausted.fetch_fail_fallback_permits).try_acquire_owned()
+        {
+            fallback.push(permit);
+        }
+        reap_cancelled_create_target(&exhausted, Ok(json!({"targetId": "orphan-target"})));
+        assert!(exhausted.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn created_target_guard_cleanup_is_bounded() {
+        let live = Arc::new(shared_for_dialog_routing());
+        drop(CreatedTargetGuard::arm(
+            Arc::clone(&live),
+            "live-orphan".to_owned(),
+        ));
+        assert!(!live.closed.load(Ordering::SeqCst));
+
+        let exhausted = Arc::new(shared_for_dialog_routing());
+        let mut event = Vec::new();
+        while let Ok(permit) = Arc::clone(&exhausted.event_task_permits).try_acquire_owned() {
+            event.push(permit);
+        }
+        let mut fallback = Vec::new();
+        while let Ok(permit) =
+            Arc::clone(&exhausted.fetch_fail_fallback_permits).try_acquire_owned()
+        {
+            fallback.push(permit);
+        }
+        drop(CreatedTargetGuard::arm(
+            Arc::clone(&exhausted),
+            "exhausted-orphan".to_owned(),
+        ));
+        assert!(exhausted.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn synchronous_dom_helpers_do_not_await_promises_and_bound_selectors() {
+        let transport = RecordingTransport::new(|method, params| {
+            if method != "Runtime.evaluate" {
+                return Ok(json!({}));
+            }
+            assert_eq!(
+                params["awaitPromise"], false,
+                "synchronous DOM helpers must not await page Thenables: {params}"
+            );
+            if params["expression"]
+                .as_str()
+                .is_some_and(|expression| expression.contains("document.querySelector"))
+            {
+                Ok(json!({"result": {"type": "object", "value": {"x": 4.0, "y": 5.0}}}))
+            } else {
+                Ok(json!({"result": {"type": "string", "value": "<html></html>"}}))
+            }
+        });
+        transport.dom_snapshot(32).await.unwrap();
+        transport.click_selector("#submit").await.unwrap();
+        assert!(
+            transport
+                .commands()
+                .iter()
+                .filter(|(method, _)| method.as_str() == "Runtime.evaluate")
+                .all(|(_, params)| params["awaitPromise"] == false)
+        );
+        let before = transport.commands().len();
+        let too_long = format!("#{}", "a".repeat(MAX_SELECTOR_BYTES));
+        let error = transport.click_selector(&too_long).await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert_eq!(transport.commands().len(), before);
+        let maximum = format!("#{}", "a".repeat(MAX_SELECTOR_BYTES - 1));
+        assert_eq!(maximum.len(), MAX_SELECTOR_BYTES);
+        transport.click_selector(&maximum).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_dialog_handler_requires_exact_target_match() {
+        let transport = DefaultDialogTransport {
+            target: Some("root-session".to_owned()),
+            handled: AtomicBool::new(false),
+        };
+        let error = transport
+            .handle_dialog_for_target("child-session", false, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::NotFound(_)), "{error}");
+        assert!(!transport.handled.load(Ordering::SeqCst));
+        transport
+            .handle_dialog_for_target("root-session", false, None)
+            .await
+            .unwrap();
+        assert!(transport.handled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn screenshot_propagates_layout_metric_timeout_and_cancellation() {
+        for timeout_case in [true, false] {
+            let transport = RecordingTransport::new(move |method, _params| match method {
+                "Page.getLayoutMetrics" if timeout_case => {
+                    Err(HermesError::Timeout("layout metrics".to_owned()))
+                }
+                "Page.getLayoutMetrics" => Err(HermesError::Cancelled("layout metrics".to_owned())),
+                "Page.captureScreenshot" => {
+                    panic!("capture must not run after a terminal layout-metrics error")
+                }
+                _ => Ok(json!({})),
+            });
+            let error = transport.screenshot_png_base64(true).await.unwrap_err();
+            if timeout_case {
+                assert!(matches!(error, HermesError::Timeout(_)), "{error}");
+            } else {
+                assert!(matches!(error, HermesError::Cancelled(_)), "{error}");
+            }
+            assert_eq!(transport.commands().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_child_setup_detaches_the_child_and_records_attachment_first() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        type Log = Arc<Mutex<Vec<Value>>>;
+        type AppState = (Log, &'static str);
+
+        async fn upgrade(
+            State((log, fail_method)): State<AppState>,
+            websocket: WebSocketUpgrade,
+        ) -> impl IntoResponse {
+            websocket.on_upgrade(move |socket| serve(socket, log, fail_method))
+        }
+
+        async fn serve(mut socket: WebSocket, log: Log, fail_method: &'static str) {
+            while let Some(Ok(WsMessage::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let id = request["id"].as_u64().unwrap();
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                log.lock().await.push(request.clone());
+                if method == "Hermes.emitAttach" {
+                    let event = json!({
+                        "method": "Target.attachedToTarget",
+                        "sessionId": "parent-session",
+                        "params": {
+                            "sessionId": "child-detach",
+                            "waitingForDebugger": true,
+                            "targetInfo": {
+                                "targetId": "child-target",
+                                "type": "page",
+                                "browserContextId": "ctx-child"
+                            }
+                        }
+                    });
+                    if socket
+                        .send(WsMessage::Text(event.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if method == fail_method
+                    && request.get("sessionId").and_then(Value::as_str) == Some("child-detach")
+                {
+                    let error = json!({
+                        "id": id,
+                        "error": {"code": -32601, "message": "child setup denied"}
+                    });
+                    if socket
+                        .send(WsMessage::Text(error.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                let reply = json!({"id": id, "result": {}});
+                if socket
+                    .send(WsMessage::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+
+        for fail_method in ["Page.enable", "Runtime.runIfWaitingForDebugger"] {
+            let log: Log = Arc::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route("/ws", get(upgrade))
+                .with_state((Arc::clone(&log), fail_method));
+            let server_task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let mut config = CdpConfig::new(format!("http://{address}"));
+            config.timeout = Duration::from_secs(2);
+            let client = CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
+                .await
+                .unwrap();
+            client
+                .command("Hermes.emitAttach", json!({}))
+                .await
+                .unwrap();
+            assert!(
+                client
+                    .shared
+                    .attached_sessions
+                    .lock()
+                    .unwrap()
+                    .get("parent-session")
+                    .is_some_and(|children| children.contains("child-detach")),
+                "the child relationship must be recorded synchronously"
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let detached = log.lock().await.iter().any(|request| {
+                        request["method"] == "Target.detachFromTarget"
+                            && request["params"]["sessionId"] == "child-detach"
+                    });
+                    let reaped = !client
+                        .shared
+                        .attached_sessions
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .any(|children| children.contains("child-detach"));
+                    if detached && reaped {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "failed child setup via {fail_method} must detach and reap the child session"
+                )
+            });
+            if fail_method == "Page.enable" {
+                assert!(
+                    !log.lock().await.iter().any(|request| {
+                        request["method"] == "Runtime.runIfWaitingForDebugger"
+                            && request["sessionId"] == "child-detach"
+                    }),
+                    "a child that failed mandatory setup must never be resumed"
+                );
+            }
+            client.close().await.unwrap();
+            server_task.abort();
+        }
+    }
+
+    struct DefaultDialogTransport {
+        target: Option<String>,
+        handled: AtomicBool,
+    }
+
+    #[async_trait]
+    impl CdpTransport for DefaultDialogTransport {
+        async fn command(&self, _method: &str, _params: Value) -> HermesResult<Value> {
+            Ok(json!({}))
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+
+        fn dialog_target_id(&self) -> Option<&str> {
+            self.target.as_deref()
+        }
+
+        fn owns_dialog_target(&self, _target_id: &str) -> bool {
+            true
+        }
+
+        async fn handle_dialog(
+            &self,
+            _accept: bool,
+            _prompt_text: Option<&str>,
+        ) -> HermesResult<()> {
+            self.handled.store(true, Ordering::SeqCst);
+            Ok(())
+        }
     }
 }

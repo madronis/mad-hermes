@@ -1475,10 +1475,6 @@ struct StdioSession {
 
 impl Drop for StdioSession {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            self.pgid = None;
-            return;
-        }
         hermes_terminal::kill_optional_process_group(self.pgid.take());
         let _ = self.child.start_kill();
     }
@@ -1613,17 +1609,13 @@ impl McpStdioClient {
             })?;
         let pgid = if cfg!(unix) { child.id() } else { None };
         let Some(stdin) = child.stdin.take() else {
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                hermes_terminal::kill_optional_process_group(pgid);
-            }
+            hermes_terminal::kill_optional_process_group(pgid);
             return Err(HermesError::Protocol(
                 "MCP child process has no piped stdin".to_owned(),
             ));
         };
         let Some(stdout) = child.stdout.take() else {
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                hermes_terminal::kill_optional_process_group(pgid);
-            }
+            hermes_terminal::kill_optional_process_group(pgid);
             return Err(HermesError::Protocol(
                 "MCP child process has no piped stdout".to_owned(),
             ));
@@ -4027,6 +4019,79 @@ sleep 60
                 .status();
         }
         assert!(terminated, "child {pid} remained alive after drop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_drop_kills_process_group_before_reaping_exited_leader() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("grandchild.pid");
+        let script = format!("sleep 30 &\necho $! > '{}'\nexit 0\n", pid_file.display());
+        let client = McpStdioClient::new("/bin/sh", vec!["-c".to_owned(), script]);
+        let mut session = client.spawn().unwrap();
+
+        let mut grandchild = None;
+        for _ in 0..100 {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<u32>()
+            {
+                grandchild = Some(pid);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let Some(grandchild) = grandchild else {
+            panic!("grandchild pid is written");
+        };
+
+        let mut leader_exited = false;
+        for _ in 0..100 {
+            if matches!(session.child.try_wait(), Ok(Some(_))) {
+                leader_exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            leader_exited,
+            "leader must exit before the session is dropped"
+        );
+
+        drop(session);
+        drop(client);
+
+        let mut terminated = false;
+        for _ in 0..100 {
+            let pid = grandchild.to_string();
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            let zombie = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .is_ok_and(|output| {
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .starts_with('Z')
+                });
+            if !alive || zombie {
+                terminated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !terminated {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &grandchild.to_string()])
+                .status();
+        }
+        assert!(
+            terminated,
+            "grandchild {grandchild} remained alive after dropping a session whose leader already exited"
+        );
     }
 
     #[test]

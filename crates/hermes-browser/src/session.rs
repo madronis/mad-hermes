@@ -31,14 +31,32 @@ pub const DEFAULT_MAX_URL_HISTORY: usize = 100;
 pub const MAX_HISTORY_URL_BYTES: usize = 4_096;
 /// Maximum UTF-8 byte length of stored titles and dialog text fields.
 pub const MAX_SESSION_TEXT_BYTES: usize = 4_096;
+/// Maximum input scanned while redacting one session text field or history URL.
+const MAX_REDACTION_INPUT_BYTES: usize = 64 * 1024;
 
 /// Bounded browser or desktop viewport dimensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Viewport {
     /// Width in CSS pixels.
     pub width: u32,
     /// Height in CSS pixels.
     pub height: u32,
+}
+
+#[derive(Deserialize)]
+struct ViewportFields {
+    width: u32,
+    height: u32,
+}
+
+impl<'de> Deserialize<'de> for Viewport {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = ViewportFields::deserialize(deserializer)?;
+        Self::new(fields.width, fields.height).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Viewport {
@@ -78,10 +96,10 @@ impl Default for Viewport {
 /// Observable JavaScript dialog state for a browser tab.
 ///
 /// Text fields are redacted and byte-bounded before they are stored, and the
-/// same redaction is re-applied on serialization so credential shapes, URL
-/// userinfo, query parameters, and fragments can never reach stored or
-/// serialized session metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// same redaction is re-applied on deserialization and serialization so
+/// credential shapes, URL userinfo, query parameters, and fragments can never
+/// reach stored or serialized session metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct DialogState {
     /// Whether an alert, confirmation, prompt, or before-unload dialog is open.
     pub open: bool,
@@ -94,6 +112,30 @@ pub struct DialogState {
     /// Redacted initial prompt value when known.
     #[serde(serialize_with = "serialize_redacted_text")]
     pub default_prompt: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DialogStateFields {
+    open: bool,
+    kind: Option<String>,
+    message: Option<String>,
+    default_prompt: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for DialogState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = DialogStateFields::deserialize(deserializer)?;
+        Ok(Self {
+            open: fields.open,
+            kind: fields.kind,
+            message: fields.message,
+            default_prompt: fields.default_prompt,
+        }
+        .sanitized())
+    }
 }
 
 impl DialogState {
@@ -112,9 +154,9 @@ impl DialogState {
 
 /// Serializable information about one managed browser tab.
 ///
-/// Stored history, title, and dialog text are sanitized on write and again on
-/// serialization (see [`DialogState`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Stored history, title, and dialog text are sanitized on write,
+/// deserialization, and serialization (see [`DialogState`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrowserSessionInfo {
     /// Owning agent session namespace.
     pub session_id: String,
@@ -137,6 +179,47 @@ pub struct BrowserSessionInfo {
     /// Most recent transport or metadata activity.
     #[serde(with = "time::serde::rfc3339")]
     pub last_activity: OffsetDateTime,
+}
+
+#[derive(Deserialize)]
+struct BrowserSessionInfoFields {
+    session_id: String,
+    tab: String,
+    url_history: Vec<String>,
+    last_title: Option<String>,
+    dialog: DialogState,
+    viewport: Viewport,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    last_activity: OffsetDateTime,
+}
+
+impl<'de> Deserialize<'de> for BrowserSessionInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = BrowserSessionInfoFields::deserialize(deserializer)?;
+        validate_component(&fields.session_id, "session id").map_err(serde::de::Error::custom)?;
+        validate_component(&fields.tab, "tab name").map_err(serde::de::Error::custom)?;
+        let url_history = fields
+            .url_history
+            .into_iter()
+            .map(|url| sanitize_history_url(&url))
+            .collect::<HermesResult<Vec<_>>>()
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            session_id: fields.session_id,
+            tab: fields.tab,
+            url_history,
+            last_title: fields.last_title.map(|title| redact_session_text(&title)),
+            dialog: fields.dialog,
+            viewport: fields.viewport,
+            created_at: fields.created_at,
+            last_activity: fields.last_activity,
+        })
+    }
 }
 
 /// Administrative limits for [`BrowserSessionManager`].
@@ -229,6 +312,8 @@ impl BrowserSessionManager {
     }
 
     /// Construct a manager with explicit administrative limits.
+    ///
+    /// Viewport dimensions outside the supported bounds are clamped to them.
     #[must_use]
     pub fn with_config(config: SessionConfig) -> Self {
         Self {
@@ -236,10 +321,19 @@ impl BrowserSessionManager {
             dialogs: StdMutex::new(Arc::new(DialogRegistry::new())),
             config: SessionConfig {
                 idle_ttl: config.idle_ttl.max(Duration::from_millis(1)),
+                viewport: Viewport {
+                    width: config
+                        .viewport
+                        .width
+                        .clamp(MIN_VIEWPORT_DIMENSION, MAX_VIEWPORT_DIMENSION),
+                    height: config
+                        .viewport
+                        .height
+                        .clamp(MIN_VIEWPORT_DIMENSION, MAX_VIEWPORT_DIMENSION),
+                },
                 max_sessions: config.max_sessions.max(1),
                 max_tabs_per_session: config.max_tabs_per_session.max(1),
                 max_url_history: config.max_url_history.max(1),
-                ..config
             },
         }
     }
@@ -301,17 +395,17 @@ impl BrowserSessionManager {
         }
     }
 
-    /// Insert one tab after sweeping expired entries and enforcing both the
-    /// global and the per-namespace capacity limits.
+    /// Insert one tab after validating its names, sweeping expired entries,
+    /// and enforcing both the global and per-namespace capacity limits.
     async fn insert_session(
         &self,
         session_id: &str,
         tab: &str,
         transport: Arc<dyn CdpTransport>,
     ) -> HermesResult<BrowserSessionInfo> {
-        self.cleanup_expired().await?;
         validate_component(session_id, "session id")?;
         validate_component(tab, "tab name")?;
+        self.cleanup_expired().await?;
         let key = SessionKey {
             session_id: session_id.to_owned(),
             tab: tab.to_owned(),
@@ -337,6 +431,15 @@ impl BrowserSessionManager {
             return Err(HermesError::Validation(format!(
                 "browser tab '{tab}' already exists in session '{session_id}'"
             )));
+        }
+        if sessions.iter().any(|(existing, registered)| {
+            existing.session_id != session_id
+                && Arc::ptr_eq(&registered.transport, &session.transport)
+        }) {
+            return Err(HermesError::Validation(
+                "browser transport is already registered under a different session namespace"
+                    .to_owned(),
+            ));
         }
         if sessions.len() >= self.config.max_sessions {
             return Err(HermesError::Validation(format!(
@@ -489,20 +592,28 @@ impl BrowserSessionManager {
     /// Close and remove one tab, returning whether it existed.
     ///
     /// Queued dialogs for the namespace are cleared when this was the last
-    /// open tab of the session.
+    /// open tab of the session. A transport retained by another tab is left
+    /// open until its final managed tab is removed.
     pub async fn close_session(&self, session_id: &str, tab: &str) -> HermesResult<bool> {
-        let removed = {
+        let (removed, still_shared) = {
             let mut sessions = self.sessions.write().await;
             let removed = sessions.remove(&key(session_id, tab));
+            let still_shared = removed
+                .as_ref()
+                .is_some_and(|session| is_transport_shared(&sessions, &session.transport));
             if removed.is_some() {
                 self.clear_namespace_dialogs_if_empty(&sessions, session_id);
             }
-            removed
+            (removed, still_shared)
         };
         match removed {
             Some(session) => {
-                self.remove_dialog_transport(session_id, &session.transport);
-                close_transport_checked(session.transport).await?;
+                if !still_shared || session.transport.is_closed() {
+                    self.remove_dialog_transport(session_id, &session.transport);
+                }
+                if !still_shared {
+                    close_transport_checked(session.transport).await?;
+                }
                 Ok(true)
             }
             None => Ok(false),
@@ -520,7 +631,7 @@ impl BrowserSessionManager {
     }
 
     async fn sweep_unavailable(&self) -> usize {
-        let unavailable = {
+        let (unavailable, to_close, live_transports) = {
             let mut sessions = self.sessions.write().await;
             let keys = sessions
                 .iter()
@@ -531,24 +642,49 @@ impl BrowserSessionManager {
                 .iter()
                 .filter_map(|key| sessions.remove(key))
                 .collect::<Vec<_>>();
+            if unavailable.is_empty() {
+                return 0;
+            }
+            let live_transports = sessions
+                .values()
+                .map(|session| Arc::as_ptr(&session.transport).cast::<()>() as usize)
+                .collect::<BTreeSet<_>>();
+            let to_close = unavailable
+                .iter()
+                .filter(|session| {
+                    let transport = Arc::as_ptr(&session.transport).cast::<()>() as usize;
+                    !live_transports.contains(&transport)
+                })
+                .map(|session| Arc::clone(&session.transport))
+                .collect::<Vec<_>>();
             let affected = unavailable
                 .iter()
                 .map(|session| session.info.session_id.clone())
                 .collect::<BTreeSet<_>>();
+            let active_session_ids = sessions
+                .keys()
+                .map(|key| key.session_id.clone())
+                .collect::<BTreeSet<_>>();
             for session_id in affected {
-                self.clear_namespace_dialogs_if_empty(&sessions, &session_id);
+                if !active_session_ids.contains(&session_id) {
+                    self.dialog_registry().clear(&session_id);
+                }
             }
-            unavailable
+            (unavailable, to_close, live_transports)
         };
         let count = unavailable.len();
         for session in &unavailable {
-            self.remove_dialog_transport(&session.info.session_id, &session.transport);
+            let transport = Arc::as_ptr(&session.transport).cast::<()>() as usize;
+            let still_shared = live_transports.contains(&transport);
+            if !still_shared || session.transport.is_closed() {
+                self.remove_dialog_transport(&session.info.session_id, &session.transport);
+            }
         }
-        if count > 0 {
+        if !to_close.is_empty() {
             join_all(
-                unavailable
+                deduplicate_transports(to_close)
                     .into_iter()
-                    .map(|session| close_transport_best_effort(session.transport)),
+                    .map(close_transport_best_effort),
             )
             .await;
         }
@@ -596,11 +732,12 @@ impl BrowserSessionManager {
     /// The lookup, expiry/closed check, eviction, touch, and mutation all
     /// happen while the same lock is held, eliminating the split-lock TOCTOU
     /// window in which a tab could be closed, expired, or replaced between
-    /// the availability check and the state update. Evicted transports are
-    /// closed and their dialog state dropped only after the lock is released,
-    /// and queued dialogs for the namespace are cleared when the eviction
-    /// removed the session's last tab. An unavailable or missing tab always
-    /// fails with [`HermesError::NotFound`].
+    /// the availability check and the state update. Evicted transports release
+    /// their dialog state after the lock is released when no live tab retains
+    /// them or when they have closed, and are closed only when no live tab
+    /// retains them. Queued dialogs for the namespace are cleared when the
+    /// eviction removed the session's last tab. An unavailable or missing tab
+    /// always fails with [`HermesError::NotFound`].
     async fn mutate_live_tab<T>(
         &self,
         session_id: &str,
@@ -608,7 +745,7 @@ impl BrowserSessionManager {
         mutate: impl FnOnce(&mut BrowserSession) -> T,
     ) -> HermesResult<T> {
         let key = key(session_id, tab);
-        let (evicted, reason) = {
+        let (evicted, reason, still_shared) = {
             let mut sessions = self.sessions.write().await;
             let reason = sessions
                 .get(&key)
@@ -625,12 +762,19 @@ impl BrowserSessionManager {
             let removed = sessions.remove(&key);
             self.clear_namespace_dialogs_if_empty(&sessions, session_id);
             match removed {
-                Some(session) => (session, reason),
+                Some(session) => {
+                    let still_shared = is_transport_shared(&sessions, &session.transport);
+                    (session, reason, still_shared)
+                }
                 None => return Err(Self::not_found(session_id, tab)),
             }
         };
-        self.remove_dialog_transport(session_id, &evicted.transport);
-        close_transport_best_effort(evicted.transport).await;
+        if !still_shared || evicted.transport.is_closed() {
+            self.remove_dialog_transport(session_id, &evicted.transport);
+        }
+        if !still_shared {
+            close_transport_best_effort(evicted.transport).await;
+        }
         Err(HermesError::NotFound(format!(
             "browser tab '{tab}' {reason} in session '{session_id}'"
         )))
@@ -678,11 +822,36 @@ async fn close_transport_best_effort(transport: Arc<dyn CdpTransport>) {
     }
 }
 
+fn is_transport_shared(
+    sessions: &BTreeMap<SessionKey, BrowserSession>,
+    transport: &Arc<dyn CdpTransport>,
+) -> bool {
+    sessions
+        .values()
+        .any(|session| Arc::ptr_eq(&session.transport, transport))
+}
+
+fn deduplicate_transports<I>(transports: I) -> Vec<Arc<dyn CdpTransport>>
+where
+    I: IntoIterator<Item = Arc<dyn CdpTransport>>,
+{
+    let mut seen = BTreeSet::new();
+    transports
+        .into_iter()
+        .filter(|transport| seen.insert(Arc::as_ptr(transport).cast::<()>() as usize))
+        .collect()
+}
+
 async fn close_transports<I>(transports: I) -> HermesResult<()>
 where
     I: IntoIterator<Item = Arc<dyn CdpTransport>>,
 {
-    let results = join_all(transports.into_iter().map(close_transport_checked)).await;
+    let results = join_all(
+        deduplicate_transports(transports)
+            .into_iter()
+            .map(close_transport_checked),
+    )
+    .await;
     let mut first_error = None;
     for result in results {
         if let Err(error) = result
@@ -723,7 +892,14 @@ fn tab_unavailable_reason(session: &BrowserSession, idle_ttl: Duration) -> Optio
 /// Userinfo credentials, query parameters, and fragments are stripped so
 /// page-embedded tokens can never reach stored metadata, and the result is
 /// truncated to [`MAX_HISTORY_URL_BYTES`] on a UTF-8 character boundary.
+/// Inputs larger than [`MAX_REDACTION_INPUT_BYTES`] are rejected before any URL
+/// parsing or scanning.
 fn sanitize_history_url(url: &str) -> HermesResult<String> {
+    if url.len() > MAX_REDACTION_INPUT_BYTES {
+        return Err(HermesError::Validation(format!(
+            "browser history URL exceeds {MAX_REDACTION_INPUT_BYTES} bytes"
+        )));
+    }
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(HermesError::Validation(
@@ -769,7 +945,10 @@ fn sanitize_history_url(url: &str) -> HermesResult<String> {
 /// embedded URLs that fail [`Url::parse`] still lose their userinfo, query, and
 /// fragment so secrets cannot survive inside damaged URL tokens.
 pub(crate) fn strip_url_sensitive_parts(text: &str) -> String {
-    if let Ok(mut parsed) = Url::parse(text)
+    if !text
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+        && let Ok(mut parsed) = Url::parse(text)
         && matches!(parsed.scheme(), "http" | "https")
     {
         strip_parsed_url_sensitive_parts(&mut parsed);
@@ -919,11 +1098,13 @@ fn malformed_url_continuation_end(
 /// A leading `@` marks userinfo split from its host and always continues into
 /// a host-like authority: both `@localhost` and `@localhost?code=...` rejoin
 /// the damaged URL so the userinfo, query, and fragment are stripped with it.
-/// Without the `@`, the token must look unambiguously host-like: a bracketed
-/// host literal, a dotted or `host:port` authority, or a single-label host
-/// carrying a path with query or fragment markers, or a query or fragment with
-/// content (`host?code=abc`, `host#frag`). A trailing prose question mark with
-/// nothing after it (`why?`) never joins.
+/// Query and fragment continuations with content (`?code=abc`, `#frag`) also
+/// rejoin a bare authority, while bare `?` and `#` punctuation do not. Without
+/// the `@`, other tokens must look unambiguously host-like: a bracketed host
+/// literal, a dotted or `host:port` authority, or a single-label host carrying
+/// a path with query or fragment markers, or a query or fragment with content
+/// (`host?code=abc`, `host#frag`). A trailing prose question mark with nothing
+/// after it (`why?`) never joins.
 fn looks_like_malformed_url_continuation(token: &str) -> bool {
     let (has_at_prefix, body) = match token.strip_prefix('@') {
         Some(body) => (true, body),
@@ -932,6 +1113,9 @@ fn looks_like_malformed_url_continuation(token: &str) -> bool {
     let Some(&first) = body.as_bytes().first() else {
         return false;
     };
+    if matches!(first, b'?' | b'#') {
+        return body.len() > 1;
+    }
     if !(first.is_ascii_alphanumeric() || first == b'[') {
         return false;
     }
@@ -1026,7 +1210,7 @@ fn strip_url_token(url: &str) -> String {
 
 /// Fail-closed sanitization for an embedded `http(s)://` token that does not
 /// parse, stripping authority userinfo and truncating at the first query or
-/// fragment delimiter.
+/// fragment delimiter. Both slash styles terminate the authority.
 fn strip_malformed_url_token(url: &str) -> String {
     let Some(prefix_len) = http_scheme_prefix_len(url.as_bytes()) else {
         return url.to_owned();
@@ -1039,7 +1223,7 @@ fn strip_malformed_url_token(url: &str) -> String {
     };
     let cut = rest.find(['?', '#']).unwrap_or(rest.len());
     let before_query = rest.get(..cut).unwrap_or(rest);
-    let authority_end = before_query.find('/').unwrap_or(before_query.len());
+    let authority_end = before_query.find(['/', '\\']).unwrap_or(before_query.len());
     let authority = before_query.get(..authority_end).unwrap_or("");
     let without_userinfo = authority
         .rfind('@')
@@ -1052,10 +1236,12 @@ fn strip_malformed_url_token(url: &str) -> String {
 }
 
 /// Redact credential shapes and embedded URL userinfo, queries, and fragments
-/// from text stored in session metadata, bounded to
+/// from text stored in session metadata. Processing is pre-truncated to
+/// [`MAX_REDACTION_INPUT_BYTES`] and its output is bounded to
 /// [`MAX_SESSION_TEXT_BYTES`].
 fn redact_session_text(text: &str) -> String {
-    let stripped = strip_url_sensitive_parts(text);
+    let bounded = truncate_utf8_bounded(text, MAX_REDACTION_INPUT_BYTES);
+    let stripped = strip_url_sensitive_parts(bounded);
     let redacted = Redactor::redact_text(&stripped, None);
     truncate_utf8_bounded(&redacted, MAX_SESSION_TEXT_BYTES).to_owned()
 }
@@ -1074,7 +1260,7 @@ fn truncate_utf8_bounded(text: &str, maximum: usize) -> &str {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    &text[..end]
+    text.get(..end).unwrap_or("")
 }
 
 fn serialize_history_urls<S>(urls: &[String], serializer: S) -> Result<S::Ok, S::Error>
@@ -2080,6 +2266,446 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(4),
             "cleanup_expired took {elapsed:?}"
+        );
+    }
+
+    async fn expire_tabs(sessions: &BrowserSessionManager, tabs: &[(&str, &str)]) {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let targets = tabs
+            .iter()
+            .map(|(session_id, tab)| key(session_id, tab))
+            .collect::<BTreeSet<_>>();
+        let mut registered = sessions.sessions.write().await;
+        for (existing, session) in &mut *registered {
+            if !targets.contains(existing) {
+                session.touch();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_transport_survives_single_tab_close_and_rejects_cross_tenant_reuse() {
+        let sessions = BrowserSessionManager::default();
+        let shared = Arc::new(CountingTransport::default());
+        sessions
+            .open_session("one", "main", shared.clone())
+            .await
+            .unwrap();
+        sessions
+            .open_session("one", "aux", shared.clone())
+            .await
+            .unwrap();
+
+        let error = sessions
+            .open_session("two", "main", shared.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("different session"), "{error}");
+        assert_eq!(shared.close_count(), 0);
+        assert_eq!(sessions.session_count().await, 2);
+
+        assert!(sessions.close_session("one", "main").await.unwrap());
+        assert_eq!(shared.close_count(), 0);
+        sessions
+            .transport("one", "aux")
+            .await
+            .unwrap()
+            .command("Runtime.evaluate", json!({"expression": "1"}))
+            .await
+            .unwrap();
+        assert_eq!(sessions.list_sessions("one").await.len(), 1);
+
+        assert!(sessions.close_session("one", "aux").await.unwrap());
+        assert_eq!(shared.close_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_transport_dialog_survives_until_last_sharing_tab_closes() {
+        let sessions = BrowserSessionManager::default();
+        let shared = Arc::new(CountingTransport::default());
+        sessions
+            .open_session("one", "main", shared.clone())
+            .await
+            .unwrap();
+        sessions
+            .open_session("one", "aux", shared.clone())
+            .await
+            .unwrap();
+        let dialogs = sessions.dialog_registry();
+        dialogs
+            .enqueue_with_transport(
+                "one",
+                crate::PendingDialog::new(
+                    "shared-dialog",
+                    "alert",
+                    "Waiting",
+                    "",
+                    "https://example.test/",
+                    "target-aux",
+                ),
+                Some(shared.clone()),
+            )
+            .unwrap();
+
+        assert!(sessions.close_session("one", "main").await.unwrap());
+        assert_eq!(dialogs.len("one"), 1);
+        assert_eq!(shared.close_count(), 0);
+        assert_eq!(sessions.info("one", "aux").await.unwrap().tab, "aux");
+
+        assert!(sessions.close_session("one", "aux").await.unwrap());
+        assert_eq!(dialogs.len("one"), 0);
+        assert_eq!(shared.close_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn targeted_eviction_preserves_a_shared_transport_with_a_live_tab() {
+        let sessions = BrowserSessionManager::new(Duration::from_millis(5));
+        let shared = Arc::new(CountingTransport::default());
+        sessions
+            .open_session("one", "main", shared.clone())
+            .await
+            .unwrap();
+        sessions
+            .open_session("one", "aux", shared.clone())
+            .await
+            .unwrap();
+        let dialogs = sessions.dialog_registry();
+        dialogs
+            .enqueue_with_transport(
+                "one",
+                crate::PendingDialog::new(
+                    "shared-dialog",
+                    "alert",
+                    "Waiting",
+                    "",
+                    "https://example.test/",
+                    "target-aux",
+                ),
+                Some(shared.clone()),
+            )
+            .unwrap();
+        expire_tabs(&sessions, &[("one", "main")]).await;
+
+        let error = sessions
+            .set_title("one", "main", Some("too late".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::NotFound(_)), "{error}");
+        assert_eq!(shared.close_count(), 0);
+        assert_eq!(dialogs.len("one"), 1);
+        assert_eq!(sessions.info("one", "aux").await.unwrap().tab, "aux");
+
+        assert_eq!(sessions.close_all().await.unwrap(), 1);
+        assert_eq!(dialogs.len("one"), 0);
+        assert_eq!(shared.close_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_preserves_live_shared_transports_and_active_namespace_dialogs() {
+        let sessions = BrowserSessionManager::new(Duration::from_millis(5));
+        let shared = Arc::new(CountingTransport::default());
+        let expiring = Arc::new(CountingTransport::default());
+        sessions
+            .open_session("one", "main", shared.clone())
+            .await
+            .unwrap();
+        sessions
+            .open_session("one", "aux", shared.clone())
+            .await
+            .unwrap();
+        sessions
+            .open_session("two", "main", expiring.clone())
+            .await
+            .unwrap();
+        expire_tabs(&sessions, &[("one", "main"), ("two", "main")]).await;
+
+        let dialogs = sessions.dialog_registry();
+        for (session_id, transport) in [
+            ("one", Arc::clone(&shared) as Arc<dyn CdpTransport>),
+            ("two", Arc::clone(&expiring) as Arc<dyn CdpTransport>),
+        ] {
+            dialogs
+                .enqueue_with_transport(
+                    session_id,
+                    crate::PendingDialog::new(
+                        "dialog",
+                        "alert",
+                        "Waiting",
+                        "",
+                        "https://example.test/",
+                        "target",
+                    ),
+                    Some(transport),
+                )
+                .unwrap();
+        }
+
+        assert_eq!(sessions.cleanup_expired().await.unwrap(), 2);
+        assert_eq!(shared.close_count(), 0);
+        assert_eq!(expiring.close_count(), 1);
+        assert_eq!(dialogs.len("one"), 1);
+        assert_eq!(dialogs.len("two"), 0);
+        assert_eq!(sessions.list_sessions("one").await.len(), 1);
+
+        assert_eq!(sessions.close_all().await.unwrap(), 1);
+        assert_eq!(shared.close_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_transports_are_deduplicated_during_close_all_and_sweep() {
+        let sessions = BrowserSessionManager::default();
+        let shared = Arc::new(CountingTransport::default());
+        for tab in ["main", "aux"] {
+            sessions
+                .open_session("one", tab, shared.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(sessions.close_all().await.unwrap(), 2);
+        assert_eq!(shared.close_count(), 1);
+
+        let sessions = BrowserSessionManager::default();
+        let shared = Arc::new(CloseAwareTransport::default());
+        for tab in ["main", "aux"] {
+            sessions
+                .open_session("one", tab, shared.clone())
+                .await
+                .unwrap();
+        }
+        shared.peer_close();
+        assert_eq!(sessions.cleanup_expired().await.unwrap(), 2);
+        assert_eq!(shared.close_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_open_does_not_sweep_before_name_validation() {
+        let sessions = BrowserSessionManager::new(Duration::from_millis(5));
+        let existing = Arc::new(CountingTransport::default());
+        sessions
+            .open_session("one", "main", existing.clone())
+            .await
+            .unwrap();
+        expire_tabs(&sessions, &[("one", "main")]).await;
+
+        let rejected = Arc::new(CountingTransport::default());
+        let error = sessions
+            .open_session("bad namespace", "main", rejected.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert_eq!(rejected.close_count(), 1);
+        assert_eq!(existing.close_count(), 0);
+        assert_eq!(sessions.sessions.read().await.len(), 1);
+
+        assert_eq!(sessions.cleanup_expired().await.unwrap(), 1);
+        assert_eq!(existing.close_count(), 1);
+    }
+
+    #[test]
+    fn whitespace_cannot_hide_embedded_url_credentials() {
+        for separator in ['\t', '\n', '\r', '\u{a0}'] {
+            let raw = format!(
+                "https://first.test/{separator}https://alice:s3cr3t@second.test/cb?code=secret#frag"
+            );
+            let expected = format!("https://first.test/{separator}https://second.test/cb");
+            assert_eq!(strip_url_sensitive_parts(&raw), expected);
+        }
+    }
+
+    #[test]
+    fn redaction_and_history_inputs_are_bounded_before_processing() {
+        let oversized = "é".repeat(MAX_REDACTION_INPUT_BYTES);
+        assert!(oversized.len() > MAX_REDACTION_INPUT_BYTES);
+        let redacted = redact_session_text(&oversized);
+        assert!(redacted.len() <= MAX_SESSION_TEXT_BYTES);
+        assert!(redacted.is_char_boundary(redacted.len()));
+        assert!(redacted.chars().all(|character| character == 'é'));
+
+        let oversized_url = format!(
+            "https://example.test/{}",
+            "x".repeat(MAX_REDACTION_INPUT_BYTES)
+        );
+        assert!(oversized_url.len() > MAX_REDACTION_INPUT_BYTES);
+        let error = sanitize_history_url(&oversized_url).unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("65536"), "{error}");
+    }
+
+    #[test]
+    fn configured_viewports_are_clamped_to_supported_bounds() {
+        for (configured, expected) in [
+            (
+                Viewport {
+                    width: 0,
+                    height: 0,
+                },
+                Viewport {
+                    width: 1,
+                    height: 1,
+                },
+            ),
+            (
+                Viewport {
+                    width: u32::MAX,
+                    height: u32::MAX,
+                },
+                Viewport {
+                    width: MAX_VIEWPORT_DIMENSION,
+                    height: MAX_VIEWPORT_DIMENSION,
+                },
+            ),
+            (
+                Viewport {
+                    width: 640,
+                    height: 480,
+                },
+                Viewport {
+                    width: 640,
+                    height: 480,
+                },
+            ),
+        ] {
+            let sessions = BrowserSessionManager::with_config(SessionConfig {
+                viewport: configured,
+                ..SessionConfig::default()
+            });
+            assert_eq!(sessions.config.viewport, expected);
+        }
+    }
+
+    #[test]
+    fn viewport_and_dialog_deserialization_validate_and_sanitize() {
+        let viewport = Viewport::new(800, 600).unwrap();
+        let serialized = serde_json::to_value(viewport).unwrap();
+        let decoded: Viewport = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded, viewport);
+        for invalid in [
+            json!({"width": 0, "height": 100}),
+            json!({"width": 100, "height": MAX_VIEWPORT_DIMENSION + 1}),
+        ] {
+            assert!(serde_json::from_value::<Viewport>(invalid).is_err());
+        }
+
+        let dialog: DialogState = serde_json::from_value(json!({
+            "open": true,
+            "kind": "k".repeat(MAX_SESSION_TEXT_BYTES * 2),
+            "message": "Open https://alice:s3cr3t@example.test/cb?code=secret#frag",
+            "default_prompt": "password=hunter2secret"
+        }))
+        .unwrap();
+        assert!(dialog.open);
+        assert_eq!(
+            dialog.kind.as_deref().map(str::len),
+            Some(MAX_SESSION_TEXT_BYTES)
+        );
+        assert_eq!(
+            dialog.message.as_deref(),
+            Some("Open https://example.test/cb")
+        );
+        let prompt = dialog.default_prompt.as_deref().unwrap();
+        assert!(!prompt.contains("hunter2secret"), "{prompt}");
+        assert!(prompt.contains("[REDACTED]"), "{prompt}");
+
+        let ordinary = DialogState {
+            open: true,
+            kind: Some("confirm".to_owned()),
+            message: Some("Continue?".to_owned()),
+            default_prompt: None,
+        };
+        let serialized = serde_json::to_value(&ordinary).unwrap();
+        let decoded: DialogState = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded, ordinary);
+    }
+
+    #[test]
+    fn session_info_deserialization_validates_names_and_sanitizes_metadata() {
+        let ordinary = BrowserSessionInfo {
+            session_id: "one".to_owned(),
+            tab: "main".to_owned(),
+            url_history: vec![
+                "https://example.test/start".to_owned(),
+                "about:blank".to_owned(),
+            ],
+            last_title: Some("Quarterly report".to_owned()),
+            dialog: DialogState {
+                open: true,
+                kind: Some("confirm".to_owned()),
+                message: Some("Continue?".to_owned()),
+                default_prompt: None,
+            },
+            viewport: Viewport::new(800, 600).unwrap(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_activity: OffsetDateTime::UNIX_EPOCH,
+        };
+        let serialized = serde_json::to_value(&ordinary).unwrap();
+        let decoded: BrowserSessionInfo = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(decoded, ordinary);
+
+        let mut crafted = serialized.clone();
+        crafted["url_history"] = json!([
+            "https://alice:s3cr3t@example.test/cb?code=secret#frag",
+            "about:blank"
+        ]);
+        crafted["last_title"] =
+            json!("Continue https://alice:s3cr3t@example.test/cb?code=secret#frag");
+        crafted["dialog"]["message"] = json!("password=hunter2secret");
+        let decoded: BrowserSessionInfo = serde_json::from_value(crafted).unwrap();
+        assert_eq!(
+            decoded.url_history,
+            ["https://example.test/cb", "about:blank"]
+        );
+        assert_eq!(
+            decoded.last_title.as_deref(),
+            Some("Continue https://example.test/cb")
+        );
+        assert!(
+            !decoded
+                .dialog
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("hunter2secret")
+        );
+
+        for (field, value) in [("session_id", "bad namespace"), ("tab", "bad/name")] {
+            let mut invalid = serialized.clone();
+            invalid[field] = json!(value);
+            assert!(
+                serde_json::from_value::<BrowserSessionInfo>(invalid).is_err(),
+                "invalid {field} must be rejected"
+            );
+        }
+
+        let mut invalid = serialized;
+        invalid["url_history"] = json!([format!(
+            "https://example.test/{}",
+            "x".repeat(MAX_REDACTION_INPUT_BYTES)
+        )]);
+        assert!(serde_json::from_value::<BrowserSessionInfo>(invalid).is_err());
+    }
+
+    #[test]
+    fn malformed_continuations_and_backslash_authorities_are_sanitized() {
+        assert_eq!(
+            strip_url_sensitive_parts("http://example.com ?token=secret"),
+            "http://example.com "
+        );
+        assert_eq!(
+            strip_url_sensitive_parts("http://example.com #token=secret"),
+            "http://example.com "
+        );
+        assert_eq!(
+            strip_url_sensitive_parts("http://example.com ?"),
+            "http://example.com/ ?"
+        );
+        assert_eq!(
+            strip_url_sensitive_parts("http://example.com #"),
+            "http://example.com/ #"
+        );
+        assert_eq!(
+            strip_malformed_url_token("http://alice:s3cr3t@example.test:99999\\path?token=secret"),
+            "http://example.test:99999\\path"
         );
     }
 }

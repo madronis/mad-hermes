@@ -1160,15 +1160,15 @@ impl VaultPreviewRedactor {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let values = self.combined_secret_values_with_env(scope, &env);
         let Some(configured) = self.secrets.as_deref() else {
-            let values = collect_scope_secret_values(scope, &env);
             let merged_spans = redact_overlapping_secret_values(input, &values);
             return Redactor::redact_text(&merged_spans, Some(scope));
         };
         // The base is whichever scope keeps the process-environment fallback
         // active (fallback keys consult the same process environment for both
         // scopes); the other scope's effective values are merged into it for
-        // the final [`Redactor`] pass. The overlap-safe value collection below
+        // the final [`Redactor`] pass. The overlap-safe value collection above
         // deliberately reads both original scopes instead, so a persistent
         // value shadowed by a `<KEY>_FILE` mount in either scope still
         // participates and cannot leak an uncovered prefix.
@@ -1178,9 +1178,36 @@ impl VaultPreviewRedactor {
             (configured, scope)
         };
         let merged = merge_redaction_scopes(base, other);
-        let values = collect_secret_values_from_scopes(&[configured, scope], &env);
         let merged_spans = redact_overlapping_secret_values(input, &values);
         Redactor::redact_text(&merged_spans, Some(&merged))
+    }
+
+    /// Collect every distinct secret value the combined configured and
+    /// invocation redaction surface covers, matching [`Self::redact_with_scope`]
+    /// exactly.
+    ///
+    /// The result contains the values of both scopes — including persistent
+    /// values shadowed by a `<KEY>_FILE` mount — with their percent-encoded and
+    /// base64-encoded variants, plus the process-environment fallback values
+    /// when either scope permits that fallback. Truncation uses this complete
+    /// surface so a configured-only secret that is longer than the read
+    /// lookahead moves the cut left before any partial prefix can be exposed.
+    #[must_use]
+    pub(crate) fn combined_secret_values(&self, invocation: &SecretScope) -> Vec<String> {
+        self.combined_secret_values_with_env(invocation, |key| std::env::var(key).ok())
+    }
+
+    /// [`Self::combined_secret_values`] with an injectable process-environment
+    /// lookup, shared with [`Self::redact_with_scope_and_env`] so both use the
+    /// exact same combined surface.
+    fn combined_secret_values_with_env<F>(&self, invocation: &SecretScope, env: F) -> Vec<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        match self.secrets.as_deref() {
+            Some(configured) => collect_secret_values_from_scopes(&[configured, invocation], env),
+            None => collect_scope_secret_values(invocation, env),
+        }
     }
 
     /// Recursively redact every string in a JSON value.

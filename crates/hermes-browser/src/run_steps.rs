@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,10 @@ use crate::tools::{required_key, required_text_value};
 
 /// Maximum number of input actions accepted in one batch.
 pub const MAX_BATCH_STEPS: usize = 16;
+/// Maximum time allowed for one dispatched step.
+pub const MAX_STEP_DURATION: Duration = Duration::from_secs(30);
+/// Maximum time allowed for an entire step batch.
+pub const MAX_BATCH_DURATION: Duration = Duration::from_secs(120);
 const MAX_SCROLL_DELTA: f64 = 10_000.0;
 
 /// Input actions which may appear in a batch step.
@@ -729,15 +734,50 @@ pub async fn run_steps<D>(
 where
     D: StepDispatcher + ?Sized,
 {
+    run_steps_with_deadlines(
+        batch,
+        dispatcher,
+        fence,
+        MAX_STEP_DURATION,
+        MAX_BATCH_DURATION,
+    )
+    .await
+}
+
+async fn run_steps_with_deadlines<D>(
+    batch: &StepBatch,
+    dispatcher: &D,
+    fence: &dyn LeaseFence,
+    max_step_duration: Duration,
+    max_batch_duration: Duration,
+) -> Result<BatchReceipt, StepAbort>
+where
+    D: StepDispatcher + ?Sized,
+{
+    let batch_deadline = tokio::time::Instant::now() + max_batch_duration;
     let mut completed = 0;
     let mut receipts = Vec::with_capacity(batch.steps.len());
     for (index, step) in batch.steps.iter().enumerate() {
+        let failed_step = index + 1;
         fence
             .check()
             .map_err(|abort| abort.with_completed(completed))?;
-        let failed_step = index + 1;
-        match dispatcher.dispatch(step).await {
-            Ok(verdict) => {
+        if tokio::time::Instant::now() >= batch_deadline {
+            return Ok(BatchReceipt {
+                completed,
+                total: batch.steps.len(),
+                steps: receipts,
+                failed_step: Some(failed_step),
+                verdict: None,
+                error_kind: Some(StepErrorKind::Timeout),
+            });
+        }
+        let step_deadline = std::cmp::min(
+            tokio::time::Instant::now() + max_step_duration,
+            batch_deadline,
+        );
+        match tokio::time::timeout_at(step_deadline, dispatcher.dispatch(step)).await {
+            Ok(Ok(verdict)) => {
                 let escalating = verdict.is_escalating();
                 receipts.push(StepReceipt {
                     step: failed_step,
@@ -756,7 +796,7 @@ where
                 }
                 completed += 1;
             }
-            Err(error_kind) => {
+            Ok(Err(error_kind)) => {
                 return Ok(BatchReceipt {
                     completed,
                     total: batch.steps.len(),
@@ -764,6 +804,16 @@ where
                     failed_step: Some(failed_step),
                     verdict: None,
                     error_kind: Some(error_kind),
+                });
+            }
+            Err(_) => {
+                return Ok(BatchReceipt {
+                    completed,
+                    total: batch.steps.len(),
+                    steps: receipts,
+                    failed_step: Some(failed_step),
+                    verdict: None,
+                    error_kind: Some(StepErrorKind::Timeout),
                 });
             }
         }
@@ -835,6 +885,19 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or(Ok(StepVerdict::Ok))
+        }
+    }
+
+    #[derive(Default)]
+    struct PendingDispatcher {
+        attempts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl StepDispatcher for PendingDispatcher {
+        async fn dispatch(&self, _step: &BatchStep) -> Result<StepVerdict, StepErrorKind> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<Result<StepVerdict, StepErrorKind>>().await
         }
     }
 
@@ -1584,5 +1647,75 @@ mod tests {
         assert!(!result.is_error);
         assert_eq!(result.metadata["completed"], 1);
         assert_eq!(backend.inputs(), vec!["key:Enter", "key:Enter"]);
+    }
+
+    #[tokio::test]
+    async fn step_deadline_stops_a_pending_dispatch_without_retrying() {
+        let batch = valid_batch(&json!([
+            {"action": "key", "key": "Enter"},
+            {"action": "key", "key": "Space"}
+        ]));
+        let dispatcher = PendingDispatcher::default();
+
+        let receipt = run_steps_with_deadlines(
+            &batch,
+            &dispatcher,
+            &AllowAllLease,
+            Duration::from_millis(25),
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(receipt.completed, 0);
+        assert_eq!(receipt.total, 2);
+        assert_eq!(receipt.steps, [] as [StepReceipt; 0]);
+        assert_eq!(receipt.failed_step, Some(1));
+        assert_eq!(receipt.verdict, None);
+        assert_eq!(receipt.error_kind, Some(StepErrorKind::Timeout));
+        assert_eq!(dispatcher.attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_deadline_stops_a_pending_dispatch_without_retrying() {
+        let batch = valid_batch(&json!([
+            {"action": "key", "key": "Enter"},
+            {"action": "key", "key": "Space"}
+        ]));
+        let dispatcher = PendingDispatcher::default();
+
+        let receipt = run_steps_with_deadlines(
+            &batch,
+            &dispatcher,
+            &AllowAllLease,
+            Duration::from_millis(40),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(receipt.completed, 0);
+        assert_eq!(receipt.total, 2);
+        assert_eq!(receipt.steps, [] as [StepReceipt; 0]);
+        assert_eq!(receipt.failed_step, Some(1));
+        assert_eq!(receipt.verdict, None);
+        assert_eq!(receipt.error_kind, Some(StepErrorKind::Timeout));
+        assert_eq!(dispatcher.attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn takeover_precedes_an_expired_batch_deadline() {
+        let batch = valid_batch(&json!([{"action": "key", "key": "Enter"}]));
+        let dispatcher = RecordingDispatcher::default();
+        let fence = SessionLeaseFence::new();
+        assert!(fence.takeover());
+
+        let error =
+            run_steps_with_deadlines(&batch, &dispatcher, &fence, Duration::ZERO, Duration::ZERO)
+                .await
+                .unwrap_err();
+
+        assert_eq!(error, StepAbort::HumanHasControl { completed: 0 });
+        assert_eq!(dispatcher.actions(), [] as [StepAction; 0]);
     }
 }
