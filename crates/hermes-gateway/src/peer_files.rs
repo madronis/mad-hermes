@@ -2067,7 +2067,12 @@ mod tests {
         std::fs::create_dir_all(home.path().join("workspace")).unwrap();
         std::fs::create_dir_all(home.path().join("skills")).unwrap();
         let root = workspace_root(home.path(), false).unwrap();
-        assert_eq!(root, home.path().join("workspace").canonicalize().unwrap());
+        assert_eq!(
+            hermes_security::strip_windows_verbatim_drive(&root),
+            hermes_security::strip_windows_verbatim_drive(
+                &home.path().join("workspace").canonicalize().unwrap()
+            )
+        );
 
         #[cfg(unix)]
         {
@@ -2118,10 +2123,9 @@ mod tests {
         .json()
         .await
         .unwrap();
-        assert_eq!(
-            uploaded["path"].as_str(),
-            saved.canonicalize().unwrap().to_str()
-        );
+        let expected_path =
+            hermes_security::strip_windows_verbatim_drive(&saved.canonicalize().unwrap());
+        assert_eq!(uploaded["path"].as_str(), expected_path.to_str());
         assert_eq!(uploaded["size"], 2);
         assert_eq!(std::fs::read(&saved).unwrap(), b"\x00\xff");
 
