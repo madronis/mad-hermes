@@ -1,0 +1,2735 @@
+//! Pending skill writes: staging, one-line gists, staged previews, and approval.
+//!
+//! A write-gated skill mutation is staged as a pending record instead of
+//! applied. Its preview must show exactly what approval will write — including
+//! full rewrites carried by a `patch` payload with only `content` — so the
+//! diff folds each operation against the staged content of every earlier
+//! operation on the same skill rather than stale on-disk bytes, and nested
+//! batches share that staged view with their outer operations. Malformed
+//! rewrite content and missing replacements are warned about in the preview
+//! *before* approval, and a rejected operation never contributes staged content
+//! for the operations after it.
+//!
+//! Approval first preflights the whole payload tree — payload bounds, patch
+//! shapes, skill resolution, patch anchors against the staged content, and
+//! consolidation guards — before the first mutation, then applies the exact
+//! planned writes. A multi-operation record is applied under snapshot and
+//! rollback so a failed approval never leaves partial writes on disk.
+//!
+//! Deleting a skill that was consolidated into another skill waits while that
+//! destination still has a pending write, so the source stays available until
+//! the covering update lands — including when the delete is nested inside a
+//! batch.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+#[cfg(any(not(unix), test))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
+#[cfg(any(not(unix), test))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hermes_core::HermesError;
+use serde::{Deserialize, Serialize};
+
+#[cfg(unix)]
+use crate::batch::SkillBatchOp;
+use crate::error::SkillError;
+use crate::frontmatter;
+use crate::registry::{
+    DEFAULT_CATEGORY_DIR, SkillManager, SkillRecord, SkillSource, category_dir_name,
+};
+
+/// Label of the canonical skill document inside a skill directory.
+const SKILL_LABEL: &str = "SKILL.md";
+
+/// Number of characters of a create's content inspected for its declared
+/// frontmatter name.
+const CREATE_NAME_SCAN_CHARS: usize = 4_000;
+
+/// Context lines shown around each unified-diff hunk.
+const DIFF_CONTEXT_LINES: usize = 3;
+
+/// Maximum number of records kept in the pending queue.
+const MAX_PENDING_RECORDS: usize = 256;
+
+/// Maximum nesting depth of pending batch payloads.
+const MAX_PENDING_BATCH_DEPTH: usize = 4;
+
+/// Maximum flattened operations and batch nodes in one pending record.
+const MAX_PENDING_BATCH_OPS: usize = 20;
+
+/// Maximum payload bytes of a single pending operation.
+const MAX_PENDING_OP_BYTES: usize = 256 * 1024;
+
+/// Maximum payload bytes across every operation of one pending record.
+const MAX_PENDING_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum characters of a rendered approval preview.
+const MAX_PENDING_PREVIEW_CHARS: usize = 64 * 1024;
+
+/// Prefix for clean rollback snapshots staged directly below the skills root.
+#[cfg(any(not(unix), test))]
+const PENDING_ROLLBACK_STAGING_PREFIX: &str = ".install-staging-pending-";
+
+/// Maximum directory depth retained in one pending rollback snapshot.
+#[cfg(any(not(unix), test))]
+const MAX_PENDING_ROLLBACK_DEPTH: usize = 64;
+
+/// Maximum entries retained in one pending rollback snapshot.
+#[cfg(any(not(unix), test))]
+const MAX_PENDING_ROLLBACK_ENTRIES: usize = 16_384;
+
+/// Maximum file bytes retained in one pending rollback snapshot.
+#[cfg(any(not(unix), test))]
+const MAX_PENDING_ROLLBACK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Monotonic counter keeping pending rollback staging directories unique.
+#[cfg(any(not(unix), test))]
+static PENDING_ROLLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One pending skill operation.
+///
+/// Every optional field distinguishes an omitted value from an explicitly
+/// empty one: a `patch` payload with `content` and no `new_string` at all is a
+/// full rewrite, while an explicit `""` replacement is a targeted patch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSkillOp {
+    /// Operation to apply.
+    pub action: PendingAction,
+    /// Skill name, optionally category-qualified (`category/name`) or a
+    /// display-name alias.
+    #[serde(default)]
+    pub name: String,
+    /// Category override used when creating a skill.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Complete `SKILL.md` document (create/edit, or a full-rewrite patch).
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Exact text to replace for a targeted patch.
+    #[serde(default)]
+    pub old_string: Option<String>,
+    /// Replacement text for a targeted patch.
+    #[serde(default)]
+    pub new_string: Option<String>,
+    /// Whether a targeted patch replaces every occurrence.
+    #[serde(default)]
+    pub replace_all: bool,
+    /// Supporting file path relative to the skill directory.
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// Supporting file contents for a `write_file`.
+    #[serde(default)]
+    pub file_content: Option<String>,
+    /// Destination skill a delete was consolidated into.
+    #[serde(default)]
+    pub absorbed_into: Option<String>,
+    /// Nested operations (batch).
+    #[serde(default)]
+    pub operations: Option<Vec<PendingSkillOp>>,
+}
+
+impl PendingSkillOp {
+    /// Build a minimal operation from its action and name.
+    #[must_use]
+    pub fn new(action: PendingAction, name: impl Into<String>) -> Self {
+        Self {
+            action,
+            name: name.into(),
+            category: None,
+            content: None,
+            old_string: None,
+            new_string: None,
+            replace_all: false,
+            file_path: None,
+            file_content: None,
+            absorbed_into: None,
+            operations: None,
+        }
+    }
+
+    /// Attach a complete document (create/edit or full-rewrite patch).
+    #[must_use]
+    pub fn with_content(mut self, content: impl Into<String>) -> Self {
+        self.content = Some(content.into());
+        self
+    }
+
+    /// Attach a targeted replacement pair.
+    #[must_use]
+    pub fn with_replacement(
+        mut self,
+        old_string: impl Into<String>,
+        new_string: impl Into<String>,
+    ) -> Self {
+        self.old_string = Some(old_string.into());
+        self.new_string = Some(new_string.into());
+        self
+    }
+
+    /// Mark a targeted patch as replacing every occurrence.
+    #[must_use]
+    pub fn with_replace_all(mut self) -> Self {
+        self.replace_all = true;
+        self
+    }
+
+    /// Attach a supporting file target.
+    #[must_use]
+    pub fn with_file_path(mut self, file_path: impl Into<String>) -> Self {
+        self.file_path = Some(file_path.into());
+        self
+    }
+
+    /// Attach supporting file contents.
+    #[must_use]
+    pub fn with_file_content(mut self, file_content: impl Into<String>) -> Self {
+        self.file_content = Some(file_content.into());
+        self
+    }
+
+    /// Attach the destination of a consolidation delete.
+    #[must_use]
+    pub fn with_absorbed_into(mut self, absorbed_into: impl Into<String>) -> Self {
+        self.absorbed_into = Some(absorbed_into.into());
+        self
+    }
+
+    /// Attach nested batch operations.
+    #[must_use]
+    pub fn with_operations(mut self, operations: Vec<PendingSkillOp>) -> Self {
+        self.operations = Some(operations);
+        self
+    }
+
+    /// Bytes retained by every string field of this operation.
+    fn retained_string_bytes(&self) -> usize {
+        self.name
+            .len()
+            .saturating_add(self.category.as_deref().map_or(0, str::len))
+            .saturating_add(self.file_path.as_deref().map_or(0, str::len))
+            .saturating_add(self.absorbed_into.as_deref().map_or(0, str::len))
+            .saturating_add(self.content.as_deref().map_or(0, str::len))
+            .saturating_add(self.old_string.as_deref().map_or(0, str::len))
+            .saturating_add(self.new_string.as_deref().map_or(0, str::len))
+            .saturating_add(self.file_content.as_deref().map_or(0, str::len))
+    }
+}
+
+/// The operation a pending skill write applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingAction {
+    /// Create a new skill from a complete document.
+    Create,
+    /// Replace a skill's document with a complete one.
+    Edit,
+    /// Replace text in a skill file, or rewrite it when only `content` is given.
+    Patch,
+    /// Write a supporting file below a skill directory.
+    WriteFile,
+    /// Remove a supporting file below a skill directory.
+    RemoveFile,
+    /// Remove a skill.
+    Delete,
+    /// Apply a list of operations.
+    Batch,
+}
+
+impl PendingAction {
+    /// Stable wire name used in gists and error messages.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Edit => "edit",
+            Self::Patch => "patch",
+            Self::WriteFile => "write_file",
+            Self::RemoveFile => "remove_file",
+            Self::Delete => "delete",
+            Self::Batch => "batch",
+        }
+    }
+}
+
+/// One staged skill write awaiting approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSkillRecord {
+    /// Unique id of the staged write.
+    pub id: String,
+    /// Payload staged for approval.
+    pub payload: PendingSkillOp,
+}
+
+/// Outcome of applying one pending record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApplyOutcome {
+    /// Id of the record the approval attempted.
+    pub id: String,
+    /// Whether the payload was applied and removed from the queue.
+    pub success: bool,
+    /// Error detail when the record was not applied.
+    pub error: Option<String>,
+}
+
+/// Queue of staged skill writes.
+///
+/// Records keep their insertion order; a record whose approval fails or waits
+/// stays pending so it can be reviewed again. Staging enforces the
+/// pending-store bounds — queue length, batch nesting depth, operation count,
+/// and payload bytes — so a bounded record is the only kind the preview and
+/// approval paths ever walk.
+#[derive(Debug, Default)]
+pub struct SkillPendingStore {
+    records: BTreeMap<String, PendingSkillRecord>,
+    next_id: u64,
+}
+
+impl SkillPendingStore {
+    /// An empty queue.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stage a payload, returning the id of the new record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the queue is full or the payload exceeds the
+    /// pending-store bounds (batch nesting depth, operation count, or payload
+    /// bytes); nothing is staged then.
+    pub fn stage(&mut self, payload: PendingSkillOp) -> Result<String, String> {
+        validate_payload_bounds(&payload)?;
+        if self.records.len() >= MAX_PENDING_RECORDS {
+            return Err(format!(
+                "the pending skill queue is full ({MAX_PENDING_RECORDS} records); \
+                 approve or discard staged writes first"
+            ));
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let id = format!("skills-{:06}", self.next_id);
+        self.records.insert(
+            id.clone(),
+            PendingSkillRecord {
+                id: id.clone(),
+                payload,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Staged records in queue order.
+    #[must_use]
+    pub fn list_pending(&self) -> Vec<&PendingSkillRecord> {
+        self.records.values().collect()
+    }
+
+    /// One staged record, when present.
+    #[must_use]
+    pub fn get_pending(&self, id: &str) -> Option<&PendingSkillRecord> {
+        self.records.get(id)
+    }
+
+    /// Drop one staged record; returns `false` when it was already gone.
+    pub fn discard_pending(&mut self, id: &str) -> bool {
+        self.records.remove(id).is_some()
+    }
+
+    /// Number of staged records.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether no write is staged.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Render the approval preview of one staged record: its gist header with
+    /// the diff below, each batch operation folded against the staged content
+    /// of the earlier operations.
+    ///
+    /// The manager is optional: without it, previews degrade to placeholder
+    /// text instead of failing.
+    #[must_use]
+    pub fn preview_diff(&self, manager: Option<&SkillManager>, id: &str) -> Option<String> {
+        let record = self.records.get(id)?;
+        Some(self.preview_record_diff(manager, record))
+    }
+
+    /// Render the approval preview of one staged record.
+    #[must_use]
+    pub fn preview_record_diff(
+        &self,
+        manager: Option<&SkillManager>,
+        record: &PendingSkillRecord,
+    ) -> String {
+        let payload = &record.payload;
+        let gist = skill_gist(payload.action, &payload.name, gist_fields(payload));
+        let diff = preview_op(manager, payload, &mut BTreeMap::new(), 0).text;
+        bound_preview_text(format!("## {gist}\n\n{diff}"))
+    }
+
+    /// The id of the pending write standing between a consolidation delete and
+    /// its `destination`, if any.
+    ///
+    /// The live queue is checked — recursively through nested batches, bounded
+    /// by the pending batch depth — because earlier approvals may have
+    /// succeeded or rolled back. Literal display-name aliases resolve before
+    /// any fallback so a valid alias is never rewritten into the name of a
+    /// different skill, and an explicitly category-qualified destination never
+    /// conflates same-named skills living in different categories.
+    #[must_use]
+    pub fn pending_destination_write(
+        &self,
+        manager: &SkillManager,
+        destination: &str,
+        current_id: &str,
+    ) -> Option<String> {
+        // The replay resolver accepts literal display names, including slashes.
+        let mut destination = destination.to_owned();
+        let mut target = find_skill(manager, &destination);
+        if target.is_none() {
+            destination = normalize_reference(&destination);
+            target = find_skill(manager, &destination);
+        }
+        let directory_match = target.as_ref().is_some_and(|record| {
+            skill_directory(record)
+                .is_some_and(|directory| directory_matches(&directory, &destination, manager))
+        });
+        let mut flattened: Vec<(&PendingSkillOp, &str)> = Vec::new();
+        for record in self.records.values() {
+            if record.id == current_id {
+                continue;
+            }
+            flattened.clear();
+            flattened_operations(&record.payload, 0, &mut flattened);
+            for (op, container) in flattened.iter().copied() {
+                let mut name = if op.name.is_empty() {
+                    container.to_owned()
+                } else {
+                    op.name.clone()
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                // Resolve display-name aliases and distinguish same-named
+                // skills in different categories. A pending create may not
+                // resolve yet, so its declared document name is checked too.
+                if op.action == PendingAction::Create {
+                    if let Some(category) = op.category.as_deref().filter(|c| !c.is_empty()) {
+                        name = format!("{category}/{name}");
+                    }
+                    if !directory_match {
+                        let content = op.content.as_deref().unwrap_or("");
+                        let prefix: String = content.chars().take(CREATE_NAME_SCAN_CHARS).collect();
+                        if lenient_frontmatter_field(&prefix, "name").as_deref()
+                            == Some(destination.as_str())
+                        {
+                            return Some(record.id.clone());
+                        }
+                    }
+                }
+                let mut found = find_skill(manager, &name);
+                if found.is_none() {
+                    name = normalize_reference(&name);
+                    found = find_skill(manager, &name);
+                }
+                if name == destination {
+                    return Some(record.id.clone());
+                }
+                match (&target, &found) {
+                    (Some(target_record), Some(found_record)) => {
+                        if let (Some(target_dir), Some(found_dir)) = (
+                            skill_directory(target_record),
+                            skill_directory(found_record),
+                        ) && same_resolved_path(&target_dir, &found_dir)
+                        {
+                            return Some(record.id.clone());
+                        }
+                    }
+                    _ => {
+                        if (!name.contains('/') || !destination.contains('/'))
+                            && name.rsplit('/').next().unwrap_or(name.as_str())
+                                == destination
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(destination.as_str())
+                        {
+                            return Some(record.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Apply one staged record.
+    ///
+    /// Every operation is preflighted before the first mutation — including
+    /// the consolidation guard of a delete nested anywhere in the payload —
+    /// and a multi-operation record applies under snapshot and rollback. A
+    /// delete consolidating into `absorbed_into` waits while the destination
+    /// still has another pending write, keeping the source skill available
+    /// until the covering update lands. Any other failure keeps the record
+    /// pending so it can be reviewed again.
+    pub fn approve(&mut self, manager: &SkillManager, id: &str) -> Option<PendingApplyOutcome> {
+        let record = self.records.get(id)?.clone();
+        match self.apply_record(manager, &record) {
+            Ok(()) => {
+                self.records.remove(id);
+                Some(PendingApplyOutcome {
+                    id: record.id,
+                    success: true,
+                    error: None,
+                })
+            }
+            Err(error) => Some(PendingApplyOutcome {
+                id: record.id,
+                success: false,
+                error: Some(error),
+            }),
+        }
+    }
+
+    /// Apply every staged record in queue order; a record that fails or waits
+    /// stays pending for review.
+    pub fn approve_all(&mut self, manager: &SkillManager) -> Vec<PendingApplyOutcome> {
+        let ids: Vec<String> = self.records.keys().cloned().collect();
+        ids.iter()
+            .filter_map(|id| self.approve(manager, id))
+            .collect()
+    }
+
+    fn apply_record(
+        &self,
+        manager: &SkillManager,
+        record: &PendingSkillRecord,
+    ) -> Result<(), String> {
+        let plan = self.preflight_record(manager, record)?;
+        apply_plan(manager, &plan.operations).map_err(|error| error.to_string())
+    }
+
+    /// Preflight one staged record: validate every operation of its payload
+    /// tree without mutating anything, returning the exact mutations approval
+    /// will apply.
+    fn preflight_record(
+        &self,
+        manager: &SkillManager,
+        record: &PendingSkillRecord,
+    ) -> Result<PendingPlan, String> {
+        validate_payload_bounds(&record.payload)?;
+        let mut plan = PendingPlan {
+            operations: Vec::new(),
+        };
+        let mut staged: StagedFiles = BTreeMap::new();
+        self.preflight_op(
+            manager,
+            record,
+            &record.payload,
+            0,
+            &mut staged,
+            &mut plan.operations,
+        )?;
+        Ok(plan)
+    }
+
+    /// Validate one payload (recursing through batches) and append its planned
+    /// mutation, folding the staged view the same way the preview does.
+    fn preflight_op(
+        &self,
+        manager: &SkillManager,
+        record: &PendingSkillRecord,
+        payload: &PendingSkillOp,
+        depth: usize,
+        staged: &mut StagedFiles,
+        operations: &mut Vec<PlannedOp>,
+    ) -> Result<(), String> {
+        if payload.action == PendingAction::Batch {
+            if depth >= MAX_PENDING_BATCH_DEPTH {
+                return Err(format!(
+                    "pending batches may nest at most {MAX_PENDING_BATCH_DEPTH} levels deep"
+                ));
+            }
+            let nested = payload.operations.as_deref().unwrap_or(&[]);
+            if nested.is_empty() {
+                return Err("operations must be a non-empty array".to_owned());
+            }
+            for op in nested {
+                self.preflight_op(manager, record, op, depth + 1, staged, operations)?;
+            }
+            return Ok(());
+        }
+        match payload.action {
+            PendingAction::Create => {
+                preflight_create_op(manager, payload, operations)?;
+                fold_staged(Some(manager), staged, PendingAction::Create, payload);
+                Ok(())
+            }
+            PendingAction::Edit => {
+                preflight_rewrite_op(manager, payload, operations)?;
+                fold_staged(Some(manager), staged, PendingAction::Edit, payload);
+                Ok(())
+            }
+            PendingAction::Patch => {
+                // The preflight enforces the same shape the preview warned
+                // about, so a rejected preview can never approve.
+                validate_patch_shape(payload)?;
+                if is_full_rewrite(payload) {
+                    preflight_rewrite_op(manager, payload, operations)?;
+                } else {
+                    preflight_targeted_patch_op(manager, payload, staged, operations)?;
+                }
+                fold_staged(Some(manager), staged, preview_action(payload), payload);
+                Ok(())
+            }
+            PendingAction::WriteFile => {
+                let file_path = required_file_path(payload).map_err(|error| error.to_string())?;
+                let file_content = payload
+                    .file_content
+                    .as_deref()
+                    .ok_or_else(|| "file_content is required for 'write_file'".to_owned())?;
+                let skill = resolved_user_record(manager, &payload.name)?;
+                operations.push(PlannedOp::WriteFile {
+                    name: skill.name.clone(),
+                    file_path: file_path.to_owned(),
+                    file_content: file_content.to_owned(),
+                    directory: planned_directory(&skill)?,
+                });
+                fold_staged(Some(manager), staged, PendingAction::WriteFile, payload);
+                Ok(())
+            }
+            PendingAction::RemoveFile => {
+                let file_path = required_file_path(payload).map_err(|error| error.to_string())?;
+                let skill = resolved_user_record(manager, &payload.name)?;
+                operations.push(PlannedOp::RemoveFile {
+                    name: skill.name.clone(),
+                    file_path: file_path.to_owned(),
+                    directory: planned_directory(&skill)?,
+                });
+                fold_staged(Some(manager), staged, PendingAction::RemoveFile, payload);
+                Ok(())
+            }
+            PendingAction::Delete => {
+                let skill = resolved_user_record(manager, &payload.name)?;
+                // A delete consolidated into another skill waits while that
+                // destination still has another pending write.
+                if let Some(destination) = payload
+                    .absorbed_into
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|destination| !destination.is_empty())
+                    && let Some(pending) =
+                        self.pending_destination_write(manager, destination, &record.id)
+                {
+                    return Err(format!(
+                        "Kept the source skill. Review pending write {pending} to \
+                         '{destination}', then verify it covers the source before approving \
+                         deletion."
+                    ));
+                }
+                operations.push(PlannedOp::Delete {
+                    name: skill.name.clone(),
+                    directory: planned_directory(&skill)?,
+                });
+                fold_staged(Some(manager), staged, PendingAction::Delete, payload);
+                Ok(())
+            }
+            // Batch payloads returned above.
+            PendingAction::Batch => Ok(()),
+        }
+    }
+}
+
+/// Validate and plan a `create`: the document must parse, pass ingestion
+/// validation, and take a category the manager accepts, and the create must
+/// not shadow an existing user skill. Appends one `Create` mutation.
+fn preflight_create_op(
+    manager: &SkillManager,
+    payload: &PendingSkillOp,
+    operations: &mut Vec<PlannedOp>,
+) -> Result<(), String> {
+    let raw = payload
+        .content
+        .as_deref()
+        .filter(|content| !content.is_empty())
+        .ok_or_else(|| "content is required for 'create'".to_owned())?;
+    frontmatter::validate_ingested_document(raw).map_err(|error| error.to_string())?;
+    let parsed = frontmatter::parse_skill_markdown(raw).map_err(|error| error.to_string())?;
+    frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)
+        .map_err(|error| error.to_string())?;
+    let mut fm = parsed.frontmatter;
+    let body = parsed.body;
+    let (qualified_category, _leaf) = split_qualified(&payload.name);
+    if let Some(category) = payload
+        .category
+        .as_deref()
+        .filter(|category| !category.is_empty())
+        .or(qualified_category)
+    {
+        fm.category = Some(category.to_owned());
+    }
+    let category = category_dir_name(&fm).map_err(|error| error.to_string())?;
+    // A create must not shadow an existing user skill: the same
+    // conflict the manager refuses at write time, surfaced before
+    // any mutation.
+    if manager
+        .discover()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .any(|existing| existing.name == fm.name && existing.source == SkillSource::UserHome)
+    {
+        return Err(format!("skill '{}' already exists", fm.name));
+    }
+    let directory = manager.skills_root().join(&category).join(&fm.name);
+    operations.push(PlannedOp::Create {
+        frontmatter: fm,
+        body,
+        directory,
+    });
+    Ok(())
+}
+
+/// Validate and plan a complete-document replacement (an `edit`, or a
+/// `patch` carrying only `content`) of a writable user skill. Appends one
+/// `Rewrite` mutation.
+fn preflight_rewrite_op(
+    manager: &SkillManager,
+    payload: &PendingSkillOp,
+    operations: &mut Vec<PlannedOp>,
+) -> Result<(), String> {
+    let content = required_content(payload).map_err(|error| error.to_string())?;
+    let skill = resolved_user_record(manager, &payload.name)?;
+    validate_rewrite(&skill, content)?;
+    operations.push(PlannedOp::Rewrite {
+        name: skill.name.clone(),
+        content: content.to_owned(),
+        directory: planned_directory(&skill)?,
+    });
+    Ok(())
+}
+
+/// Validate and plan a targeted `patch` replacement, folded against the
+/// staged content of the earlier operations, appending a `Rewrite` mutation
+/// for the skill document or a `WriteFile` mutation for a supporting file.
+fn preflight_targeted_patch_op(
+    manager: &SkillManager,
+    payload: &PendingSkillOp,
+    staged: &mut StagedFiles,
+    operations: &mut Vec<PlannedOp>,
+) -> Result<(), String> {
+    let old_string = payload.old_string.as_deref().unwrap_or("");
+    let new_string = payload.new_string.as_deref().unwrap_or("");
+    let skill = resolved_user_record(manager, &payload.name)?;
+    let label = payload
+        .file_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .unwrap_or(SKILL_LABEL);
+    // The anchor is checked against the staged content of the
+    // earlier operations — exactly the base the preview
+    // diffed against — with the same occurrence semantics the
+    // fold (and `replace_all`) applies.
+    let base = staged_base(Some(manager), &payload.name, label, staged);
+    let folded = fold_patch(&base, old_string, new_string, payload.replace_all)?;
+    if label == SKILL_LABEL {
+        validate_rewrite(&skill, &folded)?;
+        operations.push(PlannedOp::Rewrite {
+            name: skill.name.clone(),
+            content: folded,
+            directory: planned_directory(&skill)?,
+        });
+    } else {
+        operations.push(PlannedOp::WriteFile {
+            name: skill.name.clone(),
+            file_path: label.to_owned(),
+            file_content: folded,
+            directory: planned_directory(&skill)?,
+        });
+    }
+    Ok(())
+}
+
+/// Fields a one-line gist is derived from.
+///
+/// `new_string` distinguishes an omitted replacement (`None`) from an
+/// explicit empty one (`Some("")`): only an omitted one marks a `patch`
+/// payload as a full rewrite.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SkillGistInput<'a> {
+    /// Complete document, when the payload carries one.
+    pub content: Option<&'a str>,
+    /// Supporting file path, when the payload targets one.
+    pub file_path: Option<&'a str>,
+    /// Anchor text of a targeted patch.
+    pub old_string: Option<&'a str>,
+    /// Replacement text of a targeted patch.
+    pub new_string: Option<&'a str>,
+    /// Number of nested operations, for a batch payload.
+    pub batch_operations: usize,
+}
+
+/// One-line heuristic gist (computed locally) for a pending skill write:
+/// create/edit use the frontmatter `description:`; patch/write_file describe
+/// the size of the change.
+#[must_use]
+pub fn skill_gist(action: PendingAction, name: &str, fields: SkillGistInput) -> String {
+    let full_rewrite_patch = action == PendingAction::Patch
+        && fields.old_string.is_none_or(str::is_empty)
+        && fields.new_string.is_none();
+    let content = fields.content.unwrap_or("");
+    if (action == PendingAction::Create || action == PendingAction::Edit || full_rewrite_patch)
+        && !content.is_empty()
+    {
+        let verb = if action == PendingAction::Create {
+            "create"
+        } else {
+            "rewrite"
+        };
+        let description = frontmatter_description(content);
+        let size = size_label(content);
+        return if description.is_empty() {
+            format!("{verb} '{name}' ({size})")
+        } else {
+            format!("{verb} '{name}' — {description} ({size})")
+        };
+    }
+    match action {
+        PendingAction::WriteFile => {
+            format!("write {} in '{name}'", fields.file_path.unwrap_or(""))
+        }
+        PendingAction::RemoveFile => {
+            format!(
+                "remove {} from skill '{name}'",
+                fields.file_path.unwrap_or("")
+            )
+        }
+        PendingAction::Patch => match fields.old_string {
+            Some(old_string) => format!("replace {} chars in '{name}'", old_string.chars().count()),
+            None => format!("patch '{name}'"),
+        },
+        PendingAction::Delete => format!("delete skill '{name}'"),
+        PendingAction::Batch => format!("batch: {} operations", fields.batch_operations),
+        PendingAction::Create | PendingAction::Edit => {
+            format!("{} '{name}' (empty document)", action.as_str())
+        }
+    }
+}
+
+fn gist_fields(payload: &PendingSkillOp) -> SkillGistInput<'_> {
+    SkillGistInput {
+        content: payload.content.as_deref(),
+        file_path: payload.file_path.as_deref(),
+        old_string: payload.old_string.as_deref(),
+        new_string: payload.new_string.as_deref(),
+        batch_operations: payload.operations.as_ref().map_or(0, Vec::len),
+    }
+}
+
+/// Human-readable size of a document: whole kilobytes once it grows past one.
+fn size_label(content: &str) -> String {
+    let chars = content.chars().count();
+    if chars >= 1024 {
+        format!("{} KB", chars / 1024 + 1)
+    } else {
+        format!("{chars} chars")
+    }
+}
+
+/// The first line of the frontmatter `description:`, trimmed, unquoted, and
+/// capped at 140 characters; empty when absent or malformed.
+fn frontmatter_description(content: &str) -> String {
+    lenient_frontmatter_field(content, "description").map_or_default(|description| {
+        let first_line = description.lines().next().unwrap_or("").trim();
+        let stripped = first_line.trim_matches(|c| c == '\'' || c == '"');
+        stripped.chars().take(140).collect()
+    })
+}
+
+/// A frontmatter string field parsed leniently (no schema validation):
+/// staging accepts documents the manager would still reject.
+fn lenient_frontmatter_field(content: &str, field: &str) -> Option<String> {
+    let yaml = frontmatter::frontmatter_yaml(content).ok()?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).ok()?;
+    value.get(field)?.as_str().map(str::to_owned)
+}
+
+/// Per-skill staged file contents folded from earlier operations of a batch.
+type StagedFiles = BTreeMap<String, BTreeMap<String, String>>;
+
+/// The preview text of one operation plus the action its staged folding uses,
+/// or `None` when the operation is rejected and must not contribute staged
+/// content for the operations after it.
+struct PreviewOutcome {
+    text: String,
+    fold_action: Option<PendingAction>,
+}
+
+/// Preview one pending operation against the staged content earlier
+/// operations left behind.
+fn preview_op(
+    manager: Option<&SkillManager>,
+    payload: &PendingSkillOp,
+    staged: &mut StagedFiles,
+    depth: usize,
+) -> PreviewOutcome {
+    if depth > MAX_PENDING_BATCH_DEPTH {
+        return PreviewOutcome {
+            text: "(batch nesting exceeds the preview bound)".to_owned(),
+            fold_action: None,
+        };
+    }
+    let action = preview_action(payload);
+    if payload.action == PendingAction::Patch {
+        // Warn about malformed rewrites and missing replacements before
+        // approval; without a skill manager, degrade instead of failing.
+        if manager.is_none() {
+            return PreviewOutcome {
+                text: "(patch preview unavailable: skill manager could not load)".to_owned(),
+                fold_action: None,
+            };
+        }
+        if let Err(error) = validate_patch_shape(payload) {
+            return PreviewOutcome {
+                text: format!("(patch would fail: {error})"),
+                fold_action: None,
+            };
+        }
+    }
+    match action {
+        PendingAction::Batch => PreviewOutcome {
+            text: batch_pending_diff(manager, payload, staged, depth),
+            fold_action: None,
+        },
+        PendingAction::Create => PreviewOutcome {
+            text: payload.content.clone().unwrap_or_default(),
+            fold_action: Some(PendingAction::Create),
+        },
+        PendingAction::RemoveFile => PreviewOutcome {
+            text: format!(
+                "remove file: {} from skill '{}'",
+                payload.file_path.as_deref().unwrap_or(""),
+                payload.name
+            ),
+            fold_action: Some(PendingAction::RemoveFile),
+        },
+        PendingAction::Delete => PreviewOutcome {
+            text: format!("delete skill '{}'", payload.name),
+            fold_action: Some(PendingAction::Delete),
+        },
+        PendingAction::Edit | PendingAction::Patch | PendingAction::WriteFile => {
+            // patch/write_file target a file inside the skill; edit always
+            // targets SKILL.md.
+            let target_label = if action == PendingAction::Edit {
+                SKILL_LABEL.to_owned()
+            } else {
+                payload
+                    .file_path
+                    .clone()
+                    .unwrap_or_else(|| SKILL_LABEL.to_owned())
+            };
+            let current = staged_base(manager, &payload.name, &target_label, staged);
+            let new = if action == PendingAction::Patch && payload.old_string.is_some() {
+                let old_string = payload.old_string.as_deref().unwrap_or("");
+                let new_string = payload.new_string.as_deref().unwrap_or("");
+                match fold_patch(&current, old_string, new_string, payload.replace_all) {
+                    Ok(folded) => folded,
+                    Err(error) => {
+                        return PreviewOutcome {
+                            text: format!("(patch would fail: {error})"),
+                            fold_action: None,
+                        };
+                    }
+                }
+            } else if action == PendingAction::Edit {
+                payload.content.clone().unwrap_or_default()
+            } else {
+                payload.file_content.clone().unwrap_or_default()
+            };
+            PreviewOutcome {
+                text: unified_diff(&current, &new, &target_label),
+                fold_action: Some(action),
+            }
+        }
+    }
+}
+
+/// The action a preview (and its staged folding) treats a payload as.
+///
+/// A content-only patch runs the same `SKILL.md` rewrite as legacy edit.
+fn preview_action(payload: &PendingSkillOp) -> PendingAction {
+    if is_full_rewrite(payload) {
+        PendingAction::Edit
+    } else {
+        payload.action
+    }
+}
+
+/// Whether a `patch` payload carries a complete document rewrite.
+fn is_full_rewrite(payload: &PendingSkillOp) -> bool {
+    payload.action == PendingAction::Patch
+        && payload
+            .content
+            .as_deref()
+            .is_some_and(|content| !content.is_empty())
+}
+
+/// Shape and content validation the applier enforces, surfaced in the preview
+/// before approval.
+fn validate_patch_shape(payload: &PendingSkillOp) -> Result<(), String> {
+    if is_full_rewrite(payload) {
+        if payload.old_string.is_some() || payload.new_string.is_some() {
+            return Err("a full-rewrite patch takes only 'content'".to_owned());
+        }
+        let content = payload.content.as_deref().unwrap_or("");
+        if let Err(error) = frontmatter::parse_skill_markdown(content) {
+            return Err(error.to_string());
+        }
+        Ok(())
+    } else if payload.old_string.is_none() {
+        Err("'old_string' is required for 'patch'".to_owned())
+    } else if payload.new_string.is_none() {
+        Err("'new_string' is required for 'patch'".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// Fold one targeted replacement into `base`, surfacing the same failures the
+/// applier would report: an empty anchor, no occurrence, or an ambiguous
+/// anchor without `replace_all`.
+fn fold_patch(
+    base: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Result<String, String> {
+    if old_string.is_empty() {
+        return Err("patch target text must not be empty".to_owned());
+    }
+    let occurrences = base.matches(old_string).count();
+    if occurrences == 0 {
+        return Err("patch target text not found".to_owned());
+    }
+    if occurrences > 1 && !replace_all {
+        return Err(format!(
+            "patch target text is ambiguous: {occurrences} occurrences"
+        ));
+    }
+    if replace_all {
+        Ok(base.replace(old_string, new_string))
+    } else {
+        Ok(base.replacen(old_string, new_string, 1))
+    }
+}
+
+/// Render a staged batch: each operation's diff under its gist header, with
+/// later operations folding against the staged content of earlier ones. The
+/// staged view is shared with the outer batch, so nested operations see every
+/// earlier outer write.
+fn batch_pending_diff(
+    manager: Option<&SkillManager>,
+    payload: &PendingSkillOp,
+    staged: &mut StagedFiles,
+    depth: usize,
+) -> String {
+    let operations = payload.operations.as_deref().unwrap_or(&[]);
+    let total = operations.len();
+    let mut parts = Vec::with_capacity(total);
+    for (index, op) in operations.iter().enumerate() {
+        let gist = skill_gist(op.action, &op.name, gist_fields(op));
+        let outcome = preview_op(manager, op, staged, depth + 1);
+        parts.push(format!(
+            "## op {}/{}: {gist}\n\n{}",
+            index + 1,
+            total,
+            outcome.text
+        ));
+        if let Some(fold_action) = outcome.fold_action {
+            fold_staged(manager, staged, fold_action, op);
+        }
+    }
+    if parts.is_empty() {
+        "(empty batch)".to_owned()
+    } else {
+        parts.join("\n\n")
+    }
+}
+
+/// Base content a preview diffs against: the staged content earlier
+/// operations left behind, or the on-disk file when no earlier op touched it.
+fn staged_base(
+    manager: Option<&SkillManager>,
+    name: &str,
+    label: &str,
+    staged: &StagedFiles,
+) -> String {
+    if let Some(files) = staged.get(name)
+        && let Some(content) = files.get(label)
+    {
+        return content.clone();
+    }
+    let Some(manager) = manager else {
+        return String::new();
+    };
+    match find_skill(manager, name) {
+        Some(record) => manager
+            .read_skill_file(&record, label)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+/// Fold one applied operation into the staged state later operations diff
+/// against.
+///
+/// Earlier full rewrites supply the base for a subsequent targeted patch; a
+/// rejected operation is never folded, so the operations after it diff
+/// against the stage without it.
+fn fold_staged(
+    manager: Option<&SkillManager>,
+    staged: &mut StagedFiles,
+    action: PendingAction,
+    op: &PendingSkillOp,
+) {
+    if action == PendingAction::Delete {
+        staged.remove(&op.name);
+        return;
+    }
+    let label = if action == PendingAction::Edit {
+        SKILL_LABEL.to_owned()
+    } else {
+        op.file_path
+            .clone()
+            .unwrap_or_else(|| SKILL_LABEL.to_owned())
+    };
+    match action {
+        PendingAction::Create | PendingAction::Edit => {
+            staged.entry(op.name.clone()).or_default().insert(
+                SKILL_LABEL.to_owned(),
+                op.content.clone().unwrap_or_default(),
+            );
+        }
+        PendingAction::Patch => {
+            if let Some(content) = op.content.as_deref().filter(|content| !content.is_empty()) {
+                staged
+                    .entry(op.name.clone())
+                    .or_default()
+                    .insert(SKILL_LABEL.to_owned(), content.to_owned());
+                return;
+            }
+            let (Some(old_string), Some(new_string)) = (&op.old_string, &op.new_string) else {
+                return;
+            };
+            let base = staged_base(manager, &op.name, &label, staged);
+            if let Ok(folded) = fold_patch(&base, old_string, new_string, op.replace_all) {
+                staged
+                    .entry(op.name.clone())
+                    .or_default()
+                    .insert(label, folded);
+            }
+        }
+        PendingAction::WriteFile => {
+            staged
+                .entry(op.name.clone())
+                .or_default()
+                .insert(label, op.file_content.clone().unwrap_or_default());
+        }
+        PendingAction::RemoveFile => {
+            let _ = staged.entry(op.name.clone()).or_default().remove(&label);
+        }
+        PendingAction::Delete | PendingAction::Batch => {}
+    }
+}
+
+/// Resolve a skill reference to a discovered record: literal display names
+/// (the frontmatter `name:`, which may itself contain slashes) first, then
+/// directory spellings (`<leaf>` or `<category>/<leaf>`). Returns `None` when
+/// the reference matches no installed skill.
+#[must_use]
+pub fn find_skill(manager: &SkillManager, name: &str) -> Option<SkillRecord> {
+    let records = manager.discover().ok()?;
+    // The replay resolver accepts literal display names, including slashes:
+    // never rewrite a valid alias into the name of a different skill.
+    if let Some(record) = records.iter().find(|record| record.name == name) {
+        return Some(record.clone());
+    }
+    // Directory spellings: a `<category>/<leaf>` reference only matches the
+    // qualified directory, a bare reference matches any leaf; ties break by
+    // the lexicographically smallest path so resolution stays deterministic.
+    let qualified = name
+        .split_once('/')
+        .is_some_and(|(category, leaf)| !category.is_empty() && !leaf.is_empty());
+    let mut best: Option<&SkillRecord> = None;
+    for record in &records {
+        let Some(directory) = record.path.parent() else {
+            continue;
+        };
+        let matched = if qualified {
+            directory_matches_qualified(directory, name)
+        } else {
+            directory
+                .file_name()
+                .is_some_and(|leaf| leaf == OsStr::new(name))
+        };
+        if !matched {
+            continue;
+        }
+        if best.is_none_or(|current| record.path < current.path) {
+            best = Some(record);
+        }
+    }
+    best.cloned()
+}
+
+/// The skill's directory (the parent of its `SKILL.md`).
+fn skill_directory(record: &SkillRecord) -> Option<PathBuf> {
+    record.path.parent().map(Path::to_path_buf)
+}
+
+/// Whether a `category/leaf` reference spells this skill directory.
+fn directory_matches_qualified(directory: &Path, name: &str) -> bool {
+    let Some((name_category, name_leaf)) = name.split_once('/') else {
+        return false;
+    };
+    if name_category.is_empty() || name_leaf.is_empty() {
+        return false;
+    }
+    directory
+        .file_name()
+        .is_some_and(|leaf| leaf == OsStr::new(name_leaf))
+        && directory
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|category| category == OsStr::new(name_category))
+}
+
+/// Normalize a skill reference: trimmed, backslashes become separators, and
+/// trailing separators are dropped.
+fn normalize_reference(name: &str) -> String {
+    let slashed = name.trim().replace('\\', "/");
+    slashed.trim_end_matches('/').to_owned()
+}
+
+/// Whether two skill directories resolve to the same location.
+fn same_resolved_path(left: &Path, right: &Path) -> bool {
+    let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    resolve(left) == resolve(right)
+}
+
+/// Whether a skill directory is the one `destination` spells: by its leaf
+/// name or by its path relative to the user skills root.
+fn directory_matches(directory: &Path, destination: &str, manager: &SkillManager) -> bool {
+    directory
+        .file_name()
+        .is_some_and(|name| name == OsStr::new(destination))
+        || skills_relative_posix(manager, directory).is_some_and(|rel| rel == destination)
+}
+
+/// A skill directory's path relative to the user skills root, POSIX-spelled.
+fn skills_relative_posix(manager: &SkillManager, directory: &Path) -> Option<String> {
+    let root = crate::registry::effective_root(manager.skills_root());
+    let relative = directory.strip_prefix(&root).ok()?;
+    let joined = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(joined)
+}
+
+/// Running totals of a payload-tree bound walk.
+struct PayloadTotals {
+    operations: usize,
+    bytes: usize,
+}
+
+/// Validate a payload tree against the pending-store bounds: batch nesting
+/// depth, flattened operation/node count, every retained string field's bytes
+/// per node and across the tree, and nested operations only on batch nodes.
+/// Fails closed cleanly — no panics, no unbounded recursion.
+fn validate_payload_bounds(payload: &PendingSkillOp) -> Result<(), String> {
+    let mut totals = PayloadTotals {
+        operations: 0,
+        bytes: 0,
+    };
+    validate_payload_bounds_inner(payload, 0, &mut totals)
+}
+
+fn validate_payload_bounds_inner(
+    payload: &PendingSkillOp,
+    depth: usize,
+    totals: &mut PayloadTotals,
+) -> Result<(), String> {
+    if payload.action != PendingAction::Batch
+        && payload
+            .operations
+            .as_ref()
+            .is_some_and(|operations| !operations.is_empty())
+    {
+        return Err(format!(
+            "action '{}' must not carry nested operations; use the 'batch' action",
+            payload.action.as_str()
+        ));
+    }
+
+    let op_bytes = payload.retained_string_bytes();
+    if op_bytes > MAX_PENDING_OP_BYTES {
+        return Err(format!(
+            "a pending operation or batch node exceeds the {MAX_PENDING_OP_BYTES}-byte payload limit"
+        ));
+    }
+    totals.bytes = totals.bytes.saturating_add(op_bytes);
+    if totals.bytes > MAX_PENDING_TOTAL_BYTES {
+        return Err(format!(
+            "pending operations exceed the {MAX_PENDING_TOTAL_BYTES}-byte total payload limit"
+        ));
+    }
+    totals.operations = totals.operations.saturating_add(1);
+    if totals.operations > MAX_PENDING_BATCH_OPS {
+        return Err(format!(
+            "pending records are capped at {MAX_PENDING_BATCH_OPS} operations, including batch nodes"
+        ));
+    }
+
+    if payload.action != PendingAction::Batch {
+        return Ok(());
+    }
+    if depth >= MAX_PENDING_BATCH_DEPTH {
+        return Err(format!(
+            "pending batches may nest at most {MAX_PENDING_BATCH_DEPTH} levels deep"
+        ));
+    }
+    for op in payload.operations.as_deref().unwrap_or(&[]) {
+        validate_payload_bounds_inner(op, depth + 1, totals)?;
+    }
+    Ok(())
+}
+
+/// Flatten a payload tree into (operation, containing-batch name) pairs,
+/// depth-first and bounded by the pending batch depth. An operation with an
+/// empty name inherits the name of the batch directly containing it, matching
+/// how the queue's destination detector scans pending writes.
+fn flattened_operations<'a>(
+    payload: &'a PendingSkillOp,
+    depth: usize,
+    flattened: &mut Vec<(&'a PendingSkillOp, &'a str)>,
+) {
+    if payload.action != PendingAction::Batch {
+        flattened.push((payload, ""));
+        return;
+    }
+    if depth >= MAX_PENDING_BATCH_DEPTH {
+        return;
+    }
+    for op in payload.operations.as_deref().unwrap_or(&[]) {
+        if op.action == PendingAction::Batch {
+            flattened_operations(op, depth + 1, flattened);
+        } else {
+            flattened.push((op, payload.name.as_str()));
+        }
+    }
+}
+
+/// One fully preflighted mutation an approval applies.
+#[derive(Debug, Clone)]
+enum PlannedOp {
+    /// Create a new skill from a parsed document.
+    Create {
+        /// Validated frontmatter (with the category override applied).
+        frontmatter: crate::frontmatter::SkillFrontmatter,
+        /// Document body below the frontmatter.
+        body: String,
+        /// Directory the create will populate.
+        directory: PathBuf,
+    },
+    /// Replace a skill's `SKILL.md` with exact content.
+    Rewrite {
+        /// Resolved display name of the target skill.
+        name: String,
+        /// Exact bytes approval writes (a complete document, or a folded
+        /// targeted patch).
+        content: String,
+        /// Directory of the target skill.
+        directory: PathBuf,
+    },
+    /// Write a supporting file with exact content.
+    WriteFile {
+        /// Resolved display name of the target skill.
+        name: String,
+        /// Supporting file path relative to the skill directory.
+        file_path: String,
+        /// Exact bytes approval writes (given content, or a folded patch).
+        file_content: String,
+        /// Directory of the target skill.
+        directory: PathBuf,
+    },
+    /// Remove a supporting file.
+    RemoveFile {
+        /// Resolved display name of the target skill.
+        name: String,
+        /// Supporting file path relative to the skill directory.
+        file_path: String,
+        /// Directory of the target skill.
+        directory: PathBuf,
+    },
+    /// Remove a skill.
+    Delete {
+        /// Resolved display name of the target skill.
+        name: String,
+        /// Directory of the target skill.
+        directory: PathBuf,
+    },
+}
+
+impl PlannedOp {
+    /// The skill directory this operation mutates.
+    fn directory(&self) -> &Path {
+        match self {
+            Self::Create { directory, .. }
+            | Self::Rewrite { directory, .. }
+            | Self::WriteFile { directory, .. }
+            | Self::RemoveFile { directory, .. }
+            | Self::Delete { directory, .. } => directory,
+        }
+    }
+}
+
+/// The exact mutations an approval of one record will apply.
+struct PendingPlan {
+    operations: Vec<PlannedOp>,
+}
+
+/// Apply a preflighted plan. A multi-operation record applies under snapshot
+/// and rollback so a failure never leaves partial writes on disk.
+fn apply_plan(manager: &SkillManager, operations: &[PlannedOp]) -> Result<(), HermesError> {
+    match operations.split_first() {
+        None => Ok(()),
+        Some((only, [])) => apply_planned(manager, only),
+        Some(_) => apply_with_rollback(manager, operations),
+    }
+}
+
+/// Apply one preflighted mutation through its platform's confined write path.
+fn apply_planned(manager: &SkillManager, operation: &PlannedOp) -> Result<(), HermesError> {
+    match operation {
+        PlannedOp::Create {
+            frontmatter, body, ..
+        } => manager.create(frontmatter, body).map(|_| ()),
+        PlannedOp::Rewrite { name, content, .. } => manager.rewrite(name, content).map(|_| ()),
+        #[cfg(unix)]
+        PlannedOp::WriteFile {
+            name,
+            file_path,
+            file_content,
+            ..
+        } => run_batch(
+            manager,
+            &[SkillBatchOp::write_file(
+                name.as_str(),
+                file_path.as_str(),
+                file_content.as_str(),
+            )],
+        ),
+        #[cfg(not(unix))]
+        PlannedOp::WriteFile {
+            directory,
+            file_path,
+            file_content,
+            ..
+        } => write_supporting_file_std(manager.skills_root(), directory, file_path, file_content),
+        #[cfg(unix)]
+        PlannedOp::RemoveFile {
+            name, file_path, ..
+        } => run_batch(
+            manager,
+            &[SkillBatchOp::remove_file(name.as_str(), file_path.as_str())],
+        ),
+        #[cfg(not(unix))]
+        PlannedOp::RemoveFile {
+            directory,
+            file_path,
+            ..
+        } => remove_supporting_file_std(manager.skills_root(), directory, file_path),
+        PlannedOp::Delete { name, .. } => {
+            if manager.remove(name)? {
+                Ok(())
+            } else {
+                Err(HermesError::from(SkillError::NotFound(format!(
+                    "skill '{name}' not found"
+                ))))
+            }
+        }
+    }
+}
+
+/// One skill directory an approval may mutate, with whether it existed before
+/// the approval started.
+#[cfg(unix)]
+struct TouchedSkillDir {
+    directory: PathBuf,
+    existed: bool,
+}
+
+/// Apply a multi-operation record under snapshot and rollback: every touched
+/// skill directory is copied into a confined staging directory before the
+/// first mutation, and a failure restores each one (removing directories the
+/// record created) so a failed approval never leaves partial writes behind.
+#[cfg(unix)]
+fn apply_with_rollback(
+    manager: &SkillManager,
+    operations: &[PlannedOp],
+) -> Result<(), HermesError> {
+    let skills_root = manager.skills_root().to_path_buf();
+    let mut touched: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for operation in operations {
+        touched.insert(
+            operation.directory().to_path_buf(),
+            std::fs::symlink_metadata(operation.directory()).is_ok(),
+        );
+    }
+    let touched: Vec<TouchedSkillDir> = touched
+        .into_iter()
+        .map(|(directory, existed)| TouchedSkillDir { directory, existed })
+        .collect();
+    let staging = crate::batch::allocate_staging_dir(&skills_root, "pending")?;
+    // Snapshot every pre-existing touched directory before the first
+    // mutation; a snapshot failure aborts the approval with nothing written.
+    for (index, entry) in touched.iter().enumerate() {
+        if entry.existed {
+            let snapshot = staging.join(format!("snapshot-{index}"));
+            if let Err(error) = crate::batch::copy_tree(&skills_root, &entry.directory, &snapshot) {
+                let _ = crate::batch::remove_confined_tree(&skills_root, &staging);
+                return Err(error);
+            }
+        }
+    }
+    let applied = (|| -> Result<(), HermesError> {
+        for operation in operations {
+            apply_planned(manager, operation)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = applied {
+        let rollback = rollback_touched(&skills_root, &touched, &staging);
+        let _ = crate::batch::remove_confined_tree(&skills_root, &staging);
+        return Err(HermesError::from(SkillError::Io(std::io::Error::other(
+            format!("{error} — the approval was rolled back; {rollback}"),
+        ))));
+    }
+    let _ = crate::batch::remove_confined_tree(&skills_root, &staging);
+    Ok(())
+}
+
+/// One touched skill directory and its clean snapshot, for platforms without
+/// descriptor-relative confinement.
+#[cfg(any(not(unix), test))]
+struct PendingRollbackEntry {
+    directory: PathBuf,
+    existed: bool,
+    snapshot: Option<PathBuf>,
+}
+
+/// Running totals of a standard-library rollback snapshot.
+#[cfg(any(not(unix), test))]
+#[derive(Default)]
+struct SnapshotBudget {
+    entries: usize,
+    bytes: u64,
+}
+
+/// Canonicalize the skills root so every rollback path is checked against its
+/// real location rather than a symlinked spelling.
+#[cfg(any(not(unix), test))]
+fn canonical_skills_root(skills_root: &Path) -> Result<PathBuf, HermesError> {
+    std::fs::canonicalize(skills_root).map_err(|error| {
+        HermesError::Security(format!(
+            "cannot resolve the user skills root '{}' for rollback snapshots: {error}",
+            skills_root.display()
+        ))
+    })
+}
+
+/// Spell `path` as a normal-component-only relative path below the skills
+/// root, accepting either the configured or canonical spelling of that root.
+#[cfg(any(not(unix), test))]
+fn skills_relative_path(
+    skills_root: &Path,
+    canonical_root: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<PathBuf, HermesError> {
+    let relative = path
+        .strip_prefix(skills_root)
+        .or_else(|_| path.strip_prefix(canonical_root))
+        .map_err(|_| {
+            HermesError::Security(format!(
+                "{label} '{}' is outside the user skills root '{}'",
+                path.display(),
+                canonical_root.display()
+            ))
+        })?;
+    if relative.as_os_str().is_empty() {
+        return Err(HermesError::Security(format!(
+            "refusing to use the user skills root itself as {label}"
+        )));
+    }
+    for component in relative.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(HermesError::Security(format!(
+                "refusing traversal in {label} '{}'",
+                path.display()
+            )));
+        }
+    }
+    Ok(relative.to_path_buf())
+}
+
+/// Resolve a skill directory under the canonical skills root and refuse any
+/// symlink on the way to it or at the directory itself.
+#[cfg(any(not(unix), test))]
+fn confined_skill_directory(
+    skills_root: &Path,
+    canonical_root: &Path,
+    directory: &Path,
+) -> Result<PathBuf, HermesError> {
+    let relative = skills_relative_path(skills_root, canonical_root, directory, "skill directory")?;
+    let mut confined = canonical_root.to_path_buf();
+    for component in relative.components() {
+        if let Component::Normal(part) = component {
+            confined.push(part);
+        } else {
+            return Err(HermesError::Security(format!(
+                "refusing non-normal component in skill directory '{}'",
+                directory.display()
+            )));
+        }
+        match std::fs::symlink_metadata(&confined) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(HermesError::Security(format!(
+                    "refusing symlink in skill directory path '{}'",
+                    confined.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match std::fs::symlink_metadata(&confined) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(HermesError::Security(format!(
+                    "rollback target '{}' is not a real skill directory",
+                    confined.display()
+                )));
+            }
+            let canonical = std::fs::canonicalize(&confined)?;
+            if !canonical.starts_with(canonical_root) {
+                return Err(HermesError::Security(format!(
+                    "rollback target '{}' escapes the user skills root",
+                    confined.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(confined)
+}
+
+/// Resolve an existing real, non-symlink skill directory for a file mutation.
+#[cfg(any(not(unix), test))]
+fn existing_skill_directory(
+    skills_root: &Path,
+    canonical_root: &Path,
+    directory: &Path,
+) -> Result<PathBuf, HermesError> {
+    let directory = confined_skill_directory(skills_root, canonical_root, directory)?;
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(directory),
+        Ok(_) => Err(HermesError::Security(format!(
+            "skill directory '{}' is not a real directory",
+            directory.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(SkillError::NotFound(
+            format!("skill directory '{}' not found", directory.display()),
+        )
+        .into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Check a supporting-file target stays a normal relative path below its
+/// confined skill directory, refusing Win32 aliases and symlinked ancestors.
+#[cfg(any(not(unix), test))]
+fn confined_supporting_file(skill_directory: &Path, file_path: &str) -> Result<(), HermesError> {
+    let relative = Path::new(file_path);
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        return Err(HermesError::Security(format!(
+            "refusing non-relative supporting file path: {file_path}"
+        )));
+    }
+    let mut current = skill_directory.to_path_buf();
+    for component in relative.components() {
+        if let Component::Normal(part) = component {
+            let name = part.to_string_lossy();
+            let lowered = name.to_lowercase();
+            if name.trim_end_matches(['.', ' ']) != name
+                || name.contains([':', '~'])
+                || lowered == SKILL_LABEL.to_lowercase()
+                || lowered == crate::catalog::MARKER_FILE.to_lowercase()
+            {
+                return Err(HermesError::Security(format!(
+                    "refusing aliased or protected supporting file path: {file_path}"
+                )));
+            }
+            current.push(part);
+        } else {
+            return Err(HermesError::Security(format!(
+                "refusing traversal in supporting file path: {file_path}"
+            )));
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(HermesError::Security(format!(
+                    "refusing symlink in supporting file path '{}'",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+fn confined_supporting_file_target(
+    directory: &Path,
+    file_path: &str,
+) -> Result<PathBuf, HermesError> {
+    confined_supporting_file(directory, file_path)?;
+    Ok(directory.join(file_path))
+}
+
+/// Write a supporting file without descriptor-relative directory confinement,
+/// creating real parent directories and refusing symlinks and reserved files.
+#[cfg(any(not(unix), test))]
+fn write_supporting_file_std(
+    skills_root: &Path,
+    directory: &Path,
+    file_path: &str,
+    file_content: &str,
+) -> Result<(), HermesError> {
+    let canonical_root = canonical_skills_root(skills_root)?;
+    let directory = existing_skill_directory(skills_root, &canonical_root, directory)?;
+    let target = confined_supporting_file_target(&directory, file_path)?;
+    crate::catalog::refuse(skills_root, &[directory.clone(), target.clone()], None)?;
+    if file_content.len() > MAX_PENDING_OP_BYTES {
+        return Err(HermesError::Validation(format!(
+            "supporting file exceeds the {MAX_PENDING_OP_BYTES}-byte payload limit"
+        )));
+    }
+
+    let relative = Path::new(file_path);
+    let mut current = directory.clone();
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            let Component::Normal(part) = component else {
+                return Err(HermesError::Security(format!(
+                    "refusing non-normal component in supporting file path: {file_path}"
+                )));
+            };
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(HermesError::Security(format!(
+                            "refusing non-directory in supporting file path '{}'",
+                            current.display()
+                        )));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&current)?;
+                    let metadata = std::fs::symlink_metadata(&current)?;
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return Err(HermesError::Security(format!(
+                            "refusing non-directory in supporting file path '{}'",
+                            current.display()
+                        )));
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(HermesError::Security(format!(
+                "refusing symlink supporting file target '{}'",
+                target.display()
+            )));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(HermesError::Security(format!(
+                "supporting file target '{}' is not a regular file",
+                target.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::write(&target, file_content.as_bytes())?;
+    Ok(())
+}
+
+/// Remove a regular supporting file without following symlinks, then remove
+/// emptied parents up to, but never including, the skill directory itself.
+#[cfg(any(not(unix), test))]
+fn remove_supporting_file_std(
+    skills_root: &Path,
+    directory: &Path,
+    file_path: &str,
+) -> Result<(), HermesError> {
+    let canonical_root = canonical_skills_root(skills_root)?;
+    let directory = existing_skill_directory(skills_root, &canonical_root, directory)?;
+    let target = confined_supporting_file_target(&directory, file_path)?;
+    crate::catalog::refuse(skills_root, &[directory.clone(), target.clone()], None)?;
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(HermesError::Security(format!(
+                "refusing symlink supporting file target '{}'",
+                target.display()
+            )));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(HermesError::Security(format!(
+                "supporting file target '{}' is not a regular file",
+                target.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(HermesError::from(SkillError::NotFound(format!(
+                "supporting file '{file_path}' not found in '{}'",
+                directory.display()
+            ))));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::remove_file(&target)?;
+
+    let mut parent = target.parent();
+    while let Some(candidate) = parent {
+        if candidate == directory || !candidate.starts_with(&directory) {
+            break;
+        }
+        match std::fs::symlink_metadata(candidate) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                if std::fs::remove_dir(candidate).is_err() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+        parent = candidate.parent();
+    }
+    Ok(())
+}
+
+/// Allocate a clean snapshot directory directly below the skills root. The
+/// name starts with the install-staging prefix so discovery ignores it.
+#[cfg(any(not(unix), test))]
+fn allocate_rollback_staging_dir(skills_root: &Path) -> Result<PathBuf, HermesError> {
+    hermes_core::ensure_private_dir(skills_root)?;
+    for _ in 0..1_024 {
+        let sequence = PENDING_ROLLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = skills_root.join(format!(
+            "{PENDING_ROLLBACK_STAGING_PREFIX}{}-{sequence}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(HermesError::from(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique pending rollback staging directory",
+    )))
+}
+
+/// Copy a skill directory tree byte-for-byte into a clean snapshot, refusing
+/// symlinks, non-regular entries, and snapshot size/depth bombs.
+#[cfg(any(not(unix), test))]
+fn copy_snapshot_tree(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    budget: &mut SnapshotBudget,
+) -> Result<(), HermesError> {
+    if depth > MAX_PENDING_ROLLBACK_DEPTH {
+        return Err(HermesError::Validation(format!(
+            "rollback snapshot exceeds the {MAX_PENDING_ROLLBACK_DEPTH}-level depth limit"
+        )));
+    }
+    let metadata = std::fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(HermesError::Security(format!(
+            "refusing to snapshot non-directory skill path '{}'",
+            source.display()
+        )));
+    }
+    std::fs::create_dir(destination)?;
+
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        budget.entries = budget.entries.saturating_add(1);
+        if budget.entries > MAX_PENDING_ROLLBACK_ENTRIES {
+            return Err(HermesError::Validation(format!(
+                "rollback snapshot exceeds the {MAX_PENDING_ROLLBACK_ENTRIES}-entry limit"
+            )));
+        }
+        children.push(entry.path());
+    }
+    children.sort();
+
+    for child in children {
+        let metadata = std::fs::symlink_metadata(&child)?;
+        let Some(name) = child.file_name() else {
+            return Err(HermesError::Security(format!(
+                "refusing snapshot entry without a file name: {}",
+                child.display()
+            )));
+        };
+        let target = destination.join(name);
+        if metadata.file_type().is_symlink() {
+            return Err(HermesError::Security(format!(
+                "refusing to snapshot symlink '{}'",
+                child.display()
+            )));
+        }
+        if metadata.is_dir() {
+            copy_snapshot_tree(&child, &target, depth + 1, budget)?;
+        } else if metadata.is_file() {
+            budget.bytes = budget.bytes.saturating_add(metadata.len());
+            if budget.bytes > MAX_PENDING_ROLLBACK_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "rollback snapshot exceeds the {MAX_PENDING_ROLLBACK_BYTES}-byte file limit"
+                )));
+            }
+            std::fs::copy(&child, &target)?;
+        } else {
+            return Err(HermesError::Security(format!(
+                "refusing to snapshot non-regular entry '{}'",
+                child.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Remove a rolled-back path without following a final symlink.
+#[cfg(any(not(unix), test))]
+fn clear_rollback_target(path: &Path) -> Result<(), HermesError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Restore one touched skill directory: remove whatever the partially applied
+/// record left behind, then copy a pre-existing directory back from its clean
+/// snapshot (or leave a newly created directory absent).
+#[cfg(any(not(unix), test))]
+fn restore_rollback_entry(
+    skills_root: &Path,
+    canonical_root: &Path,
+    entry: &PendingRollbackEntry,
+) -> Result<(), HermesError> {
+    let directory = confined_skill_directory(skills_root, canonical_root, &entry.directory)?;
+    clear_rollback_target(&directory)?;
+    if !entry.existed {
+        return Ok(());
+    }
+    let snapshot = entry.snapshot.as_deref().ok_or_else(|| {
+        HermesError::Validation(format!(
+            "pending rollback snapshot for '{}' is missing",
+            entry.directory.display()
+        ))
+    })?;
+    let parent = directory.parent().ok_or_else(|| {
+        HermesError::Security(format!(
+            "skill directory '{}' has no rollback parent",
+            directory.display()
+        ))
+    })?;
+    if parent != canonical_root && parent != skills_root {
+        let _ = skills_relative_path(
+            skills_root,
+            canonical_root,
+            parent,
+            "rollback parent directory",
+        )?;
+        hermes_core::ensure_private_dir(parent)?;
+    }
+    let directory = confined_skill_directory(skills_root, canonical_root, &entry.directory)?;
+    let mut budget = SnapshotBudget::default();
+    copy_snapshot_tree(snapshot, &directory, 0, &mut budget)
+}
+
+/// Restore every touched skill directory, attempting all of them even when one
+/// restore fails, and return a combined note on any incomplete rollback.
+#[cfg(any(not(unix), test))]
+fn rollback_touched_std(
+    skills_root: &Path,
+    canonical_root: &Path,
+    touched: &[PendingRollbackEntry],
+) -> Result<(), String> {
+    let mut notes = Vec::new();
+    for entry in touched {
+        if let Err(error) = restore_rollback_entry(skills_root, canonical_root, entry) {
+            notes.push(format!(
+                "could not restore '{}': {error}",
+                entry.directory.display()
+            ));
+        }
+    }
+    if notes.is_empty() {
+        Ok(())
+    } else {
+        Err(notes.join("; "))
+    }
+}
+
+/// Remove the pending rollback staging directory after proving every component
+/// from the skills root down is still a real, non-symlink path.
+#[cfg(any(not(unix), test))]
+fn remove_rollback_staging(skills_root: &Path, staging: &Path) {
+    let Ok(relative) = staging.strip_prefix(skills_root) else {
+        return;
+    };
+    if relative.as_os_str().is_empty() {
+        return;
+    }
+    let mut current = skills_root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return;
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return,
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(staging)
+        && metadata.is_dir()
+        && !metadata.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_dir_all(staging);
+    }
+}
+
+/// Apply a multi-operation record under a standard-library snapshot and
+/// rollback: every touched skill directory is copied to a clean staging
+/// directory inside the skills root before the first mutation, and a failure
+/// restores each one (removing directories the record created) so a failed
+/// approval never leaves partial writes behind.
+#[cfg(any(not(unix), test))]
+fn apply_with_std_rollback(
+    manager: &SkillManager,
+    operations: &[PlannedOp],
+) -> Result<(), HermesError> {
+    let skills_root = manager.skills_root().to_path_buf();
+    hermes_core::ensure_private_dir(&skills_root)?;
+    let canonical_root = canonical_skills_root(&skills_root)?;
+
+    let mut directories: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for operation in operations {
+        let directory =
+            confined_skill_directory(&skills_root, &canonical_root, operation.directory())?;
+        if let PlannedOp::WriteFile { file_path, .. } | PlannedOp::RemoveFile { file_path, .. } =
+            operation
+        {
+            let _ = confined_supporting_file_target(&directory, file_path)?;
+        }
+        let existed = match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(HermesError::Security(format!(
+                        "rollback target '{}' is not a real skill directory",
+                        directory.display()
+                    )));
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        directories.insert(directory, existed);
+    }
+
+    let staging = allocate_rollback_staging_dir(&canonical_root)?;
+    let mut touched = Vec::with_capacity(directories.len());
+    for (index, (directory, existed)) in directories.into_iter().enumerate() {
+        let snapshot = if existed {
+            let snapshot = staging.join(format!("snapshot-{index}"));
+            let mut budget = SnapshotBudget::default();
+            if let Err(error) = copy_snapshot_tree(&directory, &snapshot, 0, &mut budget) {
+                remove_rollback_staging(&canonical_root, &staging);
+                return Err(error);
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        touched.push(PendingRollbackEntry {
+            directory,
+            existed,
+            snapshot,
+        });
+    }
+
+    let applied = (|| -> Result<(), HermesError> {
+        for operation in operations {
+            apply_planned(manager, operation)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = applied {
+        let rollback = rollback_touched_std(&skills_root, &canonical_root, &touched);
+        remove_rollback_staging(&canonical_root, &staging);
+        let message = match rollback {
+            Ok(()) => format!("{error} — the approval was rolled back"),
+            Err(note) => {
+                format!("{error} — the approval failed and rollback was incomplete: {note}")
+            }
+        };
+        return Err(HermesError::from(SkillError::Io(std::io::Error::other(
+            message,
+        ))));
+    }
+    remove_rollback_staging(&canonical_root, &staging);
+    Ok(())
+}
+
+/// Use the standard-library rollback implementation on platforms without
+/// descriptor-relative confinement.
+#[cfg(not(unix))]
+fn apply_with_rollback(
+    manager: &SkillManager,
+    operations: &[PlannedOp],
+) -> Result<(), HermesError> {
+    apply_with_std_rollback(manager, operations)
+}
+
+/// Restore every touched skill directory to its pre-approval state:
+/// directories the record created are removed, pre-existing ones are
+/// restored from their snapshots. Failures are reported in the returned
+/// note, never propagated over the approval's own failure.
+#[cfg(unix)]
+fn rollback_touched(skills_root: &Path, touched: &[TouchedSkillDir], staging: &Path) -> String {
+    let mut notes: Vec<String> = Vec::new();
+    for (index, entry) in touched.iter().enumerate() {
+        if std::fs::symlink_metadata(&entry.directory).is_ok()
+            && let Err(error) = crate::batch::remove_confined_tree(skills_root, &entry.directory)
+        {
+            notes.push(format!(
+                "could not remove '{}' for rollback: {error}",
+                entry.directory.display()
+            ));
+            continue;
+        }
+        if entry.existed {
+            // A delete may have tidied the emptied category away; recreate
+            // the parent so the snapshot has somewhere to restore into.
+            if let Some(parent) = entry.directory.parent()
+                && std::fs::symlink_metadata(parent).is_err()
+            {
+                let _ = hermes_core::ensure_private_dir(parent);
+            }
+            let snapshot = staging.join(format!("snapshot-{index}"));
+            if let Err(error) = crate::batch::copy_tree(skills_root, &snapshot, &entry.directory) {
+                notes.push(format!(
+                    "could not restore '{}': {error}",
+                    entry.directory.display()
+                ));
+            }
+        }
+    }
+    if notes.is_empty() {
+        "every touched skill directory was restored".to_owned()
+    } else {
+        notes.join("; ")
+    }
+}
+
+/// Resolve a reference to a writable user skill, refusing read-only sources
+/// exactly as the manager's mutators do.
+fn resolved_user_record(manager: &SkillManager, name: &str) -> Result<SkillRecord, String> {
+    let record = resolved_record(manager, name).map_err(|error| error.to_string())?;
+    if record.source != SkillSource::UserHome {
+        return Err(format!(
+            "skill '{}' is read-only (source: {:?}); only user skills can be modified",
+            record.name, record.source
+        ));
+    }
+    Ok(record)
+}
+
+/// The directory a resolved skill lives in, as the mutation target for
+/// snapshot and rollback bookkeeping.
+fn planned_directory(record: &SkillRecord) -> Result<PathBuf, String> {
+    skill_directory(record).ok_or_else(|| format!("skill '{}' has no skill directory", record.name))
+}
+
+/// Validate a complete `SKILL.md` replacement the way `SkillManager::rewrite`
+/// refuses it: the document must parse, pass ingestion validation, and keep
+/// the skill's name and category stable.
+fn validate_rewrite(record: &SkillRecord, content: &str) -> Result<(), String> {
+    frontmatter::validate_ingested_document(content).map_err(|error| error.to_string())?;
+    let parsed = frontmatter::parse_skill_markdown(content).map_err(|error| error.to_string())?;
+    frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)
+        .map_err(|error| error.to_string())?;
+    if parsed.frontmatter.name != record.name {
+        return Err(format!(
+            "rewrite must not rename skill '{}' to '{}'",
+            record.name, parsed.frontmatter.name
+        ));
+    }
+    let new_category = category_dir_name(&parsed.frontmatter).map_err(|error| error.to_string())?;
+    let old_category = record.category.as_deref().unwrap_or(DEFAULT_CATEGORY_DIR);
+    if new_category != old_category {
+        return Err(format!(
+            "rewrite must not change category of skill '{}' from '{old_category}' to \
+             '{new_category}'",
+            record.name
+        ));
+    }
+    Ok(())
+}
+
+fn required_content(payload: &PendingSkillOp) -> Result<&str, HermesError> {
+    payload
+        .content
+        .as_deref()
+        .filter(|content| !content.is_empty())
+        .ok_or_else(|| HermesError::Validation("content is required for this operation".to_owned()))
+}
+
+fn required_file_path(payload: &PendingSkillOp) -> Result<&str, HermesError> {
+    payload
+        .file_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            HermesError::Validation("file_path is required for this operation".to_owned())
+        })
+}
+
+fn resolved_record(manager: &SkillManager, name: &str) -> Result<SkillRecord, HermesError> {
+    find_skill(manager, name).ok_or_else(|| {
+        HermesError::from(SkillError::NotFound(format!(
+            "skill '{name}' not found in the writable user skills root"
+        )))
+    })
+}
+
+#[cfg(unix)]
+fn run_batch(manager: &SkillManager, operations: &[SkillBatchOp]) -> Result<(), HermesError> {
+    let outcome = manager.apply_batch(operations);
+    if outcome.success {
+        Ok(())
+    } else {
+        Err(HermesError::Validation(
+            outcome
+                .error
+                .unwrap_or_else(|| "skill batch failed".to_owned()),
+        ))
+    }
+}
+
+/// Split an optional `category/name` qualification.
+fn split_qualified(name: &str) -> (Option<&str>, &str) {
+    match name.split_once('/') {
+        Some((category, leaf)) if !category.is_empty() && !leaf.is_empty() => {
+            (Some(category), leaf)
+        }
+        _ => (None, name),
+    }
+}
+
+/// Clamp a rendered preview to the preview-length bound, marking truncation.
+fn bound_preview_text(text: String) -> String {
+    if text.chars().count() <= MAX_PENDING_PREVIEW_CHARS {
+        return text;
+    }
+    let mut bounded: String = text.chars().take(MAX_PENDING_PREVIEW_CHARS).collect();
+    bounded.push_str("\n(preview truncated at the length bound)");
+    bounded
+}
+
+/// Split text into lines, keeping each line's terminator.
+fn split_lines_keepends(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        if ch == '\n' {
+            lines.push(&text[start..=index]);
+            start = index + 1;
+        }
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+fn common_prefix_len(old: &[&str], new: &[&str]) -> usize {
+    old.iter()
+        .zip(new.iter())
+        .take_while(|(old_line, new_line)| old_line == new_line)
+        .count()
+}
+
+fn common_suffix_len(old: &[&str], new: &[&str], prefix: usize) -> usize {
+    let max = old.len().min(new.len()).saturating_sub(prefix);
+    old.iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(max)
+        .take_while(|(old_line, new_line)| old_line == new_line)
+        .count()
+}
+
+/// Format one `@@ -start,count +start,count @@` range the way unified diffs
+/// do: a count of one is omitted, and an empty range addresses the line
+/// before it.
+fn format_range(start: usize, stop: usize) -> String {
+    let beginning = start + 1;
+    let length = stop - start;
+    if length == 1 {
+        return beginning.to_string();
+    }
+    if length == 0 {
+        return format!("{},0", beginning.saturating_sub(1));
+    }
+    format!("{beginning},{length}")
+}
+
+/// Render a difflib-style unified diff between two documents, labeled
+/// relatively to the skill directory, or "(no textual change)" when they are
+/// byte-identical.
+fn unified_diff(old: &str, new: &str, label: &str) -> String {
+    let old_lines = split_lines_keepends(old);
+    let new_lines = split_lines_keepends(new);
+    let prefix = common_prefix_len(&old_lines, &new_lines);
+    let suffix = common_suffix_len(&old_lines, &new_lines, prefix);
+    let removed_end = old_lines.len() - suffix;
+    let added_end = new_lines.len() - suffix;
+    let removed = &old_lines[prefix..removed_end];
+    let added = &new_lines[prefix..added_end];
+    if removed.is_empty() && added.is_empty() {
+        return "(no textual change)".to_owned();
+    }
+    let context_before = prefix.min(DIFF_CONTEXT_LINES);
+    let context_after = suffix.min(DIFF_CONTEXT_LINES);
+    let old_start = prefix - context_before;
+    let new_start = prefix - context_before;
+    let mut body = String::new();
+    for line in &old_lines[old_start..prefix] {
+        body.push(' ');
+        body.push_str(line);
+    }
+    for line in removed {
+        body.push('-');
+        body.push_str(line);
+    }
+    for line in added {
+        body.push('+');
+        body.push_str(line);
+    }
+    for line in &new_lines[added_end..added_end + context_after] {
+        body.push(' ');
+        body.push_str(line);
+    }
+    format!(
+        "--- a/{label}\n+++ b/{label}\n@@ -{} +{} @@\n{body}",
+        format_range(old_start, removed_end + context_after),
+        format_range(new_start, added_end + context_after)
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use hermes_core::HermesHome;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const TOP_LEVEL_BEFORE: &str =
+        "---\nname: top-level\ndescription: Top-level fixture.\n---\n# Top level\noriginal body\n";
+    const TOP_LEVEL_AFTER: &str =
+        "---\nname: top-level\ndescription: Top-level fixture.\n---\n# Top level\nrewritten body\n";
+    const CATEGORIZED_BEFORE: &str = "---\nname: categorized\ndescription: Categorized fixture.\ncategory: work\n---\n# Categorized\noriginal body\n";
+    const CATEGORIZED_AFTER: &str = "---\nname: categorized\ndescription: Categorized fixture.\ncategory: work\n---\n# Categorized\nrewritten body\n";
+
+    fn write_skill(directory: &Path, document: &str) -> std::io::Result<()> {
+        fs::create_dir_all(directory)?;
+        fs::write(directory.join(SKILL_LABEL), document)
+    }
+
+    fn directory_files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.insert(path.clone(), fs::read(&path)?);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn fresh_frontmatter() -> crate::frontmatter::SkillFrontmatter {
+        crate::frontmatter::SkillFrontmatter {
+            name: "fresh".to_owned(),
+            description: "Fresh fixture.".to_owned(),
+            category: Some("custom".to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn std_rollback_restores_top_level_and_categorized_skills() -> TestResult {
+        let home = tempdir()?;
+        let hermes = HermesHome::new(home.path(), "default")?;
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        let top_level_dir = skills_root.join("top-level");
+        let categorized_dir = skills_root.join("work").join("categorized");
+        let created_dir = skills_root.join("custom").join("fresh");
+
+        write_skill(&top_level_dir, TOP_LEVEL_BEFORE)?;
+        write_skill(&categorized_dir, CATEGORIZED_BEFORE)?;
+        fs::write(
+            top_level_dir.join("reference.txt"),
+            b"top-level reference\n",
+        )?;
+        fs::create_dir_all(top_level_dir.join("notes"))?;
+        fs::write(top_level_dir.join("notes/deep.txt"), b"nested note\n")?;
+        fs::write(
+            categorized_dir.join("reference.txt"),
+            b"categorized reference\n",
+        )?;
+        let top_level_before = directory_files(&top_level_dir)?;
+        let categorized_before = directory_files(&categorized_dir)?;
+
+        let operations = vec![
+            PlannedOp::Rewrite {
+                name: "top-level".to_owned(),
+                content: TOP_LEVEL_AFTER.to_owned(),
+                directory: top_level_dir.clone(),
+            },
+            PlannedOp::Rewrite {
+                name: "categorized".to_owned(),
+                content: CATEGORIZED_AFTER.to_owned(),
+                directory: categorized_dir.clone(),
+            },
+            PlannedOp::Create {
+                frontmatter: fresh_frontmatter(),
+                body: "fresh body\n".to_owned(),
+                directory: created_dir.clone(),
+            },
+            PlannedOp::Rewrite {
+                name: "top-level".to_owned(),
+                content: "not a skill document".to_owned(),
+                directory: top_level_dir.clone(),
+            },
+        ];
+
+        let error = apply_with_std_rollback(&manager, &operations)
+            .expect_err("the final rewrite must fail and force a rollback");
+        assert!(error.to_string().contains("rolled back"), "{error}");
+        assert_eq!(directory_files(&top_level_dir)?, top_level_before);
+        assert_eq!(directory_files(&categorized_dir)?, categorized_before);
+        assert!(
+            !created_dir.exists(),
+            "newly created skill directory survived rollback"
+        );
+
+        let canonical_root = canonical_skills_root(&skills_root)?;
+        for root in [&skills_root, &canonical_root] {
+            for entry in fs::read_dir(root)? {
+                let entry = entry?;
+                assert!(
+                    !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(PENDING_ROLLBACK_STAGING_PREFIX),
+                    "rollback staging was not cleaned up: {}",
+                    entry.path().display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn std_supporting_files_confine_writes_and_tidy_empty_parents() -> TestResult {
+        let home = tempdir()?;
+        let hermes = HermesHome::new(home.path(), "default")?;
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        let directory = skills_root.join("standard-files");
+        write_skill(
+            &directory,
+            "---\nname: standard-files\ndescription: Standard files fixture.\n---\n# Standard files\n",
+        )?;
+
+        let nested_file = directory.join("references/generated/note.txt");
+        write_supporting_file_std(
+            &skills_root,
+            &directory,
+            "references/generated/note.txt",
+            "nested supporting file\n",
+        )?;
+        assert_eq!(
+            fs::read_to_string(&nested_file)?,
+            "nested supporting file\n"
+        );
+        remove_supporting_file_std(&skills_root, &directory, "references/generated/note.txt")?;
+        assert!(!nested_file.exists());
+        assert!(!directory.join("references").exists());
+        assert!(directory.is_dir());
+        assert!(directory.join(SKILL_LABEL).is_file());
+
+        for path in [
+            SKILL_LABEL,
+            "skill.md",
+            "references/SKILL.md",
+            crate::catalog::MARKER_FILE,
+            ".HERMES-CATALOG.JSON",
+            "references/.hermes-catalog.json",
+        ] {
+            assert!(
+                write_supporting_file_std(&skills_root, &directory, path, "refused").is_err(),
+                "accepted protected write path {path}"
+            );
+            assert!(
+                remove_supporting_file_std(&skills_root, &directory, path).is_err(),
+                "accepted protected removal path {path}"
+            );
+        }
+        for path in ["../outside.txt", "references/../../outside.txt"] {
+            assert!(
+                write_supporting_file_std(&skills_root, &directory, path, "refused").is_err(),
+                "accepted traversal write path {path}"
+            );
+            assert!(
+                remove_supporting_file_std(&skills_root, &directory, path).is_err(),
+                "accepted traversal removal path {path}"
+            );
+        }
+
+        let oversized = "x".repeat(MAX_PENDING_OP_BYTES + 1);
+        assert!(
+            write_supporting_file_std(&skills_root, &directory, "bounded.txt", &oversized).is_err()
+        );
+        assert!(!directory.join("bounded.txt").exists());
+        let missing = remove_supporting_file_std(&skills_root, &directory, "missing.txt")
+            .expect_err("removing an absent supporting file must fail");
+        assert!(matches!(missing, HermesError::NotFound(_)));
+
+        fs::create_dir(directory.join("directory-target"))?;
+        assert!(
+            write_supporting_file_std(&skills_root, &directory, "directory-target", "refused",)
+                .is_err()
+        );
+        assert!(remove_supporting_file_std(&skills_root, &directory, "directory-target").is_err());
+        assert!(directory.join("directory-target").is_dir());
+
+        assert_eq!(
+            fs::read_to_string(directory.join(SKILL_LABEL))?,
+            "---\nname: standard-files\ndescription: Standard files fixture.\n---\n# Standard files\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn std_supporting_files_reject_win32_aliases() -> TestResult {
+        let home = tempdir()?;
+        let hermes = HermesHome::new(home.path(), "default")?;
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        let directory = skills_root.join("aliased-files");
+        write_skill(
+            &directory,
+            "---\nname: aliased-files\ndescription: Alias fixture.\n---\n# Aliased files\n",
+        )?;
+
+        #[allow(clippy::unicode_not_nfc)]
+        let paths = [
+            "SKILL.md.",
+            "SKILL.md ",
+            "SKILL~1.md",
+            ".hermes-catalog.json.",
+            "notes:stream",
+            "S\u{212A}ILL.md",
+            "absent/SKILL.md",
+        ];
+        for path in paths {
+            assert!(
+                write_supporting_file_std(&skills_root, &directory, path, "refused").is_err(),
+                "accepted aliased write path {path}"
+            );
+            assert!(
+                remove_supporting_file_std(&skills_root, &directory, path).is_err(),
+                "accepted aliased removal path {path}"
+            );
+            assert!(!directory.join(path).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn std_supporting_files_require_directories_and_honor_catalog_policy() -> TestResult {
+        let home = tempdir()?;
+        let hermes = HermesHome::new(home.path(), "default")?;
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        fs::create_dir_all(&skills_root)?;
+        let missing = skills_root.join("missing");
+        let write_error = write_supporting_file_std(&skills_root, &missing, "note.txt", "refused")
+            .expect_err("a missing skill directory must refuse writes");
+        assert!(matches!(write_error, HermesError::NotFound(_)));
+        let remove_error = remove_supporting_file_std(&skills_root, &missing, "note.txt")
+            .expect_err("a missing skill directory must refuse removals");
+        assert!(matches!(remove_error, HermesError::NotFound(_)));
+        assert!(!missing.exists(), "an orphan skill directory was created");
+
+        let directory = skills_root.join("managed");
+        write_skill(
+            &directory,
+            "---\nname: managed\ndescription: Managed fixture.\n---\n# Managed\n",
+        )?;
+        fs::write(directory.join("note.txt"), "unchanged")?;
+        fs::write(
+            directory.join(crate::catalog::MARKER_FILE),
+            "{\"schema_version\":1,\"plugin_id\":\"fixture\",\"identifier\":\"fixture:managed\",\"source\":\"fixture\",\"local_edits\":\"refuse\"}",
+        )?;
+        let write_error =
+            write_supporting_file_std(&skills_root, &directory, "note.txt", "changed")
+                .expect_err("provider policy must refuse writes");
+        assert!(write_error.to_string().contains("refuses local writes"));
+        let remove_error = remove_supporting_file_std(&skills_root, &directory, "note.txt")
+            .expect_err("provider policy must refuse removals");
+        assert!(remove_error.to_string().contains("refuses local writes"));
+        assert_eq!(fs::read_to_string(directory.join("note.txt"))?, "unchanged");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn std_supporting_files_refuse_symlink_targets_and_ancestors() -> TestResult {
+        let home = tempdir()?;
+        let hermes = HermesHome::new(home.path(), "default")?;
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        let directory = skills_root.join("symlink-files");
+        write_skill(
+            &directory,
+            "---\nname: symlink-files\ndescription: Symlink fixture.\n---\n# Symlink files\n",
+        )?;
+        let outside = home.path().join("outside-std-supporting-files");
+        fs::create_dir(&outside)?;
+        std::os::unix::fs::symlink(&outside, directory.join("linked"))?;
+        assert!(
+            write_supporting_file_std(&skills_root, &directory, "linked/escape.txt", "refused")
+                .is_err()
+        );
+        assert!(remove_supporting_file_std(&skills_root, &directory, "linked/escape.txt").is_err());
+        assert!(!outside.join("escape.txt").exists());
+
+        let outside_file = outside.join("existing.txt");
+        fs::write(&outside_file, "unchanged\n")?;
+        std::os::unix::fs::symlink(&outside_file, directory.join("alias.txt"))?;
+        assert!(
+            write_supporting_file_std(&skills_root, &directory, "alias.txt", "refused").is_err()
+        );
+        assert!(remove_supporting_file_std(&skills_root, &directory, "alias.txt").is_err());
+        assert_eq!(fs::read_to_string(outside_file)?, "unchanged\n");
+        Ok(())
+    }
+
+    #[test]
+    fn std_rollback_restores_write_file_when_a_later_operation_fails() -> TestResult {
+        let home = tempdir()?;
+        let hermes = HermesHome::new(home.path(), "default")?;
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        let directory = skills_root.join("top-level");
+        write_skill(&directory, TOP_LEVEL_BEFORE)?;
+        let supporting_file = directory.join("created-before-rollback.txt");
+        let operations = vec![
+            PlannedOp::WriteFile {
+                name: "top-level".to_owned(),
+                file_path: "created-before-rollback.txt".to_owned(),
+                file_content: "created before failure\n".to_owned(),
+                directory: directory.clone(),
+            },
+            PlannedOp::Delete {
+                name: "rollback-stop".to_owned(),
+                directory: directory.clone(),
+            },
+        ];
+
+        let error = apply_with_std_rollback(&manager, &operations)
+            .expect_err("the missing deletion target must force a rollback");
+        let message = error.to_string();
+        assert!(message.contains("rollback-stop"), "{message}");
+        assert!(message.contains("rolled back"), "{message}");
+        assert!(!supporting_file.exists());
+        assert_eq!(
+            fs::read_to_string(directory.join(SKILL_LABEL))?,
+            TOP_LEVEL_BEFORE
+        );
+        Ok(())
+    }
+}

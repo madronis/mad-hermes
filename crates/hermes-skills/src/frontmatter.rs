@@ -373,6 +373,44 @@ pub(crate) fn parse_frontmatter_metadata(raw: &str) -> HermesResult<ParsedSkill>
     Ok(parsed)
 }
 
+/// Extract a raw document's bounded YAML frontmatter block, rejecting anchors
+/// and aliases exactly like full skill parsing.
+pub(crate) fn frontmatter_yaml(raw: &str) -> Result<String, SkillError> {
+    let (yaml, _) = split_frontmatter(raw)?;
+    reject_yaml_aliases(&yaml)?;
+    Ok(yaml)
+}
+
+/// Environment-gate tags declared in a document's `environments:` field.
+///
+/// The gate is an offer-time filter outside the validated skill schema, so
+/// extraction is lenient: a missing field, a non-string scalar, or a malformed
+/// block yields no tags. Each tag is normalized (lowercased, trimmed) and
+/// empty tags are dropped, mirroring the environment filter that only offers
+/// a skill while one of its declared tags is active.
+#[must_use]
+pub fn parse_environments(raw: &str) -> Vec<String> {
+    let tags = || -> Option<Vec<String>> {
+        let yaml = frontmatter_yaml(raw).ok()?;
+        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).ok()?;
+        let entries = value.get("environments")?;
+        let items: Vec<&serde_yaml_ng::Value> = match entries {
+            serde_yaml_ng::Value::Sequence(sequence) => sequence.iter().collect(),
+            scalar @ serde_yaml_ng::Value::String(_) => vec![scalar],
+            _ => return None,
+        };
+        Some(
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|tag| tag.trim().to_lowercase())
+                .filter(|tag| !tag.is_empty())
+                .collect(),
+        )
+    };
+    tags().unwrap_or_default()
+}
+
 /// Render frontmatter and body back into a canonical `SKILL.md` document.
 ///
 /// The output is byte-deterministic for identical inputs and round-trips

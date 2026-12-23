@@ -1325,7 +1325,152 @@ impl SkillManager {
                 )));
             }
         }
-        policy.remove_dir_recursive(skill_dir)
+        // An interrupted removal is reported as such: some of the skill's
+        // files may already be gone, so a blind retry could hide the damage.
+        if let Err(error) = policy.remove_dir_recursive(skill_dir) {
+            return Err(HermesError::from(SkillError::Io(std::io::Error::other(
+                format!(
+                    "Delete of '{}' did not finish ({error}). Some of its files may already be \
+                     gone; inspect {} before retrying.",
+                    record.name,
+                    skill_dir.display()
+                ),
+            ))));
+        }
+        // Tidy-up after a removal that already happened: an empty category
+        // directory is cleaned up, but never the skills root itself.
+        if let Some(category_dir) = skill_dir.parent() {
+            rmdir_if_empty(category_dir, &home_root);
+        }
+        Ok(())
+    }
+
+    /// Replace a user skill's `SKILL.md` with a complete document atomically.
+    ///
+    /// The replacement must parse as a valid skill document, keep the skill's
+    /// name and category stable, and pass ingestion validation; the write is
+    /// atomic (temp file + rename), so a crash never leaves a torn document.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] on validation failure, not-found, or refusal.
+    pub fn rewrite(&self, name: &str, content: &str) -> HermesResult<SkillRecord> {
+        let _write_guard = self.write_lock();
+        let record = self.require_user_skill(name)?;
+        crate::catalog::refuse(
+            &self.home_skills_dir,
+            std::slice::from_ref(&record.path),
+            Some(record.name.as_str()),
+        )?;
+        frontmatter::validate_ingested_document(content)?;
+        let parsed = frontmatter::parse_skill_markdown(content)?;
+        frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
+        if parsed.frontmatter.name != record.name {
+            return Err(HermesError::Validation(format!(
+                "rewrite must not rename skill '{}' to '{}'",
+                record.name, parsed.frontmatter.name
+            )));
+        }
+        let new_category = category_dir_name(&parsed.frontmatter)?;
+        let old_category = record.category.as_deref().unwrap_or(DEFAULT_CATEGORY_DIR);
+        if new_category != old_category {
+            return Err(HermesError::Validation(format!(
+                "rewrite must not change category of skill '{}' from '{old_category}' to '{new_category}'",
+                record.name
+            )));
+        }
+        let policy = PathPolicy::new(effective_root(&self.home_skills_dir))?;
+        let mut rewritten = None;
+        policy.update_file_atomic_bounded(
+            &record.path,
+            FILE_CACHE_MAX_DOCUMENT_BYTES,
+            |_, _| {
+                rewritten = Some(record_from_parsed(
+                    SkillSource::UserHome,
+                    record.path.clone(),
+                    &parsed,
+                ));
+                Ok(content.as_bytes().to_vec())
+            },
+        )?;
+        let rewritten = rewritten.ok_or_else(|| {
+            HermesError::Validation("skill rewrite completed without a parsed record".to_owned())
+        })?;
+        tracing::info!(skill = %name, "rewrote user skill");
+        Ok(rewritten)
+    }
+
+    /// Read one supporting file (or `SKILL.md`) inside a discovered skill's
+    /// directory, bounded and confined to the root the skill was found in.
+    ///
+    /// `relative` must be a plain relative path inside the skill directory;
+    /// absolute paths and traversal are refused. Returns `None` when the file
+    /// does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] when the read is refused or fails.
+    pub fn read_skill_file(
+        &self,
+        record: &SkillRecord,
+        relative: &str,
+    ) -> HermesResult<Option<String>> {
+        let path = Path::new(relative);
+        if path.is_absolute() {
+            return Err(HermesError::from(SkillError::Security(format!(
+                "refusing absolute skill file path: {relative}"
+            ))));
+        }
+        for component in path.components() {
+            if !matches!(component, Component::Normal(_)) {
+                return Err(HermesError::from(SkillError::Security(format!(
+                    "refusing traversal in skill file path: {relative}"
+                ))));
+            }
+        }
+        if path.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        let Some(dir) = record.path.parent() else {
+            return Ok(None);
+        };
+        let Some(root) = self.root_containing(&record.path) else {
+            return Ok(None);
+        };
+        let policy = PathPolicy::new(&root)?;
+        let target = dir.join(path);
+        let file = match policy.open_read(&target) {
+            Ok(file) => file,
+            Err(HermesError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let bytes = read_bounded_file(&file, &target, FILE_CACHE_MAX_DOCUMENT_BYTES)?;
+        String::from_utf8(bytes).map(Some).map_err(|_| {
+            HermesError::Validation(format!(
+                "skill file '{}' is not valid UTF-8",
+                target.display()
+            ))
+        })
+    }
+
+    /// Environment-gate tags declared by a discovered skill's document,
+    /// together with the SHA-256 digest of the exact bytes the tags were
+    /// extracted from.
+    ///
+    /// The tags are an offer-time concern outside the validated skill schema,
+    /// so they are extracted leniently; a malformed block yields no tags. The
+    /// digest lets callers notice when the file changed since discovery and
+    /// serve the tags without trusting them as a memo for the stale key.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] when the confined read fails.
+    pub fn skill_environments(&self, record: &SkillRecord) -> HermesResult<(Vec<String>, String)> {
+        let (raw, _) = self.read_raw_with_signature(record)?;
+        let digest = hermes_security::Redactor::sha256_hex(raw.as_bytes());
+        Ok((frontmatter::parse_environments(&raw), digest))
     }
 }
 
@@ -1343,6 +1488,98 @@ fn insert_discovered_record(best: &mut BTreeMap<String, SkillRecord>, record: Sk
     };
     if replace {
         best.insert(record.name.clone(), record);
+    }
+}
+
+/// Outcome of the empty-category tidy-up that follows a skill removal.
+///
+/// The variants distinguish an interrupted skill deletion from a failed
+/// (and suppressed) empty-category cleanup: only the former is ever an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CategoryTidy {
+    /// Not a cleanup candidate: missing, or the skills root itself.
+    NotCandidate,
+    /// The directory still holds entries, so removal is never attempted.
+    SkippedNonEmpty,
+    /// The empty directory was removed.
+    Removed,
+    /// Tidy-up failed after the removal already happened; suppressed.
+    Failed,
+}
+
+/// Remove `parent` when it is an empty category directory strictly below
+/// `stop` (never the skills root itself).
+///
+/// This is tidy-up after a removal that already happened: the directory is
+/// proven empty before a removal is attempted, and any failure is suppressed
+/// so a completed removal is never reported as failed. Only a real directory
+/// strictly below `stop` is ever a candidate: a path outside `stop` or a
+/// symlink (whose `read_dir` would follow the link and whose removal could
+/// act outside the skills root) is refused without touching the entry.
+fn rmdir_if_empty(parent: &Path, stop: &Path) -> CategoryTidy {
+    if parent == stop || !parent.starts_with(stop) {
+        return CategoryTidy::NotCandidate;
+    }
+    let meta = match std::fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CategoryTidy::NotCandidate;
+        }
+        Err(err) => {
+            tracing::debug!(
+                path = %parent.display(),
+                error = %err,
+                "empty category cleanup after skill removal failed"
+            );
+            return CategoryTidy::Failed;
+        }
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return CategoryTidy::NotCandidate;
+    }
+    if !file_type.is_dir() {
+        tracing::debug!(
+            path = %parent.display(),
+            "empty category cleanup after skill removal failed: not a directory"
+        );
+        return CategoryTidy::Failed;
+    }
+    let mut entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CategoryTidy::NotCandidate;
+        }
+        Err(err) => {
+            tracing::debug!(
+                path = %parent.display(),
+                error = %err,
+                "empty category cleanup after skill removal failed"
+            );
+            return CategoryTidy::Failed;
+        }
+    };
+    match entries.next().transpose() {
+        Ok(Some(_)) => CategoryTidy::SkippedNonEmpty,
+        Ok(None) => match std::fs::remove_dir(parent) {
+            Ok(()) => CategoryTidy::Removed,
+            Err(err) => {
+                tracing::debug!(
+                    path = %parent.display(),
+                    error = %err,
+                    "empty category cleanup after skill removal failed"
+                );
+                CategoryTidy::Failed
+            }
+        },
+        Err(err) => {
+            tracing::debug!(
+                path = %parent.display(),
+                error = %err,
+                "empty category cleanup after skill removal failed"
+            );
+            CategoryTidy::Failed
+        }
     }
 }
 
@@ -3243,5 +3480,93 @@ mod tests {
         );
         assert!(!rendered.contains('\u{009b}'));
         assert!(!rendered.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn empty_category_tidy_never_fails_a_completed_removal() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let skills_root = home.skills_dir();
+        std::fs::create_dir_all(&skills_root)
+            .unwrap_or_else(|error| panic!("skills root: {error}"));
+
+        // The skills root itself is never a cleanup candidate.
+        assert_eq!(
+            rmdir_if_empty(&skills_root, &skills_root),
+            CategoryTidy::NotCandidate
+        );
+        // A missing directory is not a candidate either.
+        assert_eq!(
+            rmdir_if_empty(&skills_root.join("ghost"), &skills_root),
+            CategoryTidy::NotCandidate
+        );
+
+        // A genuinely empty category directory is removed.
+        let empty = skills_root.join("devops");
+        std::fs::create_dir(&empty).unwrap_or_else(|error| panic!("category: {error}"));
+        assert_eq!(rmdir_if_empty(&empty, &skills_root), CategoryTidy::Removed);
+        assert!(!empty.exists());
+
+        // A nonempty category is proven nonempty first: removal is never
+        // attempted, so a sibling (or junction-like entry) always survives.
+        let occupied = skills_root.join("devops");
+        std::fs::create_dir_all(occupied.join("other"))
+            .unwrap_or_else(|error| panic!("sibling: {error}"));
+        assert_eq!(
+            rmdir_if_empty(&occupied, &skills_root),
+            CategoryTidy::SkippedNonEmpty
+        );
+        assert!(occupied.join("other").is_dir());
+
+        // A failing cleanup (here: the "category" is a regular file) is
+        // suppressed instead of propagating, and never deletes the entry.
+        let blocked = skills_root.join("blocked");
+        std::fs::write(&blocked, b"not a directory")
+            .unwrap_or_else(|error| panic!("file: {error}"));
+        assert_eq!(rmdir_if_empty(&blocked, &skills_root), CategoryTidy::Failed);
+        assert!(blocked.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rmdir_if_empty_refuses_symlinks_and_paths_outside_the_stop_root() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let skills_root = home.skills_dir();
+        std::fs::create_dir_all(&skills_root)
+            .unwrap_or_else(|error| panic!("skills root: {error}"));
+
+        // A directory outside the stop root is never a candidate, even when
+        // empty: the cleanup must never delete beyond the skills root.
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&outside).unwrap_or_else(|error| panic!("outside: {error}"));
+        assert_eq!(
+            rmdir_if_empty(&outside, &skills_root),
+            CategoryTidy::NotCandidate
+        );
+        assert!(outside.is_dir(), "nothing outside the stop root is deleted");
+
+        // A symlink is never a candidate: read_dir would follow the link and
+        // enumerate the target, and remove_dir could act on the target's
+        // tree instead of staying inside the skills root.
+        let target = skills_root.join("linked");
+        std::fs::create_dir(&target).unwrap_or_else(|error| panic!("target: {error}"));
+        let link = skills_root.join("alias");
+        std::os::unix::fs::symlink(&target, &link)
+            .unwrap_or_else(|error| panic!("symlink: {error}"));
+        assert_eq!(
+            rmdir_if_empty(&link, &skills_root),
+            CategoryTidy::NotCandidate
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap_or_else(|error| panic!("link stat: {error}"))
+                .file_type()
+                .is_symlink(),
+            "the refused symlink must remain untouched"
+        );
+        assert!(target.is_dir(), "the symlink target must never be deleted");
     }
 }

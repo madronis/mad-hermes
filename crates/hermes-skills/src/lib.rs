@@ -29,6 +29,8 @@ pub mod frontmatter;
 pub mod injection;
 pub mod ledger;
 pub mod linter;
+pub mod listing;
+pub mod pending_preview;
 pub mod registry;
 pub mod warmup;
 
@@ -43,6 +45,11 @@ pub use ledger::{
     SkillLedger,
 };
 pub use linter::{LintFinding, LintReport, LintSeverity, lint_skill_dir, lint_skill_markdown};
+pub use listing::{EnvironmentDetector, EnvironmentGates, SkillListingCache};
+pub use pending_preview::{
+    PendingAction, PendingApplyOutcome, PendingSkillOp, PendingSkillRecord, SkillGistInput,
+    SkillPendingStore, find_skill, skill_gist,
+};
 pub use registry::{SkillManager, SkillRecord, SkillSource};
 pub use warmup::{
     ActivityGate, ActivityLease, MAX_WARMUP_DEPTH, MAX_WARMUP_FILE_BYTES, MAX_WARMUP_HEADERS,

@@ -701,6 +701,11 @@ impl SkillManager {
                         target.display()
                     ))));
                 }
+                // Tidy-up after a removal that already happened: directories
+                // the removed file emptied are pruned, strictly inside the
+                // skill directory, and a failure to tidy never fails the
+                // completed removal.
+                tidy_empty_parents(&policy, skills_root, &target, &plan.directory);
                 Ok((normalized, None))
             }
         }
@@ -724,6 +729,60 @@ fn unlink_regular_at(policy: &PathPolicy, skills_root: &Path, target: &Path) -> 
         Err(error) => return Err(error),
     };
     Ok(PathPolicy::unlink_regular_in_dir(&parent_fd, name)?)
+}
+
+/// Prune directories a removed file emptied, walking up strictly inside the
+/// skill directory and stopping at the first directory that still holds entries.
+///
+/// This is tidy-up after a removal that already happened: every directory is
+/// proven empty before a removal is attempted, and any failure is logged at
+/// debug level instead of failing the completed removal.
+#[cfg(unix)]
+fn tidy_empty_parents(
+    policy: &PathPolicy,
+    skills_root: &Path,
+    removed_file: &Path,
+    skill_directory: &Path,
+) {
+    let mut candidate = removed_file.parent().map(Path::to_path_buf);
+    while let Some(directory) = candidate {
+        if directory == skill_directory || !directory.starts_with(skill_directory) {
+            break;
+        }
+        let (Some(parent), Some(name)) = (directory.parent(), directory.file_name()) else {
+            break;
+        };
+        let Some(name) = name.to_str() else {
+            break;
+        };
+        let opened = policy
+            .open_dir(policy_path(skills_root, &directory))
+            .map(|(fd, _)| fd);
+        let Ok(dir_fd) = opened else {
+            break;
+        };
+        let empty = PathPolicy::read_dir_entries_in_dir_bounded(&dir_fd, 1)
+            .is_ok_and(|(entries, truncated)| !truncated && entries.is_empty());
+        drop(dir_fd);
+        if !empty {
+            break;
+        }
+        let opened = policy
+            .open_dir(policy_path(skills_root, parent))
+            .map(|(fd, _)| fd);
+        let Ok(parent_fd) = opened else {
+            break;
+        };
+        if let Err(error) = PathPolicy::remove_empty_dir_in_dir(&parent_fd, name) {
+            tracing::debug!(
+                path = %directory.display(),
+                error = %error,
+                "skill file cleanup could not remove an emptied directory"
+            );
+            break;
+        }
+        candidate = Some(parent.to_path_buf());
+    }
 }
 
 #[cfg(unix)]
@@ -1089,7 +1148,7 @@ where
 }
 
 #[cfg(unix)]
-fn allocate_staging_dir(parent: &Path, label: &str) -> HermesResult<PathBuf> {
+pub(crate) fn allocate_staging_dir(parent: &Path, label: &str) -> HermesResult<PathBuf> {
     hermes_core::ensure_private_dir(parent)?;
     let policy = PathPolicy::new(parent)?;
     let (parent_fd, _) = policy.open_dir(Path::new("."))?;
@@ -1120,7 +1179,7 @@ struct CopyState {
 }
 
 #[cfg(unix)]
-fn copy_tree(skills_root: &Path, source: &Path, destination: &Path) -> HermesResult<()> {
+pub(crate) fn copy_tree(skills_root: &Path, source: &Path, destination: &Path) -> HermesResult<()> {
     let policy = PathPolicy::new(effective_root(skills_root))?;
     let resolved_source = policy.check_read(source).map_err(|error| {
         HermesError::from(SkillError::Security(format!(
@@ -1399,7 +1458,7 @@ fn policy_path<'a>(skills_root: &Path, path: &'a Path) -> &'a Path {
 /// `parent_root`. Snapshot staging roots are removed with this helper so every
 /// rename and removal in a batch goes through [`PathPolicy`] confinement.
 #[cfg(unix)]
-fn remove_confined_tree(parent_root: &Path, directory: &Path) -> HermesResult<()> {
+pub(crate) fn remove_confined_tree(parent_root: &Path, directory: &Path) -> HermesResult<()> {
     let policy = PathPolicy::new(effective_root(parent_root))?;
     let relative = policy_path(parent_root, directory);
     let (_, resolved) = policy.open_dir(relative).map_err(|error| {
@@ -2708,12 +2767,15 @@ mod tests {
     fn symlink_creation_stays_anchored_if_parent_path_is_swapped_to_external_symlink() {
         let root_dir = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let outside = tempdir().unwrap_or_else(|error| panic!("outside: {error}"));
-        let pinned_dir = root_dir.path().join("stage");
-        let displaced_dir = root_dir.path().join("stage-displaced");
+        let root = root_dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonicalize: {error}"));
+        let pinned_dir = root.join("stage");
+        let displaced_dir = root.join("stage-displaced");
         fs::create_dir_all(&pinned_dir).unwrap_or_else(|error| panic!("mkdir: {error}"));
 
-        let policy =
-            PathPolicy::new(root_dir.path()).unwrap_or_else(|error| panic!("policy: {error}"));
+        let policy = PathPolicy::new(&root).unwrap_or_else(|error| panic!("policy: {error}"));
         let (parent_fd, _) = policy
             .open_dir(&pinned_dir)
             .unwrap_or_else(|error| panic!("open_dir: {error}"));
@@ -2826,8 +2888,9 @@ mod tests {
     #[test]
     fn confined_cleanup_uses_the_effective_root() {
         let directory = tempdir().unwrap();
-        let actual = directory.path().join("actual-skills");
-        let alias = directory.path().join("skills-alias");
+        let base = directory.path().canonicalize().unwrap();
+        let actual = base.join("actual-skills");
+        let alias = base.join("skills-alias");
         let staging = actual.join(".install-staging-cleanup");
         fs::create_dir_all(&staging).unwrap();
         std::os::unix::fs::symlink(&actual, &alias).unwrap();
