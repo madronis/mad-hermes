@@ -586,7 +586,7 @@ fn is_unsafe_asset_name(name: &str) -> bool {
         || name.bytes().any(|byte| byte.is_ascii_control())
 }
 
-/// Parse a `SHA256SUMS` release manifest — the exact format the release
+/// Parse a `SHA256SUMS` release manifest - the exact format the release
 /// workflow publishes: one `<64-hex>  <file>` line per asset, with an
 /// optional `*` binary-mode marker before the file name (as written by
 /// `shasum`).

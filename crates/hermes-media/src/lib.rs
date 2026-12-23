@@ -3,19 +3,19 @@
 //!
 //! The crate is split into focused modules:
 //!
-//! - [`audio`] — container magic sniffing, PCM16 WAV framing, payload limits,
+//! - [`audio`] - container magic sniffing, PCM16 WAV framing, payload limits,
 //!   energy-based VAD, and normalized wake-word matching;
-//! - [`tts`] — provider trait plus hardened OpenAI, ElevenLabs, and local command
+//! - [`tts`] - provider trait plus hardened OpenAI, ElevenLabs, and local command
 //!   synthesis transports;
-//! - [`stt`] — provider trait plus multipart OpenAI Whisper and bounded local
+//! - [`stt`] - provider trait plus multipart OpenAI Whisper and bounded local
 //!   Whisper CLI transports;
-//! - [`voice`] — push-to-talk, wake-word, and continuous session state with
+//! - [`voice`] - push-to-talk, wake-word, and continuous session state with
 //!   sentence-aware streaming TTS chunking and redacted transcript export;
-//! - [`generation`] — image/video generation traits with OpenAI, FAL queue, and
+//! - [`generation`] - image/video generation traits with OpenAI, FAL queue, and
 //!   SSRF-hardened result downloads;
-//! - [`tools`] — the model-facing `speak`, `transcribe`, `image_generation`, and
+//! - [`tools`] - the model-facing `speak`, `transcribe`, `image_generation`, and
 //!   `video_generation` tools;
-//! - [`video_controls`] — fail-closed `model_options` validation for FAL video
+//! - [`video_controls`] - fail-closed `model_options` validation for FAL video
 //!   families: per-modality creative control schemas, Seedance and FLUX
 //!   operation settings, keyframe pairing, payload normalization, and the
 //!   family catalog with the single strict-settings path every video job is
@@ -421,7 +421,8 @@ mod tests {
     fn wake_word_normalizes_and_honors_cooldown() {
         let mut matcher =
             WakeWordMatcher::new("Hey, Hermes!", std::time::Duration::from_secs(1)).unwrap();
-        assert!(matcher.matches("OK — HEY   hermes, are you there?"));
+        assert!(matcher.matches("OK - HEY   hermes, are you there?"));
+        assert!(matcher.matches("OK \u{2014} HEY   hermes, are you there?"));
         assert!(!matcher.matches("hermesagent"));
         assert_eq!(matcher.phrase(), "Hey, Hermes!");
         let now = std::time::Instant::now();

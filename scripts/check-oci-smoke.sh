@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# check-oci-smoke.sh — live no-push OCI smoke gate for the hardened
+# check-oci-smoke.sh - live no-push OCI smoke gate for the hardened
 # container image.
 #
 # Verified invariants (fail-closed, no registry access, no push):
@@ -321,7 +321,7 @@ check_bundled_assets() {
         check_failed "bundled assets probe failed (exit $rc): $out"
     fi
     # Strict ordered contract: the probe must print exactly five lines
-    # — one (readable|absent) line per probed asset, in probe order,
+    # - one (readable|absent) line per probed asset, in probe order,
     # each naming exactly that asset's path, followed by exactly one
     # non-writability marker as the fifth and final line. Duplicated,
     # reordered, substituted, misplaced, or trailing lines all fail
@@ -1044,9 +1044,9 @@ MOCK_TIMEOUT
     # replay canned probe output, so the exact bundled-assets probe
     # script also runs for real under the host sh, with its two asset
     # roots substituted into the scratch tree. Both scenarios stay
-    # uid-independent — the probed trees are absent or owned by the
+    # uid-independent - the probed trees are absent or owned by the
     # invoking user, and the write probes target roots that do not
-    # exist so they fail with ENOENT even for root — and they pin the
+    # exist so they fail with ENOENT even for root - and they pin the
     # exact five-line emission contract the controller parser above
     # enforces. (The unreadable/unsearchable-parent fail-closed path
     # itself cannot be simulated here because a root user bypasses

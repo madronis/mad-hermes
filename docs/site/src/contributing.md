@@ -24,7 +24,7 @@ request description is expected to show.
 
 ## Commit conventions
 
-- **Conventional Commits:** `type(scope): subject` — for example
+- **Conventional Commits:** `type(scope): subject` - for example
   `fix(gateway): scope shared-chat approvals to exact chat`. Types: `feat`,
   `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `ci`, `security`.
   Imperative subject, 72 characters or fewer, no trailing period.
@@ -40,7 +40,7 @@ request description is expected to show.
   dependency change that touches them, and required by CI (Rust builds run
   `--locked` and the dashboard installs with `npm ci`).
 - Security-sensitive changes must state which `SECURITY.md` boundary they
-  touch — see [Security invariants](security.md).
+  touch - see [Security invariants](security.md).
 
 ## Reporting issues
 
@@ -72,7 +72,7 @@ request for anything security-sensitive.
 
 This repository is an unofficial Rust port that tracks an upstream
 implementation. Any change that synchronizes with upstream must keep
-`UPSTREAM.md`, `SYNC_STATE`, and `UPSTREAM_CHANGELOG.md` consistent — see
+`UPSTREAM.md`, `SYNC_STATE`, and `UPSTREAM_CHANGELOG.md` consistent - see
 [Upstream parity tracking](parity.md) for how that record is structured and
 machine-checked.
 

@@ -2281,7 +2281,7 @@ fn is_ignored_top_level_directory(relative: &Path, ignored: &HashSet<String>) ->
 ///
 /// Anything ambiguous (globs, multi-component paths, escaped or commented
 /// lines, over-budget files) is ignored here, which only makes the bounds walk
-/// visit more of the tree — never less than git stages.
+/// visit more of the tree - never less than git stages.
 fn ignored_top_level_directory_names(workspace: &Path) -> HashSet<String> {
     let Ok(raw) = fs::read(workspace.join(".gitignore")) else {
         return HashSet::new();

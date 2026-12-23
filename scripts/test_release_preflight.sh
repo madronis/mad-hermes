@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# test_release_preflight.sh — offline self-tests for the owner sign-off gate.
+# test_release_preflight.sh - offline self-tests for the owner sign-off gate.
 #
 # Proves that scripts/check-owner-actions.sh:
 #

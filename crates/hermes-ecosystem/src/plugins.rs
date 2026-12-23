@@ -124,8 +124,8 @@ impl PluginCapability {
 ///
 /// Ported from upstream `19bc33670d1` ("feat(plugins): observe model HTTP response
 /// metadata"). The hook fires on the `hermes-providers` HTTP transports when the
-/// headers of a model HTTP response arrive — before the body is parsed or streamed,
-/// covering error statuses and every retry — and is dispatched from
+/// headers of a model HTTP response arrive - before the body is parsed or streamed,
+/// covering error statuses and every retry - and is dispatched from
 /// `hermes_providers::llm_http_response` as a typed, bounded, secret-redacted event.
 /// The name must stay in sync with `hermes_providers::LLM_HTTP_RESPONSE_HOOK`; the
 /// two crates are independent, so each pins its own spelling by test.
@@ -237,8 +237,8 @@ const MAX_PLUGIN_CATALOG_NAME_BYTES: usize = 64;
 pub const PLUGIN_CATALOG_REMOVED_FILE: &str = "removed.yaml";
 
 /// Entry name reserved by [`PLUGIN_CATALOG_REMOVED_FILE`], port of upstream
-/// `c2c9b3fe00c`: an entry named `removed` has no file it could live in — its
-/// prescribed `<name>.yaml` is the removal list — so the name is reserved and cannot
+/// `c2c9b3fe00c`: an entry named `removed` has no file it could live in - its
+/// prescribed `<name>.yaml` is the removal list - so the name is reserved and cannot
 /// name an entry.
 pub const PLUGIN_CATALOG_RESERVED_ENTRY_NAME: &str = "removed";
 
@@ -282,7 +282,7 @@ pub fn validate_plugin_catalog_entry_name(name: &str) -> HermesResult<()> {
 /// Validate that a plugin catalog entry's file is named after the entry's `name`.
 ///
 /// Port of upstream `8cd3384570f` + `c2c9b3fe00c`: the file must be exactly
-/// `<name>.yaml`, and a mismatch — including one only in case or extension — fails
+/// `<name>.yaml`, and a mismatch - including one only in case or extension - fails
 /// closed with the file to rename to, because entries are looked up by `name` while
 /// they are linked, listed for delisting and reported by file. `removed.yaml` is the
 /// removal list, not an entry, so [`PLUGIN_CATALOG_RESERVED_ENTRY_NAME`] is reserved:
@@ -718,8 +718,8 @@ fn revision_is_at_pin(revision: &str, entry_pin: &str, peeled_entry_pin: Option<
 
 /// The catalog block an install made through `entry` records.
 ///
-/// `sha` is the commit that is checked out and `pin` the reviewed pin it satisfies — the
-/// annotated-tag object for a tag pin, whose commit the caller peeled into `peeled_entry_pin` —
+/// `sha` is the commit that is checked out and `pin` the reviewed pin it satisfies - the
+/// annotated-tag object for a tag pin, whose commit the caller peeled into `peeled_entry_pin` -
 /// or empty when the install was made off that pin. `None` when the entry has no name, its pin is
 /// not a canonical object ID, or the install has no canonical revision.
 #[must_use]
@@ -1077,7 +1077,7 @@ const fn is_forbidden_locale_char(ch: char) -> bool {
 }
 
 /// Sanitize one locale string value: refuse oversized values and strip forbidden
-/// characters — terminal controls and bidirectional / format spoofing characters —
+/// characters - terminal controls and bidirectional / format spoofing characters -
 /// so a hosted catalog cannot smuggle escape sequences or invisible text
 /// reordering into interface strings.
 fn sanitize_locale_text(raw: &str) -> HermesResult<String> {
@@ -1099,7 +1099,7 @@ fn sanitize_locale_text(raw: &str) -> HermesResult<String> {
 /// boundary.
 ///
 /// Port of upstream PR `#174385`: a hosted plugin's locale files are read by the plugin
-/// host inside its own confinement — never by the registering process — and only this
+/// host inside its own confinement - never by the registering process - and only this
 /// in-memory catalog crosses the boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginLocaleCatalog {
@@ -1284,7 +1284,7 @@ impl PluginLocaleRegistry {
 ///
 /// # Security
 ///
-/// A plugin host launcher confines the plugin's own process — the files it opens, the
+/// A plugin host launcher confines the plugin's own process - the files it opens, the
 /// programs it starts, and the connections it makes, as far as the sandbox runner restricts
 /// them. It does not confine the `ctx` callbacks a hosted plugin invokes: those run in the
 /// host process, outside the launcher, so a launcher does not replace reviewing a plugin
@@ -1329,7 +1329,7 @@ pub fn register_hosted_locale_catalog(
 /// Fail-closed port of upstream `#174385`: only an in-memory catalog payload is
 /// accepted; a path-based `ctx.register_locale(lang, path)` or `ctx.register_locale_dir(path)`
 /// request is rejected with the boundary's error instead of the named file ever being
-/// opened, wherever the path points — inside the plugin's own root or out of it.
+/// opened, wherever the path points - inside the plugin's own root or out of it.
 pub fn dispatch_hosted_plugin_locale_call(
     registry: &mut PluginLocaleRegistry,
     call: HostedPluginLocaleCall,
@@ -1359,8 +1359,8 @@ pub fn dispatch_hosted_plugin_locale_call(
 /// Port of upstream `79a792c41a4` ("reject retiring host registrations"): a hosted
 /// plugin's cleanup may keep using its ctx while its unload runs, but a hook, tool or
 /// event subscription it registered then would have stayed in Hermes after the plugin
-/// was gone. A retiring load's registration calls are therefore dropped — answered
-/// with `None`, never an error — while its config, secrets and services keep working
+/// was gone. A retiring load's registration calls are therefore dropped - answered
+/// with `None`, never an error - while its config, secrets and services keep working
 /// until cleanup ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostedPluginLoadPhase {
@@ -1377,7 +1377,7 @@ pub enum HostedPluginLoadPhase {
 ///
 /// Port of upstream `79a792c41a4`: the plugin host boundary gate matches a
 /// `register_` method prefix or the exact `subscribe` name, case-sensitively; anything
-/// else — `register`, `registered_hook`, `unsubscribe` — is an ordinary call.
+/// else - `register`, `registered_hook`, `unsubscribe` - is an ordinary call.
 #[must_use]
 pub fn hosted_ctx_method_is_registration(method: &str) -> bool {
     method.starts_with("register_") || method == "subscribe"
@@ -1386,8 +1386,8 @@ pub fn hosted_ctx_method_is_registration(method: &str) -> bool {
 /// Whether a hosted plugin's `ctx` call may be served for a load in `phase`.
 ///
 /// Fail-closed half of upstream `79a792c41a4`'s gate: a current load serves every
-/// call, while a retiring load may keep using its ctx — config, secrets and services
-/// keep working until cleanup ends — except that its registration calls are dropped,
+/// call, while a retiring load may keep using its ctx - config, secrets and services
+/// keep working until cleanup ends - except that its registration calls are dropped,
 /// so nothing a cleanup registers can outlive the load that is leaving.
 #[must_use]
 pub fn hosted_ctx_call_is_served(method: &str, phase: HostedPluginLoadPhase) -> bool {
@@ -1420,8 +1420,8 @@ pub fn hosted_sdk_activation_state(
 /// dereference the link and report the target (`is_dir() == true,
 /// is_symlink() == false`), so a check on the path as spelled would let a
 /// symlinked root through behind a trailing separator. The check instead splits
-/// the trusted OS prefix anchor — canonicalized once, so macOS `/var` / `/tmp`
-/// ancestors that `tempdir()` roots live behind keep working — and walks the
+/// the trusted OS prefix anchor - canonicalized once, so macOS `/var` / `/tmp`
+/// ancestors that `tempdir()` roots live behind keep working - and walks the
 /// remaining tail one component at a time, never a spelling with a trailing
 /// separator or `/.`. Any `..` component is rejected outright.
 fn reject_symlinked_plugin_root(plugin_root: &Path) -> HermesResult<()> {
@@ -1556,9 +1556,9 @@ fn flatten_locale_value(
 /// the resulting in-memory [`PluginLocaleCatalog`] crosses to the registering process.
 /// The read is strictly path-pinned inside `plugin_root`: the root's own components are
 /// checked for symlinks independent of path spelling (`reject_symlinked_plugin_root`),
-/// and the file is opened through [`PathPolicy::open_read`] — a descriptor-relative,
+/// and the file is opened through [`PathPolicy::open_read`] - a descriptor-relative,
 /// root-pinned walk that refuses every symlinked component atomically at open time, so no
-/// check-then-reopen window exists — then read bounded from the already-open descriptor,
+/// check-then-reopen window exists - then read bounded from the already-open descriptor,
 /// which is itself re-verified to be a regular file. The [`MAX_PLUGIN_LOCALE_FILE_BYTES`]
 /// bound is enforced, YAML anchors and aliases are rejected up front, the parsed
 /// `serde_yaml_ng::Value` is walked with a depth bound and an entry-count bound, and
@@ -1594,7 +1594,7 @@ pub fn load_hosted_locale_catalog(
 /// to be a regular file through its own metadata, so a path swapped for a
 /// symlink or other entry after the confined open can never redirect the read.
 /// Every error this returns is a content-level failure (size, UTF-8, YAML
-/// anchors or parse shape, entry bounds) — confinement failures happen in the
+/// anchors or parse shape, entry bounds) - confinement failures happen in the
 /// callers' pinned opens and propagate from there.
 fn parse_hosted_locale_catalog_file(
     file: File,
@@ -1663,8 +1663,8 @@ fn split_locale_file_name(name: &str) -> Option<(String, String)> {
 /// [`PathPolicy::open_dir`] with no-follow traversal, so neither an intermediate directory
 /// swap nor a child swap can escape: every child is inspected with no-follow metadata and
 /// must be a regular file, then opened with a descriptor-relative, root-pinned
-/// [`PathPolicy::open_read`]. A confinement violation — a symlinked or non-regular child,
-/// a symlinked directory, an escaping path — always fails the whole scan closed, while a
+/// [`PathPolicy::open_read`]. A confinement violation - a symlinked or non-regular child,
+/// a symlinked directory, an escaping path - always fails the whole scan closed, while a
 /// genuinely broken file (malformed YAML, oversize, over the entry bound) is skipped
 /// with a warning so it never disables the rest of the pack, matching the in-process
 /// behavior. `metadata` optionally maps each language tag to that language's
@@ -1728,7 +1728,7 @@ pub fn load_hosted_locale_dir(
         let Some((lang, surface)) = split_locale_file_name(&name) else {
             continue;
         };
-        // A locale file that is not a regular file — a symlink, a FIFO, a directory —
+        // A locale file that is not a regular file - a symlink, a FIFO, a directory -
         // is a confinement violation of the scan itself and fails closed.
         if !is_regular_file {
             return Err(HermesError::Security(format!(
@@ -1768,8 +1768,8 @@ pub fn load_hosted_locale_dir(
 /// Primary registration categories a hosted plugin can capture in its `register()`.
 ///
 /// Port of upstream `2e29320d425`: the plugin host binds no forwarding context for a
-/// hosted context engine or cron scheduler — every secondary registration they attempt
-/// is dropped as a no-op, never an error — while a memory provider forwards its
+/// hosted context engine or cron scheduler - every secondary registration they attempt
+/// is dropped as a no-op, never an error - while a memory provider forwards its
 /// registrations, and a failed one is logged instead of fatal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginRegistrationCategory {
@@ -1802,7 +1802,7 @@ pub struct HostedCategoryPluginRegistration {
 /// always completes. A hosted context engine or cron scheduler registers with no bound
 /// context, so each of its locale calls is dropped as a no-op; a memory provider's locale
 /// calls cross the boundary through [`dispatch_hosted_plugin_locale_call`], and one that
-/// fails — including a path-based call the boundary rejects — is logged and skipped: a
+/// fails - including a path-based call the boundary rejects - is logged and skipped: a
 /// secondary registration must not cost the plugin its primary one.
 pub fn register_hosted_category_plugin(
     registry: &mut PluginLocaleRegistry,
@@ -5145,8 +5145,8 @@ mod tests {
             "an entry file named after its entry must pass"
         );
 
-        // A file that differs from its entry — including only in case, extension, or by
-        // carrying a path — fails closed, and the error names the file to rename to.
+        // A file that differs from its entry - including only in case, extension, or by
+        // carrying a path - fails closed, and the error names the file to rename to.
         for file_name in [
             "hermes-loop-brake.yaml",
             "Loop-Brake.yaml",
@@ -6135,7 +6135,7 @@ mod tests {
     #[test]
     fn repeated_wakeups_do_not_reset_the_wait_budget() {
         // The delivery's 60 s wait budget runs on an injected fake clock (`t0` plus
-        // `offset_secs`), so it elapses only when this test advances the offset — never
+        // `offset_secs`), so it elapses only when this test advances the offset - never
         // through real wall-clock time. Every condvar park is bounded by the fake
         // remaining budget (30 s or 60 s of real time), far beyond this test's lifetime,
         // so the real condvar wait can only end by a nudge: abandoning can only come from
@@ -6205,7 +6205,7 @@ mod tests {
         assert!(!coordinator.wait_abandoned());
 
         // Second wakeup at the full budget: the single deadline has nothing left, so the
-        // delivery must abandon immediately — it may never really wait 60 seconds. The
+        // delivery must abandon immediately - it may never really wait 60 seconds. The
         // 10 s bound only converts a budget-resetting regression (fresh 60 s re-park, so
         // no result before then) into a test failure; the pass path needs no real time.
         offset_secs.store(60, Ordering::Release);
@@ -7367,8 +7367,8 @@ mod tests {
             path: PathBuf::from("../outside/pl.yaml"),
         };
 
-        // A hosted context engine or cron scheduler binds no context: its locale calls —
-        // even ones that would be accepted — are dropped, never forwarded, and the primary
+        // A hosted context engine or cron scheduler binds no context: its locale calls -
+        // even ones that would be accepted - are dropped, never forwarded, and the primary
         // registration still completes.
         for category in [
             PluginRegistrationCategory::ContextEngine,
@@ -7391,7 +7391,7 @@ mod tests {
         }
 
         // A memory provider forwards its locale calls: a path-based one the boundary
-        // rejects, a valid catalog, then an invalid payload — only the second is retained,
+        // rejects, a valid catalog, then an invalid payload - only the second is retained,
         // and the provider's primary registration completes through all three.
         let registration = register_hosted_category_plugin(
             &mut registry,
@@ -7455,7 +7455,7 @@ mod tests {
         // A retiring load is only running its cleanup: config, secrets and services
         // keep working until cleanup ends, but a hook, tool or event subscription it
         // registered then would stay in Hermes after the plugin was gone, so those
-        // calls are dropped — never registered, never an error.
+        // calls are dropped - never registered, never an error.
         for method in [
             "register_hook",
             "register_tool",

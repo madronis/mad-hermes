@@ -7,8 +7,8 @@ labels:
 
 ## Summary
 
-The release workflow keyless-signs three artifacts per target — the archive,
-`SHA256SUMS-<target>`, and `sbom-<target>.cdx.json` — with separate cosign
+The release workflow keyless-signs three artifacts per target - the archive,
+`SHA256SUMS-<target>`, and `sbom-<target>.cdx.json` - with separate cosign
 bundles (see the "Keyless-sign archive, SBOM, and checksums" step in
 `.github/workflows/release.yml`). The installer in `scripts/install.sh`
 downloads and verifies only the first two: its `REQUIRED_FILES` list stages

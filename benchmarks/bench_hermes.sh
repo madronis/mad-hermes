@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# bench_hermes.sh — reproducible local measurements for a hermes release binary.
+# bench_hermes.sh - reproducible local measurements for a hermes release binary.
 #
 # Measures, on the host running the script:
 #   - binary size (bytes)

@@ -12,8 +12,8 @@
 //!
 //! Scanning an unchanged clean file again on every fresh session is pure
 //! waste, so exact contents that scanned clean are remembered by SHA-256
-//! digest in a process-wide bounded LRU. Only digests are cached — never file
-//! text — and a digest is inserted only after a scan reports no findings, so
+//! digest in a process-wide bounded LRU. Only digests are cached - never file
+//! text - and a digest is inserted only after a scan reports no findings, so
 //! a suspicious file is re-scanned (and re-blocked) on every load regardless
 //! of what any other file contained. The file's warn/block policy is always
 //! reapplied on a finding, so caching never changes what a caller receives.
@@ -112,7 +112,7 @@ static CLEAN_CONTEXT_DIGESTS: LazyLock<Mutex<CleanContextCache>> = LazyLock::new
 /// cached, so the outcome is recomputed on every load:
 ///
 /// - `user_authored` (`SOUL.md` in the user's own home): a hit is warned and
-///   the file still loads — it is the same trust class as user configuration,
+///   the file still loads - it is the same trust class as user configuration,
 ///   and a user who documents an injection phrase in their security guidance
 ///   must not lose their whole persona file to a one-line log entry.
 /// - project files (`AGENTS.md`, `HERMES.md`, `.hermes/context.md` from the
@@ -170,7 +170,7 @@ fn scan_context_content_with(
             filename = %filename,
             patterns = %findings.join(", "),
             "context file matched injection pattern(s); loaded anyway because it is the user's \
-             own file — review it if you did not write that text"
+             own file - review it if you did not write that text"
         );
         return content.to_owned();
     }

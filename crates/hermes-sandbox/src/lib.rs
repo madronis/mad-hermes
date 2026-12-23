@@ -63,7 +63,7 @@ pub struct OsIsolationStatus {
 /// standard system binary directories (`/usr/bin`, `/bin`, `/usr/sbin`,
 /// `/sbin`, `/usr/local/bin`), and accepts a candidate only when every
 /// ancestor directory up to `/` and the binary itself are root-owned,
-/// non-symlinked, and not group- or world-writable — so an
+/// non-symlinked, and not group- or world-writable - so an
 /// attacker-writable entry such as `/tmp` or `$HOME/.local/bin` can never
 /// supply the sandbox wrapper. Use [`CodeExecutionKernel::os_isolation_status`]
 /// to include an explicitly configured binary in the report.
@@ -167,9 +167,9 @@ mod tests {
         std::fs::write(&binary, b"#!/bin/sh\ntrue\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // A fake executable `bwrap` planted in a writable tempdir — reached
+        // A fake executable `bwrap` planted in a writable tempdir - reached
         // through relative entries, an absolute tempdir entry, and a
-        // `$HOME`-style `.local/bin` spelling — must never be selected, and
+        // `$HOME`-style `.local/bin` spelling - must never be selected, and
         // discovery must fail closed while no trusted entry is on the list.
         let relative = relative_path_from_cwd(&bin);
         for path_value in [

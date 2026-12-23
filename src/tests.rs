@@ -125,8 +125,8 @@ mod cli_tests {
         // The profile is joined below the Hermes home root, so every value
         // that could escape it (traversal, separators, absolute spellings,
         // dash-prefixed values, control characters, dotted names) must fail
-        // closed here, together with every Windows reserved device name —
-        // case-insensitively, bare or with an extension — so a profile
+        // closed here, together with every Windows reserved device name -
+        // case-insensitively, bare or with an extension - so a profile
         // directory stays creatable on any filesystem.
         let too_long = "x".repeat(65);
         for raw in [

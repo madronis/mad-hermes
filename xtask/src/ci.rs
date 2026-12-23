@@ -1,8 +1,8 @@
 //! CI helper subcommands for the repository's GitHub workflows.
 //!
-//! The workflows run no Python: every former inline workflow script —
+//! The workflows run no Python: every former inline workflow script -
 //! workspace manifest reads, release manifest hashing, draft release
-//! verification, sync-state parsing, and docs-site validation — lives
+//! verification, sync-state parsing, and docs-site validation - lives
 //! here as a fail-closed subcommand. Inputs are validated strictly
 //! and every problem aborts the step; the draft-asset verification
 //! additionally reports a retryable status (process exit code 10)

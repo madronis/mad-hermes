@@ -363,7 +363,7 @@ pub fn content_type_charset(header: &str) -> Option<&str> {
 
 /// Charset labels [`content_type_charset`] admits, matched case-insensitively:
 /// the safe ASCII encodings a response body may actually be decoded as. Every
-/// other label — exotic, unknown, or injection-friendly (`utf-7` included) —
+/// other label - exotic, unknown, or injection-friendly (`utf-7` included) -
 /// is refused fail-closed.
 const SAFE_CHARSET_LABELS: &[&str] = &[
     "utf-8",
@@ -376,7 +376,7 @@ const SAFE_CHARSET_LABELS: &[&str] = &[
     "cp1252",
 ];
 
-/// Whether `label` is a non-empty RFC 9110 `token` — the only shape a safe
+/// Whether `label` is a non-empty RFC 9110 `token` - the only shape a safe
 /// charset label or parameter name can take.
 fn is_rfc9110_token(label: &str) -> bool {
     !label.is_empty()

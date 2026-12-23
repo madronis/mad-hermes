@@ -1825,7 +1825,7 @@ mod tests {
 
         let runner = EvalRunner::new().with_preview_max_chars(10);
         let partial = runner
-            .evaluate_output(&cases[0], "hello — 世界 without exclamation", 12)
+            .evaluate_output(&cases[0], "hello - 世界 without exclamation", 12)
             .unwrap();
         assert!(!partial.passed);
         assert!((partial.score - (1.0 / 3.0)).abs() < 1e-6);

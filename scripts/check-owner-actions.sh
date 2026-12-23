@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# check-owner-actions.sh — fail closed while a release-blocking owner action is
+# check-owner-actions.sh - fail closed while a release-blocking owner action is
 # still awaiting sign-off.
 #
 # The owner register carries one release gate table between two exact marker

@@ -5,8 +5,8 @@
 Understands the subset research reports use: ATX headings, paragraphs,
 bullet and numbered lists, thematic breaks, pipe tables, **bold**, *italic*, [text](url)
 links, ![alt](path) images, numeric citations ``[n]`` (or footnote references ``[^n]``), and the
-Sources block the grounded-citations ledger renders (``[n] URL — title``)
-or footnote definitions (``[^n]: URL — title``), with the line-counted evidence
+Sources block the grounded-citations ledger renders (``[n] URL - title``)
+or footnote definitions (``[^n]: URL - title``), with the line-counted evidence
 lines ``sources.py render --style evidence`` prints under a source kept as
 that source's supporting quotes. Stdlib only.
 """
@@ -22,7 +22,7 @@ _THEMATIC_BREAK = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 _TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 _SOURCES_HEAD = re.compile(r"^(?:#{1,6}\s+)?(sources|references)\s*:?\s*$", re.IGNORECASE)
 _SOURCE_LINE = re.compile(
-    r"^\s*(?:\[\^?(\d+)\]:?|(\d+)[.)])\s+<?(https?://[^\s>]+)>?\s*(?:[—–-]\s*(.*))?$")
+    r"^\s*(?:\[\^?(\d+)\]:?|(\d+)[.)])\s+<?(https?://[^\s>]+)>?\s*(?:[-–-]\s*(.*))?$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _INLINE = re.compile(
     r"(?P<ticks>`+)(?P<code>.+?)(?P=ticks)"
@@ -225,7 +225,7 @@ def _source_block(sid, source):
     url = source["url"]
     runs = [Run(f"[{sid}] "), Run(url, link=url)]
     if source["title"]:
-        runs.append(Run(" — "))
+        runs.append(Run(" - "))
         runs.extend(parse_inline(source["title"], citations=False))
     return Block("source", runs, source_id=sid)
 

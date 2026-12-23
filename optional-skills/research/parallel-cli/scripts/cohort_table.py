@@ -341,8 +341,8 @@ def render_markdown(rows: list[Row], summary: dict, cohort: Cohort, unmatched: l
     ]
     for row in rows:
         status = "✅ complete" if row.status == COMPLETE else f"⚠️ {row.status}"
-        cells = (row.entity.id, row.entity.name, status, row.maturity or "—", len(row.sources),
-                 ", ".join(row.missing) or "—", _note(row, cohort) or "—")
+        cells = (row.entity.id, row.entity.name, status, row.maturity or "-", len(row.sources),
+                 ", ".join(row.missing) or "-", _note(row, cohort) or "-")
         lines.append("| " + " | ".join(cell(value) for value in cells) + " |")
     if unmatched:
         lines += ["", f"Off-cohort results (not counted): {', '.join(_unmatched_labels(unmatched))}"]

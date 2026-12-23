@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# verify_sbom_guarantees.sh — fail-closed CycloneDX SBOM guarantee checker.
+# verify_sbom_guarantees.sh - fail-closed CycloneDX SBOM guarantee checker.
 #
 # Guarantees enforced on a release SBOM by `hermes-xtask verify-sbom`:
-#   1. Zero banned telemetry SDK components — checked against an exact
+#   1. Zero banned telemetry SDK components - checked against an exact
 #      package-name denylist across every purl ecosystem.
 #   2. Zero Python and zero Node.js runtime dependencies (no pypi/npm
 #      packages, no python/node runtime components).

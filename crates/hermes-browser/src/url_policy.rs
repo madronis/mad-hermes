@@ -233,7 +233,7 @@ impl UrlScrubNeedles {
 /// `needles` deduplicates the scan: a needle already collected for this
 /// message is skipped entirely, so `K` query parameters echoing the same
 /// value produce one O(message) scan and one span per separated occurrence
-/// cluster — never `K` scans and `K^2` spans. The set is capped at
+/// cluster - never `K` scans and `K^2` spans. The set is capped at
 /// [`MAX_URL_SCRUB_NEEDLES`] distinct needles; a target rejected by the cap
 /// sets [`UrlScrubNeedles::capped`] so the caller discards the whole
 /// diagnostic instead of leaking the unscanned target. All URL-form needles
@@ -370,7 +370,7 @@ fn percent_decode_query_for_scrub(value: &str) -> Option<String> {
 }
 
 /// Collect scrub spans for one query string: the `?query` form, the bare
-/// query, and every parameter value — splitting on both `&` and `;` —
+/// query, and every parameter value - splitting on both `&` and `;` -
 /// including the percent-decoded (with `+` as space) forms of the values.
 fn collect_query_scrub_spans(
     message: &str,
@@ -424,7 +424,7 @@ fn collect_valueless_query_segment(
 }
 
 /// Collect scrub spans for one non-root URL path so an echoed path segment
-/// cannot survive outside the replaced URL text — in its raw percent-encoded
+/// cannot survive outside the replaced URL text - in its raw percent-encoded
 /// form and in its percent-decoded form (`/private%20documents` scrubs both
 /// `private%20documents` and `private documents`).
 fn collect_path_scrub_spans(
@@ -664,8 +664,8 @@ fn collect_malformed_query_values_scrub_spans(
 ///
 /// Only `http`/`https`/`ws`/`wss` origins survive; every other scheme is
 /// replaced wholesale. Embedded userinfo, query parameter values, path
-/// segments, and fragments are each scrubbed individually — including their
-/// percent-decoded forms — so a credential repeated outside the exact URL
+/// segments, and fragments are each scrubbed individually - including their
+/// percent-decoded forms - so a credential repeated outside the exact URL
 /// string cannot survive either. Query-parameter names count as sensitive
 /// in raw and percent-decoded form, so `?to%6ben=` scrubs like `?token=`,
 /// queries split on both `&` and `;`, and valueless query segments are
@@ -745,7 +745,7 @@ pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
     }
     if needles.capped {
         // A scrub target was dropped after the cap was reached, so no part of
-        // the diagnostic — including untouched prose — can be proven free of
+        // the diagnostic - including untouched prose - can be proven free of
         // the unscanned query, path, fragment, or userinfo value.
         return REDACTED_URL_PLACEHOLDER.to_owned();
     }
@@ -1103,7 +1103,7 @@ impl VaultPreviewRedactor {
     /// variants and, when the scope permits it, the process-environment
     /// fallback values) are substituted through the same single-pass
     /// overlap-safe span merger as [`Self::redact_with_scope`], so partially
-    /// overlapping secrets — one value covering the tail of another — can
+    /// overlapping secrets - one value covering the tail of another - can
     /// never leak an uncovered remainder. The generic credential-shape
     /// [`Redactor`] pass runs afterwards exactly as before.
     #[must_use]
@@ -1136,15 +1136,15 @@ impl VaultPreviewRedactor {
     /// intervals, and each merged interval is replaced with one
     /// `[REDACTED]` placeholder before the generic pattern [`Redactor`]
     /// runs. Sequential per-value `replace` passes would let partially
-    /// overlapping secrets — one value covering the tail of another — leak
+    /// overlapping secrets - one value covering the tail of another - leak
     /// the uncovered remainder, which the single-pass merger makes
     /// impossible.
     ///
     /// The collected spans cover the complete secret surface of both scopes
     /// before they are collapsed into the merged lookup scope: every stored
-    /// value from either scope — including a persistent value shadowed by a
+    /// value from either scope - including a persistent value shadowed by a
     /// `<KEY>_FILE` mount, because [`SecretScope::redaction_values`] returns
-    /// both — plus their percent-encoded and base64-encoded variants. When
+    /// both - plus their percent-encoded and base64-encoded variants. When
     /// either scope permits the process-environment fallback, the current
     /// values of the well-known environment secret keys and their variants
     /// are included as well, so overlapping fallback secrets and encoded
@@ -1186,8 +1186,8 @@ impl VaultPreviewRedactor {
     /// invocation redaction surface covers, matching [`Self::redact_with_scope`]
     /// exactly.
     ///
-    /// The result contains the values of both scopes — including persistent
-    /// values shadowed by a `<KEY>_FILE` mount — with their percent-encoded and
+    /// The result contains the values of both scopes - including persistent
+    /// values shadowed by a `<KEY>_FILE` mount - with their percent-encoded and
     /// base64-encoded variants, plus the process-environment fallback values
     /// when either scope permits that fallback. Truncation uses this complete
     /// surface so a configured-only secret that is longer than the read
@@ -1474,13 +1474,13 @@ fn push_span_secret_value(values: &mut BTreeSet<String>, value: &str) {
 /// substitute across `scopes`, so the overlap-safe single-pass merger covers
 /// the exact same secret surface.
 ///
-/// Stored values — including persistent values shadowed by a `<KEY>_FILE`
-/// mount, via [`SecretScope::redaction_values`] — and their percent-encoded
+/// Stored values - including persistent values shadowed by a `<KEY>_FILE`
+/// mount, via [`SecretScope::redaction_values`] - and their percent-encoded
 /// and base64-encoded variants are always included. When any scope permits
 /// the process-environment fallback, the current values of
 /// [`PROCESS_ENV_FALLBACK_SECRET_KEYS`] (consulted through `env`) are
 /// included with their variants as well, so an invocation secret overlapping
-/// a process-env fallback secret — or overlapping encoded variants — is
+/// a process-env fallback secret - or overlapping encoded variants - is
 /// covered completely by one merged interval pass with zero leaked remainder.
 fn collect_secret_values_from_scopes<F>(scopes: &[&SecretScope], env: F) -> Vec<String>
 where
@@ -1516,13 +1516,13 @@ where
 /// placeholder per maximally covered interval.
 ///
 /// Matches are collected per value with the value's overlapping and adjacent
-/// occurrences coalesced into maximal match clusters during the scan itself —
-/// including every self-overlapping occurrence — so a value that matches at
+/// occurrences coalesced into maximal match clusters during the scan itself -
+/// including every self-overlapping occurrence - so a value that matches at
 /// nearly every byte offset contributes one bounded interval per cluster
 /// instead of one span per offset. The clusters of all values are then merged
 /// left to right, so secrets that partially overlap, or a secret overlapping
-/// its own repeated tail — where sequential per-value `replace` passes would
-/// replace one value first and leak the uncovered remainder of another — are
+/// its own repeated tail - where sequential per-value `replace` passes would
+/// replace one value first and leak the uncovered remainder of another - are
 /// covered completely with zero leaked fragments. Empty values never match
 /// anything and are skipped before scanning.
 fn redact_overlapping_secret_values(input: &str, values: &[String]) -> String {
@@ -3281,8 +3281,8 @@ mod tests {
     fn image_base64_exemption_accepts_in_spec_ancillary_chunks_and_repeated_idat() {
         use base64::Engine as _;
 
-        // Ancillary chunks at their exact specification bounds — including
-        // the maximal `PLTE` (768) and `tRNS` (256) — and repeated `IDAT`
+        // Ancillary chunks at their exact specification bounds - including
+        // the maximal `PLTE` (768) and `tRNS` (256) - and repeated `IDAT`
         // chunks still keep the image exemption for real screenshots.
         let mut valid = PNG_SIGNATURE.to_vec();
         push_png_chunk(&mut valid, *b"IHDR", &TINY_PNG_IHDR);

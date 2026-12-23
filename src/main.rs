@@ -1159,7 +1159,7 @@ fn parse_theme(raw: &str) -> Result<ThemeName, String> {
 /// could escape that root is rejected before parsing completes: NUL and
 /// other control characters, `.` and `..` (and any name starting with `.` or
 /// `-`, which clap could otherwise re-parse as a flag), and every rule the
-/// shared [`hermes_core::paths::validate_profile_name`] enforces — the
+/// shared [`hermes_core::paths::validate_profile_name`] enforces - the
 /// exact `1..=64` ASCII `[A-Za-z0-9_-]` allowlist (no dots), no trailing
 /// dots or spaces, and no Windows reserved device names in any casing. The
 /// character allowlist is never duplicated here, so the parser and every

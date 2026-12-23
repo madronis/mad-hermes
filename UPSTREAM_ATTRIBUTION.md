@@ -16,7 +16,7 @@ relying on them for downstream decisions.
 
 - **Project:** Hermes Agent
 - **Repository:** https://github.com/NousResearch/hermes-agent
-- **License:** MIT — `Copyright (c) 2025 Nous Research`
+- **License:** MIT - `Copyright (c) 2025 Nous Research`
 
 This repository shares git history with upstream. `SYNC_STATE` records the
 upstream repository and the merge-base commit this branch actually contains
@@ -107,7 +107,7 @@ port, not a translation of upstream source code:
 Upstream capabilities are ported crate by crate under this port's
 fail-closed boundaries, with the design reused rather than the upstream
 implementation. `PARITY.md` tracks the state per capability: 67 rows at the
-audited baseline — 59 verified, 2 ported, 3 diverged, 3 still to do
+audited baseline - 59 verified, 2 ported, 3 diverged, 3 still to do
 (upstream's shared test-environment pooling, the macOS workflow tooling app
 bundle, and the Electron desktop portal application).
 

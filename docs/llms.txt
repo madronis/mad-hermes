@@ -1,10 +1,10 @@
-# Hermes — an unofficial Rust port of Hermes Agent
+# Hermes - an unofficial Rust port of Hermes Agent
 
 > An unofficial, independent Rust port of Hermes Agent (not affiliated with, sponsored by,
 > or endorsed by Nous Research): a 17-crate Edition 2024 workspace whose single `hermes`
 > binary unifies an agent runtime, an Axum HTTP/WebSocket/ACP gateway serving a React 19
 > dashboard, native tools, terminal and cloud-sandbox backends, chat platform adapters,
-> a persistent cron runner, ecosystem tooling, and a Ratatui TUI — under fail-closed
+> a persistent cron runner, ecosystem tooling, and a Ratatui TUI - under fail-closed
 > approval, confinement, SSRF, and supply-chain invariants. Upstream parity is tracked
 > row by row; nothing on this port claims complete behavioral equivalence with upstream.
 
@@ -17,7 +17,7 @@
 ## Upstream parity and tracking
 
 - [PARITY.md](../PARITY.md): The upstream parity matrix: 67 subsystem rows (59 verified, 2 ported, 3 diverged, 3 todo), recorded gate evidence, the script-derived upstream inventory (990 items), and security-hardening invariants.
-- [docs/parity/README.md](parity/README.md): How parity is tracked — status vocabulary, `SYNC_STATE`, golden fixture contracts, the `verified / (total - not_applicable)` ledger formula, and the library-adapter vs binary-wired-route distinction.
+- [docs/parity/README.md](parity/README.md): How parity is tracked - status vocabulary, `SYNC_STATE`, golden fixture contracts, the `verified / (total - not_applicable)` ledger formula, and the library-adapter vs binary-wired-route distinction.
 - [UPSTREAM.md](../UPSTREAM.md): How this branch shares history with upstream, the disposition log for upstream ranges, and the byte-for-byte mirrored trees (`skills/`, `optional-skills/`, `locales/`).
 - [UPSTREAM_CHANGELOG.md](../UPSTREAM_CHANGELOG.md): Maps upstream pull requests to the commits that ported or accounted for them.
 - [SYNC_STATE](../SYNC_STATE): The tracked upstream repository and the pinned merge-base commit.
@@ -38,7 +38,7 @@
 ## Governance and planning
 
 - [docs/LAUNCH_PLAN.md](LAUNCH_PLAN.md): Prioritized launch checklist with architectural decisions and naming strategy.
-- [docs/OWNER_ACTIONS.md](OWNER_ACTIONS.md): The `TODO(owner)` register — owner-only naming, contact, and release approvals, batched A/B/C.
+- [docs/OWNER_ACTIONS.md](OWNER_ACTIONS.md): The `TODO(owner)` register - owner-only naming, contact, and release approvals, batched A/B/C.
 - [VERSIONING.md](../VERSIONING.md): Versioning policy (all packages currently `publish = false`).
 - [MAINTAINERS.md](../MAINTAINERS.md): Maintainer roles.
 - [CONTRIBUTING.md](../CONTRIBUTING.md): Prerequisites, build, verification before a pull request, commit conventions, and issue reporting.
@@ -56,7 +56,7 @@
 
 ## Code layout (17 workspace crates)
 
-- [src/](../src): The `hermes` binary — composition root wiring the CLI, native tool registry, TUI driver, gateway, ACP, and ecosystem commands.
+- [src/](../src): The `hermes` binary - composition root wiring the CLI, native tool registry, TUI driver, gateway, ACP, and ecosystem commands.
 - [crates/hermes-core](../crates/hermes-core): Multi-profile `HermesHome`, YAML config, canonical types, context assembly, i18n.
 - [crates/hermes-storage](../crates/hermes-storage): SQLite WAL sessions, transcripts, memory, FTS5, compaction, atomic backups, `PRAGMA application_id` ownership guard.
 - [crates/hermes-security](../crates/hermes-security): Approvals, `PathPolicy`, SSRF validation, HMAC pairing, redaction.

@@ -763,7 +763,7 @@ mod tests {
     }
 
     /// A 376-byte payload carrying two consecutive 188-byte MPEG-TS packets,
-    /// so the packet rhythm — not a lone sync byte — proves the container.
+    /// so the packet rhythm - not a lone sync byte - proves the container.
     fn mpeg_ts_bytes() -> Vec<u8> {
         let mut bytes = vec![0_u8; 376];
         bytes[0] = 0x47;

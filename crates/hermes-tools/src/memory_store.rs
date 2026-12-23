@@ -680,7 +680,7 @@ impl MemoryStore {
         {
             return Err(batch_failure(
                 "Refusing to apply a batch that would leave the memory store empty. Keep at least \
-                 one entry — merge overlapping entries into a shorter one instead of removing the \
+                 one entry - merge overlapping entries into a shorter one instead of removing the \
                  last one. To delete the final entry deliberately, remove it alone in a one-item \
                  batch.",
                 "would_empty",

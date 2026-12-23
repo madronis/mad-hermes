@@ -120,6 +120,18 @@ fn interrupted_deletion_reports_partial_result() -> TestResult {
     );
     // The category tidy-up never runs for an interrupted removal.
     assert!(home.path().join("skills/custom").is_dir());
+    // Unwind the deep chain iteratively before TempDir drops so platforms
+    // with small default thread stacks (such as Windows) do not recurse
+    // through 265 nested directories during test teardown.
+    let _ = fs::remove_file(chain.join("b"));
+    let mut cursor = chain.as_path();
+    while cursor.starts_with(&skill_dir) {
+        let _ = fs::remove_dir(cursor);
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
     Ok(())
 }
 

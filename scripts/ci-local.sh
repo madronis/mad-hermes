@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# ci-local.sh — one-command local reproduction of the CI gate.
+# ci-local.sh - one-command local reproduction of the CI gate.
 #
 # Runs the Rust and repository checks that the required CI workflow
 # (.github/workflows/rust-workspace.yml) enforces on Linux:
@@ -11,7 +11,7 @@
 #   3. cargo doc --workspace --no-deps --locked with warnings denied
 #   4. the xtask and workspace test suites
 #   5. supply-chain gates: cargo audit, cargo deny check, and
-#      cargo vet --locked — each runs when its tool is installed and is
+#      cargo vet --locked - each runs when its tool is installed and is
 #      skipped with a notice otherwise; skip all three with
 #      --skip-supply-chain
 #   6. the repository hygiene scripts that are executable in this checkout
@@ -72,7 +72,7 @@ skip() {
 }
 
 run_cargo_tool() {
-    # run_cargo_tool <subcommand> [args...] — runs `cargo <subcommand> <args...>`
+    # run_cargo_tool <subcommand> [args...] - runs `cargo <subcommand> <args...>`
     # when the matching cargo-<subcommand> binary is on PATH, else records the
     # check as skipped.
     local subcommand="$1"
@@ -86,7 +86,7 @@ run_cargo_tool() {
 }
 
 run_script() {
-    # run_script <script> [args...] — runs a repository script, or records it
+    # run_script <script> [args...] - runs a repository script, or records it
     # as skipped when it is not executable in this checkout.
     if [ ! -x "$1" ]; then
         skip "$* (not executable in this checkout)"
@@ -137,6 +137,7 @@ step "git diff --check"
 git diff --check
 run_script scripts/check-shell-syntax.sh
 run_script scripts/check-no-python.sh
+run_script scripts/check-no-emdash.sh
 run_script scripts/check-fixture-anonymization.sh
 run_script scripts/gen-stats.sh --check
 run_script scripts/gen-architecture.sh --check

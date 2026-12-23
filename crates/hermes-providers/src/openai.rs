@@ -88,8 +88,8 @@ impl AttemptFailure {
 ///
 /// Each attempt resolves its client and URL through
 /// [`resolve_and_pin_provider_client`] with its own active credential, so a
-/// credential that appears or rotates mid-call — an initially empty static
-/// pool reloaded after HTTP 401 — is only ever sent over a client and URL
+/// credential that appears or rotates mid-call - an initially empty static
+/// pool reloaded after HTTP 401 - is only ever sent over a client and URL
 /// that passed credential-bearing SSRF, TLS, and host-isolation checks,
 /// with resolution errors scrubbed against that credential. The resolution
 /// is cached per credential value so retries of an unchanged credential do
@@ -1680,7 +1680,7 @@ async fn finish_stream(
         // refusal signal, but text or thought flushed before that first
         // signal cannot be un-sent without buffering the entire stream.
         // Compare the accumulated refusal with both finalized carriers so the
-        // terminal completion — the replayable truth — never retains a
+        // terminal completion - the replayable truth - never retains a
         // duplicated refusal.
         if !state.refusal.trim().is_empty() {
             content = strip_refusal_copy(&content, &state.refusal);
@@ -3432,9 +3432,9 @@ mod tests {
     async fn attempts_with_a_credential_enforce_credential_bearing_resolution() {
         // Constructed without pool credentials, the provider admits a
         // plaintext non-loopback endpoint (no credentials are configured at
-        // construction time). Once an attempt carries a live credential —
+        // construction time). Once an attempt carries a live credential -
         // exactly the state a mid-call rotation into an initially empty
-        // pool produces — the per-attempt resolution must refuse to send
+        // pool produces - the per-attempt resolution must refuse to send
         // that credential over plaintext HTTP to a non-loopback endpoint.
         let provider = OpenAiCompatibleProvider::new(
             "openai-test",
@@ -3471,7 +3471,7 @@ mod tests {
             assert!(failure.status.is_none());
         }
         // A refused resolution is never cached, so each rotated credential
-        // is resolved — and refused — on its own attempt.
+        // is resolved - and refused - on its own attempt.
         assert!(resolution.is_none());
     }
 

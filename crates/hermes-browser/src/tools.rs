@@ -101,7 +101,7 @@ const INCOMPLETE_CREDENTIAL_MARKERS: &[&str] = &[
 /// complete combined secret surface of the configured and invocation scopes, so
 /// a complete secret, its percent-encoded or base64-encoded variant, or a
 /// trailing prefix of a secret still arriving from the read window is never
-/// split — even when the secret comes only from the configured scope. It is
+/// split - even when the secret comes only from the configured scope. It is
 /// then moved left again when a recognized credential/PEM header or token prefix
 /// straddles the cut, so the model never sees an incomplete structured
 /// credential to complete later.

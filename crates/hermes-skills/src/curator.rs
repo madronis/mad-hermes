@@ -1,8 +1,8 @@
 //! Autonomous learning-loop curator.
 //!
 //! Hermes nudges itself to capture reusable workflows as skills. The curator
-//! tracks how many turns passed since the last nudge and decides — from the
-//! shape of the current turn — whether a learning nudge is warranted. Nudges
+//! tracks how many turns passed since the last nudge and decides - from the
+//! shape of the current turn - whether a learning nudge is warranted. Nudges
 //! are delivered on the user/tool channel only; they never mutate the system
 //! prompt, preserving prompt-cache stability.
 

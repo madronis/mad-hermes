@@ -1,4 +1,4 @@
-Hermes — an unofficial Rust port of Hermes Agent
+Hermes - an unofficial Rust port of Hermes Agent
 Copyright (c) 2026 Madronis
 
 This product is an unofficial Rust port of Hermes Agent. It is not the
@@ -39,9 +39,9 @@ Mirrored trees
 The following trees are mirrored byte for byte from
 NousResearch/hermes-agent and are never edited here:
 
-  - skills/        — bundled skills
-  - optional-skills/ — optional skills
-  - locales/      — locale catalogs
+  - skills/        - bundled skills
+  - optional-skills/ - optional skills
+  - locales/      - locale catalogs
 
 The single file maintained by this port under those trees is
 locales/_keys.desktop.json, the locale key manifest for this port's own web
@@ -56,8 +56,8 @@ attribution for the corresponding skill content.
 Rust implementation
 ===================
 
-The Rust workspace and runtime — Cargo.toml, src/, and crates/, the
-17-crate workspace (the `hermes` binary plus 16 library crates) — is a
+The Rust workspace and runtime - Cargo.toml, src/, and crates/, the
+17-crate workspace (the `hermes` binary plus 16 library crates) - is a
 reimplementation in Rust written for this port, along with its tests and
 the golden parity fixtures under tests/parity/.
 

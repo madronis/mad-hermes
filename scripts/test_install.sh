@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# test_install.sh — offline verification suite for scripts/install.sh.
+# test_install.sh - offline verification suite for scripts/install.sh.
 #
 # Exercises every fail-closed path of the installer with no network
 # access and no cosign binary required:

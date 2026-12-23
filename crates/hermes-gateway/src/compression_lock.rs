@@ -38,7 +38,7 @@
 //!
 //! The hold itself is a state machine (the private `CompressionHold`) driven
 //! by completed lock reads, budget arrivals, park elapses, and deadline
-//! reaches — fully deterministic under a virtual [`HoldClocks`] — while
+//! reaches - fully deterministic under a virtual [`HoldClocks`] - while
 //! [`hold_for_inflight_compression`] drives it from async lock reads,
 //! budget reads, and injectable timers.
 
@@ -189,7 +189,7 @@ impl CompressionLockReader for StateStoreLockReader {
         // The lookup takes the store's connection mutex, a synchronous lock a
         // contended writer can hold indefinitely. Offloading it keeps this
         // task awaitable: every `tokio::select!` deadline arm that races a
-        // read — the turn-hold budget, the decision probe — preempts cleanly
+        // read - the turn-hold budget, the decision probe - preempts cleanly
         // instead of stalling behind the mutex.
         match tokio::task::spawn_blocking(move || store.compression_lock_holder(&session_id)).await
         {
@@ -627,8 +627,8 @@ enum HoldPhase {
 /// The hold owns the session's claimed admission slot, so no other hold
 /// writes this session's ledger entry while it runs. Drive it with the
 /// completed reads, budget arrivals, park elapses, and deadline reaches the
-/// driver observes; every decision — handoffs, credit, expiry, displacement
-/// — is made here, deterministically on the coordinator's clock.
+/// driver observes; every decision - handoffs, credit, expiry, displacement -
+/// is made here, deterministically on the coordinator's clock.
 struct CompressionHold<'a> {
     coordinator: &'a CompressionHoldCoordinator,
     session_key: String,

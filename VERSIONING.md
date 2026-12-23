@@ -71,5 +71,5 @@ A fix for a vulnerability in a released version:
 
 A CLI flag or configuration key is deprecated by documentation for one
 minor release before removal; removal is a breaking change. Gateway
-API fields are never silently repurposed — a changed meaning is a new
+API fields are never silently repurposed - a changed meaning is a new
 field with the old one deprecated.

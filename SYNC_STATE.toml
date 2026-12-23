@@ -1,4 +1,4 @@
-# Upstream sync state — single source of truth for the recorded upstream
+# Upstream sync state - single source of truth for the recorded upstream
 # snapshot this branch tracks. Consumed by the repository statistics
 # generator, which cross-checks every field against the SYNC_STATE marker
 # file and refuses to generate statistics when the two disagree.

@@ -191,8 +191,8 @@ type FinishedRecordsBySession = BTreeMap<String, Vec<FinishedRecordKey>>;
 /// Jobs whose terminal state was recorded before their child was reaped.
 ///
 /// Values carry the owning `session_id` so the running caps keep counting a
-/// process — whether `close()` removed its record or a kill/timeout never
-/// reaped it — until the deferred reaper observes the actual exit.
+/// process - whether `close()` removed its record or a kill/timeout never
+/// reaped it - until the deferred reaper observes the actual exit.
 type TerminatingMap = BTreeMap<String, String>;
 
 /// Private channel key used when a caller asks for a blank session subscription.
@@ -385,7 +385,7 @@ impl BackgroundProcessRegistry {
         let redacted_command = secrets.redact(&command);
         // The snapshot outlives this request, and later callers only have
         // their own session scope when they echo it, so the recorded working
-        // directory is stored already redacted with the request scope — the
+        // directory is stored already redacted with the request scope - the
         // one that also carries the sensitive values this request supplied
         // through `env`.
         let snapshot_cwd = redacted_snapshot_cwd(&cwd, &secrets);
@@ -2188,8 +2188,8 @@ where
 /// The snapshot outlives the spawning request: `poll`, `wait`, and job
 /// listings echo it back while holding only the caller's own session scope, so
 /// a secret that reached the path would survive there forever. Redacting with
-/// the spawning request's scope — which also carries the sensitive values the
-/// request supplied through `env` — closes that window at the source. The path
+/// the spawning request's scope - which also carries the sensitive values the
+/// request supplied through `env` - closes that window at the source. The path
 /// is kept byte-for-byte whenever redaction changes nothing, so a non-UTF-8
 /// directory is never replaced by a lossy rendering.
 fn redacted_snapshot_cwd(cwd: &Path, secrets: &RedactScopes) -> PathBuf {
@@ -2283,8 +2283,8 @@ const TRUSTED_SHELL_CANDIDATES: &[&str] = &["/bin/sh", "/usr/bin/sh"];
 ///
 /// The worker's command is passed to `sh -c`, so the shell program decides how
 /// every background job is interpreted. A bare `sh` would be resolved through
-/// the inherited `PATH` — and, on some platforms, through the spawn directory
-/// first — which lets a rogue `sh` planted on that search path run the
+/// the inherited `PATH` - and, on some platforms, through the spawn directory
+/// first - which lets a rogue `sh` planted on that search path run the
 /// caller's command instead of the platform shell. Unix therefore names the
 /// shell absolutely, preferring an installation that is a regular file owned
 /// by root and not writable by group or others, and fails closed when no
@@ -2551,8 +2551,8 @@ mod tests {
         panic!("background jobs did not finish terminating");
     }
 
-    /// Probe asserting that no spelling of the session-bus coordinates —
-    /// canonical or mixed-case — survives into a background worker, while an
+    /// Probe asserting that no spelling of the session-bus coordinates -
+    /// canonical or mixed-case - survives into a background worker, while an
     /// unrelated explicit variable still does.
     #[cfg(unix)]
     const SESSION_BUS_PROBE_COMMAND: &str = "if [ -n \"${XDG_RUNTIME_DIR:-}\" ] || [ -n \"${DBUS_SESSION_BUS_ADDRESS:-}\" ] || [ -n \"${Xdg_Runtime_Dir:-}\" ] || [ -n \"${dbus_SESSION_BUS_address:-}\" ]; then printf leak; elif [ \"${BG_KEEP:-}\" != kept-value ]; then printf missing; else printf clean; fi";
@@ -2599,7 +2599,7 @@ mod tests {
         let directory = tempdir().unwrap();
         // Stand-in for the `systemd-run` prefix: skip the `--` separator and
         // exec the relay payload with the environment this process received,
-        // bus coordinates included — exactly how `systemd-run` starts the
+        // bus coordinates included - exactly how `systemd-run` starts the
         // payload of a scope.
         let wrapper_argv: Vec<String> = [
             "/bin/sh",

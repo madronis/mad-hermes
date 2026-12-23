@@ -393,7 +393,7 @@ fn model_value(model: &ModelInfo) -> Value {
 }
 
 fn print_model_info(model: &ModelInfo, printer: &mut Printer<'_>) -> HermesResult<()> {
-    printer.line(&format!("{} — {}", model.id, model.display_name))?;
+    printer.line(&format!("{} - {}", model.id, model.display_name))?;
     printer.line(&format!("Provider: {}", model.provider))?;
     printer.line(&format!("Context window: {} tokens", model.context_window))?;
     printer.line(&format!(
@@ -632,7 +632,7 @@ fn run_migrate_xai(
         "xAI model retirement migration ({RETIREMENT_DATE})"
     ))?;
     if issues.is_empty() {
-        printer.line("No retired xAI models in config — nothing to migrate.")?;
+        printer.line("No retired xAI models in config - nothing to migrate.")?;
         return Ok(());
     }
     printer.line(&format!(
@@ -644,7 +644,7 @@ fn run_migrate_xai(
     }
     printer.line(&format!("Migration guide: {MIGRATION_GUIDE_URL}"))?;
     if !rewriting {
-        printer.line("Dry-run mode — no changes written.")?;
+        printer.line("Dry-run mode - no changes written.")?;
         printer.line(&format!(
             "Re-run with `hermes migrate xai --apply` to rewrite {} in-place \
              (backup created automatically).",
@@ -752,7 +752,7 @@ async fn run_sessions_loaded(
                 printer.value(&value)
             } else {
                 printer.line(&format!(
-                    "{} — {}",
+                    "{} - {}",
                     scrub_cli_text(id.as_str(), &environment.secrets, true),
                     scrub_cli_text(&session.title, &environment.secrets, true)
                 ))?;
@@ -1155,7 +1155,7 @@ fn run_session_fork(
         }))
     } else {
         printer.line(&format!(
-            "Forked session {} — {} ({} message(s))",
+            "Forked session {} - {} ({} message(s))",
             scrub_cli_text(forked.id.as_str(), secrets, true),
             redacted_title,
             forked.message_count
@@ -1412,7 +1412,7 @@ fn run_skills_loaded(
                 printer.value(&value)
             } else {
                 printer.line(&format!(
-                    "{} — {}",
+                    "{} - {}",
                     scrub_cli_text(&record.name, &environment.secrets, true),
                     scrub_cli_text(&record.description, &environment.secrets, true)
                 ))?;
@@ -5313,11 +5313,11 @@ fn run_theme_loaded(
                         if theme == selected { "*" } else { " " },
                         theme.as_str(),
                         match theme {
-                            ThemeName::Dark => " — Obsidian violet dark",
-                            ThemeName::Light => " — Clean light",
-                            ThemeName::HighContrastDark => " — High-contrast dark (alias hc-dark)",
+                            ThemeName::Dark => " - Obsidian violet dark",
+                            ThemeName::Light => " - Clean light",
+                            ThemeName::HighContrastDark => " - High-contrast dark (alias hc-dark)",
                             ThemeName::HighContrastLight =>
-                                " — High-contrast light (alias hc-light)",
+                                " - High-contrast light (alias hc-light)",
                         }
                     ))?;
                 }

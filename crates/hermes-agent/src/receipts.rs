@@ -214,7 +214,7 @@ impl SubagentChecksSummary {
     pub fn render_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.runs.is_empty() {
-            lines.push(format!("Checks it ran — {CHECK_RECEIPT_NOTE}"));
+            lines.push(format!("Checks it ran - {CHECK_RECEIPT_NOTE}"));
             for run in &self.runs {
                 let reason = if self.sibling_edits {
                     "other subagents worked in the same workspace"
@@ -601,7 +601,7 @@ pub fn build_receipts(rows: &[CheckTranscriptRow], since: usize) -> Option<Subag
 /// Trim the current-run table to [`MAX_CHECK_RECEIPTS`].
 ///
 /// A flood of passing checks must not push a live failure off the table, so
-/// the oldest non-failed runs are evicted first — passed, then unverified —
+/// the oldest non-failed runs are evicted first - passed, then unverified -
 /// and a current `Failed` receipt only drops when the table holds more
 /// failures than the cap. Survivors keep their arrival order.
 fn cap_current_runs(kept: &mut Vec<CheckReceipt>) {
@@ -1064,8 +1064,8 @@ impl OwnStatus {
 /// redirect that writes no file. Any other shell syntax (a pipe, `;`, a
 /// newline, `||`, a comment, a redirect, a trap, a trailing command) can put
 /// some other command's status in the exit code, so it is never read more
-/// cleverly than that. A `$` the shell may expand — a parameter, a
-/// command substitution, or the `$` heading ANSI-C and locale quoting — leaves what
+/// cleverly than that. A `$` the shell may expand - a parameter, a
+/// command substitution, or the `$` heading ANSI-C and locale quoting - leaves what
 /// actually runs to the runtime, so plain syntax rejects it too; that screen
 /// runs on the unmodified line, before any token is removed, so no rewrite
 /// can forge an escape. A non-zero exit is a failure in every shape.
@@ -1158,7 +1158,7 @@ fn is_shell_syntax_character(character: char) -> bool {
 /// workspace-rewriting one after every flag screen has looked at the word.
 /// This scan runs on the raw command line instead, with the same quote rules
 /// the tokenizer uses, and returns `true` for any `$` outside single quotes
-/// that no backslash escapes — which catches parameters (`$NAME`,
+/// that no backslash escapes - which catches parameters (`$NAME`,
 /// `${NAME:-default}`), command and arithmetic substitution (`$(…)`,
 /// `$((…))`), and the leading `$` of ANSI-C (`$'…'`) and locale (`$"…"`)
 /// quoting in one rule. A `$` inside single quotes is literal, so regex
@@ -1210,9 +1210,9 @@ fn has_shell_dollar_expansion(raw: &str) -> bool {
 /// Remove the standalone stderr-duplication token `2>&1` from `raw`.
 ///
 /// Only a token that stands alone is removed: unquoted, its `2` not
-/// backslash escaped, sitting at a token boundary — start of string or
+/// backslash escaped, sitting at a token boundary - start of string or
 /// behind unquoted unescaped whitespace, `;` or `&`, all tracked through
-/// the quote and escape state — and followed by end-of-string, ASCII
+/// the quote and escape state - and followed by end-of-string, ASCII
 /// whitespace or `;`/`&`. Every other spelling of those four characters
 /// keeps the `>` in place on purpose. `\2>&1` escapes the `2`, which
 /// leaves a plain redirect the runtime can aim at a file; `foo2>&1`
@@ -2144,8 +2144,8 @@ fn strip_command_prefix(tokens: &[String]) -> Vec<String> {
 /// the command and the rest are its arguments, once harmless prefixes (`env`,
 /// environment assignments, `command`/`time`/`noglob`, `uv run` options,
 /// launchers, package-manager `exec`) are skipped. Assignments are skipped by
-/// [`token_is_env_assignment_like`] — the one shape
-/// [`has_env_assignment_tokens`] also fails closed on — so no quoting of a
+/// [`token_is_env_assignment_like`] - the one shape
+/// [`has_env_assignment_tokens`] also fails closed on - so no quoting of a
 /// `NAME=value` can be a prefix here without tainting the run there.
 ///
 /// Returns `None` when a path-spelled executable or a `uv run` option that
@@ -2305,8 +2305,8 @@ fn has_package_script_alias(segments: &[Vec<String>]) -> bool {
 ///
 /// Read-only checks and a short allowlist of inspection commands (`git status`,
 /// `git diff`, `ls`, `cat`, `pwd`, `echo`, …) leave earlier checks describing
-/// the same tree. Custom environments — structured `env` arguments, inline
-/// assignments and `env` options alike — formatters, fixers, redirections
+/// the same tree. Custom environments - structured `env` arguments, inline
+/// assignments and `env` options alike - formatters, fixers, redirections
 /// (a standalone `2>&1` excepted), backticks, `$` expansions (a parameter
 /// value or default can turn an inspection into a rewrite, screened on the
 /// raw line before any token is removed) and unrecognized shell commands
@@ -2344,7 +2344,7 @@ fn terminal_may_edit(raw: &str, arguments: &Value) -> bool {
 /// (`JAVA_HOME`, `RUSTDOC`, `PYTEST_PLUGINS`, `LD_PRELOAD`, …) or steer a
 /// check runner into workspace-mutating branches, and no denylist of
 /// execution-capable names can be complete, so every assignment counts as
-/// an edit — including the quoted and `$`-mangled spellings
+/// an edit - including the quoted and `$`-mangled spellings
 /// [`token_is_env_assignment_like`] matches, which `env` sets once the
 /// quotes come off. An `env` invocation carrying an option is an edit for
 /// the same reason. Every `$` the shell may expand is rejected one level
@@ -2367,10 +2367,10 @@ fn terminal_segment_may_edit(tokens: &[String]) -> bool {
 /// Whether a segment invokes `env` with an option rather than only a command.
 ///
 /// Only bare `env cmd` and `env NAME=value cmd` merely run `cmd`. Every
-/// `env` option changes how the command that follows runs — clearing the
+/// `env` option changes how the command that follows runs - clearing the
 /// environment (`-i`, `--ignore-environment`), unsetting a variable (`-u`,
 /// `--unset`), changing the working directory (`-C`, `--chdir`) or
-/// reparsing one string (`-S`, `--split-string`) — so the invocation counts
+/// reparsing one string (`-S`, `--split-string`) - so the invocation counts
 /// as an edit instead of as the check it appears to wrap.
 fn env_invocation_sets_options(tokens: &[String]) -> bool {
     tokens.first().is_some_and(|token| token == "env")
@@ -3395,7 +3395,7 @@ mod tests {
         assert_eq!(summary.files_changed, vec!["a.py", "b.py"]);
         assert_eq!(summary.files_changed_total, None);
         let lines = summary.render_lines();
-        assert!(lines[0].starts_with("Checks it ran — "));
+        assert!(lines[0].starts_with("Checks it ran - "));
         assert!(lines[1].contains("[passed, STALE (files changed after it)] exit 0: `python -m pytest tests/a -q` (in /w/repo) -> 3 passed in 0.3s"), "{lines:?}");
         assert_eq!(
             lines[2],
@@ -4015,9 +4015,9 @@ mod tests {
                 "{command}"
             );
         }
-        // ...but the inline environment assignments — the unknown `FOO`
+        // ...but the inline environment assignments - the unknown `FOO`
         // included, matching the fail-closed contract of structured `env`
-        // arguments — and the recipe runner may also have written files, so
+        // arguments - and the recipe runner may also have written files, so
         // only their own run is stale. The non-assignment shapes (valued
         // flags and script aliases) merely say nothing about the tree and
         // stay current.
@@ -4042,9 +4042,9 @@ mod tests {
     #[test]
     fn inline_env_assignments_invalidate_an_earlier_passed_receipt() {
         // After a proven pass, any inline assignment can change what the
-        // next check runs — toolchain lookup (`JAVA_HOME`, `RUSTDOC`,
+        // next check runs - toolchain lookup (`JAVA_HOME`, `RUSTDOC`,
         // `MAKE`), plugin and option injection (`PYTEST_PLUGINS`), loader
-        // interposition (`LD_PRELOAD`) — and an unknown name such as `FOO`
+        // interposition (`LD_PRELOAD`) - and an unknown name such as `FOO`
         // can do the same through a runner this table has never heard of, so
         // the class is closed by treating every assignment as an edit. The
         // earlier receipt is invalidated: the table holds only the
@@ -4080,7 +4080,7 @@ mod tests {
         // swaps the toolchain behind `mvn test` as surely as `LD_PRELOAD`
         // interposes on the loader, and every new runner adds names of its
         // own. The name, its case and its spelling therefore no longer
-        // matter — each assignment shape below counts as an edit and leaves
+        // matter - each assignment shape below counts as an edit and leaves
         // no `Passed, current` receipt behind.
         for name in [
             "JAVA_HOME",
@@ -4138,7 +4138,7 @@ mod tests {
         // `$'NAME=val'` and `$"NAME=val"` keep their `$` through tokenization
         // while the quotes come off, so the assignment hides from every
         // name-shaped rule at the same time as the prefix skippers step over
-        // it — the differential that once certified
+        // it - the differential that once certified
         // `env $'RUSTDOC=/tmp/rewrite' cargo test --doc` as a pass and left
         // earlier passes current. Every quoting of an assignment now fails
         // closed: the run itself is unverified and stale, and it invalidates
@@ -4175,7 +4175,7 @@ mod tests {
     #[test]
     fn dollar_expansions_never_prove_a_pass() {
         // A `$` outside single quotes leaves the words to the runtime: the
-        // variable — or the default after `:-` — decides which flags the
+        // variable - or the default after `:-` - decides which flags the
         // runner actually sees, so exit 0 may belong to a command line no
         // rule here has looked at. No quoting that keeps the `$` live can
         // prove a pass.
@@ -4269,11 +4269,11 @@ mod tests {
     #[test]
     fn dollar_expansion_scan_follows_shell_quoting() {
         // The scan must agree with the shell about which `$` is live:
-        // unquoted and double-quoted `$` expands, whatever follows it — a
+        // unquoted and double-quoted `$` expands, whatever follows it - a
         // parameter, a substitution, arithmetic, the `$` heading ANSI-C and
-        // locale quoting — while single-quoted and backslash-escaped `$` is
-        // literal. What the shell cannot finish parsing — an unclosed
-        // quote, a trailing backslash — fails closed.
+        // locale quoting - while single-quoted and backslash-escaped `$` is
+        // literal. What the shell cannot finish parsing - an unclosed
+        // quote, a trailing backslash - fails closed.
         for (raw, expected) in [
             ("pytest $FLAGS", true),
             ("pytest ${FLAGS:---collect-only}", true),
@@ -4300,9 +4300,9 @@ mod tests {
     #[test]
     fn only_a_standalone_stderr_duplication_token_is_stripped() {
         // The duplication is forgiven only as a word of its own: unquoted,
-        // unescaped, set off before by a token boundary — start of string,
+        // unescaped, set off before by a token boundary - start of string,
         // plain whitespace or a `;`/`&` separator, never an escaped space
-        // that glues words together — and after by the end, whitespace or
+        // that glues words together - and after by the end, whitespace or
         // `;`/`&`. Every other spelling keeps its `>` so the redirect
         // screens still see it.
         for (raw, expected) in [
@@ -4335,7 +4335,7 @@ mod tests {
     #[test]
     fn an_escaped_fd_number_is_a_redirect_not_a_duplication() {
         // `\2>&1` escapes the `2`, so the `>` is a plain redirect, not fd
-        // duplication — and glued to a default-valued parameter it names a
+        // duplication - and glued to a default-valued parameter it names a
         // file from the expansion while the removed token once forged a
         // backslash escape for the `$` screen. No pass is proven, the run
         // counts as an edit, and an earlier proven pass goes stale.
@@ -4349,7 +4349,7 @@ mod tests {
         // The plain escaped spellings redirect to a file as well: they may
         // write and never prove a pass. An escaped space glues the `2` to
         // the word before it, so `foo\ 2>&1` is one word `foo\ 2` followed
-        // by a `>&` redirect to a file named `1`, not a duplication token —
+        // by a `>&` redirect to a file named `1`, not a duplication token -
         // it counts as an edit and proves no pass either.
         for command in ["pytest \\2>&1", "echo \\2>&1", "cargo test foo\\ 2>&1"] {
             assert!(terminal_may_edit(command, &json!({})), "{command}");
@@ -4395,8 +4395,8 @@ mod tests {
     fn every_assignment_quoting_the_prefix_skippers_step_over_fails_closed() {
         // `deciding_words` and `strip_command_prefix` step over any `=`-bearing
         // word that is not an option; `has_env_assignment_tokens` must flag the
-        // very same shapes — plain, quoted, ANSI-C, locale, even an empty name
-        // — or some quoting of `NAME=value` slips between the two parsers
+        // very same shapes - plain, quoted, ANSI-C, locale, even an empty name
+        // - or some quoting of `NAME=value` slips between the two parsers
         // again. One predicate after `env` and in front of the command, both
         // sides, closes the class for good.
         for assignment in [
@@ -4438,8 +4438,8 @@ mod tests {
 
     #[test]
     fn env_options_make_an_earlier_check_stale() {
-        // Every `env` option changes how the command that follows runs —
-        // clearing, unsetting, chdir, split-string — so none of these
+        // Every `env` option changes how the command that follows runs -
+        // clearing, unsetting, chdir, split-string - so none of these
         // segments is a check: the earlier passed receipt survives only as
         // stale, and no `Passed, current` receipt is left.
         for command in [

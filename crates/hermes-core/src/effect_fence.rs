@@ -562,7 +562,7 @@ pub fn uncertain_calls(history: &[RecoveryMessage]) -> Vec<UncertainEffectCall> 
 ///
 /// Scanning stops as soon as the call budget is exhausted, before another
 /// pending payload is cloned; the pending set itself is capped by the history
-/// scan bounds, so the collected set — never the whole history — bounds memory.
+/// scan bounds, so the collected set - never the whole history - bounds memory.
 fn scan_uncertain_calls(
     history: &[RecoveryMessage],
     limit: usize,

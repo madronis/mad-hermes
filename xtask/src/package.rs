@@ -4,15 +4,15 @@
 //! Unix targets, `.zip` on Windows targets), stages the CycloneDX SBOM
 //! under its target-suffixed name, and writes the
 //! `SHA256SUMS-<target>` checksum file. Release archives bundle the
-//! release documents — `LICENSE`, `NOTICE`, `README.md`, the generated
+//! release documents - `LICENSE`, `NOTICE`, `README.md`, the generated
 //! `THIRD_PARTY_LICENSES.txt` inventory, and
-//! `UPSTREAM_ATTRIBUTION.md` — next to the binary, plus the runtime
-//! assets under `share/hermes/` — the `skills/`, `optional-skills/`,
+//! `UPSTREAM_ATTRIBUTION.md` - next to the binary, plus the runtime
+//! assets under `share/hermes/` - the `skills/`, `optional-skills/`,
 //! and `locales/` trees plus the `web/dist/` dashboard bundle when it
-//! is present — so an installed binary finds its bundled skills and
+//! is present - so an installed binary finds its bundled skills and
 //! locales next to the executable. Archive members carry fixed
-//! metadata — zero mtimes, zero ownership, explicit modes, and the
-//! earliest representable DOS timestamp — so identical inputs produce
+//! metadata - zero mtimes, zero ownership, explicit modes, and the
+//! earliest representable DOS timestamp - so identical inputs produce
 //! byte-identical archives on every run. Every input fails closed: it
 //! must exist as a regular file and must not be a symlink, and asset
 //! trees must be real directories without symlinks or non-UTF-8 file
@@ -283,8 +283,8 @@ pub(crate) fn run(command: &PackageCommand) -> Result<(), String> {
     for tree in trees {
         asset_members.extend(tree.members()?);
     }
-    // Sorted asset members keep the member stream — and therefore the
-    // archive bytes — independent of the directory iteration order.
+    // Sorted asset members keep the member stream - and therefore the
+    // archive bytes - independent of the directory iteration order.
     asset_members.sort_by(|left, right| left.name.cmp(&right.name));
     let bundled_assets = asset_members.len();
     let mut members = vec![

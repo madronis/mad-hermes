@@ -8,7 +8,7 @@
 //! [`run_checked_tool_execution`] refuses any argument mutation that lands after
 //! authorization: the normalized value is authorized and fingerprinted before
 //! any execution wrapper runs, and a wrapper proposal that differs from that
-//! exact snapshot — even by a same-type value substitution — fails closed as
+//! exact snapshot - even by a same-type value substitution - fails closed as
 //! [`PostAuthorizationArgumentDrift`] / [`HermesError::Security`].
 //! Coercion is conservative: originals are kept whenever a repair is not
 //! unambiguous. Authorization fingerprints come from a bounded iterative
@@ -1227,8 +1227,8 @@ impl ClosedSchemaWalk<'_> {
 ///
 /// A closed schema is a promise about what the handler accepts, so an undeclared
 /// name is refused before the call runs instead of being silently stripped. The
-/// refusal names the unknown keys and the valid parameters, and — only when the
-/// tool declares strict arguments — carries the
+/// refusal names the unknown keys and the valid parameters, and - only when the
+/// tool declares strict arguments - carries the
 /// [`INVALID_ARGUMENTS_ERROR_TYPE`] classification. Schemas left open (missing
 /// or truthy `additionalProperties`, or a `patternProperties` root without
 /// combinators) never produce a refusal; omitted or malformed `properties` with
@@ -1239,8 +1239,8 @@ impl ClosedSchemaWalk<'_> {
 /// root or declares `type: "object"`, except `null` when the schema itself
 /// admits null. `additionalProperties: false` is enforced recursively into
 /// nested object properties, array items, and every applicable root or nested
-/// `allOf`/`anyOf`/`oneOf` branch — including schemas reached through a
-/// document-local `$ref` — so unknown keys inside nested sub-objects and
+/// `allOf`/`anyOf`/`oneOf` branch - including schemas reached through a
+/// document-local `$ref` - so unknown keys inside nested sub-objects and
 /// nested non-object values are refused instead of slipping past validation.
 /// Root `$ref`s are resolved before openness is classified; unresolvable or
 /// cyclic references and resolved boolean `false` schemas fail closed. The
@@ -2462,8 +2462,8 @@ pub fn post_authorization_argument_drift() -> ToolResult {
 /// wrapper runs.
 ///
 /// The stored canonical fingerprint is compared against the value a wrapper
-/// proposes for dispatch. A wrapper that changes any part of the value —
-/// including substituting a value of the same JSON type — is refused.
+/// proposes for dispatch. A wrapper that changes any part of the value -
+/// including substituting a value of the same JSON type - is refused.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthorizedToolArguments {
     args: Value,
@@ -2503,9 +2503,9 @@ impl AuthorizedToolArguments {
 ///
 /// The authorizer observes the same value that the snapshot holds, so a policy
 /// decision is always made on the arguments that can reach dispatch. Arguments
-/// the canonical encoder cannot bound — deeper than [`MAX_CANONICAL_DEPTH`],
+/// the canonical encoder cannot bound - deeper than [`MAX_CANONICAL_DEPTH`],
 /// visiting more than [`MAX_CANONICAL_NODES`] values, or encoding beyond
-/// [`MAX_CANONICAL_BYTES`] bytes — and arguments a closed schema rejects are
+/// [`MAX_CANONICAL_BYTES`] bytes - and arguments a closed schema rejects are
 /// refused as `invalid_arguments` before the authorizer callback runs.
 pub fn authorize_tool_arguments<Authorize>(
     args: &Value,
@@ -2570,8 +2570,8 @@ where
 /// `args` are the arguments as they reach the boundary, before any execution
 /// wrapper. The boundary normalizes them against the schema, authorizes the
 /// normalized value, snapshots it, and only then runs `transform`. The
-/// wrapper's proposal must be exactly the authorized value; any mutation —
-/// including a same-type value substitution — is refused with
+/// wrapper's proposal must be exactly the authorized value; any mutation -
+/// including a same-type value substitution - is refused with
 /// [`PostAuthorizationArgumentDrift`] and `dispatch` is not called. On success
 /// `dispatch` receives the authorized snapshot that was fingerprinted.
 #[must_use]

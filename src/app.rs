@@ -820,7 +820,7 @@ pub(crate) const WEB_DIST_MAX_SCAN_DEPTH: usize = 16;
 pub(crate) const WEB_DIST_MAX_SCAN_ENTRIES: usize = 4096;
 
 /// Validate that `path` is a real dashboard directory containing a real
-/// regular `index.html`, without symlinks or `..` components anywhere —
+/// regular `index.html`, without symlinks or `..` components anywhere -
 /// including every descendant entry below the root.
 ///
 /// The path itself must traverse only real, non-symlinked directories, with
@@ -828,8 +828,8 @@ pub(crate) const WEB_DIST_MAX_SCAN_ENTRIES: usize = 4096;
 /// those, which would let one spelling of a name resolve as another). The
 /// tree below the root is then walked recursively with
 /// [`WEB_DIST_MAX_SCAN_DEPTH`]/[`WEB_DIST_MAX_SCAN_ENTRIES`] bounds: any
-/// symlink or other non-regular entry anywhere inside the bundle — for
-/// example `assets/leak.txt` pointing at a file outside the root — fails
+/// symlink or other non-regular entry anywhere inside the bundle - for
+/// example `assets/leak.txt` pointing at a file outside the root - fails
 /// closed, and every regular file must canonicalize back inside the
 /// canonicalized bundle root.
 pub(crate) fn is_safe_web_dist_dir(path: &Path) -> bool {
@@ -944,7 +944,7 @@ fn web_dist_tree_is_safe(
 }
 
 /// Whether a path component ends in `.` or `' '`, which Win32 path
-/// normalization silently strips — letting `assets/evil.js.` and
+/// normalization silently strips - letting `assets/evil.js.` and
 /// `assets/evil.js` name the same file, or a crafted trailing-space name
 /// collide with another entry once served.
 #[cfg(unix)]

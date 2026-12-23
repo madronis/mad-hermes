@@ -1,6 +1,6 @@
 # Governance
 
-This document describes how decisions are made in this project — an
+This document describes how decisions are made in this project - an
 unofficial Rust port of Hermes Agent maintained independently of the
 upstream project. It is written to be transparent: anyone can see who
 decides what, on what evidence, and how to appeal.
@@ -59,8 +59,8 @@ is required for:
 RFC lifecycle: **proposed** (open for comment, minimum one week or until
 substantive comments resolve) → **accepted** or **declined** (maintainer
 consensus, recorded in the RFC with the rationale) → **implemented**
-(tracked to completion by normal changes). Every RFC decision — including
-rejections — stays in the repository history so the reasoning is public.
+(tracked to completion by normal changes). Every RFC decision - including
+rejections - stays in the repository history so the reasoning is public.
 
 ### 2.3 Changes to security boundaries
 
@@ -105,8 +105,8 @@ Releases follow `VERSIONING.md`:
    keyless-signs every archive, SBOM, and checksum file with Sigstore,
    and records SLSA build-provenance attestations.
 4. **Security release sign-off.** Before the GitHub Release is created, a
-   fail-closed `verify` job must pass — checksums, signatures, and
-   attestations re-verified — and the release manager confirms on the
+   fail-closed `verify` job must pass - checksums, signatures, and
+   attestations re-verified - and the release manager confirms on the
    release thread that:
    - no known unpatched vulnerability affecting the release is pending
      coordinated disclosure;

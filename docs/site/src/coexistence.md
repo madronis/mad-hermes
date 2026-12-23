@@ -15,8 +15,8 @@ The single most effective safety measure is a distinct profile root:
 export HERMES_HOME="$HOME/.hermes-rust"
 ```
 
-`HERMES_HOME` relocates the entire profile — `config.yaml`, the `.env` secret
-store, `state.db`, skills, and memory — so nothing this port writes can land
+`HERMES_HOME` relocates the entire profile - `config.yaml`, the `.env` secret
+store, `state.db`, skills, and memory - so nothing this port writes can land
 inside an upstream installation's directory. Set it in your shell profile
 before the first `hermes setup`.
 
@@ -29,8 +29,8 @@ ownership preflight before any DDL or migration**:
 
 - a database already carrying this port's `application_id` is opened
   normally;
-- a database whose header carries **another application's id** — for example
-  an upstream Python `state.db` — is refused with a fail-closed error that
+- a database whose header carries **another application's id** - for example
+  an upstream Python `state.db` - is refused with a fail-closed error that
   says so explicitly and points to the read-only import instead; the schema
   tests assert the refused file is left byte-for-byte unchanged, and it is
   never migrated in place;
@@ -57,8 +57,8 @@ hermes import --from hermes ~/path/to/upstream-home --apply
 ```
 
 The importer (`crates/hermes-ecosystem/src/importer.rs`) copies a narrow,
-source-specific view of another installation's home — instructions,
-memories, skills, and MCP configuration — and nothing else:
+source-specific view of another installation's home - instructions,
+memories, skills, and MCP configuration - and nothing else:
 
 - **Planning never mutates the filesystem.** Without `--apply` the command
   only prints the plan.
@@ -86,7 +86,7 @@ in the home directory. A rename is planned and deliberately owner-gated:
   (`TODO(owner):project-name`, `TODO(owner):repo-slug` in
   `docs/OWNER_ACTIONS.md`);
 - the binary, archives, and installer will carry the new name, with **no
-  unconditional `hermes` shim** installed — any short alias must be an
+  unconditional `hermes` shim** installed - any short alias must be an
   explicit opt-in;
 - the default profile root becomes a name-scoped directory, `HERMES_HOME`
   remains the explicit override, and migration is opt-in rather than silently

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# update-upstream-changelog.sh — regenerate UPSTREAM_CHANGELOG.md from git
+# update-upstream-changelog.sh - regenerate UPSTREAM_CHANGELOG.md from git
 # history and SYNC_STATE.
 #
 # Emits a markdown table mapping every upstream pull request referenced by

@@ -7,7 +7,7 @@ should know; the full policy, scope, and reporting process live in
 
 ## Memory safety
 
-Every one of the 17 crates — the binary included — declares
+Every one of the 17 crates - the binary included - declares
 `#![forbid(unsafe_code)]`, inherited from the workspace lint configuration in
 `Cargo.toml`. On top of that floor, CI denies all warnings from
 `clippy::pedantic` plus `unwrap_used`, `expect_used`, and `missing_docs`, so
@@ -19,8 +19,8 @@ ship.
 All workspace reads and writes go through `PathPolicy`
 (`crates/hermes-security/src/path.rs`):
 
-- it pins a canonical workspace root — on Unix, held open through a file
-  descriptor — and canonicalizes every candidate path against it;
+- it pins a canonical workspace root - on Unix, held open through a file
+  descriptor - and canonicalizes every candidate path against it;
 - symlink escapes out of the root are rejected, and the descriptor-relative
   open helpers (`open_read`, `write_atomic`, `update_file_atomic`)
   eliminate check-to-open TOCTOU races by resolving and opening through the
@@ -48,8 +48,8 @@ fetches, and platform integrations cross the same fail-closed boundary in
   attached. Platform clients (WhatsApp Cloud API, Microsoft Graph/Teams) are
   DNS-pinned and redirect-disabled the same way.
 - **Scoped exceptions.** `security.allow_private_urls` defaults to `false`
-  and stays off unless explicitly configured. A narrower, planned key —
-  `security.allowed_private_provider_hosts` — restricts any private-range
+  and stays off unless explicitly configured. A narrower, planned key -
+  `security.allowed_private_provider_hosts` - restricts any private-range
   exception to individually named provider hosts whose entries are
   normalized and validated at load.
   > **Status:** `UNVERIFIED` until that key lands in
@@ -70,7 +70,7 @@ fetches, and platform integrations cross the same fail-closed boundary in
 
 - **MCP descriptor pinning.** MCP server descriptors are pinned by SHA-256
   for the lifetime of a session (`crates/hermes-tools/src/mcp.rs`); a
-  descriptor that changes mid-session — a rug pull — is rejected instead of
+  descriptor that changes mid-session - a rug pull - is rejected instead of
   silently re-trusted.
 - **Plugins and skills.** Installed plugins are pinned in
   `plugins.lock.json` and Skills Hub packages in `skills.lock.json`, both
@@ -98,7 +98,7 @@ locally (each supply-chain gate runs when its tool is installed).
 
 ## Reporting
 
-Vulnerabilities are not reported through public issues — follow the
+Vulnerabilities are not reported through public issues - follow the
 coordinated disclosure process in `SECURITY.md` (§1) and the reporting contact
 tracked as `TODO(owner):security-contact` in `docs/OWNER_ACTIONS.md`. How to
 verify signed release artifacts is covered in

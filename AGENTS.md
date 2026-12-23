@@ -1,4 +1,4 @@
-# Hermes — Workspace Agent & Contributor Guide
+# Hermes - Workspace Agent & Contributor Guide
 
 Pure-Rust 17-crate acyclic workspace (16 library crates plus the `hermes` binary; Edition 2024, Rust `1.100+`).
 
@@ -21,3 +21,4 @@ make release    # cargo build --release --locked --bin hermes
 4. **Prompt-cache immutability & role alternation:** Index-0 system prompts are byte-stable across turns and compression; `/<skill>` injections and steering go into user messages; tool results stay paired with the tool calls that produced them.
 5. **Fail-closed security:** Never print or log secrets (`SecretScope` + `Redactor`), enforce `PathPolicy` confinement, keep SSRF protection and disabled HTTP redirects on outbound web/MCP fetches, and verify SHA-256 MCP tool pins on every call.
 6. **TUI palette fidelity:** Preserve the Dark (`#0D0A12`/`#8B5CF6`), Light (`#FAFAFB`/`#6D28D9`), High-Contrast Dark (`#000000`/`#C4B5FD`), High-Contrast Light (`#FFFFFF`/`#4C1D95`), and `NO_COLOR` palettes with `TestBackend` snapshot coverage.
+7. **ASCII hyphen only (no em-dash):** Use ASCII `-` instead of the Unicode em-dash (`U+2014`) across all prose, code, comments, tests, locales, skills, scripts, docs, and generated SVG/Markdown assets (enforced fail-closed by `scripts/check-no-emdash.sh`). Code that parses historical `U+2014` inputs must use language escapes such as `\u{2014}`.

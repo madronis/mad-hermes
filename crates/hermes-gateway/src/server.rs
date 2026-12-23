@@ -4146,7 +4146,7 @@ impl TurnControls {
     /// same active-turn lock the delivery runs under, and only once the
     /// observed generation is confirmed to still hold the session: the
     /// instruction is admitted stamped with that generation, so it can never
-    /// sit in the next-turn buffer for a turn it was not admitted for — a
+    /// sit in the next-turn buffer for a turn it was not admitted for - a
     /// replacement turn that begins later discards it in
     /// [`Self::take_steering`] instead of draining it. When the observed turn
     /// rotated or is gone, nothing is admitted at all.
@@ -4281,8 +4281,8 @@ impl TurnControls {
     ///
     /// An instruction bound to `turn_generation`'s exact generation is taken
     /// like an unbound one. An instruction bound to any other generation can
-    /// never run in this turn, so it is discarded — removed from the buffer
-    /// and settled out of the ledger — instead of being drained: a
+    /// never run in this turn, so it is discarded - removed from the buffer
+    /// and settled out of the ledger - instead of being drained: a
     /// replacement turn must never inject a steer decided against the turn it
     /// rotated away from.
     fn take_steering(&self, session_id: &SessionId, turn_generation: u64) -> Vec<TakenSteer> {
@@ -7223,8 +7223,8 @@ pub(crate) fn queue_ws_steering(
 ///
 /// Unlike [`queue_ws_steering`], the handoff is bound to `expected_generation`:
 /// when the session's running turn rotated between the caller observing it and
-/// this handoff, the text is never delivered to the replacement turn — which
-/// may belong to another caller — and nothing is admitted at all. The
+/// this handoff, the text is never delivered to the replacement turn - which
+/// may belong to another caller - and nothing is admitted at all. The
 /// admission is stamped with the observed generation, so even an instruction
 /// left buffered can only ever be drained by that exact turn: a replacement
 /// turn discards it instead.
@@ -11386,8 +11386,8 @@ async fn mattermost_webhook(
         // Unauthenticated requests are authenticated through a bounded
         // inspection of the raw body for the native Mattermost
         // outgoing-webhook `token` field. Malformed JSON, a missing token,
-        // and a wrong token all fail closed as `401 Unauthorized` — never a
-        // `400 Bad Request` — so an unauthenticated caller cannot probe
+        // and a wrong token all fail closed as `401 Unauthorized` - never a
+        // `400 Bad Request` - so an unauthenticated caller cannot probe
         // payload structure through parse diagnostics.
         match serde_json::from_slice::<Value>(&body) {
             Ok(payload)
@@ -22102,7 +22102,7 @@ mod tests {
             "shared-session",
             true,
             true,
-            "Shared chat approval — any authorized member of this chat can answer.",
+            "Shared chat approval - any authorized member of this chat can answer.",
         );
         let session_only =
             broker.register_scoped("request-session", "shared-session", false, true, "");

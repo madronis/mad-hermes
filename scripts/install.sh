@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# install.sh — fail-closed installer for madronis/mad-hermes GitHub Releases.
+# install.sh - fail-closed installer for madronis/mad-hermes GitHub Releases.
 #
 # Downloads the release archive, the staged CycloneDX SBOM,
 # SHA256SUMS-<target>, and the Sigstore .bundle signature files into a
@@ -83,7 +83,7 @@ note() {
 
 usage() {
     cat <<'USAGE'
-install.sh — fail-closed installer for madronis/mad-hermes releases.
+install.sh - fail-closed installer for madronis/mad-hermes releases.
 
 Usage:
   install.sh [--version <vX.Y.Z>] [--prerelease] [--install-dir <dir>]

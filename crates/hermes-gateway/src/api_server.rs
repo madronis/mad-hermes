@@ -15,7 +15,7 @@
 //! rotated before the handoff, the caller hears `409 busy_turn_rotated`
 //! instead of the text joining a replacement turn it does not own, and a
 //! steer or interrupt whose run is withdrawn before its side effect begins
-//! answers `409 run_cancelled` — a cancellation that wins the race never
+//! answers `409 run_cancelled` - a cancellation that wins the race never
 //! leaves the side effects behind. Any value
 //! outside the three accepted spellings is rejected with `400 invalid_if_busy`
 //! before a run is admitted, so an unknown policy can never silently fall back
@@ -737,8 +737,8 @@ impl RunRegistry {
     /// owns it.
     ///
     /// The API-owned `BusyTurn` is returned only when the active run obtained
-    /// exactly `generation`: a stale registry entry — a previous run still
-    /// finishing while the turn controls already moved on — matches no
+    /// exactly `generation`: a stale registry entry - a previous run still
+    /// finishing while the turn controls already moved on - matches no
     /// generation and returns `None`, so its owner scope can never splice
     /// onto a turn it is not running.
     #[cfg(test)]
@@ -1563,8 +1563,8 @@ async fn cancel_run(
 /// Extract the caller's owner scope from the withdraw header.
 ///
 /// The header is optional: without it a caller may withdraw only runs that
-/// carry no owner scope of their own. A present but invalid header —
-/// including one that is not valid UTF-8 — fails closed with `400
+/// carry no owner scope of their own. A present but invalid header -
+/// including one that is not valid UTF-8 - fails closed with `400
 /// invalid_owner_scope` instead of silently dropping the scope it tried to
 /// present.
 fn header_owner_scope(headers: &HeaderMap) -> Result<Option<String>, Response> {

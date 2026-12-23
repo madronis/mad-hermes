@@ -8,8 +8,8 @@
 //! write, and destination references resolve literal aliases before any
 //! fallback without conflating explicit categories.
 //!
-//! Approval preflights the whole payload tree before the first mutation —
-//! including a delete nested anywhere in a batch — and applies a
+//! Approval preflights the whole payload tree before the first mutation -
+//! including a delete nested anywhere in a batch - and applies a
 //! multi-operation record under snapshot and rollback, so a failed approval
 //! never leaves partial writes on disk.
 
@@ -279,8 +279,8 @@ fn consolidation_waits_for_pending_destination() -> TestResult {
 
 /// A delete nested inside a batch waits for a pending destination write just
 /// like a top-level delete: nothing in the batch applies, the source skill
-/// stays available, and once the covering write lands the whole batch —
-/// including the delete — applies.
+/// stays available, and once the covering write lands the whole batch -
+/// including the delete - applies.
 #[test]
 fn batched_delete_waits_for_pending_destination() -> TestResult {
     let home = TempDir::new()?;

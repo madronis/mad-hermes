@@ -34,7 +34,7 @@ const RETRY_EXIT: u8 = 10;
 /// Help text printed for `--help` and, with a trailing error line, for
 /// usage failures.
 pub(crate) const USAGE: &str = "\
-hermes-xtask — release helper for the hermes workspace
+hermes-xtask - release helper for the hermes workspace
 
 Usage: hermes-xtask <SUBCOMMAND> [OPTIONS]
 

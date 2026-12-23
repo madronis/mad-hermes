@@ -1050,8 +1050,8 @@ fn indented_list_entry(pretty: &str) -> String {
 /// Clone one job snapshot with redacted, UTF-8-bounded echoed strings.
 ///
 /// The registry redacted `command`, `output_preview`, and `cwd` with the
-/// spawning request's scope — including the sensitive values that request
-/// supplied through `env` — before it stored them, so this pass only adds the
+/// spawning request's scope - including the sensitive values that request
+/// supplied through `env` - before it stored them, so this pass only adds the
 /// caller's session scope and the UTF-8-bounded truncation.
 fn bounded_background_job(
     info: &BackgroundProcessInfo,
@@ -1388,7 +1388,7 @@ fn build_request(
 /// The clone matters: the session scope is shared by every turn in the
 /// process, so registering request values in place would both leak them across
 /// requests and let a later request shadow a session secret. Synthetic keys are
-/// used for the same reason — an environment name supplied by the caller must
+/// used for the same reason - an environment name supplied by the caller must
 /// never replace a session secret stored under that name, which would
 /// un-redact the session value while the request runs. A synthetic key is only
 /// chosen when the clone does not already hold it, so a session secret named

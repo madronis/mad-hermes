@@ -1,9 +1,9 @@
 //! Plugin SDK v2 host contracts, ported from the upstream SDK host.
 //!
-//! The SDK binds every capability a plugin activation receives — policy checks,
+//! The SDK binds every capability a plugin activation receives - policy checks,
 //! file-policy checks, speech factory voices, companion provider scans, catalog,
 //! session, routing, HTTP and model fact lookups, task identity, auxiliary model
-//! routing and event callbacks — to the **live owning/serving profile home**. A
+//! routing and event callbacks - to the **live owning/serving profile home**. A
 //! renamed profile keeps being served under its current name, and a home no name
 //! leads to any more refuses requests instead of silently falling back to the host's
 //! start-time home or to another profile's paths.
@@ -95,7 +95,7 @@ pub trait ServingHomeSource: Send + Sync {
 /// The home a request from the host is served under.
 ///
 /// The manager's own home is read per request. When no name leads to it any more the
-/// request is refused — unless it belongs to a retiring cleanup, which still runs
+/// request is refused - unless it belongs to a retiring cleanup, which still runs
 /// once against the home the host started under, as an unload does.
 pub fn serving_home(
     source: &dyn ServingHomeSource,
@@ -119,7 +119,7 @@ pub enum CallbackBinding {
 }
 
 /// What a host-side callable runs under: the caller's context when one waits on the
-/// plugin, otherwise the profile's current name — refused like any other request
+/// plugin, otherwise the profile's current name - refused like any other request
 /// once no name leads to the profile.
 pub fn callback_binding(
     source: &dyn ServingHomeSource,
@@ -370,7 +370,7 @@ impl PluginCliAction {
     ///
     /// The command must be a slug, every path segment an identifier, the handler key
     /// non-empty, and no two arguments may bind the same name or the same
-    /// `--no-<name>` form — declaring the negated form of a flag again is refused
+    /// `--no-<name>` form - declaring the negated form of a flag again is refused
     /// when the command is declared.
     pub fn new(
         command: &str,
@@ -470,7 +470,7 @@ pub fn config_location(home: &Path) -> String {
 }
 
 /// Guidance for a missing declared secret, pointing explicitly at the calling
-/// profile's `.env` — never at the host process's ambient home.
+/// profile's `.env` - never at the host process's ambient home.
 ///
 /// This is a host-side helper for operator-facing logs. A plugin-facing refusal
 /// (as from [`PluginHostServices::secret_get`]) names only the secret and the
@@ -833,7 +833,7 @@ fn oauth_fingerprint(
 }
 
 /// Whether `scope` is a usable scope string: not whitespace-only and free of
-/// control characters — a NUL, CR or LF inside a scope would otherwise be able to
+/// control characters - a NUL, CR or LF inside a scope would otherwise be able to
 /// reshuffle one declared scope into another across a fingerprint byte stream.
 fn is_valid_scope(scope: &str) -> bool {
     !scope.trim().is_empty() && !scope.chars().any(char::is_control)
@@ -1041,7 +1041,7 @@ pub enum OAuthGrantState {
 /// grant, a cross-plugin or cross-profile read, or an expired or revoked grant is
 /// refused. Declaring a client also claims its `client_id_env` /
 /// `client_secret_env` names for the declaring plugin, so one plugin can never
-/// present another plugin's — or the core host's — client credentials as its own.
+/// present another plugin's - or the core host's - client credentials as its own.
 /// The ownership table is an [`Arc`] so a registry built through
 /// [`Self::with_shared_ownership`] enforces exactly the claims
 /// [`PluginHostServices::claim_secret_env_vars`] recorded; a standalone registry
@@ -1078,8 +1078,8 @@ impl PluginOAuthGrantRegistry {
         Self::default()
     }
 
-    /// A registry sharing `owners` with another consumer — typically
-    /// [`PluginHostServices::secret_ownership`] — so the claims the host services
+    /// A registry sharing `owners` with another consumer - typically
+    /// [`PluginHostServices::secret_ownership`] - so the claims the host services
     /// recorded (core claims and per-plugin `requires_env` claims) fence
     /// declarations here too.
     pub fn with_shared_ownership(owners: Arc<Mutex<SecretOwnership>>) -> Self {
@@ -1107,7 +1107,7 @@ impl PluginOAuthGrantRegistry {
     /// Declare `client` for `(home, plugin)`; re-declaring replaces the entry and
     /// changes the fingerprint, so stored grants need a fresh sign-in.
     ///
-    /// The client's environment variable names are claimed for `plugin` first —
+    /// The client's environment variable names are claimed for `plugin` first -
     /// under the shared ownership table's lock, failing closed on poison:
     /// reserved host variables, names owned by the core host and names another
     /// plugin already declared are refused, so declaring never exfiltrates another
@@ -1293,7 +1293,7 @@ impl PluginOAuthGrantRegistry {
 
     /// Whether the stored token expires within the refresh margin.
     ///
-    /// Fails closed — `false`, never a refresh — for a revoked grant, a grant
+    /// Fails closed - `false`, never a refresh - for a revoked grant, a grant
     /// without a stored token, and a grant whose `oauth:` entry changed since the
     /// sign-in. The expiry comparison saturates, so extreme epoch values can never
     /// overflow.
@@ -1340,7 +1340,7 @@ pub const MAX_MANIFEST_YAML_DEPTH: usize = 32;
 /// Whether `text` nests deeper than `limit` anywhere: flow brackets (`[`/`{`
 /// outside quotes and comments) are counted across the whole document, compact
 /// block-sequence `- ` chains on one line each add one level, and block
-/// indentation is tracked with a monotonic indent stack — one level per
+/// indentation is tracked with a monotonic indent stack - one level per
 /// strictly deeper leading-space indent, never `indent / 2`. A document may
 /// still parse into a value deeper than `limit` (sequences at their parent
 /// key's indent, say), so [`probe_manifest_in_place`] re-checks the parsed
@@ -1435,7 +1435,7 @@ fn yaml_exceeds_depth(text: &str, limit: usize) -> bool {
 
 /// Whether `value` nests deeper than `limit`: the exact post-parse check that
 /// backs the per-line heuristic of [`yaml_exceeds_depth`]. Depth counts nested
-/// containers — a sequence or mapping at the limit's last level is fine, one
+/// containers - a sequence or mapping at the limit's last level is fine, one
 /// more nested container is not.
 fn yaml_value_exceeds_depth(value: &serde_yaml_ng::Value, limit: usize) -> bool {
     match value {
@@ -1460,7 +1460,7 @@ fn yaml_value_exceeds_depth(value: &serde_yaml_ng::Value, limit: usize) -> bool 
 ///
 /// The probe reads the manifest through the bounded, symlink-refusing reader,
 /// rejects YAML aliases and anchors, bounds the nesting depth, and parses with the
-/// loader's YAML parser — so integer keys and dates survive and `ctx.manifest`
+/// loader's YAML parser - so integer keys and dates survive and `ctx.manifest`
 /// matches what a normal load sees. JSON manifests parse through the same bounds.
 pub fn probe_manifest_in_place(path: &Path) -> HermesResult<serde_yaml_ng::Value> {
     let bytes = read_file_bounded(path, MAX_PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
@@ -1503,7 +1503,7 @@ pub const MAX_MODULE_PROBE_BYTES: usize = 8 * 1024 * 1024;
 const MODULE_PROBE_DEPTH: usize = 16;
 
 /// Stable fingerprint of one module tree: SHA-256 over each entry's
-/// length-prefixed relative path, a kind tag and — for regular files — the bounded
+/// length-prefixed relative path, a kind tag and - for regular files - the bounded
 /// file contents, and for symlinks the link target, sorted, so any change to the
 /// tree (including a same-length content edit or a retargeted link) changes it
 /// without a restart.
@@ -1630,7 +1630,7 @@ impl SdkModuleProbeCache {
     }
 
     /// Probe `dir` in place: reuse the cached module while its tree fingerprint is
-    /// unchanged, otherwise run `import` once — without holding the cache lock —
+    /// unchanged, otherwise run `import` once - without holding the cache lock -
     /// and cache the result.
     pub fn probe(
         &self,
@@ -1751,7 +1751,7 @@ pub struct CompanionScanReport {
 ///
 /// The mapping is injective: every character outside `[A-Za-z0-9-]` is escaped as
 /// `_` plus the uppercase hex of its UTF-8 bytes, and a literal `_` is escaped as
-/// `__`, so two distinct labels can never collapse into one base name — and one
+/// `__`, so two distinct labels can never collapse into one base name - and one
 /// package directory can never be mistaken for another's.
 fn base_module_name(label: &str) -> String {
     use std::fmt::Write as _;
@@ -1791,7 +1791,7 @@ pub fn same_package(loaded: Option<&Path>, dir: &Path) -> bool {
 ///
 /// Port of the upstream home scan: a package that is missing its code is its own
 /// state, rebuilt by every scan; a leftover folder with only a manifest no longer
-/// marks — or keeps serving — a provider another folder provides; a second folder
+/// marks - or keeps serving - a provider another folder provides; a second folder
 /// that fails to import does not take over the provider the first left serving; and
 /// a half-written update is no removal, so the previous version keeps serving until
 /// its own directory changes.
@@ -2276,7 +2276,7 @@ pub const MAX_TOTAL_IN_FLIGHT_CLEANUPS: usize = 1024;
 /// One host serves one plugin identity across sequential loads; every activation
 /// gets a fresh generation and a ticket from an earlier generation is fenced. A host
 /// that entered [`ActivationState::Retiring`] refuses every late registration, and a
-/// retiring load can no longer queue cleanups — so retirement always terminates once
+/// retiring load can no longer queue cleanups - so retirement always terminates once
 /// its queued and in-flight cleanups return, at which point a pending disposal is
 /// finalized. Timed-out setups are fenced by a bounded abandoned set whose monotonic
 /// floor keeps evicted generations refused, so normal load and unload cycles never
@@ -2330,7 +2330,7 @@ impl PluginActivationHost {
     /// Refused while the host is retiring or disposed: a registration that arrives
     /// after the host began retiring would outlive the load it names. Beginning an
     /// activation while another load of the same plugin is current fences that load
-    /// at once — a reload without an unload drops it.
+    /// at once - a reload without an unload drops it.
     pub fn begin_activation(&mut self, plugin: &str) -> HermesResult<ActivationTicket> {
         validate_slug(plugin, "plugin")?;
         if self.state != ActivationState::Active {
@@ -2349,7 +2349,7 @@ impl PluginActivationHost {
         }
         if let Some(previous) = self.fence.current_load(plugin) {
             // A cleanup of the replaced load may still be running: its in-flight
-            // accounting is preserved so its `end_cleanup` succeeds cleanly — but
+            // accounting is preserved so its `end_cleanup` succeeds cleanly - but
             // only while the global in-flight budget lasts.
             if self.in_flight_for_load(previous) > 0
                 && self.total_in_flight() >= MAX_TOTAL_IN_FLIGHT_CLEANUPS
@@ -2525,7 +2525,7 @@ impl PluginActivationHost {
 
     /// Fence a timed-out setup: the load stops being current, its routes are pruned,
     /// and its registered cleanups are returned in reverse registration order so the
-    /// caller releases them at once — they no longer wait for a replacement unload.
+    /// caller releases them at once - they no longer wait for a replacement unload.
     pub fn abandon(&mut self, ticket: &ActivationTicket) -> HermesResult<Vec<String>> {
         if self.fence.resolve(&ticket.plugin, ticket.load) != CtxResolution::Current {
             return Err(HermesError::Conflict(
@@ -2553,7 +2553,7 @@ impl PluginActivationHost {
     ///
     /// An unload with no queued cleanups and none in flight completes at once, like
     /// the host's unload call that runs its cleanups and returns; otherwise the host
-    /// stays retiring until the last cleanup of the load returns — including one that
+    /// stays retiring until the last cleanup of the load returns - including one that
     /// started while the load was still current.
     pub fn unload(&mut self, plugin: &str) -> HermesResult<ActivationTicket> {
         if self.state == ActivationState::Disposed {
@@ -2595,7 +2595,7 @@ impl PluginActivationHost {
     /// `None` when the load has no queued cleanup left. A retiring load can no longer
     /// queue cleanups, so the queue only ever shrinks and the unload runner finishes
     /// once it is empty. Starting a cleanup is refused with a security error once the
-    /// host's global in-flight budget is exhausted — across every load — so repeated
+    /// host's global in-flight budget is exhausted - across every load - so repeated
     /// replace cycles can never grow the in-flight tables without bound.
     pub fn begin_cleanup(&mut self, ticket: &ActivationTicket) -> HermesResult<Option<String>> {
         match self.fence.resolve(&ticket.plugin, ticket.load) {
@@ -2701,7 +2701,7 @@ impl PluginActivationHost {
     /// Whether a `ctx` call from `ticket` is served.
     ///
     /// A stale or abandoned load is not served at all; a retiring load may keep using
-    /// its ctx — config, secrets and services keep working until its cleanup ends —
+    /// its ctx - config, secrets and services keep working until its cleanup ends -
     /// except that its registration calls are dropped, so nothing a cleanup registers
     /// can outlive the load that is leaving.
     pub fn ctx_call_is_served(
@@ -2728,7 +2728,7 @@ impl PluginActivationHost {
     /// A ctx kept from an earlier load must not read or write the current load's
     /// state: refused, not answered with a default, so the plugin never takes a
     /// dropped write for a saved one. The facade and method must be non-empty, and a
-    /// retiring load's registration calls are refused like every other registration —
+    /// retiring load's registration calls are refused like every other registration -
     /// nothing a cleanup registers can outlive the load that is leaving.
     pub fn facade_call(
         &self,
@@ -2796,7 +2796,7 @@ impl ProviderFamilyKey {
 
 /// Registry binding provider families to their registrar names, with strict
 /// `(module, type)` validation: a provider is bound only through the real base it
-/// names — an instance whose claimed `(module, type)` is not registered is refused
+/// names - an instance whose claimed `(module, type)` is not registered is refused
 /// instead of being bound to a spoofed duck type.
 #[derive(Debug, Default)]
 pub struct ProviderFamilyRegistry {
@@ -2867,8 +2867,8 @@ fn is_hook_name(hook: &str) -> bool {
 
 /// Validate a plugin's callback declarations once, at admission.
 ///
-/// Each `(hook, callback)` pair may be declared once — a duplicate declaration would
-/// silently double-deliver events — and hook names must be canonical.
+/// Each `(hook, callback)` pair may be declared once - a duplicate declaration would
+/// silently double-deliver events - and hook names must be canonical.
 pub fn validate_callback_declarations(declarations: &[CallbackDeclaration]) -> HermesResult<()> {
     let mut seen = BTreeSet::new();
     for declaration in declarations {
@@ -3148,9 +3148,9 @@ fn validate_policy_path(path: &Path) -> HermesResult<()> {
 
 /// Profile-scoped host services of one plugin activation.
 ///
-/// Every lookup — policy checks, file-policy checks, speech factory voices,
+/// Every lookup - policy checks, file-policy checks, speech factory voices,
 /// companion provider scans, catalog, session, routing, HTTP and model fact lookups,
-/// task identity, auxiliary model routing and event callbacks — is bound to the live
+/// task identity, auxiliary model routing and event callbacks - is bound to the live
 /// owning/serving profile home. Nothing falls back to the global default home, and a
 /// home no name leads to any more refuses requests.
 pub struct PluginHostServices {
@@ -3198,7 +3198,7 @@ impl PluginHostServices {
     }
 
     /// Run `body` under the callback binding: the caller's context when one waits on
-    /// the plugin, otherwise the profile's current name — refused once none leads
+    /// the plugin, otherwise the profile's current name - refused once none leads
     /// there, with the same path-free refusal as [`Self::with_serving_home`].
     pub fn with_callback_home<T>(
         &self,
@@ -3301,10 +3301,10 @@ impl PluginHostServices {
     /// The outbound-fetch policy verdict for `url` in the serving home.
     ///
     /// The URL is validated first: only public `http(s)` requests without embedded
-    /// credentials reach the policy. Refusals never echo the raw URL — a request URL
+    /// credentials reach the policy. Refusals never echo the raw URL - a request URL
     /// can carry tokens, so errors name the problem, not the URL. A backend refusal
     /// fails closed to the fixed, bounded message `fetch denied by policy`: a backend
-    /// reason may quote the requested URL — its query parameters included — or leak
+    /// reason may quote the requested URL - its query parameters included - or leak
     /// any other secret, so no backend reason text ever reaches the caller.
     pub fn check_fetch(&self, url: &str) -> HermesResult<()> {
         let parsed = SsrfPolicy::validate_url(url, false)?;
@@ -3461,7 +3461,7 @@ impl PluginHostServices {
     /// Read one declared secret of `plugin` in the serving profile.
     ///
     /// The ownership lock is held across the backend call, so the claim still holds
-    /// when the secret is read — there is no window in which another plugin could
+    /// when the secret is read - there is no window in which another plugin could
     /// claim the name and have its value served. A missing secret is reported without
     /// the host filesystem path: the plugin has no business knowing it.
     pub fn secret_get(&self, plugin: &str, name: &str) -> HermesResult<Zeroizing<String>> {
@@ -4215,8 +4215,8 @@ impl ModelPricingBook {
     ///
     /// A bare custom route without an endpoint is always unpriced, even if a
     /// matching entry exists: such a route could have been served anywhere.
-    /// Every spelling that canonicalizes to `custom` — `ollama`, `local`,
-    /// `vllm` — is refused the same way; only a distinct named provider or a
+    /// Every spelling that canonicalizes to `custom` - `ollama`, `local`,
+    /// `vllm` - is refused the same way; only a distinct named provider or a
     /// pinned endpoint can be priced.
     #[must_use]
     pub fn usage_cost(
@@ -5264,8 +5264,8 @@ impl ModelServices {
 
     /// Price one call from an exact explicit route match in this profile.
     ///
-    /// The pricing book sees the effective route — the resolved provider id
-    /// and endpoint from the same profile facts — so a bare custom alias
+    /// The pricing book sees the effective route - the resolved provider id
+    /// and endpoint from the same profile facts - so a bare custom alias
     /// without a URL is never priced. No matching entry means the call is
     /// unpriced.
     #[must_use]
@@ -5919,7 +5919,7 @@ mod tests {
             assert_eq!(home, PathBuf::from("/profiles/one"));
         }
 
-        // A renamed profile keeps being served under its current name — never the
+        // A renamed profile keeps being served under its current name - never the
         // home the host started under.
         source.rename(Path::new("/profiles/two"));
         assert_eq!(
@@ -7434,7 +7434,7 @@ mod tests {
             host.abandon(&ticket).unwrap();
         }
 
-        // The set stayed bounded, and the first generation was evicted from it —
+        // The set stayed bounded, and the first generation was evicted from it -
         // yet its ticket is still fenced through the monotonic floor.
         assert!(host.abandoned.len() <= MAX_ABANDONED_LOADS);
         assert!(!host.abandoned.contains(&first.load()));

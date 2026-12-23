@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# gen-stats.sh — regenerate docs/generated/stats.json,
+# gen-stats.sh - regenerate docs/generated/stats.json,
 # docs/assets/comparison-histogram.svg, and the
 # <!-- stats:begin:KEY -->...<!-- stats:end:KEY --> blocks in tracked
 # Markdown files from the repository's recorded ground truth.
 #
 # Sources (each fails closed; the script itself never accesses the
-# network and reads no clock — the only date it emits is the utc_date
+# network and reads no clock - the only date it emits is the utc_date
 # recorded in SYNC_STATE.toml):
 #
 #   upstream_repo, upstream_sha, upstream_sha_short, upstream_utc_date
@@ -926,11 +926,11 @@ out = []
 add = out.append
 add('<?xml version="1.0" encoding="UTF-8"?>')
 add('<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="620" viewBox="0 0 1120 620" role="img" aria-labelledby="title desc">')
-add('  <title id="title">Mad Hermes (Rust) vs. Upstream Hermes Agent — Verified Metrics</title>')
+add('  <title id="title">Mad Hermes (Rust) vs. Upstream Hermes Agent - Verified Metrics</title>')
 add('  <desc id="desc">Three grouped bar panels compare codebase size, same-host execution measurements, and security hardening. Deep purple represents Mad Hermes; cobalt blue represents the pinned upstream project. n/m means not measured.</desc>')
 add('  <rect x="0.5" y="0.5" width="1119" height="619" rx="18" fill="#0F172A" stroke="#334155"/>')
 add('  <style>text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif} .title{fill:#F8FAFC;font-size:22px;font-weight:700} .subtitle{fill:#CBD5E1;font-size:11.5px} .panel-title{fill:#F8FAFC;font-size:14px;font-weight:700} .panel-rule{fill:#94A3B8;font-size:11px;font-weight:600} .metric{fill:#F8FAFC;font-size:11.5px;font-weight:600} .value{font-size:10.5px;font-weight:600} .upstream-value{fill:#60A5FA} .rust-value{fill:#C4B5FD} .pill{fill:#F8FAFC;font-size:10.5px;font-weight:700} .footer{fill:#CBD5E1;font-size:10px}</style>')
-add('  <text class="title" x="24" y="34">Mad Hermes (Rust) vs. Upstream Hermes Agent — Verified Metrics</text>')
+add('  <text class="title" x="24" y="34">Mad Hermes (Rust) vs. Upstream Hermes Agent - Verified Metrics</text>')
 subtitle = (
     f"Pinned upstream {values['upstream_repo']}@{values['upstream_sha_short']} · "
     f"Same-host {esc(values['os'])} {esc(values['arch'])} ({values['runs']} runs) · "

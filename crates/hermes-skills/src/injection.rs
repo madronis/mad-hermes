@@ -1,8 +1,8 @@
 //! Slash-command skill invocations rendered into the **user message channel**.
 //!
 //! Prompt-caching invariant (CRITICAL): invoking a skill with `/<skill-name>`
-//! must NEVER mutate the system prompt. The system prompt — including the
-//! compact skill catalog index — stays byte-stable across turns so provider
+//! must NEVER mutate the system prompt. The system prompt - including the
+//! compact skill catalog index - stays byte-stable across turns so provider
 //! prompt caches keep hitting. Instead, the invoked skill's body is wrapped in
 //! a clearly delimited `<skill_context>` block and prepended to the user's own
 //! task text, producing a single self-contained user message.

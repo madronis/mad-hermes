@@ -5,7 +5,7 @@
 //! An active marker means `gateway_state -> "draining"`. Two lenient staleness
 //! signals (either suffices): epoch mismatch and expiry past
 //! [`DRAIN_REQUEST_MAX_AGE_SECONDS`]. Reading never raises: a malformed file
-//! reads as `{}` — still drain-active (fail-safe toward quiescing). Staleness
+//! reads as `{}` - still drain-active (fail-safe toward quiescing). Staleness
 //! rejects only on a definite verdict.
 
 #![forbid(unsafe_code)]

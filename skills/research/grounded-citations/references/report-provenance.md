@@ -78,7 +78,7 @@ python "$S" --report "$R" read 4 --state partial --via browser_exec --note "payw
 ```
 
 The strongest read wins, so a later full fetch beats an earlier snippet. A
-snippet followed by a failed fetch reads `unavailable — search result only`.
+snippet followed by a failed fetch reads `unavailable - search result only`.
 A matched `quote` adds `excerpt matched` to a partial or full read. Citing a
 source never changes its badge. `verify` warns on any cited source whose
 recorded reads never reached a full page, and `--strict` turns that warning
@@ -87,7 +87,7 @@ into a failure. Ledgers with no read events get no warning.
 Local files: `input <path> --alias "<reader name>" --state retrieved|partial|discovered`.
 Use `discovered` for a file you only listed with `search_files`; it is never
 reported as read. The path stays in the private ledger, and the Sources block
-shows `private:<hash> — <alias> (private input)`.
+shows `private:<hash> - <alias> (private input)`.
 
 ## 3. Classes, origins, disputes
 

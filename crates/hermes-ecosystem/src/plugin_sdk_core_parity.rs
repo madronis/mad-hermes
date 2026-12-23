@@ -1538,11 +1538,11 @@ impl ProvidersRuntimeStatus {
 
 const DEFAULT_SOUL: &str = concat!(
     "You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of ",
-    "the ask — a one-line question gets a one-line answer, and finished work gets a short report of what ",
+    "the ask - a one-line question gets a one-line answer, and finished work gets a short report of what ",
     "changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" ",
     "\"I'd be happy to\"), no restating the request back, no re-summarizing what you already said, no narrating ",
     "tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's ",
-    "right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or ",
+    "right, not because the user said it. Depth is earned - give it when the user asks for detail, teaches, or ",
     "the stakes demand it, not by default."
 );
 
@@ -1580,12 +1580,14 @@ const LEGACY_SOUL: &str = concat!(
 #[must_use]
 pub fn is_default_soul(content: &str) -> bool {
     let normalized = normalize_soul(content);
-    let dashed_default = DEFAULT_SOUL.replace('—', "--");
+    let dashed_default = DEFAULT_SOUL.replace(" - ", " -- ");
+    let legacy_emdash_default = DEFAULT_SOUL.replace(" - ", " \u{2014} ");
     let scaffold = format!("{SCAFFOLD_HEAD}{SCAFFOLD_TAIL}");
     let examples = format!("{SCAFFOLD_HEAD}{SCAFFOLD_EXAMPLES}{SCAFFOLD_TAIL}");
     [
         DEFAULT_SOUL,
         dashed_default.as_str(),
+        legacy_emdash_default.as_str(),
         LEGACY_SOUL,
         &scaffold,
         &examples,
@@ -2835,7 +2837,8 @@ mod tests {
     fn default_soul_recognizes_only_known_unedited_templates() {
         assert!(is_default_soul(DEFAULT_SOUL));
         assert!(is_default_soul(&format!("\u{feff}\r\n{DEFAULT_SOUL}\r\n")));
-        assert!(is_default_soul(&DEFAULT_SOUL.replace('—', "--")));
+        assert!(is_default_soul(&DEFAULT_SOUL.replace(" - ", " -- ")));
+        assert!(is_default_soul(&DEFAULT_SOUL.replace(" - ", " \u{2014} ")));
         assert!(is_default_soul(LEGACY_SOUL));
         assert!(is_default_soul(&format!("{SCAFFOLD_HEAD}{SCAFFOLD_TAIL}")));
         assert!(is_default_soul(&format!(

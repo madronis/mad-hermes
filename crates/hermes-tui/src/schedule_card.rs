@@ -32,19 +32,19 @@ pub const EDIT_TITLE: &str = "Change this job?";
 pub const SCHEDULE_EXPIRED_TEXT: &str =
     "⚠️ Approval expired (agent is no longer waiting). Ask the agent to try again.";
 /// Command-card expiry copy.
-pub const COMMAND_EXPIRED_TEXT: &str = "⌛ Approval expired — the command was not run (it already timed out or was resolved elsewhere).";
+pub const COMMAND_EXPIRED_TEXT: &str = "⌛ Approval expired - the command was not run (it already timed out or was resolved elsewhere).";
 /// Single-job timeout copy.
-pub const SCHEDULE_TIMEOUT_TEXT: &str = "⏱ Timeout — the job was not created.";
+pub const SCHEDULE_TIMEOUT_TEXT: &str = "⏱ Timeout - the job was not created.";
 /// Batched timeout copy.
-pub const SCHEDULE_BATCH_TIMEOUT_TEXT: &str = "⏱ Timeout — the jobs were not created.";
+pub const SCHEDULE_BATCH_TIMEOUT_TEXT: &str = "⏱ Timeout - the jobs were not created.";
 /// Edit timeout copy.
-pub const SCHEDULE_EDIT_TIMEOUT_TEXT: &str = "⏱ Timeout — the job was not changed.";
+pub const SCHEDULE_EDIT_TIMEOUT_TEXT: &str = "⏱ Timeout - the job was not changed.";
 /// Single-job deny outcome.
-pub const SCHEDULE_DENY_TEXT: &str = "denied — the job was not created";
+pub const SCHEDULE_DENY_TEXT: &str = "denied - the job was not created";
 /// Batched deny outcome.
-pub const SCHEDULE_BATCH_DENY_TEXT: &str = "denied — the jobs were not created";
+pub const SCHEDULE_BATCH_DENY_TEXT: &str = "denied - the jobs were not created";
 /// Edit deny outcome.
-pub const SCHEDULE_EDIT_DENY_TEXT: &str = "denied — the job was not changed";
+pub const SCHEDULE_EDIT_DENY_TEXT: &str = "denied - the job was not changed";
 /// Checklist hint when at least one job is kept.
 pub const JOBS_TOGGLE_HINT: &str = "Press 1–{last} to keep or drop a job, then choose.";
 /// Checklist hint when nothing is kept.
@@ -1078,7 +1078,7 @@ pub fn expiry_wording(kind: CardKind) -> &'static str {
 /// Timeout copy for a card kind and batch size.
 pub fn timeout_wording(kind: CardKind, batch: bool) -> &'static str {
     match kind {
-        CardKind::Command => "⏱ Timeout — denying command",
+        CardKind::Command => "⏱ Timeout - denying command",
         CardKind::ScheduleBatch => SCHEDULE_BATCH_TIMEOUT_TEXT,
         CardKind::Schedule if batch => SCHEDULE_BATCH_TIMEOUT_TEXT,
         CardKind::Schedule => SCHEDULE_TIMEOUT_TEXT,

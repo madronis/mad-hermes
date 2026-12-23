@@ -3,15 +3,15 @@
 Everything here is optional, additive data on ledger entries, so a ledger
 written before these fields existed loads and renders exactly as before:
 
-* ``reads``  — what retrieval actually returned for a source (search result,
+* ``reads``  - what retrieval actually returned for a source (search result,
   partial page, full page, failure).  The badge is derived from these events,
   never from the fact that a draft cites the source.
-* ``class``  — an evidence class with a mandatory reason.
-* ``origin`` — the id of the source this one copies (syndication, reposts), so
+* ``class``  - an evidence class with a mandatory reason.
+* ``origin`` - the id of the source this one copies (syndication, reposts), so
   three copies of one press release count as one independent origin.
-* ``claims`` — disputed or open claims linked to every account of them; a
+* ``claims`` - disputed or open claims linked to every account of them; a
   claim stays unresolved until someone resolves it with a reason.
-* ``kind: "private"`` — a local input known to readers only by its alias.
+* ``kind: "private"`` - a local input known to readers only by its alias.
 
 The renderers produce reader-safe text: absolute local paths are redacted,
 URL credentials are dropped and secret-looking query values are masked.
@@ -189,7 +189,7 @@ def read_badge(entry: dict[str, Any]) -> str:
     elif best is None:
         label = "unavailable"
     elif best == "discovered" and failed:
-        label = "unavailable — search result only"
+        label = "unavailable - search result only"
     else:
         label = labels[best]
     if entry.get("quotes") and best in ("partial", "retrieved"):
@@ -387,7 +387,7 @@ def display_name(entry: dict[str, Any]) -> str:
         return redact_text(entry.get("alias") or "private input")
     title = redact_text(entry.get("title") or "")
     url = redact_url(entry["url"])
-    return f"{url} — {title}" if title else url
+    return f"{url} - {title}" if title else url
 
 
 class AppendixRefs:

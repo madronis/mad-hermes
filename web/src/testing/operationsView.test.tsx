@@ -557,7 +557,7 @@ describe("OperationsView admin parity", () => {
         /Connect to a live Hermes gateway to inspect read-only runtime configuration/i,
       ),
     ).toBeInTheDocument();
-    expect(screen.getAllByText("—")).toHaveLength(12);
+    expect(screen.getAllByText("-")).toHaveLength(12);
   });
 
   it("does not update activeSearchQuery when searchMemory fails or is superseded by a scope switch", async () => {

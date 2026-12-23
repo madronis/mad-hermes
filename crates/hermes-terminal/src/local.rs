@@ -441,8 +441,8 @@ fn is_session_bus_env_key(key: &str) -> bool {
 /// Starts from the [`try_build_clean_env`] allowlist (host basics plus the
 /// request's explicit entries) and then removes [`SESSION_BUS_ENV_KEYS`]
 /// fail-closed, explicit user-configured overrides included. The one consumer
-/// that legitimately needs the bus coordinates — the `systemd-run` wrapper of
-/// a memory scope — receives them only for itself in [`spawn_with_pipes`], and
+/// that legitimately needs the bus coordinates - the `systemd-run` wrapper of
+/// a memory scope - receives them only for itself in [`spawn_with_pipes`], and
 /// [`scope_payload_argv`] strips them again inside the scope before the
 /// payload runs, so no spawned command can ever inherit them. Shared by every
 /// spawn site in this crate, foreground and background, so no path can
@@ -973,8 +973,8 @@ impl SharedOutput {
         slot.budget.claimed = slot.budget.claimed.saturating_add(granted);
         // Once the shared budget is exhausted a slot either closes here (it
         // claimed less than the whole budget and has written everything it
-        // claimed) — draining its redactor immediately so unbounded new bytes
-        // never accumulate in `pending` — or it owns the whole budget, in
+        // claimed) - draining its redactor immediately so unbounded new bytes
+        // never accumulate in `pending` - or it owns the whole budget, in
         // which case it must keep feeding the head-and-tail buffer while
         // `RedactingStream::flush_overflow` bounds its pending window.
         if slot.budget.is_closed(self.remaining, self.max_bytes) {
@@ -2166,7 +2166,7 @@ const MAX_PEM_NESTING: usize = 32;
 /// shapes [`hermes_security::redact`] replaces), and a mismatched `-----END`
 /// leaves the whole stack open. The earliest open block remains the redaction
 /// boundary. A `-----BEGIN` marker that is still incomplete at the end of the
-/// buffer — including a bare trailing prefix of `-----BEGIN` — is reported as
+/// buffer - including a bare trailing prefix of `-----BEGIN` - is reported as
 /// unclosed because its label may still arrive and name a private-key block.
 fn pem_status(bytes: &[u8]) -> PemStatus {
     let mut stack: Vec<(usize, &[u8])> = Vec::new();

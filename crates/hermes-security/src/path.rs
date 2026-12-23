@@ -2428,43 +2428,79 @@ const REMOVE_DIR_BATCH_SIZE: usize = 256;
 
 /// Remove one directory tree on platforms without descriptor-relative
 /// directory operations, enforcing the same walk-depth bound as the Unix
-/// implementation. Symbolic links are removed as links and never traversed.
+/// implementation. Uses an explicit heap stack so deeply nested trees cannot
+/// overflow small platform thread stacks (such as Windows' default 1 MiB
+/// stack). Symbolic links are removed as links and never traversed.
 #[cfg(not(unix))]
 fn remove_dir_bounded(path: &Path, base_depth: usize, depth: usize) -> HermesResult<()> {
-    if base_depth.saturating_add(depth) >= MAX_WALK_DEPTH {
-        return Err(SecurityViolation::PathEscape(format!(
-            "removal target '{}' exceeds the maximum directory depth",
-            path.display()
-        ))
-        .into());
+    enum RemoveFrame {
+        Enter { path: PathBuf, depth: usize },
+        RemoveDir(PathBuf),
     }
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(SecurityViolation::PathEscape(format!(
-            "removal target '{}' is not a real directory",
-            path.display()
-        ))
-        .into());
-    }
-    for entry in std::fs::read_dir(path)? {
-        let child = entry?.path();
-        let child_metadata = std::fs::symlink_metadata(&child)?;
-        let file_type = child_metadata.file_type();
-        #[cfg(windows)]
-        let is_symlink_dir = std::os::windows::fs::FileTypeExt::is_symlink_dir(&file_type);
-        #[cfg(not(windows))]
-        let is_symlink_dir = false;
-        if is_symlink_dir {
-            std::fs::remove_dir(&child)?;
-        } else if file_type.is_symlink() {
-            std::fs::remove_file(&child)?;
-        } else if child_metadata.is_dir() {
-            remove_dir_bounded(&child, base_depth, depth.saturating_add(1))?;
-        } else {
-            std::fs::remove_file(&child)?;
+
+    let mut stack = vec![RemoveFrame::Enter {
+        path: path.to_path_buf(),
+        depth,
+    }];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            RemoveFrame::RemoveDir(dir) => {
+                std::fs::remove_dir(&dir)?;
+            }
+            RemoveFrame::Enter {
+                path: current,
+                depth: current_depth,
+            } => {
+                if base_depth.saturating_add(current_depth) >= MAX_WALK_DEPTH {
+                    return Err(SecurityViolation::PathEscape(format!(
+                        "removal target '{}' exceeds the maximum directory depth",
+                        current.display()
+                    ))
+                    .into());
+                }
+                let metadata = std::fs::symlink_metadata(&current)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(SecurityViolation::PathEscape(format!(
+                        "removal target '{}' is not a real directory",
+                        current.display()
+                    ))
+                    .into());
+                }
+                let mut subdirs = Vec::new();
+                for entry in std::fs::read_dir(&current)? {
+                    let child = entry?.path();
+                    let child_metadata = std::fs::symlink_metadata(&child)?;
+                    let file_type = child_metadata.file_type();
+                    #[cfg(windows)]
+                    let is_symlink_dir =
+                        std::os::windows::fs::FileTypeExt::is_symlink_dir(&file_type);
+                    #[cfg(not(windows))]
+                    let is_symlink_dir = false;
+                    if is_symlink_dir {
+                        std::fs::remove_dir(&child)?;
+                    } else if file_type.is_symlink() {
+                        std::fs::remove_file(&child)?;
+                    } else if child_metadata.is_dir() {
+                        subdirs.push(child);
+                    } else {
+                        std::fs::remove_file(&child)?;
+                    }
+                }
+                if subdirs.is_empty() {
+                    std::fs::remove_dir(&current)?;
+                } else {
+                    stack.push(RemoveFrame::RemoveDir(current));
+                    let next_depth = current_depth.saturating_add(1);
+                    for child in subdirs {
+                        stack.push(RemoveFrame::Enter {
+                            path: child,
+                            depth: next_depth,
+                        });
+                    }
+                }
+            }
         }
     }
-    std::fs::remove_dir(path)?;
     Ok(())
 }
 

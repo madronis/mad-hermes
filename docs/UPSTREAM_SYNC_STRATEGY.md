@@ -143,14 +143,14 @@ below is checked in the repository or in CI.
 
 ## Related documents
 
-- [`UPSTREAM.md`](../UPSTREAM.md) — upstream relationship and disposition log.
-- [`SYNC_STATE.toml`](../SYNC_STATE.toml) — machine-readable upstream pin.
-- [`PARITY.md`](../PARITY.md) — subsystem parity matrix and evidence.
-- [`docs/parity/README.md`](parity/README.md) — parity tracking, statuses, fixtures, and
+- [`UPSTREAM.md`](../UPSTREAM.md) - upstream relationship and disposition log.
+- [`SYNC_STATE.toml`](../SYNC_STATE.toml) - machine-readable upstream pin.
+- [`PARITY.md`](../PARITY.md) - subsystem parity matrix and evidence.
+- [`docs/parity/README.md`](parity/README.md) - parity tracking, statuses, fixtures, and
   the inventory ledger.
-- [`CONTRIBUTING.md`](../CONTRIBUTING.md) — build, verification, and review workflow.
-- [`SECURITY.md`](../SECURITY.md) — trust boundaries and disclosure policy.
-- [`docs/LAUNCH_PLAN.md`](LAUNCH_PLAN.md) — Workstreams 0–7 launch checklist.
-- [`docs/OWNER_ACTIONS.md`](OWNER_ACTIONS.md) — owner-only approvals and release hard
+- [`CONTRIBUTING.md`](../CONTRIBUTING.md) - build, verification, and review workflow.
+- [`SECURITY.md`](../SECURITY.md) - trust boundaries and disclosure policy.
+- [`docs/LAUNCH_PLAN.md`](LAUNCH_PLAN.md) - Workstreams 0–7 launch checklist.
+- [`docs/OWNER_ACTIONS.md`](OWNER_ACTIONS.md) - owner-only approvals and release hard
   stops.
-- [`docs/BENCHMARKS.md`](BENCHMARKS.md) — benchmark methodology and recorded results.
+- [`docs/BENCHMARKS.md`](BENCHMARKS.md) - benchmark methodology and recorded results.

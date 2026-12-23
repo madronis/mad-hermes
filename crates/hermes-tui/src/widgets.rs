@@ -49,35 +49,35 @@ const MAX_REASONING_LINES: usize = 12;
 /// label with its default English text.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TuiLabels {
-    /// `tui.hint.keybindings` — persistent keybinding hint bar.
+    /// `tui.hint.keybindings` - persistent keybinding hint bar.
     pub(crate) hint: String,
-    /// `hubs.agentControls.transcriptTitle` — transcript panel title.
+    /// `hubs.agentControls.transcriptTitle` - transcript panel title.
     pub(crate) transcript_title: String,
-    /// `tui.panel.context` — context sidebar title.
+    /// `tui.panel.context` - context sidebar title.
     pub(crate) context_title: String,
-    /// `tui.panel.compose` — composer panel title.
+    /// `tui.panel.compose` - composer panel title.
     pub(crate) compose_title: String,
-    /// `tui.panel.commands` — slash popup title.
+    /// `tui.panel.commands` - slash popup title.
     pub(crate) commands_title: String,
-    /// `prompt.approval.title` — approval modal title.
+    /// `prompt.approval.title` - approval modal title.
     pub(crate) approval_title: String,
-    /// `tui.modal.commandPalette` — command palette title.
+    /// `tui.modal.commandPalette` - command palette title.
     pub(crate) palette_title: String,
-    /// `pickers.session.title` — session picker title.
+    /// `pickers.session.title` - session picker title.
     pub(crate) session_picker_title: String,
-    /// `help.quickHelp` — help modal title.
+    /// `help.quickHelp` - help modal title.
     pub(crate) help_title: String,
-    /// `prompt.approval.once` — approval choice label.
+    /// `prompt.approval.once` - approval choice label.
     pub(crate) approval_once: String,
-    /// `prompt.approval.session` — approval choice label.
+    /// `prompt.approval.session` - approval choice label.
     pub(crate) approval_session: String,
-    /// `prompt.approval.always` — approval choice label.
+    /// `prompt.approval.always` - approval choice label.
     pub(crate) approval_always: String,
-    /// `prompt.approval.deny` — approval choice label.
+    /// `prompt.approval.deny` - approval choice label.
     pub(crate) approval_deny: String,
-    /// `help.hotkeys` — help modal keyboard shortcut heading.
+    /// `help.hotkeys` - help modal keyboard shortcut heading.
     pub(crate) help_hotkeys: String,
-    /// `help.commonCommands` — help modal slash command heading.
+    /// `help.commonCommands` - help modal slash command heading.
     pub(crate) help_common_commands: String,
 }
 

@@ -1078,8 +1078,8 @@ fn prune_grants(inner: &mut GrantStoreInner, now: Instant) {
 /// issuance reserved that tombstone slot by failing closed once
 /// `closed + grants` reaches the tombstone bound, so a reserved close can
 /// never displace another grant's tombstone. A close for an identity with no
-/// outstanding grant — a revocation of a request that was never issued
-/// through this store — is capacity-checked after pruning genuinely expired
+/// outstanding grant - a revocation of a request that was never issued
+/// through this store - is capacity-checked after pruning genuinely expired
 /// tombstones and fails closed once the bound is reached, so it can never
 /// evict an unexpired consumed or revoked tombstone and reopen that call
 /// identity's replay window.
@@ -1131,8 +1131,8 @@ fn record_closed(
 /// Through the public API this backstop never runs: every unreserved close is
 /// capacity-checked before inserting, and every reserved close fits the slot
 /// its issuance reserved. It exists only for states that bypass the store's
-/// own accounting, and then it evicts expired tombstones first — never the
-/// identity just recorded — so a fresh close always lands, memory stays
+/// own accounting, and then it evicts expired tombstones first - never the
+/// identity just recorded - so a fresh close always lands, memory stays
 /// bounded, and unexpired tombstones survive every state the store itself
 /// can produce.
 fn evict_closed_overflow(inner: &mut GrantStoreInner, keep: &CallIdentityKey, now: Instant) {
@@ -1619,7 +1619,7 @@ impl TokioScriptRunner {
 /// through it after `execve`, so any other spawn racing on another thread
 /// could inherit that descriptor. [`prepare_approved_spawn`] therefore takes
 /// this lock for
-/// every spawn — interpreter and direct-exec alike — and holds it from
+/// every spawn - interpreter and direct-exec alike - and holds it from
 /// before any descriptor is opened until the spawn completes and the
 /// descriptor is dropped, so concurrent `TokioScriptRunner::run` calls on
 /// other Tokio threads can never inherit an approved script's descriptor.
@@ -1631,9 +1631,9 @@ static SCRIPT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// The serialized spawn window of one approved spawn.
 ///
-/// The window owns the inheritable per-spawn descriptor — `Some` for a `#!`
+/// The window owns the inheritable per-spawn descriptor - `Some` for a `#!`
 /// interpreter script, `None` for a direct-exec spawn, which opens no
-/// inheritable descriptor — together with the [`SCRIPT_SPAWN_LOCK`] guard
+/// inheritable descriptor - together with the [`SCRIPT_SPAWN_LOCK`] guard
 /// held across its whole lifetime; fields drop in declaration order, so
 /// dropping the window closes the descriptor before the lock guard releases
 /// the serialization window.
@@ -1646,7 +1646,7 @@ struct ScriptSpawnWindow {
 
 /// Serialize one approved spawn, opening its per-spawn descriptor.
 ///
-/// Every spawn — interpreter or direct-exec — acquires
+/// Every spawn - interpreter or direct-exec - acquires
 /// [`SCRIPT_SPAWN_LOCK`] before the per-spawn descriptor is opened and keeps
 /// it across the whole open, flag-clear, `command.spawn()`, and
 /// drop-descriptor window, so a spawn racing on another thread can never
@@ -1682,8 +1682,8 @@ fn prepare_approved_spawn(invocation: &mut ScriptInvocation) -> HermesResult<Scr
 }
 
 /// Run `command.spawn()` inside the approved spawn's serialization window,
-/// dropping the window — which closes its inheritable descriptor, when
-/// present, before the guard releases the serialization lock — and the
+/// dropping the window - which closes its inheritable descriptor, when
+/// present, before the guard releases the serialization lock - and the
 /// sealed parent script as soon as the spawn returns. An interpreter
 /// script's child holds its own descriptor copy from the moment the spawn
 /// completes.

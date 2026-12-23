@@ -1,6 +1,6 @@
 # Security Policy
 
-This document describes the security posture of **Hermes — an unofficial
+This document describes the security posture of **Hermes - an unofficial
 Rust port of Hermes Agent**. It names the one security boundary the
 project treats as load-bearing, defines the scope for vulnerability
 reports, describes what the CI and release pipelines actually verify, and
@@ -27,7 +27,7 @@ A useful report includes:
 - A statement of which trust boundary in §2 is crossed.
 
 Reports that demonstrate limits of an in-process heuristic this policy
-does not treat as a boundary will be closed as out-of-scope under §3.2 —
+does not treat as a boundary will be closed as out-of-scope under §3.2 -
 but they are still welcome as regular issues or pull requests, just not
 through the private security channel.
 
@@ -62,18 +62,18 @@ below: nothing in-process contains an adversarial model.
   messages, platform messages, file reads, MCP server responses, tool
   results, skill content.
 - **Trust envelope.** The set of resources an operator has implicitly
-  granted Hermes access to by running it — typically, whatever the
+  granted Hermes access to by running it - typically, whatever the
   operator's own user account can reach on the host.
 - **Stance.** An explicit statement in this project's documentation or
   code about how a consuming layer (adapter, UI, file writer, shell)
-  should treat agent output — e.g. "the web dashboard serves agent output
+  should treat agent output - e.g. "the web dashboard serves agent output
   under a strict `Content-Security-Policy`".
 
 ### 2.2 The Boundary: OS-Level Isolation
 
 **The only security boundary against an adversarial model is the
 operating system.** Nothing inside the agent process constitutes
-containment — not the approval gate, not output redaction, not the
+containment - not the approval gate, not output redaction, not the
 skills scanner, not `PathPolicy`, not any tool allowlist. Any in-process
 component that screens model output is a heuristic operating on an
 attacker-influenced string, and this policy treats it as such. Hermes
@@ -91,7 +91,7 @@ they are confined in the agent process by the fail-closed `PathPolicy`
 What this confines: anything the agent does by issuing shell operations
 through the backend, and remote code execution through the sandbox
 backends. What this does **not** confine: everything else the agent does
-in its own process and on the host it runs on — the `Local` file tools,
+in its own process and on the host it runs on - the `Local` file tools,
 the local `code_execution` kernel (which has its own contract, below),
 MCP stdio subprocesses spawned from the agent's environment, skill
 scripts the agent invokes, and any other subprocess that is not routed
@@ -141,7 +141,7 @@ a supported sandbox binary is available, so that posture requires
 `bwrap` installed on the host (and is unavailable on non-Linux hosts,
 which have no supported sandbox binary). The shipped wiring builds the
 kernel with `KernelLimits::default()`, where `require_os_isolation` is
-`false` and the `bwrap` wrapper is applied only opportunistically — a
+`false` and the `bwrap` wrapper is applied only opportunistically - a
 host without `bwrap` degrades to the procedural confinement described
 above. Operators who need guaranteed OS-level isolation for
 `code_execution` should run the agent under whole-process wrapping
@@ -151,15 +151,15 @@ above. Operators who need guaranteed OS-level isolation for
 
 Whole-process wrapping runs the entire agent process tree inside a
 sandbox of the operator's choosing (container runtime, VM, or sandboxing
-supervisor), so every code path — shell, code execution, MCP, file
-tools, skill scripts — is subject to the same filesystem, network, and
+supervisor), so every code path - shell, code execution, MCP, file
+tools, skill scripts - is subject to the same filesystem, network, and
 process policy. The project ships a hardened `Containerfile` for this
 posture: a digest-pinned multi-stage build whose runtime image adds only
 `ca-certificates` and executes as non-root UID/GID `65532:65532`.
 
 Whole-process wrapping is the supported posture when the agent ingests
-content from surfaces the operator does not control — the open web,
-inbound platform messages, untrusted MCP servers — and for production or
+content from surfaces the operator does not control - the open web,
+inbound platform messages, untrusted MCP servers - and for production or
 shared deployments. Operators running the `Local` backend with untrusted
 input surfaces, or running a terminal-backend sandbox and expecting it to
 contain code paths that do not go through it, are operating outside the
@@ -226,7 +226,7 @@ the rules below apply uniformly.
 **Surfaces in this port:**
 
 - **The gateway** (`hermes gateway serve`): the runtime-mounted HTTP
-  surface — an OpenAI-compatible API with constant-time bearer-token
+  surface - an OpenAI-compatible API with constant-time bearer-token
   verification, WebSocket JSON-RPC endpoints (`/ws`, `/api/ws`), and
   the webhook routes the running server actually mounts
   (`/webhooks/{platform}` and `/webhooks/msgraph`, with constant-time
@@ -238,8 +238,8 @@ the rules below apply uniformly.
   (`src/commands.rs:3368-3374`) mounts `POST /a2a`, a bounded
   JSON-RPC endpoint that dispatches agent work via `tasks/send` (plus
   `tasks/get` and `tasks/cancel` for task state), guarded by its own
-  independent bearer authentication — a token separate from the
-  gateway's — and serves the public `GET /.well-known/agent.json`
+  independent bearer authentication - a token separate from the
+  gateway's - and serves the public `GET /.well-known/agent.json`
   agent card, which advertises the authentication scheme without
   disclosing credentials. A2A stays unmounted unless explicitly
   enabled; enabling it without a configured token fails closed at
@@ -257,7 +257,7 @@ the rules below apply uniformly.
 - **The web dashboard**: the React single-page application served by the
   gateway under a strict `Content-Security-Policy` plus
   `X-Frame-Options: DENY`, `nosniff`, and `no-referrer` headers.
-- **Editor / local-IPC surfaces**: ACP over stdio, and the terminal UI —
+- **Editor / local-IPC surfaces**: ACP over stdio, and the terminal UI -
   reached from the operator's own user account.
 
 **Uniform rules:**
@@ -313,7 +313,7 @@ the rules below apply uniformly.
   scrubbing bug, adapter logging, a transport error that flushes
   credentials to an upstream).
 - **Trust-model documentation violations:** code behaving contrary to a
-  documented stance — including the fail-closed `PathPolicy` confinement,
+  documented stance - including the fail-closed `PathPolicy` confinement,
   the deny-by-default SSRF validation on outbound fetches (loopback,
   RFC 1918, link-local/IMDS, Teredo, 6to4, and IPv4-mapped IPv6 targets,
   with redirects disabled and DNS pinning), the SHA-256 pinning of MCP
@@ -328,7 +328,7 @@ the rules below apply uniformly.
 hardening ideas, and UX fixes are welcome as regular issues or pull
 requests; they just do not go through the private-disclosure channel.
 
-- **Bypasses of in-process heuristics (§2.4)** — approval-gate pattern
+- **Bypasses of in-process heuristics (§2.4)** - approval-gate pattern
   bypasses, redaction bypasses, skills-scanner pattern bypasses, and
   analogous reports against future heuristics.
 - **Prompt injection per se.** Getting the model to emit unusual output
@@ -336,7 +336,7 @@ requests; they just do not go through the private-disclosure channel.
   chained §3.1 outcome is not an actionable report.
 - **Consequences of a chosen isolation posture.** Reports that a code
   path operating within its posture's scope can do what that posture
-  permits are not vulnerabilities — e.g. `Local` file tools reaching
+  permits are not vulnerabilities - e.g. `Local` file tools reaching
   host state under the local backend, or MCP/skill subprocesses reaching
   host state under terminal-backend isolation that only sandboxes
   shell. Reports whose preconditions require pre-existing write access
@@ -351,7 +351,7 @@ requests; they just do not go through the private-disclosure channel.
   verification (e.g. the installer's
   `--unsafe-skip-signature-verify` flag, which still enforces
   checksums). Reports against those configurations are not
-  vulnerabilities — that is the setting's job.
+  vulnerabilities - that is the setting's job.
 - **Community-contributed skills and plugins.** Third-party content is
   in the operator's review surface (§2.5). Bugs in the install path that
   prevent the operator from seeing what they are installing remain in
@@ -370,7 +370,7 @@ The single most important hardening decision is matching isolation
 - Run the agent as a non-root user. The supplied container image does
   this by default (`65532:65532`).
 - Keep credentials in the operator credential store with tight
-  permissions — never in the main config, never in version control.
+  permissions - never in the main config, never in version control.
 - Do not expose the gateway or dashboard beyond loopback without VPN,
   firewall, or an explicit authorization layer (§2.6 rule 5).
 - Review third-party skills and plugins before install: read the
@@ -384,7 +384,7 @@ The single most important hardening decision is matching isolation
 
 ## 5. Supply Chain
 
-What is actually verified, and where — stated precisely:
+What is actually verified, and where - stated precisely:
 
 - **CI on every pull request and push to `main`** enforces: `cargo fmt
   --all --check`; `cargo clippy --workspace --all-targets --locked --
@@ -407,13 +407,13 @@ What is actually verified, and where — stated precisely:
   OSV/GHSA vulnerability remediation (`osvVulnerabilityAlerts`) labeled
   `security` + `dependencies`. GitHub's Dependabot alerts remain
   enabled as defense-in-depth detection, but Dependabot opens no pull
-  requests — `.github/dependabot.yml` was removed so the two bots
+  requests - `.github/dependabot.yml` was removed so the two bots
   never collide on `Cargo.lock`, `web/package-lock.json`, or
   `.github/workflows/`.
 - **Workspace invariants:** `#![forbid(unsafe_code)]` in all 17 crates;
   Rust toolchain pinned to `1.100.1` by `rust-toolchain.toml`; CI
   workflow actions pinned by commit SHA.
-- **Release gates (fail-closed):** tag/version binding — the release
+- **Release gates (fail-closed):** tag/version binding - the release
   workflow refuses a tag that does not match the workspace version;
   a deterministic CycloneDX 1.5 SBOM per target, gated by a policy check
   that rejects banned telemetry SDKs and any Python or Node.js runtime
@@ -532,8 +532,8 @@ Notes:
   `--source-ref "refs/tags/<tag>"`, and `--source-digest "<commit>"`
   always match.
 - The SBOM lists every crate in the target's resolved runtime dependency
-  graph — normal and build dependencies, with dev-dependencies and
-  other targets' dependencies excluded — with its package URL. Every
+  graph - normal and build dependencies, with dev-dependencies and
+  other targets' dependencies excluded - with its package URL. Every
   external registry crate carries its `Cargo.lock` SHA-256 checksum;
   local workspace crates do not carry external registry hashes. The
   release gate additionally enforces that the SBOM contains zero banned

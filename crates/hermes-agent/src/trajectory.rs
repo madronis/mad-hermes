@@ -389,9 +389,9 @@ impl TrajectoryWriter {
             "messages": messages,
         });
         // The complete record is redacted after assembly so every persisted
-        // string — including the session identifier, final response, message
+        // string - including the session identifier, final response, message
         // contents, and values under sensitive keys such as nested tool-call
-        // arguments — is scrubbed in one pass.
+        // arguments - is scrubbed in one pass.
         crate::engine::redact_json_value(&mut record, Some(secrets));
         let encoded = serialize_bounded(&record, max_bytes)?;
         ensure_private_dir(&self.root)?;

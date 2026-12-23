@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# update-comparison-baseline.sh — refresh the recorded upstream tree metrics
+# update-comparison-baseline.sh - refresh the recorded upstream tree metrics
 # from a local Git commit, optionally replacing startup/RSS and matched
 # 100-string redaction captures. No network access or wall-clock reads.
 #

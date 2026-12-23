@@ -1,8 +1,8 @@
 //! SSRF-guarded cloud sandbox terminal backends.
 //!
 //! Three production-hardened [`hermes_terminal::TerminalBackend`]
-//! implementations — [`ModalTerminal`], [`DaytonaTerminal`], and
-//! [`VercelSandboxTerminal`] — run commands inside remote sandbox services.
+//! implementations - [`ModalTerminal`], [`DaytonaTerminal`], and
+//! [`VercelSandboxTerminal`] - run commands inside remote sandbox services.
 //! Every backend:
 //!
 //! - validates its API base URL against the fail-closed
@@ -1457,8 +1457,8 @@ async fn exec_via_cloud(
 /// credential.
 ///
 /// Authenticated sandbox lifecycle requests pass this scope to every error
-/// redaction, so a provider echoing a credential back — inside an HTTP error
-/// body preview, a transport failure, or a body-read failure — always returns
+/// redaction, so a provider echoing a credential back - inside an HTTP error
+/// body preview, a transport failure, or a body-read failure - always returns
 /// `[REDACTED]`, even though lifecycle requests carry no caller-supplied
 /// scope of their own.
 fn build_credential_scope(
@@ -1731,8 +1731,8 @@ struct DnsLookupClaim {
 }
 
 /// Owns one in-flight lookup's registry entry and semaphore permit while the
-/// blocking resolver runs. Dropping it — on success, error, cancellation, or
-/// panic — publishes a terminal state when necessary, removes the registry
+/// blocking resolver runs. Dropping it - on success, error, cancellation, or
+/// panic - publishes a terminal state when necessary, removes the registry
 /// entry, and releases the permit.
 struct DnsInflightGuard {
     key: DnsLookupKey,

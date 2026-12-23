@@ -8,7 +8,7 @@ body:
         Thanks for the proposal. This project is an unofficial Rust port of
         Hermes Agent, so requests fall into two buckets: **parity** with
         upstream Hermes Agent, and **port-specific** capabilities that
-        upstream does not have. Please say which one this is — it changes how
+        upstream does not have. Please say which one this is - it changes how
         the request is evaluated.
   - type: textarea
     id: problem

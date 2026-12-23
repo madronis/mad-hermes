@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# check-reproducible-build.sh — fail-closed release reproducibility gate.
+# check-reproducible-build.sh - fail-closed release reproducibility gate.
 #
 # Real mode rebuilds the release binary twice from the same checkout with two
 # disjoint, empty CARGO_TARGET_DIRs, packages each build into a deterministic

@@ -1614,7 +1614,7 @@ fn is_mpeg_audio_frame(bytes: &[u8]) -> bool {
 /// Validate an outbound media payload.
 ///
 /// Enforces an allowlist of recognized safe [`MediaKind`] formats (`Png`,
-/// `Jpeg`, `Gif`, `Webp`, `Pdf`, `Ogg`, `Mp3`, `Wav` — rejecting
+/// `Jpeg`, `Gif`, `Webp`, `Pdf`, `Ogg`, `Mp3`, `Wav` - rejecting
 /// [`MediaKind::Unknown`]) and explicitly rejects empty payloads, payloads
 /// larger than `max_bytes`, executable/script magic headers (ELF, Windows `MZ`,
 /// Mach-O/universal binaries, Unix `#!` shebangs), UTF-16 byte-order marks

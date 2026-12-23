@@ -1070,7 +1070,7 @@ pub async fn run_subagents_parallel(
 /// capacity checks, lineage, cancellation propagation, and child evidence. The
 /// semaphore bounds scheduling, while results are restored to input order.
 /// Children that share a prompt-cache cohort (`delegation.prefix_stagger_seconds`)
-/// wait — bounded by that knob — for their cohort's leader to write the shared
+/// wait - bounded by that knob - for their cohort's leader to write the shared
 /// cache before starting; a child stopped while it waited never starts.
 ///
 /// Each outcome carries the checks its child actually ran. Because the children
@@ -1348,8 +1348,8 @@ impl fmt::Debug for DelegationRoute {
 /// (`https://user:pass@host/` → `https://[REDACTED]@host/`).
 ///
 /// The surgery is textual so values a URL parser rejects (bare hosts, bad
-/// ports) still redact: everything before the last `@` of the authority —
-/// the text between the scheme's `://` and the first `/`, `?`, or `#` — is
+/// ports) still redact: everything before the last `@` of the authority -
+/// the text between the scheme's `://` and the first `/`, `?`, or `#` - is
 /// replaced, keeping the `@` separator. A value with no `@` in its authority
 /// is returned unchanged.
 #[must_use]
@@ -1418,7 +1418,7 @@ impl DelegationCohortChild {
     ///
     /// Only routes that benefit from provider prompt caching wait, and a child
     /// leasing from a pool with several entries binds its credential only
-    /// once it runs — after the gate — so it neither leads nor follows.
+    /// once it runs - after the gate - so it neither leads nor follows.
     #[must_use]
     pub fn joins_cohort(&self) -> bool {
         self.use_prompt_caching
@@ -1505,8 +1505,8 @@ impl LeaderSignal {
 
 /// Marks a leader [`LeaderProgress::Terminal`] when its run ends, however it ends.
 ///
-/// Held across the leader's delegated run — success, failure, or the task
-/// future itself being dropped — so a slow or aborted leader can never
+/// Held across the leader's delegated run - success, failure, or the task
+/// future itself being dropped - so a slow or aborted leader can never
 /// deadlock its cohort's followers on the wait alone.
 struct LeaderTerminalGuard(LeaderSignal);
 
@@ -1523,8 +1523,8 @@ impl Drop for LeaderTerminalGuard {
 /// Started together, every child's first request misses the provider cache
 /// and pays the full prefix. The gate splits the batch into cohorts (children
 /// expected to share one cache entry, see
-/// [`DelegationCohortChild::cohort_key`]) and lets each cohort's first child
-/// — its leader — run at once. It holds the rest of that cohort until the
+/// [`DelegationCohortChild::cohort_key`]) and lets each cohort's first child -
+/// its leader - run at once. It holds the rest of that cohort until the
 /// leader's first response has started, it has finished, or the cap elapses,
 /// whichever comes first. The wait is gone the moment the cache can be read,
 /// so the cost of opting in is close to one time-to-first-token, not a fixed
@@ -1609,9 +1609,9 @@ impl PromptCacheGate {
     /// Wait until `index`'s cohort gate opens.
     ///
     /// Returns immediately for leaders and children that join no cohort.
-    /// Returns `true` when the child may start — its cohort's leader produced
-    /// its first response, finished, or the cap elapsed, whichever came first
-    /// — and `false` when the delegation was stopped while the child waited,
+    /// Returns `true` when the child may start - its cohort's leader produced
+    /// its first response, finished, or the cap elapsed, whichever came first -
+    /// and `false` when the delegation was stopped while the child waited,
     /// in which case the caller must not start the child.
     pub async fn wait_for_cohort(&self, index: usize, cancel: &watch::Receiver<bool>) -> bool {
         let Some(leader) = self.leader_of(index) else {
@@ -1668,7 +1668,7 @@ const MAX_PREFIX_STAGGER_SECONDS: f64 = 60.0;
 /// `delegation.prefix_stagger_seconds` from the round-tripped upstream
 /// section, clamped to `0..=60` seconds.
 ///
-/// Zero — missing, negative, or non-numeric — keeps the warm-up wait off; a
+/// Zero - missing, negative, or non-numeric - keeps the warm-up wait off; a
 /// non-numeric value logs and opts out, matching the upstream knob.
 fn prefix_stagger_duration(config: &HermesConfig) -> Duration {
     let Some(raw) = config
@@ -1708,8 +1708,8 @@ fn route_uses_prompt_caching(config: &HermesConfig) -> bool {
 /// Every child of one batch runs through the parent agent's provider session,
 /// so they share one route, profile home, credential identity, frozen prompt
 /// scaffold, and tool catalog: one cohort, whose leader is the batch's first
-/// task. The credential itself is not visible at this layer — it is held by
-/// the shared provider session — so the identity is keyless and the route and
+/// task. The credential itself is not visible at this layer - it is held by
+/// the shared provider session - so the identity is keyless and the route and
 /// profile-home components carry the account scope.
 fn batch_cohort_children(agent: &AIAgent, count: usize) -> Vec<DelegationCohortChild> {
     let config = agent.config();
@@ -4574,7 +4574,7 @@ mod tests {
             other_route.clone(),
         ];
         let gate = PromptCacheGate::for_children(&children, Duration::from_secs(30)).unwrap();
-        // Task 0 joins nothing, so tasks 1-2 share a cohort led by task 1 —
+        // Task 0 joins nothing, so tasks 1-2 share a cohort led by task 1 -
         // not left ungated by an uncached first task.
         assert_eq!(gate.leader_of(0), None);
         assert_eq!(gate.leader_of(2), Some(1));

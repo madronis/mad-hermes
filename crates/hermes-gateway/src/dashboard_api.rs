@@ -3106,7 +3106,7 @@ mod files_api {
         true
     }
 
-    /// `GET /api/files` — list one workspace directory.
+    /// `GET /api/files` - list one workspace directory.
     async fn list_files(
         State(state): State<Arc<RuntimeState>>,
         Query(query): Query<FilesQuery>,
@@ -3179,7 +3179,7 @@ mod files_api {
         .await
     }
 
-    /// `GET /api/files/read` — read one workspace file as a base64 data URL.
+    /// `GET /api/files/read` - read one workspace file as a base64 data URL.
     async fn read_file(
         State(state): State<Arc<RuntimeState>>,
         Query(query): Query<FilesQuery>,
@@ -3300,7 +3300,7 @@ mod files_api {
         .await
     }
 
-    /// `POST /api/files/upload` — write one base64 data URL into the workspace.
+    /// `POST /api/files/upload` - write one base64 data URL into the workspace.
     async fn upload_file(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
         match upload_file_inner(state.as_ref(), &body).await {
             Ok(response) => (StatusCode::OK, Json(response)).into_response(),
@@ -3347,7 +3347,7 @@ mod files_api {
         .await
     }
 
-    /// `POST /api/files/mkdir` — create one workspace directory.
+    /// `POST /api/files/mkdir` - create one workspace directory.
     async fn make_directory(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
         match make_directory_inner(state.as_ref(), &body).await {
             Ok(response) => (StatusCode::OK, Json(response)).into_response(),
@@ -3411,7 +3411,7 @@ mod files_api {
         .await
     }
 
-    /// `DELETE /api/files` — remove one workspace file or directory.
+    /// `DELETE /api/files` - remove one workspace file or directory.
     async fn delete_entry(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Response {
         match delete_entry_inner(state.as_ref(), &body).await {
             Ok(response) => (StatusCode::OK, Json(response)).into_response(),

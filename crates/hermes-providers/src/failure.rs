@@ -755,9 +755,9 @@ const THROTTLE_PHRASES: [&str; 12] = [
 /// A 413 names a size, not which one: byte quantities, payload phrases, and
 /// token-cap or TPM wording classify as `ContextOverflow` (Groq reports
 /// per-request TPM oversize as a 413) even when throttle prose rides along,
-/// while throttle wording — rate limits, request frequency, quotas, "slow
+/// while throttle wording - rate limits, request frequency, quotas, "slow
 /// down", or time-qualified retry advice such as "try again in a few
-/// minutes" — classifies as `RateLimit`. Every other 413, including generic
+/// minutes" - classifies as `RateLimit`. Every other 413, including generic
 /// "try again" advice, names neither a cap nor a throttle and falls back to
 /// `ContextOverflow` as a byte cap.
 fn classify_413(message: &str) -> ProviderFailureClass {

@@ -29,8 +29,8 @@ Production rollout has **not** started; see the [rollout plan](https://example.o
 
 ## Sources
 
-[1] https://example.com/pilot-results — Pilot results
-[2] https://example.net/fcr-study — FCR study
+[1] https://example.com/pilot-results - Pilot results
+[2] https://example.net/fcr-study - FCR study
 """
 SOURCES = {"https://example.com/pilot-results", "https://example.net/fcr-study"}
 LINK = "https://example.org/rollout"
@@ -158,8 +158,8 @@ def test_image_sources_must_be_plain_image_files_and_quote_images_count(tmp_path
             code, result = run(tmp_path, base.replace("charts/uptime.png", bad), "--formats", formats)
             assert code == 2 and why in result["error"], result
             assert not (tmp_path / "out").exists()  # nothing written, Markdown-only included
-    quoted = base.replace('[2] https://example.net/fcr-study — FCR study',
-                          '[2] https://example.net/fcr-study — FCR study\n    > "Weekly trend: ![w](charts/renamed.png)"')
+    quoted = base.replace('[2] https://example.net/fcr-study - FCR study',
+                          '[2] https://example.net/fcr-study - FCR study\n    > "Weekly trend: ![w](charts/renamed.png)"')
     code, result = run(tmp_path, quoted, "--formats", "md,docx")
     assert code == 2 and "is not a PNG image" in result["error"], result  # a quote's image is checked too
     code, result = run(tmp_path, quoted.replace("charts/renamed.png", "charts/uptime.png"), "--formats", "md,docx")
@@ -170,7 +170,7 @@ def test_image_sources_must_be_plain_image_files_and_quote_images_count(tmp_path
 def test_ledger_keeps_multiline_evidence_caveats_and_literal_code(tmp_path):
     from report_export import read_docx_links
     text = ('# Results\n\nSee [1] and `data[0]`.\n\n```python\nrows[9] = "![literal](not.png)"\n```\n\n'
-            '## Sources\n[1] https://example.org/a — Study\n'
+            '## Sources\n[1] https://example.org/a - Study\n'
             '    <!--hermes-evidence:2--> > "Costs fell 40%.\n'
             '    <!--hermes-evidence-line-->This excludes start-up costs. [7]"\n'
             '    <!--/hermes-evidence-->\n'
@@ -185,7 +185,7 @@ def test_ledger_keeps_multiline_evidence_caveats_and_literal_code(tmp_path):
 
 
 def test_conflicting_source_ids_refuse_before_writing(tmp_path):
-    code, result = run(tmp_path, REPORT + '[1] https://example.org/other — Different\n')
+    code, result = run(tmp_path, REPORT + '[1] https://example.org/other - Different\n')
     assert code == 2 and 'duplicate' in result['error']
     assert not (tmp_path / 'out').exists()
 
@@ -265,7 +265,7 @@ def test_incomplete_export_never_changes_previous_snapshot(tmp_path):
 def test_source_titles_cannot_hide_unchecked_images_or_links(tmp_path):
     from report_export import read_docx_links
     _png(tmp_path / 'plot.png')
-    text = 'Study [1].\n## Sources\n[1] https://example.org/a — [Paper](https://example.org/b) ![Plot](plot.png)\n'
+    text = 'Study [1].\n## Sources\n[1] https://example.org/a - [Paper](https://example.org/b) ![Plot](plot.png)\n'
     code, result = run(tmp_path, text, '--formats', 'docx')
     assert code == 0, result
     links = read_docx_links(result['outputs']['docx']['path'])
@@ -358,7 +358,7 @@ def test_source_sections_quotes_caveats_and_appendix_stay_in_order(tmp_path, fmt
     text = """Results [2][1].
 
 ## Sources
-[2] https://example.org/b — Beta
+[2] https://example.org/b - Beta
     > "Pilot [data](https://example.org/evidence)."
 Pilot only. Do not extrapolate.
     > "After caveat."
@@ -367,7 +367,7 @@ Pilot only. Do not extrapolate.
 See [details](https://example.org/detail) [2].
 
 ## Sources
-[1] https://example.org/a — Alpha
+[1] https://example.org/a - Alpha
     > "Second section."
 Final qualification.
 
@@ -431,13 +431,13 @@ FOOTNOTE_QUOTE = """# Pilot
 
 Finding [^1].
 
-[^1]: https://example.org/study — Pilot
+[^1]: https://example.org/study - Pilot
 
 Limits of these findings:
 
 > Excludes rollout costs [^2].
 
-[^2]: https://example.org/costs — Cost appendix
+[^2]: https://example.org/costs - Cost appendix
 """
 
 
@@ -491,8 +491,8 @@ def test_multiline_ledger_quote_never_links_a_literal_reference(tmp_path, litera
     from report_export import read_docx_links, read_pdf_links
     quote = f'{first}\n> 90% completed the course [{literal}].'
     framed = quote.replace('\n', '\n    <!--hermes-evidence-line-->')
-    text = ('Pilot [1]. Budget [2].\n\n## Sources\n\n[1] https://example.org/pilot — Pilot\n'
-            f'    <!--hermes-evidence:2--> > "{framed}"\n    <!--/hermes-evidence-->\n[2] https://example.org/budget — Venue budget\n'
+    text = ('Pilot [1]. Budget [2].\n\n## Sources\n\n[1] https://example.org/pilot - Pilot\n'
+            f'    <!--hermes-evidence:2--> > "{framed}"\n    <!--/hermes-evidence-->\n[2] https://example.org/budget - Venue budget\n'
             '    > "The venue cost was capped."\n')
     formats = 'docx,pdf' if shutil.which('soffice') else 'docx'
     code, result = run(tmp_path, text, '--formats', formats)
@@ -519,7 +519,7 @@ def test_evidence_frame_preserves_blank_lines_and_inner_quotes_then_resumes_cita
 def test_incomplete_evidence_cannot_hide_a_caveat_or_consume_the_next_source():
     from report_md import parse_report, missing_sources
     report = parse_report('## Sources\n[1] https://example.org/a\n    > "Unclosed excerpt.\n'
-                          '> Ordinary caveat [37].\n[2] https://example.org/b — Another "study"\n'
+                          '> Ordinary caveat [37].\n[2] https://example.org/b - Another "study"\n'
                           '    > "Another quote [42]."\n')
     assert missing_sources(report) == [37]
     assert report.problems and 'unterminated' in report.problems[0]

@@ -15,8 +15,8 @@ example `X-Line-Signature` in `line.rs`, `X-Twilio-Signature` in `sms.rs`,
 SHA-256 callback signatures in `feishu.rs`, SHA-1 `msg_signature` XML in
 `wecom.rs` and `weixin.rs`, Ed25519 or HMAC verification in `qq.rs`, and
 timestamped HMAC in `dingtalk.rs`). The gateway, however, only exposes two
-dedicated inbound routes — `GET/POST /webhooks/whatsapp` and
-`POST /webhooks/msgraph` — plus the generic `POST /webhooks/{platform}`
+dedicated inbound routes - `GET/POST /webhooks/whatsapp` and
+`POST /webhooks/msgraph` - plus the generic `POST /webhooks/{platform}`
 route in `crates/hermes-gateway/src/server.rs` (`webhook_inner`), whose
 platform allowlist admits only `telegram`, `discord`, `slack`, `whatsapp`,
 `msgraph`, and `webhook` under the shared `x-hermes-signature` scheme.

@@ -708,7 +708,7 @@ impl OAuthClient {
         }
         if !Redactor::constant_time_eq(expected_state.as_bytes(), returned_state.as_bytes()) {
             return Err(HermesError::Security(
-                "OAuth CSRF state mismatch — possible cross-site request forgery".to_owned(),
+                "OAuth CSRF state mismatch - possible cross-site request forgery".to_owned(),
             ));
         }
         Ok(())

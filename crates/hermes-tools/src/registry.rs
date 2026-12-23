@@ -773,8 +773,8 @@ impl ToolRegistry {
     ///
     /// Returns `true` when inserted. Existing entries are never overwritten,
     /// and any name in [`CANONICAL_TOOL_ALIASES`] (for example `patch`) is
-    /// refused unconditionally — even before its canonical builtin
-    /// (`patch_file`) is registered — so callers cannot shadow alias
+    /// refused unconditionally - even before its canonical builtin
+    /// (`patch_file`) is registered - so callers cannot shadow alias
     /// resolution.
     pub fn try_register(&mut self, tool: Arc<dyn Tool>) -> bool {
         if self.tools.contains_key(tool.name()) || is_tool_alias(tool.name()) {

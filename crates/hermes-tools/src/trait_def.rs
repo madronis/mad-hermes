@@ -166,7 +166,7 @@ impl ToolResult {
 /// A landed call is one whose result is not an error: a denied, mismatched, or
 /// otherwise failed edit records nothing. The path is the resolved target the
 /// tool reports in its result metadata, falling back to the path the model
-/// requested. Pure parsing — the filesystem is never touched here, so a hosted
+/// requested. Pure parsing - the filesystem is never touched here, so a hosted
 /// caller can inspect the outcome before deciding whether host bookkeeping may
 /// resolve anything.
 #[must_use]

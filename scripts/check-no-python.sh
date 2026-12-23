@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# check-no-python.sh — fail-closed gate on the repository's Python scope.
+# check-no-python.sh - fail-closed gate on the repository's Python scope.
 #
 # The shipped product is the Rust workspace. Python is admitted only as
-# skill assets under skills/ and optional-skills/ — the user-facing
+# skill assets under skills/ and optional-skills/ - the user-facing
 # scripting surface of optional skills, never part of the runtime.
 #
 # The gate fails when a .py file is tracked, or appears untracked but not

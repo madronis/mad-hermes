@@ -191,15 +191,15 @@ def quote_in_evidence(quote: str, evidence: str) -> bool:
 
 def attach_quote(path: Path, source_id: int, quote: str, evidence: str) -> dict[str, Any]:
     """Attach a verbatim quote to a ledger entry after checking it against
-    the evidence text.  Raises SystemExit on unknown id or non-verbatim text —
+    the evidence text.  Raises SystemExit on unknown id or non-verbatim text -
     a quote the page does not contain is exactly the fabrication this guards
     against."""
     quote = (quote or "").strip()
     if len(normalize_ws(quote).split()) < 3:
-        raise SystemExit("error: quote too short — use at least 3 words of verbatim text")
+        raise SystemExit("error: quote too short - use at least 3 words of verbatim text")
     if not quote_in_evidence(quote, evidence):
         raise SystemExit(
-            "error: quote not found verbatim in the evidence text — "
+            "error: quote not found verbatim in the evidence text - "
             "copy the exact wording from the fetched page, do not paraphrase"
         )
     with LedgerLock(path):

@@ -133,7 +133,7 @@ them.
 
 ## Commit and pull request conventions
 
-- Follow Conventional Commits: `type(scope): subject` — for example
+- Follow Conventional Commits: `type(scope): subject` - for example
   `fix(gateway): scope shared-chat approvals to exact chat`. Types:
   `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `ci`,
   `security`. Keep the subject in the imperative, 72 characters or

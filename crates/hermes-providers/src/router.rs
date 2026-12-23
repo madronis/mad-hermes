@@ -605,8 +605,8 @@ impl ProviderEnablement {
 ///
 /// A cached hit (a provider that was enabled) and a cached miss (a provider
 /// that was disabled) are both served only for the snapshot they were
-/// computed from. When the snapshot changes — a provider got enabled or
-/// disabled — every answer is dropped before the lookup is answered, so the
+/// computed from. When the snapshot changes - a provider got enabled or
+/// disabled - every answer is dropped before the lookup is answered, so the
 /// change takes effect on the very next request.
 #[derive(Debug, Default)]
 pub struct ProviderEnablementCache {
@@ -1325,8 +1325,8 @@ enum ImplicitPrivatePolicy {
 ///
 /// A caller opt-in always wins. Otherwise the provider's policy decides whether
 /// its built-in loopback default or a strictly loopback override inherits
-/// private access; a non-loopback host — including TLS endpoints addressed by a
-/// DNS hostname such as `https://router.internal.local/v1` — never gains
+/// private access; a non-loopback host - including TLS endpoints addressed by a
+/// DNS hostname such as `https://router.internal.local/v1` - never gains
 /// implicit private access and must pass the explicit
 /// `security.allow_private_urls` + `security.allowed_private_provider_hosts`
 /// gates instead. Cloud metadata destinations remain blocked by the base-URL

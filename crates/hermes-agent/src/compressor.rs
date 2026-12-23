@@ -902,7 +902,7 @@ pub fn render_automation_carry_section(
 /// Any previously rendered balanced carry block is removed first and the
 /// cleaned body is redacted: stripping rejoins the fragments that surrounded
 /// a stale block, so a secret split across that block is replaced before the
-/// fresh carry section — itself redacted per record at render time — is
+/// fresh carry section - itself redacted per record at render time - is
 /// appended, and no post-stripping reconstruction can reach a wrapped,
 /// committed summary. Empty active state therefore clears stale carry data.
 /// An unmatched opening tag is only neutralized, never treated as permission
@@ -1591,8 +1591,8 @@ impl ContextCompressor {
     /// Precompute the bounded deterministic summary inputs for one range.
     ///
     /// Rendered entries are capped to the shared head+tail
-    /// [`MAX_SUMMARY_INPUT_BYTES`] budget — matching
-    /// [`build_bounded_transcript`] — so an unbounded transcript cannot spike
+    /// [`MAX_SUMMARY_INPUT_BYTES`] budget - matching
+    /// [`build_bounded_transcript`] - so an unbounded transcript cannot spike
     /// heap usage, and every excerpt-budget attempt reuses the same bounded
     /// entries instead of re-rendering the full range.
     fn prepare_deterministic_summary(
@@ -2545,7 +2545,7 @@ fn bounded_child_brief_fields(
 /// or the first user turn after the index-0 system prompt, where
 /// `build_child_prompt` places the delegated brief and where every compaction
 /// re-pins it), plus the final user turn only when it is the transcript's last
-/// message — a delegation brief retained verbatim as the closing turn. A
+/// message - a delegation brief retained verbatim as the closing turn. A
 /// latest user turn followed by assistant or tool activity, such as a user
 /// turn inside a tool loop, is untrusted mid-conversation input and is never
 /// inspected, so a pasted `<child_brief>` cannot be extracted from it.
@@ -3446,8 +3446,8 @@ fn truncate_single_line(text: &str, max_chars: usize) -> String {
 /// Assemble a bounded summarization transcript from `messages[..start]`.
 ///
 /// System prompts are skipped. Head and tail entries are preserved within the
-/// cumulative [`MAX_SUMMARY_INPUT_BYTES`] byte budget — each entry already
-/// bounded by [`render_transcript_entry`] — so unbounded history cannot spike
+/// cumulative [`MAX_SUMMARY_INPUT_BYTES`] byte budget - each entry already
+/// bounded by [`render_transcript_entry`] - so unbounded history cannot spike
 /// heap usage before head/tail truncation. Entries are emitted in
 /// chronological order: once anything spills to the tail (or is dropped from
 /// it), later entries never jump back into the head ahead of the omission

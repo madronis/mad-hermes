@@ -1,6 +1,6 @@
 # Roadmap
 
-This is the public roadmap for **Hermes — an unofficial Rust port of
+This is the public roadmap for **Hermes - an unofficial Rust port of
 Hermes Agent**. It records the current state truthfully, including what is
 unfinished and what is blocked on decisions only the repository owner can
 make. Items gated on owner decisions carry `TODO(owner):...` tokens,
@@ -28,7 +28,7 @@ that maintainers may execute unilaterally.
   workflow already defines four build targets, deterministic CycloneDX
   1.5 SBOMs with a fail-closed policy gate, keyless Sigstore signatures,
   SLSA build-provenance attestations, a fail-closed verification job,
-  and immutable release creation — but no standalone stable tag for
+  and immutable release creation - but no standalone stable tag for
   this port exists yet, and the workspace version is still `0.1.0`.
   The versioned tags visible in this repository's history (such as
   `v0.21.6`, `v1.0.0`, and `v2026.9.24`) are inherited upstream mirror
@@ -37,7 +37,7 @@ that maintainers may execute unilaterally.
   release artifacts remain `UNVERIFIED` (see `docs/AUDIT.md`).
 - **Governance, attribution, and community files are landing now.**
 
-## Milestone 1 — Naming, contacts, and attribution (blocked on owner)
+## Milestone 1 - Naming, contacts, and attribution (blocked on owner)
 
 Adopt the final project name and repository slug, retire upstream contact
 and metadata references, and record named maintainers.
@@ -53,7 +53,7 @@ and metadata references, and record named maintainers.
 - Attribution stays anchored in `NOTICE`, `UPSTREAM_ATTRIBUTION.md`, and
   `LICENSE` regardless of the chosen name.
 
-## Milestone 2 — First signed public release (`v0.1.0`)
+## Milestone 2 - First signed public release (`v0.1.0`)
 
 Ship a verifiable first release from the existing hand-rolled pipeline.
 
@@ -78,7 +78,7 @@ Remaining work:
   (`TODO(owner):first-release-tag`), push the first stable tag. Releases
   are immutable; consumers verify them with `SECURITY.md`.
 
-## Milestone 3 — Parity closure
+## Milestone 3 - Parity closure
 
 Close the remaining capability gaps against upstream.
 
@@ -89,7 +89,7 @@ Close the remaining capability gaps against upstream.
   `UPSTREAM_CHANGELOG.md`, and `SYNC_STATE`, and keep fixture and parity
   counts from drifting with a stats script.
 
-## Milestone 4 — Continuous assurance
+## Milestone 4 - Continuous assurance
 
 Close the remaining continuous-assurance gaps in CI.
 
@@ -109,7 +109,7 @@ Remaining work:
 - Keep upstream-drift issue escalation read-only and fail-closed until
   the owner grants `TODO(owner):upstream-drift-issues`.
 
-## Milestone 5 — Multi-platform distribution
+## Milestone 5 - Multi-platform distribution
 
 Match installers to the release matrix and reach package managers.
 
@@ -130,7 +130,7 @@ Remaining work:
 - After launch, extend packaging to `.deb`/`.rpm`, DMG/MSI/AppImage, and
   Windows arm64 if demand exists.
 
-## Milestone 6 — Documentation and community
+## Milestone 6 - Documentation and community
 
 - An mdBook documentation site bound to `TODO(owner):public-domain`,
   `llms.txt`, and a machine-readable sync-state record.

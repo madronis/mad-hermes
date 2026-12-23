@@ -10,7 +10,7 @@
 //!
 //! The guard reads only: it never loads or mutates a plugin, and looking a plugin up by its
 //! recorded catalog name never rewrites the installer-owned install record. Every marker of a
-//! profile's root is scanned — never only the first — so another plugin's marker, an unreadable
+//! profile's root is scanned - never only the first - so another plugin's marker, an unreadable
 //! marker folder, an unreadable marker, or an oversized one can never hide an active marker.
 //! An unreadable marker folder, or an unreadable or malformed marker, fails closed as a
 //! [`MarkerScanIssue`] unless `force` is set: the guard cannot prove the plugin is not the one
@@ -18,8 +18,8 @@
 //!
 //! A marker matches the plugin's key, manifest name (including a project copy and an overridden
 //! bundled copy), directory or folder name, link name, and recorded catalog name. Removing a
-//! category folder, or a link, asks about every plugin it leads to — including plugins
-//! symlinked into that category folder from elsewhere — with cycle protection and a bounded
+//! category folder, or a link, asks about every plugin it leads to - including plugins
+//! symlinked into that category folder from elsewhere - with cycle protection and a bounded
 //! fan-out.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -200,8 +200,8 @@ struct MarkerFolderListing {
 
 /// List the marker folder beneath `root`, bounded and deterministic.
 ///
-/// A missing folder marks nothing. A folder that cannot be opened — including one this
-/// process has no permission to read — fails closed as a
+/// A missing folder marks nothing. A folder that cannot be opened - including one this
+/// process has no permission to read - fails closed as a
 /// [`MarkerIssueKind::FolderUnreadable`]: the guard cannot prove no marker names the
 /// plugin, so `check_disable` and `check_remove` refuse unless `force` is set. Every
 /// enumerated entry counts against [`MAX_PROFILES_SCANNED`], so junk files cannot push
@@ -346,7 +346,7 @@ fn read_marker(
 
 /// Every marker of one root's marker folder.
 ///
-/// Every marker file is read — never only the first — and any unreadable or malformed marker
+/// Every marker file is read - never only the first - and any unreadable or malformed marker
 /// is returned as a fail-closed [`MarkerScanIssue`] instead of being silently ignored, so one
 /// broken marker can neither hide another plugin's marker nor stop the scan.
 pub fn scan_root_markers(root: &Path) -> MarkerScan {
@@ -398,8 +398,8 @@ impl DirectoryIdentity {
 /// `(profile, root)` pairs `home` reads as, written and resolved, without repeats.
 ///
 /// `<root>/profiles/<id>` is that named profile of `<root>`; any other home is the default
-/// profile of the root it is. The profile name keeps the home directory's own case — it is
-/// never lowercased — and marker stems match it case-insensitively, so a home spelled
+/// profile of the root it is. The profile name keeps the home directory's own case - it is
+/// never lowercased - and marker stems match it case-insensitively, so a home spelled
 /// `profiles/Prod` reads as the profile `Prod` and matches a `Prod.json` marker (or a
 /// `prod.json` one) without dropping case.
 fn home_readings(home: &Path) -> Vec<(String, PathBuf)> {
@@ -445,10 +445,10 @@ fn profile_home(root: &Path, profile: &str) -> PathBuf {
 ///
 /// With `whole_root`, or when `home` is the default profile's home (whose plugins the host
 /// runs), every marker of the home's root is asked about: a marker does not say which
-/// profile's copy of the plugin wrote it, so a remove — and a disable of a plugin the host
-/// runs for every profile — is refused for any profile's marker wherever it is asked.
+/// profile's copy of the plugin wrote it, so a remove - and a disable of a plugin the host
+/// runs for every profile - is refused for any profile's marker wherever it is asked.
 /// Otherwise the markers of the home's own readings are asked about, plus the marker of any
-/// other profile of the same root whose home is the directory `home` is — a marked name that
+/// other profile of the same root whose home is the directory `home` is - a marked name that
 /// is itself a link marks the directory it leads to, under that directory's own name too.
 /// Every marker of the folder is still scanned, so one marker never hides another, and an
 /// unreadable or malformed marker fails closed as a [`MarkerScanIssue`].
@@ -648,7 +648,7 @@ fn optional_string_field(object: &Map<String, Value>, key: &str) -> Option<Strin
 
 /// Build one typed install record from its raw JSON form.
 ///
-/// A `catalog` member that is an object — even an empty one — is kept as the block, so a
+/// A `catalog` member that is an object - even an empty one - is kept as the block, so a
 /// strict catalog-name read never falls back to the older top-level field past it.
 fn install_record_from_value(value: &Value) -> PluginInstallRecord {
     let empty = Map::new();
@@ -684,7 +684,7 @@ fn non_empty_text(name: &str) -> Option<String> {
 
 /// The catalog entry name one typed install record holds, read strictly.
 ///
-/// Only a non-empty text name counts. A record carrying a catalog block — even an empty one —
+/// Only a non-empty text name counts. A record carrying a catalog block - even an empty one -
 /// never falls back to the older top-level `catalog_name` field, and a name that is not text
 /// names nothing.
 #[must_use]
@@ -697,7 +697,7 @@ pub fn catalog_name_from_record(record: &PluginInstallRecord) -> Option<String> 
 
 /// The catalog entry name one raw install-record value holds, read strictly.
 ///
-/// Only a non-empty JSON text string counts. A `catalog` object — even an empty one — outranks
+/// Only a non-empty JSON text string counts. A `catalog` object - even an empty one - outranks
 /// the older top-level `catalog_name` field, and a name that is not a string names nothing.
 #[must_use]
 pub fn catalog_name_from_raw_record(record: &Value) -> Option<String> {
@@ -887,7 +887,7 @@ fn manifest_name_in(dir: &Path) -> HermesResult<Option<String>> {
 ///
 /// Collects the key, the folder and link names on the way (as written and resolved), the
 /// manifest name of the installed copy and of every copy in `extra_copies` that shares the key
-/// (a project copy, an overridden bundled copy), and the recorded catalog name — by the full
+/// (a project copy, an overridden bundled copy), and the recorded catalog name - by the full
 /// key and by the folder name. The records are read, never written.
 ///
 /// # Errors
@@ -1030,7 +1030,7 @@ enum LinkResolution {
 ///
 /// The whole link path is resolved component by component, so links reached through other
 /// links and `..` steps are followed explicitly. A chain that re-enters a directory it
-/// already resolved — including one of the link's own ancestors, a `..`-style self-loop —
+/// already resolved - including one of the link's own ancestors, a `..`-style self-loop -
 /// is [`LinkResolution::Loop`]; a chain that ends at a missing path or a file is
 /// [`LinkResolution::Dangling`]; anything else ends at a directory.
 fn resolve_directory_link(link: &Path) -> HermesResult<LinkResolution> {
@@ -1370,8 +1370,8 @@ pub enum GuardOutcome {
 /// loads.
 #[derive(Clone)]
 pub struct GuardRequest<'a> {
-    /// The plugin the caller acts on, as the caller names it: a plugin key, or — for a
-    /// remove — also a category folder or link name.
+    /// The plugin the caller acts on, as the caller names it: a plugin key, or - for a
+    /// remove - also a category folder or link name.
     pub plugin: &'a str,
     /// Home of the profile this process serves.
     pub home: &'a Path,
@@ -1400,7 +1400,7 @@ impl fmt::Debug for GuardRequest<'_> {
 /// Refusal guard for disabling or removing a plugin that runs a profile elsewhere.
 ///
 /// Every check reads only: a refused disable must not load the plugin first, so the guard
-/// reads manifests, install records, and markers — never plugin code — and never writes.
+/// reads manifests, install records, and markers - never plugin code - and never writes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PluginRunningGuard;
 
@@ -1437,8 +1437,8 @@ impl PluginRunningGuard {
     /// Refuse a disable while a marker names any name of `identities`.
     ///
     /// Asks about the markers that cover `home`: the home's own readings, any other profile of
-    /// the same root whose home is the same directory, and — when `home` is the default
-    /// profile's home, whose plugins the host runs — every profile of the root.
+    /// the same root whose home is the same directory, and - when `home` is the default
+    /// profile's home, whose plugins the host runs - every profile of the root.
     #[must_use]
     pub fn check_disable_with_identities(
         &self,
@@ -1578,7 +1578,7 @@ fn build_outcome(
 /// What removing one plugin forgets, and what it must preserve.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemovalCleanupPlan {
-    /// Config keys forgotten with the removed plugin — its own key among them, even when a
+    /// Config keys forgotten with the removed plugin - its own key among them, even when a
     /// linked category also lists it.
     pub forgotten_keys: BTreeSet<String>,
     /// Names a surviving plugin also claims: the surviving plugin's config, MCP servers, and
@@ -1592,7 +1592,7 @@ pub struct RemovalCleanupPlan {
 /// Every name the removed plugins claim is forgotten, unless a plugin that stays installed
 /// claims it too: a name shared with a surviving plugin is that plugin's entry, and its
 /// config, MCP servers, and toolset survive. Removing a link keeps the tree it leads to, so
-/// only the spellings that go away with the link are forgotten — the removal key itself,
+/// only the spellings that go away with the link are forgotten - the removal key itself,
 /// its bare name, and every place key reached only through the link.
 ///
 /// # Errors
@@ -1614,8 +1614,8 @@ pub fn plan_removal_cleanup(
     let mut candidates: BTreeSet<String> = BTreeSet::new();
     if is_link {
         // Only the link goes: the tree it leads to stays, so the tree's own names are
-        // kept, while every spelling reached only through the link — the removal key,
-        // its bare name, and the place keys below it — is forgotten.
+        // kept, while every spelling reached only through the link - the removal key,
+        // its bare name, and the place keys below it - is forgotten.
         candidates.insert(name.to_owned());
         if let Some(link_name) = Path::new(name).file_name().and_then(|part| part.to_str()) {
             candidates.insert(link_name.to_owned());
@@ -1776,7 +1776,7 @@ mod tests {
 
     #[test]
     fn a_catalog_name_the_record_does_not_hold_matches_no_marker() {
-        // Raw-record rules: text only, and a catalog block — even an empty one — outranks the
+        // Raw-record rules: text only, and a catalog block - even an empty one - outranks the
         // older field.
         assert_eq!(
             catalog_name_from_raw_record(&json!({"catalog": {"name": "entry"}})),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# check-shell-syntax.sh — parse every tracked shell script without running it.
+# check-shell-syntax.sh - parse every tracked shell script without running it.
 #
 # `bash -n` reads only its first file argument (`bash -n scripts/*.sh` checks
 # one script), so each script gets a call of its own. Every script is parsed

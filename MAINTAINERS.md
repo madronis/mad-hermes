@@ -39,7 +39,7 @@ This repository is a Rust port of an upstream implementation, and it
 shares git history with it. Synchronization is a maintainer activity
 and follows these rules:
 
-1. `SYNC_STATE` records the upstream repository and the merge-base —
+1. `SYNC_STATE` records the upstream repository and the merge-base -
    the upstream commit this branch actually contains. It is advanced
    only through reviewed merges of upstream; it is never edited
    independently.
@@ -76,8 +76,8 @@ Releases follow `VERSIONING.md`:
    SBOM per target, enforces the SBOM guarantees, keyless-signs every
    archive, SBOM, and checksum file with Sigstore, and records SLSA
    build-provenance attestations.
-4. A fail-closed `verify` job must pass — signatures, checksums, and
-   attestations are all re-verified — before the GitHub Release is
+4. A fail-closed `verify` job must pass - signatures, checksums, and
+   attestations are all re-verified - before the GitHub Release is
    created.
 5. Consumers verify artifacts as described in `SECURITY.md`
    ("Release Artifact Verification").

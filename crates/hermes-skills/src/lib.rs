@@ -3,15 +3,15 @@
 //!
 //! The crate is organized around three invariants:
 //!
-//! - **Confined lifecycle** — every skill read is confined with
+//! - **Confined lifecycle** - every skill read is confined with
 //!   [`hermes_security::PathPolicy`], and every mutation (create, patch,
 //!   remove, install) is restricted to the user's `<HERMES_HOME>/skills`
 //!   tree, rejecting symlinks and traversal.
-//! - **Deterministic catalog** — discovery is de-duplicated by name with
+//! - **Deterministic catalog** - discovery is de-duplicated by name with
 //!   `UserHome` winning over `Project` > `Bundled` > `Optional` and sorted by
 //!   name, so the compact catalog index rendered for the system prompt is
 //!   byte-stable.
-//! - **Prompt-caching safety** — skill invocations (`/<skill-name> ...`) are
+//! - **Prompt-caching safety** - skill invocations (`/<skill-name> ...`) are
 //!   rendered into the *user* message channel via
 //!   [`build_user_message_injection`] and never mutate the system prompt.
 //!

@@ -270,8 +270,8 @@ impl SsrfPolicy {
     ///
     /// Combines [`SsrfPolicy::validate_url`] with actual host resolution
     /// (`std::net::ToSocketAddrs`): the URL is parsed and checked as usual, the host
-    /// is resolved to concrete [`std::net::SocketAddr`]s, and — unless `allow_private`
-    /// is set — every resolved address is passed through [`SsrfPolicy::validate_ip`].
+    /// is resolved to concrete [`std::net::SocketAddr`]s, and - unless `allow_private`
+    /// is set - every resolved address is passed through [`SsrfPolicy::validate_ip`].
     /// This closes the DNS rebinding window between "URL looks public" and "connection
     /// goes somewhere else": a host that resolves to no address, or to any non-public
     /// address, is rejected with [`hermes_core::HermesError::Security`].

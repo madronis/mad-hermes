@@ -391,7 +391,7 @@ impl SkillManager {
                     results: applied.iter().map(|entry| entry.result.clone()).collect(),
                     failed_index: Some(index),
                     error: Some(format!(
-                        "operations[{index}] ({} on '{}') failed: {error} — batch aborted, {}.",
+                        "operations[{index}] ({} on '{}') failed: {error} - batch aborted, {}.",
                         operation.action.as_str(),
                         operation.name,
                         rollback.note

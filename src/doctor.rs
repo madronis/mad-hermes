@@ -176,7 +176,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
         return printer.value(&report);
     }
 
-    printer.line(&format!("Hermes doctor — {}", report.status))?;
+    printer.line(&format!("Hermes doctor - {}", report.status))?;
     printer.line(&format!("Profile: {}", report.profile))?;
     printer.line(&format!("Home: {}", report.home))?;
     for check in &report.checks {

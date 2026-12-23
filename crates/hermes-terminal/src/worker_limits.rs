@@ -218,8 +218,8 @@ fn collect_memory_override(raw: &str, overrides: &mut Vec<u64>) {
 /// Every host file this module consults (`/proc/meminfo`,
 /// `/proc/self/cgroup`, `oom_score_adj`) is a kernel pseudo-file: tiny,
 /// regular, and never a FIFO or symlink. A hostile or corrupt filesystem
-/// could otherwise stall the reader on a FIFO — the bound is resolved on the
-/// job dispatch path — or redirect it through a symlink. The file is therefore
+/// could otherwise stall the reader on a FIFO - the bound is resolved on the
+/// job dispatch path - or redirect it through a symlink. The file is therefore
 /// opened non-blocking and without following the final component on Unix, the
 /// opened descriptor itself must pass [`read_bounded_regular_text`]'s
 /// regular-file check (Linux `/proc` and `/sys/fs/cgroup` pseudo-files report
@@ -319,8 +319,8 @@ fn cgroup_v2_relative_path(content: &str) -> Option<&str> {
 /// ancestor, walking strictly downward from `root`.
 ///
 /// On Unix the root is opened exactly once as an `O_NOFOLLOW | O_DIRECTORY`
-/// descriptor, and every component below it — each intermediate directory and
-/// each final `memory.max` file — is opened relative to that pinned descriptor
+/// descriptor, and every component below it - each intermediate directory and
+/// each final `memory.max` file - is opened relative to that pinned descriptor
 /// with `O_NOFOLLOW`. There is no separate metadata check followed by a
 /// canonicalization that a concurrent rename could race: no component of the
 /// path can be swapped for a symlink between validation and use, so a planted
@@ -855,8 +855,8 @@ fn build_memory_scope(unit_suffix: &str, memory_max_bytes: u64) -> Option<Memory
 
 /// Probe once whether `systemd-run --user --scope` really works.
 ///
-/// The binary being on `PATH` is not enough — system services and containers
-/// routinely lack the user D-Bus bus — so the probe actually starts
+/// The binary being on `PATH` is not enough - system services and containers
+/// routinely lack the user D-Bus bus - so the probe actually starts
 /// `<systemd-run> --version` inside a real scope, with the computed
 /// `MemoryMax` and the same flags a worker spawn would use, and accepts the
 /// verdict of that exit status. The probe payload is `systemd-run --version`

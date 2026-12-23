@@ -8,16 +8,16 @@
 //!
 //! The pipeline is deliberately simple:
 //!
-//! 1. **accept** — `PlatformOutbox::try_enqueue` pushes an envelope onto a
+//! 1. **accept** - `PlatformOutbox::try_enqueue` pushes an envelope onto a
 //!    bounded Tokio channel, returning [`OutboundDeliveryReceipt::RejectedFull`]
 //!    immediately when the in-flight window is saturated;
-//! 2. **ack** — the sender receives a `tokio::sync::mpsc::Receiver` that yields
+//! 2. **ack** - the sender receives a `tokio::sync::mpsc::Receiver` that yields
 //!    a final [`OutboundDeliveryReceipt`] once the worker finishes;
-//! 3. **worker** — a `tokio::task::JoinHandle` drains the channel, redacts the
+//! 3. **worker** - a `tokio::task::JoinHandle` drains the channel, redacts the
 //!    message text against the configured [`SecretScope`], invokes
 //!    [`OutboundTransport::deliver`], and applies bounded exponential backoff
 //!    on transient (408 / 429 / 5xx) errors only;
-//! 4. **outbox** — `PlatformOutbox::shutdown` tears down the sender and waits
+//! 4. **outbox** - `PlatformOutbox::shutdown` tears down the sender and waits
 //!    for the worker to finish every queued item within a five-second budget.
 
 use std::collections::BTreeMap;

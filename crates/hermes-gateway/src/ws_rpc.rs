@@ -326,7 +326,7 @@ pub(crate) fn stored_session(
 ///
 /// A stored-read selector (transcript/history/info/usage/context breakdown)
 /// handed a physical segment id resolves the conversation's logical owner
-/// first — the mapping `session.resume` applies — so the read lands on the
+/// first - the mapping `session.resume` applies - so the read lands on the
 /// owner's rows instead of restoring the segment. The copied-owner-id refusal
 /// is surfaced as a named `NOT_FOUND` error, never an internal one.
 pub(crate) fn resolved_session_owner(

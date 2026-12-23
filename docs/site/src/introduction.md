@@ -17,7 +17,7 @@ and fail-closed network boundaries before it runs.
 This project is **an unofficial Rust port of Hermes Agent**. It is not
 affiliated with, endorsed by, or sponsored by the upstream project or its
 authors. The port shares git history with upstream and tracks upstream
-releases through reviewed merges — see [Upstream parity tracking](parity.md)
+releases through reviewed merges - see [Upstream parity tracking](parity.md)
 for how that tracking is recorded and machine-checked. The project is
 distributed under the MIT license and preserves the upstream copyright and
 fork notices in `LICENSE`.
@@ -50,7 +50,7 @@ of time and served statically by the gateway.
 | `web/` | Companion React 19 dashboard (not a workspace crate), served by the gateway under a hardened `Content-Security-Policy`. |
 
 Every crate compiles under `#![forbid(unsafe_code)]` with `clippy::pedantic`,
-`unwrap_used`/`expect_used`, and `missing_docs` guards — see
+`unwrap_used`/`expect_used`, and `missing_docs` guards - see
 [Security invariants](security.md).
 
 ## Zero Python runtime core
@@ -63,7 +63,7 @@ installs only `ca-certificates` and ships no interpreter, so the host's
 `python3` is invoked only when a user runs Python code through the
 `code_execution` operation or executes an optional upstream skill helper
 written in Python. The user-facing surfaces are the `hermes` CLI, the
-terminal interface, the gateway, and the dashboard — none of them are
+terminal interface, the gateway, and the dashboard - none of them are
 implemented in Python.
 
 ## Honest status
@@ -74,7 +74,7 @@ This project is pre-release and says so plainly:
   sets `publish = false`, and release engineering has been exercised only
   inside CI. Published artifacts are `UNVERIFIED` until the first `v0.1.0`
   tag is approved (`TODO(owner):first-release-tag` in `docs/OWNER_ACTIONS.md`)
-  — see [Release engineering](releases.md).
+  - see [Release engineering](releases.md).
 - **Partial upstream configuration compatibility.** Not every upstream
   `config.yaml` key has a counterpart here.
 - **A different web dashboard.** The React dashboard is a different

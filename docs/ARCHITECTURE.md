@@ -112,7 +112,7 @@ flowchart TD
 
 Dashed edges are only compiled when their enabling feature is turned on:
 
-- `hermes-gateway` → `hermes-media` — enabled by the `media-stt` feature.
+- `hermes-gateway` → `hermes-media` - enabled by the `media-stt` feature.
 
 ## Crate inventory
 

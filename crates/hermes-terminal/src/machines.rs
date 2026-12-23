@@ -200,7 +200,7 @@ impl MachineRegistry {
 
     /// Update the tracked working directory when the generation still matches.
     ///
-    /// Returns `Ok(false)` — silently discarding the update — when the machine
+    /// Returns `Ok(false)` - silently discarding the update - when the machine
     /// was removed or re-registered since the caller resolved its binding.
     /// The update is applied and `Ok(true)` returned only on an exact
     /// generation match.

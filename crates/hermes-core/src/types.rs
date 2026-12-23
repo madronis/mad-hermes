@@ -316,7 +316,7 @@ fn sniff_video_container(bytes: &[u8]) -> Option<VideoContainer> {
 
 /// Whether the bytes carry a genuine MPEG program, transport, or M2TS stream.
 ///
-/// A lone `0x47` sync byte proves nothing — any text byte could match it — so
+/// A lone `0x47` sync byte proves nothing - any text byte could match it - so
 /// transport streams must repeat the 188-byte packet rhythm and M2TS must
 /// repeat it behind its 4-byte timecode prefix before either counts as MPEG.
 fn is_mpeg_stream(bytes: &[u8]) -> bool {
@@ -964,9 +964,9 @@ impl ApprovalAudience {
         if !self.is_shared_chat() {
             String::new()
         } else if self.declares_approver_restriction() {
-            "Shared chat approval — only configured approvers can answer.".to_owned()
+            "Shared chat approval - only configured approvers can answer.".to_owned()
         } else {
-            "Shared chat approval — any authorized member of this chat can answer.".to_owned()
+            "Shared chat approval - any authorized member of this chat can answer.".to_owned()
         }
     }
 }
@@ -1169,13 +1169,13 @@ mod tests {
         let unrestricted = shared(&["*"], false);
         assert_eq!(
             unrestricted.audience_line(),
-            "Shared chat approval — any authorized member of this chat can answer."
+            "Shared chat approval - any authorized member of this chat can answer."
         );
 
         for restricted in [shared(&["carol"], true), shared(&[], false)] {
             assert_eq!(
                 restricted.audience_line(),
-                "Shared chat approval — only configured approvers can answer."
+                "Shared chat approval - only configured approvers can answer."
             );
             assert!(restricted.declares_approver_restriction());
             assert!(!restricted.allows_permanent_always(false));

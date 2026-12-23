@@ -35,7 +35,7 @@
 //!   a pin that differs from the user's config file (judged on expanded
 //!   values while raw `${VAR}` placeholders stay untouched in the persisted
 //!   file), a backend name the host resolves to something else, and a Remote
-//!   Config lock — and a combined settings-plus-selection update commits
+//!   Config lock - and a combined settings-plus-selection update commits
 //!   atomically. Settings may never carry the family's own selection key.
 //!
 //! Every surface fails closed: oversized or control-bearing keys and values,
@@ -85,7 +85,7 @@ pub const MAX_NESTED_SETTING_NODES: usize = 1024;
 
 /// Whether `key` is a dotted setting key a service accepts: non-empty, within
 /// the key bound, free of control characters, and made only of non-empty
-/// segments that carry no path separator — a dotted key cannot express a
+/// segments that carry no path separator - a dotted key cannot express a
 /// `..` component without an empty segment or a `/`, so no traversal or
 /// path-shaped fragment rides into a lookup or a log line.
 fn validate_setting_key(key: &str) -> HermesResult<()> {
@@ -199,7 +199,7 @@ pub fn is_secret_key(key: &str) -> bool {
 /// The explicit allowlist of non-secret host settings a plugin may read:
 /// every non-secret key of the `terminal`, `browser`, `web`, `gateway`,
 /// `voice`, and `auxiliary.vision` sections of the default schema. Secret
-/// bearers — `auxiliary.vision.api_key`, the live-voice `auth` blocks — are
+/// bearers - `auxiliary.vision.api_key`, the live-voice `auth` blocks - are
 /// left out on purpose; a plugin's own namespace answers below.
 pub const HOST_SETTINGS_ALLOWLIST: &[&str] = &[
     // auxiliary.vision
@@ -373,8 +373,8 @@ pub const HOST_SETTINGS_ALLOWLIST: &[&str] = &[
 ///
 /// Beyond the [`HOST_SETTINGS_ALLOWLIST`], a plugin may read only its own
 /// `terminal.<plugin>_*` and `browser.<plugin>.*` namespace. Namespace
-/// ownership is judged against every installed or configured plugin —
-/// regardless of enabled/disabled state or load order — so one plugin can
+/// ownership is judged against every installed or configured plugin -
+/// regardless of enabled/disabled state or load order - so one plugin can
 /// never read a key another installed or configured plugin owns, and a
 /// disabled or not-yet-loaded sibling still fences its own namespace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -421,7 +421,7 @@ impl HostSettingsPolicy {
         Self::default()
     }
 
-    /// A policy over the names of every installed or configured plugin —
+    /// A policy over the names of every installed or configured plugin -
     /// enabled or disabled, loaded or not. Every name is validated before
     /// any is recorded, so a malformed entry never leaves a partial policy.
     pub fn with_plugins<I, S>(names: I) -> HermesResult<Self>
@@ -758,7 +758,7 @@ pub fn is_reserved_plugins_subkey(subkey: &str) -> bool {
 /// section, kept as a read-only fallback for `settings.get`.
 ///
 /// The section must be a slug and must not name any reserved top-level
-/// section the host or a bundled component reads — those fail closed. The
+/// section the host or a bundled component reads - those fail closed. The
 /// fallback only ever answers reads; nothing is written back to it, and it
 /// never alters any unrelated configuration warning list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -938,8 +938,8 @@ pub fn provider_section(family: &str) -> HermesResult<&'static str> {
 }
 
 /// The one URL filter provider listings and provider settings share: only
-/// public `http(s)` URLs without embedded credentials pass — exactly what the
-/// outbound fetch policy validates — so a non-`http(s)` scheme, credentials in
+/// public `http(s)` URLs without embedded credentials pass - exactly what the
+/// outbound fetch policy validates - so a non-`http(s)` scheme, credentials in
 /// the URL, or a loopback or private target is refused.
 pub fn validate_provider_url(raw: &str) -> HermesResult<()> {
     if raw.len() > MAX_SETTING_VALUE_BYTES {
@@ -952,7 +952,7 @@ pub fn validate_provider_url(raw: &str) -> HermesResult<()> {
 
 /// The URL a scalar value carries, when it is URL-shaped at all: any text
 /// with a `scheme://` separator. The shared filter then judges the scheme,
-/// credentials, and target — so a non-`http(s)` URL is refused instead of
+/// credentials, and target - so a non-`http(s)` URL is refused instead of
 /// slipping past a prefix check.
 fn url_text(value: &Value) -> Option<&str> {
     let text = value.as_str()?.trim();
@@ -1213,7 +1213,7 @@ impl PluginSettingsService {
     }
 
     /// `settings.provider(family, key)`: read one provider setting of
-    /// `family` from its config section — `transcription` reads `stt` — and
+    /// `family` from its config section - `transcription` reads `stt` - and
     /// validate the returned subtree through the same filter as
     /// [`Self::providers`]: every nested key must be non-secret and every
     /// nested URL-shaped value must be a public `http(s)` URL without embedded
@@ -1242,7 +1242,7 @@ impl PluginSettingsService {
     }
 
     /// `settings.providers(family)`: the provider names configured in the
-    /// family's section — its sub-mappings — each validated through the
+    /// family's section - its sub-mappings - each validated through the
     /// shared URL filter: one bad provider URL refuses the whole listing
     /// instead of quietly hiding the entry.
     pub fn providers(&self, family: &str) -> HermesResult<Vec<String>> {
@@ -1492,8 +1492,8 @@ pub enum SecretsDeleteReceipt {
 /// Hardened `secrets.set` / `secrets.delete` over the calling profile's
 /// `.env`.
 ///
-/// A plugin may only store or remove a name it declared — in `requires_env`,
-/// `optional_env`, or as a required config-schema secret — and never a name
+/// A plugin may only store or remove a name it declared - in `requires_env`,
+/// `optional_env`, or as a required config-schema secret - and never a name
 /// the env writer's denylist or the Hermes-internal denylist reserves, and
 /// never a name another installed plugin requires; names that are optional
 /// everywhere stay shareable. Values travel in [`Zeroizing<String>`], never
@@ -1606,7 +1606,7 @@ impl PluginSecretsService {
 /// Expand `${NAME}` placeholders in a raw config value through `lookup`.
 ///
 /// A placeholder whose name is not a bounded ASCII `UPPER_SNAKE`
-/// environment name, or that `lookup` cannot answer, is left untouched — so
+/// environment name, or that `lookup` cannot answer, is left untouched - so
 /// an unresolvable pin never silently becomes an empty one, and the raw
 /// `${VAR}` text always survives verbatim in the persisted config file.
 pub fn expand_config_value(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
@@ -1901,7 +1901,7 @@ fn validate_backend_settings(
 /// with no action in flight; a Remote Config lock refuses the family or
 /// selection; the requested backend must be the name the host resolves it to
 /// (judged on expanded config); and when the user's config file already pins
-/// the family, the pin — judged on its expanded value — must match, while the
+/// the family, the pin - judged on its expanded value - must match, while the
 /// raw `${VAR}` placeholder stays untouched in the persisted file. A
 /// combined settings-and-selection update commits in one transaction: every
 /// guard runs before the first mutation, so a refusal leaves the document
@@ -1947,7 +1947,7 @@ impl PluginBackendsService {
         })
     }
 
-    /// Seed one raw persisted config value — the user's own pin or setting —
+    /// Seed one raw persisted config value - the user's own pin or setting -
     /// placeholder text included.
     pub fn with_config_value(mut self, key: &str, raw_value: &str) -> HermesResult<Self> {
         validate_setting_key(key)?;
@@ -1984,8 +1984,8 @@ impl PluginBackendsService {
 
     /// Teach the service one host resolution: `alias` of `family` resolves to
     /// `canonical`, so a selection of the alias is refused. The alias is a
-    /// backend slug; the canonical name is raw config text — a `${VAR}`
-    /// placeholder included — expanded when the resolution is judged.
+    /// backend slug; the canonical name is raw config text - a `${VAR}`
+    /// placeholder included - expanded when the resolution is judged.
     pub fn with_resolution(
         mut self,
         family: BackendFamily,
@@ -2059,8 +2059,8 @@ impl PluginBackendsService {
     }
 
     /// The shared selection guard: the Remote Config lock, the host
-    /// resolution of the requested backend name, and the user's existing pin
-    /// — judged on expanded values — all run before anything commits.
+    /// resolution of the requested backend name, and the user's existing pin -
+    /// judged on expanded values - all run before anything commits.
     fn check_selection(&self, family: BackendFamily, backend: &str) -> HermesResult<()> {
         validate_slug(backend, "backend")?;
         if self.remote.is_locked(family, backend) {
@@ -2101,8 +2101,8 @@ impl PluginBackendsService {
     }
 
     /// Commit one selection after every guard passed: the selection is
-    /// recorded and — only when the user's config file does not already pin
-    /// the family — written into the document as a literal, so a raw
+    /// recorded and - only when the user's config file does not already pin
+    /// the family - written into the document as a literal, so a raw
     /// `${VAR}` pin is never rewritten with its expanded value.
     fn commit_selection(
         &mut self,
@@ -2135,7 +2135,7 @@ impl PluginBackendsService {
     }
 
     /// `backends.update_config`: change the plugin's backend settings of
-    /// `family` and — when `select` names a backend — commit the selection
+    /// `family` and - when `select` names a backend - commit the selection
     /// with them in one transaction.
     ///
     /// Every guard runs before the first mutation: the call context, the
@@ -2144,7 +2144,7 @@ impl PluginBackendsService {
     /// user's existing pin. A settings entry that names the family's own
     /// selection key is refused, so this path can never bypass
     /// [`Self::select`] or a Remote Config selection lock. A refusal leaves
-    /// the document and the committed selections exactly as they were — the
+    /// the document and the committed selections exactly as they were - the
     /// settings are never partially saved while a selection is locked.
     pub fn update_config(
         &mut self,
@@ -2287,7 +2287,7 @@ mod tests {
             assert!(matches!(err, HermesError::Security(_)), "{key}: {err:?}");
         }
 
-        // Malformed keys — empty, control-bearing, traversal-shaped — are
+        // Malformed keys - empty, control-bearing, traversal-shaped - are
         // refused before any lookup.
         for key in [
             "",
@@ -2374,7 +2374,7 @@ mod tests {
         }
 
         // Registering a plugin after construction fences its namespace at
-        // once — the load-order gap stays closed.
+        // once - the load-order gap stays closed.
         let mut late = HostSettingsPolicy::with_plugins(["alpha"]).unwrap();
         assert!(late.may_read("alpha", "terminal.beta_cmd").is_err());
         late.install_plugin("beta").unwrap();
@@ -3027,8 +3027,8 @@ mod tests {
             Some("${TTS_PROVIDER}")
         );
 
-        // A pin that already differs from the user's config file — judged on
-        // the expanded value — is refused.
+        // A pin that already differs from the user's config file - judged on
+        // the expanded value - is refused.
         let mut mismatched = tts_service();
         let err = mismatched
             .select(&idle_delegated(), BackendFamily::Tts, "elevenlabs")

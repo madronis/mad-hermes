@@ -532,7 +532,7 @@ impl StateStore {
     ///
     /// A corruption error from [`StateStore::open`] or from `quick_check()`, or a
     /// `quick_check()` result of `false`, triggers one `quarantine_and_reopen()`
-    /// attempt — unless the only damage a full integrity check reports is in
+    /// attempt - unless the only damage a full integrity check reports is in
     /// the store's own `messages_fts` search index, the finding list was not
     /// truncated by the integrity check's finding budget, and the rebuilt
     /// index passes a full post-repair integrity check with an `ok` verdict;
@@ -675,14 +675,14 @@ impl StateStore {
     /// its own search-index objects: the `messages_fts` FTS5 virtual table,
     /// the five `messages_fts_*` shadow tables SQLite drops together with
     /// it, and the three `messages_fts_*` sync triggers. `messages` rows are
-    /// only ever read — never written, dropped, or lost — a same-named object
+    /// only ever read - never written, dropped, or lost - a same-named object
     /// that is not this schema's FTS5 virtual table is refused instead of
     /// replaced, and no other table, trigger, or database is touched.
     ///
     /// The rebuild is bounded: one `IMMEDIATE` transaction drops and recreates
     /// the index, refills it from every stored message, verifies the result
     /// with FTS5's own `integrity-check` command plus row-count parity, and
-    /// commits — or rolls back, leaving the store exactly as it was.
+    /// commits - or rolls back, leaving the store exactly as it was.
     pub fn repair_fts_index(&self) -> HermesResult<()> {
         let mut connection = self.lock()?;
         repair_fts_index_conn(&mut connection)
@@ -734,7 +734,7 @@ impl StateStore {
     ///
     /// Runs a full `PRAGMA integrity_check` and rebuilds `messages_fts` only
     /// when every reported finding names this store's own search index and
-    /// the finding list was not truncated at [`INTEGRITY_FINDING_CAP`] — the
+    /// the finding list was not truncated at [`INTEGRITY_FINDING_CAP`] - the
     /// messages themselves are sound, so quarantining the WAL sidecar cannot
     /// help and must not discard a healthy store's sidecars. A check that
     /// reports the single `ok` verdict is already healthy: a sibling
@@ -782,8 +782,8 @@ impl StateStore {
         }
         // Post-repair verification: only a database whose full integrity
         // check comes back "ok" may skip the WAL quarantine. Any remaining
-        // corruption — including damage a truncated pre-repair list never
-        // reported — sends the store down the quarantine path.
+        // corruption - including damage a truncated pre-repair list never
+        // reported - sends the store down the quarantine path.
         match connection.query_row("PRAGMA integrity_check(1)", [], |row| {
             row.get::<_, String>(0)
         }) {
@@ -1347,7 +1347,7 @@ impl StateStore {
     /// pickers. An empty or whitespace-only title override falls back to
     /// `"<source title> (fork)"`; either form is sanitized and capped at 200
     /// Unicode scalar values. The stored source transcript is validated inside
-    /// the copying transaction — the row cap, the 32 MiB approximate byte
+    /// the copying transaction - the row cap, the 32 MiB approximate byte
     /// budget, and duplicate durable message IDs all fail closed before the
     /// forked session row is created. Display-only refused-ask rows
     /// ([`REFUSED_ASK_DISPLAY_KIND`]) are validated but not copied, so the
@@ -1693,7 +1693,7 @@ impl StateStore {
     /// A session list or history picker can hand a client the physical id of a
     /// compression or reset segment; the creation receipt lives on the logical
     /// owner (the row's `local-` origin `chat_id`), so a read by the segment id
-    /// resolves the owner first — the mapping `session.resume` applies —
+    /// resolves the owner first - the mapping `session.resume` applies -
     /// instead of restoring the segment. Reads only: an unbound legacy row
     /// that is not a `local-` session stays unchanged and is never adopted.
     /// A row outside the owner's lineage that copied its `chat_id` is refused
@@ -2517,7 +2517,7 @@ impl StateStore {
     /// transaction that compares and replaces the transcript, so an attempt
     /// whose lease expired or was reclaimed while it summarized fails closed
     /// and commits nothing. `false` reports both ways the replacement did not
-    /// land — a transcript that changed first, or a lost lease — and the
+    /// land - a transcript that changed first, or a lost lease - and the
     /// caller should reload the live transcript either way: readers already
     /// see a lost lease as clear, and a turn admitted after the expiry must
     /// never find its history replaced underneath it.
@@ -2678,19 +2678,19 @@ impl StateStore {
     /// compression lock this commit verifies `lock_holder` still owns. Rows
     /// appended after the watermark while the summary ran are concurrent
     /// appends the commit never saw: they stay live as the tail of the final
-    /// transcript, and no retained message may claim them — not even one whose
+    /// transcript, and no retained message may claim them - not even one whose
     /// role and content are identical, because equal text is not the same
     /// occurrence. Inside the watermark, a retained message claims the covered
     /// row carrying its `message_uid`, or, when it carries none (an
     /// unpersisted turn prompt), the single covered row without a durable uid
-    /// whose stored role and content it replays — a claimed row's durable uid
+    /// whose stored role and content it replays - a claimed row's durable uid
     /// is never erased; a claim stands the stored row in for its carried
     /// copy, rewritten in place and repositioned, while an unclaimed message is
     /// inserted fresh, so a carried copy never swallows a concurrent append.
     /// Covered rows no retained message claims are archived as summarized
     /// history. The final transcript order is the compacted set (summary, then
-    /// retained) followed by the concurrent tail, and the whole commit —
-    /// lease check, deletes, rewrites, inserts, and the compression audit row —
+    /// retained) followed by the concurrent tail, and the whole commit -
+    /// lease check, deletes, rewrites, inserts, and the compression audit row -
     /// shares one `IMMEDIATE` transaction.
     pub fn replace_messages_in_place_compressed(
         &self,
@@ -3076,7 +3076,7 @@ impl StateStore {
                     // itself, so the stored messages are sound. A sibling
                     // connection may already have rebuilt the index while this
                     // call waited for the write lock, so check first and only
-                    // rebuild when damage remains. One repair, one retry —
+                    // rebuild when damage remains. One repair, one retry -
                     // bounded, and scoped to this store's own search-index
                     // objects.
                     debug!(
@@ -3826,9 +3826,9 @@ impl StateStore {
     /// have no second connection and fall back to the writer.
     ///
     /// The reader never attaches to anything but the writer's own file: the
-    /// path is checked before and after the open — no symbolic link, a
+    /// path is checked before and after the open - no symbolic link, a
     /// regular owner-only file with a single link, the same `(dev, ino)` the
-    /// writer hardened on Unix, and clean sidecars — and the opened handle
+    /// writer hardened on Unix, and clean sidecars - and the opened handle
     /// must carry Hermes' `application_id` and the writer's `database_id`, so
     /// a database swapped in only while SQLite opened the path is still
     /// refused. Any mismatch fails closed with
@@ -4463,9 +4463,9 @@ fn sanitize_memory_key(key: &str) -> String {
     }
 }
 
-/// Whether a line's leading text would begin structural markdown — headings,
+/// Whether a line's leading text would begin structural markdown - headings,
 /// ordered/unordered list items, quotes, tilde/backtick code fences, or
-/// setext/thematic rules — once it starts a rendered line.
+/// setext/thematic rules - once it starts a rendered line.
 fn starts_structural_markdown(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#')
@@ -4499,7 +4499,7 @@ fn starts_structural_markdown(line: &str) -> bool {
 /// Neutralize inline markdown hazards in one pass over a single line.
 ///
 /// Every character is escaped at most once: backslashes are doubled before
-/// the bracket escapes exist, so an attacker-supplied `\[` becomes `\\\[` —
+/// the bracket escapes exist, so an attacker-supplied `\[` becomes `\\\[` -
 /// the leading `\\` renders as one literal backslash and the `\[` stays an
 /// escape. Without the doubling, `\[` would pass through as `\\[`, where the
 /// leading `\\` consumes itself and leaves the `[` live for link syntax.
@@ -4524,8 +4524,8 @@ fn sanitize_memory_inline(text: &str) -> String {
 ///
 /// `\n` is kept and `\r` becomes `\n`; every other control character becomes a
 /// space. Every continuation line (`index > 0`) is prefixed with two spaces so
-/// nothing — including plain paragraphs after blank lines, ordered lists, or
-/// tilde/backtick fences — can break out to column 0 of the `# Memory` block.
+/// nothing - including plain paragraphs after blank lines, ordered lists, or
+/// tilde/backtick fences - can break out to column 0 of the `# Memory` block.
 /// Leading structural markdown tokens on continuation lines are also escaped
 /// with a backslash so nested headings, lists, quotes, or fences cannot forge
 /// prompt structure inside the list item. Inline links, raw HTML/XML openers,
@@ -5122,8 +5122,8 @@ fn load_compaction_rows(
 /// Resolve which covered row each retained message claims.
 ///
 /// A retained message carrying a `message_uid` claims the covered row that
-/// still carries the same identity. A message without one — an unpersisted
-/// turn prompt — claims the single covered row without a durable uid whose
+/// still carries the same identity. A message without one - an unpersisted
+/// turn prompt - claims the single covered row without a durable uid whose
 /// stored role and content it replays; ambiguity claims nothing so the copy is
 /// inserted instead of guessing an occurrence. A uid-bearing row is only ever
 /// claimed by its own identity, so an anonymous carry with equal text can
@@ -5169,8 +5169,8 @@ fn bump_compaction_seq(next_seq: &mut i64) -> HermesResult<i64> {
     Ok(value)
 }
 
-/// Write the compacted transcript: summary and retained messages first — a
-/// claimed row rewritten in place, an unclaimed message inserted fresh — then
+/// Write the compacted transcript: summary and retained messages first - a
+/// claimed row rewritten in place, an unclaimed message inserted fresh - then
 /// the concurrent tail repositioned after them. Returns how many rows were
 /// inserted.
 fn write_compacted_transcript(
@@ -5578,7 +5578,7 @@ fn fts_search_rows(
 /// outranks prose, and only `SQLITE_CORRUPT_VTAB` is scoped to the virtual
 /// table by SQLite; bare `SQLITE_CORRUPT`/`SQLITE_NOTADB` carry no object
 /// scope, and errors without a SQLite result code are never index
-/// corruption, so both fail closed — the stored messages may be the damaged
+/// corruption, so both fail closed - the stored messages may be the damaged
 /// part and must not be rebuilt past.
 fn is_fts_scoped_corruption_error(error: &rusqlite::Error) -> bool {
     error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_CORRUPT_VTAB)
@@ -5753,7 +5753,7 @@ fn repair_fts_index_in_tx(transaction: &Transaction<'_>) -> HermesResult<()> {
 /// table squatting on a shadow name would be destroyed by that very drop;
 /// and once the virtual table is gone, the same names can only linger as
 /// exact-name orphans. The three sync triggers are only dropped when each
-/// exact-name trigger is this store's own `messages` trigger — any foreign
+/// exact-name trigger is this store's own `messages` trigger - any foreign
 /// object squatting on one of those names refuses the whole repair
 /// untouched. Every statement runs in the caller's transaction, so a failure
 /// rolls back and leaves the store exactly as it was; every raw SQLite
@@ -5783,8 +5783,8 @@ fn repair_fts_index_in_tx_raw(transaction: &Transaction<'_>) -> Result<(), FtsRe
     // name while the virtual table still exists must be refused before that
     // drop is ever queued; once the virtual table is gone, the same names
     // can only linger as exact-name orphans. Anything squatting on one of
-    // those five names — a foreign table, a view, or a different FTS5
-    // shadow shape — refuses the repair before a single drop is queued.
+    // those five names - a foreign table, a view, or a different FTS5
+    // shadow shape - refuses the repair before a single drop is queued.
     for shadow in schema::FTS5_SHADOW_TABLES {
         if let Some((object_type, _, sql)) = sqlite_master_row_raw(transaction, shadow)?
             && (object_type != "table"
@@ -5898,7 +5898,7 @@ fn sqlite_master_row_raw(
 
 /// Split a DDL statement into comparison tokens: `(`, `)`, and `,` stand
 /// alone, quoted strings (with `''`/`""` escapes) stay single tokens, and
-/// every token is ASCII-uppercased — so any two spellings of one statement
+/// every token is ASCII-uppercased - so any two spellings of one statement
 /// that differ only in whitespace, line breaks, or keyword case compare
 /// equal, while quoting, values, and structure stay significant.
 fn ddl_comparison_tokens(sql: &str) -> Vec<String> {
@@ -5978,8 +5978,8 @@ fn without_if_not_exists(mut tokens: Vec<String>, create_keyword_len: usize) -> 
 /// for `messages_fts`, so a same-named foreign table can be refused before
 /// any repair touches it.
 ///
-/// The comparison is token-exact against [`schema::FTS_VIRTUAL_TABLE_SQL`]
-/// — this schema's own single source of truth — modulo only the spelling
+/// The comparison is token-exact against [`schema::FTS_VIRTUAL_TABLE_SQL`] -
+/// this schema's own single source of truth - modulo only the spelling
 /// differences SQLite preserves in `sqlite_master.sql`: whitespace runs,
 /// keyword and identifier case, the `IF NOT EXISTS` qualifier (stored SQL
 /// omits it), and the trailing statement semicolon. The module must be
@@ -6023,7 +6023,7 @@ fn expected_fts5_shadow_table_sql(shadow: &str) -> Option<&'static str> {
 /// Whether `sql` is SQLite's own DDL for the `messages_fts` shadow table
 /// named `shadow`: a `CREATE TABLE` whose header names exactly that table
 /// (bare, quoted, or `main.`-qualified) and whose column definitions match
-/// FTS5's shadow schema for it — so a foreign table squatting on the exact
+/// FTS5's shadow schema for it - so a foreign table squatting on the exact
 /// name is refused instead of dropped.
 fn is_own_fts5_shadow_table(shadow: &str, sql: &str) -> bool {
     let Some(expected) = expected_fts5_shadow_table_sql(shadow) else {
@@ -6080,7 +6080,7 @@ fn expected_fts_trigger_sql(trigger: &str) -> Option<&'static str> {
 
 /// Whether the `sqlite_master` DDL of the trigger named `trigger` is this
 /// store's own `messages` sync trigger: a token-exact match of the schema's
-/// canonical DDL for that name — the same single source of truth schema
+/// canonical DDL for that name - the same single source of truth schema
 /// initialization creates the trigger from. Merely referencing `messages_fts`
 /// proves nothing: a foreign trigger squatting on the name with an unrelated
 /// body is refused, however many index tokens its body mentions.
@@ -6117,7 +6117,7 @@ const INTEGRITY_FINDING_CAP: usize = 1000;
 /// explicit [`INTEGRITY_FINDING_CAP`] budget far above SQLite's own
 /// 100-finding default: `["ok"]` for a sound database, one entry per problem
 /// row otherwise. A caller must treat a list whose length hit the cap as
-/// truncated — damage past SQLite's halt point goes unreported.
+/// truncated - damage past SQLite's halt point goes unreported.
 #[cfg(test)]
 fn collect_integrity_findings(connection: &Connection) -> HermesResult<Vec<String>> {
     collect_integrity_findings_raw(connection).storage()
@@ -6140,10 +6140,10 @@ fn collect_integrity_findings_raw(connection: &Connection) -> rusqlite::Result<V
 /// `messages_fts` search index.
 ///
 /// Port of upstream's `fts_index_in_finding`: the finding must be exactly one
-/// of the two texts SQLite 3.44+ emits for a damaged FTS5 index — FTS5's
+/// of the two texts SQLite 3.44+ emits for a damaged FTS5 index - FTS5's
 /// verdict on the inverted index (`malformed inverted index for FTS5 table
 /// main.messages_fts`) or its blob-reading diagnostic naming the table
-/// (`fts5: corruption found reading blob N from table "messages_fts"`) — so
+/// (`fts5: corruption found reading blob N from table "messages_fts"`) - so
 /// any other damage reads as what it is and no prefix collision can make
 /// unrelated findings look like index damage. The schema qualifier is
 /// restricted to this store's own `main` database (or an unqualified table
@@ -6153,7 +6153,7 @@ fn is_fts_index_finding(finding: &str) -> bool {
     const VERDICT_PREFIX: &str = "malformed inverted index for FTS5 table ";
     const TABLE: &str = "messages_fts";
     if let Some(rest) = finding.strip_prefix(VERDICT_PREFIX) {
-        // "<schema>.messages_fts" — only the main database's table.
+        // "<schema>.messages_fts" - only the main database's table.
         let Some((schema, table)) = rest.split_once('.') else {
             return false;
         };
@@ -6190,7 +6190,7 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
 /// recovery would resolve can corrupt anything. Recovery first verifies the
 /// 32-byte header checksum and rejects the whole WAL when it fails; it then
 /// walks frames sequentially, stopping at the first frame whose salts do not
-/// match the header's or whose cumulative checksum does not chain — trailing
+/// match the header's or whose cumulative checksum does not chain - trailing
 /// frames left by a recycled or truncated WAL are invisible to every reader.
 /// Finally only frames inside a committed transaction count: recovery stops at
 /// the last commit frame (`db_size` > 0 in the frame header), so a page-1
@@ -6901,8 +6901,8 @@ fn replaced_state_database_error(path: &Path) -> HermesError {
 /// writer's hardened database file and that its sidecars stay hardened.
 ///
 /// Applies the checks of [`tighten_existing_file_mode`] read-only to `lstat`
-/// metadata — no symbolic link, a regular file owned by the current user
-/// with a single link — and requires mode `0600` instead of repairing it.
+/// metadata - no symbolic link, a regular file owned by the current user
+/// with a single link - and requires mode `0600` instead of repairing it.
 /// The database must also carry the writer's `(dev, ino)`, so a renamed,
 /// replaced, or removed path fails closed with [`HermesError::Security`].
 #[cfg(unix)]
@@ -8229,7 +8229,7 @@ mod tests {
         let store = StateStore::open(&database)?;
 
         // A trigger of the exact sync-trigger name on another table is
-        // refused untouched — including the index it was about to rebuild.
+        // refused untouched - including the index it was about to rebuild.
         {
             let connection = Connection::open(&database).storage()?;
             connection

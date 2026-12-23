@@ -252,16 +252,16 @@ export function SettingsView({
               <div className="rounded-lg border border-line-subtle bg-inset p-3">
                 <div className="text-content-muted">Health Latency</div>
                 <div className="mt-1 tabular-nums font-semibold text-content">
-                  {latencyMs !== null ? `${latencyMs} ms` : "—"}
+                  {latencyMs !== null ? `${latencyMs} ms` : "-"}
                 </div>
               </div>
               <div className="rounded-lg border border-line-subtle bg-inset p-3">
                 <div className="text-content-muted">Protocol</div>
-                <div className="mt-1 font-mono text-content">{health?.protocol ?? "—"}</div>
+                <div className="mt-1 font-mono text-content">{health?.protocol ?? "-"}</div>
               </div>
               <div className="rounded-lg border border-line-subtle bg-inset p-3">
                 <div className="text-content-muted">Gateway Version</div>
-                <div className="mt-1 font-mono text-content">{health?.version ?? "—"}</div>
+                <div className="mt-1 font-mono text-content">{health?.version ?? "-"}</div>
               </div>
               <div className="col-span-2 rounded-lg border border-line-subtle bg-inset p-3">
                 <div className="text-content-muted">Active WebSocket Endpoint</div>

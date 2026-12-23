@@ -7,8 +7,8 @@
 //! session, the stream then breaks, and the reply is continued by a second
 //! request. The transcript ledger must keep both sides of that split honest:
 //!
-//! * the cut reply is one request the transport served — it delivered output,
-//!   so it counts as a call — yet its usage never arrived, so it books as a
+//! * the cut reply is one request the transport served - it delivered output,
+//!   so it counts as a call - yet its usage never arrived, so it books as a
 //!   call with no tokens: nothing is fabricated for usage that was never
 //!   reported. An empty interruption-classified row records the cut without
 //!   storing partial reply text, and the continuation replays the same prefix;

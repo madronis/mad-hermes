@@ -185,7 +185,7 @@ fn has_url_scheme(raw: &str) -> bool {
 /// reads as xAI's endpoint. A bare `host[:port][/path]` (no scheme) is
 /// retried with the https scheme. Backslash authority tricks, triple
 /// slashes, and userinfo resolve exactly as the WHATWG URL parser resolves
-/// them — matching where the transport actually connects — and an
+/// them - matching where the transport actually connects - and an
 /// unparseable URL (invalid port, non-http scheme, missing host) fails
 /// closed to an empty host.
 fn base_url_hostname(base_url: &str) -> String {
@@ -394,8 +394,8 @@ fn primary_slot_route(main: &serde_yaml_ng::Mapping, doc: &YamlValue) -> SlotRou
 
 /// Route of a section slot (`auxiliary.*:`, `delegation:`): the slot's own
 /// `provider` unless unset or `auto` (the loader drops `auto`), else the
-/// top-level `provider`. The slot rides the primary transport — so the
-/// top-level `base_url` applies — only when it names the same provider the
+/// top-level `provider`. The slot rides the primary transport - so the
+/// top-level `base_url` applies - only when it names the same provider the
 /// primary does; a different provider builds its own transport from the
 /// provider default.
 fn section_slot_route(slot: &serde_yaml_ng::Mapping, doc: &YamlValue) -> SlotRoute {
@@ -423,10 +423,10 @@ fn section_slot_route(slot: &serde_yaml_ng::Mapping, doc: &YamlValue) -> SlotRou
 /// Whether a slot's model id routes to xAI's own endpoint as written.
 ///
 /// Mirrors the runtime router: an explicit `x-ai/` or `xai/` id prefix routes
-/// to xAI on its own; otherwise the endpoint the slot resolves — a
+/// to xAI on its own; otherwise the endpoint the slot resolves - a
 /// `providers:` entry under the provider name as written, then the slot's
 /// `base_url`, then the top-level `base_url` when the slot rides the primary
-/// transport — decides by its host alone. With no endpoint override, only a
+/// transport - decides by its host alone. With no endpoint override, only a
 /// provider that normalizes to xAI routes to xAI's default endpoint; a slot
 /// with no provider information anywhere is decided by `unknown_is_xai` (the
 /// main model is left alone, section slots keep the scan's report default).
@@ -539,7 +539,7 @@ fn check_routed_slot(
 }
 
 /// Scan the main model slot: a bare root `model: <id>` string, else the
-/// `model:` mapping's `default` and `model` aliases — both when both hold
+/// `model:` mapping's `default` and `model` aliases - both when both hold
 /// the id, so the rewrite keeps the aliases in parity instead of leaving a
 /// stale alias behind that the loader would reject as conflicting.
 fn scan_main_model(
@@ -700,7 +700,7 @@ fn scan_fixed_slots(doc: &YamlValue, issues: &mut Vec<RetirementIssue>) {
 /// Walk all model slots in a raw config document and return retirement issues.
 ///
 /// Slots scanned: the main model (a bare root `model: <id>` string, else both
-/// `default`/`model` aliases inside the `model:` mapping — the aliases the
+/// `default`/`model` aliases inside the `model:` mapping - the aliases the
 /// loader treats as spellings of one id), `auxiliary.<any>.model`
 /// (introspective, covering future aux slots), `delegation.model`,
 /// `tts.xai.model`, `plugins.image_gen.xai.model`, the bare
@@ -818,8 +818,8 @@ fn split_indexed_segment(segment: &str) -> Option<(&str, usize)> {
 ///
 /// The main model is reported as the scan normalizes it (`model` or
 /// `model.default`); its raw home is a root `model: <id>` string, else the
-/// exact alias the issue names when it still holds a plain string — so a
-/// dual-alias mapping rewrites the slot the scan reported — else the first
+/// exact alias the issue names when it still holds a plain string - so a
+/// dual-alias mapping rewrites the slot the scan reported - else the first
 /// set of `default`/`model`/`name` (the order the loader's alias
 /// normalization reads). A nested mapping under those keys migrates the
 /// inner `model`/`default` string. Other paths walk mapping keys with
@@ -877,10 +877,10 @@ fn walk_to_parent<'a>(
 /// migration reason in the name.
 ///
 /// Returns `Ok(None)` when the newest backup for the reason already holds
-/// identical bytes (no second copy needed). Every other failure — an
+/// identical bytes (no second copy needed). Every other failure - an
 /// unreadable or non-regular config, a backup directory that cannot be
 /// created or tightened to owner-only `0700` permissions, an existing
-/// destination (never write through a planted link), or a failed copy —
+/// destination (never write through a planted link), or a failed copy -
 /// surfaces as an error, so a migration with backups enabled fails closed
 /// instead of rewriting a config it failed to back up. The copy is written
 /// with owner-only permissions regardless of the source's mode.
@@ -1027,8 +1027,8 @@ fn write_config_atomic(config_path: &Path, bytes: &[u8]) -> HermesResult<()> {
 /// goes to `backups/config/` stamped with the reason `pre-migrate-xai`; a
 /// failed backup surfaces as an error and leaves the config untouched. A
 /// slot whose raw value reads an environment variable is left as-is with a
-/// note, and a slot whose raw value no longer matches the scanned id — any
-/// slot, not only the main model — is skipped (a managed overlay supplies
+/// note, and a slot whose raw value no longer matches the scanned id - any
+/// slot, not only the main model - is skipped (a managed overlay supplies
 /// it, or the file changed between scan and apply).
 ///
 /// # Errors

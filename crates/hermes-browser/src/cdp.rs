@@ -199,7 +199,7 @@ impl BrowserBinary {
 /// `Location` redirect target) via [`BrowserUrlPolicy::resolve_and_validate_url`]
 /// immediately before calling `Fetch.continueRequest`, and pin validated host
 /// resolutions in a bounded table: a host that later resolves to a different
-/// address set — the signature of a DNS rebinding attack — is refused
+/// address set - the signature of a DNS rebinding attack - is refused
 /// fail-closed instead of continued. Both a per-registrable-group cap and a
 /// global cap fail closed without evicting an existing pin, so a flooding
 /// subdomain family cannot exhaust the table for unrelated origins and no
@@ -476,7 +476,7 @@ fn redact_target_url(raw: &str) -> String {
 /// Redact a WebSocket debugger URL for display.
 ///
 /// Only a well-formed `ws`/`wss` URL keeps a sanitized `scheme://host[:port]`
-/// origin with userinfo, path, query, and fragment stripped — the
+/// origin with userinfo, path, query, and fragment stripped - the
 /// `/devtools/page/<uuid>` path carries a per-target capability token and is
 /// never retained; every other scheme and every malformed string is replaced
 /// wholesale with a redaction placeholder so a foreign or unparsable value is
@@ -773,7 +773,7 @@ impl CdpClient {
     /// Loopback targets are accepted only when the configured endpoint is
     /// itself loopback. The socket URL is additionally pinned to the exact
     /// host and port of the configured endpoint, so a discovery response
-    /// pivoting the connection onto another origin — including loopback — is
+    /// pivoting the connection onto another origin - including loopback - is
     /// refused with [`HermesError::Security`] before any network connection is
     /// attempted. Remote targets must pass the same SSRF and resolved-address
     /// validation as other outbound requests. Plain `ws` sockets are connected
@@ -1213,8 +1213,8 @@ impl CdpClient {
 
 /// RAII guard for one in-flight command registered in [`CdpShared::pending`].
 ///
-/// Dropping the guard while the command id is still pending — exactly what
-/// happens when the command future is cancelled mid-await — removes the id
+/// Dropping the guard while the command id is still pending - exactly what
+/// happens when the command future is cancelled mid-await - removes the id
 /// from the pending map and records the method (bounded), so the
 /// [`MAX_IN_FLIGHT_COMMANDS`] limit can never be exhausted by cancelled
 /// commands and the reader can reap a late reply. When a response (or an
@@ -2383,9 +2383,9 @@ fn reap_cancelled_create_target(shared: &Arc<CdpShared>, result: HermesResult<Va
 /// yet been handed to the target registry.
 ///
 /// The guard is armed immediately after `Target.createTarget` returns and is
-/// disarmed only after attachment and setup finish. Dropping an armed guard —
+/// disarmed only after attachment and setup finish. Dropping an armed guard -
 /// exactly what happens when the attach future is cancelled or an early-return
-/// error path runs — spawns a best-effort `Target.closeTarget`, so a target
+/// error path runs - spawns a best-effort `Target.closeTarget`, so a target
 /// created with a sibling tab already active can never be orphaned.
 struct CreatedTargetGuard {
     shared: Arc<CdpShared>,
@@ -2666,8 +2666,8 @@ pub trait CdpTransport: Send + Sync {
     ///
     /// The command also pins `returnByValue` and `awaitPromise`, so the
     /// response carries only the expression's own plain JSON value. A page
-    /// answer that cannot be serialized by value — a live object handle,
-    /// function, or unresolvable remote object — refuses with the
+    /// answer that cannot be serialized by value - a live object handle,
+    /// function, or unresolvable remote object - refuses with the
     /// missing-return-value protocol error instead of returning a non-plain
     /// value, matching the upstream `PageValue` contract that callers refuse
     /// anything but plain JSON data. The expression text itself never
@@ -3822,8 +3822,8 @@ impl BrowserContextRegistry {
 ///
 /// The guard is armed with the reserved [`CdpBrowserContext`] before
 /// `open_tab` awaits the target-open lock and target creation. While armed,
-/// dropping it — which is exactly what happens when the `open_tab` future is
-/// cancelled mid-await — releases the tab reservation and, when it was the
+/// dropping it - which is exactly what happens when the `open_tab` future is
+/// cancelled mid-await - releases the tab reservation and, when it was the
 /// last tab, spawns a best-effort browser-context disposal. `disarm` hands
 /// the reservation over to the created [`CdpTargetTransport`] (or to the
 /// inline error path) so ownership is transferred exactly once and the guard
@@ -4061,8 +4061,8 @@ fn resolve_cdp_url_blocking(raw: &str, allow_loopback: bool) -> HermesResult<Val
 ///
 /// Only the endpoint's own literal loopback authority grants loopback: an
 /// endpoint such as `http://127.0.0.1:9222` or `http://localhost:9222` is an
-/// explicit operator choice to talk to a local browser. Every other endpoint —
-/// including remote hostnames that resolve or rebind to loopback — refuses
+/// explicit operator choice to talk to a local browser. Every other endpoint -
+/// including remote hostnames that resolve or rebind to loopback - refuses
 /// loopback targets even when [`CdpConfig::allow_loopback`] is set.
 fn loopback_permitted(config: &CdpConfig) -> bool {
     endpoint_host_is_loopback(&config.endpoint)

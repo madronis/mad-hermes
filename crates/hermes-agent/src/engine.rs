@@ -1019,8 +1019,8 @@ impl PlanModeGate {
 }
 
 /// Process-wide sequence backing unique compression lease holder names, so
-/// every attempt claims the lease under an identity no other attempt — live or
-/// stalled — has ever used.
+/// every attempt claims the lease under an identity no other attempt - live or
+/// stalled - has ever used.
 static COMPRESSION_ATTEMPT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// RAII holder of one session's durable compression lease.
@@ -1666,9 +1666,9 @@ impl AIAgent {
     /// Existing callers can keep using [`AIAgent::compact_session`].
     ///
     /// The attempt runs under the session's durable compression lease: the
-    /// lease is claimed before the summary is produced — so an armed
+    /// lease is claimed before the summary is produced - so an armed
     /// compression hold gate keeps fresh turns waiting behind the live
-    /// compression — and released when the attempt exits, whether it committed,
+    /// compression - and released when the attempt exits, whether it committed,
     /// failed, or was cancelled. The commit verifies lease ownership inside its
     /// own transaction, so an attempt whose lease expired or was reclaimed while
     /// it summarized fails closed instead of landing stale history.
@@ -4560,7 +4560,7 @@ impl AIAgent {
     /// The holder name is unique per attempt, so a successor can never mistake
     /// a stalled attempt's row for its own and the armed compression hold gate
     /// can attribute the hold to exactly one live attempt. The returned guard
-    /// releases the lease on drop — success, error, or cancellation — so an
+    /// releases the lease on drop - success, error, or cancellation - so an
     /// attempt never leaves the session's turns waiting behind a compression
     /// that has stopped running.
     ///
@@ -5553,7 +5553,7 @@ impl AIAgent {
             AgentEvent::Status {
                 level: "warn".to_owned(),
                 message: format!(
-                    "This chat runs only preapproved actions — the {kind} was skipped."
+                    "This chat runs only preapproved actions - the {kind} was skipped."
                 ),
             },
         );
@@ -5951,7 +5951,7 @@ impl AIAgent {
     /// ledger, so a later rollback can tell Hermes-authored content from later
     /// user hand-edits. Failed edits record nothing: the agent already sees
     /// the failure in the tool result. Hosted/sandboxed turns never touch
-    /// host paths here — the write happened in the agent's sandbox, and its
+    /// host paths here - the write happened in the agent's sandbox, and its
     /// target is never resolved or stat'd on this host.
     async fn record_file_mutation_result(
         &self,
@@ -10175,7 +10175,7 @@ mod tests {
         assert!(!request.audience.actor_allowed(Some("99999")));
         assert_eq!(
             request.audience_line(),
-            "Shared chat approval — only configured approvers can answer."
+            "Shared chat approval - only configured approvers can answer."
         );
     }
 
@@ -13029,7 +13029,7 @@ mod tests {
         }
         assert_eq!(
             statuses,
-            vec!["This chat runs only preapproved actions — the command was skipped.".to_owned()]
+            vec!["This chat runs only preapproved actions - the command was skipped.".to_owned()]
         );
         assert!(statuses.iter().all(|message| !message.contains(secret)));
     }
@@ -15242,7 +15242,7 @@ mod tests {
         .await;
         assert!(ok, "the landed write itself must succeed");
         // Hosted: the target lives in the agent's sandbox, so the bookkeeping
-        // never resolved or stat'd the host path — the turn's landed-write
+        // never resolved or stat'd the host path - the turn's landed-write
         // ledger stays empty and no host ledger file was written.
         assert_eq!(landed.len(), 0);
         assert_eq!(

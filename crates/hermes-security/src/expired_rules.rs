@@ -469,9 +469,9 @@ impl ApprovalLayer {
 /// The inner explanation is private: build values with
 /// [`ApprovalWhy::default`], [`ApprovalWhy::new`], or [`ApprovalWhy::for_prompt`]
 /// and read them with [`ApprovalWhy::as_deref`], [`ApprovalWhy::is_none`], or
-/// [`ApprovalWhy::into_inner`], so every explanation is sanitized — control
+/// [`ApprovalWhy::into_inner`], so every explanation is sanitized - control
 /// characters removed, invisible and bidirectional characters stripped, and
-/// credential shapes redacted — before it can be displayed.
+/// credential shapes redacted - before it can be displayed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalWhy {
     /// Optional one-line explanation; `None` by default.

@@ -628,8 +628,8 @@ fn is_network_flag(flag: &str) -> bool {
 
 /// Maps a network mode to its policy.
 ///
-/// `None` marks advanced syntax — `container:`, key-value pairs, comma
-/// separated lists, or embedded whitespace — whose reach cannot be read, so
+/// `None` marks advanced syntax - `container:`, key-value pairs, comma
+/// separated lists, or embedded whitespace - whose reach cannot be read, so
 /// the caller fails closed instead of reporting a sandboxed network. Simple
 /// named bridge networks stay `On` because they carry no host reach.
 fn network_policy_for_mode(mode: &str) -> Option<NetworkPolicy> {

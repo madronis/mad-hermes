@@ -2,7 +2,7 @@
 
 Input: the approved Markdown report, with `[n]` citations and a Sources
 block (`grounded-citations`: `sources.py render --replace-in report.md`;
-footnote definitions `[^n]: URL — title` work too).
+footnote definitions `[^n]: URL - title` work too).
 
 ```bash
 "$PY" scripts/report_export.py report.md --out-dir out/ --formats md,docx,pdf

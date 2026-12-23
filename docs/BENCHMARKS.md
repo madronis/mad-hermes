@@ -12,7 +12,7 @@ workspace test count workflow.
 
 Only values captured on the host and commit being reported are valid
 measurements. Where a host capture has not yet been taken, the recorded value
-must remain `pending local measurement` — never an estimate, a value copied
+must remain `pending local measurement` - never an estimate, a value copied
 from another machine, or a number quoted from third-party documentation.
 
 The measured implementation is the shipped Rust release binary. Its resolved
@@ -449,16 +449,16 @@ of measured runs (warm-up excluded); `peak_rss_kib` is the maximum per-child
 ## Results table template
 
 Copy this table for each measurement session; fill cells with measured values
-or leave `—` where a metric was not taken. Do not edit definitions to fit
+or leave `-` where a metric was not taken. Do not edit definitions to fit
 results. Record the measurement date and the environment from the
 `Environment recording` commands alongside the copied table. In the baseline
 table below, unmeasured cells are labeled `pending local measurement` instead
-of `—`.
+of `-`.
 
 | Implementation | Commit / tag | Status | Environment (`os`, `arch`, `cpu_count`) | Binary size (bytes) | Cold startup median / min / max (ms) | Peak RSS (KiB) | Runs / warmup | Workspace test count / pass rate | Upstream pin age (days) |
 |---|---|---|---|---|---|---|---|---|---|
-| Rust port (`hermes`) | `<tag or commit>` | `unmeasured` | `—` | `—` | `—` | `—` | `—` | `—` | `—` |
-| Upstream at pin | `<merge-base>` | `unmeasured` | `—` | `—` | `—` | `—` | `—` | `—` | `0` |
+| Rust port (`hermes`) | `<tag or commit>` | `unmeasured` | `-` | `-` | `-` | `-` | `-` | `-` | `-` |
+| Upstream at pin | `<merge-base>` | `unmeasured` | `-` | `-` | `-` | `-` | `-` | `-` | `0` |
 
 ## Single-host Linux `x86_64` comparison at `54b5ea7527b`
 

@@ -1000,7 +1000,7 @@ const MAX_COMPONENT_NESTING: usize = 128;
 const SUPPORTED_SPEC_VERSIONS: &[&str] = &["1.5", "1.6"];
 
 /// Exact package names (lowercase) of banned telemetry SDKs and analytics
-/// clients — the policy denylist. Matching is exact on package/runtime names
+/// clients - the policy denylist. Matching is exact on package/runtime names
 /// and purl path components, never on substrings, so unrelated names (for
 /// example `unicode-segmentation`) cannot trigger false positives.
 const TELEMETRY_PACKAGES: &[&str] = &[
@@ -1250,7 +1250,7 @@ impl ComponentChecker {
             .filter(|purl| purl.starts_with("pkg:"))
         else {
             return Err(format!(
-                "{location} ({name:?}) has no purl — ecosystem cannot be verified"
+                "{location} ({name:?}) has no purl - ecosystem cannot be verified"
             ));
         };
         let rest = purl.strip_prefix("pkg:").unwrap_or_default();

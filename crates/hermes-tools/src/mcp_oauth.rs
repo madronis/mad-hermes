@@ -41,7 +41,7 @@ pub const MAX_OAUTH_DISCOVERED_TOOLS: usize = 256;
 
 const INVALID_REDIRECT_URI_MESSAGE: &str =
     "client_redirect_uri must be a loopback http URL like http://127.0.0.1:<port>/callback";
-const AUTH_REQUIRED_MESSAGE: &str = "The server responded, but no OAuth token was obtained — this provider may require a manually-registered OAuth client.";
+const AUTH_REQUIRED_MESSAGE: &str = "The server responded, but no OAuth token was obtained - this provider may require a manually-registered OAuth client.";
 const EMPTY_FLOW_ERROR_MESSAGE: &str =
     "MCP OAuth flow failed before the callback was received (empty error message)";
 const FLOW_EXPIRED_MESSAGE: &str = "MCP OAuth flow expired before it could complete";

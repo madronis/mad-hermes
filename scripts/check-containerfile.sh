@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# check-containerfile.sh — offline hardening and reproducibility gate
+# check-containerfile.sh - offline hardening and reproducibility gate
 # for the hardened multi-stage OCI Containerfile.
 #
 # Enforced invariants (fail-closed, zero network, deterministic):
@@ -20,8 +20,8 @@
 #      exact sticky-bit octal value 1777 on /tmp or /var/tmp targets);
 #   6. trees copied into /usr/share/hermes/{skills,optional-skills,
 #      locales,web} stay root-owned (no non-root --chown) and receive a
-#      recursive a+rX grant — read and traversal for every user, no
-#      write bits — after their COPY in the final stage;
+#      recursive a+rX grant - read and traversal for every user, no
+#      write bits - after their COPY in the final stage;
 #   7. when a rust-toolchain.toml sits next to the Containerfile, its
 #      full MAJOR.MINOR.PATCH channel matches the Rust builder base
 #      image tag.
@@ -199,8 +199,8 @@ def chmod_invocations(text):
 
 
 def stage_command(stage):
-    """Leading command word of one pipeline stage — env/sudo/doas
-    wrappers, their options, and VAR=value prefixes are skipped —
+    """Leading command word of one pipeline stage - env/sudo/doas
+    wrappers, their options, and VAR=value prefixes are skipped -
     or None for an empty stage."""
     tokens = stage.split()
     i = 0
@@ -226,8 +226,8 @@ def is_shell_command(word):
 
 
 def pipes_fetch_to_shell(text):
-    """True when a RUN payload pipes curl/wget output — through any
-    number of intermediate stages — into a shell or interpreter."""
+    """True when a RUN payload pipes curl/wget output - through any
+    number of intermediate stages - into a shell or interpreter."""
     for chain in RUN_CHAIN_SPLIT_RE.split(text):
         commands = [stage_command(stage)
                     for stage in RUN_STAGE_SPLIT_RE.split(chain)]

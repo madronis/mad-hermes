@@ -7,8 +7,8 @@
 //! with a pinned 40-hex commit, a repository plus optional subdirectory, and a
 //! review tier; the listing text carries the disclosure prose (what the plugin
 //! sends, stores and can change), which stays listing payload the Rust catalog
-//! contract does not parse. What the contract does model — entry names and file
-//! names, same-source identity, reviewed pins, tiers and the update offer — is
+//! contract does not parse. What the contract does model - entry names and file
+//! names, same-source identity, reviewed pins, tiers and the update offer - is
 //! pinned here against the real reviewed listing data:
 //!
 //! * the `rea` listing across its reviewed pin bump (the 7.1.0 commit moving to

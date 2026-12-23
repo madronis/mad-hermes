@@ -33,7 +33,7 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 | `TODO(owner):npm-scope` | npm scope (only if a public JS package is approved; `web/package.json:4` is `private: true`) | C | Workstream 4 |
 | `TODO(owner):create-issues-run` | Approval to run `scripts/create-issues.sh` live against the public tracker | C | Workstream 1, Workstream 7 |
 
-## Batch A — Naming and contacts (unblocks Workstream 2, Workstream 4-release, Workstream 6)
+## Batch A - Naming and contacts (unblocks Workstream 2, Workstream 4-release, Workstream 6)
 
 - [ ] **Pick the project name:** choose one candidate in `docs/LAUNCH_PLAN.md` §3 (recommended: `hermes-oxide`; `hermes-rs` is excluded by the crates.io collision) and record it as `TODO(owner):project-name`.
 - [ ] **Confirm repository identity:** approve the final GitHub slug as `TODO(owner):repo-slug` and confirm that the rename updates `Cargo.toml:27,103-115`, `.github/FUNDING.yml:1-2`, `MAINTAINERS.md:3`, `SECURITY.md:397,408,416,417`, `scripts/install.sh:3,29,35,56`, and the archive naming and target checks in `release.yml:230-234,380-385`.
@@ -43,7 +43,7 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 - [ ] **Public handles/maintainers:** provide named maintainers and reviewers as `TODO(owner):maintainers` for `GOVERNANCE.md`/`CODEOWNERS` (include at least one secondary maintainer to satisfy `TODO(owner):secondary-maintainer-access`).
 - [ ] **OAuth CIMD URL:** decide the project-owned OAuth Client ID Metadata Document URL as `TODO(owner):oauth-cimd-url`; the code currently hardcodes two external URLs (`crates/hermes-ecosystem/src/oauth.rs:25-29`), and the fork notice (`LICENSE:25-32`) says forks must not reuse upstream OAuth credentials.
 
-## Batch B — Repository/org settings and continuity
+## Batch B - Repository/org settings and continuity
 
 - [ ] **Branch protection (`TODO(owner):branch-protection`):** protect `main` with pull requests, at least one review, required check `All required checks pass (v2)` (`rust-workspace.yml:83-98`), no force pushes or deletions, and protected `v*.*.*` tags.
 - [ ] **Private vulnerability reporting (`TODO(owner):private-vuln-reporting`):** enable GitHub private vulnerability reporting/advisories and confirm the security contact from Batch A works.
@@ -58,7 +58,7 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 - [ ] **Secondary maintainer access (`TODO(owner):secondary-maintainer-access`):** grant a second maintainer repository admin, tag/release execution, and recovery access to the registries and domains covered by this document; record a recovery drill (no credentials stored in the repository).
 - [ ] **OpenSSF Best Practices (`TODO(owner):open-ssf-questionnaire`):** complete the questionnaire after Workstream 1 governance files merge, and record the badge/listing only once approved.
 
-## Batch C — First public release and registries (after P0 is green)
+## Batch C - First public release and registries (after P0 is green)
 
 - [ ] **Archive or clarify inherited upstream tags (`v0.21.6`–`v1.0.8`):** before pushing the first `v0.1.0-rc.1` tag, archive, delete, or clearly annotate the inherited upstream mirror tags (`v0.21.6`–`v1.0.8`) so they cannot be mistaken for releases of this Rust port or collide with the release workflow's tag/version binding; record the chosen treatment before the release dry-run.
 - [ ] **First release tag (`TODO(owner):first-release-tag`):** confirm the release dry-run is green on the renamed repository, `Cargo.toml:23` version matches the intended tag (currently `0.1.0`), then push the first stable `vX.Y.Z` release tag; never re-tag an immutable release (`release.yml:602-605`).
@@ -66,7 +66,7 @@ Every owner-supplied value used anywhere in `docs/AUDIT.md` and `docs/LAUNCH_PLA
 - [ ] **Homebrew tap (`TODO(owner):homebrew-tap`):** create the tap repository and token after the Workstream 4 formula exists.
 - [ ] **GHCR publishing (`TODO(owner):ghcr-namespace`):** approve the GHCR namespace only if an OCI image workflow is added; `release.yml` has no image job today.
 - [ ] **npm publishing (`TODO(owner):npm-scope`):** approve the npm scope only if a public JS package is produced; `web/package.json:4` is `private: true` today.
-- [ ] **MCP Registry publishing:** **not applicable today** — this project is MCP client-only (verified in `docs/AUDIT.md` §2); do not publish a `server.json` unless an MCP server mode is implemented and separately approved.
+- [ ] **MCP Registry publishing:** **not applicable today** - this project is MCP client-only (verified in `docs/AUDIT.md` §2); do not publish a `server.json` unless an MCP server mode is implemented and separately approved.
 - [ ] **Seed launch issues (`TODO(owner):create-issues-run`):** run `scripts/create-issues.sh` live once it lands in Workstream 1/Workstream 7, after branch protection and private reporting are active.
 
 ## Release sign-off gate

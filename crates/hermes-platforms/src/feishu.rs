@@ -1041,8 +1041,8 @@ fn feishu_transport_error(
 /// Scrub app secrets and tenant tokens from a bounded error preview.
 ///
 /// Both the configured tenant token and the `tenant_token` passed by the
-/// caller — which may be a freshly fetched dynamic token absent from
-/// [`FeishuConfig`] — are exact-value redacted before the preview is bounded.
+/// caller - which may be a freshly fetched dynamic token absent from
+/// [`FeishuConfig`] - are exact-value redacted before the preview is bounded.
 fn scrub_feishu_error(raw: &str, config: &FeishuConfig, tenant_token: &str) -> String {
     let mut stripped = raw.to_owned();
     for secret in [

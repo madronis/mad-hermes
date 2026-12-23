@@ -1,8 +1,8 @@
 //! Pending skill writes: staging, one-line gists, staged previews, and approval.
 //!
 //! A write-gated skill mutation is staged as a pending record instead of
-//! applied. Its preview must show exactly what approval will write — including
-//! full rewrites carried by a `patch` payload with only `content` — so the
+//! applied. Its preview must show exactly what approval will write - including
+//! full rewrites carried by a `patch` payload with only `content` - so the
 //! diff folds each operation against the staged content of every earlier
 //! operation on the same skill rather than stale on-disk bytes, and nested
 //! batches share that staged view with their outer operations. Malformed
@@ -10,15 +10,15 @@
 //! *before* approval, and a rejected operation never contributes staged content
 //! for the operations after it.
 //!
-//! Approval first preflights the whole payload tree — payload bounds, patch
+//! Approval first preflights the whole payload tree - payload bounds, patch
 //! shapes, skill resolution, patch anchors against the staged content, and
-//! consolidation guards — before the first mutation, then applies the exact
+//! consolidation guards - before the first mutation, then applies the exact
 //! planned writes. A multi-operation record is applied under snapshot and
 //! rollback so a failed approval never leaves partial writes on disk.
 //!
 //! Deleting a skill that was consolidated into another skill waits while that
 //! destination still has a pending write, so the source stays available until
-//! the covering update lands — including when the delete is nested inside a
+//! the covering update lands - including when the delete is nested inside a
 //! batch.
 
 use std::collections::BTreeMap;
@@ -277,8 +277,8 @@ pub struct PendingApplyOutcome {
 ///
 /// Records keep their insertion order; a record whose approval fails or waits
 /// stays pending so it can be reviewed again. Staging enforces the
-/// pending-store bounds — queue length, batch nesting depth, operation count,
-/// and payload bytes — so a bounded record is the only kind the preview and
+/// pending-store bounds - queue length, batch nesting depth, operation count,
+/// and payload bytes - so a bounded record is the only kind the preview and
 /// approval paths ever walk.
 #[derive(Debug, Default)]
 pub struct SkillPendingStore {
@@ -377,8 +377,8 @@ impl SkillPendingStore {
     /// The id of the pending write standing between a consolidation delete and
     /// its `destination`, if any.
     ///
-    /// The live queue is checked — recursively through nested batches, bounded
-    /// by the pending batch depth — because earlier approvals may have
+    /// The live queue is checked - recursively through nested batches, bounded
+    /// by the pending batch depth - because earlier approvals may have
     /// succeeded or rolled back. Literal display-name aliases resolve before
     /// any fallback so a valid alias is never rewritten into the name of a
     /// different skill, and an explicitly category-qualified destination never
@@ -471,8 +471,8 @@ impl SkillPendingStore {
 
     /// Apply one staged record.
     ///
-    /// Every operation is preflighted before the first mutation — including
-    /// the consolidation guard of a delete nested anywhere in the payload —
+    /// Every operation is preflighted before the first mutation - including
+    /// the consolidation guard of a delete nested anywhere in the payload -
     /// and a multi-operation record applies under snapshot and rollback. A
     /// delete consolidating into `absorbed_into` waits while the destination
     /// still has another pending write, keeping the source skill available
@@ -732,8 +732,8 @@ fn preflight_targeted_patch_op(
         .filter(|path| !path.is_empty())
         .unwrap_or(SKILL_LABEL);
     // The anchor is checked against the staged content of the
-    // earlier operations — exactly the base the preview
-    // diffed against — with the same occurrence semantics the
+    // earlier operations - exactly the base the preview
+    // diffed against - with the same occurrence semantics the
     // fold (and `replace_all`) applies.
     let base = staged_base(Some(manager), &payload.name, label, staged);
     let folded = fold_patch(&base, old_string, new_string, payload.replace_all)?;
@@ -796,7 +796,7 @@ pub fn skill_gist(action: PendingAction, name: &str, fields: SkillGistInput) -> 
         return if description.is_empty() {
             format!("{verb} '{name}' ({size})")
         } else {
-            format!("{verb} '{name}' — {description} ({size})")
+            format!("{verb} '{name}' - {description} ({size})")
         };
     }
     match action {
@@ -1254,7 +1254,7 @@ struct PayloadTotals {
 /// Validate a payload tree against the pending-store bounds: batch nesting
 /// depth, flattened operation/node count, every retained string field's bytes
 /// per node and across the tree, and nested operations only on batch nodes.
-/// Fails closed cleanly — no panics, no unbounded recursion.
+/// Fails closed cleanly - no panics, no unbounded recursion.
 fn validate_payload_bounds(payload: &PendingSkillOp) -> Result<(), String> {
     let mut totals = PayloadTotals {
         operations: 0,
@@ -1521,7 +1521,7 @@ fn apply_with_rollback(
         let rollback = rollback_touched(&skills_root, &touched, &staging);
         let _ = crate::batch::remove_confined_tree(&skills_root, &staging);
         return Err(HermesError::from(SkillError::Io(std::io::Error::other(
-            format!("{error} — the approval was rolled back; {rollback}"),
+            format!("{error} - the approval was rolled back; {rollback}"),
         ))));
     }
     let _ = crate::batch::remove_confined_tree(&skills_root, &staging);
@@ -2124,9 +2124,9 @@ fn apply_with_std_rollback(
         let rollback = rollback_touched_std(&skills_root, &canonical_root, &touched);
         remove_rollback_staging(&canonical_root, &staging);
         let message = match rollback {
-            Ok(()) => format!("{error} — the approval was rolled back"),
+            Ok(()) => format!("{error} - the approval was rolled back"),
             Err(note) => {
-                format!("{error} — the approval failed and rollback was incomplete: {note}")
+                format!("{error} - the approval failed and rollback was incomplete: {note}")
             }
         };
         return Err(HermesError::from(SkillError::Io(std::io::Error::other(

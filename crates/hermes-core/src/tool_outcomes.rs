@@ -301,7 +301,7 @@ mod tests {
             r#"{"outcome_uncertain":true}"#,
             r#" {"status":"timeout"}"#,
             r#"{"status":"timeout"} trailing text"#,
-            "before\n[Tool execution cancelled — skipped]",
+            "before\n[Tool execution cancelled - skipped]",
             "before\n[Orphan recovery: interrupted read-only tool did not complete.]",
             CANCELLED_SYNTHETIC_LINE,
             "cut output [... 42 chars. Full output could not be saved to sandbox.]",

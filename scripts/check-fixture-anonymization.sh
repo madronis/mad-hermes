@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-fixture-anonymization.sh — fail-closed hygiene gate for golden fixtures.
+# check-fixture-anonymization.sh - fail-closed hygiene gate for golden fixtures.
 #
 # Scans tests/parity/*.json (and tests/fixtures/ recursively when present)
 # for content that must never appear in checked-in fixtures:
@@ -31,7 +31,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
     cat <<'USAGE'
-check-fixture-anonymization.sh — verify golden fixtures contain no
+check-fixture-anonymization.sh - verify golden fixtures contain no
 personal data, private keys, live credential shapes, public addresses, or
 local machine paths.
 
@@ -86,7 +86,7 @@ VIOLATIONS="$WORK/violations.txt"
 : >"$VIOLATIONS"
 
 check_regex() {
-    # check_regex <regex> — fail closed on an unparsable regular expression.
+    # check_regex <regex> - fail closed on an unparsable regular expression.
     local status
     printf 'x\n' | grep -Eo -- "$1" >/dev/null 2>&1 && status=0 || status=$?
     if [ "$status" -ge 2 ]; then
@@ -117,7 +117,7 @@ report_hits() {
 }
 
 is_safe_ip() {
-    # is_safe_ip <dotted-quad> — succeed when the address is reserved,
+    # is_safe_ip <dotted-quad> - succeed when the address is reserved,
     # private, link-local, documentation, or an explicit example quad.
     local ip="$1"
     local a b

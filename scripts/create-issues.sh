@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# create-issues.sh — seed the GitHub tracker from docs/issues-draft/*.md.
+# create-issues.sh - seed the GitHub tracker from docs/issues-draft/*.md.
 #
 # Draft format (one Markdown file per issue):
 #
@@ -50,7 +50,7 @@ REPO=""
 
 usage() {
     cat <<'USAGE'
-create-issues.sh — seed the GitHub tracker from docs/issues-draft/*.md.
+create-issues.sh - seed the GitHub tracker from docs/issues-draft/*.md.
 
 Usage:
   scripts/create-issues.sh [--dry-run]

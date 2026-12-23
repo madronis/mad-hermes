@@ -267,7 +267,7 @@ fn raced_environment_read_never_poisons_the_memo() -> TestResult {
     let manager = SkillManager::new(&hermes, Vec::new());
 
     // The 'flip' detector rewrites skill-two's document the first time it is
-    // consulted — mid-listing, after discovery already hashed the gated
+    // consulted - mid-listing, after discovery already hashed the gated
     // document.
     let armed = Arc::new(Mutex::new(true));
     let mut gates = EnvironmentGates::new();

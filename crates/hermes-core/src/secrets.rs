@@ -160,7 +160,7 @@ pub struct SecretScope {
 #[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for SecretScope {
     /// Debug-print only the backing path, key names, entry count, and fallback
-    /// state — never cleartext secret values.
+    /// state - never cleartext secret values.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let keys = self.keys();
         f.debug_struct("SecretScope")
@@ -695,7 +695,7 @@ impl SecretScope {
     /// both persistent and `<KEY>_FILE`-backed entries, longest first.
     ///
     /// A persistent value shadowed by a `<KEY>_FILE` mount is still returned,
-    /// because [`Self::redact`] substitutes both — callers building an
+    /// because [`Self::redact`] substitutes both - callers building an
     /// overlap-safe single-pass redactor must see the same complete surface,
     /// or the shadowed value's uncovered prefix could survive.
     #[must_use]
@@ -722,7 +722,7 @@ impl SecretScope {
     ///
     /// All match spans of all values are collected on the original input and
     /// coalesced into maximal covered intervals in a single pass, so partially
-    /// overlapping secrets — one value covering the tail of another — cannot
+    /// overlapping secrets - one value covering the tail of another - cannot
     /// leak an uncovered remainder, and a short secret can never match inside
     /// an already-emitted `[REDACTED]` placeholder.
     ///
@@ -761,9 +761,9 @@ impl SecretScope {
 /// Replace the union of all occurrences of `values` in `text` with one
 /// `[REDACTED]` placeholder per maximally covered interval.
 ///
-/// Every match span of every value is collected on the original input —
+/// Every match span of every value is collected on the original input -
 /// overlapping and adjacent occurrences of one value coalesce into maximal
-/// match clusters during the scan itself — then all spans are sorted and
+/// match clusters during the scan itself - then all spans are sorted and
 /// merged left to right, and each merged interval is emitted as a single
 /// `[REDACTED]`. Sequential per-value `replace` passes would let partially
 /// overlapping secrets leak the uncovered remainder of one value after

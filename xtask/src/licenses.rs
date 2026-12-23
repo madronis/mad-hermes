@@ -157,7 +157,7 @@ fn generate(command: &LicensesCommand, metadata: &str) -> Result<Generated, Stri
         );
     }
     // The sort key carries the package id so duplicate `(name, version)`
-    // pairs — the same crate resolved from different sources — keep a
+    // pairs - the same crate resolved from different sources - keep a
     // total, deterministic order.
     rows.sort_by(|left, right| {
         (&left.name, &left.version, &left.id).cmp(&(&right.name, &right.version, &right.id))

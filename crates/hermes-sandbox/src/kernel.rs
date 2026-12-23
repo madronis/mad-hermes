@@ -37,9 +37,9 @@
 //! size-bounded `/tmp` tmpfs, and `--die-with-parent` orphan termination.
 //! Automatic `bwrap` discovery never trusts an arbitrary `PATH` entry: only
 //! the standard system binary directories (`/usr/bin`, `/bin`, `/usr/sbin`,
-//! `/sbin`, `/usr/local/bin`) that appear on the ambient system `PATH` —
+//! `/sbin`, `/usr/local/bin`) that appear on the ambient system `PATH` -
 //! never the injected interpreter search list, and never user-writable
-//! entries such as `/tmp` or `$HOME/.local/bin` — are searched, and a
+//! entries such as `/tmp` or `$HOME/.local/bin` - are searched, and a
 //! candidate is accepted only when every ancestor directory up to `/` and
 //! the binary itself are root-owned, non-symlinked, and not group- or
 //! world-writable. Restricting interpreter lookup to a custom bin directory
@@ -53,14 +53,14 @@
 //! [`KernelLimits::require_os_isolation`] fails closed with a security
 //! error before the interpreter spawns when no supported sandbox binary is
 //! available. An explicitly pinned binary is honored only when it passes the
-//! pinned-binary trust verification — absolute, a real executable regular
+//! pinned-binary trust verification - absolute, a real executable regular
 //! file that is not a symlink, and a fully checked non-symlinked ownership and
-//! permission chain from `/` — and otherwise fails closed instead of falling
+//! permission chain from `/` - and otherwise fails closed instead of falling
 //! back to discovery. When
 //! automatic discovery finds no
 //! `bwrap` (and with `require_os_isolation` disabled), local execution
 //! provides process-group cleanup and scratch-directory
-//! confinement only — no PID, mount, or network namespaces — and actual
+//! confinement only - no PID, mount, or network namespaces - and actual
 //! egress isolation must be provided by the host sandbox runtime
 //! (container or namespace) executing the kernel.
 
@@ -431,9 +431,9 @@ impl CodeExecutionKernel {
     /// without spawning a process.
     ///
     /// Automatic `bwrap` discovery searches only the ambient system `PATH`
-    /// entries that name trusted standard system binary directories — exactly
+    /// entries that name trusted standard system binary directories - exactly
     /// the list [`CodeExecutionKernel::execute_with_secrets`] resolves
-    /// against, never the injected interpreter search list — and accepts a
+    /// against, never the injected interpreter search list - and accepts a
     /// candidate only when its full ancestor chain is root-owned,
     /// non-symlinked, and not group- or world-writable, so the reported
     /// status always matches the isolation execution would actually apply.
@@ -1199,9 +1199,9 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
     // `descriptor` indexes an arena of shared open directory descriptors and
     // `None` names the root path itself. Sharing one descriptor per level
     // keeps the number of simultaneously open descriptors independent of a
-    // directory's width — a snippet can neither exhaust the descriptor limit
+    // directory's width - a snippet can neither exhaust the descriptor limit
     // to skip the permission restoration its `0o000` subdirectories need nor
-    // force unbounded recursion — and a descriptor is closed as soon as no
+    // force unbounded recursion - and a descriptor is closed as soon as no
     // queued name references it, so deep trees hold only a constant number
     // open.
     let mut descriptors: Vec<(Option<OwnedFd>, usize)> = Vec::new();
@@ -1554,7 +1554,7 @@ const TRUSTED_SYSTEM_OWNER_UID: u32 = 0;
 /// such as `/tmp` or `$HOME/.local/bin` can never supply the sandbox
 /// wrapper. Each candidate directory is additionally verified through
 /// [`is_trusted_system_file_for_uid`], which requires the full ancestor
-/// chain up to `/` — and the binary itself — to be non-symlinked,
+/// chain up to `/` - and the binary itself - to be non-symlinked,
 /// root-owned, and not group- or world-writable.
 #[cfg(target_os = "linux")]
 const TRUSTED_SYSTEM_BIN_DIRS: &[&str] =
@@ -1585,8 +1585,8 @@ fn resolve_trusted_system_binary(program: &str, path_value: Option<&OsStr>) -> O
 }
 
 /// Whether `path` is an executable regular file trusted for sandbox use:
-/// every entry from the filesystem root down to `path` itself — including
-/// `/` and the binary — is a real, non-symlinked entry owned by
+/// every entry from the filesystem root down to `path` itself - including
+/// `/` and the binary - is a real, non-symlinked entry owned by
 /// [`TRUSTED_SYSTEM_OWNER_UID`] with no group or world write permission,
 /// every ancestor is a directory, and `path` is an executable regular file.
 #[cfg(target_os = "linux")]
@@ -1599,7 +1599,7 @@ fn is_trusted_system_file(path: &Path) -> bool {
 /// unprivileged fixtures.
 ///
 /// Every entry from `chain_root` (inclusive) down to `path` is inspected
-/// with `symlink_metadata` — never following a symlink — and must be owned
+/// with `symlink_metadata` - never following a symlink - and must be owned
 /// by `owner_uid` with mode `& 0o022 == 0`. Intermediate entries must be
 /// directories; `path` itself must be an executable regular file. `path`
 /// must lie component-wise below `chain_root`, and any missing entry fails
@@ -1982,7 +1982,7 @@ const SENSITIVE_INTERPRETER_BIND_ROOTS: &[&str] = &[
 /// sensitive tree is refused exactly like a direct spelling. `path` must
 /// never be the filesystem root, the sandbox's own `/tmp` tmpfs or `/work`
 /// mount, a special or sensitive host tree, the session directory or
-/// anything beneath it, or any ancestor of the session directory — the
+/// anything beneath it, or any ancestor of the session directory - the
 /// ancestors include the scratch root, the workspace root, and every
 /// directory above the workspace, which can hold private material unrelated
 /// to the mounted interpreters.
@@ -2111,7 +2111,7 @@ fn resolve_supported_sandbox_binary(
 /// let another principal redirect or replace it:
 ///
 /// - `path` is absolute, contains no `..` component, and resolves through
-///   `symlink_metadata` — the final component must be a real, executable
+///   `symlink_metadata` - the final component must be a real, executable
 ///   regular file, never a symlink, directory, or missing entry;
 /// - the file and its immediate parent are not group- or world-writable and
 ///   are owned by root or the process's effective UID. A root-owned binary is
@@ -2120,7 +2120,7 @@ fn resolve_supported_sandbox_binary(
 ///   system spool directories above it (which do not gate replacement of the
 ///   file itself) stay eligible pin targets;
 /// - every ancestor up to `/` is a real directory through
-///   `symlink_metadata` — never a symlink — owned by root or the effective
+///   `symlink_metadata` - never a symlink - owned by root or the effective
 ///   UID. Ancestors must not be group- or world-writable, except root-owned
 ///   sticky shared directories such as `/tmp` above the parent, so the pinned
 ///   spelling cannot be redirected into a different subtree.
@@ -2609,8 +2609,8 @@ enum PemScan {
     /// later (for example a certificate) never clears an earlier unclosed
     /// block, and a second unclosed block never shadows the earliest one, so
     /// no bytes of an unclosed block body may be surfaced. A marker still
-    /// incomplete at the end of the slice — including a bare trailing prefix
-    /// of `-----BEGIN` — is reported as unclosed because its label and its
+    /// incomplete at the end of the slice - including a bare trailing prefix
+    /// of `-----BEGIN` - is reported as unclosed because its label and its
     /// truncated body may still name a private key whose remainder was
     /// discarded past [`RAW_CAPTURE_CEILING`].
     Unclosed(usize),
@@ -2760,8 +2760,8 @@ fn is_partial_pem_begin_prefix(tail: &[u8]) -> bool {
 /// [`hermes_security::Redactor`] replaces), and a mismatched `-----END` leaves
 /// the block open. When a new `-----BEGIN` arrives while a block is still
 /// open, the earliest block is pinned in preference to any later marker. A
-/// `-----BEGIN` marker that is still incomplete at the end of the slice —
-/// including a bare trailing prefix of `-----BEGIN` — is reported as unclosed
+/// `-----BEGIN` marker that is still incomplete at the end of the slice -
+/// including a bare trailing prefix of `-----BEGIN` - is reported as unclosed
 /// because its label may still arrive.
 fn pem_status(bytes: &[u8]) -> PemScan {
     let mut open: Option<(usize, &[u8])> = None;
@@ -3984,8 +3984,8 @@ mod tests {
             concat!("safe-prefix\n", "-----BEGIN CERTIFICATE-----\n", "AAAA",);
         assert_eq!(trim_overflow_tail(unclosed_certificate, 0), "safe-prefix\n");
 
-        // A marker truncated by the raw ceiling — a bare trailing prefix of
-        // `-----BEGIN` — is dropped together with its (already guarded) tail.
+        // A marker truncated by the raw ceiling - a bare trailing prefix of
+        // `-----BEGIN` - is dropped together with its (already guarded) tail.
         let partial_marker = "kept-head\n-----BEG";
         assert_eq!(trim_overflow_tail(partial_marker, 0), "kept-head\n");
         let bare_dashes = "kept-head\n-----";
@@ -5090,7 +5090,7 @@ wait"#;
         );
 
         // A symlinked interpreter whose canonical target sits in the
-        // workspace root — an ancestor of the session directory — is refused
+        // workspace root - an ancestor of the session directory - is refused
         // by its real location, not by its spelling.
         let bin = directory.path().join("custom-bin");
         std::fs::create_dir(&bin).unwrap();
@@ -5421,7 +5421,7 @@ wait"#;
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // A symlink at any chain position — including the binary itself —
+        // A symlink at any chain position - including the binary itself -
         // is rejected even when its target is perfectly trustworthy.
         let link = directory.path().join("link");
         symlink(&mid, &link).unwrap();
@@ -5479,8 +5479,8 @@ wait"#;
         // No `PATH` at all fails closed.
         assert_eq!(resolve_trusted_system_binary("bwrap", None), None);
 
-        // Attacker-writable spellings — a tempdir, a `$HOME`-style local
-        // bin, an empty entry, and relative entries — never resolve, even
+        // Attacker-writable spellings - a tempdir, a `$HOME`-style local
+        // bin, an empty entry, and relative entries - never resolve, even
         // when they hold an executable `bwrap`.
         for path_value in [
             std::env::join_paths([bin.as_os_str().to_owned()]).unwrap(),
@@ -5508,8 +5508,8 @@ wait"#;
             }
         }
 
-        // A `PATH` entry that merely starts like a trusted directory — or
-        // escapes it with `..` — never matches the trusted set.
+        // A `PATH` entry that merely starts like a trusted directory - or
+        // escapes it with `..` - never matches the trusted set.
         for lookalike in [
             "/usr/binx",
             "/usr/bin/../bin",

@@ -20,7 +20,7 @@
 //!    [`ApprovalDecision::RequireApproval`] without weakening an inner decision.
 //!
 //! The classifier additionally hardens two bypass vectors: environment-assignment
-//! hijacking (`LD_PRELOAD`, `PATH`, `DYLD_*`, git/shell hook variables — whether
+//! hijacking (`LD_PRELOAD`, `PATH`, `DYLD_*`, git/shell hook variables - whether
 //! passed via the terminal tool's `env` argument or as inline `KEY=VALUE` prefixes)
 //! and command/process substitutions (`$(...)`, backticks, `<(...)`, `>(...)`),
 //! both of which escalate the risk tier instead of being ignored.
@@ -1048,8 +1048,8 @@ impl ApprovalEngine {
     ///
     /// Plain single commands keep the historical whole-line grant. Lines that
     /// compound, pipe, substitute, redirect, or assign environment variables
-    /// inline are only granted when every parsed subcommand — including
-    /// nested substitution bodies — matches a grant pattern on its own, and
+    /// inline are only granted when every parsed subcommand - including
+    /// nested substitution bodies - matches a grant pattern on its own, and
     /// never when a subcommand carries a redirection, opens a substitution,
     /// or assigns a dangerous environment key inline.
     fn grants_command(&self, command: &str, analyzed: &str) -> bool {
@@ -4714,8 +4714,8 @@ fn push_escaped_double_quoted(
     true
 }
 
-/// Append `value` rendered as a single shell word — the streaming form of
-/// `normalized_shell_word_text`, which is its only other implementation —
+/// Append `value` rendered as a single shell word - the streaming form of
+/// `normalized_shell_word_text`, which is its only other implementation -
 /// while charging the output budget as bytes are emitted. Returns whether
 /// the whole word fit.
 fn push_normalized_shell_word_text(
@@ -4885,8 +4885,8 @@ fn take_shell_radix_digits(script: &str, start: usize, radix: u32, max: usize) -
 /// (`parse_ansi_c_escape`): the simple table (including both `\e` and `\E`),
 /// octal (the introducer digit included), `\xHH`, `\uHHHH`,
 /// `\UHHHHHHHH`, and `\cX` control characters (`\c?` is DEL). Unrecognized or
-/// malformed escapes — including `\c` without an ASCII operand, `\x` without
-/// hex digits, and out-of-range code points — return `decoded: None` so
+/// malformed escapes - including `\c` without an ASCII operand, `\x` without
+/// hex digits, and out-of-range code points - return `decoded: None` so
 /// `IFS` value scanning marks the value dynamic and fails closed instead of
 /// silently keeping static literal text.
 fn decode_shell_ansi_escape(script: &str, start: usize) -> ShellAnsiEscape {
@@ -9669,9 +9669,9 @@ fn forbidden_floor_script_at_depth(
             return Some("shell executes a dynamically expanded here-string script from stdin");
         }
         // An `xargs` carrier whose executed command line cannot be rebuilt
-        // statically — a runtime-synthesized or placeholder target, an
+        // statically - a runtime-synthesized or placeholder target, an
         // unrecognized option, a non-printer replace template, or an opaque
-        // arg-file — runs whatever its input expands to, so the floor fails
+        // arg-file - runs whatever its input expands to, so the floor fails
         // closed instead of scanning only the inert input text. A fixed
         // `echo`/`printf` target is excluded because it cannot execute the
         // substituted text.
@@ -9981,7 +9981,7 @@ fn rm_target_is_root_or_home(value: &str) -> bool {
     let parent_traversal = |path: &str| path == ".." || path.starts_with("../");
     if home {
         // A leading parent hop (`$HOME/..`, `~/../*`, `${HOME}/../..`) resolves
-        // above the home directory — up to the filesystem root — so it is
+        // above the home directory - up to the filesystem root - so it is
         // treated as a root-or-home wipe instead of a home subdirectory.
         parent_traversal(rest)
             || parent_traversal(&normalized)
@@ -15459,10 +15459,10 @@ mod tests {
             ..ApprovalConfig::default()
         })
         .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
-        // An `xargs` whose executed command line cannot be rebuilt — a
+        // An `xargs` whose executed command line cannot be rebuilt - a
         // runtime-synthesized target with input text that is itself inert,
         // arguments read from an opaque arg-file in either short or long
-        // spelling, or a replace-mode template for a non-printer target — runs
+        // spelling, or a replace-mode template for a non-printer target - runs
         // a command this analysis cannot see, so the floor fails closed on the
         // carrier itself instead of relying on the input text being
         // destructive.

@@ -620,7 +620,7 @@ mod tests {
     fn cancelled_and_unknown_effect_results_refuse_without_completed_ids() {
         for result in [
             "Turn cancelled before tool execution completed.",
-            "[Tool execution cancelled — terminal was abandoned]",
+            "[Tool execution cancelled - terminal was abandoned]",
             "partial\n[Command interrupted]",
             "{\"output\":\"partial\\n[execution interrupted]\",\"exit_code\":130}",
         ] {

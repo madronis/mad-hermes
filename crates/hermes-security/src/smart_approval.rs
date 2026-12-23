@@ -225,7 +225,7 @@ pub fn build_guardian_prompt(
     user.push_str("\n</command>\n\n");
     user.push_str(
         "Assess the ACTUAL risk of the shell operations in this command. \
-         Many flagged commands are false positives — for example, \
+         Many flagged commands are false positives - for example, \
          `python -c \"print('hello')\"` is flagged as \"script execution \
          via -c flag\" but is completely harmless.\n\n\
          Respond with exactly one word: APPROVE, DENY, or ESCALATE",

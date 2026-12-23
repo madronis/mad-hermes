@@ -256,9 +256,9 @@ const INSTALLED_SHARE_DIR: &str = "share/hermes";
 /// installed binary finds them without `HERMES_*` environment overrides.
 /// Both install layouts are probed in order:
 ///
-/// 1. `<exe_dir>/share/hermes/<asset>` — assets beside the binary, the
+/// 1. `<exe_dir>/share/hermes/<asset>` - assets beside the binary, the
 ///    `../share/hermes` sibling of the executable itself;
-/// 2. `<exe_dir>/../share/hermes/<asset>` — a `<prefix>/bin` executable
+/// 2. `<exe_dir>/../share/hermes/<asset>` - a `<prefix>/bin` executable
 ///    with a sibling `<prefix>/share/hermes` tree.
 ///
 /// `asset` must be a single relative path component. Only an existing
@@ -324,8 +324,8 @@ fn is_real_directory(path: &Path) -> bool {
 ///
 /// Only a fixed allowlist of standard OS directories (plus `std::env::temp_dir()`
 /// when it itself traverses a symlink outside those prefixes) may be
-/// canonicalized as the anchor. Every component beneath the anchor — including
-/// symlinks created inside `/tmp/<dir>` or `/home/<user>` — remains in the
+/// canonicalized as the anchor. Every component beneath the anchor - including
+/// symlinks created inside `/tmp/<dir>` or `/home/<user>` - remains in the
 /// returned relative tail so callers reject them strictly.
 pub fn split_trusted_os_prefix(path: &Path) -> (PathBuf, PathBuf) {
     use std::path::Component;

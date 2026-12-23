@@ -6,7 +6,7 @@
   `rust-toolchain.toml`; any rustup-managed invocation from the repository
   root selects it automatically.
 - **Node.js `>= 20.19.0`** only if you build the optional web dashboard
-  under `web/` — that is the `engines` floor in `web/package.json`, and CI
+  under `web/` - that is the `engines` floor in `web/package.json`, and CI
   builds the dashboard with Node 26.
 - **git.**
 
@@ -30,10 +30,10 @@ workspace.
 make check   # format check + clippy with warnings denied + workspace tests
 ```
 
-- `make fmt-check` — `cargo fmt --all --check`
-- `make clippy` — `cargo clippy --workspace --all-targets --locked` with
+- `make fmt-check` - `cargo fmt --all --check`
+- `make clippy` - `cargo clippy --workspace --all-targets --locked` with
   warnings denied
-- `make test` — `cargo test --workspace --locked`
+- `make test` - `cargo test --workspace --locked`
 
 If you touched `web/`, run `make web-install` once, then `make check-all` to
 add the dashboard gates (lint, typecheck, tests, production build).
@@ -88,7 +88,7 @@ missing or inconsistent.
    [Coexistence with upstream Python Hermes](coexistence.md)).
 2. **Set the provider in `config.yaml`.** Provider selection uses the
    top-level `provider`, `model`, and `base_url` keys with an ordered
-   `fallbacks` list — not a `providers:`/`custom_providers:` map. The
+   `fallbacks` list - not a `providers:`/`custom_providers:` map. The
    router's built-in core providers are `openai`, `anthropic`, `openrouter`,
    `nous`, `compatible`, and `local`; catalog presets such as `deepseek`,
    `groq`, `together`, and `lmstudio` contribute their own default base URL

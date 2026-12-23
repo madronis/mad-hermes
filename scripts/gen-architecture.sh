@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gen-architecture.sh — generate docs/ARCHITECTURE.md from the workspace graph.
+# gen-architecture.sh - generate docs/ARCHITECTURE.md from the workspace graph.
 #
 # The generated document contains a mermaid flowchart TD crate dependency DAG
 # across every workspace crate (the root binary plus the crates/ members),
@@ -30,7 +30,7 @@ MODE="write"
 
 usage() {
     cat <<'USAGE'
-gen-architecture.sh — generate docs/ARCHITECTURE.md from the workspace graph.
+gen-architecture.sh - generate docs/ARCHITECTURE.md from the workspace graph.
 
 Usage:
   scripts/gen-architecture.sh            regenerate docs/ARCHITECTURE.md
@@ -79,7 +79,7 @@ EDGES="$WORK/edges.tsv"           # pkg <TAB> dep <TAB> optional(0/1), deduped
 : >"$FEATS_RAW"
 
 package_name_of() {
-    # package_name_of <manifest> — print the [package] name declared in a manifest.
+    # package_name_of <manifest> - print the [package] name declared in a manifest.
     awk '
         /^\[package\][[:space:]]*$/ { in_package = 1; next }
         /^\[/ { in_package = 0 }
@@ -94,7 +94,7 @@ package_name_of() {
 }
 
 scan_deps() {
-    # scan_deps <manifest> <pkg> — emit "pkg dep optional" for every dependency
+    # scan_deps <manifest> <pkg> - emit "pkg dep optional" for every dependency
     # declared in [dependencies] or a target-specific [dependencies] section.
     awk -v pkg="$2" '
         BEGIN { section = "" }
@@ -119,7 +119,7 @@ scan_deps() {
 }
 
 scan_features() {
-    # scan_features <manifest> <pkg> — emit "pkg feature item" for every item
+    # scan_features <manifest> <pkg> - emit "pkg feature item" for every item
     # of every [features] entry (arrays may span lines).
     awk -v pkg="$2" '
         BEGIN { section = "" }
@@ -300,14 +300,14 @@ optional_edges="$(awk -F'\t' '$3 == 1' "$EDGES" | wc -l | tr -d '[:space:]')"
 unconditional_edges=$((total_edges - optional_edges))
 
 features_for() {
-    # features_for <pkg> <dep> — features of <pkg> whose item list references <dep>.
+    # features_for <pkg> <dep> - features of <pkg> whose item list references <dep>.
     awk -F'\t' -v pkg="$1" -v dep="$2" \
         '$1 == pkg && ($3 == "dep:" dep || $3 == dep) { print $2 }' "$FEATS_RAW" \
         | sort -u | awk 'NR > 1 { printf " or " } { printf "`%s`", $0 }'
 }
 
 deps_of() {
-    # deps_of <pkg> — comma-separated direct workspace dependencies of <pkg>.
+    # deps_of <pkg> - comma-separated direct workspace dependencies of <pkg>.
     awk -F'\t' -v pkg="$1" '$1 == pkg { print $2 }' "$EDGES" \
         | sort | awk 'NR > 1 { printf ", " } { printf "%s", $0 }'
 }
@@ -370,10 +370,10 @@ GATED
             gate="$(features_for "$src" "$dst")"
             if [ -n "$gate" ]; then
                 # shellcheck disable=SC2016  # backticks are literal Markdown code spans
-                printf -- '- `%s` → `%s` — enabled by the %s feature.\n' "$src" "$dst" "$gate"
+                printf -- '- `%s` → `%s` - enabled by the %s feature.\n' "$src" "$dst" "$gate"
             else
                 # shellcheck disable=SC2016  # backticks are literal Markdown code spans
-                printf -- '- `%s` → `%s` — optional dependency with no enabling feature declared.\n' "$src" "$dst"
+                printf -- '- `%s` → `%s` - optional dependency with no enabling feature declared.\n' "$src" "$dst"
             fi
         done <"$EDGES_SORTED"
     fi

@@ -100,7 +100,7 @@ pub const MAX_SLACK_TURN_ATTACHMENT_BYTES: u64 = 128 * 1024 * 1024;
 /// bytes a turn downloads stay reserved against the global pool until the
 /// turn finishes, so `MAX_CONCURRENT_SLACK_TURNS` concurrent turns cannot
 /// jointly buffer a multiple-gigabyte aggregate. A reservation is always
-/// released — on completion, failure, or cancellation of the turn — through
+/// released - on completion, failure, or cancellation of the turn - through
 /// the RAII guard [`GlobalAttachmentReservation`].
 /// [`SlackSocketDispatcher::with_global_attachment_budget`] may lower this
 /// ceiling, but never raise it.
@@ -868,8 +868,8 @@ impl SlackTurnHandler for SlackGatewayTurnHandler {
 
 /// Inbound Slack file kind derived from the reported mimetype.
 ///
-/// The attachment limit only distinguishes documents — Slack's 20 MB bot
-/// upload cap applies to them alone — mirroring the upstream size gate.
+/// The attachment limit only distinguishes documents - Slack's 20 MB bot
+/// upload cap applies to them alone - mirroring the upstream size gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlackInboundFileKind {
     /// An `image/*` file.
@@ -1367,7 +1367,7 @@ impl fmt::Debug for SlackGlobalAttachmentBudget {
 /// permit. Bytes are reserved upfront, before a download opens, for at most the
 /// per-file limit narrowed by the remaining turn and global budgets; once the
 /// actual download size is known, the over-reservation is returned while the
-/// downloaded bytes stay held — they count against the global pool until the
+/// downloaded bytes stay held - they count against the global pool until the
 /// turn finishes, mirroring the per-turn budget accounting. Dropping the guard
 /// always releases every held byte, so a turn that completes, fails, or is
 /// cancelled mid-flight can never leak global budget.
@@ -1757,7 +1757,7 @@ fn global_attachment_budget_notice(label: &str, budget: u64) -> String {
 /// Successfully downloaded files are added as bounded
 /// [`SlackDownloadedAttachment`] metadata on the turn. Skipped, capped, and
 /// budget-refused files are named in a notice block prepended to the turn
-/// text — never overwriting it — unless the text is a `/command` caption, which
+/// text - never overwriting it - unless the text is a `/command` caption, which
 /// stays the command: the notice is dropped (the skip is still logged) rather
 /// than shifting the `/` off the turn's start.
 #[allow(clippy::too_many_lines)]
@@ -1951,7 +1951,7 @@ struct SlackTurnStripe {
 /// posted. Without a fence a later same-session turn could complete and post its
 /// answer first, leaving the older reply to overwrite the visible conversation
 /// order. Admission takes a ticket synchronously on the socket loop before the
-/// turn is spawned, so arrival order — not task-scheduling order — defines the
+/// turn is spawned, so arrival order - not task-scheduling order - defines the
 /// chain, and the admission path never awaits. Stripes bound memory: a hash
 /// collision serializes two unrelated sessions and shares this stripe's
 /// admission cap, but never reorders one session's turns.
@@ -2552,7 +2552,7 @@ impl SlackSocketDispatcher {
             return build_slack_socket_ack(envelope.envelope_id.clone(), None).map(Some);
         };
         // Reserve the session's FIFO position synchronously, before spawning,
-        // so arrival order — not task scheduling — defines the reply chain.
+        // so arrival order - not task scheduling - defines the reply chain.
         // The per-stripe cap fails closed without spawning or taking a global
         // permit; unrelated sessions are unaffected.
         let Some(ticket) = native.ordering.enqueue(&work.turn.session_id) else {
@@ -2811,7 +2811,7 @@ async fn run_native_turn(
         // share the per-turn attachment budget, so their buffered bytes stay
         // bounded by both the turn pool and the aggregate turn budget. The
         // turn additionally holds one RAII reservation against the
-        // dispatcher-wide global attachment budget — every byte it downloads
+        // dispatcher-wide global attachment budget - every byte it downloads
         // stays reserved there until this block ends, so concurrent turns
         // share that pool and a dropped task always gives the bytes back.
         let Ok(_permit) = permits.acquire_owned().await else {

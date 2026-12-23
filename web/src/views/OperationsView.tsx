@@ -1664,7 +1664,7 @@ export function OperationsView({
                         isConnected && gatewayConfig ? (
                           <code className="text-xs text-content">{gatewayConfig.bind}</code>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1674,7 +1674,7 @@ export function OperationsView({
                         isConnected && gatewayConfig ? (
                           <span className="tabular-nums">{gatewayConfig.port}</span>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1686,7 +1686,7 @@ export function OperationsView({
                             {gatewayConfig.enable_openai_api ? "Enabled" : "Disabled"}
                           </Badge>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1696,7 +1696,7 @@ export function OperationsView({
                         isConnected && gatewayConfig ? (
                           <span className="tabular-nums">{gatewayConfig.allow_from_count}</span>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1708,7 +1708,7 @@ export function OperationsView({
                             {gatewayConfig.allow_admin_from_count}
                           </span>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1720,7 +1720,7 @@ export function OperationsView({
                             {gatewayConfig.whatsapp_configured ? "Configured" : "Not configured"}
                           </Badge>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1732,7 +1732,7 @@ export function OperationsView({
                             {gatewayConfig.msgraph_configured ? "Configured" : "Not configured"}
                           </Badge>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1744,7 +1744,7 @@ export function OperationsView({
                             {gatewayConfig.memory_enabled ? "Enabled" : "Disabled"}
                           </Badge>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1754,7 +1754,7 @@ export function OperationsView({
                         isConnected && gatewayConfig ? (
                           <span className="tabular-nums">{gatewayConfig.memory_max_entries}</span>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1764,7 +1764,7 @@ export function OperationsView({
                         isConnected && gatewayConfig ? (
                           <span className="tabular-nums">{gatewayConfig.cron_max_concurrency}</span>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1776,7 +1776,7 @@ export function OperationsView({
                             {gatewayConfig.cron_job_timeout_secs}s
                           </span>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                     {
@@ -1788,7 +1788,7 @@ export function OperationsView({
                             {gatewayConfig.managed_locked ? "Locked" : "Unlocked"}
                           </Badge>
                         ) : (
-                          "—"
+                          "-"
                         ),
                     },
                   ] as const

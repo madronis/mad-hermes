@@ -2,8 +2,8 @@
 //!
 //! A dashboard route is mounted once and answers for several profiles, and may
 //! hand its services to work that outlives the request. [`DashboardPluginServiceBinding`]
-//! binds the request's serving profile — canonical home, declared secret scope
-//! and activation epoch — so background work keeps that profile after the HTTP
+//! binds the request's serving profile - canonical home, declared secret scope
+//! and activation epoch - so background work keeps that profile after the HTTP
 //! response, and fails closed once the plugin is reloaded or disabled there. A
 //! portable `plugin.json` package is admitted by its `config_schema` secret
 //! declarations alone; no plugin code runs.
@@ -11,8 +11,8 @@
 //! [`reconcile_plugin_platforms`] applies ONE plugin's platform changes in the
 //! running gateway: the same diff as a full reconcile, cut down to the
 //! platforms whose registration the plugin owns. Everything else the profile's
-//! files may hold — another plugin's edited platform, a built-in one, a plugin
-//! the new credentials would install — is neither applied nor acknowledged.
+//! files may hold - another plugin's edited platform, a built-in one, a plugin
+//! the new credentials would install - is neither applied nor acknowledged.
 //! [`PluginEnvScope`] decides which environment names that apply may touch:
 //! the names the owning plugin's manifest declares, minus Hermes' reserved
 //! names, the host-dangerous names `hermes_security` denylists, built-in
@@ -88,9 +88,9 @@ const RESERVED_ENV_PREFIXES: &[&str] = &[
 /// Whether `name` is one of Hermes' own reserved environment names.
 ///
 /// Besides Hermes' exact names and prefixes, any name
-/// [`hermes_security::is_dangerous_env_key`] calls dangerous — `BASH_ENV`,
+/// [`hermes_security::is_dangerous_env_key`] calls dangerous - `BASH_ENV`,
 /// `IFS`, `ENV`, `CDPATH`, `PROMPT_COMMAND`, the `GIT_*` / `SSH_*` /
-/// `NODE_*` / `LD_*` / `DYLD_*` families and the rest — is reserved, so no
+/// `NODE_*` / `LD_*` / `DYLD_*` families and the rest - is reserved, so no
 /// portable schema or scope ever admits a name that could steer a process,
 /// its loaders or its toolchain.
 fn is_reserved_env_name(name: &str) -> bool {
@@ -104,8 +104,8 @@ fn is_reserved_env_name(name: &str) -> bool {
 
 /// Whether `name` is a strict ASCII environment-name identifier:
 /// `[A-Za-z_][A-Za-z0-9_]*` of at most [`MAX_ENV_KEY_BYTES`] bytes. Anything
-/// else — `=`, NUL, control characters, whitespace, quotes, `-`, non-ASCII,
-/// a leading digit — is rejected, matching `hermes_security`'s env-key
+/// else - `=`, NUL, control characters, whitespace, quotes, `-`, non-ASCII,
+/// a leading digit - is rejected, matching `hermes_security`'s env-key
 /// validation and stricter still.
 fn is_valid_env_name(name: &str) -> bool {
     let mut characters = name.chars();
@@ -171,8 +171,8 @@ impl PluginManifestDeclarations {
 
     /// Declares a portable `plugin.json` package from its `config_schema`.
     ///
-    /// Every `secret` field's environment name — the explicit `env` or the
-    /// `<PLUGIN>_<KEY>` default — becomes a required or optional declaration;
+    /// Every `secret` field's environment name - the explicit `env` or the
+    /// `<PLUGIN>_<KEY>` default - becomes a required or optional declaration;
     /// reserved names are left out and non-mapping specs are ignored. Nothing
     /// here executes plugin code.
     pub fn from_portable_config_schema(
@@ -627,8 +627,8 @@ pub struct EnvApplication {
 /// A key leaves the environment only when the previous read held it and the
 /// fresh one no longer does: a value the process was launched with and the
 /// `.env` never named is not the `.env`'s to remove. Only names `scope` owns
-/// are touched; everything else — another plugin's credentials, Hermes' own
-/// names, unrelated keys — stays pending, so the next full read still finds
+/// are touched; everything else - another plugin's credentials, Hermes' own
+/// names, unrelated keys - stays pending, so the next full read still finds
 /// their changes. Reserved names are never applied.
 pub fn apply_plugin_scoped_env_changes(
     scope: &PluginEnvScope,
@@ -672,7 +672,7 @@ pub fn apply_plugin_scoped_env_changes(
 ///
 /// `config` digests the platform's typed settings and registration identity
 /// (which plugin registers it, and that plugin's code revision); `env` digests
-/// the profile `.env` values the platform owns — its env prefixes and the names
+/// the profile `.env` values the platform owns - its env prefixes and the names
 /// its entry or its plugin's manifest declares, which adapters read directly at
 /// connect. `env` is `None` when the print is config-only (a platform that was
 /// never taken). `ready` is the registered entry's requirements probe as the
@@ -773,8 +773,8 @@ impl fmt::Debug for RedactedDotenv<'_> {
 /// Computes the deterministic SHA-256 build fingerprint of one platform.
 ///
 /// The fingerprint covers the platform's config settings, its registration
-/// identity (owner and code revision), the `.env` values it owns — its
-/// prefixes and the names its entry or the owning plugin's manifest declares —
+/// identity (owner and code revision), the `.env` values it owns - its
+/// prefixes and the names its entry or the owning plugin's manifest declares -
 /// and the registered `required_env`. A credential one platform of a plugin
 /// declares under a sibling's prefix (for example `ACME_CHAT_TOKEN`, read by
 /// `acme_chat` and `acme_alerts`) is build material for every platform of that
@@ -947,7 +947,7 @@ impl PlatformPlan {
 ///
 /// `wanted` maps a platform to the print the config asks for, `built` to the
 /// print its last build attempt read, and `live` names the platforms with an
-/// adapter or a queued reconnect — a failed start counts, so the next
+/// adapter or a queued reconnect - a failed start counts, so the next
 /// reconcile retries it. Only platforms a build attempt owns are ever stopped:
 /// runtime-owned adapters have no print. When `among` is given, only those
 /// platforms are judged; the others keep their records. This one planner is
@@ -1038,8 +1038,8 @@ pub struct ReconcileReceipt {
     /// Platforms stopped.
     pub stopped: Vec<String>,
     /// Why one of the plugin's owned platforms stays blocked, as this read
-    /// leaves the ledger. Other platforms' reasons — another plugin's, a
-    /// built-in's — never enter this plugin's receipt.
+    /// leaves the ledger. Other platforms' reasons - another plugin's, a
+    /// built-in's - never enter this plugin's receipt.
     pub reasons: BTreeMap<String, String>,
 }
 
@@ -1078,8 +1078,8 @@ pub fn owned_platforms(
 ///
 /// The same diff as a full platform reconcile, cut down to the platforms whose
 /// current registration `plugin_key` owns. A platform whose start failed is in
-/// the retry queue, so the next reconcile — this one or a profile rescan,
-/// sharing [`plan_platform_changes`] — starts it again. Dependency-probe
+/// the retry queue, so the next reconcile - this one or a profile rescan,
+/// sharing [`plan_platform_changes`] - starts it again. Dependency-probe
 /// verdicts are recorded and cleared only for the owned platforms: every other
 /// platform's blocked reason stays the last full read's. The caller performs
 /// the plan's starts, restarts and stops and reports each outcome through
@@ -1253,7 +1253,7 @@ pub struct DashboardServiceRequest {
 ///
 /// One plugin directory in one profile: every call enters that profile's home
 /// and declared secret scope itself, whichever thread or request it runs on,
-/// and is refused once that activation is gone — a reload bumped the epoch, or
+/// and is refused once that activation is gone - a reload bumped the epoch, or
 /// the profile's lists disabled the plugin. Nothing here loads a plugin: a
 /// portable `plugin.json` package is admitted by its manifest alone.
 #[derive(Debug, Clone)]
@@ -1301,7 +1301,7 @@ impl DashboardPluginServiceBinding {
     /// Binds the request's serving profile. Fails closed on an empty plugin
     /// key, profile or secret scope, a control character in any of them, a
     /// home that cannot be canonicalized, or a requested `activation_epoch`
-    /// that is not the live status's current epoch — a caller cannot forge a
+    /// that is not the live status's current epoch - a caller cannot forge a
     /// future epoch and gain validity on the next reload. The binding records
     /// the live epoch it observed, so only a reload after the bind retires it.
     pub fn bind(request: &DashboardServiceRequest) -> HermesResult<Self> {

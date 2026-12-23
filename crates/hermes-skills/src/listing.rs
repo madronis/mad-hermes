@@ -252,7 +252,7 @@ impl SkillListingCache {
     /// The tags are only memoized when the bytes just read still hash to the
     /// record's `content_sha256`; a document that changed since discovery
     /// still yields the tags that were read, but never poisons the memo under
-    /// the record's stale digest — a later pass over the restored bytes
+    /// the record's stale digest - a later pass over the restored bytes
     /// re-extracts instead of serving the raced read.
     fn environments_of(&mut self, manager: &SkillManager, record: &SkillRecord) -> Vec<String> {
         let key = (record.path.clone(), record.content_sha256.clone());

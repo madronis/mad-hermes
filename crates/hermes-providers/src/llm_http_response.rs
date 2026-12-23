@@ -1,8 +1,8 @@
 //! `llm_http_response` read-only observation of provider HTTP response metadata.
 //!
 //! Ported from upstream `19bc33670d1` ("feat(plugins): observe model HTTP response
-//! metadata"): when the headers of a provider HTTP response arrive — before the body
-//! is parsed or streamed, covering error statuses and every retry — registered
+//! metadata"): when the headers of a provider HTTP response arrive - before the body
+//! is parsed or streamed, covering error statuses and every retry - registered
 //! observers receive one typed, bounded, secret-redacted event. Observers are
 //! synchronous, run inline on the request's task, and can never alter or fail the
 //! provider call: results are ignored and panics are caught and logged, so a
@@ -145,7 +145,7 @@ const MIN_LITERAL_SECRET_REDACTION_BYTES: usize = 4;
 ///
 /// Delivered when response headers arrive, before the body is parsed or streamed.
 /// The event never carries the request body, prompt, URL, credentials, or the full
-/// header collection — only the bounded safe header subset in [`Self::headers`].
+/// header collection - only the bounded safe header subset in [`Self::headers`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LlmHttpResponseEvent {
     /// Provider label supplied at construction time (for example `openai-test`).
@@ -177,8 +177,8 @@ impl LlmHttpResponseEvent {
 
     /// Build one event, additionally scrubbing the request's active credentials.
     ///
-    /// Any active secret of at least four bytes — trimmed of ASCII whitespace
-    /// and with any `Bearer`/`Basic` scheme stripped — echoed inside an
+    /// Any active secret of at least four bytes - trimmed of ASCII whitespace
+    /// and with any `Bearer`/`Basic` scheme stripped - echoed inside an
     /// otherwise safe header value (for example an opaque live key returned in
     /// `x-request-id` by a routing proxy) is replaced with `[REDACTED]` before
     /// the event is built, together with its case-folded and percent-encoded

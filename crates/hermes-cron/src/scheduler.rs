@@ -311,9 +311,9 @@ impl CronScheduler {
     /// The bound follows the host's RAM and any cgroup limit enclosing this
     /// process, and `TERMINAL_LOCAL_MEMORY_MAX_MB` is honored from the attached
     /// profile scope: the plain `.env` values already held in memory. Resolving
-    /// it reads only that in-memory scope — no secret source is hydrated, so a
+    /// it reads only that in-memory scope - no secret source is hydrated, so a
     /// refusing or slow source can neither lose a failure record nor delay a
-    /// job — plus small, bounded, read-only queries of the host's RAM and
+    /// job - plus small, bounded, read-only queries of the host's RAM and
     /// cgroup limits, and executors may consult it only once a job's claim
     /// exists (the dispatch path does).
     pub fn worker_memory_max_bytes(&self) -> u64 {
@@ -1170,7 +1170,7 @@ impl CronScheduler {
             // commits before this section (the checks below observe the
             // missing job and skip both run persistence and the delivery
             // enqueue) or waits until the run is recorded and its delivery
-            // enqueued — it can never interleave between the two. The guard
+            // enqueued - it can never interleave between the two. The guard
             // spans only fast synchronous store/queue calls and is never
             // held across an await, and neither `in_flight_jobs` nor
             // `create_lock` is ever acquired while it is held.
@@ -4334,8 +4334,8 @@ mod tests {
         timeout(Duration::from_secs(1), started.notified())
             .await
             .unwrap();
-        // The delete commits while the executor is still in flight — before
-        // the delete-serialized record-and-deliver critical section starts —
+        // The delete commits while the executor is still in flight - before
+        // the delete-serialized record-and-deliver critical section starts -
         // so that section must observe the missing job and skip both run
         // persistence and the delivery enqueue.
         assert!(scheduler.delete_job(&job.id).unwrap());

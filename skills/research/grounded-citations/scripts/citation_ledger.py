@@ -45,7 +45,7 @@ def normalize_url(url: str) -> str:
 
     Strips the fragment and a trailing slash so ``/page``, ``/page/`` and
     ``/page#section`` are one source.  Query strings are significant and are
-    kept — they usually select different content.
+    kept - they usually select different content.
     """
     u = (url or "").strip()
     if "#" in u:
@@ -240,7 +240,7 @@ def render_sources(
     if style == "footnotes":
         for s in picked:
             title = s.get("title")
-            suffix = f" — {title}" if title else ""
+            suffix = f" - {title}" if title else ""
             lines.append(f"[^{s['id']}]: {s['url']}{suffix}")
         return "\n".join(lines)
     header = "Sources:" if style == "plain" else "## Sources"
@@ -249,7 +249,7 @@ def render_sources(
         lines.append("")
     for s in picked:
         title = s.get("title")
-        suffix = f" — {title}" if title else ""
+        suffix = f" - {title}" if title else ""
         if s.get("kind") == "private":
             suffix += " (private input)"
         lines.append(f"[{s['id']}] {s['url']}{suffix}")
@@ -385,7 +385,7 @@ def _block_errors(cited_set: set[int], listed: dict[int, str], by_id: dict[int, 
             + ", ".join(f"[{i}]" for i in unknown)
         )
     if cited_set and not listed:
-        errors.append("draft cites sources but has no `Sources:` block — run `render --cited-in`")
+        errors.append("draft cites sources but has no `Sources:` block - run `render --cited-in`")
     missing_from_block = sorted(cited_set - set(listed)) if listed else []
     if missing_from_block:
         errors.append(
@@ -400,7 +400,7 @@ def _block_errors(cited_set: set[int], listed: dict[int, str], by_id: dict[int, 
         if normalize_url(url) != entry["url"]:
             errors.append(
                 f"Sources block URL for [{sid}] does not match the ledger "
-                f"(block: {url} / ledger: {entry['url']}) — re-run `render`"
+                f"(block: {url} / ledger: {entry['url']}) - re-run `render`"
             )
     return errors
 
@@ -458,7 +458,7 @@ def verify_text(
     if not_read:
         warnings.append(
             "cited but not read in full (" + "; ".join(f"[{i}] {provenance.read_badge(by_id[i])}" for i in not_read)
-            + ") — the claim rests on what was actually returned"
+            + ") - the claim rests on what was actually returned"
         )
 
     over_cited = [s for s in sentences if len(CITE_RE.findall(s)) > 3]
@@ -469,7 +469,7 @@ def verify_text(
     quoted = sum(1 for s in sources if s.get("quotes"))
     stats = (
         f"{len(sentences)} prose sentence(s), {len(covered)} with declared provenance "
-        f"({coverage:.0%}) — {len(cited_sentences)} cited, "
+        f"({coverage:.0%}) - {len(cited_sentences)} cited, "
         f"{len(unverified_sentences)} marked [unverified] (a sentence may be both); "
         f"{len(cited_set)} distinct source(s) cited, "
         f"{len(by_id)} in ledger ({quoted} with evidence quotes)"

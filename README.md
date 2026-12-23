@@ -37,7 +37,7 @@ Every claim below is backed by a file in this repository; the claim-by-claim aud
 | Area | Current status |
 |---|---|
 | Upstream pin | [`SYNC_STATE`](SYNC_STATE) records the tracked upstream repository and merge-base (currently `NousResearch/hermes-agent@<!-- stats:begin:upstream_sha_short -->09fde50ca2cb<!-- stats:end:upstream_sha_short -->`). |
-| Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->72<!-- stats:end:parity_total --> subsystem rows: <!-- stats:begin:parity_verified -->63<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->3<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->3<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->3<!-- stats:end:parity_todo --> `todo`. This is a bootstrap inventory — **not** a claim of complete behavioral equivalence or "100% parity". |
+| Parity | [`PARITY.md`](PARITY.md) tracks <!-- stats:begin:parity_total -->72<!-- stats:end:parity_total --> subsystem rows: <!-- stats:begin:parity_verified -->63<!-- stats:end:parity_verified --> `verified`, <!-- stats:begin:parity_ported -->3<!-- stats:end:parity_ported --> `ported`, <!-- stats:begin:parity_diverged -->3<!-- stats:end:parity_diverged --> `diverged`, <!-- stats:begin:parity_todo -->3<!-- stats:end:parity_todo --> `todo`. This is a bootstrap inventory - **not** a claim of complete behavioral equivalence or "100% parity". |
 | Regression anchors | <!-- stats:begin:golden_families -->47<!-- stats:end:golden_families --> deterministic golden fixture families with <!-- stats:begin:golden_cases_human -->1,980<!-- stats:end:golden_cases_human --> cases under `tests/parity/`, provenance-checked by the `parity_provenance` suite. See [`tests/parity/README.md`](tests/parity/README.md) and [`docs/parity/README.md`](docs/parity/README.md). |
 | Supply chain | `cargo audit` (one allowed unmaintained advisory: `RUSTSEC-2024-0449`), `cargo deny check`, and `cargo vet --locked` (`276` set-ratcheted exemptions plus `74` audited crates: 69 imported across 6 official registries plus 5 first-party crypto-core audits, enforced by `scripts/check-vet-ratchet.sh`) run in CI and in [`scripts/ci-local.sh`](scripts/ci-local.sh). |
 | Release | Signing is **configured** in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`cosign` bundles verified with `cosign verify-blob`, SLSA provenance, per-target CycloneDX SBOM, `SHA256SUMS`). No `v0.1.0` release tag has been published yet, so **published artifacts are `UNVERIFIED` until tagged and measured**. |
@@ -45,18 +45,18 @@ Every claim below is backed by a file in this repository; the claim-by-claim aud
 
 ## Verified comparison with upstream
 
-![Mad Hermes vs Upstream Hermes Agent — Verified Comparison](docs/assets/comparison-histogram.svg)
+![Mad Hermes vs Upstream Hermes Agent - Verified Comparison](docs/assets/comparison-histogram.svg)
 
 | Group | Metric | Upstream (`NousResearch/hermes-agent`) | Mad Hermes (Madronis Rust) | Verified difference |
 |---|---|---:|---:|---:|
 | Codebase lightening | Tracked text lines | <!-- stats:begin:upstream_tracked_lines_human -->6.38M<!-- stats:end:upstream_tracked_lines_human --> | <!-- stats:begin:rust_tracked_lines_human -->1.13M<!-- stats:end:rust_tracked_lines_human --> | -<!-- stats:begin:net_lines_removed_human -->5.26M<!-- stats:end:net_lines_removed_human --> / -<!-- stats:begin:lines_reduction_pct -->82.3<!-- stats:end:lines_reduction_pct -->% |
-| Codebase lightening | Source code lines | <!-- stats:begin:upstream_code_lines_human -->5.85M<!-- stats:end:upstream_code_lines_human --> | <!-- stats:begin:rust_code_lines_human -->895.8K<!-- stats:end:rust_code_lines_human --> | -<!-- stats:begin:net_code_lines_removed_human -->4.95M<!-- stats:end:net_code_lines_removed_human --> / -<!-- stats:begin:code_lines_reduction_pct -->84.7<!-- stats:end:code_lines_reduction_pct -->% |
-| Codebase lightening | Tracked files | <!-- stats:begin:upstream_tracked_files_human -->32,900<!-- stats:end:upstream_tracked_files_human --> | <!-- stats:begin:rust_tracked_files_human -->1,756<!-- stats:end:rust_tracked_files_human --> | -<!-- stats:begin:files_reduction_pct -->94.7<!-- stats:end:files_reduction_pct -->% |
+| Codebase lightening | Source code lines | <!-- stats:begin:upstream_code_lines_human -->5.85M<!-- stats:end:upstream_code_lines_human --> | <!-- stats:begin:rust_code_lines_human -->895.9K<!-- stats:end:rust_code_lines_human --> | -<!-- stats:begin:net_code_lines_removed_human -->4.95M<!-- stats:end:net_code_lines_removed_human --> / -<!-- stats:begin:code_lines_reduction_pct -->84.7<!-- stats:end:code_lines_reduction_pct -->% |
+| Codebase lightening | Tracked files | <!-- stats:begin:upstream_tracked_files_human -->32,900<!-- stats:end:upstream_tracked_files_human --> | <!-- stats:begin:rust_tracked_files_human -->1,757<!-- stats:end:rust_tracked_files_human --> | -<!-- stats:begin:files_reduction_pct -->94.7<!-- stats:end:files_reduction_pct -->% |
 | Codebase lightening | Runtime `.py` files | <!-- stats:begin:upstream_runtime_py_files_human -->14,562<!-- stats:end:upstream_runtime_py_files_human --> | <!-- stats:begin:python_runtime_core_count -->0<!-- stats:end:python_runtime_core_count --> | -<!-- stats:begin:runtime_py_reduction_pct -->100.0<!-- stats:end:runtime_py_reduction_pct -->% |
 | Execution speed &amp; footprint | Cold CLI startup `--version` (median) | <!-- stats:begin:upstream_startup_median_ms_human -->109.52 ms<!-- stats:end:upstream_startup_median_ms_human --> | <!-- stats:begin:rust_startup_median_ms_human -->3.95 ms<!-- stats:end:rust_startup_median_ms_human --> | <!-- stats:begin:startup_speedup_x -->27.7<!-- stats:end:startup_speedup_x -->× faster |
 | Execution speed &amp; footprint | Secret redaction, 100 strings (median) | <!-- stats:begin:upstream_redact_100_median_ms_human -->4.54 ms<!-- stats:end:upstream_redact_100_median_ms_human --> | <!-- stats:begin:rust_redact_100_median_ms_human -->0.20 ms<!-- stats:end:rust_redact_100_median_ms_human --> | <!-- stats:begin:redact_speedup_x -->22.8<!-- stats:end:redact_speedup_x -->× faster |
 | Execution speed &amp; footprint | Peak process RSS | <!-- stats:begin:upstream_peak_rss_kib_human -->27.1 MiB<!-- stats:end:upstream_peak_rss_kib_human --> | <!-- stats:begin:rust_peak_rss_kib_human -->15.0 MiB<!-- stats:end:rust_peak_rss_kib_human --> | -<!-- stats:begin:rss_reduction_pct -->44.6<!-- stats:end:rss_reduction_pct -->% RAM |
-| Execution speed &amp; footprint | Tracked source size | <!-- stats:begin:upstream_tracked_bytes_human -->317.7 MiB<!-- stats:end:upstream_tracked_bytes_human --> | <!-- stats:begin:rust_tracked_bytes_human -->47.5 MiB<!-- stats:end:rust_tracked_bytes_human --> | -<!-- stats:begin:repo_size_reduction_pct -->85.1<!-- stats:end:repo_size_reduction_pct -->% |
+| Execution speed &amp; footprint | Tracked source size | <!-- stats:begin:upstream_tracked_bytes_human -->317.7 MiB<!-- stats:end:upstream_tracked_bytes_human --> | <!-- stats:begin:rust_tracked_bytes_human -->47.4 MiB<!-- stats:end:rust_tracked_bytes_human --> | -<!-- stats:begin:repo_size_reduction_pct -->85.1<!-- stats:end:repo_size_reduction_pct -->% |
 | Security hardening | `#![forbid(unsafe_code)]` crates | <!-- stats:begin:upstream_forbid_unsafe_crates -->0<!-- stats:end:upstream_forbid_unsafe_crates --> | <!-- stats:begin:forbid_unsafe_crates_human -->17<!-- stats:end:forbid_unsafe_crates_human --> / <!-- stats:begin:crate_count_human -->17<!-- stats:end:crate_count_human --> | 100% safe Rust |
 | Security hardening | Security-hardening commits added | `0` baseline | <!-- stats:begin:security_hardening_commits_human -->324<!-- stats:end:security_hardening_commits_human --> | +<!-- stats:begin:security_hardening_commits -->324<!-- stats:end:security_hardening_commits --> fixes |
 | Security hardening | Security-focused automated tests | Not measured | <!-- stats:begin:security_tests_count_human -->2,144<!-- stats:end:security_tests_count_human --> of <!-- stats:begin:tests_listed_human -->6,964<!-- stats:end:tests_listed_human --> Rust tests | <!-- stats:begin:golden_cases_human -->1,980<!-- stats:end:golden_cases_human --> golden cases |
@@ -236,10 +236,10 @@ flowchart LR
 
 | Capability area | Components | Highlights |
 |---|---|---|
-| **Native tools** | `read_file`, `write_file`, `patch_file`, `search_files`, `terminal`, `process_manage`, `web_fetch`, `web_search`, `todo`, `memory`, `session_search`, `skills`, `skill_view`, `cronjob`, `clarify`, `delegate_task`, `browser`, `browser_exec`, `computer_use`, `speak`, `transcribe`, `image_generation`, `video_generation`, `code_execution`, `kanban` — the set `hermes tools list` prints | Per-toolset enable/disable filtering; `PathPolicy` confinement; fail-closed SSRF; redacted outputs; whole-skill loading without premature previews. |
+| **Native tools** | `read_file`, `write_file`, `patch_file`, `search_files`, `terminal`, `process_manage`, `web_fetch`, `web_search`, `todo`, `memory`, `session_search`, `skills`, `skill_view`, `cronjob`, `clarify`, `delegate_task`, `browser`, `browser_exec`, `computer_use`, `speak`, `transcribe`, `image_generation`, `video_generation`, `code_execution`, `kanban` - the set `hermes tools list` prints | Per-toolset enable/disable filtering; `PathPolicy` confinement; fail-closed SSRF; redacted outputs; whole-skill loading without premature previews. |
 | **7 terminal & cloud sandbox backends** | `Local`, `Docker`, `SSH`, `Kubernetes`, `Modal`, `Daytona`, `Vercel Sandbox` | Clean env filtering (`LD_PRELOAD`/`PATH` hygiene); hard timeouts; bounded head-and-tail capture; DNS-pinned cloud APIs. |
-| **Chat platforms** | 23 mounted gateway webhook routes — 4 built-in adapters (`telegram`, `slack`, `discord`, `webhook`), 5 core routed `hermes-platforms` routes (`whatsapp`, `msgraph`, `matrix`, `mattermost`, `signal`), 7 relay routes for platforms that also run supervised native gateway loops (`dingtalk`, `feishu`, `wecom`, `sms`, `email`, `irc`, `simplex`), and 7 `gateway_relay` routes (`google_chat`, `line`, `bluebubbles`, `ntfy`, `weixin`, `qq`, `home_assistant`) — plus 19 pure-Rust `PlatformAdapter` implementations in `crates/hermes-platforms` | Constant-time HMAC/token verification; native-loop callbacks on `POST /native/webhooks/{platform}` verify each vendor's own signature and reject replays; `GET /webhooks/whatsapp` challenge; `POST /webhooks/msgraph?validationToken=...`; per-platform `PairingGate`; bounded `DeliveryLedger`; `email` fails closed (`403`) unless `EMAIL_TRUST_FROM_HEADER=true`; `home_assistant` uses shared `group` classification with per-entity sessions. Native vendor handshakes/streaming transports remain tracked follow-up work (see [Platform status](#platform-status-mounted-routes-vs-native-vendor-transports)). |
-| **Network & editor protocols** | OpenAI `/v1/chat/completions` (SSE), WebSocket JSON-RPC 2.0 (`/ws`, `/api/ws` — **73** live methods), stdio ACP, **MCP clients (HTTP & stdio — client-only, no MCP server)** | Constant-time bearer auth; race-free pre-booked cancellation; SHA-256 MCP descriptor rug-pull pinning. See [MCP scope](#mcp-scope-client-only). |
+| **Chat platforms** | 23 mounted gateway webhook routes - 4 built-in adapters (`telegram`, `slack`, `discord`, `webhook`), 5 core routed `hermes-platforms` routes (`whatsapp`, `msgraph`, `matrix`, `mattermost`, `signal`), 7 relay routes for platforms that also run supervised native gateway loops (`dingtalk`, `feishu`, `wecom`, `sms`, `email`, `irc`, `simplex`), and 7 `gateway_relay` routes (`google_chat`, `line`, `bluebubbles`, `ntfy`, `weixin`, `qq`, `home_assistant`) - plus 19 pure-Rust `PlatformAdapter` implementations in `crates/hermes-platforms` | Constant-time HMAC/token verification; native-loop callbacks on `POST /native/webhooks/{platform}` verify each vendor's own signature and reject replays; `GET /webhooks/whatsapp` challenge; `POST /webhooks/msgraph?validationToken=...`; per-platform `PairingGate`; bounded `DeliveryLedger`; `email` fails closed (`403`) unless `EMAIL_TRUST_FROM_HEADER=true`; `home_assistant` uses shared `group` classification with per-entity sessions. Native vendor handshakes/streaming transports remain tracked follow-up work (see [Platform status](#platform-status-mounted-routes-vs-native-vendor-transports)). |
+| **Network & editor protocols** | OpenAI `/v1/chat/completions` (SSE), WebSocket JSON-RPC 2.0 (`/ws`, `/api/ws` - **73** live methods), stdio ACP, **MCP clients (HTTP & stdio - client-only, no MCP server)** | Constant-time bearer auth; race-free pre-booked cancellation; SHA-256 MCP descriptor rug-pull pinning. See [MCP scope](#mcp-scope-client-only). |
 | **Ecosystem & developer workflows** | OAuth 2.0 PKCE/Device (`hermes auth`), Remote Skills Hub (`hermes skills hub`), Local Plugins (`hermes plugins`), Kanban (`hermes kanban`), Git Worktrees (`hermes worktree`), Evals (`hermes eval`), Self-Update Guard (`hermes update`) | Static 14+-rule skill security scanner; capability-guarded plugin lockfile; strict SemVer downgrade blocking; argv-only Git worktrees; bounded-concurrency JSONL evals. |
 | **Browser, media & voice** | CDP WebSocket client, Vault Preview Redactor, OpenAI/ElevenLabs/Command TTS, Whisper/Command STT, VAD & Wake-Word Controller, OpenAI/FAL Image & Video Gen | Session-scoped browser tabs; `about:blank` + public-HTTP(S) URL policy; sentence-aware TTS streaming chunks; bounded audio/media downloads. |
 | **Dual UIs** | Ratatui 0.30 TUI (`hermes`) + React 19 Web Dashboard (`web/`, `hermes web serve`) | Shared Dark / Light / HC-Dark / HC-Light semantic palettes; `NO_COLOR` TUI mode; `Content-Security-Policy: default-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'` plus `X-Frame-Options: DENY`, `nosniff`, and `no-referrer` on Web assets. |
@@ -437,7 +437,7 @@ hermes version
 
 ### Database isolation: never touch an upstream `state.db`
 
-The default profile root is `~/.hermes` (override with `HERMES_HOME`) — the same path
+The default profile root is `~/.hermes` (override with `HERMES_HOME`) - the same path
 convention as the upstream Python project, so an existing upstream installation may be
 present on the same machine. Two fail-closed mechanisms keep that installation safe:
 
@@ -470,7 +470,7 @@ was verified during the repository audit ([`docs/AUDIT.md`](docs/AUDIT.md)).
 
 ### Python scope: zero Python runtime, 159 files total
 
-The shipped binary is pure Rust with zero Python (and zero Node.js) runtime dependencies —
+The shipped binary is pure Rust with zero Python (and zero Node.js) runtime dependencies -
 a fail-closed release gate checks the shipped binary's SBOM for exactly this. The
 repository's 159 Python files are bundled skill assets under [`skills/`](skills) (52
 files) and [`optional-skills/`](optional-skills) (107 files), mirrored verbatim from
@@ -499,7 +499,7 @@ with hosted services. The precise status:
   (crate-local tests plus shared hardened primitives: DNS-pinned redirect-disabled
   clients, constant-time auth, `PairingGate`).
 - `crates/hermes-gateway` adds 4 built-in adapters (Telegram, Discord, Slack, generic
-  signed webhook) — **23 workspace adapters in total**.
+  signed webhook) - **23 workspace adapters in total**.
 - **The gateway mounts all 23 platform webhook routes** in
   `crates/hermes-gateway/src/server.rs`:
   - **4 built-in routes:** `POST /webhooks/{telegram,discord,slack,webhook}`; the binary
@@ -594,7 +594,7 @@ until taken at a tagged release.
 
 ## License
 
-MIT — Copyright (c) 2026 Madronis for the Rust rewrite (`src/`, `crates/`, `xtask/`,
+MIT - Copyright (c) 2026 Madronis for the Rust rewrite (`src/`, `crates/`, `xtask/`,
 `tests/`, `fuzz/`), web dashboard (`web/`), packaging, and documentation. Mirrored
 upstream asset trees (`skills/`, `optional-skills/`, `locales/`) retain their
 upstream MIT copyright notices; see [`LICENSE`](LICENSE), [`NOTICE`](NOTICE),
