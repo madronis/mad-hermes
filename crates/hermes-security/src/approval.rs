@@ -627,7 +627,7 @@ const HIGH_RISK_PREFIXES: &[&str] = &[
 const MUTATING_FIND_FLAGS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-fprint"];
 
 const COMMAND_WRAPPERS: &[&str] = &[
-    "env", "command", "exec", "nohup", "time", "nice", "timeout", "stdbuf", "setsid",
+    "env", "command", "builtin", "exec", "nohup", "time", "nice", "timeout", "stdbuf", "setsid",
 ];
 
 /// Multicall binaries whose first non-option operand selects the applet that
@@ -2574,6 +2574,17 @@ fn handle_backtick_shell_nest(
     false
 }
 
+/// Whether a `)` closes the innermost nested shell, accounting for `case` depth
+/// so an `esac` body is not mistaken for a closed substitution.
+fn shell_nest_closes(level: &ShellLevel) -> bool {
+    let closing_esac = level.only_prefix_keywords
+        && level
+            .current
+            .as_ref()
+            .is_some_and(|word| word.raw == "esac");
+    level.case_depth == 0 || (level.case_depth == 1 && closing_esac)
+}
+
 /// Lex executable commands while respecting quotes, substitutions, nested shells, and pipelines.
 fn parse_shell_commands(script: &str) -> Vec<ShellCommand> {
     let mut commands = Vec::new();
@@ -2601,19 +2612,13 @@ fn parse_shell_commands(script: &str) -> Vec<ShellCommand> {
         ) {
             continue;
         }
-        if ch == ')' && quote == ShellQuote::None && levels.len() > 1 {
-            let closes_nest = levels.last().is_some_and(|level| {
-                let closing_esac = level.only_prefix_keywords
-                    && level
-                        .current
-                        .as_ref()
-                        .is_some_and(|word| word.raw == "esac");
-                level.case_depth == 0 || (level.case_depth == 1 && closing_esac)
-            });
-            if closes_nest {
-                leave_shell_nest(&mut levels, script, &mut commands, ch, end);
-                continue;
-            }
+        if ch == ')'
+            && quote == ShellQuote::None
+            && levels.len() > 1
+            && levels.last().is_some_and(shell_nest_closes)
+        {
+            leave_shell_nest(&mut levels, script, &mut commands, ch, end);
+            continue;
         }
         if parse_quoted_shell_char(&mut levels, &mut chars, ch, end) {
             continue;
@@ -2680,20 +2685,24 @@ fn parse_shell_commands(script: &str) -> Vec<ShellCommand> {
             next_scope += 1;
             continue;
         }
-        if quote == ShellQuote::None
-            && ch == '$'
-            && chars.peek().is_some_and(|&(_, next)| next == '\'')
-        {
-            let Some((quote_index, quote_ch)) = chars.next() else {
-                continue;
+        if quote == ShellQuote::None && ch == '$' {
+            let opening_quote = match chars.peek() {
+                Some((_, '\'')) => Some(ShellQuote::AnsiSingle),
+                Some((_, '"')) => Some(ShellQuote::Double),
+                _ => None,
             };
-            let quote_end = quote_index + quote_ch.len_utf8();
-            push_current_shell_char(&mut levels, ch, None, end);
-            push_current_shell_char(&mut levels, quote_ch, None, quote_end);
-            if let Some(level) = levels.last_mut() {
-                level.quote = ShellQuote::AnsiSingle;
+            if let Some(opening_quote) = opening_quote {
+                let Some((quote_index, quote_ch)) = chars.next() else {
+                    continue;
+                };
+                let quote_end = quote_index + quote_ch.len_utf8();
+                push_current_shell_char(&mut levels, ch, None, end);
+                push_current_shell_char(&mut levels, quote_ch, None, quote_end);
+                if let Some(level) = levels.last_mut() {
+                    level.quote = opening_quote;
+                }
+                continue;
             }
-            continue;
         }
         if quote == ShellQuote::Double {
             push_current_shell_char(&mut levels, ch, Some(ch), end);
@@ -3103,10 +3112,17 @@ const MAX_PIPED_SHELL_PAYLOADS: usize = 1024;
 const DYNAMIC_PIPED_SHELL_REASON: &str =
     "piped shell executes dynamically synthesized upstream wrapper output";
 
+/// Pipelined script texts an execution carrier would run, plus fail-closed
+/// signals. `dynamic` marks payloads synthesized at runtime; `dynamic_ifs`
+/// marks payloads rebuilt through an `xargs` target whose substitution used
+/// a dynamically assigned `IFS`; `budget_exceeded` marks payloads truncated
+/// by the substitution output byte budget.
 #[derive(Default)]
 struct PipedShellPayloads {
     payloads: Vec<String>,
     dynamic: bool,
+    dynamic_ifs: bool,
+    budget_exceeded: bool,
 }
 
 struct UpstreamPipePayloads {
@@ -3222,8 +3238,16 @@ fn piped_shell_payloads(commands: &[ShellCommand]) -> Vec<PipedShellPayloads> {
                     .first()
                     .is_some_and(|word| executable_is(word, "xargs"))
                 {
-                    if let Some(payloads) = xargs_piped_payloads(body, &pending.payloads) {
-                        pending.payloads = payloads;
+                    if let Some(rebuilt) = xargs_piped_payloads(body, &pending.payloads) {
+                        // Preserve the substitution signals of the rebuilt
+                        // command lines alongside their texts; all rebuilt
+                        // lines share the same target template, so any line
+                        // tripping a signal fails the whole carrier closed.
+                        pending.dynamic_ifs = rebuilt.iter().any(|payload| payload.dynamic_ifs);
+                        pending.budget_exceeded =
+                            rebuilt.iter().any(|payload| payload.budget_exceeded);
+                        pending.payloads =
+                            rebuilt.into_iter().map(|payload| payload.payload).collect();
                     } else {
                         pending.dynamic = true;
                     }
@@ -4466,6 +4490,80 @@ fn shell_pipeline_executes_power(
             .is_some_and(|previous| names_power_word(previous.raw()))
 }
 
+const SHELL_OPERAND_LONG_OPTIONS: &[&str] = &[
+    "init-file",
+    "rcfile",
+    "init-command",
+    "startup-file",
+    "config-file",
+];
+
+fn shell_short_option_has_command_flag(option: &str) -> bool {
+    option.starts_with('-')
+        && !option.starts_with("--")
+        && option
+            .get(1..)
+            .is_some_and(|flags| !flags.is_empty() && flags.contains('c'))
+}
+
+/// Whether a known shell option consumes the following word. Unknown options
+/// never consume a word here, so scanning still reaches a later `-c` instead of
+/// treating its payload as an unrecognized option's operand. Attached operands
+/// (`-oerrexit`, `--rcfile=/dev/null`) are part of the same word.
+fn shell_option_takes_operand(option: &str) -> bool {
+    if option.contains('=') {
+        return false;
+    }
+    if matches!(option, "-o" | "+o" | "-O" | "+O") {
+        return true;
+    }
+    option
+        .strip_prefix("--")
+        .is_some_and(|long| SHELL_OPERAND_LONG_OPTIONS.contains(&long))
+}
+
+/// Index of the shell command-string word selected by `-c`/`--command`.
+///
+/// Options that take an operand are skipped before and after the command flag
+/// so an initialization option cannot make the payload look like a script
+/// operand. `--command=...` points at the option word itself.
+fn shell_command_payload_index(argv: &[&str]) -> Option<usize> {
+    let mut index = 0_usize;
+    let mut seen_command_flag = false;
+    while let Some(option) = argv.get(index).copied() {
+        if option == "--" {
+            index = index.saturating_add(1);
+            break;
+        }
+        if option.starts_with("--command=") {
+            return Some(index);
+        }
+        if option == "--command" || shell_short_option_has_command_flag(option) {
+            seen_command_flag = true;
+            index = index.saturating_add(1);
+            continue;
+        }
+        if !option.starts_with(['-', '+']) {
+            break;
+        }
+        index = index.saturating_add(if shell_option_takes_operand(option) {
+            2
+        } else {
+            1
+        });
+    }
+    if seen_command_flag {
+        argv.get(index)?;
+        Some(index)
+    } else {
+        None
+    }
+}
+
+fn shell_payload_text(value: &str) -> &str {
+    value.strip_prefix("--command=").unwrap_or(value)
+}
+
 fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
     let first = body.first()?;
     if COMMAND_SHELLS
@@ -4473,36 +4571,9 @@ fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
         .any(|shell| executable_is(first, shell))
     {
         let argv = strip_shell_redirects(&body[1..]);
-        let mut index = 0_usize;
-        let mut seen_command_flag = false;
-        while index < argv.len() {
-            let option = argv[index];
-            if option == "--" {
-                index += 1;
-                break;
-            }
-            if let Some(payload) = option.strip_prefix("--command=") {
-                return Some(payload.to_owned());
-            }
-            if option == "-c"
-                || option == "--command"
-                || (option.starts_with('-')
-                    && !option.starts_with("--")
-                    && option[1..].contains('c'))
-            {
-                seen_command_flag = true;
-                index += 1;
-                continue;
-            }
-            match option {
-                "-o" | "+o" => index += 2,
-                option if option.starts_with(['-', '+']) => index += 1,
-                _ => break,
-            }
-        }
-        if seen_command_flag {
-            return argv.get(index).map(|&word| word.to_owned());
-        }
+        let index = shell_command_payload_index(&argv)?;
+        let payload = argv.get(index).copied()?;
+        return Some(shell_payload_text(payload).to_owned());
     }
     if executable_is(first, "eval") {
         let mut argv = strip_shell_redirects(&body[1..]);
@@ -4536,37 +4607,1091 @@ fn shell_command_payload_word(body: &[ShellWord]) -> Option<&ShellWord> {
         return None;
     }
     let argv = strip_shell_redirect_words(&body[1..]);
-    let mut index = 0_usize;
-    let mut seen_command_flag = false;
-    while index < argv.len() {
-        let option = argv[index];
-        let value = option.value.as_str();
-        if value == "--" {
-            index += 1;
+    let values = argv
+        .iter()
+        .map(|word| word.value.as_str())
+        .collect::<Vec<_>>();
+    let index = shell_command_payload_index(&values)?;
+    argv.get(index).copied()
+}
+
+/// One shell positional expansion form: all positional parameters (`$@`/
+/// `$*`) or a single index (`$0`, `$1`, `${10}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellPositional {
+    /// `$@`/`${@}` keep argument boundaries (`joined == false`); `$*`/`${*}`
+    /// join the values (`joined == true`) when expanded inside double quotes.
+    All {
+        joined: bool,
+    },
+    Index(usize),
+}
+
+fn parse_braced_shell_positional(inner: &str) -> Option<ShellPositional> {
+    match inner {
+        "@" => Some(ShellPositional::All { joined: false }),
+        "*" => Some(ShellPositional::All { joined: true }),
+        _ if !inner.is_empty() && inner.bytes().all(|byte| byte.is_ascii_digit()) => {
+            inner.parse::<usize>().ok().map(ShellPositional::Index)
+        }
+        _ => None,
+    }
+}
+
+/// Output budget for positional substitution: a decrementing byte allowance
+/// that records the first overflow. Charging happens before each append, so
+/// adversarial `$@` repetition cannot amplify the rebuild past the forbidden
+/// floor's byte limit; once exceeded, every further charge fails and the
+/// caller stops rebuilding without allocating more.
+struct ShellOutputBudget {
+    remaining_bytes: usize,
+    exceeded: bool,
+}
+
+impl ShellOutputBudget {
+    fn new(remaining_bytes: usize) -> Self {
+        Self {
+            remaining_bytes,
+            exceeded: false,
+        }
+    }
+
+    /// Charge `bytes` before they are appended, recording the first overflow.
+    fn charge(&mut self, bytes: usize) -> bool {
+        if self.exceeded {
+            return false;
+        }
+        if bytes > self.remaining_bytes {
+            self.remaining_bytes = 0;
+            self.exceeded = true;
+            return false;
+        }
+        self.remaining_bytes -= bytes;
+        true
+    }
+}
+
+/// Append one literal character while the budget allows it. Returns whether
+/// the character fit; `false` means the caller must stop rebuilding.
+fn push_budgeted_char(out: &mut String, ch: char, budget: &mut ShellOutputBudget) -> bool {
+    if !budget.charge(ch.len_utf8()) {
+        return false;
+    }
+    out.push(ch);
+    true
+}
+
+/// Append literal text while the budget allows it, under the same contract as
+/// [`push_budgeted_char`].
+fn push_budgeted_str(out: &mut String, text: &str, budget: &mut ShellOutputBudget) -> bool {
+    if !budget.charge(text.len()) {
+        return false;
+    }
+    out.push_str(text);
+    true
+}
+
+/// Escape text for insertion inside an active double-quoted shell word. The
+/// four escaped characters are the only ones that can terminate the quote,
+/// start a substitution, or change the value here; spaces, newlines, and other
+/// characters remain inside the same word. Charging the output budget first,
+/// returns whether the whole value fit.
+fn push_escaped_double_quoted(
+    out: &mut String,
+    value: &str,
+    budget: &mut ShellOutputBudget,
+) -> bool {
+    for ch in value.chars() {
+        let escaped = matches!(ch, '\\' | '"' | '`' | '$');
+        if !budget.charge(ch.len_utf8() + usize::from(escaped)) {
+            return false;
+        }
+        if escaped {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    true
+}
+
+/// Append `value` rendered as a single shell word — the streaming form of
+/// `normalized_shell_word_text`, which is its only other implementation —
+/// while charging the output budget as bytes are emitted. Returns whether
+/// the whole word fit.
+fn push_normalized_shell_word_text(
+    out: &mut String,
+    value: &str,
+    budget: &mut ShellOutputBudget,
+) -> bool {
+    if value.is_empty() {
+        return push_budgeted_str(out, "''", budget);
+    }
+    let needs_quoting = value.chars().any(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"'
+                    | '\\'
+                    | '#'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '*'
+                    | '?'
+                    | '$'
+                    | '`'
+                    | '!'
+                    | '~'
+            )
+    });
+    if !needs_quoting {
+        for ch in value.chars() {
+            if !push_budgeted_char(out, ch, budget) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if !push_budgeted_char(out, '\'', budget) {
+        return false;
+    }
+    for ch in value.chars() {
+        if ch == '\'' {
+            if !push_budgeted_str(out, "'\\''", budget) {
+                return false;
+            }
+        } else if !push_budgeted_char(out, ch, budget) {
+            return false;
+        }
+    }
+    push_budgeted_char(out, '\'', budget)
+}
+
+/// Maximum bytes of one literal `IFS=` assignment value that contribute
+/// delimiters. Longer values are treated as dynamic so delimiter extraction
+/// stays bounded on adversarial payloads.
+const SHELL_IFS_VALUE_MAX_BYTES: usize = 256;
+
+/// Punctuation a dynamically assigned `IFS` may plausibly contain. Option and
+/// path characters (`-`, `/`, `.`, `~`, `_`) are deliberately absent so field
+/// splitting cannot destroy an `rm` flag, a long option, or an absolute path.
+const SHELL_DYNAMIC_IFS_SEPARATORS: &[char] = &[
+    ' ', '\t', '\n', ':', ',', ';', '|', '+', '=', '@', '#', '%', '!', '?', '^', '&', '*',
+];
+
+/// Field-splitting delimiters for unquoted positional expansion.
+///
+/// Unquoted expansions split on every character in the shell's `IFS`. The
+/// default ASCII whitespace set always stays active; literal `IFS=`
+/// assignments found in the payload add their delimiter characters, and a
+/// dynamically built `IFS` adds only the bounded punctuation fallback above.
+/// A custom `IFS` therefore cannot hide an operand from the default split,
+/// while an unknown one still cannot split `-rf`, `--no-preserve-root`, or `/`
+/// out of existence. When dynamic splitting is actually used on an unquoted
+/// positional, every non-alphanumeric character present in the operand
+/// (except the option and path characters `-`, `/`, `.`, `~`, and `_`) is also
+/// treated as a possible delimiter and the usage is recorded so the
+/// forbidden floor can fail closed for destructive commands.
+#[derive(Debug)]
+struct ShellFieldSplitters {
+    separators: BTreeSet<char>,
+    dynamic_ifs: bool,
+    dynamic_ifs_used: bool,
+}
+
+impl Default for ShellFieldSplitters {
+    fn default() -> Self {
+        Self {
+            separators: [' ', '\t', '\n', '\r', '\x0b', '\x0c']
+                .into_iter()
+                .collect(),
+            dynamic_ifs: false,
+            dynamic_ifs_used: false,
+        }
+    }
+}
+
+impl ShellFieldSplitters {
+    fn insert(&mut self, value: &str) {
+        self.separators.extend(value.chars());
+    }
+
+    /// Resolve a dynamically assigned `IFS` into the bounded punctuation
+    /// fallback this splitter can safely over-approximate.
+    fn finish(&mut self) {
+        if !self.dynamic_ifs {
+            return;
+        }
+        self.separators
+            .extend(SHELL_DYNAMIC_IFS_SEPARATORS.iter().copied());
+    }
+
+    fn fields<'a>(&self, value: &'a str) -> impl Iterator<Item = &'a str> + use<'_, 'a> {
+        let operand_separators: BTreeSet<char> = if self.dynamic_ifs {
+            value
+                .chars()
+                .filter(|ch| {
+                    ch.is_ascii()
+                        && !ch.is_ascii_alphanumeric()
+                        && !matches!(*ch, '-' | '/' | '.' | '~' | '_')
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        value
+            .split(move |ch| self.separators.contains(&ch) || operand_separators.contains(&ch))
+            .filter(|field| !field.is_empty())
+    }
+}
+
+/// One decoded ANSI-C (`$'...'`) escape: the replacement character when it is
+/// statically known, and the byte offset just past the escape. `decoded` is
+/// `None` for unrecognized or malformed escapes so the caller fails closed
+/// instead of guessing a static value.
+struct ShellAnsiEscape {
+    decoded: Option<char>,
+    end: usize,
+}
+
+fn take_shell_radix_digits(script: &str, start: usize, radix: u32, max: usize) -> (u32, usize) {
+    let mut value = 0_u32;
+    let mut index = start;
+    let mut taken = 0_usize;
+    while taken < max {
+        let Some(ch) = script.get(index..).and_then(|rest| rest.chars().next()) else {
             break;
+        };
+        let Some(digit) = ch.to_digit(radix) else {
+            break;
+        };
+        value = value.saturating_mul(radix).saturating_add(digit);
+        index = index.saturating_add(ch.len_utf8());
+        taken = taken.saturating_add(1);
+    }
+    (value, index)
+}
+
+/// Decode one ANSI-C (`$'...'`) backslash escape starting at `start`, with
+/// the same recognized escapes as the main shell word decoder
+/// (`parse_ansi_c_escape`): the simple table (including both `\e` and `\E`),
+/// octal (the introducer digit included), `\xHH`, `\uHHHH`,
+/// `\UHHHHHHHH`, and `\cX` control characters (`\c?` is DEL). Unrecognized or
+/// malformed escapes — including `\c` without an ASCII operand, `\x` without
+/// hex digits, and out-of-range code points — return `decoded: None` so
+/// `IFS` value scanning marks the value dynamic and fails closed instead of
+/// silently keeping static literal text.
+fn decode_shell_ansi_escape(script: &str, start: usize) -> ShellAnsiEscape {
+    let Some(ch) = script.get(start..).and_then(|rest| rest.chars().next()) else {
+        return ShellAnsiEscape {
+            decoded: None,
+            end: start,
+        };
+    };
+    let after = start.saturating_add(ch.len_utf8());
+    let simple = match ch {
+        'a' => Some('\x07'),
+        'b' => Some('\x08'),
+        'e' | 'E' => Some('\x1b'),
+        'f' => Some('\x0c'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        'v' => Some('\x0b'),
+        '\\' => Some('\\'),
+        '\'' => Some('\''),
+        '"' => Some('"'),
+        '?' => Some('?'),
+        _ => None,
+    };
+    if let Some(decoded) = simple {
+        return ShellAnsiEscape {
+            decoded: Some(decoded),
+            end: after,
+        };
+    }
+    if ch == 'c' {
+        let Some(control) = script.get(after..).and_then(|rest| rest.chars().next()) else {
+            return ShellAnsiEscape {
+                decoded: None,
+                end: after,
+            };
+        };
+        if !control.is_ascii() {
+            return ShellAnsiEscape {
+                decoded: None,
+                end: after,
+            };
         }
-        if value.starts_with("--command=") {
-            return Some(option);
+        let decoded = if control == '?' {
+            0x7f
+        } else {
+            (control.to_ascii_uppercase() as u8 ^ 0x40) & 0x1f
+        };
+        return ShellAnsiEscape {
+            decoded: char::from_u32(u32::from(decoded)),
+            end: after.saturating_add(control.len_utf8()),
+        };
+    }
+    if matches!(ch, '0'..='7') {
+        // The octal introducer is itself a digit, so a single-digit escape
+        // such as `\5` still decodes.
+        let (value, end) = take_shell_radix_digits(script, start, 8, 3);
+        return ShellAnsiEscape {
+            decoded: char::from_u32(value),
+            end,
+        };
+    }
+    let numeric = match ch {
+        'x' => Some(take_shell_radix_digits(script, after, 16, 2)),
+        'u' => Some(take_shell_radix_digits(script, after, 16, 4)),
+        'U' => Some(take_shell_radix_digits(script, after, 16, 8)),
+        _ => None,
+    };
+    match numeric {
+        Some((value, end)) if end > after => ShellAnsiEscape {
+            decoded: char::from_u32(value),
+            end,
+        },
+        _ => ShellAnsiEscape {
+            decoded: None,
+            end: after,
+        },
+    }
+}
+
+/// Literal text and dynamic flag produced by scanning one shell word as an
+/// `IFS` value.
+struct ShellIfsWord {
+    value: String,
+    dynamic: bool,
+}
+
+impl ShellIfsWord {
+    fn new() -> Self {
+        Self {
+            value: String::new(),
+            dynamic: false,
         }
-        if value == "-c"
-            || value == "--command"
-            || (value.starts_with('-') && !value.starts_with("--") && value[1..].contains('c'))
-        {
-            seen_command_flag = true;
-            index += 1;
+    }
+
+    fn push(&mut self, ch: char) {
+        if self.value.len() >= SHELL_IFS_VALUE_MAX_BYTES {
+            self.dynamic = true;
+            return;
+        }
+        self.value.push(ch);
+    }
+}
+
+/// Decode one shell word, removing quotes and backslash escapes and recording
+/// whether any part of its value is built at runtime. Callers use this to
+/// recognize `IFS=`/`IFS+=` assignments regardless of how the shell word is
+/// quoted or escaped.
+fn scan_shell_ifs_word(script: &str, start: usize) -> (usize, ShellIfsWord) {
+    let mut word = ShellIfsWord::new();
+    let mut quote = ShellQuote::None;
+    let mut index = start;
+    while let Some(ch) = script.get(index..).and_then(|rest| rest.chars().next()) {
+        let next = index.saturating_add(ch.len_utf8());
+        match quote {
+            ShellQuote::None => {
+                if ch.is_ascii_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+                {
+                    break;
+                }
+                match ch {
+                    '\\' => {
+                        if let Some(escaped) =
+                            script.get(next..).and_then(|rest| rest.chars().next())
+                        {
+                            word.push(escaped);
+                            index = next.saturating_add(escaped.len_utf8());
+                        } else {
+                            index = next;
+                        }
+                    }
+                    '\'' => {
+                        quote = ShellQuote::Single;
+                        index = next;
+                    }
+                    '"' => {
+                        quote = ShellQuote::Double;
+                        index = next;
+                    }
+                    '$' if script
+                        .get(next..)
+                        .is_some_and(|rest| rest.starts_with('\'')) =>
+                    {
+                        quote = ShellQuote::AnsiSingle;
+                        index = next.saturating_add(1);
+                    }
+                    '$' | '`' => {
+                        word.dynamic = true;
+                        index = next;
+                    }
+                    _ => {
+                        word.push(ch);
+                        index = next;
+                    }
+                }
+            }
+            ShellQuote::Single => {
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                } else {
+                    word.push(ch);
+                }
+                index = next;
+            }
+            ShellQuote::Double => {
+                match ch {
+                    '"' => quote = ShellQuote::None,
+                    '\\' => {
+                        let escaped = script.get(next..).and_then(|rest| rest.chars().next());
+                        if let Some(escaped_ch) = escaped
+                            && matches!(escaped_ch, '\\' | '"' | '$' | '`' | '\n')
+                        {
+                            word.push(escaped_ch);
+                            index = next.saturating_add(escaped_ch.len_utf8());
+                            continue;
+                        }
+                        word.push(ch);
+                    }
+                    '$' | '`' => word.dynamic = true,
+                    _ => word.push(ch),
+                }
+                index = next;
+            }
+            ShellQuote::AnsiSingle => {
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                    index = next;
+                } else if ch == '\\' {
+                    let escape = decode_shell_ansi_escape(script, next);
+                    match escape.decoded {
+                        Some(decoded) => word.push(decoded),
+                        None => word.dynamic = true,
+                    }
+                    index = escape.end.max(next);
+                } else {
+                    word.push(ch);
+                    index = next;
+                }
+            }
+        }
+    }
+    (index, word)
+}
+
+/// Whether a decoded word is an `IFS=`/`IFS+=` assignment, returning the
+/// literal assignment value and whether any part of it is built at runtime.
+/// The caller decodes words before this check, so quoted and escaped spellings
+/// such as `"IFS=:"`, `'IFS=:'`, `$'IFS=:'`, `\IFS=:`, and `I"FS"=:` are
+/// recognized, as are words following assignment builtins (`export`,
+/// `declare`, `typeset`, `local`, `readonly`) and their flags.
+fn shell_ifs_assignment(scanned: &ShellIfsWord) -> Option<(&str, bool)> {
+    let value = scanned
+        .value
+        .strip_prefix("IFS+=")
+        .or_else(|| scanned.value.strip_prefix("IFS="))?;
+    Some((value, scanned.dynamic))
+}
+
+/// Whether a decoded word has the shape of a shell environment assignment
+/// (`NAME=...` or `NAME+=...`). The value is irrelevant; this only keeps the
+/// assignment position open while scanning a command prefix.
+fn shell_word_is_assignment(value: &str) -> bool {
+    let Some((name, _)) = value.split_once('=') else {
+        return false;
+    };
+    let name = name.strip_suffix('+').unwrap_or(name);
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn shell_assignment_builtin(value: &str) -> bool {
+    matches!(
+        value,
+        "export" | "declare" | "typeset" | "local" | "readonly"
+    )
+}
+
+/// Classify a decoded word that appears while a command prefix is still open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellCommandPrefixWord {
+    /// A non-`IFS` assignment such as `FOO=bar`, which keeps the prefix open.
+    Assignment,
+    /// An assignment builtin whose operands can contain `IFS=`.
+    AssignmentBuiltin,
+    /// A control keyword, command wrapper, or wrapper option.
+    Transparent,
+    /// The command word itself, which closes the assignment position.
+    Command,
+}
+
+fn shell_command_prefix_word(value: &str) -> ShellCommandPrefixWord {
+    if shell_word_is_assignment(value) {
+        ShellCommandPrefixWord::Assignment
+    } else if shell_assignment_builtin(value) {
+        ShellCommandPrefixWord::AssignmentBuiltin
+    } else if value.starts_with('-') || shell_assignment_transparent_word(value) {
+        ShellCommandPrefixWord::Transparent
+    } else {
+        ShellCommandPrefixWord::Command
+    }
+}
+
+fn record_shell_ifs_assignment(
+    splitters: &mut ShellFieldSplitters,
+    scanned: &ShellIfsWord,
+) -> bool {
+    let Some((value, dynamic)) = shell_ifs_assignment(scanned) else {
+        return false;
+    };
+    if dynamic {
+        splitters.dynamic_ifs = true;
+    } else {
+        splitters.insert(value);
+    }
+    true
+}
+
+/// Words that may precede a command prefix assignment without becoming the
+/// command word themselves: control keywords, command wrappers, and wrapper
+/// options. Keeping the assignment position open here preserves detection of
+/// `env -i IFS=: cmd` and `while IFS= read ...` without treating an ordinary
+/// argument such as `echo "IFS=:"` as an assignment.
+fn shell_assignment_transparent_word(value: &str) -> bool {
+    matches!(
+        value,
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "while"
+            | "until"
+            | "do"
+            | "!"
+            | "{"
+            | "time"
+            | "env"
+            | "command"
+            | "builtin"
+            | "exec"
+            | "nohup"
+            | "nice"
+            | "timeout"
+            | "stdbuf"
+            | "setsid"
+            | "sudo"
+    )
+}
+
+/// Infer the field-splitting separators an unquoted positional expansion in
+/// `script` would use. Every candidate word is decoded first, so quoted and
+/// escaped `IFS=`/`IFS+=` assignments contribute their literal delimiters,
+/// including after `export`/`declare`/`typeset`/`local`/`readonly` and their
+/// flags. A dynamic right-hand side marks the delimiter set unknown, which
+/// activates the bounded punctuation fallback instead of treating option and
+/// path characters as delimiters.
+fn shell_field_splitters(script: &str) -> ShellFieldSplitters {
+    let mut splitters = ShellFieldSplitters::default();
+    let mut index = 0_usize;
+    let mut word_start = true;
+    let mut assignment_position = true;
+    let mut assignment_builtin_operands = false;
+    while let Some(ch) = script.get(index..).and_then(|rest| rest.chars().next()) {
+        let next = index.saturating_add(ch.len_utf8());
+        if ch == '\n' {
+            word_start = true;
+            assignment_position = true;
+            assignment_builtin_operands = false;
+            index = next;
             continue;
         }
-        match value {
-            "-o" | "+o" => index += 2,
-            option if option.starts_with(['-', '+']) => index += 1,
-            _ => break,
+        if ch.is_ascii_whitespace() {
+            word_start = true;
+            index = next;
+            continue;
+        }
+        if matches!(ch, ';' | '&' | '|' | '(' | ')') {
+            word_start = true;
+            assignment_position = true;
+            assignment_builtin_operands = false;
+            index = next;
+            continue;
+        }
+        if matches!(ch, '<' | '>') {
+            word_start = true;
+            index = next;
+            continue;
+        }
+        if ch == '#' && word_start {
+            while let Some(comment) = script.get(index..).and_then(|rest| rest.chars().next()) {
+                index = index.saturating_add(comment.len_utf8());
+                if comment == '\n' {
+                    break;
+                }
+            }
+            word_start = true;
+            assignment_position = true;
+            assignment_builtin_operands = false;
+            continue;
+        }
+        if word_start {
+            let (end, scanned) = scan_shell_ifs_word(script, index);
+            if assignment_builtin_operands {
+                if !scanned.value.starts_with('-') {
+                    record_shell_ifs_assignment(&mut splitters, &scanned);
+                }
+            } else if assignment_position && !record_shell_ifs_assignment(&mut splitters, &scanned)
+            {
+                match shell_command_prefix_word(&scanned.value) {
+                    ShellCommandPrefixWord::Assignment | ShellCommandPrefixWord::Transparent => {}
+                    ShellCommandPrefixWord::AssignmentBuiltin => {
+                        assignment_builtin_operands = true;
+                        assignment_position = false;
+                    }
+                    ShellCommandPrefixWord::Command => assignment_position = false,
+                }
+            }
+            index = end.max(next);
+            word_start = false;
+            continue;
+        }
+        let (end, _) = scan_shell_ifs_word(script, index);
+        index = end.max(next);
+        word_start = false;
+    }
+    splitters.finish();
+    splitters
+}
+
+/// Append an unquoted positional expansion. Unquoted `$@`, `$*`, and indexed
+/// positionals undergo field splitting on the active `IFS` characters, so
+/// every resulting field is emitted as its own escaped shell word; embedded
+/// metacharacters stay inert. When `IFS` is built at runtime, the whole value
+/// is kept as an extra operand as well, so the bounded fallback cannot split a
+/// dangerous operand such as `/` out of existence, and the usage is recorded
+/// for the forbidden floor's fail-closed check. Every emitted byte is charged
+/// against the output budget; the first overflow stops the rebuild.
+fn push_unquoted_positionals(
+    out: &mut String,
+    values: &[&str],
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+) {
+    if splitters.dynamic_ifs && values.iter().any(|value| !value.is_empty()) {
+        splitters.dynamic_ifs_used = true;
+    }
+    let mut first = true;
+    for value in values {
+        if splitters.dynamic_ifs && !value.is_empty() {
+            if !first && !push_budgeted_char(out, ' ', budget) {
+                return;
+            }
+            if !push_normalized_shell_word_text(out, value, budget) {
+                return;
+            }
+            first = false;
+        }
+        for field in splitters.fields(value) {
+            if !first && !push_budgeted_char(out, ' ', budget) {
+                return;
+            }
+            if !push_normalized_shell_word_text(out, field, budget) {
+                return;
+            }
+            first = false;
         }
     }
-    if seen_command_flag {
-        argv.get(index).copied()
-    } else {
-        None
+}
+
+/// Append positional values in the current quote context. Inside double
+/// quotes, `"$@"` closes and reopens the active quote around each argument
+/// boundary, while `"$*"` joins the arguments into one word. Unquoted forms
+/// are field split and re-escaped.
+fn push_all_positionals(
+    out: &mut String,
+    values: &[&str],
+    joined: bool,
+    in_double_quotes: bool,
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+) {
+    if !in_double_quotes {
+        push_unquoted_positionals(out, values, splitters, budget);
+        return;
     }
+    if joined {
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 && !push_budgeted_char(out, ' ', budget) {
+                return;
+            }
+            if !push_escaped_double_quoted(out, value, budget) {
+                return;
+            }
+        }
+        return;
+    }
+    if let Some((first, rest)) = values.split_first() {
+        if !push_escaped_double_quoted(out, first, budget) {
+            return;
+        }
+        for value in rest {
+            if !push_budgeted_str(out, "\" \"", budget) {
+                return;
+            }
+            if !push_escaped_double_quoted(out, value, budget) {
+                return;
+            }
+        }
+    }
+}
+
+fn push_positional_value(
+    out: &mut String,
+    value: &str,
+    in_double_quotes: bool,
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+) {
+    if in_double_quotes {
+        push_escaped_double_quoted(out, value, budget);
+    } else {
+        push_unquoted_positionals(out, &[value], splitters, budget);
+    }
+}
+
+fn push_positional_replacement(
+    out: &mut String,
+    positional: ShellPositional,
+    args: &[&str],
+    in_double_quotes: bool,
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+) -> bool {
+    match positional {
+        ShellPositional::All { joined } => {
+            push_all_positionals(
+                out,
+                args.get(1..).unwrap_or_default(),
+                joined,
+                in_double_quotes,
+                splitters,
+                budget,
+            );
+            true
+        }
+        ShellPositional::Index(index) => match args.get(index).copied() {
+            Some(value) => {
+                push_positional_value(out, value, in_double_quotes, splitters, budget);
+                true
+            }
+            None => false,
+        },
+    }
+}
+
+/// Append the expansion of one `$...` form, leaving unknown forms unchanged.
+fn push_shell_positional_substitution(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    args: &[&str],
+    in_double_quotes: bool,
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+) {
+    let Some(next) = chars.peek().copied() else {
+        push_budgeted_char(out, '$', budget);
+        return;
+    };
+    let direct = match next {
+        '@' => Some(ShellPositional::All { joined: false }),
+        '*' => Some(ShellPositional::All { joined: true }),
+        _ if next.is_ascii_digit() => next
+            .to_digit(10)
+            .and_then(|digit| usize::try_from(digit).ok())
+            .map(ShellPositional::Index),
+        _ => None,
+    };
+    if let Some(positional) = direct {
+        if push_positional_replacement(out, positional, args, in_double_quotes, splitters, budget) {
+            chars.next();
+        } else {
+            push_budgeted_char(out, '$', budget);
+        }
+        return;
+    }
+    if next == '{' {
+        let mut lookahead = chars.clone();
+        if lookahead.next() != Some('{') {
+            push_budgeted_char(out, '$', budget);
+            return;
+        }
+        let mut inner = String::new();
+        let mut closed = false;
+        for ch in lookahead {
+            if ch == '}' {
+                closed = true;
+                break;
+            }
+            if inner.len() >= 32 {
+                break;
+            }
+            inner.push(ch);
+        }
+        if closed
+            && let Some(positional) = parse_braced_shell_positional(&inner)
+            && push_positional_replacement(
+                out,
+                positional,
+                args,
+                in_double_quotes,
+                splitters,
+                budget,
+            )
+        {
+            for ch in chars.by_ref() {
+                if ch == '}' {
+                    break;
+                }
+            }
+            return;
+        }
+    }
+    push_budgeted_char(out, '$', budget);
+}
+
+/// A rebuilt shell payload plus the fail-closed signals its reconstruction
+/// discovered: `dynamic_ifs` records that a dynamically assigned `IFS`
+/// split an unquoted positional, so the payload's field boundaries are not
+/// provable, and `budget_exceeded` records that the output byte budget
+/// stopped the rebuild, so the truncated text cannot be scanned.
+#[derive(Clone, Debug)]
+struct RebuiltShellPayload {
+    payload: String,
+    dynamic_ifs: bool,
+    budget_exceeded: bool,
+}
+
+impl RebuiltShellPayload {
+    /// A payload built without positional substitution.
+    fn literal(payload: String) -> Self {
+        Self {
+            payload,
+            dynamic_ifs: false,
+            budget_exceeded: false,
+        }
+    }
+}
+
+/// Replace shell positional parameters with the arguments a carrier supplies.
+/// Single-quoted and escaped dollars stay literal; `$@` and `$*` expand to the
+/// arguments after `$0`, while `$0`/`$1`/`${1}` select one positional value.
+/// Inside double quotes `"$@"` preserves each argument boundary while `"$*"`
+/// joins them into one word; unquoted forms are split and re-escaped. The
+/// result records whether a dynamically assigned `IFS` actually split an
+/// unquoted positional, so the forbidden floor can fail closed, and whether
+/// the output byte budget (`FORBIDDEN_FLOOR_MAX_TOTAL_BYTES`) stopped the
+/// rebuild mid-way, so repeated `$@` expansion cannot amplify memory and the
+/// truncated payload fails closed instead of being scanned.
+fn substitute_shell_positionals_with_usage(script: &str, args: &[&str]) -> RebuiltShellPayload {
+    if !script.contains('$') {
+        return RebuiltShellPayload::literal(script.to_owned());
+    }
+    let mut splitters = shell_field_splitters(script);
+    let mut budget = ShellOutputBudget::new(FORBIDDEN_FLOOR_MAX_TOTAL_BYTES);
+    let mut out = String::with_capacity(script.len().min(FORBIDDEN_FLOOR_MAX_TOTAL_BYTES));
+    let mut chars = script.chars().peekable();
+    let mut quote = ShellQuote::None;
+    while let Some(ch) = chars.next() {
+        if budget.exceeded {
+            break;
+        }
+        match quote {
+            ShellQuote::Single => {
+                if !push_budgeted_char(&mut out, ch, &mut budget) {
+                    break;
+                }
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+            }
+            ShellQuote::AnsiSingle => {
+                if !push_budgeted_char(&mut out, ch, &mut budget) {
+                    break;
+                }
+                if ch == '\\' {
+                    if let Some(next) = chars.next()
+                        && !push_budgeted_char(&mut out, next, &mut budget)
+                    {
+                        break;
+                    }
+                } else if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+            }
+            ShellQuote::Double => {
+                if ch == '\\' {
+                    if !push_budgeted_char(&mut out, ch, &mut budget) {
+                        break;
+                    }
+                    if let Some(next) = chars.next()
+                        && !push_budgeted_char(&mut out, next, &mut budget)
+                    {
+                        break;
+                    }
+                } else if ch == '"' {
+                    if !push_budgeted_char(&mut out, ch, &mut budget) {
+                        break;
+                    }
+                    quote = ShellQuote::None;
+                } else if ch == '$' {
+                    push_shell_positional_substitution(
+                        &mut out,
+                        &mut chars,
+                        args,
+                        true,
+                        &mut splitters,
+                        &mut budget,
+                    );
+                } else if !push_budgeted_char(&mut out, ch, &mut budget) {
+                    break;
+                }
+            }
+            ShellQuote::None => {
+                if ch == '\\' {
+                    if !push_budgeted_char(&mut out, ch, &mut budget) {
+                        break;
+                    }
+                    if let Some(next) = chars.next()
+                        && !push_budgeted_char(&mut out, next, &mut budget)
+                    {
+                        break;
+                    }
+                } else if ch == '\'' {
+                    if !push_budgeted_char(&mut out, ch, &mut budget) {
+                        break;
+                    }
+                    quote = ShellQuote::Single;
+                } else if ch == '"' {
+                    if !push_budgeted_char(&mut out, ch, &mut budget) {
+                        break;
+                    }
+                    quote = ShellQuote::Double;
+                } else if ch == '$' {
+                    match chars.peek() {
+                        Some(&'\'') => {
+                            if !push_budgeted_char(&mut out, ch, &mut budget) {
+                                break;
+                            }
+                            if let Some(next) = chars.next()
+                                && !push_budgeted_char(&mut out, next, &mut budget)
+                            {
+                                break;
+                            }
+                            quote = ShellQuote::AnsiSingle;
+                        }
+                        Some(&'"') => {
+                            if !push_budgeted_char(&mut out, ch, &mut budget) {
+                                break;
+                            }
+                            if let Some(next) = chars.next()
+                                && !push_budgeted_char(&mut out, next, &mut budget)
+                            {
+                                break;
+                            }
+                            quote = ShellQuote::Double;
+                        }
+                        _ => push_shell_positional_substitution(
+                            &mut out,
+                            &mut chars,
+                            args,
+                            false,
+                            &mut splitters,
+                            &mut budget,
+                        ),
+                    }
+                } else if !push_budgeted_char(&mut out, ch, &mut budget) {
+                    break;
+                }
+            }
+        }
+    }
+    RebuiltShellPayload {
+        payload: out,
+        dynamic_ifs: splitters.dynamic_ifs_used,
+        budget_exceeded: budget.exceeded,
+    }
+}
+
+fn shell_positional_payload_with_usage(body: &[ShellWord]) -> Option<RebuiltShellPayload> {
+    let first = body.first()?;
+    if !COMMAND_SHELLS
+        .iter()
+        .any(|shell| executable_is(first, shell))
+    {
+        return None;
+    }
+    let argv = strip_shell_redirect_words(body.get(1..).unwrap_or_default())
+        .into_iter()
+        .map(|word| word.value.as_str())
+        .collect::<Vec<_>>();
+    let index = shell_command_payload_index(&argv)?;
+    let payload = argv.get(index).copied()?;
+    let positional = argv.get(index.saturating_add(1)..).unwrap_or_default();
+    Some(substitute_shell_positionals_with_usage(
+        shell_payload_text(payload),
+        positional,
+    ))
+}
+
+fn shell_payload_from_values(values: &[String]) -> Option<RebuiltShellPayload> {
+    let first = values.first()?.as_str();
+    if !COMMAND_SHELLS
+        .iter()
+        .any(|shell| executable_stem(first).eq_ignore_ascii_case(shell))
+    {
+        return None;
+    }
+    let argv = values
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let index = shell_command_payload_index(&argv)?;
+    let payload = argv.get(index).copied()?;
+    let positional = argv.get(index.saturating_add(1)..).unwrap_or_default();
+    Some(substitute_shell_positionals_with_usage(
+        shell_payload_text(payload),
+        positional,
+    ))
+}
+
+fn payload_from_values(values: &[String]) -> RebuiltShellPayload {
+    if let Some(rebuilt) = shell_payload_from_values(values) {
+        return rebuilt;
+    }
+    RebuiltShellPayload::literal(
+        values
+            .iter()
+            .map(|value| normalized_shell_word_text(value))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn path_lexically_targets_root(path: &str) -> bool {
@@ -5000,15 +6125,14 @@ fn structured_literal_payload(body: &[ShellWord]) -> Option<String> {
     None
 }
 
-fn normalized_payload_words(words: &[&ShellWord]) -> String {
-    words
-        .iter()
-        .map(|word| normalized_shell_word_text(&word.value))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn xargs_target_values(body: &[ShellWord], target: usize) -> Vec<String> {
+    strip_shell_redirect_words(body.get(target..).unwrap_or_default())
+        .into_iter()
+        .map(|word| word.value.clone())
+        .collect()
 }
 
-fn xargs_structured_payload(body: &[ShellWord]) -> Option<String> {
+fn xargs_structured_payload(body: &[ShellWord]) -> Option<RebuiltShellPayload> {
     if !body
         .first()
         .is_some_and(|word| executable_is(word, "xargs"))
@@ -5016,22 +6140,141 @@ fn xargs_structured_payload(body: &[ShellWord]) -> Option<String> {
         return None;
     }
     let target = xargs_options(body)?.target?;
-    let words = strip_shell_redirect_words(body.get(target..)?);
-    (!words.is_empty()).then(|| normalized_payload_words(&words))
+    let values = xargs_target_values(body, target);
+    (!values.is_empty()).then(|| payload_from_values(&values))
 }
 
-fn xargs_piped_payloads(body: &[ShellWord], payloads: &[String]) -> Option<Vec<String>> {
-    let template = xargs_structured_payload(body)?;
-    let replace_str = xargs_options(body)?.replace_str;
-    Some(
-        payloads
-            .iter()
-            .map(|payload| match replace_str.as_deref() {
-                Some(marker) => template.replace(marker, payload),
-                None => format!("{template} {}", normalized_shell_word_text(payload)),
-            })
-            .collect(),
-    )
+/// Maximum number of items one `xargs` stdin payload may expand to before the
+/// tokenizer fails closed.
+const MAX_XARGS_STDIN_ITEMS: usize = 64;
+/// Maximum bytes of one `xargs` stdin item before the tokenizer fails closed.
+const MAX_XARGS_STDIN_ITEM_BYTES: usize = 4096;
+
+fn push_xargs_item_char(current: &mut String, ch: char) -> Option<()> {
+    if current.len().saturating_add(ch.len_utf8()) > MAX_XARGS_STDIN_ITEM_BYTES {
+        return None;
+    }
+    current.push(ch);
+    Some(())
+}
+
+/// Split `xargs` stdin into items the way POSIX/GNU `xargs` does when no
+/// `-0`/`--null` or `-d`/`--delimiter` option is active.
+///
+/// ASCII whitespace separates items. Single quotes and double quotes protect
+/// their contents and are removed; a backslash outside quotes escapes the next
+/// character; neither quotes nor backslashes are special inside the other
+/// quote kind. Unterminated quotes, a trailing backslash, or an oversized item
+/// list return `None`, so the caller fails closed instead of scanning a
+/// tokenization the real `xargs` would reject or interpret differently.
+fn split_xargs_quoted_items(text: &str) -> Option<Vec<String>> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_item = false;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_whitespace() {
+            if in_item {
+                items.push(std::mem::take(&mut current));
+                if items.len() > MAX_XARGS_STDIN_ITEMS {
+                    return None;
+                }
+                in_item = false;
+            }
+            continue;
+        }
+        in_item = true;
+        match ch {
+            '\'' => {
+                let mut closed = false;
+                for quoted in chars.by_ref() {
+                    if quoted == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    push_xargs_item_char(&mut current, quoted)?;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                let mut closed = false;
+                for quoted in chars.by_ref() {
+                    if quoted == '"' {
+                        closed = true;
+                        break;
+                    }
+                    push_xargs_item_char(&mut current, quoted)?;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                let escaped = chars.next()?;
+                push_xargs_item_char(&mut current, escaped)?;
+            }
+            _ => push_xargs_item_char(&mut current, ch)?,
+        }
+    }
+    if in_item {
+        items.push(current);
+        if items.len() > MAX_XARGS_STDIN_ITEMS {
+            return None;
+        }
+    }
+    Some(items)
+}
+
+fn xargs_piped_payloads(
+    body: &[ShellWord],
+    payloads: &[String],
+) -> Option<Vec<RebuiltShellPayload>> {
+    let options = xargs_options(body)?;
+    let target = options.target?;
+    let template = xargs_target_values(body, target);
+    if template.is_empty() {
+        return None;
+    }
+    let mut rebuilt = Vec::new();
+    for payload in payloads {
+        let mut values = template.clone();
+        if let Some(marker) = options.replace_str.as_deref() {
+            for value in &mut values {
+                *value = value.replace(marker, payload);
+            }
+            rebuilt.push(payload_from_values(&values));
+            continue;
+        }
+        // Keep the conservative whole-payload interpretation (a carrier such
+        // as `xargs sh -c` may use the input as program text) and also model
+        // xargs' item splitting. Without `-0`/`-d`, xargs removes quotes and
+        // backslash escapes from stdin before handing the items to the target,
+        // so tokenize the quoted form; plain text still splits on whitespace.
+        let mut whole = values.clone();
+        whole.push(payload.clone());
+        rebuilt.push(payload_from_values(&whole));
+        let fields = if options.delimiter_mode
+            || !payload.chars().any(|ch| matches!(ch, '\'' | '"' | '\\'))
+        {
+            payload
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        } else {
+            split_xargs_quoted_items(payload)?
+        };
+        values.extend(fields);
+        let split = payload_from_values(&values);
+        if rebuilt
+            .last()
+            .is_some_and(|last| last.payload != split.payload)
+        {
+            rebuilt.push(split);
+        }
+    }
+    Some(rebuilt)
 }
 
 const MAX_FIND_STARTING_PATHS: usize = 16;
@@ -5079,7 +6322,7 @@ fn find_starting_paths(words: &[&ShellWord]) -> Vec<String> {
     paths
 }
 
-fn find_exec_payloads(body: &[ShellWord]) -> Vec<String> {
+fn find_exec_payloads(body: &[ShellWord]) -> Vec<RebuiltShellPayload> {
     if !body.first().is_some_and(|word| executable_is(word, "find")) {
         return Vec::new();
     }
@@ -5105,16 +6348,18 @@ fn find_exec_payloads(body: &[ShellWord]) -> Vec<String> {
         }
         if end < words.len() && end > start {
             let exec_words = &words[start..end];
-            payloads.push(normalized_payload_words(exec_words));
-            if exec_words.iter().any(|word| word.value.contains("{}")) {
+            let values = exec_words
+                .iter()
+                .map(|word| word.value.clone())
+                .collect::<Vec<_>>();
+            payloads.push(payload_from_values(&values));
+            if values.iter().any(|value| value.contains("{}")) {
                 for path in &starting_paths {
-                    payloads.push(
-                        exec_words
-                            .iter()
-                            .map(|word| normalized_shell_word_text(&word.value.replace("{}", path)))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    );
+                    let replaced = values
+                        .iter()
+                        .map(|value| value.replace("{}", path))
+                        .collect::<Vec<_>>();
+                    payloads.push(payload_from_values(&replaced));
                 }
             }
         }
@@ -5143,27 +6388,41 @@ fn nested_structured_shell_threat(
     remaining_bytes: &mut usize,
 ) -> Option<(RiskLevel, &'static str)> {
     let mut payloads = Vec::new();
-    payloads.extend(structured_literal_payload(body));
-    payloads.extend(env_split_payload(body));
-    payloads.extend(shell_here_string_payloads(command, body));
+    payloads.extend(structured_literal_payload(body).map(RebuiltShellPayload::literal));
+    payloads.extend(shell_positional_payload_with_usage(body));
+    payloads.extend(env_split_payload(body).map(RebuiltShellPayload::literal));
+    payloads.extend(
+        shell_here_string_payloads(command, body)
+            .into_iter()
+            .map(RebuiltShellPayload::literal),
+    );
     payloads.extend(xargs_structured_payload(body));
     payloads.extend(find_exec_payloads(body));
-    payloads.extend(
-        piped
-            .into_iter()
-            .flat_map(|piped| piped.payloads.iter().cloned()),
-    );
+    payloads.extend(piped.into_iter().flat_map(|piped| {
+        piped.payloads.iter().map(|payload| RebuiltShellPayload {
+            payload: payload.clone(),
+            dynamic_ifs: piped.dynamic_ifs,
+            budget_exceeded: piped.budget_exceeded,
+        })
+    }));
     if body.first().is_some_and(|word| executable_is(word, "ssh"))
         && let SshRemoteCommand::Command(remote) =
             ssh_remote_command(body.get(1..).unwrap_or_default())
     {
-        payloads.push(remote);
+        payloads.push(RebuiltShellPayload::literal(remote));
     }
     let mut best = piped
         .filter(|piped| piped.dynamic)
         .map(|_| (RiskLevel::High, DYNAMIC_PIPED_SHELL_REASON));
-    for payload in payloads {
-        let candidate = nested_structured_payload_threat(&payload, depth, remaining_bytes);
+    for rebuilt in payloads {
+        // A payload whose substitution exceeded the output byte budget is
+        // truncated text, so it escalates like any other oversized payload
+        // instead of being scanned as-is.
+        let candidate = if rebuilt.budget_exceeded {
+            Some((RiskLevel::High, STRUCTURED_SHELL_LIMIT_REASON))
+        } else {
+            nested_structured_payload_threat(&rebuilt.payload, depth, remaining_bytes)
+        };
         if candidate.is_some_and(|(risk, _)| best.is_none_or(|(current, _)| risk > current)) {
             best = candidate;
         }
@@ -5419,11 +6678,13 @@ const XARGS_VALUE_LONG_OPTIONS: &[&str] = &[
 
 /// Parsed shape of an `xargs` invocation: the index of the first word after
 /// its options (the target utility, when one was given), the configured
-/// replace-string, and whether an arg-file was requested.
+/// replace-string, whether an arg-file was requested, and whether stdin uses
+/// `-0`/`--null` or `-d`/`--delimiter` instead of quote-aware item splitting.
 struct XargsOptions {
     target: Option<usize>,
     replace_str: Option<String>,
     arg_file: bool,
+    delimiter_mode: bool,
 }
 
 impl XargsOptions {
@@ -5456,7 +6717,8 @@ fn xargs_value_word_index(words: &[ShellWord], start: usize) -> Option<usize> {
 
 /// Parse the option words of an `xargs` invocation (`words[0]` is the
 /// executable) into the index of its target utility, the configured
-/// replace-string, and whether an arg-file was requested. Any dynamic,
+/// replace-string, whether an arg-file was requested, and whether a custom
+/// stdin delimiter disables quote-aware item parsing. Any dynamic,
 /// empty-valued, or unrecognized option returns `None` so callers fail
 /// closed instead of guessing where the target utility begins.
 fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
@@ -5464,6 +6726,7 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
         target: None,
         replace_str: None,
         arg_file: false,
+        delimiter_mode: false,
     };
     let mut index = 1;
     while index < words.len() {
@@ -5497,6 +6760,9 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
                 if !attached.is_empty() {
                     return None;
                 }
+                if name == "--null" {
+                    options.delimiter_mode = true;
+                }
                 index += 1;
                 continue;
             }
@@ -5521,6 +6787,7 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
                     }
                 }
                 "--arg-file" => options.arg_file = true,
+                "--delimiter" => options.delimiter_mode = true,
                 _ => {}
             }
             continue;
@@ -5556,6 +6823,10 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
                 if flag == 'a' {
                     options.arg_file = true;
                 }
+                // `-d delim` disables quote-aware stdin item parsing.
+                if flag == 'd' {
+                    options.delimiter_mode = true;
+                }
                 break;
             }
             if !XARGS_FLAG_SHORT_OPTIONS.contains(flag) && !optional_option {
@@ -5563,6 +6834,9 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
             }
             if flag == 'i' && !options.set_replace("{}".to_owned()) {
                 return None;
+            }
+            if flag == '0' {
+                options.delimiter_mode = true;
             }
             position += flag.len_utf8();
         }
@@ -5747,28 +7021,57 @@ fn xargs_runs_unprovable_command(body: &[ShellWord]) -> bool {
 /// instead of only the inert input text. Fixed `echo`/`printf` targets,
 /// including replace mode, rebuild no execution and leave the input as plain
 /// data; the raw operand text is still scanned separately.
-fn xargs_rebuilt_payload(body: &[ShellWord], operands: &[HereStringOperand]) -> Option<String> {
+fn xargs_rebuilt_payload(
+    body: &[ShellWord],
+    operands: &[HereStringOperand],
+) -> Vec<RebuiltShellPayload> {
     if operands.is_empty()
         || !body
             .first()
             .is_some_and(|word| executable_is(word, "xargs"))
         || xargs_invokes_benign_printer(body)
     {
-        return None;
+        return Vec::new();
     }
-    let target = xargs_options(body)?.target?;
-    let mut values: Vec<&str> = Vec::new();
-    let mut index = target;
-    while index < body.len() {
-        if let Some(next) = skip_shell_redirect(body, index) {
-            index = next;
-            continue;
-        }
-        values.push(body[index].value.as_str());
-        index += 1;
+    let Some(options) = xargs_options(body) else {
+        return Vec::new();
+    };
+    let Some(target) = options.target else {
+        return Vec::new();
+    };
+    let template = xargs_target_values(body, target);
+    if template.is_empty() {
+        return Vec::new();
     }
-    values.extend(operands.iter().map(|operand| operand.text.as_str()));
-    Some(values.join(" "))
+    if let Some(marker) = options.replace_str.as_deref() {
+        return operands
+            .iter()
+            .map(|operand| {
+                let values = template
+                    .iter()
+                    .map(|value| value.replace(marker, &operand.text))
+                    .collect::<Vec<_>>();
+                payload_from_values(&values)
+            })
+            .collect();
+    }
+    let mut whole = template.clone();
+    whole.extend(operands.iter().map(|operand| operand.text.clone()));
+    let mut rebuilt = vec![payload_from_values(&whole)];
+    // xargs' default input delimiter is whitespace; scan the split item list
+    // too so a quoted `"$@"` target keeps every operand separate.
+    let mut split_values = template;
+    for operand in operands {
+        split_values.extend(operand.text.split_ascii_whitespace().map(str::to_owned));
+    }
+    let split_payload = payload_from_values(&split_values);
+    if rebuilt
+        .last()
+        .is_some_and(|last| last.payload != split_payload.payload)
+    {
+        rebuilt.push(split_payload);
+    }
+    rebuilt
 }
 
 /// Whether an `xargs` here-string carrier carries an output redirection or
@@ -7317,6 +8620,11 @@ fn shell_fork_bomb_tokens(command: &str) -> Vec<ForkBombToken<'_>> {
                         chars.next();
                         frames.push(ForkBombFrame::AnsiSingle);
                     }
+                    Some((_, '"')) => {
+                        mark_fork_bomb_word(&mut word, index, char_end);
+                        chars.next();
+                        frames.push(ForkBombFrame::Double);
+                    }
                     Some((_, '{')) => {
                         if let Some(end) = shell_parameter_expansion_end(command, index) {
                             mark_fork_bomb_word(&mut word, index, end);
@@ -8232,6 +9540,41 @@ fn forbidden_floor_reason(command: &str) -> Option<&'static str> {
 const FORBIDDEN_FLOOR_MAX_DEPTH: usize = 4;
 const FORBIDDEN_FLOOR_MAX_TOTAL_BYTES: usize = 64 * 1024;
 
+/// A rebuilt payload's positional substitution hit the output byte budget,
+/// so its text is a truncation this analysis cannot scan.
+const SUBSTITUTION_BYTE_LIMIT_REASON: &str =
+    "forbidden floor shell payload substitution byte limit exceeded";
+
+/// A dynamically assigned `IFS` split an unquoted positional in a rebuilt
+/// payload before a destructive or interpreter binary.
+const DYNAMIC_IFS_FLOOR_REASON: &str =
+    "dynamic IFS splits an unquoted positional before a forbidden command";
+
+/// Binaries whose behavior is too destructive to trust when a dynamically
+/// assigned `IFS` makes the field boundaries of an unquoted positional
+/// unknowable. A benign consumer such as `echo` stays allowed.
+const DYNAMIC_IFS_SENSITIVE_BINARIES: &[&str] = &[
+    "rm", "dd", "mkfs", "shred", "wipefs", "eval", "exec", "sh", "bash", "dash", "zsh", "chmod",
+    "chown",
+];
+
+fn dynamic_ifs_payload_reaches_sensitive_binary(payload: &str) -> bool {
+    parse_shell_commands(payload).iter().any(|command| {
+        let body = command_body(leading_command_words(command));
+        body.first().is_some_and(|binary| {
+            let name = executable_name(&binary.value);
+            DYNAMIC_IFS_SENSITIVE_BINARIES.iter().any(|sensitive| {
+                if *sensitive == "mkfs" {
+                    name.get(..4)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mkfs"))
+                } else {
+                    name.eq_ignore_ascii_case(sensitive)
+                }
+            })
+        })
+    })
+}
+
 fn forbidden_floor_script(script: &str) -> Option<&'static str> {
     let mut remaining_bytes = FORBIDDEN_FLOOR_MAX_TOTAL_BYTES;
     forbidden_floor_script_at_depth(script, 0, &mut remaining_bytes)
@@ -8263,6 +9606,23 @@ fn forbidden_floor_script_at_depth(
             }
             if name.eq_ignore_ascii_case("dd") && dd_writes_block_device(&body[1..]) {
                 return Some("raw write to a block device");
+            }
+        }
+        // A dynamically assigned `IFS` can make an unquoted positional split
+        // on characters this analysis cannot enumerate, including ordinary
+        // alphanumerics (`IFS=X`). When the rebuilt payload then invokes a
+        // destructive or interpreter binary, the field boundaries are no
+        // longer provable, so the floor fails closed. A benign consumer such
+        // as `echo` keeps the dynamic-IFS expansion allowed. A rebuild that
+        // hit the output byte budget is truncated text, which fails closed
+        // the same way instead of being scanned.
+        if let Some(rebuilt) = shell_positional_payload_with_usage(body) {
+            if rebuilt.budget_exceeded {
+                return Some(SUBSTITUTION_BYTE_LIMIT_REASON);
+            }
+            if rebuilt.dynamic_ifs && dynamic_ifs_payload_reaches_sensitive_binary(&rebuilt.payload)
+            {
+                return Some(DYNAMIC_IFS_FLOOR_REASON);
             }
         }
         // Interpreter, `env -S`, here-string, and piped-shell wrappers hide the
@@ -8322,16 +9682,30 @@ fn forbidden_floor_script_at_depth(
             return Some(DYNAMIC_PIPED_SHELL_REASON);
         }
         let payloads = forbidden_floor_payloads(body, here_strings, piped.get(index));
-        for payload in payloads {
+        for rebuilt in payloads {
+            // A rebuilt payload whose substitution blew the output byte
+            // budget is truncated text, so the floor fails closed on it
+            // instead of scanning the partial result.
+            if rebuilt.budget_exceeded {
+                return Some(SUBSTITUTION_BYTE_LIMIT_REASON);
+            }
+            // The same fail-closed guard as the direct carrier above: a
+            // payload rebuilt through an `xargs` or `find -exec` carrier
+            // inherits the unprovable field boundaries of the dynamic `IFS`
+            // that split its unquoted positionals.
+            if rebuilt.dynamic_ifs && dynamic_ifs_payload_reaches_sensitive_binary(&rebuilt.payload)
+            {
+                return Some(DYNAMIC_IFS_FLOOR_REASON);
+            }
             if depth >= FORBIDDEN_FLOOR_MAX_DEPTH {
                 return Some("forbidden nested shell wrapper depth exceeded");
             }
-            if payload.len() > *remaining_bytes {
+            if rebuilt.payload.len() > *remaining_bytes {
                 return Some("forbidden nested shell wrapper byte limit exceeded");
             }
-            *remaining_bytes = remaining_bytes.saturating_sub(payload.len());
+            *remaining_bytes = remaining_bytes.saturating_sub(rebuilt.payload.len());
             if let Some(reason) =
-                forbidden_floor_script_at_depth(&payload, depth + 1, remaining_bytes)
+                forbidden_floor_script_at_depth(&rebuilt.payload, depth + 1, remaining_bytes)
             {
                 return Some(reason);
             }
@@ -8344,28 +9718,37 @@ fn forbidden_floor_payloads(
     body: &[ShellWord],
     here_strings: Vec<HereStringOperand>,
     piped: Option<&PipedShellPayloads>,
-) -> Vec<String> {
+) -> Vec<RebuiltShellPayload> {
     let mut payloads = Vec::new();
-    payloads.extend(literal_shell_payload(body));
-    payloads.extend(env_split_payload(body));
+    payloads.extend(literal_shell_payload(body).map(RebuiltShellPayload::literal));
+    payloads.extend(shell_positional_payload_with_usage(body));
+    payloads.extend(env_split_payload(body).map(RebuiltShellPayload::literal));
+    payloads.extend(xargs_structured_payload(body));
     payloads.extend(xargs_rebuilt_payload(body, &here_strings));
-    payloads.extend(here_strings.into_iter().map(|operand| operand.text));
-    payloads.extend(find_exec_payloads(body));
     payloads.extend(
-        piped
+        here_strings
             .into_iter()
-            .flat_map(|piped| piped.payloads.iter().cloned()),
+            .map(|operand| RebuiltShellPayload::literal(operand.text)),
     );
+    payloads.extend(find_exec_payloads(body));
+    payloads.extend(piped.into_iter().flat_map(|piped| {
+        piped.payloads.iter().map(|payload| RebuiltShellPayload {
+            payload: payload.clone(),
+            dynamic_ifs: piped.dynamic_ifs,
+            budget_exceeded: piped.budget_exceeded,
+        })
+    }));
     payloads
 }
 
 fn rm_wipes_root_or_home(words: &[ShellWord]) -> bool {
-    let argv = strip_shell_redirects(words);
+    let argv = strip_shell_redirect_words(words);
     let mut recursive = false;
     let mut force = false;
     let mut options = true;
     let mut root_or_home = false;
-    for value in argv {
+    for word in argv {
+        let value = word.value.as_str();
         if options && value == "--" {
             options = false;
             continue;
@@ -8390,9 +9773,194 @@ fn rm_wipes_root_or_home(words: &[ShellWord]) -> bool {
                 continue;
             }
         }
-        root_or_home |= rm_target_is_root_or_home(value);
+        root_or_home |= rm_target_word_is_root_or_home(word);
     }
     recursive && force && root_or_home
+}
+
+const MAX_RM_BRACE_TARGETS: usize = 64;
+const MAX_RM_BRACE_DEPTH: usize = 8;
+const MAX_RM_BRACE_TARGET_CHARS: usize = 4096;
+
+/// Decode the literal shape of a shell word while recording which characters
+/// came from unquoted text. Only unquoted braces and commas participate in
+/// brace expansion.
+fn rm_brace_word_chars(raw: &str) -> Vec<(char, bool)> {
+    let mut chars = raw.chars().peekable();
+    let mut quote = ShellQuote::None;
+    let mut decoded = Vec::new();
+    while let Some(ch) = chars.next() {
+        match quote {
+            ShellQuote::Single => {
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                } else {
+                    decoded.push((ch, false));
+                }
+            }
+            ShellQuote::AnsiSingle => {
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        decoded.push((next, false));
+                    }
+                } else {
+                    decoded.push((ch, false));
+                }
+            }
+            ShellQuote::Double => {
+                if ch == '"' {
+                    quote = ShellQuote::None;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        decoded.push((next, false));
+                    }
+                } else {
+                    decoded.push((ch, false));
+                }
+            }
+            ShellQuote::None => match ch {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        decoded.push((next, false));
+                    }
+                }
+                '\'' => quote = ShellQuote::Single,
+                '"' => quote = ShellQuote::Double,
+                '$' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    quote = ShellQuote::AnsiSingle;
+                }
+                '$' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    quote = ShellQuote::Double;
+                }
+                _ => decoded.push((ch, true)),
+            },
+        }
+    }
+    decoded
+}
+
+fn rm_brace_end(chars: &[(char, bool)], open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (index, &(ch, unquoted)) in chars.iter().enumerate().skip(open) {
+        if !unquoted {
+            continue;
+        }
+        match ch {
+            '{' => depth = depth.saturating_add(1),
+            '}' => match depth {
+                0 => return None,
+                1 => return Some(index),
+                _ => depth -= 1,
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
+fn rm_brace_commas(chars: &[(char, bool)], open: usize, close: usize) -> Vec<usize> {
+    let mut commas = Vec::new();
+    let mut depth = 0_usize;
+    for index in open.saturating_add(1)..close {
+        let Some(&(ch, unquoted)) = chars.get(index) else {
+            break;
+        };
+        if !unquoted {
+            continue;
+        }
+        match ch {
+            '{' => depth = depth.saturating_add(1),
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => commas.push(index),
+            _ => {}
+        }
+    }
+    commas
+}
+
+fn expand_rm_braces(chars: &[(char, bool)], depth: usize, targets: &mut Vec<String>) -> bool {
+    if depth >= MAX_RM_BRACE_DEPTH || targets.len() >= MAX_RM_BRACE_TARGETS {
+        return false;
+    }
+    let mut search = 0_usize;
+    while let Some(open) = chars
+        .iter()
+        .enumerate()
+        .skip(search)
+        .find_map(|(index, &(ch, unquoted))| (unquoted && ch == '{').then_some(index))
+    {
+        let Some(close) = rm_brace_end(chars, open) else {
+            break;
+        };
+        let commas = rm_brace_commas(chars, open, close);
+        if commas.is_empty() {
+            search = open.saturating_add(1);
+            continue;
+        }
+        let Some(prefix) = chars.get(..open) else {
+            return false;
+        };
+        let Some(suffix) = chars.get(close.saturating_add(1)..) else {
+            return false;
+        };
+        let mut starts = Vec::with_capacity(commas.len().saturating_add(1));
+        starts.push(open.saturating_add(1));
+        starts.extend(commas.iter().map(|comma| comma.saturating_add(1)));
+        let mut ends = commas;
+        ends.push(close);
+        for (start, end) in starts.into_iter().zip(ends) {
+            let Some(alternative) = chars.get(start..end) else {
+                return false;
+            };
+            let candidate_len = prefix
+                .len()
+                .saturating_add(alternative.len())
+                .saturating_add(suffix.len());
+            if candidate_len > MAX_RM_BRACE_TARGET_CHARS {
+                return false;
+            }
+            let mut candidate = Vec::with_capacity(candidate_len);
+            candidate.extend_from_slice(prefix);
+            candidate.extend_from_slice(alternative);
+            candidate.extend_from_slice(suffix);
+            if !expand_rm_braces(&candidate, depth.saturating_add(1), targets) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if targets.len() >= MAX_RM_BRACE_TARGETS || chars.len() > MAX_RM_BRACE_TARGET_CHARS {
+        return false;
+    }
+    targets.push(chars.iter().map(|(ch, _)| *ch).collect());
+    true
+}
+
+/// Whether a delete operand names root or home directly or through a bounded
+/// unquoted brace expansion. If expansion cannot be completed within its limits,
+/// the operand is treated conservatively as a root/home target.
+fn rm_target_word_is_root_or_home(word: &ShellWord) -> bool {
+    if rm_target_is_root_or_home(&word.value) {
+        return true;
+    }
+    if !word.raw.contains('{') {
+        return false;
+    }
+    if word.raw.len() > MAX_RM_BRACE_TARGET_CHARS {
+        return true;
+    }
+    let chars = rm_brace_word_chars(&word.raw);
+    let mut targets = Vec::new();
+    if !expand_rm_braces(&chars, 0, &mut targets) {
+        return true;
+    }
+    targets
+        .iter()
+        .any(|target| rm_target_is_root_or_home(target))
 }
 
 fn rm_target_is_root_or_home(value: &str) -> bool {
@@ -8470,14 +10038,57 @@ fn dd_writes_block_device(words: &[ShellWord]) -> bool {
     })
 }
 
+fn block_device_starts_with_digit(device: &str, prefix: &str) -> bool {
+    device
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn block_device_starts_with_alpha(device: &str, prefix: &str) -> bool {
+    device
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|ch| ch.is_ascii_alphabetic())
+}
+
+fn existing_block_device(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_block_device())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn is_raw_block_device_path(path: &str) -> bool {
     let normalized = normalize_posix_device_path(path);
     let Some(device) = normalized.strip_prefix("/dev/") else {
         return false;
     };
-    ["sd", "nvme", "vd", "xvd", "hd", "disk"]
+    let named_device = ["sd", "vd", "xvd", "hd"]
         .iter()
-        .any(|prefix| device.starts_with(*prefix))
+        .any(|prefix| block_device_starts_with_alpha(device, prefix))
+        || [
+            "mmcblk", "loop", "md", "ram", "zram", "nvme", "disk", "rdisk",
+        ]
+        .iter()
+        .any(|prefix| block_device_starts_with_digit(device, prefix))
+        || block_device_starts_with_digit(device, "dm-")
+        || device
+            .strip_prefix("mapper/")
+            .is_some_and(|rest| !rest.is_empty())
+        || device
+            .strip_prefix("disk/by-")
+            .is_some_and(|rest| !rest.is_empty())
+        || device
+            .strip_prefix("md/")
+            .is_some_and(|rest| !rest.is_empty());
+    named_device || existing_block_device(&normalized)
 }
 
 /// Classify a (possibly compound) command line into a coarse risk tier.
@@ -8502,6 +10113,7 @@ fn classify_risk_once(command: &str) -> RiskLevel {
             "classic shell fork bomb"
                 | "forbidden nested shell wrapper depth exceeded"
                 | "forbidden nested shell wrapper byte limit exceeded"
+                | SUBSTITUTION_BYTE_LIMIT_REASON
                 | DYNAMIC_PIPED_SHELL_REASON
         )
     }) {
@@ -9330,51 +10942,13 @@ fn word_is_shell_redirect(word: &ShellWord) -> bool {
 /// Render a parsed word value as a single shell word. Values that contain
 /// whitespace or shell metacharacters are single-quoted so reconstructing a
 /// line cannot split a quoted argument into several words or let an interior
-/// `#` start a comment.
+/// `#` start a comment. Delegates to the streaming form so the quoting table
+/// exists exactly once.
 fn normalized_shell_word_text(value: &str) -> String {
-    if value.is_empty() {
-        return "''".to_owned();
-    }
-    let needs_quoting = value.chars().any(|ch| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '\'' | '"'
-                    | '\\'
-                    | '#'
-                    | ';'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '('
-                    | ')'
-                    | '{'
-                    | '}'
-                    | '['
-                    | ']'
-                    | '*'
-                    | '?'
-                    | '$'
-                    | '`'
-                    | '!'
-                    | '~'
-            )
-    });
-    if !needs_quoting {
-        return value.to_owned();
-    }
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('\'');
-    for ch in value.chars() {
-        if ch == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(ch);
-        }
-    }
-    quoted.push('\'');
-    quoted
+    let mut out = String::new();
+    let mut budget = ShellOutputBudget::new(usize::MAX);
+    push_normalized_shell_word_text(&mut out, value, &mut budget);
+    out
 }
 
 #[cfg(test)]
@@ -15829,7 +17403,7 @@ mod tests {
         assert!(commands.first().is_some_and(|command| {
             find_exec_payloads(command_body(leading_command_words(command)))
                 .iter()
-                .any(|payload| payload.contains("/dev/nvme0n1"))
+                .any(|rebuilt| rebuilt.payload.contains("/dev/nvme0n1"))
         }));
 
         let paths = (0..20)
@@ -15861,6 +17435,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn positional_substitution_output_is_byte_capped() {
+        // Repeating `$@` with one large operand amplifies the rebuild to
+        // roughly 1 MiB; the output budget must stop it at the forbidden
+        // floor byte limit and flag the truncation instead of allocating the
+        // full product.
+        let large_arg = "a".repeat(8 * 1024);
+        let script = format!("echo {}", "$@ ".repeat(128));
+        let rebuilt = substitute_shell_positionals_with_usage(&script, &["sh", large_arg.as_str()]);
+        assert!(rebuilt.budget_exceeded);
+        assert!(
+            rebuilt.payload.len() <= FORBIDDEN_FLOOR_MAX_TOTAL_BYTES,
+            "substitution output was not capped: {}",
+            rebuilt.payload.len()
+        );
+        assert!(!rebuilt.dynamic_ifs);
+
+        // A small expansion stays under the budget and unflagged.
+        let small = substitute_shell_positionals_with_usage("echo $@", &["sh", "ok"]);
+        assert!(!small.budget_exceeded);
+        assert_eq!(small.payload, "echo ok");
     }
 
     #[test]
