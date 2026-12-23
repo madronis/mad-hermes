@@ -11,15 +11,20 @@
 //!   (`reqwest::redirect::Policy::none()`);
 //! - never exposes credentials through `Debug`, which renders every token
 //!   as `[REDACTED]`;
-//! - redacts the backend's own credentials from every authenticated
-//!   sandbox lifecycle failure, so a provider echoing a configured
-//!   credential back inside an error body preview can never leak it
-//!   through the returned [`HermesError`];
+//! - redacts the backend's own credentials from every lifecycle failure and
+//!   health-probe failure, so a provider echoing a configured credential back
+//!   inside an error body preview can never leak it through the returned
+//!   [`HermesError`] (health probes send no authentication headers, but their
+//!   errors are scoped to the configured credentials for URL/body redaction);
+//! - coalesces blocking DNS lookups per host, port, and SSRF posture so one
+//!   stalled host cannot occupy every global lookup permit;
 //! - bounds response bodies to [`MAX_CLOUD_BODY_BYTES`] with combined
 //!   head-and-tail output capture and secret redaction; and
 //! - tracks an explicit sandbox lifecycle through
 //!   [`CloudSandboxBackend::create_sandbox`] and
-//!   [`CloudSandboxBackend::destroy_sandbox`].
+//!   [`CloudSandboxBackend::destroy_sandbox`], failing closed to an
+//!   `Uncertain` state when a dispatched creation cannot be confirmed and
+//!   treating a deletion retry's `404 Not Found` as success.
 //!
 //! The default SSRF posture refuses loopback, private, and metadata
 //! destinations. `ModalTerminal::with_allow_loopback_for_tests` (and its
@@ -28,9 +33,11 @@
 //! full request/response lifecycle; it must never be enabled against
 //! untrusted input.
 
+use std::collections::HashMap;
 use std::fmt::{self, Formatter};
 use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -40,10 +47,11 @@ use hermes_terminal::{
     ExecOutput, ExecRequest, MAX_TIMEOUT_SECS, TerminalBackend, capture_bounded,
 };
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Method, Response, redirect};
+use reqwest::{Client, Method, Response, StatusCode, redirect};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use url::Url;
+use tokio::sync::watch;
+use url::{Host, Url};
 
 /// Maximum bytes read from a single cloud sandbox HTTP response body.
 ///
@@ -67,6 +75,13 @@ const DNS_LOOKUP_CONCURRENCY: usize = 16;
 
 /// Timeout applied separately to acquiring a DNS lookup slot and awaiting DNS resolution.
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum number of distinct hosts with an in-flight blocking DNS lookup.
+///
+/// Concurrent callers for the same host, port, and SSRF posture share one
+/// lookup and one semaphore permit, so a single stalled host can never occupy
+/// more than one of the [`DNS_LOOKUP_CONCURRENCY`] global permits.
+const MAX_INFLIGHT_DNS_HOSTS: usize = 16;
 
 /// TCP/TLS connect timeout applied to pinned cloud sandbox HTTP clients.
 const CLOUD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,19 +117,32 @@ pub trait CloudSandboxBackend: TerminalBackend {
 
     /// Create a fresh server-side sandbox and start tracking it.
     ///
-    /// Refuses to run while a sandbox created earlier is still active or
-    /// being created; destroy it first.
+    /// Refuses to run while a sandbox created earlier is active,
+    /// transitioning, or in an uncertain creation state; reconcile and clear
+    /// the uncertain state first.
     async fn create_sandbox(&self) -> HermesResult<String>;
 
     /// Destroy the tracked sandbox, returning whether one existed.
     ///
     /// When the destroy request fails, the sandbox stays tracked so the
-    /// caller can retry.
+    /// caller can retry, except for `404 Not Found`, which confirms an
+    /// already-completed deletion and cleanly releases the slot.
     async fn destroy_sandbox(&self) -> HermesResult<bool>;
 
     /// Identifier of the sandbox created by
     /// [`CloudSandboxBackend::create_sandbox`], if one is active.
     fn sandbox_id(&self) -> Option<String>;
+
+    /// Clear an uncertain creation state after reconciling the provider out
+    /// of band.
+    ///
+    /// A create that was dispatched but produced no confirmed identifier
+    /// leaves the backend refusing further creates. Callers must inspect and
+    /// clean up any provider-side sandbox first, then call this to allow a new
+    /// creation attempt. Returns `true` when an uncertain state was cleared.
+    fn clear_uncertain_state(&self) -> bool {
+        false
+    }
 }
 
 /// Wire contract for execution responses shared by all backends.
@@ -158,8 +186,12 @@ struct BoundedBody {
 ///
 /// State transitions are reserved atomically via RAII guards so concurrent
 /// calls cannot race and dropped futures cannot wedge the slot:
-/// `Idle -> Creating -> Active(id)` (rolled back to `Idle` on drop) and
-/// `Active(id) -> Destroying -> Idle` (restored to `Active(id)` on drop).
+/// `Idle -> Creating -> Active(id)` is used when creation is confirmed. A
+/// creation request that was never dispatched, or that the provider
+/// definitely rejected, rolls back to `Idle`; a dispatched creation whose
+/// outcome is unknown transitions to `Uncertain` so another create cannot
+/// silently spawn an orphaned sandbox. Destruction is
+/// `Active(id) -> Destroying -> Idle`, restored to `Active(id)` on failure.
 #[derive(Default)]
 struct SandboxSlot {
     state: Mutex<SandboxState>,
@@ -172,15 +204,58 @@ enum SandboxState {
     Creating,
     Active(String),
     Destroying,
+    Uncertain(String),
 }
 
-/// Rolls a `Creating` [`SandboxSlot`] back to `Idle` unless committed.
+/// Diagnostic reason recorded when a dispatched creation has no confirmed id.
+const UNCONFIRMED_CREATION_REASON: &str =
+    "sandbox creation request was dispatched but no sandbox id was confirmed";
+
+/// Classification of a reserved creation attempt when its guard is dropped.
+enum CreationOutcome {
+    NotDispatched,
+    DefinitelyRejected,
+    Uncertain(String),
+}
+
+/// Rolls a `Creating` [`SandboxSlot`] back to `Idle` unless the creation
+/// request was dispatched without proof that no sandbox was created, in which
+/// case it leaves the slot `Uncertain`.
 struct ReserveGuard<'a> {
     slot: &'a SandboxSlot,
     armed: bool,
+    dispatched: Arc<AtomicBool>,
+    outcome: CreationOutcome,
 }
 
 impl ReserveGuard<'_> {
+    /// Record that the creation request is being dispatched to the provider.
+    ///
+    /// Until a successful response is committed or a definite rejection is
+    /// recorded, dropping the guard now leaves the slot `Uncertain`.
+    fn mark_dispatched(&mut self) {
+        self.dispatched.store(true, Ordering::SeqCst);
+        if matches!(&self.outcome, CreationOutcome::NotDispatched) {
+            self.outcome = CreationOutcome::Uncertain(UNCONFIRMED_CREATION_REASON.to_owned());
+        }
+    }
+
+    /// Record that the provider explicitly rejected creation, so no sandbox
+    /// exists and the slot can safely return to `Idle`.
+    fn mark_definitely_rejected(&mut self) {
+        self.outcome = CreationOutcome::DefinitelyRejected;
+    }
+
+    /// Record why the dispatched creation cannot be confirmed.
+    fn mark_uncertain(&mut self, reason: impl Into<String>) {
+        self.outcome = CreationOutcome::Uncertain(reason.into());
+    }
+
+    /// Shared flag set immediately before the creation request is sent.
+    fn dispatch_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dispatched)
+    }
+
     /// Promote the reserved slot to `Active` with the created identifier.
     fn commit(mut self, sandbox_id: String) {
         self.armed = false;
@@ -190,8 +265,20 @@ impl ReserveGuard<'_> {
 
 impl Drop for ReserveGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.slot.rollback();
+        if !self.armed {
+            return;
+        }
+        match &self.outcome {
+            CreationOutcome::DefinitelyRejected => self.slot.rollback(),
+            CreationOutcome::Uncertain(reason) => self.slot.mark_uncertain(reason.clone()),
+            CreationOutcome::NotDispatched => {
+                if self.dispatched.load(Ordering::SeqCst) {
+                    self.slot
+                        .mark_uncertain(UNCONFIRMED_CREATION_REASON.to_owned());
+                } else {
+                    self.slot.rollback();
+                }
+            }
         }
     }
 }
@@ -224,9 +311,12 @@ impl Drop for DestroyGuard<'_> {
 }
 
 impl SandboxSlot {
-    /// Reserve the slot for creation, refusing when one is already active or in
-    /// transition. Dropping the returned guard without calling
-    /// [`ReserveGuard::commit`] rolls the slot back to `Idle`.
+    /// Reserve the slot for creation, refusing when one is already active,
+    /// transitioning, or uncertain.
+    ///
+    /// Dropping the returned guard without calling [`ReserveGuard::commit`]
+    /// rolls the slot back to `Idle` only when the request was never
+    /// dispatched or was definitely rejected.
     fn reserve(&self) -> HermesResult<ReserveGuard<'_>> {
         let mut state = self.lock()?;
         if matches!(*state, SandboxState::Idle) {
@@ -234,7 +324,13 @@ impl SandboxSlot {
             Ok(ReserveGuard {
                 slot: self,
                 armed: true,
+                dispatched: Arc::new(AtomicBool::new(false)),
+                outcome: CreationOutcome::NotDispatched,
             })
+        } else if let SandboxState::Uncertain(reason) = &*state {
+            Err(HermesError::Conflict(format!(
+                "a previous sandbox creation outcome is uncertain ({reason}); reconcile the provider and call clear_uncertain_state before creating another sandbox"
+            )))
         } else {
             Err(HermesError::Validation(
                 "a cloud sandbox is already active or transitioning; wait or call destroy_sandbox first"
@@ -252,12 +348,37 @@ impl SandboxSlot {
         }
     }
 
-    /// Return a failed or cancelled creation attempt to `Idle`.
+    /// Return a creation attempt that definitely created nothing to `Idle`.
     fn rollback(&self) {
         if let Ok(mut state) = self.state.lock()
             && matches!(*state, SandboxState::Creating)
         {
             *state = SandboxState::Idle;
+        }
+    }
+
+    /// Mark a dispatched creation as unconfirmed so further creates fail
+    /// closed until an operator reconciles the provider.
+    fn mark_uncertain(&self, reason: String) {
+        if let Ok(mut state) = self.state.lock()
+            && matches!(*state, SandboxState::Creating)
+        {
+            *state = SandboxState::Uncertain(reason);
+        }
+    }
+
+    /// Clear an `Uncertain` state after out-of-band provider reconciliation.
+    ///
+    /// Returns `true` when an uncertain state was cleared.
+    fn clear_uncertain(&self) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if matches!(*state, SandboxState::Uncertain(_)) {
+            *state = SandboxState::Idle;
+            true
+        } else {
+            false
         }
     }
 
@@ -505,6 +626,13 @@ impl ModalTerminal {
     pub fn config(&self) -> &ModalConfig {
         &self.config
     }
+
+    /// Clear an uncertain creation state after reconciling Modal out of band.
+    ///
+    /// Returns `true` when an uncertain state was cleared.
+    pub fn clear_uncertain_state(&self) -> bool {
+        self.sandbox.clear_uncertain()
+    }
 }
 
 impl fmt::Debug for ModalTerminal {
@@ -585,6 +713,7 @@ impl CloudSandboxBackend for ModalTerminal {
     }
 
     async fn health_check(&self) -> HermesResult<()> {
+        let credentials = self.config.credential_scope()?;
         let url = format!("{}/v1/health", self.config.base_prefix());
         send_json_request(JsonRequest {
             backend: "modal",
@@ -594,7 +723,7 @@ impl CloudSandboxBackend for ModalTerminal {
             headers: HeaderMap::new(),
             body: None,
             timeout_secs: self.max_timeout_secs(),
-            secrets: None,
+            secrets: Some(&credentials),
         })
         .await?;
         Ok(())
@@ -633,6 +762,10 @@ impl CloudSandboxBackend for ModalTerminal {
 
     fn sandbox_id(&self) -> Option<String> {
         self.sandbox.active_id()
+    }
+
+    fn clear_uncertain_state(&self) -> bool {
+        self.sandbox.clear_uncertain()
     }
 }
 
@@ -770,6 +903,13 @@ impl DaytonaTerminal {
     pub fn config(&self) -> &DaytonaConfig {
         &self.config
     }
+
+    /// Clear an uncertain creation state after reconciling Daytona out of band.
+    ///
+    /// Returns `true` when an uncertain state was cleared.
+    pub fn clear_uncertain_state(&self) -> bool {
+        self.sandbox.clear_uncertain()
+    }
 }
 
 impl fmt::Debug for DaytonaTerminal {
@@ -848,6 +988,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
     }
 
     async fn health_check(&self) -> HermesResult<()> {
+        let credentials = self.config.credential_scope()?;
         let url = format!("{}/health", self.config.base_prefix());
         send_json_request(JsonRequest {
             backend: "daytona",
@@ -857,7 +998,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
             headers: HeaderMap::new(),
             body: None,
             timeout_secs: self.max_timeout_secs(),
-            secrets: None,
+            secrets: Some(&credentials),
         })
         .await?;
         Ok(())
@@ -892,6 +1033,10 @@ impl CloudSandboxBackend for DaytonaTerminal {
 
     fn sandbox_id(&self) -> Option<String> {
         self.sandbox.active_id()
+    }
+
+    fn clear_uncertain_state(&self) -> bool {
+        self.sandbox.clear_uncertain()
     }
 }
 
@@ -1064,6 +1209,13 @@ impl VercelSandboxTerminal {
     pub fn config(&self) -> &VercelSandboxConfig {
         &self.config
     }
+
+    /// Clear an uncertain creation state after reconciling Vercel out of band.
+    ///
+    /// Returns `true` when an uncertain state was cleared.
+    pub fn clear_uncertain_state(&self) -> bool {
+        self.sandbox.clear_uncertain()
+    }
 }
 
 impl fmt::Debug for VercelSandboxTerminal {
@@ -1143,6 +1295,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
     }
 
     async fn health_check(&self) -> HermesResult<()> {
+        let credentials = self.config.credential_scope()?;
         let url = format!("{}/v1/health", self.config.base_prefix());
         send_json_request(JsonRequest {
             backend: "vercel sandbox",
@@ -1152,7 +1305,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
             headers: HeaderMap::new(),
             body: None,
             timeout_secs: self.max_timeout_secs(),
-            secrets: None,
+            secrets: Some(&credentials),
         })
         .await?;
         Ok(())
@@ -1191,6 +1344,10 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
 
     fn sandbox_id(&self) -> Option<String> {
         self.sandbox.active_id()
+    }
+
+    fn clear_uncertain_state(&self) -> bool {
+        self.sandbox.clear_uncertain()
     }
 }
 
@@ -1364,6 +1521,12 @@ fn merge_secret_scopes(
 /// `credentials` holds every configured backend credential; the authenticated
 /// request redacts its errors against that scope so a provider echoing a
 /// credential back inside an error body preview cannot leak it.
+///
+/// A creation request that is never dispatched, or that the provider
+/// definitely rejects with a client error, rolls the slot back to `Idle`. Once
+/// the request is dispatched, only a confirmed sandbox identifier commits the
+/// slot; timeouts, cancellations, server errors, and unusable success bodies
+/// leave it `Uncertain` so a retry cannot silently create a second sandbox.
 async fn create_sandbox_on_cloud(
     backend: &str,
     slot: &SandboxSlot,
@@ -1374,25 +1537,63 @@ async fn create_sandbox_on_cloud(
     body: Value,
     timeout_secs: u64,
 ) -> HermesResult<String> {
-    let guard = slot.reserve()?;
-    let response = send_json_request(JsonRequest {
-        backend,
-        raw_url: &raw_url,
-        allow_private,
-        method: Method::POST,
-        headers,
-        body: Some(&body),
-        timeout_secs,
-        secrets: Some(credentials),
-    })
-    .await?;
-    let parsed: CreateSandboxResponse =
-        serde_json::from_slice(&response.bytes).map_err(|error| {
+    let mut guard = slot.reserve()?;
+    let response = match send_json_request_detailed(
+        JsonRequest {
+            backend,
+            raw_url: &raw_url,
+            allow_private,
+            method: Method::POST,
+            headers,
+            body: Some(&body),
+            timeout_secs,
+            secrets: Some(credentials),
+        },
+        Some(guard.dispatch_flag()),
+    )
+    .await
+    {
+        Ok(response) => {
+            guard.mark_dispatched();
+            response
+        }
+        Err(failure) => {
+            if failure.dispatched {
+                guard.mark_dispatched();
+                if failure
+                    .status
+                    .is_some_and(|status| status.is_client_error())
+                {
+                    guard.mark_definitely_rejected();
+                } else {
+                    guard.mark_uncertain(UNCONFIRMED_CREATION_REASON);
+                }
+            }
+            return Err(failure.error);
+        }
+    };
+    if response.truncated {
+        guard.mark_uncertain("sandbox creation response exceeded the body limit");
+        return Err(HermesError::Protocol(format!(
+            "{backend} sandbox creation response exceeded the body limit"
+        )));
+    }
+    let parsed: CreateSandboxResponse = match serde_json::from_slice(&response.bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
             let message =
                 format!("{backend} sandbox creation response was not valid JSON: {error}");
-            HermesError::Protocol(Redactor::redact_text(&message, Some(credentials)))
-        })?;
-    validate_path_segment(backend, "sandbox id", &parsed.sandbox_id)?;
+            guard.mark_uncertain("sandbox creation response was not valid JSON");
+            return Err(HermesError::Protocol(Redactor::redact_text(
+                &message,
+                Some(credentials),
+            )));
+        }
+    };
+    if let Err(error) = validate_path_segment(backend, "sandbox id", &parsed.sandbox_id) {
+        guard.mark_uncertain("sandbox creation response carried an invalid sandbox id");
+        return Err(error);
+    }
     guard.commit(parsed.sandbox_id.clone());
     Ok(parsed.sandbox_id)
 }
@@ -1418,19 +1619,34 @@ async fn destroy_sandbox_on_cloud(
     let sandbox_id = guard.sandbox_id();
     validate_path_segment(backend, "sandbox id", sandbox_id)?;
     let url = format!("{base_prefix}/v1/sandboxes/{sandbox_id}");
-    send_json_request(JsonRequest {
-        backend,
-        raw_url: &url,
-        allow_private,
-        method: Method::DELETE,
-        headers,
-        body: None,
-        timeout_secs,
-        secrets: Some(credentials),
-    })
-    .await?;
-    guard.finish();
-    Ok(true)
+    let result = send_json_request_detailed(
+        JsonRequest {
+            backend,
+            raw_url: &url,
+            allow_private,
+            method: Method::DELETE,
+            headers,
+            body: None,
+            timeout_secs,
+            secrets: Some(credentials),
+        },
+        None,
+    )
+    .await;
+    match result {
+        Ok(_) => {
+            guard.finish();
+            Ok(true)
+        }
+        // Deletion is idempotent: a provider that already removed the sandbox
+        // (for example after a lost first response) reports 404, which confirms
+        // the slot is clean rather than restoring a sandbox that no longer exists.
+        Err(failure) if failure.status == Some(StatusCode::NOT_FOUND) => {
+            guard.finish();
+            Ok(true)
+        }
+        Err(failure) => Err(failure.error),
+    }
 }
 
 /// Validate `raw_url` against [`SsrfPolicy`] and require HTTPS when private
@@ -1465,12 +1681,326 @@ fn validate_base_url_with_secrets(
     Ok(())
 }
 
+/// Key shared by concurrent lookups for one host, port, and SSRF posture.
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct DnsLookupKey {
+    host: String,
+    port: u16,
+    allow_private: bool,
+}
+
+/// Outcome broadcast to every caller waiting on one blocking DNS lookup.
+#[derive(Clone)]
+enum DnsLookupState {
+    Pending,
+    Resolved(Vec<SocketAddr>),
+    Failed(DnsLookupFailure),
+}
+
+#[derive(Clone, Copy)]
+enum DnsFailureKind {
+    Security,
+    Timeout,
+    Tool,
+}
+
+#[derive(Clone)]
+struct DnsLookupFailure {
+    kind: DnsFailureKind,
+    message: String,
+}
+
+impl DnsLookupFailure {
+    fn into_error(self) -> HermesError {
+        match self.kind {
+            DnsFailureKind::Security => HermesError::Security(self.message),
+            DnsFailureKind::Timeout => HermesError::Timeout(self.message),
+            DnsFailureKind::Tool => HermesError::Tool(self.message),
+        }
+    }
+}
+
+/// One host's in-flight blocking lookup, bounded so distinct stalled hosts
+/// cannot accumulate unbounded tasks.
+static INFLIGHT_DNS_LOOKUPS: LazyLock<Mutex<HashMap<DnsLookupKey, watch::Sender<DnsLookupState>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct DnsLookupClaim {
+    receiver: watch::Receiver<DnsLookupState>,
+    leader_sender: Option<watch::Sender<DnsLookupState>>,
+}
+
+/// Owns one in-flight lookup's registry entry and semaphore permit while the
+/// blocking resolver runs. Dropping it — on success, error, cancellation, or
+/// panic — publishes a terminal state when necessary, removes the registry
+/// entry, and releases the permit.
+struct DnsInflightGuard {
+    key: DnsLookupKey,
+    sender: watch::Sender<DnsLookupState>,
+    permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    published: bool,
+}
+
+impl DnsInflightGuard {
+    fn new(key: DnsLookupKey, sender: watch::Sender<DnsLookupState>) -> Self {
+        Self {
+            key,
+            sender,
+            permit: None,
+            published: false,
+        }
+    }
+
+    fn attach_permit(&mut self, permit: tokio::sync::SemaphorePermit<'static>) {
+        self.permit = Some(permit);
+    }
+
+    fn publish(mut self, state: DnsLookupState) {
+        self.published = true;
+        self.sender.send_replace(state);
+    }
+
+    fn publish_failure(self, kind: DnsFailureKind, message: String) {
+        self.publish(DnsLookupState::Failed(DnsLookupFailure { kind, message }));
+    }
+}
+
+impl Drop for DnsInflightGuard {
+    fn drop(&mut self) {
+        if !self.published {
+            self.sender
+                .send_replace(DnsLookupState::Failed(DnsLookupFailure {
+                    kind: DnsFailureKind::Tool,
+                    message: "DNS lookup task ended before publishing a result".to_owned(),
+                }));
+        }
+        let mut inflight = match INFLIGHT_DNS_LOOKUPS.lock() {
+            Ok(inflight) => inflight,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = inflight.remove(&self.key);
+        self.permit.take();
+    }
+}
+
+/// Claim the single in-flight lookup for `key`, or join the existing one.
+fn claim_inflight_dns(key: &DnsLookupKey) -> HermesResult<DnsLookupClaim> {
+    let mut inflight = INFLIGHT_DNS_LOOKUPS
+        .lock()
+        .map_err(|_| HermesError::Tool("DNS lookup registry lock poisoned".to_owned()))?;
+    if let Some(sender) = inflight.get(key) {
+        return Ok(DnsLookupClaim {
+            receiver: sender.subscribe(),
+            leader_sender: None,
+        });
+    }
+    if inflight.len() >= MAX_INFLIGHT_DNS_HOSTS {
+        return Err(HermesError::Tool(format!(
+            "refusing a new DNS lookup for '{}' while {MAX_INFLIGHT_DNS_HOSTS} distinct hosts are already resolving",
+            key.host
+        )));
+    }
+    let (sender, receiver) = watch::channel(DnsLookupState::Pending);
+    inflight.insert(key.clone(), sender.clone());
+    Ok(DnsLookupClaim {
+        receiver,
+        leader_sender: Some(sender),
+    })
+}
+
+/// Wait for one coalesced DNS outcome, enforcing the caller's own timeout.
+async fn await_inflight_dns(
+    backend: &str,
+    mut receiver: watch::Receiver<DnsLookupState>,
+    raw_url: &str,
+    secrets: Option<&SecretScope>,
+) -> HermesResult<Vec<SocketAddr>> {
+    loop {
+        let state = (*receiver.borrow_and_update()).clone();
+        match state {
+            DnsLookupState::Resolved(addrs) => return Ok(addrs),
+            DnsLookupState::Failed(failure) => {
+                return Err(sanitize_url_error(failure.into_error(), raw_url, secrets));
+            }
+            DnsLookupState::Pending => {}
+        }
+        match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, receiver.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(HermesError::Tool(format!(
+                    "{backend} DNS lookup task ended without a result"
+                )));
+            }
+            Err(_) => {
+                return Err(HermesError::Timeout(format!(
+                    "{backend} DNS lookup timed out"
+                )));
+            }
+        }
+    }
+}
+
+fn dns_failure_kind(error: &HermesError) -> DnsFailureKind {
+    match error {
+        HermesError::Security(_) => DnsFailureKind::Security,
+        HermesError::Timeout(_) => DnsFailureKind::Timeout,
+        _ => DnsFailureKind::Tool,
+    }
+}
+
+/// Resolve one hostname through the shared lookup for `key`.
+///
+/// The first caller acquires one global DNS permit and one blocking resolver;
+/// every concurrent caller for the same key waits on the same watch channel
+/// and applies [`DNS_LOOKUP_TIMEOUT`] independently. A single stalled host can
+/// therefore hold at most one permit, and retries join the existing task
+/// instead of spawning more stuck blocking threads.
+async fn resolve_domain_addrs(
+    backend: &str,
+    key: DnsLookupKey,
+    raw_url: &str,
+    allow_private: bool,
+    secrets: Option<&SecretScope>,
+) -> HermesResult<Vec<SocketAddr>> {
+    let claim = claim_inflight_dns(&key)?;
+    let Some(sender) = claim.leader_sender else {
+        return await_inflight_dns(backend, claim.receiver, raw_url, secrets).await;
+    };
+
+    let mut guard = DnsInflightGuard::new(key, sender);
+    let permit = match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, DNS_SEMAPHORE.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(error)) => {
+            let message = format!("{backend} DNS lookup semaphore failed: {error}");
+            guard.publish_failure(DnsFailureKind::Tool, message.clone());
+            return Err(HermesError::Tool(message));
+        }
+        Err(_) => {
+            let message = format!("{backend} timed out waiting for a DNS lookup slot");
+            guard.publish_failure(DnsFailureKind::Timeout, message.clone());
+            return Err(HermesError::Timeout(message));
+        }
+    };
+
+    let owned_url = raw_url.to_owned();
+    let handle = tokio::task::spawn_blocking(move || {
+        guard.attach_permit(permit);
+        match lookup_dns_addrs(&owned_url, allow_private) {
+            Ok((_, addrs)) if !addrs.is_empty() => {
+                guard.publish(DnsLookupState::Resolved(addrs));
+            }
+            Ok(_) => guard.publish_failure(
+                DnsFailureKind::Security,
+                "URL resolved to no addresses".to_owned(),
+            ),
+            Err(error) => {
+                let kind = dns_failure_kind(&error);
+                let message = sanitize_url_message(&error.to_string(), &owned_url, None);
+                guard.publish_failure(kind, message);
+            }
+        }
+    });
+    drop(handle);
+    await_inflight_dns(backend, claim.receiver, raw_url, secrets).await
+}
+
+/// Run the real SSRF resolver, or a host-scoped test resolver when installed.
+fn lookup_dns_addrs(raw_url: &str, allow_private: bool) -> HermesResult<(Url, Vec<SocketAddr>)> {
+    #[cfg(test)]
+    {
+        if let Some(result) = test_dns_lookup(raw_url, allow_private) {
+            return result;
+        }
+    }
+    SsrfPolicy::resolve_and_validate_url(raw_url, allow_private)
+}
+
+#[cfg(test)]
+type TestDnsHook = Arc<dyn Fn(u16) -> Option<HermesResult<Vec<SocketAddr>>> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_DNS_HOOKS: LazyLock<Mutex<HashMap<String, TestDnsHook>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+static TEST_DNS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+fn install_test_dns_hook(host: &str, hook: TestDnsHook) -> HermesResult<()> {
+    let mut hooks = TEST_DNS_HOOKS
+        .lock()
+        .map_err(|_| HermesError::Tool("test DNS resolver hook lock poisoned".to_owned()))?;
+    let _ = hooks.insert(host.to_ascii_lowercase(), hook);
+    Ok(())
+}
+
+#[cfg(test)]
+fn remove_test_dns_hook(host: &str) {
+    if let Ok(mut hooks) = TEST_DNS_HOOKS.lock() {
+        let _ = hooks.remove(host);
+    }
+}
+
+#[cfg(test)]
+fn test_dns_lookup(
+    raw_url: &str,
+    allow_private: bool,
+) -> Option<HermesResult<(Url, Vec<SocketAddr>)>> {
+    let hook = {
+        let hooks = TEST_DNS_HOOKS.lock().ok()?;
+        let host = Url::parse(raw_url).ok()?.host_str()?.to_ascii_lowercase();
+        Arc::clone(hooks.get(&host)?)
+    };
+    let url = match SsrfPolicy::validate_url(raw_url, allow_private) {
+        Ok(url) => url,
+        Err(error) => return Some(Err(error)),
+    };
+    let Some(_host) = url.host_str() else {
+        return Some(Err(HermesError::Security(
+            "test DNS lookup URL has no host".to_owned(),
+        )));
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return Some(Err(HermesError::Security(
+            "test DNS lookup URL has no usable port".to_owned(),
+        )));
+    };
+    let addrs = match hook(port) {
+        Some(Ok(addrs)) => addrs,
+        Some(Err(error)) => return Some(Err(error)),
+        None => return None,
+    };
+    if addrs.is_empty() {
+        return Some(Err(HermesError::Security(
+            "test DNS lookup resolved to no addresses".to_owned(),
+        )));
+    }
+    if !allow_private {
+        for addr in &addrs {
+            if let Err(error) = SsrfPolicy::validate_ip(addr.ip()) {
+                return Some(Err(error));
+            }
+        }
+    }
+    Some(Ok((url, addrs)))
+}
+
+#[cfg(test)]
+fn inflight_dns_count() -> usize {
+    INFLIGHT_DNS_LOOKUPS
+        .lock()
+        .map_or(0, |inflight| inflight.len())
+}
+
 /// Resolve and validate `raw_url` off the async executor with bounded
 /// concurrency and timeouts.
 ///
 /// Combines [`SsrfPolicy::resolve_and_validate_url`] with a 16-permit global
 /// semaphore (held inside `spawn_blocking` for the duration of the lookup) and
-/// separate 10-second acquire and resolution timeouts.
+/// separate 10-second acquire and resolution timeouts. Domain lookups are
+/// coalesced per `(host, port, allow_private)` so one stalled host can hold at
+/// most one permit; literal IP URLs are validated in memory without touching
+/// the DNS semaphore.
 async fn resolve_url(
     backend: &str,
     raw_url: &str,
@@ -1478,26 +2008,27 @@ async fn resolve_url(
     secrets: Option<&SecretScope>,
 ) -> HermesResult<(Url, Vec<SocketAddr>)> {
     validate_base_url_with_secrets(backend, raw_url, allow_private, secrets)?;
-    let permit = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, DNS_SEMAPHORE.acquire())
-        .await
-        .map_err(|_| {
-            HermesError::Timeout(format!("{backend} timed out waiting for a DNS lookup slot"))
-        })?
-        .map_err(|error| {
-            HermesError::Tool(format!("{backend} DNS lookup semaphore failed: {error}"))
-        })?;
-    let owned_url = raw_url.to_owned();
-    let handle = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        SsrfPolicy::resolve_and_validate_url(&owned_url, allow_private)
-    });
-    tokio::time::timeout(DNS_LOOKUP_TIMEOUT, handle)
-        .await
-        .map_err(|_| HermesError::Timeout(format!("{backend} DNS lookup timed out")))?
-        .map_err(|error| {
-            HermesError::Tool(format!("{backend} URL resolution task failed: {error}"))
-        })?
-        .map_err(|error| sanitize_url_error(error, raw_url, secrets))
+    let url = SsrfPolicy::validate_url(raw_url, allow_private)
+        .map_err(|error| sanitize_url_error(error, raw_url, secrets))?;
+    if matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))) {
+        return SsrfPolicy::resolve_and_validate_url(raw_url, allow_private)
+            .map_err(|error| sanitize_url_error(error, raw_url, secrets));
+    }
+    let Some(domain) = url.host_str() else {
+        return Err(HermesError::Security(format!(
+            "{backend} URL has no host component"
+        )));
+    };
+    let port = url.port_or_known_default().ok_or_else(|| {
+        HermesError::Security(format!("{backend} URL has no usable default port"))
+    })?;
+    let key = DnsLookupKey {
+        host: domain.to_ascii_lowercase(),
+        port,
+        allow_private,
+    };
+    let addrs = resolve_domain_addrs(backend, key, raw_url, allow_private, secrets).await?;
+    Ok((url, addrs))
 }
 
 /// Strip credentials, paths, query strings, and fragments for `raw_url` from
@@ -1642,32 +2173,95 @@ struct JsonRequest<'a> {
     secrets: Option<&'a SecretScope>,
 }
 
+/// Failure from one cloud request, including whether the request may have
+/// reached the provider and any HTTP status that was received.
+struct JsonRequestFailure {
+    error: HermesError,
+    dispatched: bool,
+    status: Option<StatusCode>,
+}
+
 /// Send one JSON request and return its bounded response body.
 ///
 /// Non-success statuses fail with a redacted body preview (redacting before
 /// truncating to 256 chars); redirects are never followed and each URL is
 /// re-resolved through the SSRF policy.
 async fn send_json_request(spec: JsonRequest<'_>) -> HermesResult<BoundedBody> {
+    send_json_request_detailed(spec, None)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// Send one request while retaining the evidence needed to classify a sandbox
+/// creation outcome.
+///
+/// `dispatch_flag` is set immediately before the request is handed to the HTTP
+/// client, so a future cancelled during send can be distinguished from one
+/// cancelled during local validation, DNS resolution, or client construction.
+async fn send_json_request_detailed(
+    spec: JsonRequest<'_>,
+    dispatch_flag: Option<Arc<AtomicBool>>,
+) -> Result<BoundedBody, JsonRequestFailure> {
     let (url, addrs) =
-        resolve_url(spec.backend, spec.raw_url, spec.allow_private, spec.secrets).await?;
-    let client = pinned_client(&url, &addrs, spec.timeout_secs)?;
+        match resolve_url(spec.backend, spec.raw_url, spec.allow_private, spec.secrets).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                return Err(JsonRequestFailure {
+                    error,
+                    dispatched: false,
+                    status: None,
+                });
+            }
+        };
+    let client = match pinned_client(&url, &addrs, spec.timeout_secs) {
+        Ok(client) => client,
+        Err(error) => {
+            return Err(JsonRequestFailure {
+                error,
+                dispatched: false,
+                status: None,
+            });
+        }
+    };
     let mut request = client.request(spec.method, url).headers(spec.headers);
     if let Some(payload) = spec.body {
         request = request.json(payload);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| transport_error(spec.backend, spec.timeout_secs, error, spec.secrets))?;
+    if let Some(flag) = dispatch_flag.as_ref() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return Err(JsonRequestFailure {
+                error: transport_error(spec.backend, spec.timeout_secs, error, spec.secrets),
+                dispatched: true,
+                status: None,
+            });
+        }
+    };
     let status = response.status();
-    let bounded = read_bounded_response(response, spec.secrets).await?;
+    let bounded = match read_bounded_response(response, spec.secrets).await {
+        Ok(bounded) => bounded,
+        Err(error) => {
+            return Err(JsonRequestFailure {
+                error,
+                dispatched: true,
+                status: Some(status),
+            });
+        }
+    };
     if !status.is_success() {
         let decoded = String::from_utf8_lossy(&bounded.bytes);
         let preview = char_preview(&Redactor::redact_text(&decoded, spec.secrets), 256);
-        return Err(HermesError::Tool(format!(
-            "{} sandbox request failed with HTTP status {status}: {preview}",
-            spec.backend
-        )));
+        return Err(JsonRequestFailure {
+            error: HermesError::Tool(format!(
+                "{} sandbox request failed with HTTP status {status}: {preview}",
+                spec.backend
+            )),
+            dispatched: true,
+            status: Some(status),
+        });
     }
     Ok(bounded)
 }
@@ -1909,10 +2503,11 @@ mod tests {
     use axum::Router;
     use axum::extract::{Request, State};
     use axum::http::StatusCode;
-    use axum::response::Json;
+    use axum::response::{IntoResponse, Json};
     use axum::routing::{delete, get, post};
     use hermes_terminal::TRUNCATION_MARKER;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     type SharedRequests = Arc<Mutex<Vec<RecordedRequest>>>;
 
@@ -2609,6 +3204,78 @@ mod tests {
         assert!(failing.health_check().await.is_err());
     }
 
+    #[tokio::test]
+    async fn modal_health_check_errors_redact_backend_credentials() {
+        let app = Router::new().route(
+            "/v1/health",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "provider rejected modal-health-opaque-value",
+                )
+            }),
+        );
+        let endpoint = serve(app).await;
+        let terminal = ModalTerminal::with_allow_loopback_for_tests(
+            ModalConfig::new(endpoint, "ws-demo", "app-demo")
+                .with_modal_keys("modal-health-id", "modal-health-opaque-value"),
+            true,
+        )
+        .unwrap();
+
+        let error = terminal.health_check().await.unwrap_err().to_string();
+        assert!(error.contains("[REDACTED]"), "{error}");
+        assert!(!error.contains("modal-health-opaque-value"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn daytona_health_check_errors_redact_backend_credentials() {
+        let app = Router::new().route(
+            "/health",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "provider rejected daytona-health-opaque-value",
+                )
+            }),
+        );
+        let endpoint = serve(app).await;
+        let terminal = DaytonaTerminal::with_allow_loopback_for_tests(
+            DaytonaConfig::new(endpoint, "sbx-demo")
+                .with_bearer_token("daytona-health-opaque-value"),
+            true,
+        )
+        .unwrap();
+
+        let error = terminal.health_check().await.unwrap_err().to_string();
+        assert!(error.contains("[REDACTED]"), "{error}");
+        assert!(!error.contains("daytona-health-opaque-value"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn vercel_health_check_errors_redact_backend_credentials() {
+        let app = Router::new().route(
+            "/v1/health",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "provider rejected vercel-health-opaque-value",
+                )
+            }),
+        );
+        let endpoint = serve(app).await;
+        let terminal = VercelSandboxTerminal::with_allow_loopback_for_tests(
+            VercelSandboxConfig::new(endpoint, "proj-demo", "team-demo")
+                .with_bearer_token("vercel-health-opaque-value"),
+            true,
+        )
+        .unwrap();
+
+        let error = terminal.health_check().await.unwrap_err().to_string();
+        assert!(error.contains("[REDACTED]"), "{error}");
+        assert!(!error.contains("vercel-health-opaque-value"), "{error}");
+    }
+
     #[test]
     fn debug_impls_redact_all_credentials() {
         let modal = ModalConfig::new("https://api.modal.com", "ws-demo", "app-demo")
@@ -2844,7 +3511,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malicious_server_sandbox_id_is_rejected_and_rolled_back() {
+    async fn malicious_server_sandbox_id_is_rejected_and_fails_closed() {
         async fn malicious_create(
             State(state): State<SharedRequests>,
             request: Request,
@@ -2868,7 +3535,19 @@ mod tests {
         assert!(matches!(error, HermesError::Validation(_)), "{error}");
         assert_eq!(terminal.sandbox_id(), None);
         assert_eq!(requests.lock().unwrap().len(), 1);
-        assert!(terminal.create_sandbox().await.is_err());
+
+        // A 2xx response with an unusable identifier may still have created a
+        // provider-side sandbox, so retries fail closed until reconciliation.
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("uncertain")),
+            "{error}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        assert!(terminal.clear_uncertain_state());
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
         assert_eq!(requests.lock().unwrap().len(), 2);
         assert!(
             requests
@@ -3071,7 +3750,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_create_sandbox_future_unblocks_slot() {
+    async fn dropped_create_sandbox_future_fails_closed_until_reconciled() {
         let entered = Arc::new(tokio::sync::Notify::new());
         let gate = Arc::new(tokio::sync::Notify::new());
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3103,10 +3782,398 @@ mod tests {
                 () = entered.notified() => {}
             }
         }
-        gate.notify_waiters();
 
+        // The request reached the provider before the future was dropped, so
+        // retries fail closed instead of creating another paid sandbox.
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("uncertain")),
+            "{error}"
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert!(terminal.clear_uncertain_state());
+        gate.notify_one();
         let created = terminal.create_sandbox().await.unwrap();
         assert_eq!(created, "sb-recovered");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn stalled_dns_host_holds_one_permit_and_does_not_block_healthy_host() {
+        struct ReleaseOnDrop {
+            release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (lock, condvar) = &*self.release;
+                if let Ok(mut released) = lock.lock() {
+                    *released = true;
+                }
+                condvar.notify_all();
+                remove_test_dns_hook("stalled.dns.test");
+                remove_test_dns_hook("healthy.dns.test");
+            }
+        }
+
+        let _dns_lock = TEST_DNS_LOCK.lock().await;
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let stalled_calls = Arc::new(AtomicUsize::new(0));
+        let release_hook = Arc::clone(&release);
+        let calls_hook = Arc::clone(&stalled_calls);
+        install_test_dns_hook(
+            "stalled.dns.test",
+            Arc::new(move |_port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                calls_hook.fetch_add(1, Ordering::SeqCst);
+                let (lock, condvar) = &*release_hook;
+                let mut released = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*released {
+                    released = condvar
+                        .wait(released)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                Some(Ok(vec![SocketAddr::from(([1, 1, 1, 1], 443))]))
+            }),
+        )
+        .unwrap();
+        install_test_dns_hook(
+            "healthy.dns.test",
+            Arc::new(|_port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                Some(Ok(vec![SocketAddr::from(([1, 1, 1, 1], 443))]))
+            }),
+        )
+        .unwrap();
+
+        let _release_on_drop = ReleaseOnDrop {
+            release: Arc::clone(&release),
+        };
+
+        let before = DNS_SEMAPHORE.available_permits();
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            tasks.push(tokio::spawn(async {
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    resolve_url("modal", "https://stalled.dns.test/v1/health", false, None),
+                )
+                .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stalled_calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for task in tasks {
+            let outcome = task.await.unwrap();
+            assert!(outcome.is_err(), "stalled lookup unexpectedly completed");
+        }
+        assert_eq!(stalled_calls.load(Ordering::SeqCst), 1);
+        let consumed = before.saturating_sub(DNS_SEMAPHORE.available_permits());
+        assert!(
+            consumed <= 1,
+            "stalled host consumed {consumed} DNS permits"
+        );
+
+        // A retry for the same stalled host joins the in-flight lookup rather
+        // than spawning another blocking resolver or acquiring another permit.
+        let retry = tokio::time::timeout(
+            Duration::from_millis(50),
+            resolve_url("modal", "https://stalled.dns.test/v1/health", false, None),
+        )
+        .await;
+        assert!(retry.is_err(), "stalled retry unexpectedly completed");
+        assert_eq!(stalled_calls.load(Ordering::SeqCst), 1);
+
+        // A second healthy host resolves while the stalled lookup still holds
+        // its single permit.
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolve_url("modal", "https://healthy.dns.test/v1/health", false, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved.1, vec![SocketAddr::from(([1, 1, 1, 1], 443))]);
+
+        // Releasing the stalled resolver cleans up its registry entry and
+        // permit, including after every original caller timed out.
+        {
+            let (lock, condvar) = &*release;
+            let mut released = lock.lock().unwrap();
+            *released = true;
+            condvar.notify_all();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if inflight_dns_count() == 0 && DNS_SEMAPHORE.available_permits() >= before {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        remove_test_dns_hook("stalled.dns.test");
+        remove_test_dns_hook("healthy.dns.test");
+    }
+
+    #[tokio::test]
+    async fn creation_pre_send_failures_roll_back_to_idle_and_allow_retry() {
+        let _dns_lock = TEST_DNS_LOCK.lock().await;
+        let slot = SandboxSlot::default();
+        let credentials = SecretScope::in_memory();
+
+        let error = create_sandbox_on_cloud(
+            "modal",
+            &slot,
+            "https://api.modal.example/v1/sandboxes?token=query".to_owned(),
+            false,
+            HeaderMap::new(),
+            &credentials,
+            json!({}),
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        drop(slot.reserve().unwrap());
+
+        install_test_dns_hook(
+            "create-failure.dns.test",
+            Arc::new(|_port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                Some(Err(HermesError::Security(
+                    "test resolver rejected host".to_owned(),
+                )))
+            }),
+        )
+        .unwrap();
+        let error = create_sandbox_on_cloud(
+            "modal",
+            &slot,
+            "https://create-failure.dns.test/v1/sandboxes".to_owned(),
+            false,
+            HeaderMap::new(),
+            &credentials,
+            json!({}),
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        remove_test_dns_hook("create-failure.dns.test");
+        drop(slot.reserve().unwrap());
+
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/sandboxes", post(modal_create))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+        let created = create_sandbox_on_cloud(
+            "modal",
+            &slot,
+            format!("{endpoint}/v1/sandboxes"),
+            true,
+            HeaderMap::new(),
+            &credentials,
+            json!({}),
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(created, "sb-modal-1");
+        assert_eq!(slot.active_id(), Some("sb-modal-1".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn creation_client_rejection_rolls_back_to_idle_and_allows_retry() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let handler_attempts = Arc::clone(&attempts);
+        let app = Router::new().route(
+            "/v1/sandboxes",
+            post(move || {
+                let attempts = Arc::clone(&handler_attempts);
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::UNPROCESSABLE_ENTITY, "creation rejected").into_response()
+                    } else {
+                        Json(json!({"sandbox_id": "sb-after-rejection"})).into_response()
+                    }
+                }
+            }),
+        );
+        let endpoint = serve(app).await;
+        let terminal = modal_terminal(&endpoint);
+
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(error.to_string().contains("422"), "{error}");
+        assert_eq!(terminal.sandbox_id(), None);
+
+        let created = terminal.create_sandbox().await.unwrap();
+        assert_eq!(created, "sb-after-rejection");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn broken_creation_response_fails_closed_until_reconciled() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let handler_attempts = Arc::clone(&attempts);
+        let app = Router::new().route(
+            "/v1/sandboxes",
+            post(move || {
+                let attempts = Arc::clone(&handler_attempts);
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::OK, "not-json").into_response()
+                    } else {
+                        Json(json!({"sandbox_id": "sb-after-reconcile"})).into_response()
+                    }
+                }
+            }),
+        );
+        let endpoint = serve(app).await;
+        let terminal = modal_terminal(&endpoint);
+
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(matches!(error, HermesError::Protocol(_)), "{error}");
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("uncertain")),
+            "{error}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        assert!(terminal.clear_uncertain_state());
+        let created = terminal.create_sandbox().await.unwrap();
+        assert_eq!(created, "sb-after-reconcile");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn timed_out_creation_fails_closed_until_reconciled() {
+        let app = Router::new().route(
+            "/v1/sandboxes",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Json(json!({"sandbox_id": "sb-late"}))
+            }),
+        );
+        let endpoint = serve(app).await;
+        let terminal = ModalTerminal::with_allow_loopback_for_tests(
+            ModalConfig::new(endpoint, "ws-demo", "app-demo")
+                .with_bearer_token("modal-timeout-token")
+                .with_timeout_secs(1),
+            true,
+        )
+        .unwrap();
+
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(matches!(error, HermesError::Timeout(_)), "{error}");
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("uncertain")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_retry_after_lost_response_is_idempotent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut deletes = 0_u8;
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                let mut expected_len = None;
+                loop {
+                    let Ok(read) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if expected_len.is_none()
+                        && let Some(position) =
+                            buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let header_end = position + 4;
+                        let head = String::from_utf8_lossy(&buffer[..header_end]);
+                        let content_length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_len = Some(header_end.saturating_add(content_length));
+                    }
+                    if expected_len.is_some_and(|length| buffer.len() >= length) {
+                        break;
+                    }
+                    if buffer.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&buffer);
+                if request.starts_with("POST ") {
+                    let body = "{\"sandbox_id\":\"sb-delete-retry\"}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                } else if request.starts_with("DELETE ") {
+                    deletes += 1;
+                    if deletes == 1 {
+                        // The provider deletes the sandbox but the response is
+                        // lost before the client can observe it.
+                        let _ = stream.shutdown().await;
+                    } else {
+                        let body = "not found";
+                        let response = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let terminal = ModalTerminal::with_allow_loopback_for_tests(
+            ModalConfig::new(format!("http://{address}"), "ws-demo", "app-demo")
+                .with_bearer_token("modal-delete-retry-token"),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(terminal.create_sandbox().await.unwrap(), "sb-delete-retry");
+        assert!(terminal.destroy_sandbox().await.is_err());
+        assert_eq!(terminal.sandbox_id(), Some("sb-delete-retry".to_owned()));
+
+        // The retry receives 404 because the sandbox is already gone; that
+        // confirms the deletion and cleanly releases the slot.
+        assert!(terminal.destroy_sandbox().await.unwrap());
+        assert_eq!(terminal.sandbox_id(), None);
+        assert_eq!(terminal.create_sandbox().await.unwrap(), "sb-delete-retry");
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -3209,8 +4276,8 @@ mod tests {
             );
         }
 
-        // The failed create rolled the slot back to idle, so a fresh create
-        // succeeds and a failing destroy exercises the tracked-sandbox path.
+        // A fresh terminal creates successfully after the failed redacted
+        // attempt, and a failing destroy exercises the tracked-sandbox path.
         let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new()
             .route("/v1/sandboxes", post(modal_create))
