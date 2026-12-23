@@ -1261,7 +1261,10 @@ fn directory_matches(directory: &Path, destination: &str, manager: &SkillManager
 /// A skill directory's path relative to the user skills root, POSIX-spelled.
 fn skills_relative_posix(manager: &SkillManager, directory: &Path) -> Option<String> {
     let root = crate::registry::effective_root(manager.skills_root());
-    let relative = directory.strip_prefix(&root).ok()?;
+    let relative = directory
+        .strip_prefix(&root)
+        .or_else(|_| directory.strip_prefix(manager.skills_root()))
+        .ok()?;
     let joined = relative
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
@@ -2094,16 +2097,22 @@ fn rollback_touched_std(
 }
 
 /// Remove the pending rollback staging directory after proving every component
-/// from the skills root down is still a real, non-symlink path.
+/// from the skills root down is still a real, non-symlink path. The staging
+/// path may be spelled through either the configured or the canonical root;
+/// the walk and the removal always use the canonical spelling.
 #[cfg(any(not(unix), test))]
 fn remove_rollback_staging(skills_root: &Path, staging: &Path) {
-    let Ok(relative) = staging.strip_prefix(skills_root) else {
+    let canonical_root = crate::registry::effective_root(skills_root);
+    let Ok(relative) = staging
+        .strip_prefix(skills_root)
+        .or_else(|_| staging.strip_prefix(&canonical_root))
+    else {
         return;
     };
     if relative.as_os_str().is_empty() {
         return;
     }
-    let mut current = skills_root.to_path_buf();
+    let mut current = canonical_root;
     for component in relative.components() {
         let Component::Normal(part) = component else {
             return;
@@ -2115,11 +2124,11 @@ fn remove_rollback_staging(skills_root: &Path, staging: &Path) {
             Err(_) => return,
         }
     }
-    if let Ok(metadata) = std::fs::symlink_metadata(staging)
+    if let Ok(metadata) = std::fs::symlink_metadata(&current)
         && metadata.is_dir()
         && !metadata.file_type().is_symlink()
     {
-        let _ = std::fs::remove_dir_all(staging);
+        let _ = std::fs::remove_dir_all(&current);
     }
 }
 

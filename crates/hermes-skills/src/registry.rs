@@ -1137,6 +1137,10 @@ impl SkillManager {
     /// A deletion therefore never drifts to whichever skill currently answers
     /// the original reference.
     ///
+    /// The directory may be spelled through either the configured or the
+    /// canonical skills root (Windows 8.3 aliases, macOS `/var` symlinks); it
+    /// is re-anchored to the canonical root before any filesystem access.
+    ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] when the planned target changed, is read-only,
@@ -1149,7 +1153,10 @@ impl SkillManager {
     ) -> HermesResult<bool> {
         let _write_guard = self.write_lock();
         let home_root = effective_root(&self.home_skills_dir);
-        let Ok(relative) = directory.strip_prefix(&home_root) else {
+        let Ok(relative) = directory
+            .strip_prefix(&home_root)
+            .or_else(|_| directory.strip_prefix(&self.home_skills_dir))
+        else {
             return Err(HermesError::Security(format!(
                 "refusing to remove preflighted directory outside the user skills root: {}",
                 directory.display()
@@ -1160,8 +1167,18 @@ impl SkillManager {
                 "refusing to remove the user skills root itself".to_owned(),
             ));
         }
+        if relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(HermesError::Security(format!(
+                "refusing traversal in preflighted skill directory: {}",
+                directory.display()
+            )));
+        }
+        let canonical_directory = home_root.join(relative);
         let policy = PathPolicy::new(&home_root)?;
-        let skill_md = directory.join(SKILL_FILE);
+        let skill_md = canonical_directory.join(SKILL_FILE);
         let file = match policy.open_read(&skill_md) {
             Ok(file) => file,
             Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3025,6 +3042,91 @@ mod tests {
                 .unwrap_or_else(|error| panic!("remove keep: {error}"))
         );
         assert!(!keep_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_preflighted_honors_aliased_skills_root_and_still_refuses_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let skill_dir = home.skills_dir().join("custom/aliased");
+        std::fs::create_dir_all(&skill_dir)
+            .unwrap_or_else(|error| panic!("skill directory: {error}"));
+        let skill_md = skill_dir.join(SKILL_FILE);
+        write_skill(&skill_md, "aliased", "described through an alias");
+        let raw = std::fs::read_to_string(&skill_md)
+            .unwrap_or_else(|error| panic!("read skill: {error}"));
+        let digest = frontmatter::parse_skill_markdown(&raw)
+            .unwrap_or_else(|error| panic!("parse skill: {error}"))
+            .content_sha256;
+
+        // Reach the same home through a symlink so the configured skills root
+        // is an alias spelling of its canonical form, matching Windows 8.3
+        // temp paths or a macOS `/var` home.
+        let alias_parent = tempdir().unwrap_or_else(|error| panic!("alias tempdir: {error}"));
+        let alias_home = alias_parent.path().join("alias-home");
+        symlink(directory.path(), &alias_home)
+            .unwrap_or_else(|error| panic!("alias symlink: {error}"));
+        let aliased_home = HermesHome::new(&alias_home, "default")
+            .unwrap_or_else(|error| panic!("aliased home: {error}"));
+        let aliased = SkillManager::new(&aliased_home, Vec::new());
+        let aliased_root = aliased.skills_root().to_path_buf();
+        assert_ne!(
+            aliased_root,
+            effective_root(&aliased_root),
+            "the alias spelling must differ from the canonical skills root"
+        );
+
+        let aliased_dir = aliased_root.join("custom/aliased");
+        assert!(
+            aliased
+                .remove_preflighted(&aliased_dir, "aliased", &digest)
+                .unwrap_or_else(|error| panic!("aliased remove_preflighted: {error}"))
+        );
+        assert!(!skill_dir.exists());
+
+        let escape = aliased_root.join("custom/../escaped");
+        let escape_error = aliased
+            .remove_preflighted(&escape, "aliased", &digest)
+            .err()
+            .unwrap_or_else(|| panic!("'..' escape through the alias spelling must be refused"));
+        assert!(
+            escape_error.to_string().contains("refusing"),
+            "{escape_error}"
+        );
+
+        let outside = tempdir().unwrap_or_else(|error| panic!("outside tempdir: {error}"));
+        let outside_dir = outside.path().join("outside-skill");
+        std::fs::create_dir_all(&outside_dir)
+            .unwrap_or_else(|error| panic!("outside skill directory: {error}"));
+        let outside_md = outside_dir.join(SKILL_FILE);
+        write_skill(&outside_md, "outside", "escaped through a symlink");
+        let outside_raw = std::fs::read_to_string(&outside_md)
+            .unwrap_or_else(|error| panic!("read outside skill: {error}"));
+        let outside_digest = frontmatter::parse_skill_markdown(&outside_raw)
+            .unwrap_or_else(|error| panic!("parse outside skill: {error}"))
+            .content_sha256;
+        std::fs::create_dir_all(home.skills_dir().join("custom"))
+            .unwrap_or_else(|error| panic!("recreate category directory: {error}"));
+        let linked = home.skills_dir().join("custom/linked");
+        symlink(&outside_dir, &linked)
+            .unwrap_or_else(|error| panic!("skill directory symlink: {error}"));
+        let linked_dir = aliased_root.join("custom/linked");
+        assert!(
+            aliased
+                .remove_preflighted(&linked_dir, "outside", &outside_digest)
+                .is_err(),
+            "a symlinked skill directory must fail closed"
+        );
+        assert!(outside_md.is_file());
+        assert!(
+            std::fs::symlink_metadata(&linked)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink()),
+            "the refused symlink must be untouched"
+        );
     }
 
     #[test]
