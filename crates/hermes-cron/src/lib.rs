@@ -12,10 +12,10 @@ pub mod session_notes;
 pub mod store;
 
 pub use delivery::{
-    DEFAULT_MAX_ATTEMPTS, DeliveryFuture, DeliveryItem, DeliveryOutcome, DeliveryQueue,
-    DeliverySink, DeliveryStatusSummary, FAILURE_METADATA_HEADROOM_BYTES, FlushReport,
-    MAX_DEAD_LETTERS, MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_FILE_BYTES, MAX_DELIVERY_PAYLOAD_BYTES,
-    MAX_ENQUEUE_SNAPSHOT_BYTES, MAX_PENDING_DELIVERIES,
+    DEFAULT_MAX_ATTEMPTS, DeliveryFuture, DeliveryItem, DeliveryOutcome, DeliveryPresentation,
+    DeliveryQueue, DeliverySink, DeliveryStatusSummary, FAILURE_METADATA_HEADROOM_BYTES,
+    FlushReport, MAX_DEAD_LETTERS, MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_FILE_BYTES,
+    MAX_DELIVERY_PAYLOAD_BYTES, MAX_ENQUEUE_SNAPSHOT_BYTES, MAX_PENDING_DELIVERIES,
 };
 pub use expr::CronExpr;
 pub use external::{
@@ -30,6 +30,10 @@ pub use scheduler::{
     CronScheduler, CronSpreadConfig, DEFAULT_JOB_TIMEOUT, JobDispatchResult, JobExecutor,
     JobFuture, MAX_CRON_SPREAD_SECS, MissedRunPolicy, cron_spread_offset_secs, effective_due_at,
     validate_cron_spread_secs, validate_platform_charset, validate_target_format,
+};
+pub use store::{
+    CronJobRecord, CronStore, JobStore, SkillRefRewrite, SkillRefRewriteReport,
+    normalize_skill_refs, rewrite_skill_refs, rewrite_skill_refs_with,
 };
 
 /// Crate version string.

@@ -24,6 +24,8 @@ use std::sync::atomic::Ordering;
 use hermes_core::{HermesError, HermesResult};
 #[cfg(unix)]
 use hermes_security::PathPolicy;
+#[cfg(unix)]
+use walkdir::WalkDir;
 
 #[cfg(unix)]
 use crate::catalog::{self, CatalogClaim, MARKER_FILE};
@@ -34,9 +36,10 @@ use crate::frontmatter::{self, SkillFrontmatter};
 use crate::registry::SkillManager;
 #[cfg(unix)]
 use crate::registry::{
-    DEFAULT_CATEGORY_DIR, FILE_CACHE_MAX_DOCUMENT_BYTES, MAX_INSTALL_DEPTH, MAX_INSTALL_FILE_BYTES,
-    MAX_INSTALL_FILES, MAX_INSTALL_TOTAL_BYTES, SKILL_FILE, STAGING_COUNTER, STAGING_DIR_PREFIX,
-    SkillRecord, SkillSource, category_dir_name, effective_root, read_bounded_file,
+    DEFAULT_CATEGORY_DIR, FILE_CACHE_MAX_DOCUMENT_BYTES, MAX_DISCOVERED_SKILLS, MAX_INSTALL_DEPTH,
+    MAX_INSTALL_FILE_BYTES, MAX_INSTALL_FILES, MAX_INSTALL_TOTAL_BYTES, MAX_SKILL_DISCOVERY_DEPTH,
+    SKILL_FILE, STAGING_COUNTER, STAGING_DIR_PREFIX, SkillRecord, SkillSource, category_dir_name,
+    effective_root, read_bounded_file,
 };
 
 /// Maximum number of operations accepted in one batch.
@@ -340,6 +343,9 @@ impl SkillManager {
                 }
             }
         }
+        if let Err((index, message)) = validate_batch_targets(operations, &plans) {
+            return SkillBatchOutcome::before_apply(Some(index), message);
+        }
         let skills_root = self.skills_root().to_path_buf();
         let snapshot_root = match allocate_staging_dir(&skills_root, "batch") {
             Ok(path) => path,
@@ -350,6 +356,19 @@ impl SkillManager {
                 Ok(captured) => captured,
                 Err(outcome) => return outcome,
             };
+        if plans.iter().any(|plan| {
+            plan.existing
+                && snapshots
+                    .get(&plan.canonical)
+                    .is_none_or(|snapshot| snapshot.snapshot.is_none())
+        }) {
+            let _ = remove_confined_tree(&skills_root, &snapshot_root);
+            return SkillBatchOutcome::before_apply(
+                None,
+                "Could not take an undo copy of every skill in this batch; nothing was changed"
+                    .to_owned(),
+            );
+        }
 
         let mut applied = Vec::new();
         for (index, (operation, plan)) in operations.iter().zip(&plans).enumerate() {
@@ -556,27 +575,112 @@ impl SkillManager {
         }
     }
 
-    fn find_batch_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
-        let records = self
-            .discover()?
-            .into_iter()
-            .filter(|record| record.source == SkillSource::UserHome)
-            .collect::<Vec<_>>();
-        if let (Some(category), leaf) = split_qualified(name)
-            && let Some(record) = records.iter().find(|record| {
-                record.name == leaf
-                    && (record.category.as_deref() == Some(category)
-                        || record
-                            .path
-                            .parent()
-                            .and_then(Path::parent)
-                            .and_then(Path::file_name)
-                            .is_some_and(|parent| parent == OsStr::new(category)))
-            })
-        {
-            return Ok(Some(record.clone()));
+    /// Every readable user skill, including same-display-name copies that
+    /// full discovery would de-duplicate.
+    fn user_skill_records(&self) -> HermesResult<Vec<SkillRecord>> {
+        let root = self.skills_root().to_path_buf();
+        let effective = effective_root(&root);
+        if !effective.is_dir() {
+            return Ok(Vec::new());
         }
-        Ok(records.into_iter().find(|record| record.name == name))
+        let policy = PathPolicy::new(&effective)?;
+        let walk = WalkDir::new(&effective)
+            .follow_links(false)
+            .max_depth(MAX_SKILL_DISCOVERY_DEPTH + 1)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry.file_type().is_dir()
+                    || !entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(STAGING_DIR_PREFIX.as_bytes())
+            });
+        let mut records = Vec::new();
+        let mut walked = 0_usize;
+        for entry in walk {
+            walked = walked.saturating_add(1);
+            if walked > MAX_DISCOVERED_SKILLS.saturating_mul(16) {
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if !entry.file_type().is_file() || entry.file_name() != OsStr::new(SKILL_FILE) {
+                continue;
+            }
+            let file = match policy.open_read(entry.path()) {
+                Ok(file) => file,
+                Err(error) => {
+                    tracing::debug!(
+                        path = %entry.path().display(),
+                        error = %error,
+                        "skipping unreadable user skill in batch lookup"
+                    );
+                    continue;
+                }
+            };
+            match self.cached_record_from_file(SkillSource::UserHome, entry.path(), &file) {
+                Ok(record) => {
+                    records.push(record);
+                    if records.len() >= MAX_DISCOVERED_SKILLS {
+                        break;
+                    }
+                }
+                Err(error) => tracing::debug!(
+                    path = %entry.path().display(),
+                    error = %error,
+                    "skipping malformed user skill in batch lookup"
+                ),
+            }
+        }
+        Ok(records)
+    }
+
+    /// Resolve a batch target directory-first, then by a unique display name.
+    ///
+    /// Directory spellings win over display names. A display name held by two
+    /// distinct skills resolves to nothing, because guessing could mutate the
+    /// wrong skill; callers can retry with a directory spelling.
+    fn find_batch_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
+        let records = self.user_skill_records()?;
+        let (qualified_category, qualified_leaf) = split_qualified(name);
+        let mut directory_matches: Vec<&SkillRecord> = records
+            .iter()
+            .filter(|record| {
+                let Some(directory) = record.path.parent() else {
+                    return false;
+                };
+                match qualified_category {
+                    Some(category) => {
+                        directory
+                            .file_name()
+                            .is_some_and(|value| value == OsStr::new(qualified_leaf))
+                            && directory
+                                .parent()
+                                .and_then(Path::file_name)
+                                .is_some_and(|value| value == OsStr::new(category))
+                    }
+                    None => directory
+                        .file_name()
+                        .is_some_and(|value| value == OsStr::new(name)),
+                }
+            })
+            .collect();
+        directory_matches.sort_by(|left, right| left.path.cmp(&right.path));
+        if let Some(record) = directory_matches.first() {
+            return Ok(Some(SkillRecord::clone(*record)));
+        }
+        let mut display_matches = records
+            .iter()
+            .filter(|record| record.name == name)
+            .collect::<Vec<_>>();
+        display_matches.sort_by(|left, right| left.path.cmp(&right.path));
+        match display_matches.as_slice() {
+            [only] => Ok(Some(SkillRecord::clone(*only))),
+            _ => Ok(None),
+        }
     }
 
     fn apply_one(
@@ -814,6 +918,69 @@ fn register_pending_create(
     {
         pending.insert(format!("{category}/{}", frontmatter.name), plan.clone());
     }
+}
+
+/// Resolve the real file an operation writes, so aliases that spell the same
+/// skill differently share one key.
+#[cfg(unix)]
+fn batch_target_key(path: &Path) -> PathBuf {
+    let canonical = catalog::canonical_lenient(path);
+    #[cfg(windows)]
+    {
+        return PathBuf::from(canonical.to_string_lossy().to_lowercase());
+    }
+    #[cfg(not(windows))]
+    {
+        canonical
+    }
+}
+
+/// Refuse a destructive batch operation on a file an earlier operation
+/// already touched: writing one file twice through two names would silently
+/// discard the first write.
+#[cfg(unix)]
+fn validate_batch_targets(
+    operations: &[SkillBatchOp],
+    plans: &[OpPlan],
+) -> Result<(), (usize, String)> {
+    let mut touched: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for (index, (operation, plan)) in operations.iter().zip(plans).enumerate() {
+        let target = match operation.action {
+            SkillBatchAction::Create => plan.directory.join(SKILL_FILE),
+            SkillBatchAction::Patch
+            | SkillBatchAction::WriteFile
+            | SkillBatchAction::RemoveFile => {
+                // An unusable path still fails at apply time with the usual
+                // rollback note; the clobber check only needs resolvable ones.
+                let Ok((target, _)) =
+                    operation_target(plan, operation.action, operation.file_path.as_deref())
+                else {
+                    continue;
+                };
+                target
+            }
+        };
+        let key = batch_target_key(&target);
+        let destructive = matches!(
+            operation.action,
+            SkillBatchAction::Create | SkillBatchAction::WriteFile | SkillBatchAction::RemoveFile
+        );
+        if destructive && let Some(previous) = touched.get(&key) {
+            return Err((
+                index,
+                format!(
+                    "operations[{index}] ({} on '{}') failed: {} on '{}' would silently discard operations[{previous}]; \
+                     a destructive operation may touch each file only once per batch",
+                    operation.action.as_str(),
+                    operation.name,
+                    operation.action.as_str(),
+                    target.display()
+                ),
+            ));
+        }
+        touched.entry(key).or_insert(index);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

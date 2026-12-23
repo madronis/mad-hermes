@@ -78,6 +78,15 @@ pub struct LedgerEntry {
     pub note: Option<String>,
 }
 
+/// Outcome of recording an undo entry before removing archived content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    /// A retained undo entry exists and the removal completed.
+    Purged(LedgerEntry),
+    /// No retained undo entry could be guaranteed, so nothing was removed.
+    Kept(String),
+}
+
 /// Content-addressed, SHA-256-verified rollback ledger anchored at a directory.
 #[derive(Debug, Clone)]
 pub struct SkillLedger {
@@ -220,6 +229,87 @@ impl SkillLedger {
         load_history_in_dir(&skill_dir)
     }
 
+    /// Record an undo entry, then remove archived content only while that
+    /// exact revision is still retained and its backing blob still verifies.
+    ///
+    /// Recording happens first, so a full ledger or a failed write leaves the
+    /// archive untouched. The returned entry is the rollback point for the
+    /// removed content.
+    ///
+    /// # Errors
+    ///
+    /// Returns a ledger error before `remove` runs, or the removal error
+    /// unchanged after the undo entry was retained and verified.
+    pub fn purge_with_undo<F>(
+        &self,
+        skill_name: &str,
+        content: &[u8],
+        remove: F,
+    ) -> HermesResult<PurgeOutcome>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
+        let entry = self.record(skill_name, content, Some("purge"))?;
+        if !self.remove_while_verified(skill_name, entry.revision, remove)? {
+            return Ok(PurgeOutcome::Kept(format!(
+                "could not save an undo entry for '{skill_name}'"
+            )));
+        }
+        Ok(PurgeOutcome::Purged(entry))
+    }
+
+    /// Run `remove` only while `revision` is retained and its blob verifies.
+    ///
+    /// Used by a batch purge: every archive is recorded first, then each one
+    /// is removed only if its own entry survived later appends and pruning.
+    /// Returns whether the removal ran.
+    ///
+    /// The skill lock is held from the history read through the removal
+    /// closure, so no append, prune, or blob rewrite can invalidate the undo
+    /// entry between verification and the destructive step. A retained
+    /// revision whose blob is missing, unreadable, truncated, or fails its
+    /// SHA-256 check refuses the removal with a security error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a ledger or security error before `remove` runs, or the removal
+    /// error unchanged after the revision and blob were verified.
+    pub fn remove_if_revision_retained<F>(
+        &self,
+        skill_name: &str,
+        revision: u64,
+        remove: F,
+    ) -> HermesResult<bool>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
+        self.remove_while_verified(skill_name, revision, remove)
+    }
+
+    fn remove_while_verified<F>(
+        &self,
+        skill_name: &str,
+        revision: u64,
+        remove: F,
+    ) -> HermesResult<bool>
+    where
+        F: FnOnce() -> HermesResult<()>,
+    {
+        let Some(skill_dir) = self.existing_skill_dir(skill_name)? else {
+            return Ok(false);
+        };
+        let _lock = acquire_skill_lock(&skill_dir)?;
+        let Some(entry) = load_history_in_dir(&skill_dir)?
+            .into_iter()
+            .find(|entry| entry.revision == revision)
+        else {
+            return Ok(false);
+        };
+        verify_blob_bytes(&skill_dir, skill_name, revision, &entry)?;
+        remove()?;
+        Ok(true)
+    }
+
     /// Load and verify the exact bytes stored for `(skill_name, revision)`.
     ///
     /// Refuses missing, symlinked, non-regular, oversized, truncated, or
@@ -287,27 +377,7 @@ impl SkillLedger {
                     "ledger revision {revision} not found for skill '{skill_name}'"
                 ))
             })?;
-        validate_sha256_hex(&entry.sha256)?;
-        let blob_path = skill_dir.join(blob_file_name(&entry.sha256));
-        let Some(bytes) = read_bounded_regular(
-            &blob_path,
-            MAX_LEDGER_BLOB_BYTES,
-            "ledger blob",
-            OversizeErrorKind::Security,
-        )?
-        else {
-            return Err(HermesError::Security(format!(
-                "ledger blob missing for skill '{skill_name}' revision {revision}"
-            )));
-        };
-        let actual = Redactor::sha256_hex(&bytes);
-        if bytes.len() != entry.byte_len
-            || !Redactor::constant_time_eq(actual.as_bytes(), entry.sha256.as_bytes())
-        {
-            return Err(HermesError::Security(format!(
-                "ledger blob failed SHA-256 verification for skill '{skill_name}' revision {revision}"
-            )));
-        }
+        let bytes = verify_blob_bytes(&skill_dir, skill_name, revision, &entry)?;
         Ok((entry, bytes))
     }
 
@@ -537,6 +607,41 @@ fn load_history_in_dir(skill_dir: &Path) -> HermesResult<Vec<LedgerEntry>> {
         prev_revision = entry.revision;
     }
     Ok(entries)
+}
+
+/// Read the blob backing `entry` and prove it is the exact recorded content.
+///
+/// This is the single integrity check shared by revision loading and purge,
+/// so an archive is never deleted on the strength of a weaker check than the
+/// rollback path itself performs. The caller must already hold the skill lock.
+fn verify_blob_bytes(
+    skill_dir: &Path,
+    skill_name: &str,
+    revision: u64,
+    entry: &LedgerEntry,
+) -> HermesResult<Vec<u8>> {
+    validate_sha256_hex(&entry.sha256)?;
+    let blob_path = skill_dir.join(blob_file_name(&entry.sha256));
+    let Some(bytes) = read_bounded_regular(
+        &blob_path,
+        MAX_LEDGER_BLOB_BYTES,
+        "ledger blob",
+        OversizeErrorKind::Security,
+    )?
+    else {
+        return Err(HermesError::Security(format!(
+            "ledger blob missing for skill '{skill_name}' revision {revision}"
+        )));
+    };
+    let actual = Redactor::sha256_hex(&bytes);
+    if bytes.len() != entry.byte_len
+        || !Redactor::constant_time_eq(actual.as_bytes(), entry.sha256.as_bytes())
+    {
+        return Err(HermesError::Security(format!(
+            "ledger blob failed SHA-256 verification for skill '{skill_name}' revision {revision}"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn ensure_writable_regular_or_absent(path: &Path, label: &str) -> HermesResult<()> {

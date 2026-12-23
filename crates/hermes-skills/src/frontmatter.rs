@@ -381,34 +381,237 @@ pub(crate) fn frontmatter_yaml(raw: &str) -> Result<String, SkillError> {
     Ok(yaml)
 }
 
+/// Conditional-activation names declared under `metadata.hermes`.
+///
+/// Every condition is read as a list of names. A bare string is one name, a
+/// sequence contributes each of its entries, and a value that holds no names
+/// (a number, a boolean, or null) is ignored. This keeps one malformed
+/// condition from failing a whole offer pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillConditions {
+    /// Gateway channels on which the skill is offered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_platforms: Vec<String>,
+    /// Toolsets whose presence hides a fallback skill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_for_toolsets: Vec<String>,
+    /// Tools whose presence hides a fallback skill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_for_tools: Vec<String>,
+    /// Toolsets that must all be available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_toolsets: Vec<String>,
+    /// Tools that must all be available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_tools: Vec<String>,
+}
+
+impl SkillConditions {
+    /// Whether no conditional activation rule is declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.session_platforms.is_empty()
+            && self.fallback_for_toolsets.is_empty()
+            && self.fallback_for_tools.is_empty()
+            && self.requires_toolsets.is_empty()
+            && self.requires_tools.is_empty()
+    }
+}
+
+/// Offer-time gates declared outside the validated skill schema.
+///
+/// Platform, environment, app, and conditional rules are kept separate so a
+/// snapshot or cache never confuses one family of host facts with another.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillOfferGates {
+    /// Operating-system tags read exactly as the platform matcher reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
+    /// Runtime environment tags; blank entries declare no active environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
+    /// Applications that must be available on this host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_apps: Vec<String>,
+    /// Conditional activation rules from `metadata.hermes`.
+    #[serde(default, skip_serializing_if = "SkillConditions::is_empty")]
+    pub conditions: SkillConditions,
+}
+
+impl SkillOfferGates {
+    /// Whether any offer-time gate is declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.platforms.is_empty()
+            && self.environments.is_empty()
+            && self.requires_apps.is_empty()
+            && self.conditions.is_empty()
+    }
+
+    /// Whether this document declares a context-dependent condition or app
+    /// requirement, so a cached view must not bypass a fresh evaluation.
+    #[must_use]
+    pub fn has_context_dependent_gate(&self) -> bool {
+        !self.requires_apps.is_empty() || !self.conditions.is_empty()
+    }
+}
+
+/// Read a scalar the way the permissive offer matchers read it.
+///
+/// Strings keep their text. Other scalars use their deterministic scalar
+/// spelling. Structured values are rendered with their debug form so a
+/// mapping's first key can never masquerade as a supported platform tag.
+fn offer_scalar_text(value: &serde_yaml_ng::Value) -> String {
+    match value {
+        serde_yaml_ng::Value::String(text) => text.clone(),
+        serde_yaml_ng::Value::Number(number) => number.to_string(),
+        serde_yaml_ng::Value::Bool(true) => "True".to_owned(),
+        serde_yaml_ng::Value::Bool(false) => "False".to_owned(),
+        serde_yaml_ng::Value::Null => "None".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn offer_value_is_falsy(value: &serde_yaml_ng::Value) -> bool {
+    match value {
+        serde_yaml_ng::Value::Null => true,
+        serde_yaml_ng::Value::Bool(value) => !*value,
+        serde_yaml_ng::Value::String(text) => text.is_empty(),
+        serde_yaml_ng::Value::Sequence(sequence) => sequence.is_empty(),
+        serde_yaml_ng::Value::Mapping(mapping) => mapping.is_empty(),
+        serde_yaml_ng::Value::Number(number) => {
+            matches!(number.to_string().as_str(), "0" | "0.0" | "-0" | "-0.0")
+        }
+        serde_yaml_ng::Value::Tagged(_) => false,
+    }
+}
+
+/// Read one gate field as a list: only a sequence is several entries.
+fn offer_list(value: Option<&serde_yaml_ng::Value>) -> Vec<String> {
+    match value {
+        None => Vec::new(),
+        Some(value) if offer_value_is_falsy(value) => Vec::new(),
+        Some(serde_yaml_ng::Value::Sequence(sequence)) => {
+            sequence.iter().map(offer_scalar_text).collect()
+        }
+        Some(other) => vec![offer_scalar_text(other)],
+    }
+}
+
+fn normalized_gate_names(values: Vec<String>, lowercase: bool, keep_blank: bool) -> Vec<String> {
+    values
+        .into_iter()
+        .map(|value| {
+            let trimmed = value.trim();
+            if lowercase {
+                trimmed.to_lowercase()
+            } else {
+                trimmed.to_owned()
+            }
+        })
+        .filter(|value| keep_blank || !value.is_empty())
+        .collect()
+}
+
+/// Read one conditional-activation value as a list of names.
+///
+/// A bare string is one name. A sequence or mapping contributes each entry.
+/// Values that hold no names (numbers, booleans, null) are ignored instead of
+/// failing the caller, matching how one odd skill must never empty a list.
+fn condition_names(value: Option<&serde_yaml_ng::Value>) -> Vec<String> {
+    match value {
+        None
+        | Some(
+            serde_yaml_ng::Value::Null
+            | serde_yaml_ng::Value::Number(_)
+            | serde_yaml_ng::Value::Bool(_),
+        ) => Vec::new(),
+        Some(serde_yaml_ng::Value::String(text)) => {
+            normalized_gate_names(vec![text.clone()], false, false)
+        }
+        Some(serde_yaml_ng::Value::Sequence(sequence)) => normalized_gate_names(
+            sequence.iter().map(offer_scalar_text).collect(),
+            false,
+            false,
+        ),
+        Some(serde_yaml_ng::Value::Mapping(mapping)) => normalized_gate_names(
+            mapping.keys().map(offer_scalar_text).collect(),
+            false,
+            false,
+        ),
+        Some(other) => normalized_gate_names(vec![offer_scalar_text(other)], false, false),
+    }
+}
+
+/// Read every offer-time gate from a raw `SKILL.md` document.
+///
+/// Extraction is deliberately lenient: a missing field, a non-string scalar,
+/// or a malformed block yields no gate for that field rather than failing the
+/// skill or the whole offer pass. Platform values keep blank entries because
+/// the platform matcher reads a blank tag as a match; environment values are
+/// normalized but blank entries are preserved so `environments: [""]` stays
+/// hidden exactly as it does on a cold scan.
+#[must_use]
+pub fn parse_offer_gates(raw: &str) -> SkillOfferGates {
+    let Ok(yaml) = frontmatter_yaml(raw) else {
+        return SkillOfferGates::default();
+    };
+    let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&yaml) else {
+        return SkillOfferGates::default();
+    };
+    let conditions = value
+        .get("metadata")
+        .and_then(|metadata| metadata.get("hermes"))
+        .and_then(|hermes| match hermes {
+            serde_yaml_ng::Value::Mapping(_) => Some(hermes),
+            _ => None,
+        })
+        .map_or_else(SkillConditions::default, |hermes| SkillConditions {
+            session_platforms: condition_names(hermes.get("session_platforms")),
+            fallback_for_toolsets: condition_names(hermes.get("fallback_for_toolsets")),
+            fallback_for_tools: condition_names(hermes.get("fallback_for_tools")),
+            requires_toolsets: condition_names(hermes.get("requires_toolsets")),
+            requires_tools: condition_names(hermes.get("requires_tools")),
+        });
+    SkillOfferGates {
+        platforms: normalized_gate_names(offer_list(value.get("platforms")), false, true),
+        environments: normalized_gate_names(offer_list(value.get("environments")), true, true),
+        requires_apps: normalized_gate_names(offer_list(value.get("requires_apps")), false, false),
+        conditions,
+    }
+}
+
+/// Platform tags declared in a document's `platforms:` field.
+///
+/// The list is read exactly like [`parse_offer_gates`] reads it, including
+/// blank entries and non-string scalars, so every start reaches the same
+/// verdict for a malformed value.
+#[must_use]
+pub fn parse_platforms(raw: &str) -> Vec<String> {
+    parse_offer_gates(raw).platforms
+}
+
 /// Environment-gate tags declared in a document's `environments:` field.
 ///
 /// The gate is an offer-time filter outside the validated skill schema, so
-/// extraction is lenient: a missing field, a non-string scalar, or a malformed
-/// block yields no tags. Each tag is normalized (lowercased, trimmed) and
-/// empty tags are dropped, mirroring the environment filter that only offers
-/// a skill while one of its declared tags is active.
+/// extraction is lenient. Each tag is normalized (lowercased, trimmed); blank
+/// tags are preserved because a non-empty declaration that names no active
+/// tag hides the skill, exactly as it does on every start.
 #[must_use]
 pub fn parse_environments(raw: &str) -> Vec<String> {
-    let tags = || -> Option<Vec<String>> {
-        let yaml = frontmatter_yaml(raw).ok()?;
-        let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).ok()?;
-        let entries = value.get("environments")?;
-        let items: Vec<&serde_yaml_ng::Value> = match entries {
-            serde_yaml_ng::Value::Sequence(sequence) => sequence.iter().collect(),
-            scalar @ serde_yaml_ng::Value::String(_) => vec![scalar],
-            _ => return None,
-        };
-        Some(
-            items
-                .iter()
-                .filter_map(|item| item.as_str())
-                .map(|tag| tag.trim().to_lowercase())
-                .filter(|tag| !tag.is_empty())
-                .collect(),
-        )
-    };
-    tags().unwrap_or_default()
+    parse_offer_gates(raw).environments
+}
+
+/// App names declared in a document's `requires_apps:` field.
+#[must_use]
+pub fn parse_requires_apps(raw: &str) -> Vec<String> {
+    parse_offer_gates(raw).requires_apps
+}
+
+/// Conditional activation rules declared in a document's `metadata.hermes`.
+#[must_use]
+pub fn parse_conditions(raw: &str) -> SkillConditions {
+    parse_offer_gates(raw).conditions
 }
 
 /// Render frontmatter and body back into a canonical `SKILL.md` document.

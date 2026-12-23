@@ -299,6 +299,11 @@ fn raced_environment_read_never_poisons_the_memo() -> TestResult {
         vec!["skill-one".to_owned(), "skill-two".to_owned()],
         "{raced:?}"
     );
+    assert_eq!(
+        cache.cached_views(),
+        0,
+        "a view whose gate read raced the listing must not be cached"
+    );
 
     // With the original gated document back, the next pass re-extracts the
     // tags from those bytes instead of serving the raced read.

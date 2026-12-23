@@ -19,7 +19,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinError, JoinSet};
 use uuid::Uuid;
 
-use crate::delivery::{DeliveryItem, DeliveryQueue};
+use crate::delivery::{DeliveryItem, DeliveryPresentation, DeliveryQueue};
 use crate::{CronExpr, parse_schedule_input};
 
 /// Default maximum runtime allowed for a single cron job execution.
@@ -1351,15 +1351,18 @@ fn build_run_delivery(job: &CronJobRecord, run: &CronRunRecord) -> Option<Delive
         .finished_at
         .unwrap_or_else(OffsetDateTime::now_utc)
         .unix_timestamp();
-    Some(DeliveryItem::new_run_delivery(
-        job.id.clone(),
-        run.id.to_string(),
-        platform.to_owned(),
-        target.to_owned(),
-        run.summary.clone(),
-        format!("cron:{}:{}", job.id, run.id),
-        created_at_epoch_secs,
-    ))
+    Some(
+        DeliveryItem::new_run_delivery(
+            job.id.clone(),
+            run.id.to_string(),
+            platform.to_owned(),
+            target.to_owned(),
+            run.summary.clone(),
+            format!("cron:{}:{}", job.id, run.id),
+            created_at_epoch_secs,
+        )
+        .with_presentation(DeliveryPresentation::Notice),
+    )
 }
 
 /// Maximum late-only start spread for a cron occurrence (one hour).
@@ -3846,6 +3849,11 @@ mod tests {
         assert_eq!(pending[0].payload, "completed");
         assert!(!pending[0].is_reconnect_report);
         assert_eq!(pending[0].attempts, 0);
+        assert_eq!(
+            pending[0].presentation,
+            Some(DeliveryPresentation::Notice),
+            "a scheduled report is a notice"
+        );
     }
 
     #[tokio::test]

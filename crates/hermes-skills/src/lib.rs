@@ -38,14 +38,22 @@ pub use batch::{SkillBatchAction, SkillBatchApplied, SkillBatchOp, SkillBatchOut
 pub use catalog::{CatalogClaim, CatalogMarker, CatalogMarkerState, LocalEditPolicy, MARKER_FILE};
 pub use curator::{LearningCurator, LearningNudgeConfig};
 pub use error::SkillError;
-pub use frontmatter::{ParsedSkill, SkillFrontmatter, parse_skill_markdown, render_skill_markdown};
+pub use frontmatter::{
+    ParsedSkill, SkillConditions, SkillFrontmatter, SkillOfferGates, parse_conditions,
+    parse_environments, parse_offer_gates, parse_platforms, parse_requires_apps,
+    parse_skill_markdown, render_skill_markdown,
+};
 pub use injection::{SkillInjection, build_user_message_injection, parse_slash_skill};
 pub use ledger::{
     LedgerEntry, MAX_LEDGER_BLOB_BYTES, MAX_LEDGER_ENTRIES_PER_SKILL, MAX_LEDGER_SKILL_NAME_BYTES,
-    SkillLedger,
+    PurgeOutcome, SkillLedger,
 };
 pub use linter::{LintFinding, LintReport, LintSeverity, lint_skill_dir, lint_skill_markdown};
-pub use listing::{EnvironmentDetector, EnvironmentGates, SkillListingCache};
+pub use listing::{
+    AppDetector, EnvironmentDetector, EnvironmentGates, EnvironmentVerdicts, PlatformGate,
+    SKILL_INDEX_SNAPSHOT_VERSION, SkillIndexEntry, SkillIndexSnapshot, SkillListingCache,
+    SkillManifestEntry, SkillManifestSignature,
+};
 pub use pending_preview::{
     PendingAction, PendingApplyOutcome, PendingSkillOp, PendingSkillRecord, SkillGistInput,
     SkillPendingStore, find_skill, skill_gist,

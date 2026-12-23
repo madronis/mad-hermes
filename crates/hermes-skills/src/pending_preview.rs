@@ -271,6 +271,23 @@ pub struct PendingApplyOutcome {
     pub success: bool,
     /// Error detail when the record was not applied.
     pub error: Option<String>,
+    /// Non-fatal warning from a post-commit side effect (for example,
+    /// scheduled job references that could not be forwarded).
+    pub warning: Option<String>,
+}
+
+impl PendingApplyOutcome {
+    /// Non-fatal post-commit warning, when any.
+    #[must_use]
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    /// Scheduled-reference warning, when forwarding after commit failed.
+    #[must_use]
+    pub fn cron_warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
 }
 
 /// Queue of staged skill writes.
@@ -471,28 +488,67 @@ impl SkillPendingStore {
 
     /// Apply one staged record.
     ///
-    /// Every operation is preflighted before the first mutation - including
-    /// the consolidation guard of a delete nested anywhere in the payload -
+    /// Every operation is preflighted before the first mutation, including
+    /// the consolidation guard of a delete nested anywhere in the payload,
     /// and a multi-operation record applies under snapshot and rollback. A
     /// delete consolidating into `absorbed_into` waits while the destination
     /// still has another pending write, keeping the source skill available
     /// until the covering update lands. Any other failure keeps the record
     /// pending so it can be reviewed again.
     pub fn approve(&mut self, manager: &SkillManager, id: &str) -> Option<PendingApplyOutcome> {
+        self.approve_with_forwarding(manager, id, |_| Ok(()))
+    }
+
+    /// Apply one staged record, then forward its consolidated deletions.
+    ///
+    /// Forwarding runs only after the mutation commits and only for the
+    /// flattened delete operations the preflight resolved. If forwarding
+    /// fails, the committed record is still removed (a retry must not apply
+    /// the delete twice) and the outcome carries an approver warning instead.
+    pub fn approve_with_forwarding<F>(
+        &mut self,
+        manager: &SkillManager,
+        id: &str,
+        forward: F,
+    ) -> Option<PendingApplyOutcome>
+    where
+        F: FnOnce(&BTreeMap<String, String>) -> Result<(), String>,
+    {
         let record = self.records.get(id)?.clone();
-        match self.apply_record(manager, &record) {
+        let plan = match self.preflight_record(manager, &record) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Some(PendingApplyOutcome {
+                    id: record.id,
+                    success: false,
+                    error: Some(error),
+                    warning: None,
+                });
+            }
+        };
+        let consolidated = plan.consolidated_deletions();
+        match apply_plan(manager, &plan.operations) {
             Ok(()) => {
                 self.records.remove(id);
+                let warning = if consolidated.is_empty() {
+                    None
+                } else {
+                    forward(&consolidated)
+                        .err()
+                        .map(|_| forward_warning(&consolidated))
+                };
                 Some(PendingApplyOutcome {
                     id: record.id,
                     success: true,
                     error: None,
+                    warning,
                 })
             }
             Err(error) => Some(PendingApplyOutcome {
                 id: record.id,
                 success: false,
-                error: Some(error),
+                error: Some(error.to_string()),
+                warning: None,
             }),
         }
     }
@@ -500,19 +556,28 @@ impl SkillPendingStore {
     /// Apply every staged record in queue order; a record that fails or waits
     /// stays pending for review.
     pub fn approve_all(&mut self, manager: &SkillManager) -> Vec<PendingApplyOutcome> {
-        let ids: Vec<String> = self.records.keys().cloned().collect();
-        ids.iter()
-            .filter_map(|id| self.approve(manager, id))
-            .collect()
+        self.approve_all_with_forwarding(manager, |_| Ok(()))
     }
 
-    fn apply_record(
-        &self,
+    /// Apply every staged record in queue order, forwarding each committed
+    /// consolidated deletion exactly as [`Self::approve_with_forwarding`] does.
+    ///
+    /// The forwarder runs once per committed record that names a consolidated
+    /// deletion, in the same queue order as the approvals. A forwarding failure
+    /// leaves that record committed and carries an approver warning in its
+    /// outcome.
+    pub fn approve_all_with_forwarding<F>(
+        &mut self,
         manager: &SkillManager,
-        record: &PendingSkillRecord,
-    ) -> Result<(), String> {
-        let plan = self.preflight_record(manager, record)?;
-        apply_plan(manager, &plan.operations).map_err(|error| error.to_string())
+        mut forward: F,
+    ) -> Vec<PendingApplyOutcome>
+    where
+        F: FnMut(&BTreeMap<String, String>) -> Result<(), String>,
+    {
+        let ids: Vec<String> = self.records.keys().cloned().collect();
+        ids.iter()
+            .filter_map(|id| self.approve_with_forwarding(manager, id, &mut forward))
+            .collect()
     }
 
     /// Preflight one staged record: validate every operation of its payload
@@ -617,13 +682,14 @@ impl SkillPendingStore {
             }
             PendingAction::Delete => {
                 let skill = resolved_user_record(manager, &payload.name)?;
-                // A delete consolidated into another skill waits while that
-                // destination still has another pending write.
-                if let Some(destination) = payload
+                let destination = payload
                     .absorbed_into
                     .as_deref()
                     .map(str::trim)
-                    .filter(|destination| !destination.is_empty())
+                    .filter(|destination| !destination.is_empty());
+                // A delete consolidated into another skill waits while that
+                // destination still has another pending write.
+                if let Some(destination) = destination
                     && let Some(pending) =
                         self.pending_destination_write(manager, destination, &record.id)
                 {
@@ -635,7 +701,9 @@ impl SkillPendingStore {
                 }
                 operations.push(PlannedOp::Delete {
                     name: skill.name.clone(),
+                    absorbed_into: destination.map(str::to_owned),
                     directory: planned_directory(&skill)?,
+                    content_sha256: skill.content_sha256.clone(),
                 });
                 fold_staged(Some(manager), staged, PendingAction::Delete, payload);
                 Ok(())
@@ -1149,66 +1217,23 @@ fn fold_staged(
     }
 }
 
-/// Resolve a skill reference to a discovered record: literal display names
-/// (the frontmatter `name:`, which may itself contain slashes) first, then
-/// directory spellings (`<leaf>` or `<category>/<leaf>`). Returns `None` when
-/// the reference matches no installed skill.
+/// Resolve a skill reference through the manager's canonical resolver.
+///
+/// Directory spellings (`<leaf>` or `<category>/<leaf>`) are matched first,
+/// honouring source precedence and the lexical path tie-break shared with
+/// full discovery; a literal display name (the frontmatter `name:`, which may
+/// itself contain slashes) resolves only when no directory matches. Preview,
+/// preflight, and approval all use this exact resolver, so an alias can never
+/// name one skill while a mutation touches another. Returns `None` when the
+/// reference matches no installed skill.
 #[must_use]
 pub fn find_skill(manager: &SkillManager, name: &str) -> Option<SkillRecord> {
-    let records = manager.discover().ok()?;
-    // The replay resolver accepts literal display names, including slashes:
-    // never rewrite a valid alias into the name of a different skill.
-    if let Some(record) = records.iter().find(|record| record.name == name) {
-        return Some(record.clone());
-    }
-    // Directory spellings: a `<category>/<leaf>` reference only matches the
-    // qualified directory, a bare reference matches any leaf; ties break by
-    // the lexicographically smallest path so resolution stays deterministic.
-    let qualified = name
-        .split_once('/')
-        .is_some_and(|(category, leaf)| !category.is_empty() && !leaf.is_empty());
-    let mut best: Option<&SkillRecord> = None;
-    for record in &records {
-        let Some(directory) = record.path.parent() else {
-            continue;
-        };
-        let matched = if qualified {
-            directory_matches_qualified(directory, name)
-        } else {
-            directory
-                .file_name()
-                .is_some_and(|leaf| leaf == OsStr::new(name))
-        };
-        if !matched {
-            continue;
-        }
-        if best.is_none_or(|current| record.path < current.path) {
-            best = Some(record);
-        }
-    }
-    best.cloned()
+    manager.find(name).ok().flatten()
 }
 
 /// The skill's directory (the parent of its `SKILL.md`).
 fn skill_directory(record: &SkillRecord) -> Option<PathBuf> {
     record.path.parent().map(Path::to_path_buf)
-}
-
-/// Whether a `category/leaf` reference spells this skill directory.
-fn directory_matches_qualified(directory: &Path, name: &str) -> bool {
-    let Some((name_category, name_leaf)) = name.split_once('/') else {
-        return false;
-    };
-    if name_category.is_empty() || name_leaf.is_empty() {
-        return false;
-    }
-    directory
-        .file_name()
-        .is_some_and(|leaf| leaf == OsStr::new(name_leaf))
-        && directory
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|category| category == OsStr::new(name_category))
 }
 
 /// Normalize a skill reference: trimmed, backslashes become separators, and
@@ -1384,8 +1409,12 @@ enum PlannedOp {
     Delete {
         /// Resolved display name of the target skill.
         name: String,
+        /// Destination this deletion was consolidated into, when any.
+        absorbed_into: Option<String>,
         /// Directory of the target skill.
         directory: PathBuf,
+        /// SHA-256 digest of the target document at preflight time.
+        content_sha256: String,
     },
 }
 
@@ -1405,6 +1434,40 @@ impl PlannedOp {
 /// The exact mutations an approval of one record will apply.
 struct PendingPlan {
     operations: Vec<PlannedOp>,
+}
+
+impl PendingPlan {
+    /// Flattened consolidated deletions in operation order: source skill to
+    /// destination skill. Nested batches are already flattened by preflight.
+    fn consolidated_deletions(&self) -> BTreeMap<String, String> {
+        let mut consolidated = BTreeMap::new();
+        for operation in &self.operations {
+            if let PlannedOp::Delete {
+                name,
+                absorbed_into: Some(destination),
+                ..
+            } = operation
+            {
+                consolidated.insert(name.clone(), destination.clone());
+            }
+        }
+        consolidated
+    }
+}
+
+/// Warning shown to an approver when post-commit forwarding could not update
+/// scheduled job references.
+fn forward_warning(consolidated: &BTreeMap<String, String>) -> String {
+    match consolidated.iter().next() {
+        Some((name, destination)) if consolidated.len() == 1 => format!(
+            "Check scheduled jobs: could not update skill references from '{name}' to '{destination}'."
+        ),
+        Some((name, destination)) => format!(
+            "Check scheduled jobs: could not update skill references from '{name}' to '{destination}' and {} more.",
+            consolidated.len().saturating_sub(1)
+        ),
+        None => "Check scheduled jobs: could not update skill references.".to_owned(),
+    }
 }
 
 /// Apply a preflighted plan. A multi-operation record applies under snapshot
@@ -1458,12 +1521,18 @@ fn apply_planned(manager: &SkillManager, operation: &PlannedOp) -> Result<(), He
             file_path,
             ..
         } => remove_supporting_file_std(manager.skills_root(), directory, file_path),
-        PlannedOp::Delete { name, .. } => {
-            if manager.remove(name)? {
+        PlannedOp::Delete {
+            name,
+            directory,
+            content_sha256,
+            ..
+        } => {
+            if manager.remove_preflighted(directory, name, content_sha256)? {
                 Ok(())
             } else {
                 Err(HermesError::from(SkillError::NotFound(format!(
-                    "skill '{name}' not found"
+                    "skill '{name}' planned for deletion is no longer present at {}",
+                    directory.display()
                 ))))
             }
         }
@@ -2724,7 +2793,9 @@ mod tests {
             },
             PlannedOp::Delete {
                 name: "rollback-stop".to_owned(),
+                absorbed_into: None,
                 directory: directory.clone(),
+                content_sha256: String::new(),
             },
         ];
 

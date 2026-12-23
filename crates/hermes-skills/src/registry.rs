@@ -27,7 +27,7 @@ use time::OffsetDateTime;
 use walkdir::WalkDir;
 
 use crate::error::SkillError;
-use crate::frontmatter::{self, ParsedSkill, SkillFrontmatter};
+use crate::frontmatter::{self, ParsedSkill, SkillFrontmatter, SkillOfferGates};
 
 /// Canonical filename of a skill document inside its skill directory.
 pub(crate) const SKILL_FILE: &str = "SKILL.md";
@@ -386,7 +386,7 @@ impl SkillManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn cached_record_from_file(
+    pub(crate) fn cached_record_from_file(
         &self,
         source: SkillSource,
         path: &Path,
@@ -719,6 +719,37 @@ impl SkillManager {
         Ok(records)
     }
 
+    /// Resolve one skill without parsing every other document's frontmatter
+    /// when a directory name already identifies it.
+    ///
+    /// Directory spellings (`<leaf>` and `<category>/<leaf>`) are matched
+    /// first, honouring the same root precedence and lexical path tie-break as
+    /// full discovery. Only when no directory matches does discovery run to
+    /// resolve a display name. This keeps repeated management lookups cheap
+    /// while still seeing edits, renames, and profile switches immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] when a candidate directory cannot be walked.
+    pub fn find(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
+        if let Some(record) = self.find_directory_skill(name)? {
+            return Ok(Some(record));
+        }
+        Ok(self
+            .discover()?
+            .into_iter()
+            .find(|record| record.name == name))
+    }
+
+    /// Compatibility spelling for callers that name the upstream lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] when lookup cannot be completed.
+    pub fn find_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
+        self.find(name)
+    }
+
     /// Fetch a skill by name unless a possibly-`null` disabled list excludes it.
     ///
     /// # Errors
@@ -730,11 +761,12 @@ impl SkillManager {
         disabled: Option<&[String]>,
     ) -> HermesResult<Option<(SkillRecord, String)>> {
         let leaf = name.rsplit('/').next().unwrap_or(name);
-        let Some(record) = self
-            .discover()?
-            .into_iter()
-            .find(|record| record.name == leaf || record.name == name)
-        else {
+        let record = match self.find(name)? {
+            Some(record) => Some(record),
+            None if leaf != name => self.find(leaf)?,
+            None => None,
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
         if crate::catalog::name_is_disabled(disabled, &record.name, record.category.as_deref()) {
@@ -743,16 +775,122 @@ impl SkillManager {
         self.load_skill_from_record(&record.name, &record).map(Some)
     }
 
-    /// Fetch a skill by exact name, returning its metadata and full body.
+    /// Fetch a skill by exact name or directory spelling, returning its
+    /// metadata and full body.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] if the read is refused or fails.
     pub fn get(&self, name: &str) -> HermesResult<Option<(SkillRecord, String)>> {
-        let Some(record) = self.discover()?.into_iter().find(|r| r.name == name) else {
+        let Some(record) = self.find(name)? else {
             return Ok(None);
         };
-        self.load_skill_from_record(name, &record).map(Some)
+        self.load_skill_from_record(&record.name, &record).map(Some)
+    }
+
+    /// Directory-first lookup: walk entries without reading any frontmatter
+    /// until a directory spelling matches.
+    fn find_directory_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
+        let qualified = match name.split_once('/') {
+            Some((category, leaf)) if !category.is_empty() && !leaf.is_empty() => {
+                Some((category, leaf))
+            }
+            _ => None,
+        };
+        let mut best: Option<SkillRecord> = None;
+        for (source, root) in &self.roots {
+            let effective = effective_root(root);
+            if !effective.is_dir() {
+                continue;
+            }
+            let policy = PathPolicy::new(&effective)?;
+            let walk = WalkDir::new(&effective)
+                .follow_links(false)
+                .max_depth(MAX_SKILL_DISCOVERY_DEPTH + 1)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|entry| {
+                    entry.depth() == 0
+                        || !entry.file_type().is_dir()
+                        || !entry
+                            .file_name()
+                            .as_encoded_bytes()
+                            .starts_with(STAGING_DIR_PREFIX.as_bytes())
+                });
+            let mut walked = 0_usize;
+            let mut candidates = 0_usize;
+            for entry in walk {
+                walked = walked.saturating_add(1);
+                if walked > MAX_DISCOVERED_SKILLS.saturating_mul(16) {
+                    tracing::warn!(
+                        root = %effective.display(),
+                        "directory-first skill lookup reached its walk budget"
+                    );
+                    break;
+                }
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if !entry.file_type().is_file() || entry.file_name() != OsStr::new(SKILL_FILE) {
+                    continue;
+                }
+                let Some(directory) = entry.path().parent() else {
+                    continue;
+                };
+                let matched = match qualified {
+                    Some((category, leaf)) => {
+                        directory
+                            .file_name()
+                            .is_some_and(|value| value == OsStr::new(leaf))
+                            && directory
+                                .parent()
+                                .and_then(Path::file_name)
+                                .is_some_and(|value| value == OsStr::new(category))
+                    }
+                    None => directory
+                        .file_name()
+                        .is_some_and(|value| value == OsStr::new(name)),
+                };
+                if !matched {
+                    continue;
+                }
+                candidates = candidates.saturating_add(1);
+                if candidates > MAX_DISCOVERED_SKILLS {
+                    break;
+                }
+                let file = match policy.open_read(entry.path()) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        tracing::debug!(
+                            path = %entry.path().display(),
+                            error = %error,
+                            "refusing unconfined directory-first skill read"
+                        );
+                        continue;
+                    }
+                };
+                let record = match self.cached_record_from_file(*source, entry.path(), &file) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        tracing::debug!(
+                            path = %entry.path().display(),
+                            error = %error,
+                            "skipping malformed directory-first skill candidate"
+                        );
+                        continue;
+                    }
+                };
+                let replace = best.as_ref().is_none_or(|current| {
+                    record.source.precedence() > current.source.precedence()
+                        || (record.source.precedence() == current.source.precedence()
+                            && record.path < current.path)
+                });
+                if replace {
+                    best = Some(record);
+                }
+            }
+        }
+        Ok(best)
     }
 
     fn load_skill_from_record(
@@ -971,7 +1109,7 @@ impl SkillManager {
     /// Returns a [`HermesError`] on refusal or filesystem failure.
     pub fn remove(&self, name: &str) -> HermesResult<bool> {
         let _write_guard = self.write_lock();
-        let Some(record) = self.discover()?.into_iter().find(|r| r.name == name) else {
+        let Some(record) = self.find(name)? else {
             return Ok(false);
         };
         if record.source != SkillSource::UserHome {
@@ -987,6 +1125,73 @@ impl SkillManager {
         )?;
         self.remove_skill_dir(&record)?;
         tracing::info!(skill = %name, "removed user skill");
+        Ok(true)
+    }
+
+    /// Remove exactly the user skill a pending approval preflighted.
+    ///
+    /// The directory, declared display name, and content digest recorded
+    /// during preflight must still describe the same document at `directory`.
+    /// A vanished directory or `SKILL.md` reports `false` (nothing removed),
+    /// while a renamed or edited document is refused with a validation error.
+    /// A deletion therefore never drifts to whichever skill currently answers
+    /// the original reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] when the planned target changed, is read-only,
+    /// or cannot be removed.
+    pub fn remove_preflighted(
+        &self,
+        directory: &Path,
+        expected_name: &str,
+        expected_sha256: &str,
+    ) -> HermesResult<bool> {
+        let _write_guard = self.write_lock();
+        let home_root = effective_root(&self.home_skills_dir);
+        let Ok(relative) = directory.strip_prefix(&home_root) else {
+            return Err(HermesError::Security(format!(
+                "refusing to remove preflighted directory outside the user skills root: {}",
+                directory.display()
+            )));
+        };
+        if relative.as_os_str().is_empty() {
+            return Err(HermesError::Security(
+                "refusing to remove the user skills root itself".to_owned(),
+            ));
+        }
+        let policy = PathPolicy::new(&home_root)?;
+        let skill_md = directory.join(SKILL_FILE);
+        let file = match policy.open_read(&skill_md) {
+            Ok(file) => file,
+            Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        // Read and parse the document fresh: a cached record could describe
+        // bytes this removal is not about to delete.
+        let raw_bytes = read_bounded_file(&file, &skill_md, FILE_CACHE_MAX_DOCUMENT_BYTES)?;
+        let raw = std::str::from_utf8(&raw_bytes)
+            .map_err(|_| SkillError::Validation(format!("{SKILL_FILE} is not valid UTF-8")))?;
+        frontmatter::validate_ingested_document(raw)?;
+        let parsed = frontmatter::parse_skill_markdown(raw)?;
+        frontmatter::validate(&parsed.frontmatter)?;
+        frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
+        let record = record_from_parsed(SkillSource::UserHome, skill_md, &parsed);
+        if record.name != expected_name || record.content_sha256 != expected_sha256 {
+            return Err(HermesError::from(SkillError::Validation(format!(
+                "planned deletion target '{expected_name}' at '{}' changed before approval; refusing to remove it",
+                directory.display()
+            ))));
+        }
+        crate::catalog::refuse(
+            &self.home_skills_dir,
+            std::slice::from_ref(&record.path),
+            Some(record.name.as_str()),
+        )?;
+        self.remove_skill_dir(&record)?;
+        tracing::info!(skill = %record.name, "removed preflighted user skill");
         Ok(true)
     }
 
@@ -1261,7 +1466,7 @@ impl SkillManager {
 
     /// Resolve a skill name to an existing, writable user skill record.
     fn require_user_skill(&self, name: &str) -> HermesResult<SkillRecord> {
-        let Some(record) = self.discover()?.into_iter().find(|r| r.name == name) else {
+        let Some(record) = self.find(name)? else {
             return Err(HermesError::from(SkillError::NotFound(format!(
                 "skill '{name}' not found"
             ))));
@@ -1455,22 +1660,37 @@ impl SkillManager {
         })
     }
 
+    /// Offer-time gates declared by a discovered skill's document, together
+    /// with the SHA-256 digest of the exact bytes the gates were extracted
+    /// from.
+    ///
+    /// The gates are an offer-time concern outside the validated skill
+    /// schema, so they are extracted leniently. The digest lets callers notice
+    /// when the file changed since discovery and serve the gates without
+    /// trusting them as a memo for the stale key.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HermesError`] when the confined read fails.
+    pub fn skill_offer_gates(
+        &self,
+        record: &SkillRecord,
+    ) -> HermesResult<(SkillOfferGates, String)> {
+        let (raw, _) = self.read_raw_with_signature(record)?;
+        let digest = hermes_security::Redactor::sha256_hex(raw.as_bytes());
+        Ok((frontmatter::parse_offer_gates(&raw), digest))
+    }
+
     /// Environment-gate tags declared by a discovered skill's document,
     /// together with the SHA-256 digest of the exact bytes the tags were
     /// extracted from.
-    ///
-    /// The tags are an offer-time concern outside the validated skill schema,
-    /// so they are extracted leniently; a malformed block yields no tags. The
-    /// digest lets callers notice when the file changed since discovery and
-    /// serve the tags without trusting them as a memo for the stale key.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] when the confined read fails.
     pub fn skill_environments(&self, record: &SkillRecord) -> HermesResult<(Vec<String>, String)> {
-        let (raw, _) = self.read_raw_with_signature(record)?;
-        let digest = hermes_security::Redactor::sha256_hex(raw.as_bytes());
-        Ok((frontmatter::parse_environments(&raw), digest))
+        self.skill_offer_gates(record)
+            .map(|(gates, digest)| (gates.environments, digest))
     }
 }
 

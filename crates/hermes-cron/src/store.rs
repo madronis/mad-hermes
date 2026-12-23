@@ -4,6 +4,8 @@
 //! [`CronJobRecord`] values through the state store, while callers can apply the
 //! same toolset, pause, and finished-state rules without reimplementing them.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,6 +42,12 @@ pub struct CronJobRecord {
     pub last_run_at: Option<String>,
     /// Terminal completion timestamp, when known.
     pub finished_at: Option<String>,
+    /// Legacy single-skill reference, kept aligned with [`Self::skills`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    /// Unique, order-preserving skill references used by the job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     /// Per-job toolset allowlist. `None` is unrestricted; `Some([])` is zero toolsets.
     #[serde(default)]
     pub enabled_toolsets: Option<Vec<String>>,
@@ -62,6 +70,8 @@ impl Default for CronJobRecord {
             next_run_at: None,
             last_run_at: None,
             finished_at: None,
+            skill: None,
+            skills: Vec::new(),
             enabled_toolsets: None,
             enabled_toolsets_defaulted: false,
         }
@@ -82,6 +92,52 @@ impl CronJobRecord {
     pub fn with_schedule(mut self, schedule: impl Into<String>) -> Self {
         self.schedule = schedule.into();
         self
+    }
+
+    /// Set and normalize the ordered skill reference list.
+    pub fn with_skills<I, S>(mut self, skills: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let values = skills.into_iter().map(Into::into).collect::<Vec<_>>();
+        self.set_skill_refs(None, Some(&values));
+        self
+    }
+
+    /// Set the legacy single-skill reference and align the canonical list.
+    pub fn with_skill(mut self, skill: impl Into<String>) -> Self {
+        let skill = skill.into();
+        self.set_skill_refs(Some(skill.as_str()), None);
+        self
+    }
+
+    /// Replace skill references and realign the legacy `skill` field.
+    ///
+    /// The canonical list wins when supplied. A missing list falls back to
+    /// the legacy field, and duplicate or blank names are dropped while order
+    /// is preserved.
+    pub fn set_skill_refs(&mut self, skill: Option<&str>, skills: Option<&[String]>) {
+        let normalized = normalize_skill_refs(skill, skills);
+        self.skill = normalized.first().cloned();
+        self.skills = normalized;
+    }
+
+    /// Skill references read as a unique ordered list, accepting a legacy
+    /// single-skill record.
+    #[must_use]
+    pub fn normalized_skill_refs(&self) -> Vec<String> {
+        if self.skills.is_empty() {
+            normalize_skill_refs(self.skill.as_deref(), None)
+        } else {
+            normalize_skill_refs(self.skill.as_deref(), Some(&self.skills))
+        }
+    }
+
+    /// Alias for [`Self::normalized_skill_refs`].
+    #[must_use]
+    pub fn skill_refs(&self) -> Vec<String> {
+        self.normalized_skill_refs()
     }
 
     /// Set and normalize the explicit per-job toolset allowlist.
@@ -154,6 +210,175 @@ pub type JobRecord = CronJobRecord;
 
 /// Backwards-compatible alias used by scheduler-facing callers.
 pub type CronJob = CronJobRecord;
+
+/// Normalize legacy and multi-skill fields into a unique ordered list.
+///
+/// A supplied list wins over the legacy single field. Blank and duplicate
+/// names are dropped, but source order is preserved.
+#[must_use]
+pub fn normalize_skill_refs(skill: Option<&str>, skills: Option<&[String]>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    let items: Vec<&str> = match skills {
+        Some(skills) => skills.iter().map(String::as_str).collect(),
+        None => skill.into_iter().collect(),
+    };
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty()
+            && !normalized
+                .iter()
+                .any(|name: &String| name.as_str() == trimmed)
+        {
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    normalized
+}
+
+/// One job whose skill references changed during a curator rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRefRewrite {
+    /// Stable job identifier.
+    pub job_id: String,
+    /// Human-readable job name, falling back to the id.
+    pub job_name: String,
+    /// References before the rewrite.
+    pub before: Vec<String>,
+    /// References after the rewrite.
+    pub after: Vec<String>,
+    /// Consolidated source-to-destination mappings applied to this job.
+    pub mapped: BTreeMap<String, String>,
+    /// Pruned references removed from this job.
+    pub dropped: Vec<String>,
+}
+
+/// Summary of one curator skill-reference rewrite pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRefRewriteReport {
+    /// Per-job changes in source order.
+    pub rewrites: Vec<SkillRefRewrite>,
+    /// Number of jobs changed.
+    pub jobs_updated: usize,
+    /// Number of jobs scanned.
+    pub jobs_scanned: usize,
+}
+
+impl SkillRefRewriteReport {
+    /// Whether the pass changed no job.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rewrites.is_empty()
+    }
+}
+
+fn plan_skill_ref_rewrites(
+    jobs: &[CronJobRecord],
+    consolidated: &BTreeMap<String, String>,
+    pruned: &[String],
+) -> (Vec<CronJobRecord>, SkillRefRewriteReport) {
+    let pruned = pruned
+        .iter()
+        .filter(|name| !consolidated.contains_key(name.as_str()))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut rewritten = Vec::with_capacity(jobs.len());
+    let mut rewrites = Vec::new();
+    for job in jobs {
+        let before = job.normalized_skill_refs();
+        if before.is_empty() || (consolidated.is_empty() && pruned.is_empty()) {
+            rewritten.push(job.clone());
+            continue;
+        }
+        let mut mapped = BTreeMap::new();
+        let mut dropped = Vec::new();
+        let mut after: Vec<String> = Vec::new();
+        for name in &before {
+            if let Some(destination) = consolidated.get(name) {
+                mapped.insert(name.clone(), destination.clone());
+                if !destination.is_empty() && !after.contains(destination) {
+                    after.push(destination.clone());
+                }
+            } else if pruned.contains(name) {
+                dropped.push(name.clone());
+            } else if !after.contains(name) {
+                after.push(name.clone());
+            }
+        }
+        if mapped.is_empty() && dropped.is_empty() {
+            rewritten.push(job.clone());
+            continue;
+        }
+        let mut updated = job.clone();
+        updated.skill = after.first().cloned();
+        updated.skills.clone_from(&after);
+        rewrites.push(SkillRefRewrite {
+            job_id: job.id.clone(),
+            job_name: if job.name.is_empty() {
+                job.id.clone()
+            } else {
+                job.name.clone()
+            },
+            before,
+            after,
+            mapped,
+            dropped,
+        });
+        rewritten.push(updated);
+    }
+    let report = SkillRefRewriteReport {
+        jobs_updated: rewrites.len(),
+        rewrites,
+        jobs_scanned: jobs.len(),
+    };
+    (rewritten, report)
+}
+
+/// Rewrite skill references in memory after a curator consolidation pass.
+///
+/// Consolidated names map to their umbrella target without duplication,
+/// pruned names are dropped, ordering is preserved, and the legacy `skill`
+/// field is realigned. A name listed in both sets wins as consolidated.
+#[must_use]
+pub fn rewrite_skill_refs(
+    jobs: &mut [CronJobRecord],
+    consolidated: &BTreeMap<String, String>,
+    pruned: &[String],
+) -> SkillRefRewriteReport {
+    let (rewritten, report) = plan_skill_ref_rewrites(jobs, consolidated, pruned);
+    for (job, updated) in jobs.iter_mut().zip(rewritten) {
+        *job = updated;
+    }
+    report
+}
+
+/// Rewrite skill references and persist the result through `persist`.
+///
+/// The in-memory jobs change only after persistence succeeds. This lets an
+/// approver warn that scheduled references were not saved without replaying a
+/// committed deletion.
+///
+/// # Errors
+///
+/// Returns the persistence error unchanged; no job is modified then.
+pub fn rewrite_skill_refs_with<F>(
+    jobs: &mut [CronJobRecord],
+    consolidated: &BTreeMap<String, String>,
+    pruned: &[String],
+    persist: F,
+) -> Result<SkillRefRewriteReport, String>
+where
+    F: FnOnce(&[CronJobRecord]) -> Result<(), String>,
+{
+    let (rewritten, report) = plan_skill_ref_rewrites(jobs, consolidated, pruned);
+    if report.is_empty() {
+        return Ok(report);
+    }
+    persist(&rewritten)?;
+    for (job, updated) in jobs.iter_mut().zip(rewritten) {
+        *job = updated;
+    }
+    Ok(report)
+}
 
 /// Normalize a toolset allowlist while preserving the distinction between
 /// absent (`None`) and explicitly empty (`Some([])`).
@@ -291,6 +516,33 @@ impl CronStore {
         include_finished: bool,
     ) -> Vec<CronJobRecord> {
         list_jobs_filtered(&self.jobs, include_paused, include_finished)
+    }
+
+    /// Rewrite every stored job's skill references in memory.
+    pub fn rewrite_skill_refs(
+        &mut self,
+        consolidated: &BTreeMap<String, String>,
+        pruned: &[String],
+    ) -> SkillRefRewriteReport {
+        rewrite_skill_refs(&mut self.jobs, consolidated, pruned)
+    }
+
+    /// Rewrite every stored job's skill references and persist them through
+    /// `persist` before changing the in-memory store.
+    ///
+    /// # Errors
+    ///
+    /// Returns the persistence error unchanged; the store is unchanged then.
+    pub fn rewrite_skill_refs_with<F>(
+        &mut self,
+        consolidated: &BTreeMap<String, String>,
+        pruned: &[String],
+        persist: F,
+    ) -> Result<SkillRefRewriteReport, String>
+    where
+        F: FnOnce(&[CronJobRecord]) -> Result<(), String>,
+    {
+        rewrite_skill_refs_with(&mut self.jobs, consolidated, pruned, persist)
     }
 }
 

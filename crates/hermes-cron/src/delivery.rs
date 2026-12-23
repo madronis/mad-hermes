@@ -91,6 +91,17 @@ const RETRY_BACKOFF_BASE_SECS: u64 = 30;
 /// Upper bound in seconds for the retry backoff delay.
 const RETRY_BACKOFF_CAP_SECS: u64 = 3_600;
 
+/// Declared presentation of one outbound delivery.
+///
+/// A producer's scheduled report is a notice, not a person's message. The
+/// typed declaration keeps that distinction out of ad-hoc boolean flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryPresentation {
+    /// A background report painted as a notice rather than a direct message.
+    Notice,
+}
+
 /// One durable outbound delivery queued for a cron run or reconnect report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryItem {
@@ -122,6 +133,9 @@ pub struct DeliveryItem {
     pub is_reconnect_report: bool,
     /// Sanitized error text from the most recent failed attempt.
     pub last_error: Option<String>,
+    /// Declared presentation of this item, when it is a scheduled report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<DeliveryPresentation>,
 }
 
 impl DeliveryItem {
@@ -154,7 +168,15 @@ impl DeliveryItem {
             created_at_epoch_secs,
             is_reconnect_report: false,
             last_error: None,
+            presentation: None,
         }
+    }
+
+    /// Declare how this delivery should be presented.
+    #[must_use]
+    pub fn with_presentation(mut self, presentation: DeliveryPresentation) -> Self {
+        self.presentation = Some(presentation);
+        self
     }
 }
 
