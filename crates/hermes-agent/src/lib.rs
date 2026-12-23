@@ -3417,13 +3417,20 @@ mod tests {
             .run_turn(&session.id, "run", watch::channel(false).1)
             .await
             .unwrap();
-        let mut contents = String::new();
-        for entry in fs::read_dir(harness.home.trajectories_dir()).unwrap() {
-            let path = entry.unwrap().path();
-            contents.push_str(&fs::read_to_string(path).unwrap());
-        }
+        let path = TrajectoryWriter::new(harness.home.trajectories_dir()).path_for(&session.id);
+        assert!(path.is_file());
+        let contents = fs::read_to_string(&path).unwrap();
         assert!(!contents.contains(secret));
         assert!(contents.contains("[REDACTED]"));
+        let secret_bytes = secret.as_bytes();
+        for entry in fs::read_dir(harness.home.trajectories_dir()).unwrap() {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            assert!(
+                !bytes
+                    .windows(secret_bytes.len())
+                    .any(|window| window == secret_bytes)
+            );
+        }
     }
 
     #[tokio::test]
@@ -3446,13 +3453,9 @@ mod tests {
             .run_turn(&session.id, "run", watch::channel(false).1)
             .await
             .unwrap();
-        let path = fs::read_dir(harness.home.trajectories_dir())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let path = TrajectoryWriter::new(harness.home.trajectories_dir()).path_for(&session.id);
+        assert!(path.is_file());
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["session_id"], session.id.as_str());
         assert_eq!(value["turn"].as_u64(), Some(1));
         assert!(value["messages"].as_array().is_some());
