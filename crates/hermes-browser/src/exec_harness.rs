@@ -1839,7 +1839,7 @@ fn spawn_under_window(
 
 #[async_trait]
 impl ScriptRunner for TokioScriptRunner {
-    async fn run(&self, mut invocation: ScriptInvocation) -> HermesResult<ScriptOutput> {
+    async fn run(&self, invocation: ScriptInvocation) -> HermesResult<ScriptOutput> {
         if !cfg!(target_os = "linux") {
             return Err(HermesError::Security(
                 "process-group-contained approved execution is supported only on Linux".to_owned(),
@@ -1851,6 +1851,8 @@ impl ScriptRunner for TokioScriptRunner {
             ));
         }
         validate_invocation(&invocation)?;
+        #[cfg(target_os = "linux")]
+        let mut invocation = invocation;
         #[cfg(target_os = "linux")]
         let spawn_window = prepare_approved_spawn(&mut invocation)?;
         // Spawn from the pinned descriptor's live path on Unix, never from the

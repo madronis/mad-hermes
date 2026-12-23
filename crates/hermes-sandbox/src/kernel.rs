@@ -6232,8 +6232,14 @@ wait"#;
             open_root_parent_below_anchor(&anchor_link, Path::new("sub/root")).unwrap();
         let actual_parent = fstat(&parent_fd).unwrap();
         let expected_parent = std::fs::symlink_metadata(&real_parent).unwrap();
-        assert_eq!(actual_parent.st_dev, expected_parent.dev());
-        assert_eq!(actual_parent.st_ino, expected_parent.ino());
+        assert_eq!(
+            i128::from(actual_parent.st_dev),
+            i128::from(expected_parent.dev())
+        );
+        assert_eq!(
+            i128::from(actual_parent.st_ino),
+            i128::from(expected_parent.ino())
+        );
         assert_eq!(name.as_os_str(), OsStr::new("root"));
 
         let tail_link = real_anchor.join("tail-link");
@@ -6257,8 +6263,14 @@ wait"#;
         let (parent_fd, name) = open_absolute_root_parent(&root).unwrap();
         let actual_parent = fstat(&parent_fd).unwrap();
         let expected_parent = std::fs::symlink_metadata(&parent).unwrap();
-        assert_eq!(actual_parent.st_dev, expected_parent.dev());
-        assert_eq!(actual_parent.st_ino, expected_parent.ino());
+        assert_eq!(
+            i128::from(actual_parent.st_dev),
+            i128::from(expected_parent.dev())
+        );
+        assert_eq!(
+            i128::from(actual_parent.st_ino),
+            i128::from(expected_parent.ino())
+        );
         assert_eq!(name.as_os_str(), OsStr::new("root"));
 
         let repaired = open_unreadable_dir_without_proc(
