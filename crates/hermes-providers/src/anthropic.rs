@@ -10,8 +10,10 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::catalog::ModelCatalog;
+use crate::claude_code_auth::CLAUDE_CODE_OAUTH_BETA;
 use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
@@ -78,7 +80,72 @@ pub struct AnthropicProvider {
     retry: RetryConfig,
     cache_ttl: CacheTtl,
     credential_reload: Option<Arc<dyn CredentialReload>>,
+    /// Whether every credential this provider serves is an OAuth grant.
+    oauth_bearer: bool,
+    /// The credential a live 401 reload produced, kept for later turns.
+    serving_rotation: ServingRotation,
     http_response_observer: Option<LlmHttpResponseObserver>,
+}
+
+/// The credential a live 401 reload rotated to, shared across turns and clones.
+///
+/// A reloaded credential used to live only in the call that hit the 401, so the
+/// next turn selected the rejected credential again and hit a second 401. This
+/// slot persists the rotation for the lifetime of the provider. Its `Debug`
+/// output comes from this type and never renders the token.
+#[derive(Clone, Default)]
+struct ServingRotation {
+    current: Arc<std::sync::Mutex<Option<Zeroizing<String>>>>,
+}
+
+impl std::fmt::Debug for ServingRotation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServingRotation")
+            .field(
+                "current",
+                &self.current.lock().is_ok_and(|current| current.is_some()),
+            )
+            .finish()
+    }
+}
+
+impl ServingRotation {
+    /// Records the credential a reload produced for later turns.
+    fn remember(&self, credential: &str) {
+        if let Ok(mut current) = self.current.lock() {
+            *current = Some(Zeroizing::new(credential.to_owned()));
+        }
+    }
+
+    /// The stored credential, unless this call already rejected it.
+    fn take_usable(&self, excluded_keys: &[&str]) -> Option<Zeroizing<String>> {
+        let current = self.current.lock().ok()?;
+        current
+            .as_ref()
+            .filter(|key| !excluded_keys.contains(&key.as_str()))
+            .map(|key| Zeroizing::new(key.as_str().to_owned()))
+    }
+}
+
+/// Whether `credential` is an Anthropic OAuth access token rather than an API key.
+///
+/// Mirrors the upstream classifier: OAuth/setup tokens (`sk-ant-oat*`, JWTs,
+/// `cc-`) authenticate as `Authorization: Bearer` and must never be sent as
+/// `x-api-key`; the Console API-key families (`sk-ant-api*`, `sk-ant-usr*`,
+/// `sk-ant-svc*`, `sk-ant-admin*`) keep `x-api-key`.
+fn is_anthropic_oauth_token(credential: &str) -> bool {
+    if credential.is_empty()
+        || credential.starts_with("sk-ant-api")
+        || credential.starts_with("sk-ant-usr")
+        || credential.starts_with("sk-ant-svc")
+        || credential.starts_with("sk-ant-admin")
+    {
+        return false;
+    }
+    credential.starts_with("sk-ant-")
+        || credential.starts_with("eyJ")
+        || credential.starts_with("cc-")
 }
 
 /// HTTP failure plus the response metadata needed by the per-turn CDN retry.
@@ -146,6 +213,8 @@ impl AnthropicProvider {
             retry,
             cache_ttl: CacheTtl::Default,
             credential_reload: None,
+            oauth_bearer: false,
+            serving_rotation: ServingRotation::default(),
             http_response_observer: None,
         })
     }
@@ -160,6 +229,22 @@ impl AnthropicProvider {
     pub fn with_cache_ttl(mut self, cache_ttl: CacheTtl) -> Self {
         self.cache_ttl = cache_ttl;
         self
+    }
+
+    /// Declare that this provider's credentials are Anthropic OAuth grants.
+    ///
+    /// An adopted Claude Code login is an OAuth access token: it must travel as
+    /// `Authorization: Bearer` with the Claude Code identity beta, never as
+    /// `x-api-key`.
+    #[must_use]
+    pub fn with_oauth_bearer(mut self, oauth_bearer: bool) -> Self {
+        self.oauth_bearer = oauth_bearer;
+        self
+    }
+
+    /// Whether `credential` is presented as an OAuth bearer.
+    fn presents_oauth(&self, credential: &str) -> bool {
+        self.oauth_bearer || is_anthropic_oauth_token(credential)
     }
 
     /// Enable live credential lookup without permitting route changes.
@@ -259,7 +344,19 @@ impl AnthropicProvider {
             .header("anthropic-version", "2023-06-01")
             .json(body);
         if let Some(credential) = active_credential {
-            request = request.header("x-api-key", credential);
+            // An OAuth grant authenticates as a bearer and additionally needs
+            // the Claude Code identity beta; only a Console API key goes out as
+            // `x-api-key`.
+            request = if self.presents_oauth(credential) {
+                request
+                    .header(
+                        reqwest::header::AUTHORIZATION,
+                        format!("Bearer {credential}"),
+                    )
+                    .header("anthropic-beta", CLAUDE_CODE_OAUTH_BETA)
+            } else {
+                request.header("x-api-key", credential)
+            };
         }
         let request_started = Instant::now();
         timing.mark_dispatched_at(request_started);
@@ -388,6 +485,9 @@ impl AnthropicProvider {
         else {
             return Ok(None);
         };
+        // Persist the rotation into the serving pool: later turns must select
+        // the fresh credential instead of the rejected one and hit a second 401.
+        self.serving_rotation.remember(fresh.as_str());
         tracing::info!(
             provider = "anthropic",
             "retrying HTTP 401 immediately with a rotated credential"
@@ -406,6 +506,7 @@ impl AnthropicProvider {
         let mut credential = rotated_credential
             .take()
             .filter(|key| !excluded_keys.contains(&key.as_str()))
+            .or_else(|| self.serving_rotation.take_usable(excluded_keys))
             .or_else(|| {
                 self.pool
                     .next_key_for_endpoint_excluding(&self.endpoint, excluded_keys)
@@ -2252,13 +2353,27 @@ mod tests {
         keys: Arc<Mutex<Vec<String>>>,
     }
 
-    async fn pool_handler(State(mock): State<MockPool>, headers: HeaderMap) -> impl IntoResponse {
-        mock.requests.fetch_add(1, Ordering::SeqCst);
-        let key = headers
+    /// The credential a request presented, from either native header.
+    fn credential_from_headers(headers: &HeaderMap) -> String {
+        if let Some(key) = headers
             .get("x-api-key")
             .and_then(|value| value.to_str().ok())
+        {
+            return key.to_owned();
+        }
+        headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
             .unwrap_or_default()
-            .to_owned();
+            .to_owned()
+    }
+
+    async fn pool_handler(State(mock): State<MockPool>, headers: HeaderMap) -> impl IntoResponse {
+        mock.requests.fetch_add(1, Ordering::SeqCst);
+        // The credential rides either native header: a Console API key in
+        // `x-api-key`, an OAuth grant as `Authorization: Bearer`.
+        let key = credential_from_headers(&headers);
         mock.keys.lock().unwrap().push(key.clone());
         let status = mock
             .replies
@@ -4226,5 +4341,246 @@ mod tests {
                 "credential leaked in {value}"
             );
         }
+    }
+
+    // ---- credential presentation and serving-pool rotation ----------------
+
+    /// The authentication headers one request presented.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct PresentedAuth {
+        api_key: Option<String>,
+        authorization: Option<String>,
+        beta: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct AuthCapture {
+        replies: Arc<Mutex<VecDeque<StatusCode>>>,
+        seen: Arc<Mutex<Vec<PresentedAuth>>>,
+    }
+
+    async fn auth_handler(
+        State(capture): State<AuthCapture>,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        capture.seen.lock().unwrap().push(PresentedAuth {
+            api_key: header("x-api-key"),
+            authorization: header("authorization"),
+            beta: header("anthropic-beta"),
+        });
+        let status = capture
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = if status == StatusCode::OK {
+            MESSAGE_BODY.to_owned()
+        } else {
+            "rejected".to_owned()
+        };
+        (status, [("content-type", "application/json")], body)
+    }
+
+    async fn auth_mock(replies: Vec<StatusCode>) -> (AuthCapture, String) {
+        let capture = AuthCapture {
+            replies: Arc::new(Mutex::new(replies.into())),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/v1/messages", post(auth_handler))
+            .with_state(capture.clone());
+        (capture, spawn_server(app).await)
+    }
+
+    /// F3: an OAuth grant authenticates as a bearer, an API key as `x-api-key`.
+    #[tokio::test]
+    async fn oauth_credentials_use_authorization_bearer_and_api_keys_use_x_api_key() {
+        let oauth = concat!("sk", "-ant-oat01-", "OAuthBearerTokenValue123");
+        let console_key = concat!("sk", "-ant-api03-", "ConsoleApiKeyValue123");
+        for (credential, oauth_grant) in [(oauth, true), (console_key, false), ("plain-key", false)]
+        {
+            let (capture, base_url) = auth_mock(vec![StatusCode::OK]).await;
+            let provider = pool_provider(&base_url, &[credential]);
+            let response = chat(&provider).await.unwrap();
+            assert_eq!(response.message.content, "ok");
+            let seen = capture.seen.lock().unwrap();
+            let presented = seen.first().expect("one request");
+            if oauth_grant {
+                assert_eq!(
+                    presented.authorization.as_deref(),
+                    Some(format!("Bearer {credential}").as_str()),
+                    "credential {credential} must ride as a bearer"
+                );
+                assert!(
+                    presented.api_key.is_none(),
+                    "credential {credential} must not ride as x-api-key"
+                );
+                let beta = presented.beta.as_deref().unwrap_or_default();
+                assert!(beta.contains("oauth-2025-04-20"), "{beta}");
+                assert!(beta.contains("claude-code-20250219"), "{beta}");
+            } else {
+                assert_eq!(presented.api_key.as_deref(), Some(credential));
+                assert!(presented.authorization.is_none());
+                assert!(presented.beta.is_none());
+            }
+        }
+    }
+
+    /// F3: an adopted login declared OAuth rides as a bearer even when its
+    /// token shape alone would not classify it.
+    #[tokio::test]
+    async fn declared_oauth_provider_presents_every_credential_as_bearer() {
+        let (capture, base_url) = auth_mock(vec![StatusCode::OK]).await;
+        let provider =
+            pool_provider(&base_url, &["opaque-claude-code-token"]).with_oauth_bearer(true);
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        let seen = capture.seen.lock().unwrap();
+        let presented = seen.first().expect("one request");
+        assert_eq!(
+            presented.authorization.as_deref(),
+            Some("Bearer opaque-claude-code-token")
+        );
+        assert!(presented.api_key.is_none());
+    }
+
+    /// F12: a credential produced by a live 401 reload serves later turns.
+    #[tokio::test]
+    async fn rotated_credential_is_reused_by_the_next_turn() {
+        let (capture, base_url) = auth_mock(vec![
+            StatusCode::UNAUTHORIZED,
+            StatusCode::OK,
+            StatusCode::OK,
+        ])
+        .await;
+        let provider = pool_provider(&base_url, &["key-1"]).with_credential_reload(Arc::new(
+            StaticCredentialReload {
+                key: "rotated-key-2",
+            },
+        ));
+
+        let first = chat(&provider).await.unwrap();
+        assert_eq!(first.message.content, "ok");
+        // The second turn must not select the rejected credential again.
+        let second = chat(&provider).await.unwrap();
+        assert_eq!(second.message.content, "ok");
+
+        let seen = capture.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[0].api_key.as_deref(), Some("key-1"));
+        assert_eq!(seen[1].api_key.as_deref(), Some("rotated-key-2"));
+        assert_eq!(seen[2].api_key.as_deref(), Some("rotated-key-2"));
+        assert_eq!(
+            provider
+                .serving_rotation
+                .take_usable(&[])
+                .as_ref()
+                .map(|key| key.as_str()),
+            Some("rotated-key-2")
+        );
+    }
+
+    /// F9: the structured Claude Code refresh refusal produced by
+    /// `ClaudeCodeCredentialReload` must survive `reload_rotated_credential`
+    /// and the production HTTP 401 retry path instead of collapsing into the
+    /// generic 401 the server returned.
+    #[tokio::test]
+    async fn claude_code_refresh_refusal_reaches_the_caller_through_the_401_path() {
+        use crate::claude_code_auth::{
+            AnthropicOAuthError, AnthropicTokenEndpointResponse, ClaudeCodeAuth,
+            ClaudeCodeCommitError, ClaudeCodeCredentialReload, ClaudeCodeCredentialStore,
+            ClaudeCodeOwner, ClaudeCodeRefreshOps, ClaudeCodeRotatedGrant, ClaudeOauthRecord,
+            KeychainItem, KeychainUnreadable,
+        };
+
+        /// A Keychain item that holds the borrowed grant but is too large for a
+        /// `security -i` update, the production refusal this test propagates.
+        struct OversizedKeychainStore {
+            payload: Value,
+        }
+
+        impl ClaudeCodeCredentialStore for OversizedKeychainStore {
+            fn find_keychain_item(&self) -> Result<Option<KeychainItem>, KeychainUnreadable> {
+                Ok(KeychainItem::new("example", self.payload.clone()))
+            }
+
+            fn file_record(&self) -> Option<ClaudeOauthRecord> {
+                None
+            }
+
+            fn is_rotation_consumed_uncommitted(&self, _secret: &str) -> bool {
+                false
+            }
+        }
+
+        /// The guard must refuse before either the POST or the commit.
+        struct NeverPostOps;
+
+        impl ClaudeCodeRefreshOps for NeverPostOps {
+            fn post_refresh(
+                &self,
+                _refresh_token: &str,
+            ) -> Result<AnthropicTokenEndpointResponse, AnthropicOAuthError> {
+                Err(AnthropicOAuthError::new(
+                    0,
+                    "unexpected_post",
+                    "the Keychain guard must refuse before the POST",
+                ))
+            }
+
+            fn commit_rotation(
+                &self,
+                _grant: &ClaudeCodeRotatedGrant,
+                _expected_refresh_token: &str,
+                _expected_owner: Option<&ClaudeCodeOwner>,
+            ) -> Result<(), ClaudeCodeCommitError> {
+                Err(ClaudeCodeCommitError::new(
+                    "a refused refresh must never commit",
+                ))
+            }
+        }
+
+        const NOW_MS: i64 = 1_700_000_000_000;
+        let payload = json!({
+            "claudeAiOauth": {
+                "accessToken": "A0",
+                "refreshToken": "R0",
+                "expiresAt": 1,
+                "accountUuid": "acct-A"
+            },
+            "mcpOAuth": {"example": {"padding": "x".repeat(4096)}}
+        });
+        let (server, base_url) = mock_pool(vec![StatusCode::UNAUTHORIZED]).await;
+        let store = Arc::new(OversizedKeychainStore { payload });
+        let ops = Arc::new(NeverPostOps);
+        let auth = Arc::new(ClaudeCodeAuth::with_clock(
+            Arc::clone(&store),
+            Arc::clone(&ops),
+            || NOW_MS,
+        ));
+        let provider = pool_provider(&base_url, &["key-1"])
+            .with_credential_reload(Arc::new(ClaudeCodeCredentialReload::new(auth)));
+
+        let error = provider
+            .complete(&request(false), None)
+            .await
+            .expect_err("the Keychain refusal must reach the caller");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(crate::claude_code_auth::CLAUDE_CODE_REFRESH_BLOCKED_CODE),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Renew your login in Claude Code"),
+            "{rendered}"
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
     }
 }

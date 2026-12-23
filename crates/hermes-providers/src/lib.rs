@@ -17,6 +17,7 @@ use url::{Host, Url};
 pub mod anthropic;
 pub mod auth_health;
 pub mod catalog;
+pub mod claude_code_auth;
 pub mod credential_reload;
 pub mod diagnostics;
 pub mod failure;
@@ -43,6 +44,25 @@ pub use auth_health::{
 pub use catalog::{
     ModelCatalog, ModelInfo, OPENAI_COMPATIBLE_PRESETS, ProviderPreset, find_provider_preset,
     list_provider_presets,
+};
+pub use claude_code_auth::{
+    ANTHROPIC_OFFICIAL_HOST, AnthropicOAuthError, AnthropicRefreshPostError,
+    AnthropicTokenEndpointResponse, CLAUDE_CODE_ADOPT_ENV, CLAUDE_CODE_KEYCHAIN_SERVICE,
+    CLAUDE_CODE_OAUTH_BETA, CLAUDE_CODE_OAUTH_CLIENT_ID, CLAUDE_CODE_REFRESH_BLOCKED_CODE,
+    CLAUDE_CODE_REFRESH_SKEW_MS, CLAUDE_CODE_RENEWAL_MESSAGE, CLAUDE_CODE_TOKEN_ENDPOINT,
+    CLAUDE_CODE_TOKEN_EXPIRY_BUFFER_MS, CLAUDE_CODE_TOKEN_USER_AGENT, ClaudeCodeAdoptionPolicy,
+    ClaudeCodeAuth, ClaudeCodeCommitError, ClaudeCodeCredentialPool, ClaudeCodeCredentialReload,
+    ClaudeCodeCredentialStore, ClaudeCodeKeychainRefusal, ClaudeCodeOwner, ClaudeCodePoolContext,
+    ClaudeCodePoolEntry, ClaudeCodeRefreshOps, ClaudeCodeRefreshOutcome, ClaudeCodeRefusalVerdict,
+    ClaudeCodeResolutionFailure, ClaudeCodeRotatedGrant, ClaudeCodeRowStatus, ClaudeCodeSource,
+    ClaudeCodeTokenResolution, ClaudeOauthRecord, KEYCHAIN_ROTATION_HEADROOM, KeychainItem,
+    KeychainUnreadable, SECURITY_I_LINE_LIMIT, SystemClaudeCodeRefreshOps, SystemClaudeCodeStore,
+    adopt_system_claude_code_login, check_claude_code_keychain_refresh, claude_code_auth_failure,
+    claude_code_keychain_blocks_refresh, claude_code_refusal_verdict, claude_oauth_record,
+    claude_owner, declared_adopt_external_logins, is_official_anthropic_origin,
+    is_terminal_anthropic_refresh_error, post_anthropic_refresh, read_claude_code_credentials,
+    refresh_claude_code_token, renewed_claude_code_login, resolve_claude_code_token,
+    stored_expires_at_ms, usable_claude_code_login,
 };
 pub use credential_reload::{CredentialReload, FileCredentialReload, SecretStoreCredentialReload};
 pub use failure::{

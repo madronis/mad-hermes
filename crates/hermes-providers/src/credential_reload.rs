@@ -178,6 +178,35 @@ pub(crate) async fn sleep_or_cancel(
     }
 }
 
+/// Marker prefix a reload source uses to report a terminal, structured refusal.
+///
+/// A reload source usually fails soft: a transient read miss keeps the original
+/// authentication failure. Some failures are not transient, though - a borrowed
+/// Claude Code login that cannot be renewed needs operator action, and hiding
+/// its code behind a generic HTTP 401 strands the operator. The prefix carries
+/// that verdict through the existing [`CredentialReload`] channel without
+/// changing the trait.
+pub(crate) const CREDENTIAL_RELOAD_REFUSAL_MARKER: &str = "credential_reload_refusal: ";
+
+/// Builds the terminal refusal error a reload source returns when retrying
+/// cannot help and the caller must see the structured reason.
+pub(crate) fn credential_reload_refusal(code: &str, message: &str) -> HermesError {
+    HermesError::Provider(format!(
+        "{CREDENTIAL_RELOAD_REFUSAL_MARKER}{code}: {message}"
+    ))
+}
+
+/// Extracts the structured refusal from a terminal reload error.
+///
+/// Returns `None` for ordinary provider errors, which keep the historical
+/// fail-soft behavior.
+pub(crate) fn terminal_credential_reload_refusal(error: &HermesError) -> Option<&str> {
+    match error {
+        HermesError::Provider(message) => message.strip_prefix(CREDENTIAL_RELOAD_REFUSAL_MARKER),
+        _ => None,
+    }
+}
+
 pub(crate) async fn reload_rotated_credential(
     reload: Option<&Arc<dyn CredentialReload>>,
     rejected: Option<&Zeroizing<String>>,
@@ -201,11 +230,26 @@ pub(crate) async fn reload_rotated_credential(
     } else {
         reload.reload().await
     };
-    let Ok(fresh) = reload_result else {
-        tracing::warn!(
-            "live credential reload failed after HTTP 401; preserving the authentication failure"
-        );
-        return Ok(None);
+    let fresh = match reload_result {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            // A terminal, structured refusal is not a transient miss:
+            // propagate it so the caller sees the real code and the operator
+            // action instead of a generic 401. Ordinary reload failures stay
+            // fail-soft.
+            if let Some(refusal) = terminal_credential_reload_refusal(&error) {
+                tracing::warn!(
+                    "live credential reload refused after HTTP 401; surfacing the structured \
+                     refusal"
+                );
+                return Err(ProviderError::Auth(refusal.to_owned()));
+            }
+            tracing::warn!(
+                "live credential reload failed after HTTP 401; preserving the authentication \
+                 failure"
+            );
+            return Ok(None);
+        }
     };
     ensure_not_cancelled(cancel)?;
     Ok(fresh.and_then(|value| {
@@ -253,6 +297,75 @@ mod tests {
             .unwrap();
 
         assert_eq!(fresh.as_str(), "rotated-test-credential");
+    }
+
+    /// Returns the structured refusal the production Claude Code reload emits.
+    #[derive(Debug)]
+    struct RefusingReload;
+
+    #[async_trait]
+    impl CredentialReload for RefusingReload {
+        async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
+            Err(credential_reload_refusal(
+                crate::claude_code_auth::CLAUDE_CODE_REFRESH_BLOCKED_CODE,
+                crate::claude_code_auth::CLAUDE_CODE_RENEWAL_MESSAGE,
+            ))
+        }
+    }
+
+    /// Returns an ordinary transient reload failure.
+    #[derive(Debug)]
+    struct BrokenReload;
+
+    #[async_trait]
+    impl CredentialReload for BrokenReload {
+        async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
+            Err(HermesError::Provider(
+                "the credential file is temporarily unreadable".to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_reload_refusal_propagates_while_transient_misses_stay_soft() {
+        let rejected = Zeroizing::new("rejected-test-credential".to_owned());
+
+        let refusing: Arc<dyn CredentialReload> = Arc::new(RefusingReload);
+        let error = reload_rotated_credential(Some(&refusing), Some(&rejected), None)
+            .await
+            .expect_err("a terminal refusal must not be swallowed");
+        match error {
+            ProviderError::Auth(message) => {
+                assert!(message.contains("claude_code_refresh_blocked"), "{message}");
+                assert!(
+                    message.contains("Renew your login in Claude Code"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected an auth refusal, got {other:?}"),
+        }
+
+        let broken: Arc<dyn CredentialReload> = Arc::new(BrokenReload);
+        let fresh = reload_rotated_credential(Some(&broken), Some(&rejected), None)
+            .await
+            .expect("a transient reload miss stays fail-soft");
+        assert!(fresh.is_none());
+    }
+
+    #[tokio::test]
+    async fn marked_refusal_is_detected_only_for_the_marker_channel() {
+        let refusal = credential_reload_refusal("some_code", "some operator action");
+        assert_eq!(
+            terminal_credential_reload_refusal(&refusal),
+            Some("some_code: some operator action")
+        );
+        assert!(
+            terminal_credential_reload_refusal(&HermesError::Provider("plain".to_owned()))
+                .is_none()
+        );
+        assert!(
+            terminal_credential_reload_refusal(&HermesError::Validation("x".to_owned())).is_none()
+        );
     }
 
     #[tokio::test]

@@ -14,9 +14,13 @@ use zeroize::Zeroizing;
 
 use crate::anthropic::AnthropicProvider;
 use crate::catalog::{ModelCatalog, ProviderPreset, find_provider_preset};
+use crate::claude_code_auth::{adopt_system_claude_code_login, is_official_anthropic_origin};
+use crate::credential_reload::CredentialReload;
 use crate::failure::ProviderFailureClass;
 use crate::openai::OpenAiCompatibleProvider;
-use crate::pool::{CredentialPool, RetryConfig, is_retryable_status};
+use crate::pool::{
+    CredentialAuthType, CredentialPool, PooledCredential, RetryConfig, is_retryable_status,
+};
 use crate::responses::OpenAiResponsesProvider;
 use crate::types::{
     ChatRequest, ChatResponse, ChunkSender, LlmProvider, ProviderCompletion, StreamChunk,
@@ -969,18 +973,19 @@ fn build_provider(
         "anthropic" => {
             let base_url = configured_base_url(base_url, default_base_url("anthropic"));
             let credential_name = api_key_env.unwrap_or("ANTHROPIC_API_KEY");
-            let mut transport = AnthropicProvider::new(
-                &base_url,
-                allow_private,
-                credential_pool(secrets, credential_name),
-                retry,
-            )?;
-            if let Some(reload) =
-                resolve_file_credential_reload("anthropic", credential_name, secrets, |env_key| {
-                    std::env::var_os(env_key)
-                })?
-            {
-                transport = transport.with_credential_reload(Arc::new(reload));
+            let (credential_pool, reload) =
+                anthropic_credential_sources(secrets, credential_name, &base_url)?;
+            // An adopted Claude Code login is an OAuth grant: it must travel as
+            // `Authorization: Bearer`, never as `x-api-key`.
+            let oauth_bearer = credential_pool
+                .entries()
+                .iter()
+                .any(|entry| entry.is_oauth());
+            let mut transport =
+                AnthropicProvider::new(&base_url, allow_private, credential_pool, retry)?
+                    .with_oauth_bearer(oauth_bearer);
+            if let Some(reload) = reload {
+                transport = transport.with_credential_reload(reload);
             }
             Ok(Arc::new(transport))
         }
@@ -1216,6 +1221,65 @@ where
         return Ok(Some(reload));
     }
     Ok(None)
+}
+
+/// Resolves the Anthropic credential pool and its live reload source.
+///
+/// A configured `ANTHROPIC_API_KEY` (including `<KEY>_FILE`) keeps exactly the
+/// existing behavior. Only when the default credential is absent from an
+/// environment-fallback scope, the resolved `base_url` is the official
+/// Anthropic origin, and the store's adoption policy allows borrowing does the
+/// router adopt an existing Claude Code login and attach its 401 reload source.
+///
+/// The origin gate is the load-bearing one: a borrowed Claude Code login is an
+/// Anthropic subscription credential, so presenting it to a proxy, a gateway,
+/// or any other custom endpoint would disclose it to a third party.
+fn anthropic_credential_sources(
+    secrets: &SecretScope,
+    credential_name: &str,
+    base_url: &str,
+) -> HermesResult<(CredentialPool, Option<Arc<dyn CredentialReload>>)> {
+    anthropic_credential_sources_with(
+        secrets,
+        credential_name,
+        base_url,
+        adopt_system_claude_code_login,
+    )
+}
+
+/// Resolves the Anthropic credential sources with an injectable adoption step.
+///
+/// Split out so a regression test can prove that a custom `base_url` never
+/// reaches the adoption step without depending on the host's real Claude Code
+/// stores.
+fn anthropic_credential_sources_with<F>(
+    secrets: &SecretScope,
+    credential_name: &str,
+    base_url: &str,
+    adopt: F,
+) -> HermesResult<(CredentialPool, Option<Arc<dyn CredentialReload>>)>
+where
+    F: FnOnce(&str) -> Option<(Zeroizing<String>, Arc<dyn CredentialReload>)>,
+{
+    let mut pool = credential_pool(secrets, credential_name);
+    let file_reload =
+        resolve_file_credential_reload("anthropic", credential_name, secrets, |env_key| {
+            std::env::var_os(env_key)
+        })?;
+    let mut reload = file_reload.map(|reload| Arc::new(reload) as Arc<dyn CredentialReload>);
+    if pool.is_empty()
+        && reload.is_none()
+        && credential_name == "ANTHROPIC_API_KEY"
+        && secrets.allows_process_env_fallback()
+        && is_official_anthropic_origin(base_url)
+        && let Some((token, claude_reload)) = adopt(base_url)
+    {
+        pool = CredentialPool::from_credentials(vec![
+            PooledCredential::new(token).with_auth_type(CredentialAuthType::OAuth),
+        ]);
+        reload = Some(claude_reload);
+    }
+    Ok((pool, reload))
 }
 
 /// Return the canonical provider identifier for a configured provider name.
@@ -3993,5 +4057,111 @@ mod tests {
             0,
             "hardened provider client must not follow redirects"
         );
+    }
+
+    #[test]
+    fn anthropic_credential_sources_preserve_api_key_and_isolated_scopes() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("ANTHROPIC_API_KEY", "anthropic-test-key")
+            .unwrap();
+        let (pool, reload) = anthropic_credential_sources(
+            &secrets,
+            "ANTHROPIC_API_KEY",
+            "https://api.anthropic.com/v1",
+        )
+        .unwrap();
+        assert!(!pool.is_empty());
+        assert!(reload.is_none());
+
+        let (pool, reload) = anthropic_credential_sources(
+            &SecretScope::in_memory(),
+            "ANTHROPIC_API_KEY",
+            "https://api.anthropic.com/v1",
+        )
+        .unwrap();
+        assert!(pool.is_empty());
+        // An isolated scope never borrows the process-level Claude Code login.
+        assert!(reload.is_none());
+    }
+
+    /// An adoption step that always has a login to offer.
+    #[allow(clippy::unnecessary_wraps)]
+    fn adoptable_claude_login(
+        _base_url: &str,
+    ) -> Option<(Zeroizing<String>, Arc<dyn CredentialReload>)> {
+        Some((
+            Zeroizing::new("sk-ant-oat01-ambient-claude-code-login".to_owned()),
+            Arc::new(StaticReload),
+        ))
+    }
+
+    #[derive(Debug)]
+    struct StaticReload;
+
+    #[async_trait::async_trait]
+    impl CredentialReload for StaticReload {
+        async fn reload(&self) -> HermesResult<Option<Zeroizing<String>>> {
+            Ok(None)
+        }
+    }
+
+    /// F1: ambient Claude Code OAuth must never reach a custom Anthropic endpoint.
+    #[test]
+    fn custom_anthropic_base_url_never_adopts_the_claude_code_login() {
+        let directory = tempfile::tempdir().unwrap();
+        // Only a process-environment-fallback scope may borrow the login, so
+        // the gate is exercised through the same scope shape production uses.
+        let secrets = SecretScope::load(&directory.path().join("default.env"), true).unwrap();
+        assert!(secrets.allows_process_env_fallback());
+
+        for custom in [
+            "https://anthropic-proxy.example.invalid/v1",
+            "https://api.anthropic.com.evil.invalid/v1",
+            "http://api.anthropic.com/v1",
+            "https://api.anthropic.com:8443/v1",
+            "https://api.anthropic.com@evil.invalid/v1",
+            "http://127.0.0.1:8080/v1",
+            "not-a-url",
+        ] {
+            let mut adopted = false;
+            let (pool, reload) = anthropic_credential_sources_with(
+                &secrets,
+                "ANTHROPIC_API_KEY",
+                custom,
+                |base_url| {
+                    adopted = true;
+                    adoptable_claude_login(base_url)
+                },
+            )
+            .unwrap();
+            assert!(!adopted, "custom endpoint {custom} reached adoption");
+            assert!(pool.is_empty(), "custom endpoint {custom} received a login");
+            assert!(
+                reload.is_none(),
+                "custom endpoint {custom} attached a reload"
+            );
+        }
+
+        // The official origin still adopts, so the gate is not a blanket deny.
+        // A process-level ANTHROPIC_API_KEY would take the API-key path first,
+        // in which case there is nothing to assert here.
+        if std::env::var_os("ANTHROPIC_API_KEY").is_none() {
+            let mut adopted = false;
+            let (pool, reload) = anthropic_credential_sources_with(
+                &secrets,
+                "ANTHROPIC_API_KEY",
+                "https://api.anthropic.com/v1",
+                |base_url| {
+                    adopted = true;
+                    adoptable_claude_login(base_url)
+                },
+            )
+            .unwrap();
+            assert!(adopted, "the official origin must reach adoption");
+            assert!(!pool.is_empty());
+            assert!(reload.is_some());
+            assert!(pool.entries().iter().any(|entry| entry.is_oauth()));
+        }
     }
 }
