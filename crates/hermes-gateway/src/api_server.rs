@@ -35,7 +35,7 @@
 //! instead of silently aiming the run at another session.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ use uuid::Uuid;
 use crate::server::{
     RuntimeState, SteerHandoff, TurnApprovalContext, ensure_session_for_agent, error_response,
     has_json_content_type, hermes_error, http_turn_approval_context,
-    queue_ws_steering_for_generation, request_origin_allowed,
+    queue_ws_steering_for_generation, request_origin_allowed, run_blocking_storage,
     run_controlled_turn_prebooked_with_broker_and_context, sanitize_hermes_error_message,
     shutdown_requested, valid_session_id,
 };
@@ -64,6 +64,8 @@ const RUNS_BODY_LIMIT_BYTES: usize = 256 * 1024;
 const MAX_RUN_INPUT_BYTES: usize = 128 * 1024;
 /// Maximum output retained with one settled run.
 const MAX_STORED_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum failure text retained with one settled run.
+const MAX_STORED_ERROR_BYTES: usize = 64 * 1024;
 /// Maximum accepted length of a run or session identifier.
 const MAX_RUN_ID_BYTES: usize = 128;
 /// Maximum accepted length of an opaque run owner scope.
@@ -74,8 +76,14 @@ const MAX_TRACKED_RUNS: usize = 256;
 const MAX_PENDING_RUNS: usize = 64;
 /// Maximum pending (queued or running) runs tracked for one session.
 const MAX_PENDING_RUNS_PER_SESSION: usize = 16;
+/// Maximum sessions the run surface may auto-create over its lifetime.
+const MAX_TOTAL_AUTO_SESSIONS: usize = 10_000;
 /// Longest a queued run waits for the session to become idle before it fails.
 const RUN_START_TIMEOUT: Duration = Duration::from_secs(600);
+/// Longest an executing run may hold its turn permit and session turn.
+const RUN_EXECUTION_TIMEOUT: Duration = Duration::from_mins(30);
+/// [`RUN_EXECUTION_TIMEOUT`] in milliseconds for atomic storage.
+const RUN_EXECUTION_TIMEOUT_MILLIS: u64 = RUN_EXECUTION_TIMEOUT.as_secs() * 1_000;
 /// Fallback delay while a queued run waits for a turn or queue notification.
 const RUN_IDLE_POLL: Duration = Duration::from_millis(25);
 
@@ -397,13 +405,78 @@ struct RunRegistryInner {
 }
 
 /// Bounded in-memory run records shared by the HTTP surface and its tasks.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RunRegistry {
     inner: Mutex<RunRegistryInner>,
     turn_ready: tokio::sync::Notify,
+    /// Sessions auto-created through this registry over its lifetime.
+    auto_sessions: AtomicUsize,
+    /// Lifetime quota for [`Self::auto_sessions`].
+    max_auto_sessions: AtomicUsize,
+    /// Post-admission execution deadline in milliseconds.
+    execution_timeout_millis: AtomicU64,
+}
+
+impl Default for RunRegistry {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(RunRegistryInner::default()),
+            turn_ready: tokio::sync::Notify::new(),
+            auto_sessions: AtomicUsize::new(0),
+            max_auto_sessions: AtomicUsize::new(MAX_TOTAL_AUTO_SESSIONS),
+            execution_timeout_millis: AtomicU64::new(RUN_EXECUTION_TIMEOUT_MILLIS),
+        }
+    }
 }
 
 impl RunRegistry {
+    /// Reserve one lifetime slot for a session the run surface would create.
+    ///
+    /// The compare-and-set makes the quota check and the increment one
+    /// operation, so concurrent requests cannot overshoot the cap.
+    fn try_reserve_auto_session(&self) -> bool {
+        let limit = self.max_auto_sessions.load(Ordering::Acquire);
+        self.auto_sessions
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count.saturating_add(1))
+            })
+            .is_ok()
+    }
+
+    /// Return one reservation that did not create a durable session.
+    fn release_auto_session(&self) {
+        let _ = self
+            .auto_sessions
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_sub(1)
+            });
+    }
+
+    /// The deadline an admitted run may spend executing its turn.
+    fn execution_timeout(&self) -> Duration {
+        Duration::from_millis(self.execution_timeout_millis.load(Ordering::Acquire))
+    }
+
+    /// Number of lifetime auto-session reservations currently held.
+    #[cfg(test)]
+    pub(crate) fn auto_session_count(&self) -> usize {
+        self.auto_sessions.load(Ordering::Acquire)
+    }
+
+    /// Override the lifetime auto-session quota for a test.
+    #[cfg(test)]
+    pub(crate) fn set_auto_session_limit(&self, limit: usize) {
+        self.max_auto_sessions.store(limit, Ordering::Release);
+    }
+
+    /// Override the post-admission execution deadline for a test.
+    #[cfg(test)]
+    pub(crate) fn set_execution_timeout(&self, timeout: Duration) {
+        let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self.execution_timeout_millis
+            .store(millis, Ordering::Release);
+    }
+
     /// Admit a run record and return its withdrawal flag.
     ///
     /// Admission fails closed when the gateway or the target session already
@@ -598,7 +671,8 @@ impl RunRegistry {
         output: Option<String>,
         error: Option<String>,
     ) {
-        let output = output.map(cap_stored_output);
+        let output = output.map(|text| cap_stored_text(text, MAX_STORED_OUTPUT_BYTES));
+        let error = error.map(|text| cap_stored_text(text, MAX_STORED_ERROR_BYTES));
         let mut inner = self.lock();
         let Some(session_id) = inner
             .records
@@ -748,15 +822,15 @@ fn has_pending_run_from_inner(
     })
 }
 
-fn cap_stored_output(mut output: String) -> String {
-    if output.len() > MAX_STORED_OUTPUT_BYTES {
-        let mut boundary = MAX_STORED_OUTPUT_BYTES;
-        while !output.is_char_boundary(boundary) {
+fn cap_stored_text(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut boundary = max;
+        while !text.is_char_boundary(boundary) {
             boundary -= 1;
         }
-        output.truncate(boundary);
+        text.truncate(boundary);
     }
-    output
+    text
 }
 
 /// One run submission body.
@@ -842,6 +916,33 @@ fn validated_owner_scope(scope: &str) -> Result<Option<String>, String> {
     Ok(Some(scope.to_owned()))
 }
 
+/// Holds one lifetime auto-session reservation until the outcome is known.
+struct AutoSessionReservation {
+    registry: Arc<RunRegistry>,
+    active: bool,
+}
+
+impl AutoSessionReservation {
+    fn acquire(registry: &Arc<RunRegistry>) -> Option<Self> {
+        registry.try_reserve_auto_session().then(|| Self {
+            registry: Arc::clone(registry),
+            active: true,
+        })
+    }
+
+    fn confirm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for AutoSessionReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.registry.release_auto_session();
+        }
+    }
+}
+
 /// Settles an admitted run if its HTTP future is dropped before delivery.
 struct AdmittedRunGuard {
     state: Arc<RuntimeState>,
@@ -910,10 +1011,12 @@ async fn create_run(
         Ok(parts) => parts,
         Err(response) => return response,
     };
-    let session_id = match run_session_id(&headers, &request) {
-        Ok(session_id) => session_id,
+    let selection = match run_session_selection(&headers, &request) {
+        Ok(selection) => selection,
         Err(response) => return response,
     };
+    let generated_session = selection.generated;
+    let session_id = selection.id;
     // Admission is capped and reserved before anything heavy happens: an
     // over-cap request is answered with `429 too_many_runs` before it touches
     // session creation or blocking storage.
@@ -943,15 +1046,47 @@ async fn create_run(
         }
     };
     let mut admission_guard = AdmittedRunGuard::new(&state, &run_id);
+    let mut auto_session = if generated_session {
+        if let Some(reservation) = AutoSessionReservation::acquire(&state.runs) {
+            Some(reservation)
+        } else {
+            // Refuse before any session backend or storage is touched, and
+            // settle the admitted run so its pending slot frees at once.
+            state.runs.finish(
+                &run_id,
+                RunState::Failed,
+                None,
+                Some("auto-created session limit reached".to_owned()),
+            );
+            admission_guard.disarm();
+            return coded_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_sessions",
+                "the gateway has reached its auto-created session limit",
+            );
+        }
+    } else {
+        None
+    };
+    // A pre-existing row means this request did not create the session, so
+    // return the reservation instead of counting it against the lifetime quota.
+    if generated_session && session_exists(&state, &session_id).await {
+        auto_session = None;
+    }
     let model = state.agent.current_model();
     if let Err(error) = ensure_session_for_agent(&state, &session_id, "openai", &model).await {
-        // The reserved pending slot frees at once: the run never started.
+        // The reserved pending slot and unused session quota free at once:
+        // the run never started.
+        drop(auto_session);
         let message = sanitize_hermes_error_message(&error);
         state
             .runs
             .finish(&run_id, RunState::Failed, None, Some(message));
         admission_guard.disarm();
         return hermes_error(&error, state.secrets());
+    }
+    if let Some(reservation) = auto_session.as_mut() {
+        reservation.confirm();
     }
     // Session creation can yield for an arbitrary backend. Observe busy turns
     // and other pending runs only after it succeeds, excluding this reservation.
@@ -977,6 +1112,15 @@ async fn create_run(
         Ok(status) => accepted_run(&run_id, &session_id, status, policy.is_some()),
         Err(response) => response,
     }
+}
+
+/// Whether the session already has a durable row.
+async fn session_exists(state: &RuntimeState, session_id: &SessionId) -> bool {
+    let store = Arc::clone(&state.store);
+    let id = session_id.clone();
+    run_blocking_storage(&state.storage_permits, move || store.get_session(&id))
+        .await
+        .is_ok_and(|session| session.is_some())
 }
 
 /// Parse and validate the prompt text and owner scope of one run submission.
@@ -1302,7 +1446,8 @@ async fn execute_run(
             execution_guard.finish(RunState::Cancelled, None, None);
             return;
         }
-        let result = run_controlled_turn_prebooked_with_broker_and_context(
+        let timeout_session = session_id.clone();
+        let mut turn = Box::pin(run_controlled_turn_prebooked_with_broker_and_context(
             Arc::clone(&state.agent),
             Arc::clone(&state.controls),
             state.approval_broker.clone(),
@@ -1311,19 +1456,39 @@ async fn execute_run(
             None,
             prebooked,
             approval_context,
-        )
-        .await;
+        ));
+        let execution_timeout = state.runs.execution_timeout();
+        let result = tokio::select! {
+            result = turn.as_mut() => Some(result),
+            () = tokio::time::sleep(execution_timeout) => None,
+        };
+        if result.is_none() {
+            // Signal the exact turn before dropping its future: the cancelled
+            // provider/tool work then observes the same cancellation a caller
+            // stop would deliver, and the session turn and permit free at once.
+            state
+                .controls
+                .cancel_generation(&timeout_session, turn_generation);
+        }
+        drop(turn);
         drop(permit);
         match result {
-            Ok(output) => {
+            Some(Ok(output)) => {
                 execution_guard.finish(RunState::Completed, Some(output.content), None);
             }
-            Err(HermesError::Cancelled(_)) => {
+            Some(Err(HermesError::Cancelled(_))) => {
                 execution_guard.finish(RunState::Cancelled, None, None);
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 let error = sanitize_hermes_error_message(&error);
                 execution_guard.finish(RunState::Failed, None, Some(error));
+            }
+            None => {
+                execution_guard.finish(
+                    RunState::Failed,
+                    None,
+                    Some("run exceeded its execution deadline".to_owned()),
+                );
             }
         }
         return;
@@ -1430,7 +1595,23 @@ fn header_owner_scope(headers: &HeaderMap) -> Result<Option<String>, Response> {
     }
 }
 
+/// One resolved run target, noting whether the identifier was generated.
+struct SessionSelection {
+    id: SessionId,
+    generated: bool,
+}
+
+/// Extract the run's session identifier without generating a replacement.
+#[cfg(test)]
 fn run_session_id(headers: &HeaderMap, request: &RunRequest) -> Result<SessionId, Response> {
+    run_session_selection(headers, request).map(|selection| selection.id)
+}
+
+/// Resolve the run's target session and whether it needs auto-creation.
+fn run_session_selection(
+    headers: &HeaderMap,
+    request: &RunRequest,
+) -> Result<SessionSelection, Response> {
     if headers.get_all("x-hermes-session-id").iter().count() > 1 {
         return Err(coded_error(
             StatusCode::BAD_REQUEST,
@@ -1442,7 +1623,10 @@ fn run_session_id(headers: &HeaderMap, request: &RunRequest) -> Result<SessionId
         // A present header must be valid: silently falling back to another
         // session would aim the run somewhere the caller did not verify.
         return match header.to_str() {
-            Ok(value) if valid_session_id(value) => Ok(SessionId(value.to_owned())),
+            Ok(value) if valid_session_id(value) => Ok(SessionSelection {
+                id: SessionId(value.to_owned()),
+                generated: false,
+            }),
             Ok(_) | Err(_) => Err(coded_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_session_id",
@@ -1468,8 +1652,14 @@ fn run_session_id(headers: &HeaderMap, request: &RunRequest) -> Result<SessionId
         ));
     }
     match body {
-        Some(value) => Ok(SessionId(value.to_owned())),
-        None => Ok(SessionId::generate()),
+        Some(value) => Ok(SessionSelection {
+            id: SessionId(value.to_owned()),
+            generated: false,
+        }),
+        None => Ok(SessionSelection {
+            id: SessionId::generate(),
+            generated: true,
+        }),
     }
 }
 
@@ -1617,6 +1807,41 @@ mod tests {
             _cancel: watch::Receiver<bool>,
         ) -> hermes_core::HermesResult<TurnOutput> {
             panic!("intentional run agent panic");
+        }
+    }
+
+    struct StalledTurnAgent {
+        started: UnboundedSender<()>,
+        cancelled: UnboundedSender<()>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for StalledTurnAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            cancel: watch::Receiver<bool>,
+        ) -> hermes_core::HermesResult<TurnOutput> {
+            let _ = self.started.send(());
+            let cancelled = self.cancelled.clone();
+            let mut cancel = cancel;
+            tokio::spawn(async move {
+                loop {
+                    if *cancel.borrow() {
+                        let _ = cancelled.send(());
+                        return;
+                    }
+                    if cancel.changed().await.is_err() {
+                        if *cancel.borrow() {
+                            let _ = cancelled.send(());
+                        }
+                        return;
+                    }
+                }
+            });
+            std::future::pending::<hermes_core::HermesResult<TurnOutput>>().await
         }
     }
 
@@ -2244,6 +2469,31 @@ mod tests {
     }
 
     #[test]
+    fn stored_error_is_capped_on_a_utf8_boundary() {
+        let registry = RunRegistry::default();
+        registry
+            .register(run_record("run-error", "session-error"))
+            .unwrap();
+        let prefix = "x".repeat(MAX_STORED_ERROR_BYTES - 1);
+        registry.finish(
+            "run-error",
+            RunState::Failed,
+            None,
+            Some(format!("{prefix}é")),
+        );
+
+        let stored = registry
+            .lock()
+            .records
+            .get("run-error")
+            .and_then(|record| record.error.clone())
+            .unwrap();
+        assert!(stored.len() <= MAX_STORED_ERROR_BYTES);
+        assert!(stored.is_char_boundary(stored.len()));
+        assert_eq!(stored, prefix);
+    }
+
+    #[test]
     fn steering_is_lossless_only_for_plain_text_input() {
         for body in [
             json!({"input": "plain text"}),
@@ -2548,6 +2798,67 @@ mod tests {
                     .register(run_record(&format!("run-room-{index}"), session.as_str()))
                     .is_ok(),
                 "the failed task must not retain a pending slot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execution_deadline_cancels_stalled_turn_and_releases_slots() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancelled_tx, mut cancelled_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(StalledTurnAgent {
+                started: started_tx,
+                cancelled: cancelled_tx,
+            }),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"stalled-run-pairing").unwrap(),
+            )),
+            TestRouterOptions {
+                max_concurrent_turns_global: 1,
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        runtime
+            .runs
+            .set_execution_timeout(Duration::from_millis(50));
+        let session = SessionId("runs-execution-deadline".to_owned());
+        let cancel = runtime
+            .runs
+            .register(run_record("run-deadline", session.as_str()))
+            .unwrap();
+        let executing = tokio::spawn(execute_run(
+            Arc::clone(&runtime),
+            "run-deadline".to_owned(),
+            session.clone(),
+            "stall".to_owned(),
+            test_approval_context(),
+            cancel,
+        ));
+
+        receive(&mut started_rx).await;
+        let failed = wait_for_run_state(&runtime.runs, "run-deadline", RunState::Failed).await;
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("run exceeded its execution deadline")
+        );
+        executing.await.unwrap();
+        assert!(!runtime.controls.has_active_turn(&session));
+        assert!(!runtime.runs.lock().active.contains_key(session.as_str()));
+        assert_eq!(
+            runtime.turn_permits.available_permits(),
+            1,
+            "the execution deadline must release the global turn permit"
+        );
+        receive(&mut cancelled_rx).await;
+        for index in 0..MAX_PENDING_RUNS_PER_SESSION {
+            assert!(
+                runtime
+                    .runs
+                    .register(run_record(&format!("run-room-{index}"), session.as_str()))
+                    .is_ok(),
+                "the timed-out run must not retain a pending slot"
             );
         }
     }
@@ -3305,6 +3616,86 @@ mod tests {
             run_status(&runtime.runs, "run-capped-0"),
             Some(RunState::Queued),
             "a refused request must not disturb the pending runs it caps"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_created_sessions_are_capped_without_durable_rows() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(MockRunAgent),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"auto-session-quota-pairing").unwrap(),
+            )),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        runtime.runs.set_auto_session_limit(2);
+
+        for prompt in ["first auto session", "second auto session"] {
+            let (status, body) = post_run_direct(&runtime, json!({ "input": prompt })).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        }
+        let durable_before = runtime.store.list_sessions(100, 0).unwrap().len();
+        assert_eq!(durable_before, 2);
+        assert_eq!(runtime.runs.auto_session_count(), 2);
+
+        let (status, body) =
+            post_run_direct(&runtime, json!({ "input": "over the session quota" })).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "too_many_sessions");
+        assert_eq!(
+            runtime.runs.auto_session_count(),
+            2,
+            "a refused request must not consume or leak a reservation"
+        );
+        assert_eq!(
+            runtime.store.list_sessions(100, 0).unwrap().len(),
+            durable_before,
+            "a refused auto-created session must not reach storage"
+        );
+        let failed_session = {
+            let inner = runtime.runs.lock();
+            inner
+                .records
+                .values()
+                .find(|record| record.status == RunState::Failed)
+                .map(|record| record.session_id.clone())
+                .unwrap()
+        };
+        assert!(
+            runtime
+                .store
+                .get_session(&SessionId(failed_session))
+                .unwrap()
+                .is_none(),
+            "the refused generated session must not have a durable row"
+        );
+
+        // Explicit sessions do not consume the auto-created quota and keep
+        // working after that quota is exhausted.
+        let explicit = SessionId("explicit-session".to_owned());
+        let (status, body) = post_run_direct(
+            &runtime,
+            json!({ "input": "explicit session", "session_id": explicit.as_str() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(runtime.store.get_session(&explicit).unwrap().is_some());
+        assert_eq!(runtime.runs.auto_session_count(), 2);
+        let durable_after_explicit = runtime.store.list_sessions(100, 0).unwrap().len();
+        assert_eq!(durable_after_explicit, durable_before + 1);
+
+        let (status, body) = post_run_direct(
+            &runtime,
+            json!({ "input": "explicit session again", "session_id": explicit.as_str() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(runtime.runs.auto_session_count(), 2);
+        assert_eq!(
+            runtime.store.list_sessions(100, 0).unwrap().len(),
+            durable_after_explicit,
+            "an existing explicit session creates no additional row"
         );
     }
 
