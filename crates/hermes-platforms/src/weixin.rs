@@ -64,8 +64,10 @@ pub const WEIXIN_MAX_WEBHOOK_BYTES: usize = 64 * 1024;
 /// Maximum verified callback digests retained for replay defense.
 const MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
 
-/// How long a verified callback digest blocks replays (twice the skew window).
-const REPLAY_CACHE_TTL: Duration = Duration::from_secs(600);
+/// How long a verified callback digest blocks replays (both clock-skew
+/// windows plus one second, covering a timestamp accepted at either edge).
+const REPLAY_CACHE_TTL: Duration =
+    Duration::from_secs(WEIXIN_MAX_CLOCK_SKEW_SECS.unsigned_abs() * 2 + 1);
 
 /// Provider errcodes indicating an expired or invalid access token.
 const EXPIRED_TOKEN_ERRCODES: [i64; 3] = [40001, 40014, 42001];
@@ -827,7 +829,11 @@ struct ReplayCache {
 impl ReplayCache {
     /// Record a digest, evicting expired and oldest entries beyond capacity.
     fn record(&mut self, digest: [u8; 32]) {
-        let now = Instant::now();
+        self.record_at(digest, Instant::now());
+    }
+
+    /// Record a digest at an explicit instant.
+    fn record_at(&mut self, digest: [u8; 32], now: Instant) {
         self.seen
             .retain(|_, recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL);
         while self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
@@ -846,9 +852,14 @@ impl ReplayCache {
 
     /// Whether a digest was recorded and is still inside the TTL.
     fn contains(&self, digest: &[u8; 32]) -> bool {
-        self.seen.get(digest).is_some_and(|recorded| {
-            Instant::now().saturating_duration_since(*recorded) < REPLAY_CACHE_TTL
-        })
+        self.contains_at(digest, Instant::now())
+    }
+
+    /// Whether a digest is still inside the TTL at an explicit instant.
+    fn contains_at(&self, digest: &[u8; 32], now: Instant) -> bool {
+        self.seen
+            .get(digest)
+            .is_some_and(|recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL)
     }
 }
 
@@ -1901,6 +1912,28 @@ mod tests {
         let future_signature = signature_for(&adapter, &future, nonce);
         assert!(!adapter.verify_webhook_signature_at(&future, nonce, &future_signature, now));
         assert!(!adapter.verify_webhook_signature_at(&timestamp, nonce, &signature, now));
+    }
+
+    #[test]
+    fn replay_ttl_covers_the_two_window_boundary() {
+        let t0 = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = (t0.unix_timestamp() + WEIXIN_MAX_CLOCK_SKEW_SECS).to_string();
+        let replay_at = t0 + time::Duration::seconds(2 * WEIXIN_MAX_CLOCK_SKEW_SECS);
+        let stale_at = t0 + time::Duration::seconds(2 * WEIXIN_MAX_CLOCK_SKEW_SECS + 1);
+        assert!(timestamp_is_fresh(&timestamp, t0));
+        assert!(timestamp_is_fresh(&timestamp, replay_at));
+        assert!(!timestamp_is_fresh(&timestamp, stale_at));
+
+        let skew = u64::try_from(WEIXIN_MAX_CLOCK_SKEW_SECS).unwrap();
+        assert_eq!(REPLAY_CACHE_TTL, Duration::from_secs(skew * 2 + 1));
+        let digest = [9_u8; 32];
+        let recorded = Instant::now();
+        let mut cache = ReplayCache {
+            seen: HashMap::new(),
+        };
+        cache.record_at(digest, recorded);
+        assert!(cache.contains_at(&digest, recorded + Duration::from_secs(skew * 2)));
+        assert!(!cache.contains_at(&digest, recorded + Duration::from_secs(skew * 2 + 1)));
     }
 
     #[test]

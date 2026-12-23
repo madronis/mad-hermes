@@ -2160,7 +2160,7 @@ fn warn_delivery_ledger_load(error: &HermesError) {
     );
 }
 
-fn read_delivery_ledger_snapshot(path: &StdPath) -> HermesResult<Option<String>> {
+pub(crate) fn read_delivery_ledger_snapshot(path: &StdPath) -> HermesResult<Option<String>> {
     let Some((file, _metadata)) =
         hermes_core::open_regular_nofollow(path, "delivery ledger", false)?
     else {
@@ -2177,7 +2177,7 @@ fn read_delivery_ledger_snapshot(path: &StdPath) -> HermesResult<Option<String>>
     Ok(Some(snapshot))
 }
 
-fn write_delivery_ledger_atomic(path: &StdPath, bytes: &[u8]) -> HermesResult<()> {
+pub(crate) fn write_delivery_ledger_atomic(path: &StdPath, bytes: &[u8]) -> HermesResult<()> {
     let Some(parent) = path.parent() else {
         return Err(HermesError::Validation(
             "delivery ledger path has no parent directory".to_owned(),
@@ -13499,6 +13499,13 @@ pub async fn serve_with_native_loops(
     if native.is_empty() {
         return serve_with_session_mode(state, hermes_home, shutdown, false, a2a, None).await;
     }
+    let replay_home = hermes_home.clone().or_else(|| {
+        state
+            .agent
+            .hermes_home()
+            .map(|home| home.root().to_path_buf())
+    });
+    let native = native.with_default_replay_ledger_home(replay_home.as_deref());
     if *shutdown.borrow() {
         return Ok(());
     }

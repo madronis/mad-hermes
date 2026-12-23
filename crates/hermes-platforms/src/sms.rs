@@ -14,8 +14,10 @@
 //! - `X-Twilio-Signature` is verified as a Base64 HMAC-SHA1 digest over the
 //!   webhook URL followed by sorted form field names and values, using the
 //!   RFC 3174 helper below because the crate does not depend on a SHA-1 crate;
-//! - inbound form and JSON payloads are parsed without media fetches, and
-//!   accepted senders pass through a [`hermes_security::PairingGate`];
+//! - inbound form and JSON payloads are parsed without media fetches, every
+//!   accepted event must carry a valid `MessageSid`, and the SID is scoped by
+//!   sender into a replay identity exposed with the parsed message;
+//! - accepted senders pass through a [`hermes_security::PairingGate`];
 //! - outbound text is split at 1600 characters (at most 32 chunks) and each
 //!   chunk is POST as form-urlencoded `From`, `To`, and `Body` fields;
 //! - `twiml_message_response` produces a bounded, XML-escaped TwiML reply
@@ -432,6 +434,15 @@ pub fn twiml_message_response(text: &str) -> HermesResult<String> {
     ))
 }
 
+/// One authenticated inbound SMS message with its provider replay identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmsInbound {
+    /// Normalized inbound message.
+    pub message: InboundMessage,
+    /// Sender-scoped `MessageSid` claim key used to reject replayed callbacks.
+    pub event_id: String,
+}
+
 /// Twilio SMS adapter implementing [`PlatformAdapter`].
 #[derive(Clone)]
 pub struct SmsAdapter {
@@ -510,6 +521,27 @@ impl SmsAdapter {
         self.verify_webhook_signature(&params, signature)
     }
 
+    /// Verify and parse a form-encoded webhook body, retaining replay identity.
+    ///
+    /// Every accepted event must carry a valid Twilio `MessageSid`; the SID is
+    /// scoped by sender into [`SmsInbound::event_id`].
+    ///
+    /// # Errors
+    /// Returns a security refusal for a missing configured URL or invalid
+    /// signature, and a validation error for malformed form input.
+    pub fn parse_verified_webhook_form_with_event_id(
+        &self,
+        body: &[u8],
+        signature: &str,
+    ) -> HermesResult<Vec<SmsInbound>> {
+        if !self.verify_webhook_form(body, signature) {
+            return Err(HermesError::Security(
+                "SMS webhook signature verification failed".to_owned(),
+            ));
+        }
+        self.parse_inbound_form_with_event_id(body)
+    }
+
     /// Verify and parse a form-encoded webhook body.
     ///
     /// # Errors
@@ -520,24 +552,55 @@ impl SmsAdapter {
         body: &[u8],
         signature: &str,
     ) -> HermesResult<Vec<InboundMessage>> {
-        if !self.verify_webhook_form(body, signature) {
-            return Err(HermesError::Security(
-                "SMS webhook signature verification failed".to_owned(),
-            ));
-        }
-        self.parse_inbound_form(body)
+        Ok(self
+            .parse_verified_webhook_form_with_event_id(body, signature)?
+            .into_iter()
+            .map(|inbound| inbound.message)
+            .collect())
+    }
+
+    /// Parse a Twilio form-encoded inbound webhook body with replay identity.
+    ///
+    /// Attachment-bearing events are skipped rather than fetching media from a
+    /// sender-chosen URL. Events without a valid `MessageSid` and empty bodies
+    /// are ignored.
+    ///
+    /// # Errors
+    /// Returns a validation error for an oversized or malformed form body.
+    pub fn parse_inbound_form_with_event_id(&self, body: &[u8]) -> HermesResult<Vec<SmsInbound>> {
+        let params = parse_form_params(body)?;
+        Ok(self.parse_form_map(&params).into_iter().collect())
     }
 
     /// Parse a Twilio form-encoded inbound webhook body.
     ///
-    /// Attachment-bearing events are skipped rather than fetching media from a
-    /// sender-chosen URL. Malformed identifiers and empty bodies are ignored.
-    ///
     /// # Errors
     /// Returns a validation error for an oversized or malformed form body.
     pub fn parse_inbound_form(&self, body: &[u8]) -> HermesResult<Vec<InboundMessage>> {
-        let params = parse_form_params(body)?;
-        Ok(self.parse_form_map(&params).into_iter().collect())
+        Ok(self
+            .parse_inbound_form_with_event_id(body)?
+            .into_iter()
+            .map(|inbound| inbound.message)
+            .collect())
+    }
+
+    /// Parse a Twilio JSON inbound webhook payload with replay identity.
+    ///
+    /// Events without a valid `MessageSid` are ignored.
+    ///
+    /// # Errors
+    /// Returns a validation error only for a payload shape that cannot be
+    /// inspected safely; malformed individual fields are skipped.
+    pub fn parse_inbound_json_with_event_id(
+        &self,
+        payload: &Value,
+    ) -> HermesResult<Vec<SmsInbound>> {
+        if payload.as_array().is_some() || payload.get("messages").is_some() {
+            return Err(HermesError::Validation(
+                "SMS inbound JSON must be a single message object".to_owned(),
+            ));
+        }
+        Ok(self.parse_json_map(payload).into_iter().collect())
     }
 
     /// Parse a Twilio JSON inbound webhook payload.
@@ -546,12 +609,11 @@ impl SmsAdapter {
     /// Returns a validation error only for a payload shape that cannot be
     /// inspected safely; malformed individual fields are skipped.
     pub fn parse_inbound_json(&self, payload: &Value) -> HermesResult<Vec<InboundMessage>> {
-        if payload.as_array().is_some() || payload.get("messages").is_some() {
-            return Err(HermesError::Validation(
-                "SMS inbound JSON must be a single message object".to_owned(),
-            ));
-        }
-        Ok(self.parse_json_map(payload).into_iter().collect())
+        Ok(self
+            .parse_inbound_json_with_event_id(payload)?
+            .into_iter()
+            .map(|inbound| inbound.message)
+            .collect())
     }
 
     /// Alias for [`SmsAdapter::parse_inbound_form`].
@@ -752,19 +814,19 @@ impl SmsAdapter {
     }
 
     /// Parse the canonical inbound fields from a form map.
-    fn parse_form_map(&self, params: &BTreeMap<String, String>) -> Option<InboundMessage> {
+    fn parse_form_map(&self, params: &BTreeMap<String, String>) -> Option<SmsInbound> {
         if form_has_media(params) {
             return None;
         }
         let from = params.get("From")?;
         let body = params.get("Body")?;
         let to = params.get("To")?;
-        let message_sid = params.get("MessageSid");
-        self.build_inbound(from, to, body, message_sid.map(String::as_str))
+        let message_sid = params.get("MessageSid").map(String::as_str);
+        self.build_inbound(from, to, body, message_sid)
     }
 
     /// Parse the canonical inbound fields from a JSON object.
-    fn parse_json_map(&self, payload: &Value) -> Option<InboundMessage> {
+    fn parse_json_map(&self, payload: &Value) -> Option<SmsInbound> {
         if json_has_media(payload) {
             return None;
         }
@@ -775,31 +837,35 @@ impl SmsAdapter {
         self.build_inbound(from, to, body, message_sid)
     }
 
-    /// Validate and construct one inbound message.
+    /// Validate and construct one inbound message with its replay identity.
     fn build_inbound(
         &self,
         from: &str,
         to: &str,
         body: &str,
         message_sid: Option<&str>,
-    ) -> Option<InboundMessage> {
+    ) -> Option<SmsInbound> {
         let from = validate_e164(from).ok()?;
         let to = validate_e164(to).ok()?;
         if from == self.config.from_number.as_str() || to.is_empty() || body.trim().is_empty() {
             return None;
         }
-        if let Some(message_sid) = message_sid
-            && !validate_message_sid(message_sid)
-        {
+        let message_sid = message_sid?;
+        if !validate_message_sid(message_sid) {
             return None;
         }
-        Some(InboundMessage {
+        let event_id = crate::webhook::scoped_event_id(
+            from,
+            Some(&Value::String(message_sid.trim().to_owned())),
+        )?;
+        let message = InboundMessage {
             platform: SMS_PLATFORM.to_owned(),
             channel_id: from.to_owned(),
             sender_id: from.to_owned(),
             text: body.trim().to_owned(),
             timestamp: OffsetDateTime::now_utc(),
-        })
+        };
+        Some(SmsInbound { message, event_id })
     }
 }
 
@@ -1395,14 +1461,25 @@ mod tests {
         let body = form_body(&params);
         let signature = twilio_signature(test_secret("token").as_str(), url, &params);
         assert!(adapter.verify_webhook_form(&body, &signature));
+        let expected_event_id = crate::webhook::scoped_event_id(
+            "+15557654321",
+            Some(&Value::String(format!("SM{}", "b".repeat(32)))),
+        )
+        .unwrap();
+        let messages = adapter
+            .parse_verified_webhook_form_with_event_id(&body, &signature)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].event_id, expected_event_id);
+        assert_eq!(messages[0].message.platform, SMS_PLATFORM);
+        assert_eq!(messages[0].message.sender_id, "+15557654321");
+        assert_eq!(messages[0].message.channel_id, "+15557654321");
+        assert_eq!(messages[0].message.text, "hello from SMS");
         let messages = adapter
             .parse_verified_webhook_form(&body, &signature)
             .unwrap();
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].platform, SMS_PLATFORM);
         assert_eq!(messages[0].sender_id, "+15557654321");
-        assert_eq!(messages[0].channel_id, "+15557654321");
-        assert_eq!(messages[0].text, "hello from SMS");
         assert!(
             adapter
                 .parse_verified_webhook_form(&body, "invalid")
@@ -1427,6 +1504,7 @@ mod tests {
                     "From": "+15557654321",
                     "To": "+15551234567",
                     "Body": "json body",
+                    "MessageSid": format!("SM{}", "d".repeat(32)),
                     "NumMedia": 0
                 }))
                 .unwrap()
@@ -1438,6 +1516,47 @@ mod tests {
                 .parse_inbound_json(&serde_json::json!({ "messages": [] }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn message_sid_is_required_and_scoped_into_event_id() {
+        let adapter = default_adapter();
+        let from = "+15557654321";
+        let sid = format!("SM{}", "c".repeat(32));
+        let params = BTreeMap::from([
+            ("From".to_owned(), from.to_owned()),
+            ("To".to_owned(), "+15551234567".to_owned()),
+            ("Body".to_owned(), "replay identity".to_owned()),
+            ("MessageSid".to_owned(), sid.clone()),
+            ("NumMedia".to_owned(), "0".to_owned()),
+        ]);
+        let inbound = adapter.parse_form_map(&params).unwrap();
+        let expected_event_id =
+            crate::webhook::scoped_event_id(from, Some(&Value::String(sid.clone()))).unwrap();
+        assert_eq!(inbound.event_id, expected_event_id);
+        assert_eq!(inbound.message.sender_id, from);
+        assert_eq!(inbound.message.channel_id, from);
+
+        let mut padded = params.clone();
+        padded.insert("MessageSid".to_owned(), format!("  {sid}  "));
+        assert_eq!(
+            adapter.parse_form_map(&padded).unwrap().event_id,
+            expected_event_id
+        );
+
+        let mut missing = params.clone();
+        missing.remove("MessageSid");
+        assert!(adapter.parse_form_map(&missing).is_none());
+        assert!(
+            adapter
+                .parse_inbound_form(&form_body(&missing))
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut invalid = params.clone();
+        invalid.insert("MessageSid".to_owned(), "not-a-message-sid".to_owned());
+        assert!(adapter.parse_form_map(&invalid).is_none());
     }
 
     #[test]

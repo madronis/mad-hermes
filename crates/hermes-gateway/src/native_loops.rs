@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -40,11 +41,11 @@ use hermes_platforms::irc::{IrcNativeClient, validate_irc_target, validate_nick}
 use hermes_platforms::simplex::{
     SIMPLEX_MAX_MESSAGE_CHARS, SIMPLEX_MAX_RPC_FRAME_BYTES, build_simplex_jsonrpc_send,
 };
-use hermes_platforms::sms::SMS_SIGNATURE_HEADER;
+use hermes_platforms::sms::{SMS_SIGNATURE_HEADER, SmsInbound};
 use hermes_platforms::{
-    DingTalkAdapter, DingTalkConfig, EmailAdapter, EmailConfig, EmailInbound, FeishuAdapter,
-    FeishuConfig, InboundMessage, IrcConfig, IrcMessage, SimpleXAdapter, SimpleXConfig, SmsAdapter,
-    SmsConfig, WecomAdapter, WecomConfig,
+    DeliveryLedger, DingTalkAdapter, DingTalkConfig, EmailAdapter, EmailConfig, EmailInbound,
+    FeishuAdapter, FeishuConfig, InboundMessage, IrcConfig, IrcMessage, SimpleXAdapter,
+    SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter, WecomConfig,
 };
 use hermes_security::{PairingGate, Redactor};
 use serde_json::{Value, json};
@@ -89,10 +90,12 @@ const NATIVE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
 const NATIVE_TURN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const NATIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const NATIVE_LOOP_STOP_TIMEOUT: Duration = Duration::from_secs(6);
-// Twice the WeCom signature freshness window, so a tuple cannot be replayed
-// while its timestamp still verifies.
-const WECOM_REPLAY_TTL: Duration = Duration::from_secs(600);
+// Twice the WeCom signature freshness window plus one second, so a tuple
+// cannot be replayed while its timestamp still verifies, including the
+// inclusive 600-second boundary.
+const WECOM_REPLAY_TTL: Duration = Duration::from_secs(601);
 const WECOM_REPLAY_CAPACITY: usize = 4_096;
+const NATIVE_REPLAY_LEDGER_FILENAME: &str = "native-replay-ledger.json";
 
 const IRC_PLACEHOLDER_RELAY_URL: &str = "https://irc-relay.example.invalid";
 const SIMPLEX_PLACEHOLDER_BRIDGE_URL: &str = "https://simplex-bridge.example.invalid";
@@ -327,6 +330,8 @@ pub struct NativeInboundTurn {
     pub chat_type: &'static str,
     /// Message text.
     pub text: String,
+    /// Provider event identifier used to reject replayed callbacks.
+    pub event_id: Option<String>,
     /// Approval audience pinned while the turn runs.
     pub approval_audience: ApprovalAudience,
 }
@@ -357,8 +362,15 @@ impl NativeInboundTurn {
             sender_id,
             chat_type,
             text: text.into(),
+            event_id: None,
             approval_audience,
         }
+    }
+
+    /// Attach the provider event identifier used to reject replayed callbacks.
+    pub fn with_event_id(mut self, event_id: impl Into<String>) -> Self {
+        self.event_id = Some(event_id.into());
+        self
     }
 
     fn from_inbound(platform: NativeLoopPlatform, message: InboundMessage) -> Self {
@@ -368,6 +380,10 @@ impl NativeInboundTurn {
             message.sender_id,
             message.text,
         )
+    }
+
+    fn from_sms_inbound(platform: NativeLoopPlatform, inbound: SmsInbound) -> Self {
+        Self::from_inbound(platform, inbound.message).with_event_id(inbound.event_id)
     }
 }
 
@@ -729,17 +745,7 @@ impl NativeWecom {
 
     /// Record a verified callback tuple, refusing one already seen.
     fn first_use(&self, timestamp: &str, nonce: &str, signature: &str) -> bool {
-        let mut digest = Sha256::new();
-        for part in [
-            timestamp.trim(),
-            nonce.trim(),
-            &signature.trim().to_ascii_lowercase(),
-        ] {
-            digest.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-            digest.update(part.as_bytes());
-        }
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(&digest.finalize());
+        let key = wecom_replay_key(timestamp, nonce, signature);
         let now = Instant::now();
         let mut seen = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
         seen.retain(|_, recorded| now.saturating_duration_since(*recorded) < WECOM_REPLAY_TTL);
@@ -757,6 +763,21 @@ impl NativeWecom {
         seen.insert(key, now);
         true
     }
+}
+
+fn wecom_replay_key(timestamp: &str, nonce: &str, signature: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for part in [
+        timestamp.trim(),
+        nonce.trim(),
+        &signature.trim().to_ascii_lowercase(),
+    ] {
+        digest.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    let mut key = [0_u8; 32];
+    key.copy_from_slice(&digest.finalize());
+    key
 }
 
 impl NativePushAdapter {
@@ -777,6 +798,7 @@ pub struct NativeLoopConfig {
     simplex: Option<SimplexLoopConfig>,
     push: BTreeMap<NativeLoopPlatform, NativePushAdapter>,
     redaction: SecretScope,
+    replay_ledger_path: Option<PathBuf>,
 }
 
 impl Default for NativeLoopConfig {
@@ -802,6 +824,7 @@ impl NativeLoopConfig {
             simplex: None,
             push: BTreeMap::new(),
             redaction: SecretScope::in_memory(),
+            replay_ledger_path: None,
         }
     }
 
@@ -1019,6 +1042,12 @@ impl NativeLoopConfig {
         self
     }
 
+    /// Store provider event ids in a durable replay ledger at `path`.
+    pub fn with_replay_ledger_path(mut self, path: PathBuf) -> Self {
+        self.replay_ledger_path = Some(path);
+        self
+    }
+
     /// Mounted platforms in canonical order.
     pub fn platforms(&self) -> Vec<NativeLoopPlatform> {
         NativeLoopPlatform::ALL
@@ -1076,16 +1105,177 @@ fn irc_loop_from_secrets(secrets: &SecretScope) -> HermesResult<IrcLoopConfig> {
     IrcLoopConfig::new(irc, value("IRC_SERVER")?.as_str(), port)
 }
 
+struct ReplayLedgerState {
+    path: Option<PathBuf>,
+    ledger: DeliveryLedger,
+    load_failed: bool,
+}
+
+/// Durable replay ledger for provider event identifiers delivered to native
+/// loops. A configured path is loaded at startup and atomically persisted
+/// before a newly claimed event runs; any load or persistence failure fails
+/// closed so a replay cannot execute after a restart.
+struct ReplayLedger {
+    capacity: usize,
+    state: Mutex<ReplayLedgerState>,
+}
+
+impl ReplayLedger {
+    fn in_memory() -> Self {
+        let ledger = DeliveryLedger::new();
+        let capacity = ledger.capacity();
+        Self {
+            capacity,
+            state: Mutex::new(ReplayLedgerState {
+                path: None,
+                ledger,
+                load_failed: false,
+            }),
+        }
+    }
+
+    fn with_path(path: PathBuf, redaction: &SecretScope) -> Self {
+        let state = match Self::read(&path) {
+            Ok(ledger) => ReplayLedgerState {
+                path: Some(path),
+                ledger,
+                load_failed: false,
+            },
+            Err(error) => {
+                warn_replay_ledger_load(&error, redaction);
+                ReplayLedgerState {
+                    path: Some(path),
+                    ledger: DeliveryLedger::new(),
+                    load_failed: true,
+                }
+            }
+        };
+        let capacity = state.ledger.capacity();
+        Self {
+            capacity,
+            state: Mutex::new(state),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_capacity_for_test(path: PathBuf, capacity: usize) -> HermesResult<Self> {
+        let ledger = DeliveryLedger::with_capacity(capacity)?;
+        let capacity = ledger.capacity();
+        Ok(Self {
+            capacity,
+            state: Mutex::new(ReplayLedgerState {
+                path: Some(path),
+                ledger,
+                load_failed: false,
+            }),
+        })
+    }
+
+    fn configure_path(&self, path: PathBuf, redaction: &SecretScope) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.path.is_some() || state.load_failed {
+            return;
+        }
+        match Self::read(&path) {
+            Ok(ledger) => {
+                state.path = Some(path);
+                state.ledger = ledger;
+            }
+            Err(error) => {
+                warn_replay_ledger_load(&error, redaction);
+                state.path = Some(path);
+                state.load_failed = true;
+            }
+        }
+    }
+
+    fn read(path: &StdPath) -> HermesResult<DeliveryLedger> {
+        match crate::server::read_delivery_ledger_snapshot(path)? {
+            Some(snapshot) => DeliveryLedger::from_json(&snapshot),
+            None => Ok(DeliveryLedger::new()),
+        }
+    }
+
+    fn claim(&self, platform: &str, event_id: &str) -> HermesResult<bool> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.load_failed {
+            return Err(HermesError::Validation(
+                "native replay ledger is unavailable".to_owned(),
+            ));
+        }
+        if state.ledger.contains(platform, event_id) {
+            return Ok(false);
+        }
+        let before_len = state.ledger.len();
+        if before_len >= self.capacity {
+            return Err(HermesError::Validation(
+                "native replay ledger is full; refusing to evict prior replay ids".to_owned(),
+            ));
+        }
+        let candidate =
+            DeliveryLedger::from_json_with_capacity(&state.ledger.to_json()?, self.capacity)?;
+        if candidate.len() != before_len {
+            return Err(HermesError::Validation(
+                "native replay ledger snapshot would drop prior replay ids".to_owned(),
+            ));
+        }
+        if !candidate.claim(platform, event_id) {
+            return Ok(false);
+        }
+        let snapshot = candidate.to_json()?;
+        let reloaded = DeliveryLedger::from_json(&snapshot)?;
+        if reloaded.len() != before_len + 1 || !reloaded.contains(platform, event_id) {
+            return Err(HermesError::Validation(
+                "native replay ledger snapshot would evict prior replay ids".to_owned(),
+            ));
+        }
+        if let Some(path) = state.path.as_deref() {
+            crate::server::write_delivery_ledger_atomic(path, snapshot.as_bytes())?;
+        }
+        state.ledger = candidate;
+        Ok(true)
+    }
+}
+
+fn warn_replay_ledger_load(error: &HermesError, redaction: &SecretScope) {
+    let sanitized = Redactor::redact_text(&error.to_string(), Some(redaction));
+    tracing::warn!(
+        error = %sanitized,
+        "failed to load native replay ledger; refusing native-loop callbacks with event ids"
+    );
+}
+
 struct NativeDispatcher {
     handler: Arc<dyn NativeTurnHandler>,
     senders: NativeSenderPolicy,
     turn_permits: Arc<Semaphore>,
     redaction: Arc<SecretScope>,
+    replay: Arc<ReplayLedger>,
 }
 
 impl NativeDispatcher {
     /// Authorize and run one inbound message, returning the reply to send.
     async fn dispatch(&self, turn: &NativeInboundTurn) -> Option<String> {
+        if let Some(event_id) = turn.event_id.as_deref() {
+            match self.replay.claim(turn.platform.slug(), event_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(
+                        platform = turn.platform.slug(),
+                        "dropping a replayed native-loop callback"
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        platform = turn.platform.slug(),
+                        error = %self.redact_log(&error.to_string()),
+                        "refusing native-loop callback without a durable replay ledger"
+                    );
+                    return None;
+                }
+            }
+        }
         let action = control_action(&turn.text);
         if let ControlAction::Pair(code) = &action {
             return Some(
@@ -1176,12 +1366,19 @@ impl NativeLoopSupervisor {
             simplex,
             push,
             redaction,
+            replay_ledger_path,
         } = config;
+        let redaction = Arc::new(redaction);
+        let replay = match replay_ledger_path {
+            Some(path) => ReplayLedger::with_path(path, &redaction),
+            None => ReplayLedger::in_memory(),
+        };
         let dispatcher = Arc::new(NativeDispatcher {
             handler,
             senders,
             turn_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_NATIVE_TURNS)),
-            redaction: Arc::new(redaction),
+            redaction: Arc::clone(&redaction),
+            replay: Arc::new(replay),
         });
         let mut endpoints = BTreeMap::new();
         let mut push_loops = Vec::new();
@@ -1212,6 +1409,22 @@ impl NativeLoopSupervisor {
             push_loops,
             ingress,
             platforms,
+        }
+    }
+
+    /// Use a durable replay ledger at `path` unless one is already configured.
+    pub fn with_replay_ledger_path(self, path: PathBuf) -> Self {
+        self.dispatcher
+            .replay
+            .configure_path(path, &self.dispatcher.redaction);
+        self
+    }
+
+    pub(crate) fn with_default_replay_ledger_home(self, home: Option<&StdPath>) -> Self {
+        if let Some(home) = home {
+            self.with_replay_ledger_path(home.join(NATIVE_REPLAY_LEDGER_FILENAME))
+        } else {
+            self
         }
     }
 
@@ -1914,20 +2127,33 @@ fn parse_json_body(body: &[u8]) -> Result<Value, NativeRejection> {
     serde_json::from_slice(body).map_err(|_| NativeRejection::malformed_json())
 }
 
+fn text_item(platform: NativeLoopPlatform, turn: NativeInboundTurn) -> NativePushItem {
+    let target = if platform == NativeLoopPlatform::Wecom {
+        format!("touser:{}", turn.sender_id)
+    } else {
+        turn.channel_id.clone()
+    };
+    NativePushItem {
+        turn,
+        reply: NativeReplyTarget::Text(target),
+    }
+}
+
 fn text_items(platform: NativeLoopPlatform, messages: Vec<InboundMessage>) -> Vec<NativePushItem> {
     messages
         .into_iter()
+        .map(|message| text_item(platform, NativeInboundTurn::from_inbound(platform, message)))
+        .collect()
+}
+
+fn sms_items(platform: NativeLoopPlatform, messages: Vec<SmsInbound>) -> Vec<NativePushItem> {
+    messages
+        .into_iter()
         .map(|message| {
-            let turn = NativeInboundTurn::from_inbound(platform, message);
-            let target = if platform == NativeLoopPlatform::Wecom {
-                format!("touser:{}", turn.sender_id)
-            } else {
-                turn.channel_id.clone()
-            };
-            NativePushItem {
-                turn,
-                reply: NativeReplyTarget::Text(target),
-            }
+            text_item(
+                platform,
+                NativeInboundTurn::from_sms_inbound(platform, message),
+            )
         })
         .collect()
 }
@@ -2004,8 +2230,15 @@ impl NativePushAdapter {
                 }
                 wecom.adapter.parse_inbound_events(&parse_json_body(body)?)
             }
-            Self::Sms(adapter) => adapter
-                .parse_verified_webhook_form(body, header_text(headers, SMS_SIGNATURE_HEADER)),
+            Self::Sms(adapter) => {
+                let messages = adapter
+                    .parse_verified_webhook_form_with_event_id(
+                        body,
+                        header_text(headers, SMS_SIGNATURE_HEADER),
+                    )
+                    .map_err(|error| NativeRejection::from_error(&error))?;
+                return Ok(NativeIngress::Items(sms_items(platform, messages)));
+            }
             Self::Email(adapter) => return Self::accept_email(adapter, headers, body),
         };
         let messages = messages.map_err(|error| NativeRejection::from_error(&error))?;
@@ -2217,6 +2450,8 @@ async fn run_push_loop(
 mod tests {
     use super::*;
 
+    use base64::Engine as _;
+
     #[test]
     fn native_loop_keys_match_the_registry_mount_keys() {
         for platform in NativeLoopPlatform::ALL {
@@ -2374,6 +2609,376 @@ mod tests {
         assert_ne!(group.session_id, direct.session_id);
     }
 
+    struct CountingTurnHandler {
+        turns: Arc<AtomicU64>,
+    }
+
+    #[async_trait::async_trait]
+    impl NativeTurnHandler for CountingTurnHandler {
+        async fn handle_turn(&self, _turn: &NativeInboundTurn) -> HermesResult<String> {
+            self.turns.fetch_add(1, Ordering::SeqCst);
+            Ok("handled".to_owned())
+        }
+    }
+
+    /// RFC 3174 SHA-1 digest used to sign the loopback Twilio callback.
+    fn test_sha1_digest(data: &[u8]) -> [u8; 20] {
+        let mut state = [
+            0x6745_2301_u32,
+            0xEFCD_AB89_u32,
+            0x98BA_DCFE_u32,
+            0x1032_5476_u32,
+            0xC3D2_E1F0_u32,
+        ];
+        let bit_len = u64::try_from(data.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(8);
+        let mut padded = Vec::with_capacity(data.len().saturating_add(72));
+        padded.extend_from_slice(data);
+        padded.push(0x80);
+        while padded.len() % 64 != 56 {
+            padded.push(0);
+        }
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in padded.as_chunks::<64>().0 {
+            let mut words = [0_u32; 80];
+            for (index, word) in words.iter_mut().take(16).enumerate() {
+                let offset = index * 4;
+                *word = u32::from_be_bytes([
+                    chunk[offset],
+                    chunk[offset + 1],
+                    chunk[offset + 2],
+                    chunk[offset + 3],
+                ]);
+            }
+            for index in 16..80 {
+                let value =
+                    words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16];
+                words[index] = value.rotate_left(1);
+            }
+            let mut work_a = state[0];
+            let mut work_b = state[1];
+            let mut work_c = state[2];
+            let mut work_d = state[3];
+            let mut work_e = state[4];
+            for (index, word) in words.iter().enumerate() {
+                let (function, constant) = match index {
+                    0..=19 => ((work_b & work_c) | ((!work_b) & work_d), 0x5A82_7999_u32),
+                    20..=39 => (work_b ^ work_c ^ work_d, 0x6ED9_EBA1_u32),
+                    40..=59 => (
+                        (work_b & work_c) | (work_b & work_d) | (work_c & work_d),
+                        0x8F1B_BCDC_u32,
+                    ),
+                    _ => (work_b ^ work_c ^ work_d, 0xCA62_C1D6_u32),
+                };
+                let temporary = work_a
+                    .rotate_left(5)
+                    .wrapping_add(function)
+                    .wrapping_add(work_e)
+                    .wrapping_add(constant)
+                    .wrapping_add(*word);
+                work_e = work_d;
+                work_d = work_c;
+                work_c = work_b.rotate_left(30);
+                work_b = work_a;
+                work_a = temporary;
+            }
+            state[0] = state[0].wrapping_add(work_a);
+            state[1] = state[1].wrapping_add(work_b);
+            state[2] = state[2].wrapping_add(work_c);
+            state[3] = state[3].wrapping_add(work_d);
+            state[4] = state[4].wrapping_add(work_e);
+        }
+        let mut digest = [0_u8; 20];
+        for (index, word) in state.iter().enumerate() {
+            let offset = index * 4;
+            digest[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    /// HMAC-SHA1 over the Twilio canonical signature string.
+    fn test_hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+        let mut block = [0_u8; 64];
+        if key.len() > block.len() {
+            block[..20].copy_from_slice(&test_sha1_digest(key));
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let mut inner = Vec::with_capacity(block.len().saturating_add(data.len()));
+        inner.extend(block.iter().map(|byte| byte ^ 0x36));
+        inner.extend_from_slice(data);
+        let inner_digest = test_sha1_digest(&inner);
+        let mut outer = Vec::with_capacity(block.len().saturating_add(inner_digest.len()));
+        outer.extend(block.iter().map(|byte| byte ^ 0x5C));
+        outer.extend_from_slice(&inner_digest);
+        test_sha1_digest(&outer)
+    }
+
+    fn test_twilio_signature(token: &str, url: &str, params: &BTreeMap<String, String>) -> String {
+        let mut canonical = String::from(url);
+        for (key, value) in params {
+            canonical.push_str(key);
+            canonical.push_str(value);
+        }
+        base64::engine::general_purpose::STANDARD
+            .encode(test_hmac_sha1(token.as_bytes(), canonical.as_bytes()))
+    }
+
+    fn test_sms_params(from: &str, to: &str, sid: &str, body: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("From".to_owned(), from.to_owned()),
+            ("To".to_owned(), to.to_owned()),
+            ("Body".to_owned(), body.to_owned()),
+            ("MessageSid".to_owned(), sid.to_owned()),
+        ])
+    }
+
+    fn test_sms_form_body(params: &BTreeMap<String, String>) -> Vec<u8> {
+        let mut body = String::new();
+        for (key, value) in params {
+            if !body.is_empty() {
+                body.push('&');
+            }
+            body.push_str(key);
+            body.push('=');
+            for byte in value.bytes() {
+                match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        body.push(char::from(byte));
+                    }
+                    b' ' => body.push('+'),
+                    other => {
+                        use std::fmt::Write as _;
+                        let _ = write!(body, "%{other:02X}");
+                    }
+                }
+            }
+        }
+        body.into_bytes()
+    }
+
+    #[tokio::test]
+    async fn replayed_direct_sms_callback_executes_one_turn() {
+        let from = "+15557654321";
+        let to = "+15550001111";
+        let url = "https://hooks.example.org/twilio";
+        let token = "sms-loopback-signing-token";
+        let sid = format!("SM{}", "a".repeat(32));
+        let config = SmsConfig::new(
+            concat!("AC", "0123456789abcdef", "0123456789abcdef"),
+            token,
+            to,
+        )
+        .unwrap()
+        .with_webhook_url(url)
+        .unwrap();
+        let adapter = SmsAdapter::new(config, "sms-loopback-pairing-secret").unwrap();
+        let params = test_sms_params(from, to, &sid, "replay me");
+        let body = test_sms_form_body(&params);
+        let signature = test_twilio_signature(token, url, &params);
+
+        let push = NativePushAdapter::Sms(Box::new(adapter));
+        let mut headers = HeaderMap::new();
+        let _ = headers.insert(
+            SMS_SIGNATURE_HEADER,
+            HeaderValue::from_str(&signature).unwrap(),
+        );
+        let query = HashMap::new();
+        let Ok(first) = push.accept(&headers, &query, &body) else {
+            panic!("SMS callback must be accepted");
+        };
+        let Ok(replay) = push.accept(&headers, &query, &body) else {
+            panic!("SMS replay must be accepted");
+        };
+        let NativeIngress::Items(first) = first else {
+            panic!("SMS callback must return messages");
+        };
+        let NativeIngress::Items(replay) = replay else {
+            panic!("SMS replay must return messages");
+        };
+        assert_eq!(first.len(), 1);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(first[0].turn.event_id, replay[0].turn.event_id);
+        let event_id = first[0].turn.event_id.clone().unwrap();
+        assert!(event_id.contains(&sid));
+        assert!(event_id.contains(from));
+
+        let turns = Arc::new(AtomicU64::new(0));
+        let handler = Arc::new(CountingTurnHandler {
+            turns: Arc::clone(&turns),
+        });
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"native-sms-replay").unwrap()));
+        let dispatcher = NativeDispatcher {
+            handler,
+            senders: NativeSenderPolicy::new(pairing, vec![format!("sms:{from}")]),
+            turn_permits: Arc::new(Semaphore::new(1)),
+            redaction: Arc::new(SecretScope::in_memory()),
+            replay: Arc::new(ReplayLedger::in_memory()),
+        };
+        let first_turn = first.into_iter().next().unwrap().turn;
+        let replay_turn = replay.into_iter().next().unwrap().turn;
+        assert_eq!(
+            dispatcher.dispatch(&first_turn).await.as_deref(),
+            Some("handled")
+        );
+        assert!(dispatcher.dispatch(&replay_turn).await.is_none());
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+
+        let unique_sid = format!("SM{}", "b".repeat(32));
+        let unique_params = test_sms_params(from, to, &unique_sid, "unique message");
+        let unique_body = test_sms_form_body(&unique_params);
+        let unique_signature = test_twilio_signature(token, url, &unique_params);
+        let _ = headers.insert(
+            SMS_SIGNATURE_HEADER,
+            HeaderValue::from_str(&unique_signature).unwrap(),
+        );
+        let Ok(unique) = push.accept(&headers, &query, &unique_body) else {
+            panic!("unique SMS callback must be accepted");
+        };
+        let NativeIngress::Items(unique) = unique else {
+            panic!("unique SMS callback must return messages");
+        };
+        let unique_turn = unique.into_iter().next().unwrap().turn;
+        assert_eq!(
+            dispatcher.dispatch(&unique_turn).await.as_deref(),
+            Some("handled")
+        );
+        assert_eq!(turns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn replayed_sms_callback_does_not_execute_after_restart() {
+        const SM_RESTART_DURABLE_1: &str = "SM0123456789abcdef0123456789abcdef";
+        let from = "+15557654321";
+        let to = "+15550001111";
+        let url = "https://hooks.example.org/twilio";
+        let token = "sms-restart-signing-token";
+        let sms_config = || {
+            SmsConfig::new(
+                concat!("AC", "0123456789abcdef", "0123456789abcdef"),
+                token,
+                to,
+            )
+            .unwrap()
+            .with_webhook_url(url)
+            .unwrap()
+        };
+        let params = test_sms_params(from, to, SM_RESTART_DURABLE_1, "restart once");
+        let body = test_sms_form_body(&params);
+        let signature = test_twilio_signature(token, url, &params);
+        let mut headers = HeaderMap::new();
+        let _ = headers.insert(
+            SMS_SIGNATURE_HEADER,
+            HeaderValue::from_str(&signature).unwrap(),
+        );
+        let query = HashMap::new();
+        let signed_turn = || {
+            let adapter = SmsAdapter::new(sms_config(), "sms-restart-pairing").unwrap();
+            let push = NativePushAdapter::Sms(Box::new(adapter));
+            let Ok(NativeIngress::Items(mut items)) = push.accept(&headers, &query, &body) else {
+                panic!("signed SMS callback must be accepted");
+            };
+            assert_eq!(items.len(), 1);
+            items.remove(0).turn
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let ledger_path = home.path().join("native-replay-ledger.json");
+        let turns = Arc::new(AtomicU64::new(0));
+        let handler = Arc::new(CountingTurnHandler {
+            turns: Arc::clone(&turns),
+        });
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"native-sms-restart").unwrap()));
+        let sender_policy =
+            || NativeSenderPolicy::new(Arc::clone(&pairing), vec![format!("sms:{from}")]);
+
+        let first_config = NativeLoopConfig::new()
+            .with_sms(sms_config())
+            .unwrap()
+            .with_replay_ledger_path(ledger_path.clone());
+        let first_supervisor = NativeLoopSupervisor::new(
+            first_config,
+            Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+            sender_policy(),
+        );
+        let first_turn = signed_turn();
+        assert_eq!(
+            first_supervisor
+                .dispatcher
+                .dispatch(&first_turn)
+                .await
+                .as_deref(),
+            Some("handled")
+        );
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        assert!(ledger_path.is_file());
+        drop(first_supervisor);
+
+        let second_config = NativeLoopConfig::new()
+            .with_sms(sms_config())
+            .unwrap()
+            .with_replay_ledger_path(ledger_path);
+        let second_supervisor = NativeLoopSupervisor::new(
+            second_config,
+            handler as Arc<dyn NativeTurnHandler>,
+            sender_policy(),
+        );
+        let replay_turn = signed_turn();
+        assert_eq!(replay_turn.event_id, first_turn.event_id);
+        assert!(
+            second_supervisor
+                .dispatcher
+                .dispatch(&replay_turn)
+                .await
+                .is_none()
+        );
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn replay_ledger_fails_closed_at_capacity_without_evicting_prior_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("native-replay-ledger.json");
+        let replay = ReplayLedger::with_capacity_for_test(path.clone(), 2).unwrap();
+
+        assert!(replay.claim("sms", "SM-1").unwrap());
+        assert!(replay.claim("sms", "SM-2").unwrap());
+
+        let error = replay.claim("sms", "SM-3").unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)));
+
+        assert!(!replay.claim("sms", "SM-1").unwrap());
+        assert!(!replay.claim("sms", "SM-2").unwrap());
+
+        let reloaded = ReplayLedger::with_path(path, &SecretScope::in_memory());
+        assert!(!reloaded.claim("sms", "SM-1").unwrap());
+        assert!(!reloaded.claim("sms", "SM-2").unwrap());
+    }
+
+    #[test]
+    fn wecom_replay_still_rejects_entries_at_the_600_second_boundary() {
+        let config = WecomConfig::new(
+            "ww_corp",
+            "wecom-replay-corp-secret",
+            "100001",
+            "wecom-replay-callback-token",
+        )
+        .unwrap();
+        let adapter = WecomAdapter::new(config, "wecom-replay-pairing").unwrap();
+        let wecom = NativeWecom::new(adapter);
+        let key = wecom_replay_key("1700000000", "nonce", "signature");
+        let recorded = Instant::now()
+            .checked_sub(Duration::from_secs(600))
+            .unwrap();
+        wecom
+            .replay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, recorded);
+        assert!(!wecom.first_use("1700000000", "nonce", "signature"));
+    }
+
     struct PausedTurnHandler {
         started: mpsc::UnboundedSender<()>,
         release: watch::Receiver<bool>,
@@ -2407,6 +3012,7 @@ mod tests {
             senders: NativeSenderPolicy::new(pairing, vec!["irc:alice".to_owned()]),
             turn_permits: Arc::new(Semaphore::new(MAX_NATIVE_INFLIGHT_PER_LOOP)),
             redaction: Arc::new(SecretScope::in_memory()),
+            replay: Arc::new(ReplayLedger::in_memory()),
         });
         let mut state = NativeSocketTurns::new(NativeLoopPlatform::Irc, dispatcher);
         for _ in 0..NATIVE_REPLY_QUEUE_CAPACITY {
