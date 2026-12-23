@@ -869,26 +869,62 @@ pub(crate) struct DelegateRegistration {
 impl Drop for DelegateRegistration {
     fn drop(&mut self) {
         let mut running = lock_unpoisoned(&self.registry.running);
-        let should_remove_parent =
-            running
-                .get_mut(&self.parent_session_id)
-                .is_some_and(|children| {
-                    let removed = children
-                        .get(&self.generation)
-                        .is_some_and(|active| active.child_session_id == self.child_session_id);
-                    if removed {
-                        children.remove(&self.generation);
-                    }
-                    children.is_empty()
-                });
-        if should_remove_parent {
-            running.remove(&self.parent_session_id);
-        }
-        // Unregister the lineage entry only when it still belongs to this
-        // registration, so a newer delegation of the same child session is
-        // never orphaned from its parent.
         let mut parent_of = lock_unpoisoned(&self.registry.parent_of);
-        if parent_of.get(&self.child_session_id) == Some(&self.parent_session_id) {
+
+        // The bucket that currently owns this registration's edge: normally its
+        // own parent, but a dropped intermediate node can have re-parented the
+        // edge to a higher ancestor, so the lineage entry is authoritative.
+        let owner = parent_of
+            .get(&self.child_session_id)
+            .cloned()
+            .unwrap_or_else(|| self.parent_session_id.clone());
+
+        let removed = running.get_mut(&owner).is_some_and(|children| {
+            let removed = children
+                .get(&self.generation)
+                .is_some_and(|active| active.child_session_id == self.child_session_id);
+            if removed {
+                children.remove(&self.generation);
+            }
+            removed
+        });
+        if removed
+            && running
+                .get(&owner)
+                .is_some_and(std::collections::HashMap::is_empty)
+        {
+            running.remove(&owner);
+        }
+
+        // A newer registration of the same child session keeps this node live,
+        // so its lineage and its descendants must be left untouched.
+        let still_registered = running.get(&owner).is_some_and(|children| {
+            children
+                .values()
+                .any(|active| active.child_session_id == self.child_session_id)
+        });
+
+        if !still_registered && owner != self.child_session_id {
+            // Re-parent every surviving descendant onto this node's parent so
+            // the root subtree quota and `cancel_for_parent` keep reaching an
+            // active grandchild after an intermediate node is dropped. Moving
+            // the edge (rather than only the lineage entry) keeps the walk from
+            // the root ancestor intact; generations stay globally unique, so no
+            // bucket key collides.
+            if let Some(survivors) = running.remove(&self.child_session_id)
+                && !survivors.is_empty()
+            {
+                for active in survivors.values() {
+                    parent_of.insert(active.child_session_id.clone(), owner.clone());
+                }
+                running.entry(owner.clone()).or_default().extend(survivors);
+            }
+        }
+
+        // Unregister the lineage entry only when no live edge still names this
+        // child, so a newer delegation of the same child session is never
+        // orphaned from its parent.
+        if !still_registered && parent_of.get(&self.child_session_id) == Some(&owner) {
             parent_of.remove(&self.child_session_id);
         }
     }
@@ -1348,15 +1384,22 @@ impl fmt::Debug for DelegationRoute {
 /// (`https://user:pass@host/` → `https://[REDACTED]@host/`).
 ///
 /// The surgery is textual so values a URL parser rejects (bare hosts, bad
-/// ports) still redact: everything before the last `@` of the authority -
-/// the text between the scheme's `://` and the first `/`, `?`, or `#` - is
-/// replaced, keeping the `@` separator. A value with no `@` in its authority
+/// ports) still redact: everything before the last `@` of the authority - the
+/// text between the authority introducer and the first `/`, `\`, `?`, or `#` -
+/// is replaced, keeping the `@` separator. A value with no `@` in its authority
 /// is returned unchanged.
+///
+/// Only a leading `scheme://` or `//` introduces an authority. A `://` that
+/// appears later belongs to a path or a query, so a scheme-less value - or one
+/// whose query embeds another URL - is still treated as a bare authority and
+/// still redacts its credential.
 #[must_use]
 fn redact_url_userinfo(raw: &str) -> String {
-    let authority_start = raw.find("://").map_or(0, |index| index + 3);
+    let authority_start = url_authority_start(raw);
     let authority = &raw[authority_start..];
-    let authority_end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+    let authority_end = authority
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(authority.len());
     let Some(at) = authority[..authority_end].rfind('@') else {
         return raw.to_owned();
     };
@@ -1366,6 +1409,35 @@ fn redact_url_userinfo(raw: &str) -> String {
     redacted.push_str("[REDACTED]");
     redacted.push_str(&raw[host_start..]);
     redacted
+}
+
+/// Byte offset where a URL's authority begins.
+///
+/// An authority is introduced by a `scheme://` whose scheme is
+/// `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` and starts at the beginning of
+/// the value, or by a leading `//` (protocol-relative reference). Any other
+/// `://` is data inside a path or query, so the value is treated as a
+/// scheme-less authority starting at offset zero and its credential still
+/// redacts.
+fn url_authority_start(raw: &str) -> usize {
+    if let Some(scheme_end) = raw.find("://")
+        && url_scheme_is_valid(&raw[..scheme_end])
+    {
+        return scheme_end + 3;
+    }
+    if raw.starts_with("//") { 2 } else { 0 }
+}
+
+/// Whether `scheme` matches the RFC 3986 scheme production.
+fn url_scheme_is_valid(scheme: &str) -> bool {
+    let mut characters = scheme.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+        })
 }
 
 /// Cohort identity of one delegated child: children with equal keys are
@@ -1927,7 +1999,11 @@ where
         spawn_first_response_watcher(agent, &child_session_id, signal);
     }
 
-    let child_prompt = build_child_prompt(&spec.role, &spec.prompt);
+    // The turn stores its input as the child's user message, so the role and
+    // the prompt are redacted here - before the transcript, not after - to keep
+    // a scoped or shape-matching credential out of the child session rows.
+    let child_prompt =
+        Redactor::redact_text(&build_child_prompt(&spec.role, &spec.prompt), secrets);
     let result = await_child_turn(
         agent.run_turn_with_delegation_limit(
             &child_session_id,
@@ -2063,11 +2139,11 @@ where
 /// it reaches the child title, the status label, or the retained child prompt.
 /// The drop guard is armed only after the post-registration pre-start gate
 /// passes, so a child refused before its first turn never records an
-/// interrupted transcript, and the refusal path releases the registration
-/// immediately when the error is returned. When a held dispatch claim is
-/// supplied, the new child session id is recorded on it before the child's
-/// first turn runs, so a durable claim can never look abandoned while its
-/// child exists.
+/// interrupted transcript; the refusal path releases the registration with the
+/// returned error and deletes the session row the refusal created. When a held
+/// dispatch claim is supplied, the new child session id is recorded on it
+/// before the child's first turn runs, so a durable claim can never look
+/// abandoned while its child exists.
 fn admit_child_session(
     agent: &AIAgent,
     gate: &DeliveryGate,
@@ -2102,21 +2178,29 @@ fn admit_child_session(
     {
         Ok(pair) => pair,
         Err(error) => {
-            let _ = agent.store_handle().delete_session(&child.id);
+            discard_child_session(agent, &child.id);
             return Err(error);
         }
     };
-    if *cancel.borrow()
-        || token.is_cancelled()
-        || ancestor_session_stopped(agent.store_handle(), parent_session_id)?
-    {
+    // A child that never starts its first turn must not survive the refusal:
+    // the registration drops with this frame, and the session row must go with
+    // it so nothing lists or resumes an orphan the parent never drove.
+    let stopped = match ancestor_session_stopped(agent.store_handle(), parent_session_id) {
+        Ok(stopped) => stopped,
+        Err(error) => {
+            discard_child_session(agent, &child.id);
+            return Err(error);
+        }
+    };
+    if *cancel.borrow() || token.is_cancelled() || stopped {
         token.cancel("parent session stopped before child start");
+        discard_child_session(agent, &child.id);
         return Err(cancelled_before_start());
     }
     if let Some(admission) = admission.as_mut()
-        && let Err(error) = admission.note_delegation(child.id.as_str())
+        && let Err(error) = admission.note_delegation_redacted(child.id.as_str(), secrets)
     {
-        let _ = agent.store_handle().delete_session(&child.id);
+        discard_child_session(agent, &child.id);
         return Err(error);
     }
     let run_guard = SubagentRunGuard::new(
@@ -2136,6 +2220,22 @@ fn admit_child_session(
         },
     );
     Ok((token, child.id, run_guard, sanitized_role))
+}
+
+/// Delete a child session whose delegation was refused before its first turn.
+///
+/// The session row is storage, not execution state, so a refusal that happens
+/// after creation must remove it: an orphaned row would list, resume, and count
+/// as a child the parent never drove. A deletion that fails is reported but
+/// never replaces the refusal the caller is already returning.
+fn discard_child_session(agent: &AIAgent, child_session_id: &SessionId) {
+    if let Err(error) = agent.store_handle().delete_session(child_session_id) {
+        tracing::warn!(
+            child_session_id = %child_session_id,
+            %error,
+            "failed to delete a child session refused before its first turn"
+        );
+    }
 }
 
 /// Shared child-run implementation with an optional held dispatch claim.
@@ -2300,7 +2400,14 @@ where
                 }
             }
             Err(error) => {
-                if failed_before_admission(error)
+                // A recorded delegation id proves a child session existed, so
+                // the claim is retained even when the failure variant is one a
+                // pre-start refusal can also produce: the child may have run.
+                // Retaining too much only costs a fresh request id; releasing a
+                // claim whose child ran would start a duplicate.
+                let child_admitted = admission.delegation_id().is_some();
+                if !child_admitted
+                    && failed_before_admission(error)
                     && let Err(release_error) = admission.release()
                 {
                     tracing::warn!(%release_error, "could not release the dispatch receipt");
@@ -2328,15 +2435,23 @@ fn receipted_outcome(receipt: DispatchReceipt) -> SubagentOutcome {
     }
 }
 
-/// Whether an error is raised before any child can have been admitted.
+/// Whether an error class can be raised before a child starts executing.
 ///
-/// Only these variants are produced by the depth, schema, lineage and capacity
-/// checks that run before child creation. Every other error leaves the claim
-/// unconfirmed, so a resend is refused rather than starting a second child.
+/// These variants are produced by the depth, schema, lineage, capacity, parent
+/// lookup, and pre-start cancellation checks, and by a store that fails before
+/// the child's first turn. Every other error leaves the claim unconfirmed, so a
+/// resend is refused rather than starting a second child. Because
+/// [`HermesError::Cancelled`] and [`HermesError::Storage`] are also raised after
+/// a child ran, a caller must additionally prove that no child was admitted
+/// before releasing the claim.
 fn failed_before_admission(error: &HermesError) -> bool {
     matches!(
         error,
-        HermesError::Validation(_) | HermesError::Config(_) | HermesError::NotFound(_)
+        HermesError::Validation(_)
+            | HermesError::Config(_)
+            | HermesError::NotFound(_)
+            | HermesError::Cancelled(_)
+            | HermesError::Storage(_)
     )
 }
 
@@ -3591,11 +3706,9 @@ mod tests {
         );
 
         let children = harness.store.list_child_sessions(&parent.id).unwrap();
-        assert_eq!(children.len(), 1, "the admitted child session is recorded");
-        let messages = harness.store.load_messages(&children[0].id).unwrap();
         assert!(
-            messages.iter().all(|message| message.role == Role::System),
-            "a child refused before its first turn must not record an interrupted transcript"
+            children.is_empty(),
+            "a child refused before its first turn must be deleted, not orphaned"
         );
         assert!(lock_unpoisoned(&harness.agent.delegations().running).is_empty());
         assert!(lock_unpoisoned(&harness.agent.delegations().parent_of).is_empty());
@@ -4360,6 +4473,57 @@ mod tests {
         assert_eq!(lock_unpoisoned(&registry.parent_of).len(), 0);
     }
 
+    #[test]
+    fn dropped_intermediate_registration_keeps_grandchildren_in_the_subtree() {
+        let registry = Arc::new(DelegateRegistry::with_limits(8, 2));
+        let root = SessionId("intermediate-root".to_owned());
+        let child = SessionId("intermediate-child".to_owned());
+        let grandchild = SessionId("intermediate-grandchild".to_owned());
+
+        let (_child_token, child_registration) =
+            registry.register(root.clone(), child.clone()).unwrap();
+        let (grandchild_token, grandchild_registration) = registry
+            .register(child.clone(), grandchild.clone())
+            .unwrap();
+
+        // The intermediate node finishes while its grandchild is still active.
+        drop(child_registration);
+
+        // The root's subtree budget still counts the surviving grandchild, so
+        // one more child fills the subtree and a further one is refused.
+        let (sibling_token, sibling_registration) = registry
+            .register(root.clone(), SessionId("intermediate-sibling".to_owned()))
+            .unwrap();
+        let error = registry
+            .register(root.clone(), SessionId("intermediate-other".to_owned()))
+            .err()
+            .expect("a re-parented grandchild must keep occupying the root subtree budget");
+        assert!(error.to_string().contains("subtree"), "{error:?}");
+
+        let snapshot = registry.status_snapshot();
+        assert_eq!(snapshot["active"], 2, "{snapshot}");
+
+        // A root cancellation still reaches the surviving grandchild.
+        assert_eq!(registry.cancel_for_parent(&root, "root stopped"), 2);
+        assert!(grandchild_token.is_cancelled());
+        assert!(sibling_token.is_cancelled());
+        let root_children: Vec<&str> =
+            snapshot["delegations"]
+                .as_array()
+                .map_or_default(|delegations| {
+                    delegations
+                        .iter()
+                        .filter_map(|delegation| delegation["parent_session_id"].as_str())
+                        .collect()
+                });
+        assert_eq!(root_children, vec![root.as_str(), root.as_str()]);
+
+        drop(grandchild_registration);
+        drop(sibling_registration);
+        assert_eq!(lock_unpoisoned(&registry.running).len(), 0);
+        assert_eq!(lock_unpoisoned(&registry.parent_of).len(), 0);
+    }
+
     // ------------------------------------------- prompt-cache cohort gate
 
     fn cohort_child() -> DelegationCohortChild {
@@ -4795,6 +4959,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scheme_less_and_backslash_authorities_still_redact_userinfo() {
+        // A `://` inside the query is data, so the credential before the first
+        // path separator is still the authority's userinfo.
+        assert_eq!(
+            redact_url_userinfo(
+                "relay-user:relay-pass@relay.example/v1?next=https://other.example"
+            ),
+            "[REDACTED]@relay.example/v1?next=https://other.example".to_owned()
+        );
+        // A non-scheme prefix before a `://` is not a scheme either.
+        assert_eq!(
+            redact_url_userinfo("a.b/c?to=//x"),
+            "a.b/c?to=//x".to_owned()
+        );
+        assert_eq!(
+            redact_url_userinfo("token:value@relay.example:8443\\v1"),
+            "[REDACTED]@relay.example:8443\\v1".to_owned()
+        );
+        assert_eq!(
+            redact_url_userinfo("https://user:pass@relay.example\\v1"),
+            "https://[REDACTED]@relay.example\\v1".to_owned()
+        );
+        assert_eq!(
+            redact_url_userinfo("\\\\relay.example\\v1"),
+            "\\\\relay.example\\v1".to_owned()
+        );
+        // A protocol-relative reference also introduces an authority.
+        assert_eq!(
+            redact_url_userinfo("//user:pass@relay.example/v1"),
+            "//[REDACTED]@relay.example/v1".to_owned()
+        );
+        // A `://` after a complete scheme-less authority never becomes the
+        // authority introducer, so nothing leaks through it.
+        assert_eq!(
+            redact_url_userinfo("user:pass@relay.example/v1#https://other.example"),
+            "[REDACTED]@relay.example/v1#https://other.example".to_owned()
+        );
+        // Values with no userinfo stay byte-identical.
+        assert_eq!(
+            redact_url_userinfo("relay.example/v1?next=https://other.example"),
+            "relay.example/v1?next=https://other.example".to_owned()
+        );
+    }
+
     #[tokio::test]
     async fn each_cohort_waits_only_for_its_own_leader() {
         let child = cohort_child();
@@ -5175,6 +5384,209 @@ mod tests {
                 assert_eq!(replayed.child_session_id, outcome.child_session_id.as_str());
             }
             other => panic!("expected a replay, got {other:?}"),
+        }
+    }
+
+    const SCOPED_TRANSCRIPT_SECRET: &str = "only-the-profile-knows-135790";
+
+    #[tokio::test]
+    async fn scoped_role_and_prompt_never_reach_the_child_transcript() {
+        let harness = parallel_harness();
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("DELEGATE_TRANSCRIPT_SECRET", SCOPED_TRANSCRIPT_SECRET)
+            .unwrap();
+        let parent = harness
+            .agent
+            .new_session("Transcript parent", "cli")
+            .unwrap();
+
+        let outcome = run_subagent_with_secrets(
+            Arc::clone(&harness.agent),
+            parent.id,
+            SubagentSpec {
+                role: format!("reviewer {SCOPED_TRANSCRIPT_SECRET}"),
+                prompt: format!("audit the ledger using {SCOPED_TRANSCRIPT_SECRET}"),
+                max_iterations: 2,
+                output_schema: None,
+            },
+            0,
+            2,
+            watch::channel(false).1,
+            Some(&scope),
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.ok, "{}", outcome.summary);
+        // The child's own turn stores its input as the user message, so the
+        // stored transcript - not only the summary - must be scrubbed.
+        let messages = harness
+            .store
+            .load_messages(&outcome.child_session_id)
+            .unwrap();
+        assert_ne!(messages.len(), 0);
+        for message in &messages {
+            assert!(
+                !message.content.contains(SCOPED_TRANSCRIPT_SECRET),
+                "{:?} message kept the scoped secret",
+                message.role
+            );
+        }
+        let user = messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .expect("the child transcript records its delegated prompt");
+        assert!(user.content.contains("[REDACTED]"), "{}", user.content);
+        assert!(!outcome.summary.contains(SCOPED_TRANSCRIPT_SECRET));
+    }
+
+    #[tokio::test]
+    async fn pre_start_cancelled_receipt_claim_is_released_for_a_retry() {
+        let harness = parallel_harness();
+        let parent = harness
+            .agent
+            .new_session("Cancelled receipt parent", "cli")
+            .unwrap();
+        let receipts = DispatchReceipts::new();
+        let owner = ReceiptOwner::new(&parent.id.0);
+        let spec = parallel_spec(0);
+        let request_id = "call-cancelled-before-start";
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
+        cancel_sender.send(true).unwrap();
+
+        let error = run_subagent_with_receipt_and_secrets(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            spec.clone(),
+            0,
+            2,
+            cancel_receiver,
+            &receipts,
+            &owner,
+            Some(request_id),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, HermesError::Cancelled(_)), "{error}");
+        assert!(
+            harness
+                .store
+                .list_child_sessions(&parent.id)
+                .unwrap()
+                .is_empty(),
+            "a refusal before start must not leave a child session"
+        );
+        // The claim is gone, so a corrected retry is admitted instead of being
+        // permanently refused by the cancelled attempt.
+        assert!(matches!(
+            receipts
+                .claim(&owner, Some(request_id), &delegation_receipt_payload(&spec))
+                .unwrap(),
+            ClaimOutcome::Held(_)
+        ));
+    }
+
+    /// Provider that stops the parent session inside the child's first model
+    /// call, so the child is admitted and then cancelled while it runs.
+    struct ParentStoppingProvider {
+        cancel: Mutex<Option<watch::Sender<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ParentStoppingProvider {
+        fn name(&self) -> &'static str {
+            "parent-stopping"
+        }
+
+        async fn complete(
+            &self,
+            request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            if let Some(sender) = lock_unpoisoned(&self.cancel).take() {
+                let _ = sender.send(true);
+            }
+            Ok(ChatResponse {
+                message: Message::assistant("child stopped mid-run", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: request.model.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_child_that_started_keeps_its_receipt_claim_after_a_parent_stop() {
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
+        let provider: Arc<dyn LlmProvider> = Arc::new(ParentStoppingProvider {
+            cancel: Mutex::new(Some(cancel_sender)),
+        });
+        let harness = parallel_harness_with_provider(provider);
+        let parent = harness
+            .agent
+            .new_session("Stopped receipt parent", "cli")
+            .unwrap();
+        let receipts = DispatchReceipts::new();
+        let owner = ReceiptOwner::new(&parent.id.0);
+        let spec = parallel_spec(1);
+        let request_id = "call-stopped-mid-run";
+
+        let error = run_subagent_with_receipt_and_secrets(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            spec.clone(),
+            0,
+            2,
+            cancel_receiver,
+            &receipts,
+            &owner,
+            Some(request_id),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, HermesError::Cancelled(_)), "{error}");
+        assert_eq!(
+            harness.store.list_child_sessions(&parent.id).unwrap().len(),
+            1,
+            "a child that ran keeps its session row"
+        );
+        // Cancellation is also a pre-admission failure class, so the recorded
+        // delegation id must keep the claim unconfirmed: a resend must never
+        // start a second child after this one already ran.
+        assert!(!matches!(
+            receipts
+                .claim(&owner, Some(request_id), &delegation_receipt_payload(&spec))
+                .unwrap(),
+            ClaimOutcome::Held(_)
+        ));
+        assert!(
+            !receipts.reclaim_stale_claim(&owner, request_id).unwrap(),
+            "a claim that names a child is never reclaimed"
+        );
+    }
+
+    #[test]
+    fn pre_admission_failure_classes_include_cancellation_and_storage() {
+        for error in [
+            HermesError::Validation("pre-start".to_owned()),
+            HermesError::Config("pre-start".to_owned()),
+            HermesError::NotFound("pre-start".to_owned()),
+            HermesError::Cancelled("pre-start".to_owned()),
+            HermesError::Storage("pre-start".to_owned()),
+        ] {
+            assert!(failed_before_admission(&error), "{error:?}");
+        }
+        for error in [
+            HermesError::Security("blocked".to_owned()),
+            HermesError::Conflict("blocked".to_owned()),
+            HermesError::Provider("blocked".to_owned()),
+        ] {
+            assert!(!failed_before_admission(&error), "{error:?}");
         }
     }
 }

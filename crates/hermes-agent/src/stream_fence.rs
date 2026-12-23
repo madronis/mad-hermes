@@ -433,21 +433,52 @@ impl StreamDeliveryFence {
         if self.is_superseded(token) {
             return false;
         }
-        if !self.delivered_commentary.contains(&normalized) {
-            if self.delivered_commentary.len() >= MAX_DELIVERED_COMMENTARY_TEXTS {
-                let _ = self.delivered_commentary.pop_front();
-            }
-            self.delivered_commentary.push_back(normalized);
-        }
+        self.remember_commentary(normalized);
         self.record_first_output(StreamOutputKind::Commentary);
         true
+    }
+
+    /// Atomically authorize and record one Codex commentary delivery.
+    ///
+    /// [`Self::try_emit_codex_commentary`] reserves a delivery and
+    /// [`Self::confirm_codex_commentary_delivered`] records it, so a caller that
+    /// does not own the fence between the two leaves a window in which another
+    /// caller can observe the text as neither reserved nor delivered. This
+    /// entry point closes that window: supersession, the visibility gate, the
+    /// in-flight reservation, and the turn-scoped dedup record all commit in one
+    /// call, so exactly one caller is told to deliver each normalized text per
+    /// turn.
+    ///
+    /// A successful callback must still call
+    /// [`Self::confirm_codex_commentary_delivered`] (which clears the
+    /// reservation and stamps first output), and a failed one must call
+    /// [`Self::cancel_codex_commentary_delivery`], which withdraws both the
+    /// reservation and the recorded text so a later attempt can retry.
+    pub fn claim_codex_commentary_delivery(
+        &mut self,
+        token: StreamWriterToken,
+        text: &str,
+        has_interim_callback: bool,
+    ) -> StreamEmitDecision {
+        let decision = self.try_emit_codex_commentary(token, text, has_interim_callback);
+        if !decision.allows_emission() {
+            return decision;
+        }
+        if let Some(visible) = visible_commentary(text) {
+            self.remember_commentary(commentary_dedup_key(visible));
+        }
+        decision
     }
 
     /// Release an unconfirmed commentary reservation after a failed callback.
     ///
     /// Returns whether a matching reservation owned by `token` was cleared.
     /// Failure to deliver must call this so the same normalized commentary can
-    /// be retried instead of staying suppressed as if it were concurrent.
+    /// be retried instead of staying suppressed as if it were concurrent. A
+    /// reservation taken by [`Self::claim_codex_commentary_delivery`] also
+    /// recorded the text, so releasing it withdraws that record as well;
+    /// withdrawing a reservation never touched by this token leaves a
+    /// confirmed record alone.
     pub fn cancel_codex_commentary_delivery(
         &mut self,
         token: StreamWriterToken,
@@ -457,7 +488,11 @@ impl StreamDeliveryFence {
             return false;
         };
         let normalized = commentary_dedup_key(visible);
-        self.remove_in_flight_commentary(token, &normalized)
+        let released = self.remove_in_flight_commentary(token, &normalized);
+        if released {
+            self.forget_commentary(&normalized);
+        }
+        released
     }
 
     /// Return the delivery decision for a tool-generation start notification.
@@ -518,6 +553,25 @@ impl StreamDeliveryFence {
             return false;
         };
         self.in_flight_commentary.remove(position).is_some()
+    }
+
+    /// Record one normalized key in the bounded turn-scoped commentary dedup set.
+    ///
+    /// Idempotent: recording an already-recorded key neither duplicates it nor
+    /// evicts an older entry.
+    fn remember_commentary(&mut self, normalized: String) {
+        if self.delivered_commentary.contains(&normalized) {
+            return;
+        }
+        if self.delivered_commentary.len() >= MAX_DELIVERED_COMMENTARY_TEXTS {
+            let _ = self.delivered_commentary.pop_front();
+        }
+        self.delivered_commentary.push_back(normalized);
+    }
+
+    /// Withdraw one normalized key from the commentary dedup set.
+    fn forget_commentary(&mut self, key: &str) {
+        self.delivered_commentary.retain(|entry| entry != key);
     }
 
     fn record_first_output(&mut self, kind: StreamOutputKind) {
@@ -685,6 +739,23 @@ impl SharedStreamDeliveryFence {
         fence.try_emit_codex_commentary(token, text, has_interim_callback)
     }
 
+    /// Atomically authorize and record one completed Codex commentary delivery.
+    ///
+    /// The dedup check, the in-flight reservation, and the recorded delivery
+    /// all commit inside one mutex hold, so two threads can never both observe
+    /// the same normalized text as undelivered and then both insert it. See
+    /// [`StreamDeliveryFence::claim_codex_commentary_delivery`] for the
+    /// confirm/cancel obligations that follow a permitted callback.
+    pub fn claim_codex_commentary_delivery(
+        &self,
+        token: StreamWriterToken,
+        text: &str,
+        has_interim_callback: bool,
+    ) -> StreamEmitDecision {
+        let mut fence = self.lock();
+        fence.claim_codex_commentary_delivery(token, text, has_interim_callback)
+    }
+
     /// Record live Codex commentary after its interim callback succeeds.
     ///
     /// Returns `false` without recording when the writer is now superseded or the
@@ -766,7 +837,7 @@ fn commentary_dedup_key(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Barrier, mpsc};
     use std::thread;
     use std::time::Duration;
 
@@ -1660,5 +1731,137 @@ mod tests {
         assert_eq!(visible_commentary("  trimmed note  "), Some("trimmed note"));
         assert_eq!(visible_commentary("   "), None);
         assert_eq!(visible_commentary(" (empty) "), None);
+    }
+
+    #[test]
+    fn claimed_commentary_delivery_records_before_the_callback_runs() {
+        let (mut fence, token) = claimed_fence();
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(token, "Checking tests now.", true),
+            StreamEmitDecision::Deliver
+        );
+        // The record is already committed, so neither a normalized repeat nor a
+        // second claim can authorize the same text twice.
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(token, "  Checking   tests now.\n", true),
+            StreamEmitDecision::Suppressed
+        );
+        assert_eq!(
+            fence.try_emit_codex_commentary(token, "Checking tests now.", true),
+            StreamEmitDecision::Suppressed
+        );
+        // Claiming alone never stamps first output; the callback outcome does.
+        assert_eq!(fence.first_output_kind(), None);
+        assert!(fence.confirm_codex_commentary_delivered(token, "Checking tests now."));
+        assert_eq!(
+            fence.first_output_kind(),
+            Some(StreamOutputKind::Commentary)
+        );
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(token, "Checking tests now.", true),
+            StreamEmitDecision::Suppressed
+        );
+
+        // The same gates as the two-step path still apply.
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(token, "Another note.", false),
+            StreamEmitDecision::Suppressed
+        );
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(token, "  \n\t ", true),
+            StreamEmitDecision::Suppressed
+        );
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(token, "Another note.", true),
+            StreamEmitDecision::Deliver
+        );
+    }
+
+    #[test]
+    fn withdrawn_claim_can_be_retried_but_a_confirmed_one_cannot() {
+        let (mut fence, token) = claimed_fence();
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(token, "Retry this note.", true),
+            StreamEmitDecision::Deliver
+        );
+        // A failed callback withdraws both the reservation and the record.
+        assert!(fence.cancel_codex_commentary_delivery(token, " Retry   this note. "));
+        assert!(!fence.cancel_codex_commentary_delivery(token, "Retry this note."));
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(token, "Retry this note.", true),
+            StreamEmitDecision::Deliver
+        );
+        assert!(fence.confirm_codex_commentary_delivered(token, "Retry this note."));
+
+        // A stale cancel from another token never erases a confirmed record,
+        // because it owns no matching reservation.
+        let second = fence.claim_writer();
+        assert!(!fence.cancel_codex_commentary_delivery(second, "Retry this note."));
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(second, "Retry this note.", true),
+            StreamEmitDecision::Suppressed
+        );
+    }
+
+    #[test]
+    fn concurrent_claimed_commentary_delivery_authorizes_exactly_one_writer() {
+        const ATTEMPTS: usize = 8;
+        let fence = Arc::new(SharedStreamDeliveryFence::new());
+        let token = fence.claim_writer();
+        let barrier = Arc::new(Barrier::new(ATTEMPTS));
+        let mut attempts = Vec::with_capacity(ATTEMPTS);
+        for _ in 0..ATTEMPTS {
+            let fence = Arc::clone(&fence);
+            let barrier = Arc::clone(&barrier);
+            attempts.push(thread::spawn(move || {
+                let _ = barrier.wait();
+                fence.claim_codex_commentary_delivery(token, "Checking tests now.", true)
+            }));
+        }
+        // Check and insert share one mutex hold, so exactly one attempt may
+        // deliver while the others observe the recorded text.
+        let decisions: Vec<StreamEmitDecision> = attempts
+            .into_iter()
+            .filter_map(|attempt| attempt.join().ok())
+            .collect();
+        assert_eq!(decisions.len(), ATTEMPTS);
+        assert_eq!(
+            decisions
+                .iter()
+                .filter(|decision| decision.allows_emission())
+                .count(),
+            1,
+            "{decisions:?}"
+        );
+        assert!(
+            decisions.iter().all(|decision| matches!(
+                decision,
+                StreamEmitDecision::Deliver | StreamEmitDecision::Suppressed
+            )),
+            "{decisions:?}"
+        );
+        assert!(fence.confirm_codex_commentary_delivered(token, "Checking tests now."));
+        assert_eq!(
+            fence.first_output_kind(),
+            Some(StreamOutputKind::Commentary)
+        );
+    }
+
+    #[test]
+    fn superseded_claim_never_records_commentary() {
+        let mut fence = StreamDeliveryFence::new();
+        let first = fence.claim_writer();
+        let second = fence.claim_writer();
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(first, "Stale note.", true),
+            StreamEmitDecision::DroppedSuperseded
+        );
+        assert_eq!(fence.dropped_callbacks(), 1);
+        assert!(!fence.cancel_codex_commentary_delivery(first, "Stale note."));
+        // A stale attempt never poisons the active writer's dedup set.
+        assert_eq!(
+            fence.claim_codex_commentary_delivery(second, "Stale note.", true),
+            StreamEmitDecision::Deliver
+        );
     }
 }

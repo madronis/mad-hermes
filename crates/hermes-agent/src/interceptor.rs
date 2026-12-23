@@ -166,19 +166,37 @@ impl ApprovalHandler for DenyAllApprovalHandler {
 }
 
 /// Observational hooks run immediately before and after tool execution.
+///
+/// The pre-execution hooks form a delegation chain:
+/// [`ToolInterceptor::before_tool_call`] defaults to
+/// [`ToolInterceptor::before_tool`], which defaults to
+/// [`ToolInterceptor::before_call`], which defaults to admitting the call. An
+/// implementation therefore only needs to override the longest hook it can
+/// service - but overriding a longer hook while leaving the shorter ones at
+/// their defaults re-opens the unguarded path for any caller that uses one of
+/// them. A fail-closed interceptor (such as `PlanModeInterceptor`) must
+/// override every pre-execution hook, and must enforce a given policy in
+/// exactly one place per invocation so a shared counter is never charged
+/// twice.
 #[async_trait::async_trait]
 pub trait ToolInterceptor: Send + Sync {
     /// Validate or observe a tool call before approval and execution.
+    ///
+    /// The default delegates to [`ToolInterceptor::before_tool`].
     async fn before_tool_call(&self, call: &ToolCall, _session_id: &SessionId) -> HermesResult<()> {
         self.before_tool(call).await
     }
 
     /// Compatibility hook without the session identifier.
+    ///
+    /// The default delegates to [`ToolInterceptor::before_call`].
     async fn before_tool(&self, call: &ToolCall) -> HermesResult<()> {
         self.before_call(call).await
     }
 
     /// Compatibility alias using the shortest hook name.
+    ///
+    /// The default admits the call.
     async fn before_call(&self, _call: &ToolCall) -> HermesResult<()> {
         Ok(())
     }
