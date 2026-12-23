@@ -1043,6 +1043,34 @@ impl CompressionHoldGate {
         })
     }
 
+    /// Publish the hygiene hook for the session's live fenced holder, if any.
+    ///
+    /// Production turn dispatch calls this before
+    /// [`Self::defer_in_place_turn`] so a fitting turn genuinely runs beside
+    /// its compression through the registered detached hygiene path instead
+    /// of falling back to the ordinary hold: whenever the session's
+    /// compression lock is held by an attempt this process attested as
+    /// watermark-fenced in-place, the attempt's fitting turns may run beside
+    /// it. Returns the owning guard, or `None` when the lock reads clear, the
+    /// holder is unnamed, or the holder is not attested in this process; the
+    /// caller must hold the guard for as long as the admission it published
+    /// for, because dropping it removes the hook and deactivates its marker.
+    pub async fn publish_detached_hygiene_for(
+        &self,
+        session_key: &str,
+        route: &DeferredRoute,
+    ) -> Option<DetachedHygiene> {
+        if session_key.is_empty() {
+            return None;
+        }
+        let read = tokio::time::timeout(DECISION_PROBE_TIMEOUT, self.reader.read(session_key))
+            .await
+            .ok()?;
+        let holder = read.holder()?;
+        self.register_detached_hygiene(session_key, holder, route.clone())
+            .ok()
+    }
+
     /// Return the marker for a fitting-turn attempt after confirming its holder.
     pub async fn defer_in_place_turn(
         &self,
@@ -2491,9 +2519,11 @@ mod tests {
         let _advancer = spawn_advancer(&timeline);
         let coordinator = Arc::new(coordinator_on_timeline(&timeline));
         attest_forever(&coordinator, "attempt-a");
+        // Dispatch probes the holder to publish its hygiene hook before it
+        // defers, so the script needs a reading for each probe.
         let reader = ScriptedLockReader::new(
             Arc::clone(&timeline),
-            vec![(Duration::ZERO, held("attempt-a"))],
+            vec![(Duration::ZERO, held("attempt-a")); 4],
         );
         let gate = gate_on(
             &coordinator,
@@ -2558,7 +2588,9 @@ mod tests {
         let timeline = VirtualTimeline::new();
         let _advancer = spawn_advancer(&timeline);
         let coordinator = Arc::new(coordinator_on_timeline(&timeline));
-        attest_forever(&coordinator, "attempt-a");
+        // The holder is not attested in this process - like another process's
+        // attempt - so its turns cannot run beside it through the registered
+        // detached hygiene path and every fresh turn waits the full budget.
         let reader = ScriptedLockReader::new(
             Arc::clone(&timeline),
             vec![(Duration::ZERO, held("attempt-a")); 64],

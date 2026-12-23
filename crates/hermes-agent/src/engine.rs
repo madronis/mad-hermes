@@ -50,7 +50,10 @@ use hermes_storage::{
 use hermes_terminal::{BackgroundProcessRegistry, ExecOutput, ExecRequest, TerminalBackend};
 use hermes_tools::deferred::TOOL_CALL_NAME;
 use hermes_tools::registry::ToolRegistry;
-use hermes_tools::trait_def::{SubagentCallback, ToolContext, ToolResult};
+use hermes_tools::trait_def::{
+    SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD, SubagentCallback,
+    ToolContext, ToolResult,
+};
 use time::OffsetDateTime;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
@@ -1219,9 +1222,6 @@ impl AIAgent {
         store: Arc<StateStore>,
         responses: Vec<String>,
     ) -> HermesResult<Self> {
-        config.home.ensure_layout()?;
-        let workspace_root = config.workspace_root.clone();
-        let home = config.home.clone();
         let responses: Vec<ChatResponse> = responses
             .into_iter()
             .map(|text| ChatResponse {
@@ -1231,7 +1231,24 @@ impl AIAgent {
                 model: "mock-model".to_owned(),
             })
             .collect();
-        let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(responses));
+        Self::new_scripted_with_provider(config, store, Arc::new(MockProvider::new(responses)))
+    }
+
+    /// Build a scripted agent around a caller-supplied provider handle.
+    ///
+    /// Unlike [`Self::new_scripted`], the provider keeps its own name and
+    /// queued responses, so higher layers can exercise route identity against
+    /// a provider whose canonical name differs from the configured provider
+    /// alias (a preset alias such as `"qwen"` whose provider reports
+    /// `"alibaba"`, for example).
+    pub fn new_scripted_with_provider(
+        config: AgentConfig,
+        store: Arc<StateStore>,
+        provider: Arc<dyn LlmProvider>,
+    ) -> HermesResult<Self> {
+        config.home.ensure_layout()?;
+        let workspace_root = config.workspace_root.clone();
+        let home = config.home.clone();
         let tools = Arc::new(ToolRegistry::new());
         let skills = Arc::new(SkillManager::new(&home, Vec::new()));
         let secrets = Arc::new(SecretScope::in_memory());
@@ -4927,6 +4944,12 @@ impl AIAgent {
             .provider
             .complete_with_cancellation_metadata(&request, Some(sender), cancel)
             .await;
+        if result.is_ok() {
+            // The request reached the provider, so the pixels it carried are
+            // model-visible: record every pending screenshot delivery ticket
+            // so the next identical capture is omitted instead of re-sent.
+            self.confirm_delivered_screenshots(session_id, &request.messages);
+        }
         if let Err(error) = forwarder.await {
             tracing::warn!(error = %Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref())), "stream forwarding task failed");
         }
@@ -4980,6 +5003,33 @@ impl AIAgent {
             self.persist_interrupted_stream(session_id)?;
         }
         result
+    }
+
+    /// Confirm the pending screenshot delivery tickets a request carried.
+    ///
+    /// A capture counts as delivered only when its pixels are part of the
+    /// provider request this turn actually sent, so the tool that captured the
+    /// frame records the delivery and the next identical capture is answered
+    /// with the omission note instead of a second copy of the image. Tool
+    /// results without the pending metadata fields are ignored, and a tool
+    /// without a screenshot ledger confirms nothing.
+    fn confirm_delivered_screenshots(&self, session_id: &SessionId, messages: &[Message]) {
+        for message in messages {
+            let Some(tool_name) = message.name.as_deref() else {
+                continue;
+            };
+            if message.role != Role::Tool
+                || !message.content.contains(SCREENSHOT_DELIVERY_PENDING_FIELD)
+            {
+                continue;
+            }
+            let Some(ticket) = pending_screenshot_ticket(&message.content) else {
+                continue;
+            };
+            if let Some(tool) = self.tools.get(tool_name) {
+                tool.confirm_delivered_screenshot(session_id.as_str(), &ticket);
+            }
+        }
     }
 
     fn persist_interrupted_stream(&self, session_id: &SessionId) -> HermesResult<()> {
@@ -6285,6 +6335,27 @@ fn tool_failure_status(result: &ToolResult) -> Option<ToolFailureStatus> {
 fn format_tool_result_for_model(result: &ToolResult, output: &str) -> String {
     tool_failure_status(result)
         .map_or_else(|| output.to_owned(), |status| status.format_output(output))
+}
+
+/// Extract the pending screenshot delivery ticket from one tool result body.
+///
+/// Returns `None` unless the body is tool JSON that marks a screenshot as
+/// pending delivery; a ticket that is absent or empty never confirms, so an
+/// unconfirmed capture is delivered again by the next identical one.
+fn pending_screenshot_ticket(content: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    if value
+        .get(SCREENSHOT_DELIVERY_PENDING_FIELD)
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return None;
+    }
+    value
+        .get(SCREENSHOT_DELIVERY_TICKET_FIELD)
+        .and_then(serde_json::Value::as_str)
+        .filter(|ticket| !ticket.is_empty())
+        .map(str::to_owned)
 }
 
 /// Build a failed tool result retaining the transport error kind.
@@ -11003,6 +11074,61 @@ mod tests {
         }
     }
 
+    struct ScreenshotSpyTool {
+        confirmations: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait::async_trait]
+    impl Tool for ScreenshotSpyTool {
+        fn name(&self) -> &str {
+            "computer_use"
+        }
+
+        fn description(&self) -> &str {
+            "Capture a screenshot carrying a pending delivery ticket."
+        }
+
+        fn toolset(&self) -> &str {
+            "test"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "additionalProperties": true})
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> HermesResult<ToolResult> {
+            // Mirrors the browser computer-use screenshot result: pixels plus
+            // the pending metadata fields the runner confirms once the image
+            // is part of the provider request it actually sends.
+            Ok(ToolResult {
+                output: serde_json::json!({
+                    "action": "screenshot",
+                    "full_page": false,
+                    "mime_type": "image/png",
+                    "image_base64": "aGVsbG8gc2NyZWVu",
+                    "screenshot_delivery_pending": true,
+                    "screenshot_delivery_ticket": "ticket-spy-1",
+                })
+                .to_string(),
+                is_error: false,
+                metadata: serde_json::Value::Null,
+            })
+        }
+
+        fn confirm_delivered_screenshot(&self, session: &str, ticket: &str) -> bool {
+            self.confirmations
+                .lock()
+                .unwrap()
+                .push((session.to_owned(), ticket.to_owned()));
+            true
+        }
+    }
+
     struct GoogleThoughtProvider {
         completion: ProviderCompletion,
     }
@@ -11187,6 +11313,49 @@ mod tests {
         assert_eq!(stored[4].tool_call_id.as_deref(), Some("call_bad"));
         assert!(stored[4].content.contains("Invalid JSON arguments"));
         assert_ne!(stored[4].content, "ok");
+    }
+
+    #[tokio::test]
+    async fn delivered_provider_requests_confirm_pending_screenshot_tickets() {
+        let confirmations = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ScreenshotSpyTool {
+            confirmations: Arc::clone(&confirmations),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let batch = completed_tool_calls(vec![ToolCall {
+            id: "call_shot".to_owned(),
+            name: "computer_use".to_owned(),
+            arguments: serde_json::json!({"action": "screenshot"}),
+        }]);
+        let (agent, provider, _dir) =
+            agent_with_recorded_provider(config, registry, vec![batch, stop_response()]);
+        let session = agent.new_session("screenshot-delivery", "cli").unwrap();
+
+        let outcome = agent
+            .run_turn(&session.id, "capture the screen", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "done");
+        assert_eq!(provider.recorded_requests().len(), 2);
+        // The ticket was confirmed exactly once, for the owning session, after
+        // the request carrying the screenshot was delivered.
+        assert_eq!(
+            confirmations.lock().unwrap().as_slice(),
+            [(session.id.as_str().to_owned(), "ticket-spy-1".to_owned())]
+        );
+        let requests = provider.recorded_requests();
+        let carried = requests[1].messages.iter().any(|message| {
+            message.role == Role::Tool
+                && message.name.as_deref() == Some("computer_use")
+                && message.content.contains("ticket-spy-1")
+        });
+        assert!(
+            carried,
+            "the second provider request must carry the screenshot tool result"
+        );
     }
 
     #[tokio::test]

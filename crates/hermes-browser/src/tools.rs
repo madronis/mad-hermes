@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_tools::{Tool, ToolContext, ToolResult};
+// Re-exported so the crate-level path for the shared delivery metadata
+// fields stays stable now that the contract lives in `hermes-tools`.
+pub use hermes_tools::{SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -45,11 +48,6 @@ const SCREEN_UNCHANGED_NOTE: &str = "Screen unchanged since the previous capture
      identical for the same target in this session, so the image was omitted to save context. The \
      earlier screenshot may no longer be in the request, so take another capture when you need the \
      pixels, and treat this result's metadata as the current state.";
-
-/// Metadata field carrying the opaque ticket for an unconfirmed screenshot.
-pub const SCREENSHOT_DELIVERY_TICKET_FIELD: &str = "screenshot_delivery_ticket";
-/// Metadata flag marking a screenshot whose delivery is not confirmed yet.
-pub const SCREENSHOT_DELIVERY_PENDING_FIELD: &str = "screenshot_delivery_pending";
 
 /// Longest redacted failure detail carried by an uncertain input outcome.
 const MAX_UNCERTAIN_DETAIL_CHARS: usize = 512;
@@ -1921,6 +1919,10 @@ impl Tool for ComputerUseTool {
             Err(error) => Err(redact_browser_error(&self.redactor, &ctx.secrets, error)),
         }
     }
+
+    fn confirm_delivered_screenshot(&self, session: &str, ticket: &str) -> bool {
+        self.screenshots.confirm(session, ticket)
+    }
 }
 
 impl ComputerUseTool {
@@ -3427,6 +3429,49 @@ mod tests {
             .await
             .unwrap();
         assert!(other_frame.metadata.get("image_base64").is_some());
+    }
+
+    #[tokio::test]
+    async fn computer_use_delivery_confirmation_reaches_the_ledger_through_the_tool_trait() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(ScriptedBackend::new(PNG_FRAME_A, []));
+        let tool: Arc<dyn Tool> = Arc::new(ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        ));
+
+        // The capture delivers the pixels with a pending ticket, exactly as
+        // the production engine sees the tool result.
+        let captured = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(captured.metadata["image_base64"], PNG_FRAME_A);
+        assert_eq!(captured.metadata[SCREENSHOT_DELIVERY_PENDING_FIELD], true);
+        let ticket = captured.metadata[SCREENSHOT_DELIVERY_TICKET_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // The runner confirms through the shared tool trait - the same path
+        // hermes-agent drives once a provider request carried the screenshot -
+        // and the one-shot confirmation records the delivery exactly once.
+        assert!(tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &ticket));
+        assert!(
+            !tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &ticket),
+            "confirmation through the trait is one-shot"
+        );
+
+        // The confirmed frame now hits the dedup omission path: the next
+        // identical capture answers with the note, not a second image.
+        let omitted = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(omitted.metadata["screen_unchanged"], true);
+        assert_eq!(omitted.metadata.get("image_base64"), None);
+        assert_eq!(omitted.metadata.get(SCREENSHOT_DELIVERY_TICKET_FIELD), None);
     }
 
     #[tokio::test]

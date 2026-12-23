@@ -1072,6 +1072,11 @@ pub enum AgentEvent {
         label: String,
         /// Current state (`running`, `completed`, `failed`).
         state: String,
+        /// Unique run identity of the reporting delegation. A continued run of
+        /// the same child reports a fresh, distinct one, so a client can tell
+        /// a new run from a late frame of a finished run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation_id: Option<String>,
     },
     /// Turn completed with final response and usage.
     TurnCompleted {

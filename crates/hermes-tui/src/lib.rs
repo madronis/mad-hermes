@@ -1030,6 +1030,7 @@ mod tests {
                 child_id: SessionId(format!("child-{index}")),
                 label: "worker".to_owned(),
                 state: "running".to_owned(),
+                delegation_id: None,
             });
         }
         assert_eq!(state.subagents.len(), crate::state::MAX_SUBAGENTS);

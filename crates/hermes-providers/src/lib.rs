@@ -89,7 +89,7 @@ pub use provider_selection::{
 pub use responses::OpenAiResponsesProvider;
 pub use router::{
     AuxiliaryTask, DEFAULT_FALLBACK_COOLDOWN, FallbackEntry, FallbackProvider, ProviderRoute,
-    ProviderRouter,
+    ProviderRouter, canonical_provider_name,
 };
 pub use types::{
     ChatRequest, ChatResponse, ChunkSender, CompletionMetadata, LlmProvider, MockProvider,

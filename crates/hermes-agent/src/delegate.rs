@@ -894,6 +894,16 @@ pub(crate) struct DelegateRegistration {
     generation: u64,
 }
 
+impl DelegateRegistration {
+    /// Unique run identity of this delegation, shared by every lifecycle
+    /// notice the run emits. Generations are globally unique per registry and
+    /// minted fresh for every registration, so a continued run of the same
+    /// child reports a distinct identity from the run it continued.
+    fn delegation_id(&self) -> String {
+        format!("delegation-{}", self.generation)
+    }
+}
+
 impl Drop for DelegateRegistration {
     fn drop(&mut self) {
         let mut running = lock_unpoisoned(&self.registry.running);
@@ -1009,7 +1019,7 @@ struct SubagentRunGuard {
     agent: AIAgent,
     child_session_id: SessionId,
     prompt: String,
-    _registration: DelegateRegistration,
+    registration: DelegateRegistration,
     armed: bool,
 }
 
@@ -1027,9 +1037,14 @@ impl SubagentRunGuard {
             agent: agent.clone(),
             child_session_id,
             prompt,
-            _registration: registration,
+            registration,
             armed: true,
         }
+    }
+
+    /// Unique run identity shared by this delegation's lifecycle notices.
+    fn delegation_id(&self) -> String {
+        self.registration.delegation_id()
     }
 
     fn disarm(&mut self) {
@@ -2194,6 +2209,7 @@ where
                     child_id: child_session_id.clone(),
                     label: sanitized_role.clone(),
                     state: "completed".to_owned(),
+                    delegation_id: Some(run_guard.delegation_id()),
                 },
             );
             Ok(SubagentOutcome {
@@ -2238,6 +2254,7 @@ where
                     child_id: child_session_id.clone(),
                     label: sanitized_role.clone(),
                     state: "failed".to_owned(),
+                    delegation_id: Some(run_guard.delegation_id()),
                 },
             );
             Ok(SubagentOutcome {
@@ -2339,6 +2356,7 @@ fn admit_child_session(
             child_id: child.id.clone(),
             label: sanitized_role.clone(),
             state: "running".to_owned(),
+            delegation_id: Some(run_guard.delegation_id()),
         },
     );
     Ok((token, child.id, run_guard, sanitized_role))
@@ -2408,6 +2426,7 @@ fn continue_child_session(
             child_id: child_session_id.clone(),
             label: sanitized_role.clone(),
             state: "running".to_owned(),
+            delegation_id: Some(run_guard.delegation_id()),
         },
     );
     Ok((token, child_session_id.clone(), run_guard, sanitized_role))
@@ -3525,6 +3544,7 @@ mod tests {
                     child_id,
                     label,
                     state,
+                    ..
                 } if child_id == child_session_id => Some((state, label)),
                 _ => None,
             })
@@ -3559,7 +3579,27 @@ mod tests {
                     child_id,
                     label,
                     state,
+                    ..
                 } if child_id == *child_session_id => Some((state, label)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every `SubagentUpdated` run identity emitted for `child_session_id`,
+    /// paired with its state in emission order.
+    fn collect_delegation_updates(
+        events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+        child_session_id: &SessionId,
+    ) -> Vec<(String, Option<String>)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::SubagentUpdated {
+                    child_id,
+                    state,
+                    delegation_id,
+                    ..
+                } if child_id == *child_session_id => Some((state, delegation_id)),
                 _ => None,
             })
             .collect()
@@ -3770,6 +3810,96 @@ mod tests {
                 .iter()
                 .any(|message| { message.content.contains("continue after the first task") })
         );
+    }
+
+    #[tokio::test]
+    async fn continued_runs_report_a_fresh_nonempty_delegation_id() {
+        let harness = parallel_harness();
+        let parent = harness
+            .agent
+            .new_session("Continued identity parent", "cli")
+            .unwrap();
+        let mut events = harness.agent.subscribe();
+
+        let first = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            SubagentSpec {
+                role: "worker".to_owned(),
+                prompt: "initial child task".to_owned(),
+                max_iterations: 2,
+                output_schema: None,
+            },
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(first.ok);
+        let child_session_id = first.child_session_id.clone();
+
+        let first_updates = collect_delegation_updates(&mut events, &child_session_id);
+        assert_eq!(
+            first_updates
+                .iter()
+                .map(|(state, _)| state.as_str())
+                .collect::<Vec<_>>(),
+            ["running", "completed"]
+        );
+        for (state, delegation_id) in &first_updates {
+            let identity = delegation_id.as_deref().unwrap_or_default();
+            assert!(
+                !identity.is_empty(),
+                "{state} notice of the initial run carried no delegation id"
+            );
+        }
+        let initial_identity = first_updates
+            .first()
+            .and_then(|(_, delegation_id)| delegation_id.clone())
+            .unwrap_or_default();
+        assert_ne!(initial_identity, "");
+
+        let continued = continue_subagent_in_workspace(
+            Arc::clone(&harness.agent),
+            parent.id,
+            &child_session_id,
+            "continue the same child with a fresh identity",
+            2,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(continued.ok, "{}", continued.summary);
+
+        let second_updates = collect_delegation_updates(&mut events, &child_session_id);
+        assert_eq!(
+            second_updates
+                .iter()
+                .map(|(state, _)| state.as_str())
+                .collect::<Vec<_>>(),
+            ["running", "completed"]
+        );
+        for (state, delegation_id) in &second_updates {
+            let identity = delegation_id.as_deref().unwrap_or_default();
+            assert!(
+                !identity.is_empty(),
+                "{state} notice of the continued run carried no delegation id"
+            );
+        }
+        let continued_identity = second_updates
+            .first()
+            .and_then(|(_, delegation_id)| delegation_id.clone())
+            .unwrap_or_default();
+        assert_ne!(continued_identity, "");
+        assert_ne!(continued_identity, initial_identity);
+        // One run reports one identity: every notice of the continued run
+        // agrees on the fresh identity, never the finished run's.
+        for (_, delegation_id) in &second_updates {
+            assert_eq!(delegation_id.as_deref(), Some(continued_identity.as_str()));
+        }
     }
 
     const SCOPED_PROMPT_SECRET: &str = "only-the-profile-knows-584731";

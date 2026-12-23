@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { normalizeAgentEvent } from "@/api/gatewayClient";
 import {
   applySubagentUpdate,
   beginSubagentTurn,
@@ -15,6 +16,20 @@ function runningRollup(childId = "child-1", delegationId?: string): SubagentRoll
     label: "Researcher",
     state: "running",
     ...(delegationId === undefined ? {} : { delegationId }),
+  });
+}
+
+/** Apply one gateway frame exactly the way the dashboard reducer does. */
+function applyGatewayFrame(rollup: SubagentRollup, frame: unknown): SubagentRollup {
+  const event = normalizeAgentEvent(frame);
+  if (event === null || event.type !== "subagent_updated") {
+    throw new Error(`frame did not normalize to a subagent update: ${JSON.stringify(frame)}`);
+  }
+  return applySubagentUpdate(rollup, {
+    childId: event.child_id,
+    label: event.label,
+    state: event.state,
+    delegationId: event.delegation_id,
   });
 }
 
@@ -202,5 +217,54 @@ describe("subagent rollup", () => {
     // The oldest identities fall out first.
     expect(next.retired[0]?.childId).toBe("child-5");
     expect(next.retired.at(-1)?.childId).toBe(`child-${MAX_RETIRED_SUBAGENTS + 4}`);
+  });
+
+  it("transitions a retired child cleanly through the gateway frames the backend emits", () => {
+    // The frames below mirror the gateway's serialized `subagent_updated`
+    // events: a run identity is present, fresh, and nonempty for every notice
+    // of a run, and a continued run of the same child reports a new one.
+    let rollup = applyGatewayFrame(EMPTY_SUBAGENT_ROLLUP, {
+      type: "subagent_updated",
+      child_id: "child-1",
+      label: "Researcher",
+      state: "running",
+      delegation_id: "delegation-1",
+    });
+    expect(rollup.rows).toMatchObject([
+      { childId: "child-1", state: "running", delegationId: "delegation-1" },
+    ]);
+
+    rollup = applyGatewayFrame(rollup, {
+      type: "subagent_updated",
+      child_id: "child-1",
+      label: "Researcher",
+      state: "completed",
+      delegation_id: "delegation-1",
+    });
+    expect(rollup.rows[0]).toMatchObject({ state: "completed", delegationId: "delegation-1" });
+
+    const pruned = beginSubagentTurn(rollup);
+    expect(pruned.rows).toEqual([]);
+    expect(pruned.retired).toEqual([{ childId: "child-1", delegationId: "delegation-1" }]);
+
+    // The continued run's fresh identity retires the finished one and takes
+    // the row; a late frame of the finished run never comes back.
+    const continued = applyGatewayFrame(pruned, {
+      type: "subagent_updated",
+      child_id: "child-1",
+      label: "Researcher",
+      state: "running",
+      delegation_id: "delegation-2",
+    });
+    expect(continued.rows).toMatchObject([
+      { childId: "child-1", state: "running", delegationId: "delegation-2" },
+    ]);
+    expect(applyGatewayFrame(continued, {
+      type: "subagent_updated",
+      child_id: "child-1",
+      label: "Researcher",
+      state: "running",
+      delegation_id: "delegation-1",
+    })).toBe(continued);
   });
 });

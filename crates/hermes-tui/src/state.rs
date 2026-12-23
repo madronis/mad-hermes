@@ -659,6 +659,7 @@ impl AppState {
                 child_id,
                 label,
                 state,
+                ..
             } => {
                 if let Some(item) = self
                     .subagents

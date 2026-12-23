@@ -4805,12 +4805,33 @@ async fn run_controlled_turn_traced(
     // A fitting turn may proceed beside a confirmed live fenced attempt. Every
     // other fresh turn waits, then loads the history that attempt commits.
     let mut deferred_compression = None;
+    let mut detached_hygiene = None;
     if let Some(gate) = controls.compression_hold_gate() {
+        // The engine's final send builds its route from the live provider's
+        // name, which production constructs from the canonicalized preset id
+        // rather than the raw configured spelling. Canonicalize the configured
+        // provider the same way here, so an accepted alias (`"qwen"`, `" Qwen "`,
+        // mixed case) yields one route identity at admission and at send;
+        // otherwise the detached marker never matches and valid turns are
+        // suppressed while their fenced compression runs.
         let (provider, base_url) = agent.hermes_config().map_or_else(
             || (String::new(), None),
-            |config| (config.provider.clone(), config.base_url.clone()),
+            |config| {
+                (
+                    hermes_providers::canonical_provider_name(&config.provider),
+                    config.base_url.clone(),
+                )
+            },
         );
         let route = hermes_agent::DeferredRoute::new(provider, base_url, agent.current_model());
+        // Publish the live fenced holder's hygiene hook first, so this turn's
+        // admission genuinely runs through the registered detached path
+        // instead of falling back to the ordinary hold. The guard is held for
+        // the turn: its marker gates the final send while the attempt stays
+        // live, and dropping it removes only this turn's registration.
+        detached_hygiene = gate
+            .publish_detached_hygiene_for(session_id.as_str(), &route)
+            .await;
         deferred_compression = gate.defer_in_place_turn(session_id.as_str(), &route).await;
         if deferred_compression.is_none() {
             let displacement = CancelWatchDisplacement {
@@ -4871,6 +4892,10 @@ async fn run_controlled_turn_traced(
         agent.execute_turn(&turn_session_id, &prompt, events.clone(), cancel.clone()),
     )
     .await;
+    // The turn has returned, so the hygiene registration published for its
+    // admission is no longer needed: its marker gated the final send, and the
+    // next fitting turn re-publishes while the attempt stays live.
+    drop(detached_hygiene);
     // The backend has returned (success, failure, or cancellation). Keep the slot reserved while
     // final events are emitted, but atomically close it to Stop and steer before doing any of that
     // work. This is the Rust equivalent of storing a claim's return result before settlement.
@@ -14488,7 +14513,7 @@ mod approval_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod turn_control_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -14790,6 +14815,284 @@ mod turn_control_tests {
 
         drop(received);
         assert_eq!(task.await.unwrap().unwrap().content, "done");
+    }
+
+    #[tokio::test]
+    async fn production_turn_dispatch_defers_through_registered_detached_hygiene() {
+        struct DispatchProbeAgent {
+            gate: Arc<crate::compression_lock::CompressionHoldGate>,
+            route: hermes_agent::DeferredRoute,
+            marker_holder: std::sync::Mutex<Option<String>>,
+            marker_active: std::sync::Mutex<bool>,
+        }
+
+        #[async_trait]
+        impl GatewayAgent for DispatchProbeAgent {
+            async fn execute_turn(
+                &self,
+                session_id: &SessionId,
+                _prompt: &str,
+                _events: Option<EventSender>,
+                _cancel: watch::Receiver<bool>,
+            ) -> HermesResult<TurnOutput> {
+                // While the turn runs, the dispatch holds the hygiene guard
+                // it published, so the registered path must hand a concurrent
+                // fitting turn the live holder's deferred marker.
+                let marker = self
+                    .gate
+                    .defer_in_place_turn(session_id.as_str(), &self.route)
+                    .await;
+                *self.marker_holder.lock().unwrap() =
+                    marker.as_ref().map(|marker| marker.holder().to_owned());
+                *self.marker_active.lock().unwrap() = marker
+                    .as_ref()
+                    .is_some_and(hermes_agent::DeferredCompression::is_active);
+                Ok(TurnOutput {
+                    content: "done".to_owned(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        // Production construction: the served registry's compression hold
+        // gate over a real state store.
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let controls = Arc::new(TurnControls::with_store_compression_hold(Arc::clone(
+            &store,
+        )));
+        let gate = controls
+            .compression_hold_gate()
+            .expect("the served registry arms the compression hold gate");
+        let session_id = SessionId("live-fenced-hygiene".to_owned());
+        let now = OffsetDateTime::now_utc();
+        store
+            .create_session(&hermes_core::SessionMetadata {
+                id: session_id.clone(),
+                title: "live fenced hygiene".to_owned(),
+                platform: "gateway".to_owned(),
+                provider: "mock".to_owned(),
+                model: "hermes".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let route = hermes_agent::DeferredRoute::new(String::new(), None, "hermes");
+
+        // A live in-process compression attempt: the durable lease the engine
+        // claims, attested to the process-wide coordinator a watermark-fenced
+        // compressor reaches.
+        let holder = "engine-test-live-fenced";
+        assert!(
+            store
+                .try_acquire_compression_lock(&session_id, holder, 600)
+                .unwrap()
+        );
+        let coordinator = crate::compression_lock::global_compression_coordinator();
+        let bound = coordinator
+            .lease_bound(Duration::from_secs(600))
+            .expect("a lease bound fits the clock range");
+        coordinator.attest_in_place_fenced(holder, bound);
+
+        // Before a turn dispatches, no hygiene hook is registered for it.
+        assert!(
+            gate.defer_in_place_turn(session_id.as_str(), &route)
+                .await
+                .is_none()
+        );
+
+        let probe = Arc::new(DispatchProbeAgent {
+            gate: Arc::clone(&gate),
+            route: route.clone(),
+            marker_holder: std::sync::Mutex::new(None),
+            marker_active: std::sync::Mutex::new(false),
+        });
+        // The ordinary hold would wait the full turn-hold budget behind the
+        // live lease; the registered hygiene path admits the turn at once.
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_controlled_turn(
+                Arc::clone(&probe) as Arc<dyn GatewayAgent>,
+                Arc::clone(&controls),
+                session_id.clone(),
+                "hello".to_owned(),
+                None,
+            ),
+        )
+        .await
+        .expect("the fitting turn is admitted without the ordinary hold")
+        .expect("the fitting turn runs beside its fenced holder");
+        assert_eq!(output.content, "done");
+
+        // The dispatch published the holder's hygiene hook and the
+        // registered path returned its deferred marker while the turn ran.
+        assert_eq!(probe.marker_holder.lock().unwrap().as_deref(), Some(holder));
+        assert!(*probe.marker_active.lock().unwrap());
+
+        // The published hook leaves with the turn, and the attestation leaves
+        // with the attempt, so a later fitting turn waits again.
+        assert!(
+            gate.defer_in_place_turn(session_id.as_str(), &route)
+                .await
+                .is_none()
+        );
+        coordinator.withdraw(holder);
+        assert!(store.release_compression_lock(&session_id, holder).unwrap());
+    }
+
+    /// A scripted provider that reports the canonical preset id, exactly like
+    /// a production provider built through the router, while keeping the
+    /// mock's request recording for send-path assertions.
+    struct CanonicalNamedProvider {
+        canonical: String,
+        inner: hermes_providers::MockProvider,
+    }
+
+    #[async_trait]
+    impl hermes_providers::LlmProvider for CanonicalNamedProvider {
+        fn name(&self) -> &str {
+            &self.canonical
+        }
+
+        async fn complete(
+            &self,
+            request: &hermes_providers::ChatRequest,
+            stream_tx: Option<hermes_providers::ChunkSender>,
+        ) -> HermesResult<hermes_providers::ChatResponse> {
+            self.inner.complete(request, stream_tx).await
+        }
+    }
+
+    #[tokio::test]
+    async fn production_turn_alias_provider_admission_route_matches_send_route() {
+        // A mixed-case, padded provider preset alias: production builds its
+        // provider from the canonical preset id ("alibaba") while the raw
+        // config keeps the accepted alias spelling. The engine's final send
+        // builds its route from the live provider's name, so the admission
+        // route must canonicalize the configured provider the same way or
+        // the detached marker never matches and the send gate suppresses
+        // every turn dispatched beside the live fenced compression.
+        let alias = " Qwen ";
+        let canonical = hermes_providers::canonical_provider_name(alias);
+        assert_eq!(canonical, "alibaba");
+        assert_ne!(alias, canonical);
+
+        // Production construction: the served registry's compression hold
+        // gate over the same real state store the agent persists through.
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let controls = Arc::new(TurnControls::with_store_compression_hold(Arc::clone(
+            &store,
+        )));
+        let gate = controls
+            .compression_hold_gate()
+            .expect("the served registry arms the compression hold gate");
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = HermesConfig {
+            provider: alias.to_owned(),
+            model: "qwen-plus".to_owned(),
+            ..Default::default()
+        };
+        let provider = Arc::new(CanonicalNamedProvider {
+            canonical: canonical.clone(),
+            inner: hermes_providers::MockProvider::new(vec![hermes_providers::ChatResponse {
+                message: Message::assistant(
+                    "alias route admitted beside the live fence".to_owned(),
+                    None,
+                    Vec::new(),
+                ),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "qwen-plus".to_owned(),
+            }]),
+        });
+        let agent = Arc::new(
+            AIAgent::new_scripted_with_provider(
+                hermes_agent::AgentConfig {
+                    config,
+                    context_window: 128_000,
+                    workspace_root: workspace,
+                    home,
+                },
+                Arc::clone(&store),
+                provider.clone(),
+            )
+            .unwrap(),
+        );
+
+        let session_id = SessionId("alias-route-live-fenced".to_owned());
+        agent.ensure_session(&session_id, "gateway").unwrap();
+
+        // A live in-process compression attempt: the durable lease the engine
+        // claims, attested to the process-wide coordinator a watermark-fenced
+        // compressor reaches.
+        let holder = "engine-test-live-fenced-alias";
+        assert!(
+            store
+                .try_acquire_compression_lock(&session_id, holder, 600)
+                .unwrap()
+        );
+        let coordinator = crate::compression_lock::global_compression_coordinator();
+        let bound = coordinator
+            .lease_bound(Duration::from_secs(600))
+            .expect("a lease bound fits the clock range");
+        coordinator.attest_in_place_fenced(holder, bound);
+
+        // Before a turn dispatches, no hygiene hook is registered for it.
+        let canonical_route =
+            hermes_agent::DeferredRoute::new(canonical, None, agent.current_model());
+        assert!(
+            gate.defer_in_place_turn(session_id.as_str(), &canonical_route)
+                .await
+                .is_none()
+        );
+
+        // The provider reports the canonical preset id, exactly like a
+        // production provider built through the router, so a nonempty answer
+        // with a recorded provider request proves the admission handed this
+        // turn a marker whose route matches the send route: with the raw
+        // alias in the admission route the send would be deferred, the turn
+        // would return empty output, and the provider would record nothing.
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_controlled_turn(
+                agent,
+                Arc::clone(&controls),
+                session_id.clone(),
+                "hello".to_owned(),
+                None,
+            ),
+        )
+        .await
+        .expect("the fitting turn is admitted without the ordinary hold")
+        .expect("the fitting turn runs beside its fenced holder");
+        assert_ne!(output.content, "");
+        assert!(output.content.contains("alias route admitted"));
+
+        // The provider genuinely received the send while the attempt was
+        // still the live holder of this session's compression lock.
+        let recorded = provider.inner.recorded_requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].model, "qwen-plus");
+        assert_eq!(
+            store
+                .compression_lock_holder(&session_id)
+                .unwrap()
+                .as_deref(),
+            Some(holder)
+        );
+
+        // The attestation leaves with the attempt, so a later fitting turn
+        // waits again.
+        coordinator.withdraw(holder);
+        assert!(store.release_compression_lock(&session_id, holder).unwrap());
     }
 
     #[test]
@@ -15197,6 +15500,80 @@ mod turn_control_tests {
             .unwrap();
         assert!(*sse_cancel_rx.borrow());
         drop(sse_active);
+    }
+
+    #[tokio::test]
+    async fn subagent_updates_carry_their_delegation_id_over_native_ws_events() {
+        let (events_tx, events_rx) = mpsc::channel(4);
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel(8);
+        let forwarder = spawn_ws_event_forwarder_inner(
+            events_rx,
+            &outgoing_tx,
+            SessionId("ws-subagent-identity".to_owned()),
+            None,
+            None,
+            Duration::from_secs(2),
+            None,
+            WsRedactionScopes {
+                gateway: None,
+                profile: None,
+            },
+        );
+        events_tx
+            .send(AgentEvent::SubagentUpdated {
+                child_id: SessionId("child-1".to_owned()),
+                label: "verifier".to_owned(),
+                state: "running".to_owned(),
+                delegation_id: Some("delegation-7".to_owned()),
+            })
+            .await
+            .unwrap();
+        events_tx
+            .send(AgentEvent::SubagentUpdated {
+                child_id: SessionId("child-2".to_owned()),
+                label: "researcher".to_owned(),
+                state: "failed".to_owned(),
+                delegation_id: None,
+            })
+            .await
+            .unwrap();
+        drop(events_tx);
+        tokio::time::timeout(Duration::from_secs(2), forwarder)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut frames = Vec::new();
+        while let Ok(message) = outgoing_rx.try_recv() {
+            let WsMessage::Text(text) = message else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+                continue;
+            };
+            frames.push(value);
+        }
+        let subagent_frames: Vec<&Value> = frames
+            .iter()
+            .filter(|frame| {
+                frame["method"] == "event" && frame["params"]["event"]["type"] == "subagent_updated"
+            })
+            .collect();
+        assert_eq!(subagent_frames.len(), 2);
+        let identified = subagent_frames[0];
+        assert_eq!(
+            identified["params"]["event"]["child_id"],
+            json!("child-1".to_owned())
+        );
+        assert_eq!(
+            identified["params"]["event"]["delegation_id"],
+            json!("delegation-7".to_owned())
+        );
+        // An event without a run identity keeps the compact frame shape, so a
+        // client can distinguish a bare notice from a continued run's identity.
+        let bare = subagent_frames[1];
+        assert_eq!(bare["params"]["event"]["child_id"], json!("child-2"));
+        assert!(bare["params"]["event"].get("delegation_id").is_none());
     }
 
     #[test]

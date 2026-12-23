@@ -1218,7 +1218,15 @@ where
     Ok(None)
 }
 
-fn canonical_provider_name(provider: &str) -> String {
+/// Return the canonical provider identifier for a configured provider name.
+///
+/// The input is trimmed and ASCII-lowercased, then mapped to its preset id
+/// when a curated preset matches the normalized name or one of its aliases
+/// (`"qwen"` resolves to `"alibaba"`, for example). Names without a preset
+/// keep their normalized form, so every accepted alias, mixed-case, or padded
+/// spelling of one provider collapses to a single canonical route identity.
+#[must_use]
+pub fn canonical_provider_name(provider: &str) -> String {
     let normalized = provider.trim().to_ascii_lowercase();
     find_provider_preset(&normalized).map_or(normalized, |preset| preset.id.to_owned())
 }

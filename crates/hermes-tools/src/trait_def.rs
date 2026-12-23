@@ -48,6 +48,16 @@ impl From<ToolError> for HermesError {
     }
 }
 
+/// Metadata field carrying the opaque ticket for an unconfirmed screenshot.
+///
+/// A tool result that delivers screenshot pixels sets this field (with
+/// [`SCREENSHOT_DELIVERY_PENDING_FIELD`]) so the runner can confirm the
+/// delivery once the image is part of the provider request it actually sends.
+pub const SCREENSHOT_DELIVERY_TICKET_FIELD: &str = "screenshot_delivery_ticket";
+
+/// Metadata flag marking a screenshot whose delivery is not confirmed yet.
+pub const SCREENSHOT_DELIVERY_PENDING_FIELD: &str = "screenshot_delivery_pending";
+
 /// Asynchronous callback used by delegation tools to start and await a
 /// subagent, receiving the delegated prompt, a short task label, and a shared
 /// optional JSON Schema enforced against the child turn's final response.
@@ -238,6 +248,19 @@ pub trait Tool: Send + Sync {
     /// Validate and execute the tool with `args`.
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext)
     -> HermesResult<ToolResult>;
+
+    /// Confirm that a screenshot this tool delivered reached the model.
+    ///
+    /// The runner calls this once a tool result carrying a pending screenshot
+    /// delivery ticket (the [`SCREENSHOT_DELIVERY_TICKET_FIELD`] and
+    /// [`SCREENSHOT_DELIVERY_PENDING_FIELD`] metadata fields) is part of the
+    /// provider request it actually sends. `session` is the owning session
+    /// and `ticket` the opaque value from the result. Returns whether the
+    /// pending ticket was confirmed; tools without a screenshot delivery
+    /// ledger report `false`.
+    fn confirm_delivered_screenshot(&self, _session: &str, _ticket: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
