@@ -65,8 +65,10 @@ const MAX_SECRET_CHARS: usize = 1_024;
 /// Maximum signature-header length, in characters.
 const MAX_SIGNATURE_CHARS: usize = 512;
 
-/// Replay-cache entry lifetime, in seconds: twice the maximum clock skew.
-const REPLAY_TTL_SECS: i64 = HOME_ASSISTANT_MAX_CLOCK_SKEW_SECS * 2;
+/// Replay-cache entry lifetime, in seconds: one second longer than twice the
+/// maximum clock skew so the earliest accepted callback stays cached through
+/// the last instant its timestamp is still fresh.
+const REPLAY_TTL_SECS: i64 = HOME_ASSISTANT_MAX_CLOCK_SKEW_SECS * 2 + 1;
 
 /// Maximum replay-cache entries before the oldest are evicted.
 const MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
@@ -1275,6 +1277,44 @@ mod tests {
         assert!(adapter.verify_webhook_hmac(&fresh, body, &fresh_signature));
         // Replaying it is still rejected.
         assert!(!adapter.verify_webhook_hmac(&fresh, body, &fresh_signature));
+    }
+
+    #[test]
+    fn replay_ttl_covers_the_full_inclusive_timestamp_window() {
+        let adapter = default_adapter();
+        let secret = test_secret("webhook");
+        let timestamp_secs = 1_700_000_000_i64;
+        let timestamp = timestamp_secs.to_string();
+        let body = br#"{"event":{"sender_id":"user_1","text":"hello"}}"#;
+        let signature = hmac_signature(secret.as_str(), &timestamp, body);
+
+        let earliest = OffsetDateTime::from_unix_timestamp(
+            timestamp_secs - HOME_ASSISTANT_MAX_CLOCK_SKEW_SECS,
+        )
+        .unwrap();
+        assert!(
+            adapter.verify_webhook_hmac_at(&timestamp, body, &signature, earliest),
+            "timestamp at the earliest inclusive boundary was rejected"
+        );
+
+        // At the latest still-fresh instant the cache must retain the digest.
+        let last_fresh = OffsetDateTime::from_unix_timestamp(
+            timestamp_secs + HOME_ASSISTANT_MAX_CLOCK_SKEW_SECS,
+        )
+        .unwrap();
+        assert!(
+            !adapter.verify_webhook_hmac_at(&timestamp, body, &signature, last_fresh),
+            "an identical callback was replayed at the latest inclusive boundary"
+        );
+
+        let stale = OffsetDateTime::from_unix_timestamp(
+            timestamp_secs + HOME_ASSISTANT_MAX_CLOCK_SKEW_SECS + 1,
+        )
+        .unwrap();
+        assert!(
+            !adapter.verify_webhook_hmac_at(&timestamp, body, &signature, stale),
+            "a timestamp beyond the skew window was accepted"
+        );
     }
 
     #[test]

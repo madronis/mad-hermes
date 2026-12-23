@@ -72,8 +72,13 @@ const MAX_SIGNATURE_CHARS: usize = 512;
 /// Maximum verified callback digests retained for replay defense.
 const MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
 
-/// How long a verified callback digest blocks replays (twice the skew window).
-const REPLAY_CACHE_TTL: Duration = Duration::from_secs(7_200);
+/// How long a verified callback digest blocks replays.
+///
+/// Timestamp freshness is inclusive at both ends of the skew window, so one
+/// second beyond twice [`DINGTALK_MAX_CLOCK_SKEW_SECS`] keeps the digest cached
+/// through the last instant its timestamp is still accepted.
+const REPLAY_CACHE_TTL: Duration =
+    Duration::from_secs(DINGTALK_MAX_CLOCK_SKEW_SECS.unsigned_abs() * 2 + 1);
 
 /// Configuration for the DingTalk custom robot adapter.
 ///
@@ -327,12 +332,26 @@ fn signature_for_timestamp(secret: &str, timestamp: &str) -> HermesResult<String
 struct ReplayCache {
     /// Verified digests with their recording time.
     seen: HashMap<[u8; 32], Instant>,
+    /// Test-only clock override for exercising TTL boundaries.
+    #[cfg(test)]
+    clock: Option<Instant>,
 }
 
 impl ReplayCache {
+    /// Current cache time, honoring the test-only clock override.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            if let Some(clock) = self.clock {
+                return clock;
+            }
+        }
+        Instant::now()
+    }
+
     /// Record a digest, evicting expired and oldest entries beyond capacity.
     fn record(&mut self, digest: [u8; 32]) {
-        let now = Instant::now();
+        let now = self.now();
         self.seen
             .retain(|_, recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL);
         while self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
@@ -351,9 +370,10 @@ impl ReplayCache {
 
     /// Whether a digest was recorded and is still inside the TTL.
     fn contains(&self, digest: &[u8; 32]) -> bool {
-        self.seen.get(digest).is_some_and(|recorded| {
-            Instant::now().saturating_duration_since(*recorded) < REPLAY_CACHE_TTL
-        })
+        let now = self.now();
+        self.seen
+            .get(digest)
+            .is_some_and(|recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL)
     }
 }
 
@@ -403,6 +423,8 @@ impl DingTalkAdapter {
             auth: PairingAuth::new(pairing)?,
             replay_cache: Arc::new(Mutex::new(ReplayCache {
                 seen: HashMap::new(),
+                #[cfg(test)]
+                clock: None,
             })),
         })
     }
@@ -885,6 +907,11 @@ mod tests {
         DingTalkAdapter::new(config, test_secret("pairing")).unwrap()
     }
 
+    /// Install a deterministic replay-cache clock for TTL-boundary tests.
+    fn set_replay_cache_clock(adapter: &DingTalkAdapter, clock: Instant) {
+        lock_replay_cache(&adapter.replay_cache).clock = Some(clock);
+    }
+
     #[test]
     fn identifiers_reject_injection_and_oversize_values() {
         assert_eq!(
@@ -1026,6 +1053,61 @@ mod tests {
             .verify_and_parse_webhook_at(&payload, &later, &later_signature, now)
             .unwrap();
         assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn replay_ttl_covers_the_full_inclusive_timestamp_window() {
+        let adapter = default_adapter();
+        let timestamp_secs = 1_700_000_000_i64;
+        let timestamp = timestamp_secs.to_string();
+        let secret = test_secret("secret");
+        let signature = signature_for_timestamp(&secret, &timestamp).unwrap();
+        let payload = serde_json::json!({
+            "conversationId": "cid-1",
+            "senderStaffId": "staff-1",
+            "text": { "content": "hello" },
+        });
+        let first_seen = Instant::now();
+        set_replay_cache_clock(&adapter, first_seen);
+
+        let earliest =
+            OffsetDateTime::from_unix_timestamp(timestamp_secs - DINGTALK_MAX_CLOCK_SKEW_SECS)
+                .unwrap();
+        let accepted = adapter
+            .verify_and_parse_webhook_at(&payload, &timestamp, &signature, earliest)
+            .unwrap();
+        assert_eq!(accepted.len(), 1);
+
+        // At the latest still-fresh instant the cache must retain the digest.
+        let last_fresh =
+            OffsetDateTime::from_unix_timestamp(timestamp_secs + DINGTALK_MAX_CLOCK_SKEW_SECS)
+                .unwrap();
+        set_replay_cache_clock(
+            &adapter,
+            first_seen
+                + Duration::from_secs(u64::try_from(DINGTALK_MAX_CLOCK_SKEW_SECS).unwrap() * 2),
+        );
+        let replay = adapter
+            .verify_and_parse_webhook_at(&payload, &timestamp, &signature, last_fresh)
+            .unwrap_err();
+        assert!(
+            matches!(&replay, HermesError::Security(message) if message.contains("already verified")),
+            "{replay}"
+        );
+
+        let stale =
+            OffsetDateTime::from_unix_timestamp(timestamp_secs + DINGTALK_MAX_CLOCK_SKEW_SECS + 1)
+                .unwrap();
+        let stale_replay = adapter
+            .verify_and_parse_webhook_at(&payload, &timestamp, &signature, stale)
+            .unwrap_err();
+        assert!(
+            matches!(
+                &stale_replay,
+                HermesError::Security(message) if message.contains("signature verification failed")
+            ),
+            "{stale_replay}"
+        );
     }
 
     #[test]
