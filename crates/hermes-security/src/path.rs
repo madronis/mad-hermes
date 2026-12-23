@@ -1493,6 +1493,37 @@ impl PathPolicy {
     where
         F: FnOnce(&Path, &[u8]) -> HermesResult<Vec<u8>>,
     {
+        self.update_file_atomic_bounded_inner(path, max_bytes, false, transform)
+    }
+
+    /// Bounded variant of [`PathPolicy::update_file_atomic`] that additionally
+    /// refuses a target with more than one hard link.
+    ///
+    /// On Unix the link count is checked on the exact descriptor that is read
+    /// and atomically replaced, so a link added between any separate check and
+    /// this update cannot redirect the write through the second name.
+    pub fn update_file_atomic_bounded_single_link<F>(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+        transform: F,
+    ) -> HermesResult<(PathBuf, usize)>
+    where
+        F: FnOnce(&Path, &[u8]) -> HermesResult<Vec<u8>>,
+    {
+        self.update_file_atomic_bounded_inner(path, max_bytes, true, transform)
+    }
+
+    fn update_file_atomic_bounded_inner<F>(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+        require_single_link: bool,
+        transform: F,
+    ) -> HermesResult<(PathBuf, usize)>
+    where
+        F: FnOnce(&Path, &[u8]) -> HermesResult<Vec<u8>>,
+    {
         #[cfg(unix)]
         {
             let (stack, file_name, resolved) =
@@ -1502,6 +1533,13 @@ impl PathPolicy {
                 .map_or_else(|| self.root_dir.as_fd(), |(_, fd)| fd.as_fd());
             let file = open_regular_file_at(parent_fd, &file_name, &resolved, "write target")?;
             let stat = fstat(file.as_fd()).map_err(std::io::Error::from)?;
+            if require_single_link && stat.st_nlink > 1 {
+                return Err(SecurityViolation::PathEscape(format!(
+                    "write target '{}' has multiple hard links",
+                    resolved.display()
+                ))
+                .into());
+            }
             let expected = stat_identity(&stat);
             let mode = Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO);
             let original = read_update_contents(&file, &resolved, max_bytes)?;
@@ -1529,6 +1567,7 @@ impl PathPolicy {
         }
         #[cfg(not(unix))]
         {
+            let _ = require_single_link;
             validate_raw_path(path, true, "write target")?;
             let resolved = self.check_write(path)?;
             let meta = std::fs::symlink_metadata(&resolved)?;
@@ -4332,5 +4371,51 @@ mod tests {
         let created = verify_rename_target_fallback(&missing, None)
             .unwrap_or_else(|error| panic!("missing unpinned target refused: {error}"));
         assert!(created, "an unpinned write may create its target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_file_atomic_bounded_single_link_refuses_hard_linked_targets() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let target = policy.root().join("target.txt");
+        let alias = policy.root().join("alias.txt");
+        std::fs::write(&target, b"original\n")
+            .unwrap_or_else(|error| panic!("write target: {error}"));
+        std::fs::hard_link(&target, &alias)
+            .unwrap_or_else(|error| panic!("create hard link: {error}"));
+
+        let error = policy
+            .update_file_atomic_bounded_single_link(Path::new("target.txt"), 1024, |_, _| {
+                Ok(b"updated\n".to_vec())
+            })
+            .err()
+            .unwrap_or_else(|| panic!("hard-linked update target accepted"));
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap_or_else(|error| panic!("read target: {error}")),
+            b"original\n".to_vec()
+        );
+        assert_eq!(
+            std::fs::read(&alias).unwrap_or_else(|error| panic!("read alias: {error}")),
+            b"original\n".to_vec()
+        );
+
+        std::fs::remove_file(&alias).unwrap_or_else(|error| panic!("remove hard link: {error}"));
+        let (_, bytes_written) = policy
+            .update_file_atomic_bounded_single_link(Path::new("target.txt"), 1024, |_, _| {
+                Ok(b"updated\n".to_vec())
+            })
+            .unwrap_or_else(|error| panic!("single-link update failed: {error}"));
+        assert_eq!(bytes_written, b"updated\n".len());
+        assert_eq!(
+            std::fs::read(&target).unwrap_or_else(|error| panic!("read updated target: {error}")),
+            b"updated\n".to_vec()
+        );
     }
 }

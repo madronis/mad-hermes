@@ -332,14 +332,10 @@ pub fn validate_oauth_probe_url(raw: &str) -> HermesResult<Url> {
 impl fmt::Debug for RefreshedCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let token = self.access_token.trim();
-        let base_url = self.base_url.as_deref().map(|url| {
-            let without_token = if token.is_empty() {
-                url.to_owned()
-            } else {
-                url.replace(token, "[REDACTED]")
-            };
-            Redactor::redact_text(&without_token, None)
-        });
+        let base_url = self
+            .base_url
+            .as_deref()
+            .map(|url| redacted_base_url_origin(url, token));
         formatter
             .debug_struct("RefreshedCredential")
             .field("access_token", &"[REDACTED]")
@@ -349,8 +345,42 @@ impl fmt::Debug for RefreshedCredential {
     }
 }
 
+/// Render only a base URL's origin for diagnostics.
+///
+/// Paths, queries, fragments, and userinfo can carry attacker-supplied secrets,
+/// including percent-encoded bearer tokens, so they are never rendered. A URL
+/// that cannot be reduced to a safe origin, or whose host contains the
+/// credential, becomes a fixed placeholder.
+fn redacted_base_url_origin(base_url: &str, credential: &str) -> String {
+    const REDACTED_URL: &str = "[REDACTED_URL]";
+    let Ok(mut url) = Url::parse(base_url) else {
+        return REDACTED_URL.to_owned();
+    };
+    let Some(host) = url.host_str() else {
+        return REDACTED_URL.to_owned();
+    };
+    if !credential.is_empty()
+        && host
+            .to_ascii_lowercase()
+            .contains(&credential.to_ascii_lowercase())
+    {
+        return REDACTED_URL.to_owned();
+    }
+    if url.set_username("").is_err() || url.set_password(None).is_err() {
+        return REDACTED_URL.to_owned();
+    }
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    let origin = url.origin();
+    if matches!(&origin, url::Origin::Opaque(_)) {
+        return REDACTED_URL.to_owned();
+    }
+    origin.ascii_serialization()
+}
+
 /// Wire-compatible snapshot of one watched provider's OAuth health.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderAuthHealth {
     /// Normalized provider slug.
     pub provider: String,
@@ -371,6 +401,34 @@ pub struct ProviderAuthHealth {
     /// Named profile, with the default profile represented as `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Bounded slot component derived from the caller-supplied profile.
+    ///
+    /// The wire `profile` field carries the normalized display value, so an
+    /// overlong profile is stored there as `sha256:<digest>`. That value is
+    /// indistinguishable on the wire from a caller-supplied profile that is
+    /// already a literal digest, while the two must occupy different store
+    /// slots. The derived component is therefore kept private and out of the
+    /// serialized payload.
+    #[serde(skip)]
+    profile_slot_id: Option<String>,
+}
+
+impl PartialEq for ProviderAuthHealth {
+    /// Compare only the eight serialized wire fields.
+    ///
+    /// The private slot component is derived state: a snapshot decoded from the
+    /// wire has no derived component, yet it must compare equal to the snapshot
+    /// it was encoded from.
+    fn eq(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.provider_label == other.provider_label
+            && self.status == other.status
+            && self.cli_command == other.cli_command
+            && self.checked_at == other.checked_at
+            && self.reason == other.reason
+            && self.detail == other.detail
+            && self.profile == other.profile
+    }
 }
 
 impl ProviderAuthHealth {
@@ -379,7 +437,9 @@ impl ProviderAuthHealth {
     /// The provider slug is trimmed and ASCII-lowercased. Detail text is
     /// whitespace-collapsed, secret-redacted, omitted when empty, and truncated
     /// to [`MAX_DETAIL_CHARS`] Unicode scalar values with a trailing ellipsis.
-    /// The `default` profile is normalized to `None`.
+    /// The `default` profile is normalized to `None`, and the store slot
+    /// component is derived from the profile before normalization so an
+    /// overlong profile and a literal digest profile never share a slot.
     #[must_use]
     pub fn new(
         provider: impl AsRef<str>,
@@ -397,6 +457,7 @@ impl ProviderAuthHealth {
             "hermes login".to_owned()
         };
         let detail = normalize_detail(detail.as_ref());
+        let profile_slot_id = raw_profile_slot_id(profile);
         let profile = normalize_profile(profile);
         Self {
             provider,
@@ -407,6 +468,7 @@ impl ProviderAuthHealth {
             reason,
             detail,
             profile,
+            profile_slot_id,
         }
     }
 }
@@ -742,9 +804,8 @@ impl ProviderAuthHealthStore {
         now_secs: f64,
     ) -> Vec<ProviderAuthHealth> {
         let mut snapshot = Vec::with_capacity(WATCHED_OAUTH_PROVIDERS.len());
-        let profile_key = normalize_profile(profile);
         for provider in WATCHED_OAUTH_PROVIDERS {
-            let key = slot_key(home_key, provider, profile_key.as_deref());
+            let key = slot_key(home_key, provider, profile);
             let cached = {
                 let state = lock_or_recover(&self.inner);
                 state.slots.get(&key).and_then(|slot| slot.health.clone())
@@ -753,12 +814,7 @@ impl ProviderAuthHealthStore {
                 cached
             } else {
                 let Ok(evaluated) = evaluate_provider_auth_health(
-                    backend,
-                    provider,
-                    false,
-                    profile_key.as_deref(),
-                    false,
-                    now_secs,
+                    backend, provider, false, profile, false, now_secs,
                 ) else {
                     continue;
                 };
@@ -987,7 +1043,7 @@ impl ProviderAuthHealthStore {
         if !is_watched_provider(&provider) {
             return AuthHealthCommit::rejected(None, health);
         }
-        let key = slot_key(home_key, &provider, health.profile.as_deref());
+        let key = slot_key_from_health(home_key, &provider, &health);
         let new_is_rejection = is_live_401(&health);
         let mut state = lock_or_recover(&self.inner);
         if !state.ensure_slot(&key) {
@@ -1058,8 +1114,45 @@ fn slot_key(home_key: &str, provider: &str, profile: Option<&str>) -> SlotKey {
     (
         bounded_slot_identifier(home_key),
         normalize_provider(provider),
-        normalize_profile(profile).map(|profile| bounded_slot_identifier(&profile)),
+        raw_profile_slot_id(profile),
     )
+}
+
+/// Build the slot key for an already-constructed snapshot.
+///
+/// The snapshot carries the slot component derived from the caller-supplied
+/// profile, so a profile whose wire value was normalized to `sha256:<digest>`
+/// still maps to the slot it was evaluated for. Snapshots without a derived
+/// component (for example ones decoded from the wire) fall back to deriving it
+/// from the wire profile.
+fn slot_key_from_health(home_key: &str, provider: &str, health: &ProviderAuthHealth) -> SlotKey {
+    let profile_slot_id = health
+        .profile_slot_id
+        .clone()
+        .or_else(|| raw_profile_slot_id(health.profile.as_deref()));
+    (
+        bounded_slot_identifier(home_key),
+        normalize_provider(provider),
+        profile_slot_id,
+    )
+}
+
+/// Derive the store slot component from a caller-supplied profile.
+///
+/// The empty and `default` profiles share the default slot. Every other profile
+/// is bounded by [`bounded_slot_identifier`], so a profile within
+/// [`MAX_SLOT_KEY_BYTES`] always lands in the `raw:` namespace and an overlong
+/// profile lands in the `sha256:` namespace. The namespaces are disjoint, which
+/// keeps a literal `sha256:<digest>` profile (`raw:sha256:<digest>`) distinct
+/// from the overlong profile that hashes to the same digest
+/// (`sha256:<digest>`).
+fn raw_profile_slot_id(profile: Option<&str>) -> Option<String> {
+    let trimmed = profile.unwrap_or_default().trim();
+    if trimmed.is_empty() || trimmed == "default" {
+        None
+    } else {
+        Some(bounded_slot_identifier(trimmed))
+    }
 }
 
 /// Normalize a caller-supplied slot identifier into a bounded, collision-free
@@ -1124,9 +1217,26 @@ fn supports_active_probe(provider: &str) -> bool {
     matches!(provider, "openai-codex" | "anthropic")
 }
 
+/// Normalize a caller-supplied profile into its bounded wire value.
+///
+/// This value is what callers and the serialized payload observe, so an
+/// overlong profile becomes `sha256:<digest>`. It is display data, not a slot
+/// identifier: the store derives its slot component with
+/// [`raw_profile_slot_id`] so a literal `sha256:<digest>` profile cannot alias
+/// the overlong profile that produced the same digest.
 fn normalize_profile(profile: Option<&str>) -> Option<String> {
     let profile = profile.unwrap_or_default().trim();
-    (!profile.is_empty() && profile != "default").then(|| profile.to_owned())
+    if profile.is_empty() || profile == "default" {
+        return None;
+    }
+    if profile.len() > MAX_SLOT_KEY_BYTES {
+        Some(format!(
+            "sha256:{}",
+            Redactor::sha256_hex(profile.as_bytes())
+        ))
+    } else {
+        Some(profile.to_owned())
+    }
 }
 
 fn normalize_detail(detail: &str) -> Option<String> {
@@ -1485,6 +1595,271 @@ mod tests {
     }
 
     #[test]
+    fn overlong_profile_is_wire_normalized_and_slot_keyed_by_its_digest() {
+        let profile = "p".repeat(10 * 1024);
+        let expected = format!("sha256:{}", Redactor::sha256_hex(profile.as_bytes()));
+        let health = ProviderAuthHealth::new(
+            "nous",
+            AuthHealthStatus::Healthy,
+            None,
+            "",
+            Some(&profile),
+            1.0,
+        );
+        assert_eq!(health.profile.as_deref(), Some(expected.as_str()));
+        assert!(
+            health
+                .profile
+                .as_deref()
+                .is_some_and(|profile| profile.len() <= MAX_SLOT_KEY_BYTES)
+        );
+
+        let raw_key = slot_key("home", "nous", Some(&profile));
+        let snapshot_key = slot_key_from_health("home", "nous", &health);
+        assert_eq!(raw_key, snapshot_key);
+        assert_eq!(raw_key.2.as_deref(), Some(expected.as_str()));
+
+        // The normalized wire value must never be reinterpreted as a slot
+        // identifier: doing so would reintroduce the namespace collision.
+        let literal_key = format!("raw:{expected}");
+        assert_eq!(
+            slot_key("home", "nous", health.profile.as_deref())
+                .2
+                .as_deref(),
+            Some(literal_key.as_str())
+        );
+
+        let short = ProviderAuthHealth::new(
+            "nous",
+            AuthHealthStatus::Healthy,
+            None,
+            "",
+            Some(" work "),
+            2.0,
+        );
+        assert_eq!(short.profile.as_deref(), Some("work"));
+        assert_eq!(
+            slot_key("home", "nous", short.profile.as_deref())
+                .2
+                .as_deref(),
+            Some("raw:work")
+        );
+    }
+
+    #[test]
+    fn literal_digest_profile_and_overlong_profile_never_share_a_slot() {
+        let store = ProviderAuthHealthStore::new();
+        let home = "home";
+        let overlong_profile = "p".repeat(10 * 1024);
+        let digest_profile = format!(
+            "sha256:{}",
+            Redactor::sha256_hex(overlong_profile.as_bytes())
+        );
+        assert!(overlong_profile.len() > MAX_SLOT_KEY_BYTES);
+        assert!(digest_profile.len() <= MAX_SLOT_KEY_BYTES);
+
+        let overlong_slot = digest_profile.clone();
+        let digest_slot = format!("raw:{digest_profile}");
+        assert_ne!(overlong_slot, digest_slot);
+
+        assert_eq!(
+            slot_key(home, "nous", Some(&overlong_profile)).2.as_deref(),
+            Some(overlong_slot.as_str())
+        );
+        assert_eq!(
+            slot_key(home, "nous", Some(&digest_profile)).2.as_deref(),
+            Some(digest_slot.as_str())
+        );
+
+        let overlong_health = ProviderAuthHealth::new(
+            "nous",
+            AuthHealthStatus::Healthy,
+            None,
+            "",
+            Some(&overlong_profile),
+            1.0,
+        );
+        let digest_health = ProviderAuthHealth::new(
+            "nous",
+            AuthHealthStatus::Healthy,
+            None,
+            "",
+            Some(&digest_profile),
+            1.0,
+        );
+        assert_eq!(
+            overlong_health.profile.as_deref(),
+            Some(digest_profile.as_str())
+        );
+        assert_eq!(
+            digest_health.profile.as_deref(),
+            Some(digest_profile.as_str())
+        );
+        // Both snapshots are identical on the wire, which is why the slot
+        // component cannot be reconstructed from the serialized profile.
+        assert_eq!(overlong_health, digest_health);
+        assert_eq!(
+            slot_key_from_health(home, "nous", &overlong_health)
+                .2
+                .as_deref(),
+            Some(overlong_slot.as_str())
+        );
+        assert_eq!(
+            slot_key_from_health(home, "nous", &digest_health)
+                .2
+                .as_deref(),
+            Some(digest_slot.as_str())
+        );
+
+        // snapshot_all populates only the overlong namespace.
+        let backend = FakeBackend::default();
+        let overlong_snapshot = store.snapshot_all(&backend, home, Some(&overlong_profile), 2.0);
+        assert_eq!(overlong_snapshot.len(), WATCHED_OAUTH_PROVIDERS.len());
+        for health in &overlong_snapshot {
+            assert_eq!(health.profile.as_deref(), Some(digest_profile.as_str()));
+            assert_eq!(
+                slot_key_from_health(home, &health.provider, health)
+                    .2
+                    .as_deref(),
+                Some(overlong_slot.as_str())
+            );
+        }
+        assert!(
+            store
+                .current_health_for_profile(home, "nous", Some(&digest_profile))
+                .is_none()
+        );
+
+        // A causal rejection on the literal digest profile must not touch the
+        // healthy snapshot cached under the overlong profile.
+        let rejection = store
+            .record_causal_failure(
+                home,
+                "nous",
+                "digest profile rejected",
+                Some(&digest_profile),
+                3.0,
+            )
+            .expect("digest profile rejection");
+        assert_eq!(rejection.status, AuthHealthStatus::Stale);
+        assert_eq!(rejection.profile.as_deref(), Some(digest_profile.as_str()));
+        assert_eq!(
+            store.revision_for_profile(home, "nous", Some(&overlong_profile)),
+            0
+        );
+        assert_eq!(
+            store.revision_for_profile(home, "nous", Some(&digest_profile)),
+            1
+        );
+        assert_eq!(
+            store
+                .current_health_for_profile(home, "nous", Some(&overlong_profile))
+                .expect("overlong profile health")
+                .status,
+            AuthHealthStatus::Healthy
+        );
+        assert_eq!(
+            store
+                .current_health_for_profile(home, "nous", Some(&digest_profile))
+                .expect("digest profile health")
+                .reason,
+            Some(StaleReason::ApiRejected401)
+        );
+
+        // An observation built from the overlong profile commits to the
+        // overlong slot even though its wire profile is the digest.
+        let observation = ProviderAuthHealth::new(
+            "nous",
+            AuthHealthStatus::Stale,
+            Some(StaleReason::ProbeUnreachable),
+            "overlong profile probe unreachable",
+            Some(&overlong_profile),
+            4.0,
+        );
+        let committed = store.commit_observation(home, "nous", observation);
+        assert!(committed.committed);
+        assert_eq!(
+            committed.health.profile.as_deref(),
+            Some(digest_profile.as_str())
+        );
+        assert_eq!(
+            store
+                .current_health_for_profile(home, "nous", Some(&overlong_profile))
+                .expect("overlong profile health")
+                .reason,
+            Some(StaleReason::ProbeUnreachable)
+        );
+        let digest_current = store
+            .current_health_for_profile(home, "nous", Some(&digest_profile))
+            .expect("digest profile health");
+        assert_eq!(digest_current.status, AuthHealthStatus::Stale);
+        assert_eq!(digest_current.reason, Some(StaleReason::ApiRejected401));
+        assert_eq!(
+            digest_current.detail.as_deref(),
+            Some("digest profile rejected")
+        );
+
+        // A verified refresh of the literal digest profile stays in its slot.
+        let refresh_backend = FakeBackend::default()
+            .with_refresh(Ok(Some(RefreshedCredential::new("digest-profile-token"))));
+        let restored =
+            store.refresh_and_restore(&refresh_backend, home, "nous", Some(&digest_profile), 5.0);
+        assert!(restored.committed);
+        assert_eq!(restored.health.status, AuthHealthStatus::Healthy);
+        assert_eq!(
+            store.verified_revision_for_profile(home, "nous", Some(&digest_profile)),
+            2
+        );
+        assert_eq!(
+            store.verified_revision_for_profile(home, "nous", Some(&overlong_profile)),
+            0
+        );
+        assert_eq!(
+            store.revision_for_profile(home, "nous", Some(&overlong_profile)),
+            1
+        );
+        let overlong_current = store
+            .current_health_for_profile(home, "nous", Some(&overlong_profile))
+            .expect("overlong profile health");
+        assert_eq!(overlong_current.status, AuthHealthStatus::Stale);
+        assert_eq!(overlong_current.reason, Some(StaleReason::ProbeUnreachable));
+        let digest_current = store
+            .current_health_for_profile(home, "nous", Some(&digest_profile))
+            .expect("digest profile health");
+        assert_eq!(digest_current.status, AuthHealthStatus::Healthy);
+        assert_eq!(digest_current.reason, None);
+
+        let mut expected_profiles = vec![Some(digest_slot.clone()), Some(overlong_slot.clone())];
+        expected_profiles.sort();
+        {
+            let state = store.inner.lock().expect("store inner");
+            assert_eq!(state.slots.len(), WATCHED_OAUTH_PROVIDERS.len() + 1);
+            let mut nous_profiles = state
+                .slots
+                .keys()
+                .filter(|(_, provider, _)| provider == "nous")
+                .map(|(_, _, profile)| profile.clone())
+                .collect::<Vec<_>>();
+            nous_profiles.sort();
+            assert_eq!(nous_profiles, expected_profiles);
+        }
+
+        // The derived slot component stays off the wire while the eight
+        // serialized fields round-trip through `PartialEq` unchanged.
+        let encoded = serde_json::to_value(&overlong_health).expect("health json");
+        assert!(encoded.get("profile_slot_id").is_none());
+        assert_eq!(encoded["profile"], json!(digest_profile));
+        let decoded: ProviderAuthHealth =
+            serde_json::from_value(encoded.clone()).expect("decoded health");
+        assert!(decoded.profile_slot_id.is_none());
+        assert_eq!(decoded, overlong_health);
+        assert_eq!(
+            serde_json::to_value(&decoded).expect("re-encoded health"),
+            encoded
+        );
+    }
+
+    #[test]
     fn stale_reason_wire_strings_are_exact() {
         for (reason, wire) in [
             (StaleReason::RefreshRejected, "refresh_rejected"),
@@ -1576,6 +1951,34 @@ mod tests {
         let debug = format!("{credential:?}");
         assert!(!debug.contains(&secret_val), "{debug}");
         assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[test]
+    fn refreshed_credential_debug_never_renders_path_or_percent_encoded_token() {
+        let secret_val = ["sample", "/val+", "1234567890"].concat();
+        let encoded = "sample%2Fval%2B1234567890";
+        let base_url = format!("https://api.example.com/v1/{encoded}?credential={secret_val}#frag");
+        let credential =
+            RefreshedCredential::new(secret_val.clone()).with_base_url(base_url.as_str());
+        assert_eq!(credential.base_url(), Some(base_url.as_str()));
+        let debug = format!("{credential:?}");
+        assert!(!debug.contains(&secret_val), "{debug}");
+        assert!(!debug.contains(encoded), "{debug}");
+        assert!(!debug.contains("%2F"), "{debug}");
+        assert!(!debug.contains("/v1/"), "{debug}");
+        assert!(!debug.contains("credential="), "{debug}");
+        assert!(!debug.contains("#frag"), "{debug}");
+        assert!(debug.contains("https://api.example.com"), "{debug}");
+    }
+
+    #[test]
+    fn refreshed_credential_debug_redacts_credential_bearing_host() {
+        let secret_val = "host-secret-value";
+        let mut credential = RefreshedCredential::new(secret_val);
+        credential.base_url = Some(format!("https://{secret_val}.example.com/v1"));
+        let debug = format!("{credential:?}");
+        assert!(!debug.contains(secret_val), "{debug}");
+        assert!(debug.contains("[REDACTED_URL]"), "{debug}");
     }
 
     #[test]
@@ -2600,6 +3003,10 @@ mod tests {
         let profile_two = format!("{profile_prefix}-two");
         assert!(profile_one.len() > MAX_SLOT_KEY_BYTES);
         assert!(profile_two.len() > MAX_SLOT_KEY_BYTES);
+        let expected_profile_one =
+            format!("sha256:{}", Redactor::sha256_hex(profile_one.as_bytes()));
+        let expected_profile_two =
+            format!("sha256:{}", Redactor::sha256_hex(profile_two.as_bytes()));
 
         let work = store.commit_if_current_revision(
             &home_one,
@@ -2636,8 +3043,14 @@ mod tests {
         let other_health = store
             .current_health_for_profile(&home_one, "anthropic", Some(&profile_two))
             .expect("second overlong profile");
-        assert_eq!(work_health.profile.as_deref(), Some(profile_one.as_str()));
-        assert_eq!(other_health.profile.as_deref(), Some(profile_two.as_str()));
+        assert_eq!(
+            work_health.profile.as_deref(),
+            Some(expected_profile_one.as_str())
+        );
+        assert_eq!(
+            other_health.profile.as_deref(),
+            Some(expected_profile_two.as_str())
+        );
         assert_eq!(
             other_health.detail.as_deref(),
             Some("other profile rejected")

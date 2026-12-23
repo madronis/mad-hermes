@@ -22,7 +22,7 @@ use hermes_core::{HermesError, HermesHome, HermesResult};
 #[cfg(not(unix))]
 use hermes_security::file_identity;
 use hermes_security::{
-    OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, check_raw_path,
+    OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, Redactor, check_raw_path,
     strip_windows_verbatim_drive,
 };
 use regex::{Regex, RegexBuilder};
@@ -38,6 +38,12 @@ const READ_FILE_MAX_BYTES: usize = 64 * 1024;
 
 /// Maximum bytes scanned to count lines and collect one `read_file` page.
 const MAX_READ_SCAN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Leading bytes retained from one line while tracking private-key markers.
+///
+/// PEM armor lines are short; retaining a bounded prefix is enough to classify
+/// a marker without allowing a non-secret body line to allocate without bound.
+const PRIVATE_KEY_LINE_SCAN_BYTES: usize = 512;
 
 /// Bytes buffered per fill when counting whole chunks before a deep page.
 const READ_SKIP_CHUNK_BYTES: usize = 1024 * 1024;
@@ -356,6 +362,246 @@ fn file_safety_error(denial: OutboundPathDenial) -> HermesError {
     HermesError::Security(format!("file-safety guard refused path: {denial}"))
 }
 
+/// Report whether an opened file has more than one directory entry.
+fn has_multiple_hardlinks(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Report whether `path` names a configuration file eligible for credential
+/// assignment redaction.
+fn is_config_like_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    name == ".env"
+        || name.starts_with(".env.")
+        || Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("env"))
+        || [
+            ".yaml",
+            ".yml",
+            ".json",
+            ".toml",
+            ".ini",
+            ".conf",
+            ".properties",
+            ".xml",
+        ]
+        .iter()
+        .copied()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// Trim ASCII whitespace without allocating or indexing past the slice ends.
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if !first.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if !last.is_ascii_whitespace() {
+            break;
+        }
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Strip a case-insensitive ASCII prefix, returning the remaining bytes.
+fn strip_ascii_case_prefix<'a>(input: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let head = input.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        input.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Classify a PEM-style private-key armor line.
+///
+/// Both PEM variants (`PRIVATE KEY` and `PGP PRIVATE KEY BLOCK`) share the
+/// adjacent `PRIVATE KEY` label words. Certificate and public-key armor never
+/// carries that pair, so those blocks remain visible.
+fn is_private_key_marker(line: &[u8], begin: bool) -> bool {
+    let line = trim_ascii_whitespace(line);
+    let prefix: &[u8] = if begin { b"-----BEGIN" } else { b"-----END" };
+    let Some(rest) = strip_ascii_case_prefix(line, prefix) else {
+        return false;
+    };
+    let Some((separator, rest)) = rest.split_first() else {
+        return false;
+    };
+    if !separator.is_ascii_whitespace() {
+        return false;
+    }
+    let Some(label) = trim_ascii_whitespace(rest).strip_suffix(b"-----") else {
+        return false;
+    };
+    let mut saw_private = false;
+    for token in trim_ascii_whitespace(label)
+        .split(u8::is_ascii_whitespace)
+        .filter(|token| !token.is_empty())
+    {
+        if saw_private && token.eq_ignore_ascii_case(b"KEY") {
+            return true;
+        }
+        saw_private = token.eq_ignore_ascii_case(b"PRIVATE");
+    }
+    false
+}
+
+/// The armor label word that distinguishes a private key from other PEM blocks.
+const PRIVATE_KEY_LABEL_WORD: &[u8] = b"PRIVATE";
+
+/// Bounded line state that tracks how deeply nested private-key blocks cover
+/// the current physical line.
+#[derive(Debug, Default)]
+struct PrivateKeyBlock {
+    depth: usize,
+    line_prefix: Vec<u8>,
+    line_overflow: bool,
+    prev_cr: bool,
+    private_match: usize,
+    line_has_private: bool,
+}
+
+impl PrivateKeyBlock {
+    /// Feed raw bytes, completing a line at each LF or lone CR while retaining
+    /// only a bounded prefix of the current line for marker classification.
+    fn feed(&mut self, bytes: &[u8]) {
+        let _ = self.feed_with_redaction(bytes);
+    }
+
+    /// Feed raw bytes and report whether any completed line belongs to a
+    /// private-key block.
+    fn feed_with_redaction(&mut self, bytes: &[u8]) -> bool {
+        let mut redacted = false;
+        for &byte in bytes {
+            if byte == b'\n' {
+                if self.prev_cr {
+                    self.prev_cr = false;
+                } else {
+                    redacted |= self.finish_line();
+                }
+            } else if byte == b'\r' {
+                redacted |= self.finish_line();
+                self.prev_cr = true;
+            } else {
+                self.prev_cr = false;
+                self.push_line_byte(byte);
+            }
+        }
+        redacted
+    }
+
+    /// Append one byte to the bounded scan buffer, skipping leading horizontal
+    /// whitespace and collapsing interior horizontal whitespace runs so even
+    /// exhaustively padded armor lines never overflow the scan buffer.
+    ///
+    /// The same pass keeps a streaming match for the private-key label word, so
+    /// an over-long line is still classified after its first
+    /// [`PRIVATE_KEY_LINE_SCAN_BYTES`] bytes have been retained.
+    fn push_line_byte(&mut self, byte: u8) {
+        let horizontal = byte.is_ascii_whitespace() && !matches!(byte, b'\r' | b'\n');
+        if horizontal && (self.line_prefix.is_empty() || self.line_prefix.last() == Some(&b' ')) {
+            return;
+        }
+        let stored = if horizontal { b' ' } else { byte };
+        self.track_private_word(stored);
+        if self.line_prefix.len() < PRIVATE_KEY_LINE_SCAN_BYTES {
+            self.line_prefix.push(stored);
+        } else {
+            self.line_overflow = true;
+        }
+    }
+
+    /// Advance the streaming private-key label match with one stored byte.
+    fn track_private_word(&mut self, byte: u8) {
+        if self.line_has_private {
+            return;
+        }
+        let matched = PRIVATE_KEY_LABEL_WORD
+            .get(self.private_match)
+            .is_some_and(|expected| byte.eq_ignore_ascii_case(expected));
+        if matched {
+            self.private_match = self.private_match.saturating_add(1);
+            if self.private_match == PRIVATE_KEY_LABEL_WORD.len() {
+                self.line_has_private = true;
+            }
+            return;
+        }
+        self.private_match = usize::from(
+            PRIVATE_KEY_LABEL_WORD
+                .first()
+                .is_some_and(|first| byte.eq_ignore_ascii_case(first)),
+        );
+    }
+
+    /// Report whether an over-long line that survived whitespace collapsing
+    /// still begins with a private-key armor opener.
+    fn overlong_private_key_begin(&self) -> bool {
+        if !self.line_overflow {
+            return false;
+        }
+        strip_ascii_case_prefix(&self.line_prefix, b"-----BEGIN").is_some() && self.line_has_private
+    }
+
+    /// Complete the current line and report whether it belongs to a private-key
+    /// block, including the opening and closing armor lines themselves.
+    fn finish_line(&mut self) -> bool {
+        let begins =
+            is_private_key_marker(&self.line_prefix, true) || self.overlong_private_key_begin();
+        let ends = is_private_key_marker(&self.line_prefix, false);
+        let redacted = self.depth > 0 || begins;
+        if begins {
+            self.depth = self.depth.saturating_add(1);
+        }
+        if ends {
+            self.depth = self.depth.saturating_sub(1);
+        }
+        self.line_prefix.clear();
+        self.line_overflow = false;
+        self.private_match = 0;
+        self.line_has_private = false;
+        redacted
+    }
+
+    /// Complete a final unterminated line when the stream ends.
+    fn finish_unterminated_line(&mut self) {
+        if !self.line_prefix.is_empty() || self.line_overflow {
+            let _ = self.finish_line();
+        }
+    }
+
+    /// Classify one complete physical line returned by the paging reader.
+    ///
+    /// A line that carries embedded lone carriage returns is classified as a
+    /// private-key line when any of its CR-delimited segments is covered.
+    fn observe_line(&mut self, line: &[u8]) -> bool {
+        let mut redacted = self.feed_with_redaction(line);
+        let terminated = line
+            .last()
+            .is_some_and(|last| *last == b'\n' || *last == b'\r');
+        if !terminated {
+            redacted |= self.finish_line();
+        }
+        redacted
+    }
+}
+
 /// Count literal `[REDACTED]` placeholders in `bytes`.
 fn count_redacted_placeholders(bytes: &[u8]) -> usize {
     bytes
@@ -449,7 +695,7 @@ impl Tool for ReadFileTool {
         let workspace_root = ctx.workspace_root.clone();
         let path_policy = ctx.path_policy.clone();
         let hermes_home = ctx.hermes_home.clone();
-        let (page, resolved) = tokio::task::spawn_blocking(move || -> HermesResult<_> {
+        let (mut page, resolved) = tokio::task::spawn_blocking(move || -> HermesResult<_> {
             let anchored_path = anchor_requested_path(&workspace_root, Path::new(&requested_path))
                 .map_err(file_safety_error)?;
             let safety_policy =
@@ -466,6 +712,9 @@ impl Tool for ReadFileTool {
         })
         .await
         .map_err(|error| HermesError::Tool(format!("read_file worker task failed: {error}")))??;
+        if is_config_like_path(&resolved) {
+            page.output = Redactor::redact_text(&page.output, Some(ctx.secrets.as_ref()));
+        }
 
         let metadata = json!({
             "path": resolved.display().to_string(),
@@ -509,10 +758,11 @@ enum LineStatus {
     ScanLimit,
 }
 
-/// Bytes consumed and status returned by [`read_line_bounded`].
+/// Bytes consumed, status, and private-key redaction returned by a line read.
 struct LineRead {
     status: LineStatus,
     consumed: usize,
+    redacted: bool,
 }
 
 /// Page a confined file under scan, line, and output bounds.
@@ -525,12 +775,20 @@ fn read_file_page(
     offset: usize,
     limit: usize,
 ) -> HermesResult<ReadFilePage> {
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(HermesError::Validation(format!(
             "read target '{}' is not a regular file",
             resolved.display()
         )));
     }
+    if has_multiple_hardlinks(&metadata) {
+        return Err(HermesError::Security(format!(
+            "refusing multi-link read target '{}'",
+            resolved.display()
+        )));
+    }
+    let mut private_key_block = PrivateKeyBlock::default();
     let mut reader = if offset > 1 {
         // A page past the first line counts leading chunks in bulk, which
         // pays for a large fill buffer; a head page keeps the small default.
@@ -548,7 +806,13 @@ fn read_file_page(
     let requested_end = offset.saturating_add(limit).saturating_sub(1);
     let mut bytes_scanned = 0_usize;
 
-    skip_dense_chunks_before_page(&mut reader, offset, &mut total_lines, &mut bytes_scanned)?;
+    skip_dense_chunks_before_page_scanned(
+        &mut reader,
+        offset,
+        &mut total_lines,
+        &mut bytes_scanned,
+        &mut private_key_block,
+    )?;
 
     loop {
         if bytes_scanned >= MAX_READ_SCAN_BYTES {
@@ -559,7 +823,13 @@ fn read_file_page(
             break;
         }
         let remaining = MAX_READ_SCAN_BYTES.saturating_sub(bytes_scanned);
-        let read = read_line_bounded(&mut reader, &mut line, MAX_READ_LINE_BYTES, remaining)?;
+        let read = read_line_bounded_scanned(
+            &mut reader,
+            &mut line,
+            MAX_READ_LINE_BYTES,
+            remaining,
+            Some(&mut private_key_block),
+        )?;
         bytes_scanned = bytes_scanned.saturating_add(read.consumed);
         match read.status {
             LineStatus::Eof => break,
@@ -570,8 +840,13 @@ fn read_file_page(
             LineStatus::Complete | LineStatus::Overlong => {
                 total_lines = total_lines.saturating_add(1);
                 let line_number = total_lines;
+                let private_key_line = read.redacted;
                 if line_number >= offset && line_number <= requested_end && !output_truncated {
-                    let text = line_text(&line);
+                    let text = if private_key_line {
+                        Cow::Borrowed("[REDACTED]")
+                    } else {
+                        line_text(&line)
+                    };
                     let rendered = format!("{line_number}\t{text}");
                     let separator = usize::from(!output.is_empty());
                     let needed = output
@@ -626,11 +901,32 @@ fn read_file_page(
 /// which is cheaper for them. `total_lines` and `bytes_scanned` advance
 /// exactly as that walk would, including the file's final unterminated line,
 /// so the page, the counts, and the scan bound stay byte-identical.
+#[cfg(test)]
 fn skip_dense_chunks_before_page<R: BufRead>(
     reader: &mut R,
     offset: usize,
     total_lines: &mut usize,
     bytes_scanned: &mut usize,
+) -> std::io::Result<()> {
+    let mut private_key_block = PrivateKeyBlock::default();
+    skip_dense_chunks_before_page_scanned(
+        reader,
+        offset,
+        total_lines,
+        bytes_scanned,
+        &mut private_key_block,
+    )
+}
+
+/// Bulk-skip leading chunks while advancing the private-key block state over
+/// every consumed byte, so a page that starts inside a key block knows it is
+/// still covered.
+fn skip_dense_chunks_before_page_scanned<R: BufRead>(
+    reader: &mut R,
+    offset: usize,
+    total_lines: &mut usize,
+    bytes_scanned: &mut usize,
+    private_key_block: &mut PrivateKeyBlock,
 ) -> std::io::Result<()> {
     let mut partial_tail = false;
     // The line being scanned is `*total_lines + 1`; while it is still before
@@ -655,6 +951,7 @@ fn skip_dense_chunks_before_page<R: BufRead>(
             let newlines = count_newlines(view);
             if *total_lines + 1 + newlines < offset {
                 let ends_with_newline = view.ends_with(b"\n");
+                private_key_block.feed(view);
                 reader.consume(allowed);
                 *bytes_scanned = bytes_scanned.saturating_add(allowed);
                 *total_lines = total_lines.saturating_add(newlines);
@@ -666,7 +963,9 @@ fn skip_dense_chunks_before_page<R: BufRead>(
     }
     if partial_tail && reader.fill_buf()?.is_empty() {
         // The skipped tail is the file's final unterminated line: the
-        // per-line walk can no longer see its bytes, so count it here.
+        // per-line walk can no longer see its bytes, so count it here and
+        // finish its private-key state before the page begins.
+        private_key_block.finish_unterminated_line();
         *total_lines = total_lines.saturating_add(1);
     }
     Ok(())
@@ -683,19 +982,73 @@ fn count_newlines(bytes: &[u8]) -> usize {
     count
 }
 
+/// Split text on `\r\n`, `\n`, or a lone `\r`.
+///
+/// Terminators are omitted and a trailing terminator does not produce an
+/// empty final line, so LF and CRLF input keep the same lines as `str::lines`.
+struct CrLfLines<'a> {
+    text: &'a str,
+    position: usize,
+}
+
+impl<'a> Iterator for CrLfLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let text = self.text;
+        let start = self.position;
+        let rest = text.as_bytes().get(start..)?;
+        if rest.is_empty() {
+            return None;
+        }
+        let mut offset = 0_usize;
+        while let Some(byte) = rest.get(offset) {
+            match *byte {
+                b'\r' => {
+                    let end = start.saturating_add(offset);
+                    let next = if rest.get(offset.saturating_add(1)) == Some(&b'\n') {
+                        end.saturating_add(2)
+                    } else {
+                        end.saturating_add(1)
+                    };
+                    self.position = next;
+                    return text.get(start..end);
+                }
+                b'\n' => {
+                    let end = start.saturating_add(offset);
+                    self.position = end.saturating_add(1);
+                    return text.get(start..end);
+                }
+                _ => offset = offset.saturating_add(1),
+            }
+        }
+        self.position = text.len();
+        text.get(start..self.position)
+    }
+}
+
+fn split_lines_cr_lf(text: &str) -> impl Iterator<Item = &str> + '_ {
+    CrLfLines { text, position: 0 }
+}
+
 /// Read one line with a hard per-line byte cap and a hard scan-byte cap.
 ///
 /// Bytes past `max_line_bytes` are discarded without being buffered, so a
-/// multi-gigabyte binary line cannot allocate or scan without bound.
-fn read_line_bounded<R: BufRead>(
+/// multi-gigabyte binary line cannot allocate without bound. When a private-key
+/// scanner is supplied, every consumed byte is streamed through it, including
+/// bytes past `max_line_bytes`, so overlong armor lines are still classified.
+fn read_line_bounded_scanned<R: BufRead>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_line_bytes: usize,
     max_scan_bytes: usize,
+    mut private_key_block: Option<&mut PrivateKeyBlock>,
 ) -> std::io::Result<LineRead> {
     out.clear();
     let mut consumed = 0_usize;
     let mut overlong = false;
+    let mut redacted = false;
+    let mut last_byte = None;
     loop {
         if consumed >= max_scan_bytes {
             if reader.fill_buf()?.is_empty() {
@@ -706,11 +1059,22 @@ fn read_line_bounded<R: BufRead>(
                 } else {
                     LineStatus::Complete
                 };
-                return Ok(LineRead { status, consumed });
+                if status != LineStatus::Eof {
+                    redacted |= finish_unterminated_private_key_line(
+                        private_key_block.as_deref_mut(),
+                        last_byte,
+                    );
+                }
+                return Ok(LineRead {
+                    status,
+                    consumed,
+                    redacted,
+                });
             }
             return Ok(LineRead {
                 status: LineStatus::ScanLimit,
                 consumed,
+                redacted,
             });
         }
         let chunk = reader.fill_buf()?;
@@ -722,17 +1086,35 @@ fn read_line_bounded<R: BufRead>(
             } else {
                 LineStatus::Complete
             };
-            return Ok(LineRead { status, consumed });
+            if status != LineStatus::Eof {
+                redacted |= finish_unterminated_private_key_line(
+                    private_key_block.as_deref_mut(),
+                    last_byte,
+                );
+            }
+            return Ok(LineRead {
+                status,
+                consumed,
+                redacted,
+            });
         }
         let newline = chunk.iter().position(|byte| *byte == b'\n');
         let chunk_take = newline.map_or(chunk.len(), |index| index.saturating_add(1));
         let allowed = max_scan_bytes.saturating_sub(consumed);
         let take = chunk_take.min(allowed);
+        if let Some(scanned) = chunk.get(..take) {
+            if let Some(block) = private_key_block.as_deref_mut() {
+                redacted |= block.feed_with_redaction(scanned);
+            }
+            if let Some(byte) = scanned.last() {
+                last_byte = Some(*byte);
+            }
+        }
         if !overlong {
             let room = max_line_bytes.saturating_sub(out.len());
             let copy = take.min(room);
-            if copy > 0 {
-                out.extend_from_slice(&chunk[..copy]);
+            if let Some(prefix) = chunk.get(..copy) {
+                out.extend_from_slice(prefix);
             }
             if copy < chunk_take {
                 overlong = true;
@@ -744,6 +1126,7 @@ fn read_line_bounded<R: BufRead>(
             return Ok(LineRead {
                 status: LineStatus::ScanLimit,
                 consumed,
+                redacted,
             });
         }
         if newline.is_some() {
@@ -754,9 +1137,30 @@ fn read_line_bounded<R: BufRead>(
                     LineStatus::Complete
                 },
                 consumed,
+                redacted,
             });
         }
     }
+}
+
+/// Complete the final unterminated line seen by a streaming line read.
+fn finish_unterminated_private_key_line(
+    private_key_block: Option<&mut PrivateKeyBlock>,
+    last_byte: Option<u8>,
+) -> bool {
+    let terminated = last_byte.is_some_and(|byte| byte == b'\n' || byte == b'\r');
+    !terminated && private_key_block.is_some_and(PrivateKeyBlock::finish_line)
+}
+
+/// Read one line without private-key scanning.
+#[cfg(test)]
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_line_bytes: usize,
+    max_scan_bytes: usize,
+) -> std::io::Result<LineRead> {
+    read_line_bounded_scanned(reader, out, max_line_bytes, max_scan_bytes, None)
 }
 
 /// Decode one physical line without its `\n` or `\r\n` terminator.
@@ -968,29 +1372,30 @@ impl Tool for PatchFileTool {
                     .map_err(file_safety_error)?;
 
                 let mut summary = None;
-                let (resolved, bytes_written) = path_policy.update_file_atomic_bounded(
-                    Path::new(&requested_path),
-                    PATCH_FILE_MAX_BYTES,
-                    |resolved, raw_bytes| {
-                        let resolved = strip_windows_verbatim_drive(resolved);
-                        safety_policy
-                            .check_read_path(&resolved)
-                            .map_err(file_safety_error)?;
-                        safety_policy
-                            .check_write_path(&resolved)
-                            .map_err(file_safety_error)?;
-                        let (updated, replacements, fuzzy) = patch_contents(
-                            &resolved,
-                            raw_bytes,
-                            &old_text,
-                            &new_text,
-                            replace_all,
-                        )?;
-                        refuse_new_redacted_placeholder(&resolved, raw_bytes, &updated)?;
-                        summary = Some((replacements, fuzzy));
-                        Ok(updated)
-                    },
-                )?;
+                let (resolved, bytes_written) = path_policy
+                    .update_file_atomic_bounded_single_link(
+                        Path::new(&requested_path),
+                        PATCH_FILE_MAX_BYTES,
+                        |resolved, raw_bytes| {
+                            let resolved = strip_windows_verbatim_drive(resolved);
+                            safety_policy
+                                .check_read_path(&resolved)
+                                .map_err(file_safety_error)?;
+                            safety_policy
+                                .check_write_path(&resolved)
+                                .map_err(file_safety_error)?;
+                            let (updated, replacements, fuzzy) = patch_contents(
+                                &resolved,
+                                raw_bytes,
+                                &old_text,
+                                &new_text,
+                                replace_all,
+                            )?;
+                            refuse_new_redacted_placeholder(&resolved, raw_bytes, &updated)?;
+                            summary = Some((replacements, fuzzy));
+                            Ok(updated)
+                        },
+                    )?;
                 let (replacements, fuzzy) = summary.unwrap_or((0, false));
                 Ok((resolved, bytes_written, replacements, fuzzy))
             })
@@ -1811,22 +2216,24 @@ fn search_content_file(
         );
         return ControlFlow::Continue(());
     }
-    if metadata.len() > SEARCH_MAX_FILE_BYTES {
+    if has_multiple_hardlinks(&metadata) {
         tracing::warn!(
             path = %display_path.display(),
-            bytes = metadata.len(),
-            "skipping oversized search file"
+            "skipping search file with multiple hard links"
         );
         return ControlFlow::Continue(());
-    }
-    if (*bytes_scanned).saturating_add(metadata.len()) > SEARCH_MAX_SCANNED_BYTES {
-        results.truncated = true;
-        return ControlFlow::Break(());
     }
     let mut bytes = Vec::new();
     let remaining = SEARCH_MAX_SCANNED_BYTES.saturating_sub(*bytes_scanned);
     let read_limit = SEARCH_MAX_FILE_BYTES.min(remaining).saturating_add(1);
-    if let Err(error) = file.take(read_limit).read_to_end(&mut bytes) {
+    let read_result = file.take(read_limit).read_to_end(&mut bytes);
+    *bytes_scanned =
+        (*bytes_scanned).saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    if *bytes_scanned > SEARCH_MAX_SCANNED_BYTES {
+        results.truncated = true;
+        return ControlFlow::Break(());
+    }
+    if let Err(error) = read_result {
         tracing::warn!(
             path = %display_path.display(),
             %error,
@@ -1834,7 +2241,7 @@ fn search_content_file(
         );
         return ControlFlow::Continue(());
     }
-    if (bytes.len() as u64) > SEARCH_MAX_FILE_BYTES {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SEARCH_MAX_FILE_BYTES {
         tracing::warn!(
             path = %display_path.display(),
             bytes = bytes.len(),
@@ -1842,21 +2249,24 @@ fn search_content_file(
         );
         return ControlFlow::Continue(());
     }
-    *bytes_scanned = (*bytes_scanned).saturating_add(bytes.len() as u64);
-    if *bytes_scanned > SEARCH_MAX_SCANNED_BYTES {
-        results.truncated = true;
-        return ControlFlow::Break(());
-    }
     let text = String::from_utf8_lossy(&bytes);
     let mut before_context: VecDeque<(usize, &str)> = VecDeque::with_capacity(spec.context_lines);
     let mut after_remaining = 0_usize;
     let mut emitted_through: Option<usize> = None;
     let mut hit_limit_reached = false;
-    for (index, line) in text.lines().enumerate() {
-        if hit_limit_reached {
-            if after_remaining == 0 {
-                break;
+    let mut private_key_block = PrivateKeyBlock::default();
+    for (index, line) in split_lines_cr_lf(text.as_ref()).enumerate() {
+        if hit_limit_reached && after_remaining == 0 {
+            break;
+        }
+        let private_key_line = private_key_block.observe_line(line.as_bytes());
+        if private_key_line {
+            if after_remaining > 0 {
+                after_remaining = after_remaining.saturating_sub(1);
             }
+            continue;
+        }
+        if hit_limit_reached {
             if emit_search_line(results, display_path, index, line, &mut emitted_through).is_break()
             {
                 return ControlFlow::Break(());
@@ -3975,5 +4385,520 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_and_search_redact_private_key_blocks_without_hiding_certificates() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let begin = concat!("-----BEGIN ", "PRIVATE KEY-----\n");
+        let end = concat!("-----END ", "PRIVATE KEY-----\n");
+        let private_key = format!("header\n{begin}interior_key_marker\n{end}footer\n");
+        std::fs::write(directory.path().join("embedded_key.txt"), private_key).unwrap();
+
+        let page = ReadFileTool::new()
+            .execute(
+                json!({ "path": "embedded_key.txt", "offset": 3, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "3\t[REDACTED]");
+        assert!(!page.output.contains("interior_key_marker"));
+        assert_eq!(page.metadata["total_lines"], 5);
+
+        let footer_page = ReadFileTool::new()
+            .execute(
+                json!({ "path": "embedded_key.txt", "offset": 5, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(footer_page.output, "5\tfooter");
+
+        let search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "interior_key_marker", "path": "embedded_key.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search.metadata["hits"], 0);
+        assert_eq!(search.output, "");
+
+        let context_search = SearchFilesTool::new()
+            .execute(
+                json!({
+                    "pattern": "^header$",
+                    "path": "embedded_key.txt",
+                    "context_lines": 5
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(context_search.metadata["hits"], 1);
+        assert!(context_search.output.contains("header"));
+        assert!(context_search.output.contains("footer"));
+        assert!(!context_search.output.contains("interior_key_marker"));
+
+        let certificate = concat!(
+            "-----BEGIN CERTIFICATE-----\n",
+            "visible_certificate_body\n",
+            "-----END CERTIFICATE-----\n"
+        );
+        std::fs::write(directory.path().join("embedded_cert.txt"), certificate).unwrap();
+        let certificate_page = ReadFileTool::new()
+            .execute(
+                json!({ "path": "embedded_cert.txt", "offset": 2, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(certificate_page.output, "2\tvisible_certificate_body");
+
+        let certificate_search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "visible_certificate_body", "path": "embedded_cert.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(certificate_search.metadata["hits"], 1);
+        assert!(
+            certificate_search
+                .output
+                .contains("visible_certificate_body")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_and_search_redact_private_key_blocks_padded_with_whitespace() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let leading = " ".repeat(700);
+        let interior = " ".repeat(700);
+        let begin = format!("{leading}-----BEGIN{interior}PRIVATE{interior}KEY-----\n");
+        let end = format!("{leading}-----END{interior}PRIVATE{interior}KEY-----\n");
+        let contents = format!("header\n{begin}padded_key_body\n{end}footer\n");
+        std::fs::write(directory.path().join("padded_key.txt"), contents).unwrap();
+
+        let page = ReadFileTool::new()
+            .execute(
+                json!({ "path": "padded_key.txt", "offset": 3, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "3\t[REDACTED]");
+        assert!(!page.output.contains("padded_key_body"));
+
+        let search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "padded_key_body", "path": "padded_key.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search.metadata["hits"], 0);
+        assert!(!search.output.contains("padded_key_body"));
+    }
+
+    #[tokio::test]
+    async fn read_and_search_redact_overlong_private_key_begin_armor() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let padding = "A".repeat(700);
+        let begin = format!("-----BEGIN {padding}PRIVATE KEY-----\n");
+        let end = concat!("-----END ", "PRIVATE KEY-----\n");
+        let contents = format!("{begin}overlong_key_body\n{end}footer\n");
+        std::fs::write(directory.path().join("overlong_key.txt"), contents).unwrap();
+
+        let page = ReadFileTool::new()
+            .execute(
+                json!({ "path": "overlong_key.txt", "offset": 2, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "2\t[REDACTED]");
+        assert!(!page.output.contains("overlong_key_body"));
+
+        let search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "overlong_key_body", "path": "overlong_key.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search.metadata["hits"], 0);
+        assert!(!search.output.contains("overlong_key_body"));
+    }
+
+    #[tokio::test]
+    async fn read_file_redacts_secret_after_overlong_leading_private_key_armor_whitespace() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let begin = format!(
+            "{}{}",
+            " ".repeat(70_000),
+            concat!("-----BEGIN ", "PRIVATE KEY-----")
+        );
+        let end = concat!("-----END ", "PRIVATE KEY-----");
+
+        let lf_contents = format!("{begin}\nsecret_body\n{end}\nfooter\n");
+        std::fs::write(
+            directory.path().join("leading_whitespace_lf_key.txt"),
+            lf_contents,
+        )
+        .unwrap();
+        let page = ReadFileTool::new()
+            .execute(
+                json!({
+                    "path": "leading_whitespace_lf_key.txt",
+                    "offset": 2,
+                    "limit": 1
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "2\t[REDACTED]");
+
+        let ff_begin = format!(
+            "{}{}",
+            "\x0C".repeat(70_000),
+            concat!("-----BEGIN ", "PRIVATE KEY-----")
+        );
+        let ff_contents = format!("{ff_begin}\nsecret_ff_body\n{end}\nfooter\n");
+        std::fs::write(
+            directory.path().join("leading_formfeed_key.txt"),
+            ff_contents,
+        )
+        .unwrap();
+        let ff_page = ReadFileTool::new()
+            .execute(
+                json!({
+                    "path": "leading_formfeed_key.txt",
+                    "offset": 2,
+                    "limit": 1
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ff_page.output, "2\t[REDACTED]");
+        let ff_search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "secret_ff_body", "path": "leading_formfeed_key.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ff_search.metadata["hits"], 0);
+        assert_eq!(ff_search.output, "");
+
+        let cr_contents = format!("{begin}\rsecret_body\r{end}\rfooter\r");
+        std::fs::write(
+            directory.path().join("leading_whitespace_cr_key.txt"),
+            cr_contents,
+        )
+        .unwrap();
+        let page = ReadFileTool::new()
+            .execute(
+                json!({
+                    "path": "leading_whitespace_cr_key.txt",
+                    "offset": 1,
+                    "limit": 1
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "1\t[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn read_file_redacts_secret_after_overlong_interior_private_key_armor_padding() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let begin = format!(
+            "{}{}{}",
+            concat!("-----BEGIN ", ""),
+            "A".repeat(70_000),
+            concat!(" PRIVATE ", "KEY-----")
+        );
+        let end = concat!("-----END ", "PRIVATE KEY-----");
+
+        let lf_contents = format!("{begin}\nsecret_body\n{end}\nfooter\n");
+        std::fs::write(
+            directory.path().join("interior_padding_lf_key.txt"),
+            lf_contents,
+        )
+        .unwrap();
+        let page = ReadFileTool::new()
+            .execute(
+                json!({
+                    "path": "interior_padding_lf_key.txt",
+                    "offset": 2,
+                    "limit": 1
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "2\t[REDACTED]");
+
+        let cr_contents = format!("{begin}\rsecret_body\r{end}\rfooter\r");
+        std::fs::write(
+            directory.path().join("interior_padding_cr_key.txt"),
+            cr_contents,
+        )
+        .unwrap();
+        let page = ReadFileTool::new()
+            .execute(
+                json!({
+                    "path": "interior_padding_cr_key.txt",
+                    "offset": 1,
+                    "limit": 1
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "1\t[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn read_and_search_redact_nested_private_key_blocks() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let begin = concat!("-----BEGIN ", "PRIVATE KEY-----\n");
+        let end = concat!("-----END ", "PRIVATE KEY-----\n");
+        let contents =
+            format!("{begin}outer-before\n{begin}inner\n{end}outer_after_marker\n{end}tail\n");
+        std::fs::write(directory.path().join("nested_key.txt"), contents).unwrap();
+
+        let page = ReadFileTool::new()
+            .execute(
+                json!({ "path": "nested_key.txt", "offset": 6, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.output, "6\t[REDACTED]");
+        assert!(!page.output.contains("outer_after_marker"));
+
+        let search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "outer_after_marker", "path": "nested_key.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search.metadata["hits"], 0);
+        assert!(!search.output.contains("outer_after_marker"));
+
+        let tail = ReadFileTool::new()
+            .execute(
+                json!({ "path": "nested_key.txt", "offset": 8, "limit": 1 }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tail.output, "8\ttail");
+    }
+
+    #[tokio::test]
+    async fn read_and_search_redact_cr_only_private_key_blocks() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let contents = concat!(
+            "header\r",
+            "-----BEGIN ",
+            "PRIVATE KEY-----\r",
+            "secret_cr_body\r",
+            "-----END ",
+            "PRIVATE KEY-----\r",
+            "footer\r"
+        );
+        std::fs::write(directory.path().join("cr_key.txt"), contents).unwrap();
+
+        let page = ReadFileTool::new()
+            .execute(json!({ "path": "cr_key.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert!(page.output.contains("[REDACTED]"), "{}", page.output);
+        assert!(!page.output.contains("secret_cr_body"), "{}", page.output);
+
+        let search = SearchFilesTool::new()
+            .execute(
+                json!({ "pattern": "secret_cr_body", "path": "cr_key.txt" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search.metadata["hits"], 0);
+        assert!(!search.output.contains("secret_cr_body"));
+
+        let header = SearchFilesTool::new()
+            .execute(json!({ "pattern": "header", "path": "cr_key.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(header.metadata["hits"], 1);
+        assert_eq!(header.output, "cr_key.txt:1:header");
+
+        let footer = SearchFilesTool::new()
+            .execute(json!({ "pattern": "footer", "path": "cr_key.txt" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(footer.metadata["hits"], 1);
+        assert_eq!(footer.output, "cr_key.txt:5:footer");
+    }
+
+    #[test]
+    fn split_lines_cr_lf_matches_lf_and_crlf_line_semantics() {
+        for text in [
+            "",
+            "one",
+            "one\n",
+            "one\n\nthree",
+            "one\r\n",
+            "one\r\ntwo\r\nthree\r\n",
+        ] {
+            assert_eq!(
+                split_lines_cr_lf(text).collect::<Vec<_>>(),
+                text.lines().collect::<Vec<_>>(),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            split_lines_cr_lf("header\rbegin\rbody\rend\rfooter\r").collect::<Vec<_>>(),
+            vec!["header", "begin", "body", "end", "footer"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hardlinked_files_are_refused_by_read_search_and_patch() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let target = directory.path().join("hardlink-target.txt");
+        let alias = directory.path().join("hardlink-alias.txt");
+        let original = "needle hardlink_secret_marker\n";
+        std::fs::write(&target, original).unwrap();
+        std::fs::hard_link(&target, &alias).unwrap();
+        assert_eq!(std::fs::metadata(&target).unwrap().nlink(), 2);
+
+        let read_error = ReadFileTool::new()
+            .execute(json!({ "path": "hardlink-alias.txt" }), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(read_error, HermesError::Security(_)),
+            "{read_error}"
+        );
+
+        let search = SearchFilesTool::new()
+            .execute(json!({ "pattern": "hardlink_secret_marker" }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(search.metadata["hits"], 0);
+        assert!(!search.output.contains("hardlink_secret_marker"));
+
+        let patch_error = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "hardlink-alias.txt",
+                    "old_text": "hardlink_secret_marker",
+                    "new_text": "changed"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(patch_error, HermesError::Security(_)),
+            "{patch_error}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn search_content_charges_bytes_before_rejecting_an_oversized_file() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("oversized.txt");
+        let file = File::create(&path).unwrap();
+        file.set_len(SEARCH_MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let spec = SearchSpec::new(SearchTarget::Content, "needle", None, 0, false).unwrap();
+        let regex = spec.regex.as_ref().unwrap();
+        let mut bytes_scanned = 0_u64;
+        let mut results = SearchResults::default();
+        let flow = search_content_file(
+            Path::new("oversized.txt"),
+            File::open(&path).unwrap(),
+            &spec,
+            regex,
+            &mut bytes_scanned,
+            &mut results,
+        );
+
+        assert!(flow.is_continue());
+        assert_eq!(bytes_scanned, SEARCH_MAX_FILE_BYTES + 1);
+        assert!(!results.truncated);
+    }
+
+    #[test]
+    fn search_content_charges_partial_budget_reads_before_stopping() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("partial-read.txt");
+        std::fs::write(&path, "needle\n").unwrap();
+
+        let spec = SearchSpec::new(SearchTarget::Content, "needle", None, 0, false).unwrap();
+        let regex = spec.regex.as_ref().unwrap();
+        let mut bytes_scanned = SEARCH_MAX_SCANNED_BYTES - 3;
+        let mut results = SearchResults::default();
+        let flow = search_content_file(
+            Path::new("partial-read.txt"),
+            File::open(&path).unwrap(),
+            &spec,
+            regex,
+            &mut bytes_scanned,
+            &mut results,
+        );
+
+        assert!(flow.is_break());
+        assert!(results.truncated);
+        assert_eq!(bytes_scanned, SEARCH_MAX_SCANNED_BYTES + 1);
+    }
+
+    #[tokio::test]
+    async fn read_file_redacts_literal_credentials_in_config_like_files() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let synthetic_value = "example_synthetic_value_123456";
+        for name in ["app.yaml", "settings.toml", "service.ini"] {
+            std::fs::write(
+                directory.path().join(name),
+                format!("api_key = \"{synthetic_value}\"\n"),
+            )
+            .unwrap();
+            let result = ReadFileTool::new()
+                .execute(json!({ "path": name }), &ctx)
+                .await
+                .unwrap();
+            assert!(result.output.starts_with("1\t"), "{}", result.output);
+            assert!(result.output.contains("api_key"), "{}", result.output);
+            assert!(result.output.contains("[REDACTED]"), "{}", result.output);
+            assert!(
+                !result.output.contains(synthetic_value),
+                "{}",
+                result.output
+            );
+        }
     }
 }

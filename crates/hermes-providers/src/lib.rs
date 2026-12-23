@@ -537,10 +537,62 @@ fn map_resolution_error(
     }
 }
 
+/// Percent-encode every byte outside the RFC 3986 unreserved set.
+fn percent_encode_secret(secret: &str) -> String {
+    let mut encoded = String::with_capacity(secret.len());
+    for byte in secret.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Replace every ASCII-case-insensitive occurrence of `needle` in one pass.
+fn replace_ascii_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let folded_text = text.to_ascii_lowercase();
+    let folded_needle = needle.to_ascii_lowercase();
+    let mut replaced = String::with_capacity(text.len());
+    let mut copied_until = 0;
+    for (start, matched) in folded_text.match_indices(&folded_needle) {
+        let end = start.saturating_add(matched.len());
+        let Some(unchanged) = text.get(copied_until..start) else {
+            return text.to_owned();
+        };
+        replaced.push_str(unchanged);
+        replaced.push_str(replacement);
+        copied_until = end;
+    }
+    if let Some(unchanged) = text.get(copied_until..) {
+        replaced.push_str(unchanged);
+    }
+    replaced
+}
+
 /// Scrub the active explicit credential (when non-blank) before running [`Redactor::redact_text`].
+///
+/// Literal, RFC 3986 percent-encoded, and URL-form-encoded copies are replaced.
+/// Encoded copies match ASCII-case-insensitively, including percent escapes.
 pub(crate) fn scrub_text(text: &str, credential: Option<&str>) -> String {
     let scrubbed = match credential {
-        Some(secret) if !secret.trim().is_empty() => text.replace(secret, "[REDACTED]"),
+        Some(secret) if !secret.trim().is_empty() => {
+            let mut scrubbed = text.replace(secret, "[REDACTED]");
+            let encoded = percent_encode_secret(secret);
+            if encoded != secret {
+                scrubbed = replace_ascii_case_insensitive(&scrubbed, &encoded, "[REDACTED]");
+                let form_encoded = encoded.replace("%20", "+");
+                if form_encoded != encoded {
+                    scrubbed =
+                        replace_ascii_case_insensitive(&scrubbed, &form_encoded, "[REDACTED]");
+                }
+            }
+            scrubbed
+        }
         _ => text.to_owned(),
     };
     Redactor::redact_text(&scrubbed, None)
@@ -2792,6 +2844,57 @@ mod tests {
             ProviderRouter::from_config(&local_cfg, &local_secrets, true),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[test]
+    fn scrub_text_redacts_percent_encoded_credentials_regardless_of_escape_case() {
+        const SECRET: &str = concat!("opaque-", "credential+", "segment/", "value=", "suffix");
+
+        for encoded in [
+            concat!(
+                "opaque-credential",
+                "%2B",
+                "segment",
+                "%2F",
+                "value",
+                "%3D",
+                "suffix"
+            ),
+            concat!(
+                "opaque-credential",
+                "%2b",
+                "segment",
+                "%2f",
+                "value",
+                "%3d",
+                "suffix"
+            ),
+        ] {
+            assert_eq!(
+                scrub_text(&format!("prefix {encoded} suffix"), Some(SECRET)),
+                "prefix [REDACTED] suffix"
+            );
+        }
+
+        assert_eq!(
+            scrub_text("ordinary percent escapes: %2B %2f %3D", Some(SECRET)),
+            "ordinary percent escapes: %2B %2f %3D"
+        );
+
+        let spaced_secret = concat!(
+            "opaque-",
+            "credential with space+",
+            "segment/",
+            "value=",
+            "suffix"
+        );
+        assert_eq!(
+            scrub_text(
+                "opaque-credential+with+space%2Bsegment%2Fvalue%3Dsuffix",
+                Some(spaced_secret)
+            ),
+            "[REDACTED]"
+        );
     }
 
     #[tokio::test]

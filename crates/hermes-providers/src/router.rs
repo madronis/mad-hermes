@@ -619,6 +619,9 @@ struct ProviderEnablementCacheInner {
     answers: BTreeMap<String, bool>,
 }
 
+/// Maximum distinct provider names retained by one enablement cache.
+const MAX_ENABLEMENT_CACHE_ENTRIES: usize = 256;
+
 impl ProviderEnablementCache {
     /// Construct an empty cache seeded with the unrestricted snapshot.
     #[must_use]
@@ -642,6 +645,9 @@ impl ProviderEnablementCache {
             return *answer;
         }
         let answer = snapshot.is_enabled(&provider);
+        if inner.answers.len() >= MAX_ENABLEMENT_CACHE_ENTRIES {
+            inner.answers.clear();
+        }
         inner.answers.insert(provider, answer);
         answer
     }
@@ -1810,6 +1816,17 @@ mod tests {
             ProviderEnablement::only(["OpenRouter"]),
             ProviderEnablement::only(["openrouter"])
         );
+    }
+
+    #[test]
+    fn provider_enablement_cache_bounds_distinct_provider_answers() {
+        let cache = ProviderEnablementCache::new();
+        let only_openai = ProviderEnablement::only(["openai"]);
+        for index in 0..300 {
+            let provider = format!("caller-supplied-provider-{index}");
+            assert!(!cache.is_enabled(&provider, &only_openai));
+            assert!(cache.cached_answers() <= MAX_ENABLEMENT_CACHE_ENTRIES);
+        }
     }
 
     #[test]

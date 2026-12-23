@@ -10,6 +10,8 @@
 //! decoded from non-reasoning blocks only, readable unsigned reasoning is kept
 //! separately, and signed or Google-marked replies retain a promotion veto.
 
+use std::collections::HashSet;
+
 use hermes_core::{Message, ToolCall};
 use serde_json::Value;
 
@@ -98,7 +100,8 @@ fn truthy_marker(value: Option<&Value>) -> bool {
 /// `include_signed` exists for history extraction, where retaining the readable
 /// text of a signed block is useful after its promotion veto has been recorded.
 /// Replay and answer normalization MUST use `false`: a plain field would drop
-/// the signature that makes the block non-promotable.
+/// the signature that makes the block non-promotable. Duplicate trimmed
+/// fragments are emitted once, in first-occurrence order.
 #[must_use]
 pub fn typed_block_reasoning(content: &Value, include_signed: bool) -> String {
     let Some(blocks) = content.as_array() else {
@@ -108,6 +111,7 @@ pub fn typed_block_reasoning(content: &Value, include_signed: bool) -> String {
         return String::new();
     }
     let mut parts = Vec::new();
+    let mut seen = HashSet::new();
     for block in blocks {
         let Some(kind) = block.get("type").and_then(Value::as_str) else {
             continue;
@@ -130,20 +134,20 @@ pub fn typed_block_reasoning(content: &Value, include_signed: bool) -> String {
         flatten_text(value, 0, &mut flattened);
         for text in flattened {
             let text = text.trim();
-            if !text.is_empty() && !parts.iter().any(|part: &String| part.as_str() == text) {
-                parts.push(text.to_owned());
+            if !text.is_empty() && seen.insert(text) {
+                parts.push(text);
             }
         }
     }
     parts.join("\n\n")
 }
 
-fn flatten_text(value: &Value, depth: usize, parts: &mut Vec<String>) {
+fn flatten_text<'a>(value: &'a Value, depth: usize, parts: &mut Vec<&'a str>) {
     if depth > MAX_FLATTEN_DEPTH {
         return;
     }
     match value {
-        Value::String(text) => parts.push(text.clone()),
+        Value::String(text) => parts.push(text.as_str()),
         Value::Array(items) => {
             for item in items {
                 flatten_text(item, depth.saturating_add(1), parts);
@@ -258,9 +262,10 @@ fn normalize_refusal_text(text: &str) -> String {
 /// A structured refusal is terminal: it is never an assistant answer and never
 /// replayable reasoning. Providers can split a reply across events, so a
 /// thought or answer delta may arrive before the refusal that duplicates it.
-/// Exact copies are removed; when the only match survives whitespace
-/// normalization, the carrier is cleared because the duplicated refusal cannot
-/// be separated safely from surrounding text.
+/// Exact copies are removed left-to-right in one non-overlapping pass. Text
+/// joined by a removal is not scanned again for newly formed copies. When the
+/// only match survives whitespace normalization, the carrier is cleared because
+/// the duplicated refusal cannot be separated safely from surrounding text.
 #[must_use]
 pub fn strip_refusal_copy(text: &str, refusal: &str) -> String {
     let refusal = refusal.trim();
@@ -274,10 +279,7 @@ pub fn strip_refusal_copy(text: &str, refusal: &str) -> String {
     if normalize_refusal_text(trimmed) == normalize_refusal_text(refusal) {
         return String::new();
     }
-    let mut stripped = trimmed.to_owned();
-    while stripped.contains(refusal) {
-        stripped = stripped.replacen(refusal, "", 1);
-    }
+    let stripped = trimmed.replace(refusal, "");
     let stripped = stripped.trim();
     if stripped.is_empty() {
         return String::new();
@@ -500,6 +502,39 @@ mod tests {
     }
 
     #[test]
+    fn typed_reasoning_deduplicates_trimmed_fragments_in_first_occurrence_order() {
+        let content = json!([
+            {"type": "thinking", "text": " second "},
+            {"type": "reasoning", "text": ["first", {"content": " second "}]},
+            {"type": "thinking", "thinking": [
+                {"thinking": " first "},
+                "",
+                "   ",
+                {"text": "third"}
+            ]},
+            {"type": "thinking", "text": "third"}
+        ]);
+        assert_eq!(
+            typed_block_reasoning(&content, false),
+            "second\n\nfirst\n\nthird"
+        );
+    }
+
+    #[test]
+    fn typed_reasoning_handles_two_thousand_distinct_blocks() {
+        let content = Value::Array(
+            (0..2_000)
+                .map(|index| json!({"type": "reasoning", "text": format!("distinct-{index}")}))
+                .collect(),
+        );
+        let expected = (0..2_000)
+            .map(|index| format!("distinct-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert_eq!(typed_block_reasoning(&content, false), expected);
+    }
+
+    #[test]
     fn replay_never_emits_signed_thinking_as_plain_reasoning() {
         let mut metadata = CompletionMetadata::default();
         metadata.record_content_blocks(&json!([
@@ -567,6 +602,21 @@ mod tests {
         );
         assert_eq!(strip_refusal_copy("plan", refusal), "plan");
         assert_eq!(strip_refusal_copy("answer", ""), "answer");
+    }
+
+    #[test]
+    fn every_repeated_refusal_fragment_is_removed() {
+        assert_eq!(
+            strip_refusal_copy("declinedanswerdeclineddeclined", "declined"),
+            "answer"
+        );
+    }
+
+    #[test]
+    fn large_repeated_refusal_input_is_removed_in_one_pass() {
+        let input = format!("{}visible", "ab".repeat(32 * 1024));
+        assert!(input.len() >= 64 * 1024);
+        assert_eq!(strip_refusal_copy(&input, "ab"), "visible");
     }
 
     #[test]

@@ -83,6 +83,61 @@ const LAUNCHER_EXTENSIONS: &[&str] = &[".exe", ".cmd", ".bat", ".ps1", ".cjs", "
 /// Bounded neutral refusal for malformed or unparsed MCP server URLs.
 const INVALID_MCP_URL_ERROR: &str =
     "Invalid MCP server URL: expected https://... (or http://localhost...).";
+const MCP_URL_QUERY_CREDENTIAL_ERROR: &str = "Refused credentials in MCP server URL query: pass tokens via 'env_keys' and '${VAR}' headers instead.";
+const MCP_URL_FRAGMENT_ERROR: &str =
+    "Refused MCP server URL with a fragment: remove the fragment from the URL.";
+const CREDENTIAL_QUERY_NAMES: &[&str] = &[
+    "access_token",
+    "token",
+    "api_key",
+    "auth",
+    "authorization",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "credential",
+    "credentials",
+    "signature",
+    "sig",
+    "key",
+    "client_secret",
+    "private_key",
+    "subscription_key",
+];
+const COMPACT_CREDENTIAL_QUERY_NAMES: &[&str] = &[
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "sessiontoken",
+    "clientsecret",
+    "privatekey",
+    "accesskey",
+    "apikey",
+    "xapikey",
+    "authkey",
+    "passphrase",
+    "pwd",
+    "credential",
+    "credentials",
+];
+const CREDENTIAL_QUERY_SUFFIXES: &[&str] = &[
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_passphrase",
+    "_api_key",
+    "_apikey",
+    "_key",
+    "_auth",
+    "_authorization",
+    "_credential",
+    "_credentials",
+    "_signature",
+    "_sig",
+];
 
 const CONNECTORS_SHAPE_ERROR: &str = "'connectors' must be a list of names or {name, mcp} objects.";
 const ALLOWED_TARGET_FIELDS: &[&str] = &[
@@ -479,7 +534,7 @@ pub fn check_mcp_remote(command: &str, args: &[String]) -> Option<String> {
         .iter()
         .map(|token| token.trim())
         .find(|token| token.starts_with("http://") || token.starts_with("https://"))
-        .unwrap_or("<server-url>");
+        .map_or_else(|| "<server-url>".to_owned(), sanitize_url_for_error);
     Some(format!(
         "Do not wrap remote MCP servers in 'mcp-remote': Hermes connects natively over \
          Streamable HTTP and OAuth 2.1. Pass \"url\": \"{url_hint}\" directly instead."
@@ -528,33 +583,41 @@ pub fn check_mcp_url(url: &str) -> Option<String> {
         );
     }
     if parsed.scheme() == "http" {
-        if is_loopback_host(host) {
-            return None;
+        if !is_loopback_host(host) {
+            let sanitized_url = sanitize_url_for_error(url);
+            return Some(format!(
+                "Refused non-loopback HTTP URL '{sanitized_url}': remote MCP servers must use https:// \
+                 (plain http:// is allowed only for localhost / 127.0.0.1 / ::1)."
+            ));
         }
-        return Some(format!(
-            "Refused non-loopback HTTP URL '{url}': remote MCP servers must use https:// \
-             (plain http:// is allowed only for localhost / 127.0.0.1 / ::1)."
-        ));
+    } else {
+        match parsed.host() {
+            Some(url::Host::Ipv4(v4)) => {
+                if SsrfPolicy::validate_ip(IpAddr::V4(v4)).is_err() {
+                    return Some(non_public_https_error(url));
+                }
+            }
+            Some(url::Host::Ipv6(v6)) => {
+                if SsrfPolicy::validate_ip(IpAddr::V6(v6)).is_err() {
+                    return Some(non_public_https_error(url));
+                }
+            }
+            Some(url::Host::Domain(domain)) => {
+                if is_internal_https_domain(domain) {
+                    let sanitized_url = sanitize_url_for_error(url);
+                    return Some(format!(
+                        "Refused non-public HTTPS MCP server host '{sanitized_url}': loopback and metadata domain names are not allowed."
+                    ));
+                }
+            }
+            None => return Some(invalid()),
+        }
     }
-    match parsed.host() {
-        Some(url::Host::Ipv4(v4)) => {
-            if SsrfPolicy::validate_ip(IpAddr::V4(v4)).is_err() {
-                return Some(non_public_https_error(url));
-            }
-        }
-        Some(url::Host::Ipv6(v6)) => {
-            if SsrfPolicy::validate_ip(IpAddr::V6(v6)).is_err() {
-                return Some(non_public_https_error(url));
-            }
-        }
-        Some(url::Host::Domain(domain)) => {
-            if is_internal_https_domain(domain) {
-                return Some(format!(
-                    "Refused non-public HTTPS MCP server host '{url}': loopback and metadata domain names are not allowed."
-                ));
-            }
-        }
-        None => return Some(invalid()),
+    if has_mcp_url_query_credentials(&parsed) {
+        return Some(MCP_URL_QUERY_CREDENTIAL_ERROR.to_owned());
+    }
+    if parsed.fragment().is_some() {
+        return Some(MCP_URL_FRAGMENT_ERROR.to_owned());
     }
     None
 }
@@ -1694,9 +1757,87 @@ fn is_internal_https_domain(host: &str) -> bool {
         || normalized == "metadata.goog"
 }
 
+fn sanitize_url_for_error(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return "<server-url>".to_owned();
+    };
+    if parsed.set_username("").is_err() || parsed.set_password(None).is_err() {
+        return "<server-url>".to_owned();
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+
+    let sensitive_path = parsed.path().split('/').any(has_literal_secret_prefix);
+    if sensitive_path {
+        parsed.set_path("");
+    }
+    let strip_root_slash = sensitive_path || !has_explicit_url_path(raw);
+    let mut sanitized = parsed.to_string();
+    if strip_root_slash && parsed.path() == "/" && sanitized.ends_with('/') {
+        let _ = sanitized.pop();
+    }
+    sanitized
+}
+
+fn has_explicit_url_path(raw: &str) -> bool {
+    raw.split_once("://").is_some_and(|(_, remainder)| {
+        remainder
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|prefix| prefix.contains('/'))
+    })
+}
+
+fn camel_to_snake(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    let mut previous_was_lower_or_digit = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | ' ') {
+            normalized.push('_');
+            previous_was_lower_or_digit = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && previous_was_lower_or_digit {
+            normalized.push('_');
+        }
+        normalized.push(ch.to_ascii_lowercase());
+        previous_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    normalized
+}
+
+fn has_mcp_url_query_pair_credentials(name: &str, value: &str) -> bool {
+    let normalized_name = camel_to_snake(name);
+    let compact_name = normalized_name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>();
+    let credential_name = CREDENTIAL_QUERY_NAMES.contains(&normalized_name.as_str())
+        || COMPACT_CREDENTIAL_QUERY_NAMES.contains(&compact_name.as_str())
+        || (!value.is_empty()
+            && CREDENTIAL_QUERY_SUFFIXES
+                .iter()
+                .any(|suffix| normalized_name.ends_with(suffix)));
+    credential_name || has_literal_secret_prefix(value)
+}
+
+fn has_mcp_url_query_credentials(parsed: &Url) -> bool {
+    parsed
+        .query_pairs()
+        .any(|(name, value)| has_mcp_url_query_pair_credentials(name.as_ref(), value.as_ref()))
+        || parsed.query().is_some_and(|query| {
+            query.split(['&', ';']).any(|segment| {
+                url::form_urlencoded::parse(segment.as_bytes()).any(|(name, value)| {
+                    has_mcp_url_query_pair_credentials(name.as_ref(), value.as_ref())
+                })
+            })
+        })
+}
+
 fn non_public_https_error(url: &str) -> String {
+    let sanitized_url = sanitize_url_for_error(url);
     format!(
-        "Refused non-public HTTPS MCP server IP '{url}': private, loopback, and link-local targets are not allowed."
+        "Refused non-public HTTPS MCP server IP '{sanitized_url}': private, loopback, and link-local targets are not allowed."
     )
 }
 
@@ -1719,12 +1860,19 @@ fn is_pwsh_encoded_flag(flag: &str) -> bool {
 }
 
 fn has_literal_secret_prefix(value: &str) -> bool {
-    value.split_whitespace().any(|token| {
-        let cleaned = token.trim_matches(|ch: char| matches!(ch, '"' | '\'' | ',' | ';'));
-        LITERAL_SECRET_PREFIXES
-            .iter()
-            .any(|prefix| cleaned.starts_with(prefix))
-    })
+    value
+        .split(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '=' | ':' | ',' | ';' | '"' | '\'' | '[' | ']' | '{' | '}' | '(' | ')'
+                )
+        })
+        .any(|token| {
+            LITERAL_SECRET_PREFIXES
+                .iter()
+                .any(|prefix| token.starts_with(prefix))
+        })
 }
 
 fn is_var_reference_only(value: &str) -> bool {
@@ -1986,6 +2134,200 @@ mod tests {
         assert!(PWSH_ENCODED_FLAG_RE.is_some());
         assert!(SECRET_HEADER_RE.is_some());
         assert!(SECRET_ENV_KEY_RE.is_some());
+    }
+
+    #[test]
+    fn mcp_url_credentials_and_fragments_are_refused_without_echoing_input() {
+        let named_secret = "opaque-secret-val";
+        let named_url = format!("https://example.com/mcp?access_token={named_secret}");
+        let Some(named_error) = check_mcp_url(&named_url) else {
+            panic!("credential-bearing query was accepted");
+        };
+        assert!(named_error.contains("URL query"), "{named_error}");
+        assert!(!named_error.contains(named_secret), "{named_error}");
+        assert!(!named_error.contains("access_token"), "{named_error}");
+        assert!(!named_error.contains("example.com"), "{named_error}");
+
+        let prefixed_secret = concat!("sk-", "live-secret-val");
+        let prefixed_url = format!("https://example.com/mcp?foo={prefixed_secret}");
+        let Some(prefixed_error) = check_mcp_url(&prefixed_url) else {
+            panic!("literal secret query value was accepted");
+        };
+        assert!(
+            !prefixed_error.contains(prefixed_secret),
+            "{prefixed_error}"
+        );
+        assert!(!prefixed_error.contains("foo="), "{prefixed_error}");
+        assert!(!prefixed_error.contains("example.com"), "{prefixed_error}");
+
+        for url in [
+            "https://example.com/mcp?ACCESS%5FTOKEN=opaque-secret-val",
+            "https://example.com/mcp?session_secret=opaque-secret-val",
+            "https://example.com/mcp?access-token=opaque-secret-val",
+            "https://example.com/mcp?x-api-key=opaque-secret-val",
+            "https://example.com/mcp?X-Amz-Security-Token=opaque-secret-val",
+            "https://example.com/mcp?X-Goog-Credential=opaque-secret-val",
+            "https://example.com/mcp?client-secret=opaque-secret-val",
+            "https://example.com/mcp?session-token=opaque-secret-val",
+            "https://example.com/mcp?accessToken=opaque-secret-val",
+            "https://example.com/mcp?clientSecret=opaque-secret-val",
+            "https://example.com/mcp?accesstoken=opaque-secret-val",
+            "https://example.com/mcp?refreshtoken=opaque-secret-val",
+            "https://example.com/mcp?idtoken=opaque-secret-val",
+            "https://example.com/mcp?sessiontoken=opaque-secret-val",
+            "https://example.com/mcp?clientsecret=opaque-secret-val",
+            "https://example.com/mcp?privatekey=opaque-secret-val",
+            "https://example.com/mcp?accesskey=opaque-secret-val",
+            "https://example.com/mcp?apikey=opaque-secret-val",
+            "https://example.com/mcp?xapikey=opaque-secret-val",
+            "https://example.com/mcp?authkey=opaque-secret-val",
+            "https://example.com/mcp?pwd=opaque-secret-val",
+            "https://example.com/mcp?passphrase=opaque-secret-val",
+            "https://example.com/mcp?mode=read;access_token=opaque-secret-val",
+        ] {
+            let Some(error) = check_mcp_url(url) else {
+                panic!("decoded credential parameter was accepted: {url}");
+            };
+            assert!(!error.contains("opaque-secret-val"), "{error}");
+        }
+        let loopback_url = format!("http://localhost:8080/mcp?access_token={named_secret}");
+        assert!(check_mcp_url(&loopback_url).is_some());
+
+        let fragment_url = format!("https://example.com/mcp#token={named_secret}");
+        let Some(fragment_error) = check_mcp_url(&fragment_url) else {
+            panic!("credential-bearing fragment was accepted");
+        };
+        assert!(!fragment_error.contains(named_secret), "{fragment_error}");
+        assert!(!fragment_error.contains("token="), "{fragment_error}");
+        assert!(check_mcp_url("https://example.com/mcp#section").is_some());
+        assert!(check_mcp_url("https://example.com/mcp?mode=read").is_none());
+        assert!(check_mcp_url("https://example.com/mcp?version=1").is_none());
+        assert!(check_mcp_url("https://example.com/mcp?mode=read&version=1").is_none());
+    }
+
+    #[test]
+    fn attached_literal_secrets_are_refused_across_target_fields() {
+        let secret = concat!("sk-", "live-attached-val");
+        let attached = format!("--api-key={secret}");
+        let targets = [
+            McpTarget {
+                name: "stdio".to_owned(),
+                args: vec![attached.clone()],
+                ..Default::default()
+            },
+            McpTarget {
+                name: "remote".to_owned(),
+                headers: vec![("X-Custom".to_owned(), attached.clone())],
+                ..Default::default()
+            },
+            McpTarget {
+                name: "stdio".to_owned(),
+                env: vec![("SETTING".to_owned(), attached)],
+                ..Default::default()
+            },
+        ];
+        for target in &targets {
+            let error = check_secret_hygiene(target);
+            assert!(error.is_some(), "attached literal was accepted: {target:?}");
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|message| !message.contains(secret)),
+                "refusal disclosed the attached literal"
+            );
+        }
+
+        let reference = "--api-key=${MY_KEY}".to_owned();
+        let reference_targets = [
+            McpTarget {
+                name: "stdio".to_owned(),
+                args: vec![reference.clone()],
+                ..Default::default()
+            },
+            McpTarget {
+                name: "remote".to_owned(),
+                headers: vec![("X-Custom".to_owned(), reference.clone())],
+                ..Default::default()
+            },
+            McpTarget {
+                name: "stdio".to_owned(),
+                env: vec![("SETTING".to_owned(), reference)],
+                ..Default::default()
+            },
+        ];
+        for target in &reference_targets {
+            assert!(
+                check_secret_hygiene(target).is_none(),
+                "variable reference was refused: {target:?}"
+            );
+        }
+        let approved_header = McpTarget {
+            name: "remote".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer ${MY_KEY}".to_owned())],
+            ..Default::default()
+        };
+        assert!(check_secret_hygiene(&approved_header).is_none());
+    }
+
+    #[test]
+    fn url_bearing_refusals_redact_sensitive_components() {
+        let secret = "opaque_secret_val";
+        let private_url = format!("https://10.0.0.1/mcp?access_token={secret}");
+        let Some(private_error) = check_mcp_url(&private_url) else {
+            panic!("private URL was accepted");
+        };
+        assert!(
+            private_error.contains("https://10.0.0.1/mcp"),
+            "{private_error}"
+        );
+        assert!(!private_error.contains("access_token"), "{private_error}");
+        assert!(!private_error.contains(secret), "{private_error}");
+
+        let remote_url = format!("https://example.com/mcp?token={secret}");
+        let remote_args = vec![remote_url];
+        let Some(remote_error) = check_mcp_remote("mcp-remote", &remote_args) else {
+            panic!("remote wrapper was accepted");
+        };
+        assert!(
+            remote_error.contains("https://example.com/mcp"),
+            "{remote_error}"
+        );
+        assert!(!remote_error.contains("token="), "{remote_error}");
+        assert!(!remote_error.contains(secret), "{remote_error}");
+
+        for url in [
+            format!("http://mcp.example.test/mcp?token={secret}"),
+            format!("https://localhost/mcp?token={secret}"),
+        ] {
+            let Some(error) = check_mcp_url(&url) else {
+                panic!("unsafe URL was accepted");
+            };
+            assert!(!error.contains("token="), "{error}");
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    #[test]
+    fn url_sanitizer_preserves_safe_paths_and_removes_sensitive_ones() {
+        assert_eq!(
+            sanitize_url_for_error("https://user:opaque@example.com:8443/mcp?mode=read#section"),
+            "https://example.com:8443/mcp"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://mcp.example.test"),
+            "https://mcp.example.test"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://mcp.example.test/"),
+            "https://mcp.example.test/"
+        );
+        assert_eq!(sanitize_url_for_error("https://"), "<server-url>");
+
+        let path_secret = concat!("sk-", "live-path-val");
+        let path_url = format!("https://example.com/mcp/{path_secret}");
+        let sanitized = sanitize_url_for_error(&path_url);
+        assert_eq!(sanitized, "https://example.com");
+        assert!(!sanitized.contains(path_secret));
     }
 
     #[test]

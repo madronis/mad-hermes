@@ -254,11 +254,11 @@ impl WebFetchTool {
         let decoded = String::from_utf8_lossy(&body.bytes);
         let text = if is_html_media_type(media_type.as_deref()) {
             match format {
-                OutputFormat::Text => html_to_text(&decoded)?,
+                OutputFormat::Text => sanitize_payload_text(&html_to_text(&decoded)?),
                 OutputFormat::Markdown => html_to_markdown(&decoded)?,
             }
         } else {
-            decoded.into_owned()
+            sanitize_payload_text(&decoded)
         };
         Ok(FetchedPage {
             url: validated_url.to_string(),
@@ -298,7 +298,7 @@ impl WebFetchTool {
                     }));
                 }
                 Err(error) => entries.push(json!({
-                    "url": raw_url,
+                    "url": Redactor::redact_text(&redact_url_userinfo_for_output(raw_url), secrets),
                     "ok": false,
                     "error": error.to_string(),
                 })),
@@ -306,6 +306,40 @@ impl WebFetchTool {
         }
         bounded_batch_output(entries)
     }
+}
+
+fn redact_url_userinfo_for_output(raw: &str) -> String {
+    if let Ok(mut url) = Url::parse(raw) {
+        let has_userinfo = !url.username().is_empty() || url.password().is_some();
+        if !has_userinfo && url.fragment().is_none() {
+            return raw.to_owned();
+        }
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_fragment(None);
+        return url.to_string();
+    }
+
+    let Some((scheme, remainder)) = raw.split_once("://") else {
+        return raw.to_owned();
+    };
+    let authority_end = remainder
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(remainder.len());
+    let (authority, tail) = remainder.split_at(authority_end);
+    let Some(at) = authority.rfind('@') else {
+        if raw.contains('@') {
+            return format!("{scheme}://[REDACTED_URL]");
+        }
+        return raw.to_owned();
+    };
+    let Some(host) = authority.get(at + 1..) else {
+        return format!("{scheme}://[REDACTED_URL]");
+    };
+    if scheme.is_empty() || host.is_empty() {
+        return format!("{scheme}://[REDACTED_URL]");
+    }
+    format!("{scheme}://{host}{tail}")
 }
 
 fn output_format_from_args(args: &Value) -> HermesResult<OutputFormat> {
@@ -513,7 +547,11 @@ impl WebSearchTool {
         query: &str,
         ctx: &ToolContext,
     ) -> HermesResult<ToolResult> {
+        if let Ok(parsed) = Url::parse(endpoint) {
+            reject_cleartext_api_key(SearchProvider::Custom, &parsed, ctx.secrets.as_ref())?;
+        }
         let (endpoint_url, pinned_addrs) = self.endpoint_for_query(endpoint, query).await?;
+        reject_cleartext_api_key(SearchProvider::Custom, &endpoint_url, ctx.secrets.as_ref())?;
         let secrets = Some(ctx.secrets.as_ref());
         let client = web_client(&endpoint_url, &pinned_addrs, secrets)?;
         let response = client
@@ -877,6 +915,26 @@ fn is_loopback_host(url: &Url) -> bool {
     })
 }
 
+fn url_query_has_credential(url: &Url) -> bool {
+    const CREDENTIAL_KEYS: &[&str] = &[
+        "key",
+        "api_key",
+        "apikey",
+        "api-key",
+        "token",
+        "access_token",
+        "auth",
+        "secret",
+        "subscription-key",
+    ];
+    url.query_pairs().any(|(key, value)| {
+        !value.is_empty()
+            && CREDENTIAL_KEYS
+                .iter()
+                .any(|candidate| key.eq_ignore_ascii_case(candidate))
+    })
+}
+
 fn reject_cleartext_api_key(
     provider: SearchProvider,
     url: &Url,
@@ -886,7 +944,7 @@ fn reject_cleartext_api_key(
         SearchProvider::Custom => non_empty_secret(secrets, SECRET_CUSTOM_API_KEY).is_some(),
         SearchProvider::SearxNg => non_empty_secret(secrets, SECRET_SEARXNG_API_KEY).is_some(),
         SearchProvider::Brave | SearchProvider::Tavily | SearchProvider::Exa => false,
-    };
+    } || url_query_has_credential(url);
     if has_api_key && url.scheme() == "http" && !is_loopback_host(url) {
         return Err(HermesError::Validation(format!(
             "refusing to send {} API key over cleartext HTTP to a non-loopback host",
@@ -1042,19 +1100,31 @@ fn sanitize_result_text(input: &str, max_chars: usize) -> String {
     cleaned.chars().take(max_chars).collect()
 }
 
+fn is_safe_output_character(character: char) -> bool {
+    !character.is_control()
+        && !matches!(character, '\u{2028}' | '\u{2029}')
+        && !crate::mcp::is_dangerous_invisible(character)
+}
+
 /// Strip bidi/formatting controls while preserving ordinary whitespace so
 /// custom-endpoint payloads keep their JSON/text structure.
 fn sanitize_payload_text(input: &str) -> String {
     input
         .chars()
         .filter(|character| {
-            (*character == '\n' || *character == '\r' || *character == '\t')
-                || (!character.is_control() && !crate::mcp::is_dangerous_invisible(*character))
+            matches!(*character, '\n' | '\r' | '\t') || is_safe_output_character(*character)
         })
         .collect()
 }
 
-/// Recursively sanitize every string value in a custom-endpoint response.
+fn sanitize_payload_key(input: &str) -> String {
+    input
+        .chars()
+        .filter(|character| is_safe_output_character(*character))
+        .collect()
+}
+
+/// Recursively sanitize object keys and every string value in a custom-endpoint response.
 fn sanitize_payload_value(value: &mut Value) {
     match value {
         Value::String(text) => *text = sanitize_payload_text(text),
@@ -1064,9 +1134,35 @@ fn sanitize_payload_value(value: &mut Value) {
             }
         }
         Value::Object(fields) => {
-            for field in fields.values_mut() {
-                sanitize_payload_value(field);
+            let mut entries = Vec::with_capacity(fields.len());
+            for (key, mut field) in std::mem::take(fields) {
+                let clean_key = sanitize_payload_key(&key);
+                sanitize_payload_value(&mut field);
+                entries.push((key, clean_key, field));
             }
+            let mut taken = entries
+                .iter()
+                .filter(|(original, clean, _)| original == clean)
+                .map(|(_, clean, _)| clean.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut suffixes = std::collections::BTreeMap::<String, usize>::new();
+            let mut sanitized = serde_json::Map::new();
+            for (original, clean, field) in entries {
+                let mut output_key = clean.clone();
+                if output_key != original {
+                    while taken.contains(&output_key) {
+                        let suffix = {
+                            let suffix = suffixes.entry(clean.clone()).or_insert(1);
+                            *suffix = suffix.saturating_add(1);
+                            *suffix
+                        };
+                        output_key = format!("{clean}#{suffix}");
+                    }
+                    taken.insert(output_key.clone());
+                }
+                sanitized.insert(output_key, field);
+            }
+            *fields = sanitized;
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
@@ -1625,10 +1721,7 @@ fn scrub_markdown_block(input: &str) -> String {
     unified_newlines
         .chars()
         .filter(|character| {
-            matches!(character, '\n' | '\t')
-                || (!character.is_control()
-                    && !matches!(character, '\u{2028}' | '\u{2029}')
-                    && !crate::mcp::is_dangerous_invisible(*character))
+            matches!(*character, '\n' | '\t') || is_safe_output_character(*character)
         })
         .collect()
 }
@@ -2807,6 +2900,158 @@ mod tests {
                 plan_secret_search(&local, "rust", 5).unwrap().is_some(),
                 "loopback {loopback} should be allowed"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_fetch_batch_redacts_failure_url_credentials() {
+        let credential_url = concat!("https://user", ":", "pass@", "127.0.0.1/private");
+        let clean_url = "ftp://batch.example/a%2fb?mode=raw";
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), SecretScope::in_memory());
+        let result = WebFetchTool::new()
+            .execute(json!({"urls": [credential_url, clean_url]}), &ctx)
+            .await
+            .unwrap();
+        let metadata = serde_json::to_string(&result.metadata).unwrap();
+        for rendered in [&result.output, &metadata] {
+            assert!(!rendered.contains(concat!(":", "pass", "@")), "{rendered}");
+        }
+        assert_eq!(
+            result.metadata["results"][0]["url"],
+            "https://127.0.0.1/private"
+        );
+        assert_eq!(result.metadata["results"][1]["url"], clean_url);
+        assert_eq!(redact_url_userinfo_for_output(clean_url), clean_url);
+
+        let malformed = concat!("https://user", ":", "pass@", "[::1/private");
+        assert!(!redact_url_userinfo_for_output(malformed).contains("pass"));
+        let ambiguous = concat!("https://user", ":", "pass@");
+        assert_eq!(
+            redact_url_userinfo_for_output(ambiguous),
+            "https://[REDACTED_URL]"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_endpoint_rejects_cleartext_query_credentials() {
+        let secrets = SecretScope::in_memory();
+        for key in [
+            "key",
+            "API_KEY",
+            "ApiKey",
+            "api-key",
+            "TOKEN",
+            "access_token",
+            "Auth",
+            "secret",
+            "subscription-key",
+        ] {
+            let endpoint = format!("http://search.example.invalid/search?{key}=credential-value");
+            let url = Url::parse(&endpoint).unwrap();
+            assert!(
+                matches!(
+                    reject_cleartext_api_key(SearchProvider::Custom, &url, &secrets),
+                    Err(HermesError::Validation(_))
+                ),
+                "cleartext query key {key} should be refused"
+            );
+        }
+        for allowed in [
+            "https://search.example.invalid/search?token=credential-value",
+            "http://localhost:8080/search?token=credential-value",
+            "http://127.0.0.1:8080/search?token=credential-value",
+            "http://[::1]:8080/search?token=credential-value",
+            "http://search.example.invalid/search?token=&q=rust",
+            "http://search.example.invalid/search?q=credential-value",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert!(
+                reject_cleartext_api_key(SearchProvider::Custom, &url, &secrets).is_ok(),
+                "allowed endpoint {allowed} should not be refused"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), secrets);
+        let tool = WebSearchTool::new(Some(
+            "http://search.example.invalid/search?API-KEY=credential-value".to_owned(),
+        ));
+        let error = tool
+            .execute(json!({"query": "rust"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn web_fetch_text_output_strips_invisible_and_control_characters() {
+        use axum::response::Html;
+        use axum::routing::get;
+
+        let app = Router::new()
+            .route("/html", get(|| async { Html("<p>a\u{202e}b</p>") }))
+            .route(
+                "/plain",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                        "first\r\nsecond\té a\u{202e}b\u{2028}c\u{7}",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path(), SecretScope::in_memory());
+        let tool = WebFetchTool::new_allow_private();
+        let html = tool
+            .execute(
+                json!({"url": format!("http://{addr}/html"), "format": "text"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(html.metadata["text"], "ab");
+        assert!(!html.output.contains('\u{202e}'));
+
+        let plain = tool
+            .execute(json!({"url": format!("http://{addr}/plain")}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(plain.metadata["text"], "first\r\nsecond\té abc");
+        for forbidden in ['\u{202e}', '\u{2028}', '\u{7}'] {
+            assert!(!plain.output.contains(forbidden), "{forbidden:?}");
+        }
+    }
+
+    #[test]
+    fn payload_object_keys_are_sanitized_with_deterministic_collisions() {
+        let mut single = json!({"\u{202e}status": "ok"});
+        sanitize_payload_value(&mut single);
+        assert_eq!(single, json!({"status": "ok"}));
+
+        let mut payload = json!({
+            "status": "clean",
+            "status#2": "reserved",
+            "\u{202e}status": "collision",
+            "plain\u{7}key": "control",
+            "nested": {"line\nkey": "a\u{202e}b"}
+        });
+        sanitize_payload_value(&mut payload);
+        assert_eq!(payload["status"], "clean");
+        assert_eq!(payload["status#2"], "reserved");
+        assert_eq!(payload["status#3"], "collision");
+        assert_eq!(payload["plainkey"], "control");
+        assert_eq!(payload["nested"]["linekey"], "ab");
+        for key in payload.as_object().unwrap().keys() {
+            assert!(key.chars().all(|character| {
+                !character.is_control() && !crate::mcp::is_dangerous_invisible(character)
+            }));
         }
     }
 }

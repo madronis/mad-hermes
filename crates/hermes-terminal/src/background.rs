@@ -383,6 +383,12 @@ impl BackgroundProcessRegistry {
                 requested.min(self.default_max_output_bytes)
             });
         let redacted_command = secrets.redact(&command);
+        // The snapshot outlives this request, and later callers only have
+        // their own session scope when they echo it, so the recorded working
+        // directory is stored already redacted with the request scope — the
+        // one that also carries the sensitive values this request supplied
+        // through `env`.
+        let snapshot_cwd = redacted_snapshot_cwd(&cwd, &secrets);
         let id = uuid::Uuid::new_v4().to_string();
         let started_at = OffsetDateTime::now_utc();
         let started = Instant::now();
@@ -390,7 +396,7 @@ impl BackgroundProcessRegistry {
         tracing::debug!(
             process_id = %id,
             command = %char_preview(&redacted_command, 256),
-            cwd = %secrets.redact(&cwd.display().to_string()),
+            cwd = %snapshot_cwd.display(),
             timeout_secs,
             pipe_stdin,
             "spawning background process"
@@ -453,7 +459,7 @@ impl BackgroundProcessRegistry {
                 id: id.clone(),
                 session_id: session_id.to_owned(),
                 command: redacted_command,
-                cwd,
+                cwd: snapshot_cwd,
                 started_at,
                 started,
                 timeout_secs,
@@ -2177,6 +2183,25 @@ where
     }
 }
 
+/// Redact a job's working directory before it is recorded in a snapshot.
+///
+/// The snapshot outlives the spawning request: `poll`, `wait`, and job
+/// listings echo it back while holding only the caller's own session scope, so
+/// a secret that reached the path would survive there forever. Redacting with
+/// the spawning request's scope — which also carries the sensitive values the
+/// request supplied through `env` — closes that window at the source. The path
+/// is kept byte-for-byte whenever redaction changes nothing, so a non-UTF-8
+/// directory is never replaced by a lossy rendering.
+fn redacted_snapshot_cwd(cwd: &Path, secrets: &RedactScopes) -> PathBuf {
+    let display = cwd.display().to_string();
+    let redacted = secrets.redact(&display);
+    if redacted == display {
+        cwd.to_path_buf()
+    } else {
+        PathBuf::from(redacted)
+    }
+}
+
 /// Validate the working directory before any memory-scope probe or child spawn.
 ///
 /// The shared resolver rejects parent traversal and symlinked components, and
@@ -2247,6 +2272,144 @@ fn spawn_background_child(
     )
 }
 
+/// Absolute locations considered trustworthy for the worker's POSIX shell.
+///
+/// POSIX installs the shell at `/bin/sh`; `/usr/bin/sh` covers installations
+/// that only populate the merged-`usr` location.
+#[cfg(not(windows))]
+const TRUSTED_SHELL_CANDIDATES: &[&str] = &["/bin/sh", "/usr/bin/sh"];
+
+/// Pick the shell that runs a background worker's command.
+///
+/// The worker's command is passed to `sh -c`, so the shell program decides how
+/// every background job is interpreted. A bare `sh` would be resolved through
+/// the inherited `PATH` — and, on some platforms, through the spawn directory
+/// first — which lets a rogue `sh` planted on that search path run the
+/// caller's command instead of the platform shell. Unix therefore names the
+/// shell absolutely, preferring an installation that is a regular file owned
+/// by root and not writable by group or others, and fails closed when no
+/// candidate passes that predicate rather than falling back to an unverified
+/// interpreter or to a lookup.
+///
+/// Windows has no POSIX shell at a fixed absolute location: `sh` comes from an
+/// optional installation (Git, MSYS), so the platform's own lookup is
+/// preserved there.
+#[cfg(not(windows))]
+fn trusted_shell_program() -> HermesResult<String> {
+    let candidates = TRUSTED_SHELL_CANDIDATES
+        .iter()
+        .map(|candidate| Path::new(*candidate))
+        .collect::<Vec<&Path>>();
+    select_trusted_shell_from(&candidates)
+}
+
+/// Return the first candidate that passes [`trusted_shell_candidate`].
+///
+/// The caller supplies absolute candidates only. When every candidate is
+/// missing or writable by group or others, this returns a spawn error and no
+/// worker is started, so an untrusted interpreter can never run the caller's
+/// command.
+#[cfg(not(windows))]
+fn select_trusted_shell_from(candidates: &[&Path]) -> HermesResult<String> {
+    candidates
+        .iter()
+        .copied()
+        .find(|candidate| trusted_shell_candidate(candidate))
+        .map(|candidate| candidate.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            TerminalErr::Backend(format!(
+                "background spawn failed: no trusted shell candidate passed validation ({})",
+                candidates
+                    .iter()
+                    .map(|candidate| candidate.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .into()
+        })
+}
+
+/// Keep the platform's `sh` lookup on Windows, which ships no POSIX shell at a
+/// fixed absolute path.
+#[cfg(windows)]
+fn trusted_shell_program() -> HermesResult<String> {
+    Ok("sh".to_owned())
+}
+
+/// Whether `path` is a regular file owned by root and not writable by group or
+/// others, matching the trust predicate the `env` relay uses.
+#[cfg(not(windows))]
+fn trusted_shell_candidate(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// The `sh -c` payload of one background worker.
+///
+/// The shell is resolved through [`trusted_shell_program`], so a Unix worker
+/// names a verified absolute interpreter and an unverified host fails closed
+/// instead of running the caller's command through an untrusted shell.
+#[cfg(all(test, unix))]
+fn background_shell_argv(command: &str) -> HermesResult<Vec<String>> {
+    let shell = trusted_shell_program()?;
+    Ok(vec![shell, "-c".to_owned(), command.to_owned()])
+}
+
+/// The argv one background worker is spawned with, wrapper prefix included.
+///
+/// A decided memory scope prefixes the relay-wrapped payload: the worker's
+/// command still reaches `sh -c` untouched, behind the wrapper's `--`, after
+/// the relay unsets the bus coordinates the wrapper needed. Both the relay
+/// shell and the payload shell use the same validated shell returned by
+/// [`trusted_shell_program`], so an untrusted `/bin/sh` is never executed on
+/// fallback. Shell resolution failures propagate so no spawn can proceed
+/// without a trusted shell.
+fn background_spawn_argv(
+    command: &str,
+    wrapper_argv: Option<&[String]>,
+) -> HermesResult<Vec<String>> {
+    let shell = trusted_shell_program()?;
+    Ok(background_spawn_argv_with_shell(
+        command,
+        shell,
+        wrapper_argv,
+    ))
+}
+
+fn background_spawn_argv_with_shell(
+    command: &str,
+    shell: String,
+    wrapper_argv: Option<&[String]>,
+) -> Vec<String> {
+    let payload = vec![shell.clone(), "-c".to_owned(), command.to_owned()];
+    match wrapper_argv {
+        Some(prefix) => {
+            let mut relay = scope_payload_argv(&payload);
+            if let Some(relay_shell) = relay.first_mut() {
+                *relay_shell = shell;
+            }
+            let mut wrapped = prefix.to_vec();
+            wrapped.extend(relay);
+            wrapped
+        }
+        None => payload,
+    }
+}
+
 /// Spawn one background worker directly or behind a memory-scope wrapper.
 ///
 /// `wrapper_argv` is the `systemd-run` prefix (through its `--` separator) and
@@ -2258,7 +2421,10 @@ fn spawn_background_child(
 /// real [`MemoryScopeSpawn`] exists only where a user systemd manager
 /// answered the availability probe; tests drive it with a stand-in wrapper
 /// that execs its payload with the environment it was given, exactly like
-/// `systemd-run` does.
+/// `systemd-run` does. On Unix the payload shell is a verified root-owned
+/// absolute `/bin/sh` (or `/usr/bin/sh`) resolved by
+/// [`trusted_shell_program`], never from `PATH`; Windows keeps its platform
+/// `sh` resolution.
 fn spawn_wrapped_background_child(
     command: &str,
     cwd: &Path,
@@ -2270,18 +2436,7 @@ fn spawn_wrapped_background_child(
 ) -> HermesResult<Child> {
     let spawn_cwd = resolve_spawn_cwd(Some(cwd), cwd_fd)?;
     let has_wrapper = wrapper_argv.is_some();
-    let argv = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
-    // A decided memory scope prefixes the relay-wrapped argv: the worker's
-    // command is still passed to `sh -c` untouched, behind the wrapper's
-    // `--`, after the relay unsets the bus coordinates the wrapper needed.
-    let spawn_argv = match wrapper_argv {
-        Some(prefix) => {
-            let mut wrapped = prefix.to_vec();
-            wrapped.extend(scope_payload_argv(&argv));
-            wrapped
-        }
-        None => argv,
-    };
+    let spawn_argv = background_spawn_argv(command, wrapper_argv)?;
     let (program, program_args) = spawn_argv
         .split_first()
         .ok_or_else(|| TerminalErr::InvalidRequest("empty background argv".to_owned()))?;
@@ -2488,6 +2643,162 @@ mod tests {
         );
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         assert_eq!(stdout, "clean");
+    }
+
+    /// The worker shell must never be a `PATH` lookup: a request cannot set
+    /// `PATH`, but the daemon inherits one, and some platforms also search the
+    /// spawn directory for a relative program. A rogue `sh` reachable that way
+    /// would run the caller's command instead of the platform shell.
+    #[cfg(unix)]
+    #[test]
+    fn background_shell_argv_uses_an_absolute_trusted_shell() {
+        let argv = super::background_shell_argv("printf worker-ran").unwrap();
+        assert_eq!(argv.len(), 3);
+        assert_eq!(argv[1], "-c");
+        assert_eq!(argv[2], "printf worker-ran");
+        assert_ne!(
+            argv[0], "sh",
+            "the worker shell must not be resolved by name"
+        );
+        assert!(
+            std::path::Path::new(&argv[0]).is_absolute(),
+            "worker shell {} is not an absolute path",
+            argv[0]
+        );
+        assert_eq!(argv[0], super::trusted_shell_program().unwrap());
+    }
+
+    /// No trusted candidate must fail the shell selection instead of falling
+    /// back to an absolute path that failed the root-owned, non-writable
+    /// trust check.
+    #[cfg(unix)]
+    #[test]
+    fn trusted_shell_selection_fails_closed_without_a_trusted_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let writable = directory.path().join("sh");
+        std::fs::write(&writable, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let missing = directory.path().join("missing-sh");
+        let candidates = [writable.as_path(), missing.as_path()];
+        let error = super::select_trusted_shell_from(&candidates)
+            .expect_err("untrusted or missing shell candidates must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains("no trusted shell candidate"),
+            "unexpected shell selection error: {message}"
+        );
+    }
+
+    /// A memory scope must not turn the payload back into a `PATH` lookup: the
+    /// relay keeps the absolute shell as the argv it execs.
+    #[cfg(unix)]
+    #[test]
+    fn wrapped_background_argv_keeps_the_absolute_shell_in_the_payload() {
+        let wrapper: Vec<String> = [
+            "/bin/sh",
+            "-c",
+            "shift; exec \"$@\"",
+            "fake-systemd-run",
+            "--",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let argv =
+            super::background_spawn_argv("printf worker-ran", Some(wrapper.as_slice())).unwrap();
+        assert_eq!(&argv[..wrapper.len()], wrapper.as_slice());
+        let relayed = &argv[wrapper.len()..];
+        // Both the relay shell and the payload shell use the validated shell
+        // path, never a hardcoded untrusted `/bin/sh` when fallback selects
+        // `/usr/bin/sh`.
+        let expected_shell = super::trusted_shell_program().unwrap();
+        assert_eq!(relayed[0], expected_shell);
+        assert_eq!(relayed[3], "sh");
+        assert_eq!(relayed[4], expected_shell);
+        assert!(
+            std::path::Path::new(&relayed[4]).is_absolute(),
+            "payload shell {} is not an absolute path",
+            relayed[4]
+        );
+        assert_eq!(relayed[5], "-c");
+        assert_eq!(relayed[6], "printf worker-ran");
+
+        let fallback_argv = super::background_spawn_argv_with_shell(
+            "printf worker-ran",
+            "/usr/bin/sh".to_owned(),
+            Some(wrapper.as_slice()),
+        );
+        let fallback_relayed = &fallback_argv[wrapper.len()..];
+        assert_eq!(fallback_relayed[0], "/usr/bin/sh");
+        assert_eq!(fallback_relayed[4], "/usr/bin/sh");
+    }
+
+    /// The resolved shell must actually run a worker, and a runnable decoy
+    /// named `sh` beside the worker must never be picked up.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_spawn_runs_through_the_trusted_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let decoy = directory.path().join("sh");
+        std::fs::write(&decoy, "#!/bin/sh\nexit 42\n").unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let child = super::spawn_wrapped_background_child(
+            "printf trusted-shell",
+            directory.path(),
+            None,
+            &BTreeMap::new(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "worker failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(stdout, "trusted-shell");
+    }
+
+    /// A job snapshot is echoed long after the spawning request is gone, so a
+    /// secret the request supplied through `env` must be redacted out of the
+    /// recorded working directory at spawn time rather than relying on a later
+    /// caller's session scope.
+    #[tokio::test]
+    async fn background_snapshot_redacts_request_env_secret_from_cwd() {
+        let directory = tempdir().unwrap();
+        let secret = "request-env-value-00000";
+        let job_cwd = directory.path().join(format!("job-{secret}"));
+        std::fs::create_dir(&job_cwd).unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let mut request = ExecRequest {
+            command: "printf snapshot".to_owned(),
+            ..ExecRequest::default()
+        };
+        request.cwd = Some(job_cwd);
+        request
+            .env
+            .insert("API_TOKEN".to_owned(), secret.to_owned());
+        let id = registry
+            .spawn_for_session(request, "snapshot-session")
+            .unwrap();
+        let info = registry
+            .get_for_session(&id, "snapshot-session")
+            .expect("background snapshot was not recorded");
+        let recorded = info.cwd.to_string_lossy().into_owned();
+        assert!(
+            !recorded.contains(secret),
+            "request env secret leaked into the recorded working directory: {recorded}"
+        );
+        assert!(recorded.contains("[REDACTED]"), "{recorded}");
+        let _ = registry.kill_for_session(&id, "snapshot-session");
+        registry.close("snapshot-session", &id).unwrap();
     }
 
     #[test]

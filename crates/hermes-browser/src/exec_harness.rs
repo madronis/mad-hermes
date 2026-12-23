@@ -3218,10 +3218,15 @@ impl ScriptRunner for MockScriptRunner {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use hermes_core::{ApprovalConfig, ApprovalMode, HermesHome, SessionId};
+    #[cfg(target_os = "linux")]
     use hermes_security::ApprovalEngine;
+    #[cfg(target_os = "linux")]
     use hermes_skills::SkillManager;
+    #[cfg(target_os = "linux")]
     use hermes_storage::StateStore;
+    #[cfg(target_os = "linux")]
     use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
     use serde_json::json;
 
@@ -3237,6 +3242,7 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
     fn tool_context(root: &Path, call_id: &str, secrets: SecretScope) -> ToolContext {
         let home = HermesHome::new(root, "default").unwrap();
         let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
@@ -4293,6 +4299,7 @@ mod tests {
         assert!(gate.store().consume(&exact).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn browser_exec_rejects_a_tampered_script_and_revokes_the_grant() {
         let directory = tempfile::tempdir().unwrap();
@@ -4334,6 +4341,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn browser_exec_revokes_the_grant_when_preparation_fails_after_peek() {
         let directory = tempfile::tempdir().unwrap();

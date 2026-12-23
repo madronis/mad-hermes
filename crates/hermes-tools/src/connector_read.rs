@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -61,6 +63,12 @@ const MAX_CONNECTOR_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum diagnostic characters kept from a remote failure.
 const MAX_ERROR_MESSAGE_CHARS: usize = 1_000;
+
+/// Maximum machine-readable characters kept from a remote failure code.
+const MAX_ERROR_CODE_CHARS: usize = 64;
+
+/// Maximum time allowed for one connector-portal DNS lookup.
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Resolve a caller-provided connector slug exactly the way the CLI does.
 #[must_use]
@@ -180,6 +188,7 @@ impl ConnectorReadError {
     /// Redact owner-scoped secrets from the message and every detail string.
     #[must_use]
     pub fn redacted(mut self, secrets: &SecretScope) -> Self {
+        self.code = sanitize_error_code(&self.code, secrets);
         self.message = sanitize_error_message(&self.message, secrets);
         if let Some(details) = self.details.as_mut() {
             strip_presigned_urls(details);
@@ -779,12 +788,13 @@ fn gateway_result_error(
         .get("code")
         .and_then(Value::as_str)
         .unwrap_or("INVALID_RESPONSE");
+    let code = sanitize_error_code(code, secrets);
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("The connector gateway returned an error.");
     let sign_in = matches!(
-        code,
+        code.as_str(),
         "CONNECTION_REQUIRED"
             | "CONNECTION_EXPIRED"
             | "SETUP_REQUIRED"
@@ -798,7 +808,7 @@ fn gateway_result_error(
         .get("details")
         .filter(|details| !details.is_null())
         .cloned();
-    let error = if matches!(code, "CONNECTION_REQUIRED" | "CONNECTION_EXPIRED") {
+    let error = if matches!(code.as_str(), "CONNECTION_REQUIRED" | "CONNECTION_EXPIRED") {
         let retry = if code == "CONNECTION_EXPIRED" {
             " --reconnect"
         } else {
@@ -984,39 +994,145 @@ pub fn redact_connector_value(value: &mut Value, secrets: &SecretScope) {
 }
 
 fn sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization"
-            | "cookie"
-            | "credential"
-            | "credentials"
-            | "passphrase"
-            | "password"
-            | "secret"
-            | "token"
-            | "api_key"
-            | "apikey"
-            | "private_key"
-            | "client_secret"
-    ) || lower.ends_with("_api_key")
-        || lower.ends_with("-api_key")
-        || lower.ends_with("apikey")
-        || lower.ends_with("_token")
-        || lower.ends_with("-token")
-        || lower.ends_with("_secret")
-        || lower.ends_with("-secret")
-        || lower.ends_with("_password")
-        || lower.ends_with("-password")
-        || lower.ends_with("_private_key")
+    const EXACT_KEYS: &[&str] = &[
+        "authorization",
+        "proxy_authorization",
+        "cookie",
+        "credential",
+        "credentials",
+        "passphrase",
+        "passwd",
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "private_key",
+        "access_key",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "_authorization",
+        "_token",
+        "_secret",
+        "_password",
+        "_api_key",
+        "_apikey",
+        "_private_key",
+        "_access_key",
+    ];
+    const COUNTERS: &[&str] = &[
+        "token_count",
+        "max_tokens",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+    ];
+
+    let normalized = camel_to_snake(key);
+    if COUNTERS.contains(&normalized.as_str()) {
+        return false;
+    }
+    EXACT_KEYS.contains(&normalized.as_str())
+        || SUFFIXES.iter().any(|suffix| normalized.ends_with(*suffix))
+}
+
+fn camel_to_snake(raw: &str) -> String {
+    let characters: Vec<char> = raw.trim().chars().collect();
+    let mut normalized = String::with_capacity(raw.len());
+    for (index, character) in characters.iter().copied().enumerate() {
+        if character.is_whitespace() || (character.is_ascii_punctuation() && character != '_') {
+            normalized.push('_');
+            continue;
+        }
+        if character.is_ascii_uppercase() {
+            let previous = index
+                .checked_sub(1)
+                .and_then(|index| characters.get(index))
+                .copied();
+            let next = characters.get(index.saturating_add(1)).copied();
+            let starts_word = previous
+                .is_some_and(|previous| previous.is_ascii_lowercase() || previous.is_ascii_digit());
+            let ends_acronym = previous.is_some_and(|previous| previous.is_ascii_uppercase())
+                && next.is_some_and(|next| next.is_ascii_lowercase());
+            if (starts_word || ends_acronym) && !normalized.is_empty() && !normalized.ends_with('_')
+            {
+                normalized.push('_');
+            }
+            normalized.push(character.to_ascii_lowercase());
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
+    normalized
 }
 
 fn sanitize_error_message(raw: &str, secrets: &SecretScope) -> String {
-    redact_text(&strip_presigned_urls_in_text(raw), secrets)
+    let redacted = redact_text(raw, secrets);
+    let stripped = strip_unsafe_error_characters(&redacted);
+    let without_urls = strip_presigned_urls_in_text(&stripped);
+    redact_text(&without_urls, secrets)
         .chars()
-        .filter(|character| !character.is_control())
+        .filter(|&character| !is_unsafe_error_character(character))
         .take(MAX_ERROR_MESSAGE_CHARS)
         .collect()
+}
+
+fn sanitize_error_code(raw: &str, secrets: &SecretScope) -> String {
+    let first = Redactor::redact_text(raw, Some(secrets));
+    let filtered: String = first
+        .chars()
+        .filter(|&character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        .collect();
+    let second = Redactor::redact_text(&filtered, Some(secrets));
+    let mut code: String = second
+        .chars()
+        .filter(|&character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        .take(MAX_ERROR_CODE_CHARS)
+        .collect();
+    code.make_ascii_uppercase();
+    if code.is_empty() {
+        "INVALID_RESPONSE".to_owned()
+    } else {
+        code
+    }
+}
+
+fn strip_unsafe_error_characters(raw: &str) -> String {
+    raw.chars()
+        .filter(|&character| !is_unsafe_error_character(character))
+        .collect()
+}
+
+fn is_unsafe_error_character(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E001F}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
 }
 
 fn strip_presigned_urls_in_text(raw: &str) -> String {
@@ -1061,6 +1177,20 @@ fn redact_text(raw: &str, secrets: &SecretScope) -> String {
     Redactor::redact_text(raw, Some(secrets))
 }
 
+fn profile_run_elsewhere_message(profile: &str) -> String {
+    format!(
+        "Profile '{profile}' runs elsewhere: a plugin runs its backend, so it does not run on this \
+         host. Use the profile from the desktop app, or turn the plugin off to run it here."
+    )
+}
+
+fn unverifiable_profile_refusal_message(profile: &str) -> String {
+    format!(
+        "Profile '{profile}' cannot be verified as safe to run on this host, so it does not run \
+         here."
+    )
+}
+
 /// Return why this host must not run the profile, if a marker says so.
 ///
 /// The marker is `<hermes base>/profiles_run_elsewhere/<profile>.json`. A
@@ -1097,12 +1227,11 @@ pub fn profile_run_elsewhere_refusal(home: &HermesHome) -> Option<String> {
         }
     }
     let marker = folder.join(format!("{}.json", home.profile()));
-    marker.symlink_metadata().ok()?;
-    Some(format!(
-        "Profile '{}' runs elsewhere: a plugin runs its backend, so it does not run on this host. \
-         Use the profile from the desktop app, or turn the plugin off to run it here.",
-        home.profile()
-    ))
+    match marker.symlink_metadata() {
+        Ok(_) => Some(profile_run_elsewhere_message(home.profile())),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(_) => Some(unverifiable_profile_refusal_message(home.profile())),
+    }
 }
 
 /// Transport used by the hosted connector reader.
@@ -1162,8 +1291,64 @@ pub async fn read_hosted_connector(
 /// Minimal HTTP transport for Nous Portal connector routes.
 pub struct HttpHostedConnectorTransport {
     origin: Url,
+    allow_private: bool,
     token: Zeroizing<String>,
-    client: reqwest::Client,
+    token_secrets: SecretScope,
+}
+
+fn build_pinned_http_client(
+    origin: &Url,
+    addresses: &[SocketAddr],
+) -> Result<reqwest::Client, ConnectorReadError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(30));
+    if let Some(url::Host::Domain(domain)) = origin.host() {
+        builder = builder.resolve_to_addrs(domain, addresses);
+    }
+    builder.build().map_err(|_| {
+        ConnectorReadError::new(
+            "CONNECTORS_UNAVAILABLE",
+            "The connector portal client could not be created.",
+        )
+    })
+}
+
+async fn resolve_connector_origin(
+    raw_url: String,
+    allow_private: bool,
+) -> Result<(Url, Vec<SocketAddr>), ConnectorReadError> {
+    let lookup = tokio::task::spawn_blocking(move || {
+        SsrfPolicy::resolve_and_validate_url(&raw_url, allow_private)
+    });
+    let resolved = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup)
+        .await
+        .map_err(|_| {
+            ConnectorReadError::new(
+                "CONNECTORS_UNAVAILABLE",
+                "The connector portal DNS lookup did not finish in time.",
+            )
+        })?
+        .map_err(|_| {
+            ConnectorReadError::new(
+                "CONNECTORS_UNAVAILABLE",
+                "The connector portal could not be resolved.",
+            )
+        })?
+        .map_err(|_| {
+            ConnectorReadError::new(
+                "CONNECTORS_UNAVAILABLE",
+                "The connector portal URL is not allowed.",
+            )
+        })?;
+    Ok(resolved)
+}
+
+fn token_secret_scope(token: &str) -> SecretScope {
+    let mut scope = SecretScope::in_memory();
+    let _ = scope.set("CONNECTOR_TRANSPORT_TOKEN", token);
+    scope
 }
 
 impl HttpHostedConnectorTransport {
@@ -1199,21 +1384,24 @@ impl HttpHostedConnectorTransport {
                 "The connector portal URL is not allowed.",
             )
         })?;
-        let client = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|_| {
-                ConnectorReadError::new(
-                    "CONNECTORS_UNAVAILABLE",
-                    "The connector portal client could not be created.",
-                )
-            })?;
+        let token_secrets = token_secret_scope(token);
         Ok(Self {
             origin,
+            allow_private,
             token: Zeroizing::new(token.to_owned()),
-            client,
+            token_secrets,
         })
+    }
+
+    async fn pinned_client(&self) -> Result<reqwest::Client, ConnectorReadError> {
+        if matches!(self.origin.host(), Some(url::Host::Domain(_))) {
+            let (origin, addresses) =
+                resolve_connector_origin(self.origin.as_str().to_owned(), self.allow_private)
+                    .await?;
+            build_pinned_http_client(&origin, &addresses)
+        } else {
+            build_pinned_http_client(&self.origin, &[])
+        }
     }
 
     fn url_for(&self, path: &str) -> Url {
@@ -1237,8 +1425,8 @@ impl HttpHostedConnectorTransport {
         not_found_code: &str,
     ) -> Result<Value, ConnectorReadError> {
         let url = self.url_for(path);
-        let mut request = self
-            .client
+        let client = self.pinned_client().await?;
+        let mut request = client
             .request(method, url)
             .bearer_auth(self.token.as_str())
             .header(reqwest::header::ACCEPT, "application/json");
@@ -1302,7 +1490,7 @@ impl HttpHostedConnectorTransport {
                 .filter(|error| error.is_object())
                 .or(Some(payload))
         });
-        let code = detail
+        let raw_code = detail
             .and_then(|detail| detail.get("code"))
             .and_then(Value::as_str)
             .map_or_else(
@@ -1319,6 +1507,7 @@ impl HttpHostedConnectorTransport {
                 },
                 str::to_owned,
             );
+        let code = sanitize_error_code(&self.scrub(&raw_code), &self.token_secrets);
         let message = detail
             .and_then(|detail| detail.get("message"))
             .and_then(Value::as_str)
@@ -1469,6 +1658,7 @@ pub fn is_mcp_transport_error(error: &HermesError) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
+    use std::net::SocketAddr;
     use std::sync::atomic::AtomicBool;
 
     use serde_json::json;
@@ -1495,6 +1685,196 @@ mod tests {
             .set("CONNECTOR_TEST_SECRET", "never-print-this-value")
             .unwrap();
         scope
+    }
+
+    #[test]
+    fn connector_origin_resolution_rejects_private_hosts_and_pins_loopback_addresses() {
+        let (_, addresses) =
+            SsrfPolicy::resolve_and_validate_url("http://localhost:9/", true).unwrap();
+        assert!(!addresses.is_empty());
+        assert!(addresses.iter().all(|address| address.ip().is_loopback()));
+        assert!(SsrfPolicy::resolve_and_validate_url("http://localhost:9/", false).is_err());
+        assert!(SsrfPolicy::resolve_and_validate_url("http://127.0.0.1:9/", false).is_err());
+
+        let transport = HttpHostedConnectorTransport::new("http://localhost:9/", "token").unwrap();
+        assert_eq!(transport.origin.host_str(), Some("localhost"));
+        assert_eq!(
+            HttpHostedConnectorTransport::new("http://10.0.0.1:9/", "token")
+                .err()
+                .unwrap()
+                .code,
+            "CONNECTORS_UNAVAILABLE"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_http_client_uses_validated_address_for_unresolvable_host() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "pinned" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let origin = Url::parse(&format!(
+            "http://portal.example.invalid:{}/",
+            address.port()
+        ))
+        .unwrap();
+        let addresses: [SocketAddr; 1] = [address];
+        let client = build_pinned_http_client(&origin, &addresses).unwrap();
+        let body = client
+            .get(origin)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "pinned");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn async_connector_resolution_is_bounded_and_rejects_private_domains() {
+        let (_, addresses) = resolve_connector_origin("http://localhost:9/".to_owned(), true)
+            .await
+            .unwrap();
+        assert!(!addresses.is_empty());
+        assert!(addresses.iter().all(|address| address.ip().is_loopback()));
+
+        let private = resolve_connector_origin("http://localhost:9/".to_owned(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(private.code, "CONNECTORS_UNAVAILABLE");
+
+        let bounded = tokio::time::timeout(
+            DNS_LOOKUP_TIMEOUT + std::time::Duration::from_secs(1),
+            resolve_connector_origin("http://portal.example.invalid:9/".to_owned(), false),
+        )
+        .await
+        .expect("connector DNS lookup must honor its bound");
+        assert_eq!(bounded.unwrap_err().code, "CONNECTORS_UNAVAILABLE");
+    }
+
+    #[test]
+    fn error_messages_strip_controls_before_the_second_redaction_pass() {
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set(
+                "CONNECTOR_SPLIT_SECRET",
+                concat!("split-", "credential-value"),
+            )
+            .unwrap();
+        let raw = concat!("failed split-", "\u{0}", "credential-value\u{202E} after");
+        let clean = sanitize_error_message(raw, &secrets);
+        assert!(!clean.contains("split-credential-value"), "{clean}");
+        assert!(!clean.contains('\u{0}'), "{clean}");
+        assert!(!clean.contains('\u{202E}'), "{clean}");
+        assert!(clean.contains("[REDACTED]"), "{clean}");
+    }
+
+    #[test]
+    fn error_messages_strip_unicode_format_and_filler_before_redaction() {
+        let secrets = scope_with_secret();
+        let raw = "failed never-\u{3164}print-\u{0600}this-value after";
+        let clean = sanitize_error_message(raw, &secrets);
+        assert!(!clean.contains('\u{3164}'), "{clean}");
+        assert!(!clean.contains('\u{0600}'), "{clean}");
+        assert!(!clean.contains("never-print-this-value"), "{clean}");
+        assert!(clean.contains("[REDACTED]"), "{clean}");
+    }
+
+    #[test]
+    fn error_codes_are_redacted_again_after_character_filtering() {
+        let secrets = scope_with_secret();
+        let code = sanitize_error_code("never-\u{0}print-this-value", &secrets);
+        assert!(!code.contains("NEVER-PRINT-THIS-VALUE"), "{code}");
+        assert!(!code.contains("never-print-this-value"), "{code}");
+        assert_eq!(code, "REDACTED");
+    }
+
+    #[test]
+    fn credential_keys_normalize_camel_case_and_hyphens() {
+        for key in [
+            "accessToken",
+            "refreshToken",
+            "clientSecret",
+            "idToken",
+            "x-api-key",
+            "credentials",
+            "Authorization",
+            "proxyAuthorization",
+            "APIKey",
+        ] {
+            assert!(sensitive_key(key), "{key}");
+        }
+        for key in [
+            "token_count",
+            "max_tokens",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "tokenCount",
+            "maxTokens",
+        ] {
+            assert!(!sensitive_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn remote_error_codes_are_redacted_filtered_bounded_and_uppercased() {
+        let secrets = scope_with_secret();
+        let oversized = format!("never-print-this-value\u{202E}{}", "x".repeat(80));
+        let error = ConnectorReadError::new(oversized, "boom").redacted(&secrets);
+        assert_eq!(error.code.len(), 64);
+        assert!(error.code.starts_with("REDACTED"));
+        assert!(error.code.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+        }));
+        assert_eq!(
+            ConnectorReadError::sign_in("SIGN_IN_REQUIRED", "sign in")
+                .redacted(&secrets)
+                .code,
+            "SIGN_IN_REQUIRED"
+        );
+        assert_eq!(
+            sanitize_error_code(" \u{202E}!! ", &secrets),
+            "INVALID_RESPONSE"
+        );
+        assert_eq!(sanitize_error_code("abc-DEF_12", &secrets), "ABC-DEF_12");
+
+        let remote_code = format!("never-print-this-value\u{202E}{}", "z".repeat(80));
+        let remote = json!({
+            "error": {
+                "code": remote_code,
+                "message": "remote failure"
+            }
+        });
+        let remote_error =
+            connector_result_payload("gmail", "GMAIL_FETCH_EMAILS", &remote, &secrets).unwrap_err();
+        assert_eq!(remote_error.code.len(), 64);
+        assert!(remote_error.code.starts_with("REDACTED"));
+    }
+
+    #[test]
+    fn status_error_code_ingestion_uses_the_transport_secret_scope() {
+        let token = "opaque-transport-token";
+        let transport = HttpHostedConnectorTransport::new("http://127.0.0.1:9/", token).unwrap();
+        let remote_code = format!("{token}\u{202E}{}", "y".repeat(80));
+        let payload = json!({
+            "error": {
+                "code": remote_code,
+                "message": "remote failure"
+            }
+        });
+        let error = transport.status_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            Some(&payload),
+            "TOOL_NOT_FOUND",
+        );
+        assert_eq!(error.code.len(), 64);
+        assert!(error.code.starts_with("REDACTED"));
+        assert!(!error.code.contains("OPAQUE"));
     }
 
     #[test]
@@ -1867,6 +2247,34 @@ mod tests {
         std::fs::write(markers.join("default.json"), "{}").unwrap();
         let refusal = profile_run_elsewhere_refusal(&home).unwrap();
         assert!(refusal.contains("runs elsewhere"));
+        assert!(!refusal.contains(directory.path().to_string_lossy().as_ref()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_profile_marker_fails_closed_without_a_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = HermesHome::new(directory.path(), "default").unwrap();
+        let markers = directory.path().join("profiles_run_elsewhere");
+        std::fs::create_dir_all(&markers).unwrap();
+        std::fs::write(markers.join("default.json"), "{}").unwrap();
+        let original = std::fs::metadata(&markers).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_mode(0o400);
+        std::fs::set_permissions(&markers, locked).unwrap();
+        let marker_unreadable = std::fs::symlink_metadata(markers.join("default.json")).is_err();
+        let refusal = profile_run_elsewhere_refusal(&home);
+        std::fs::set_permissions(&markers, original).unwrap();
+
+        if !marker_unreadable {
+            // Privileged test runners bypass directory mode bits, so there is no
+            // unreadable-marker branch left to exercise.
+            return;
+        }
+        let refusal = refusal.expect("an unreadable marker must fail closed");
+        assert!(refusal.contains("cannot be verified"), "{refusal}");
         assert!(!refusal.contains(directory.path().to_string_lossy().as_ref()));
     }
 

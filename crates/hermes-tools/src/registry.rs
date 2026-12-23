@@ -1030,10 +1030,10 @@ pub(crate) fn redact_json_value(root: &mut serde_json::Value, secrets: Option<&S
                 let mut redacted = serde_json::Map::with_capacity(original.len());
                 for (key, mut value) in original {
                     if is_sensitive_json_key(&key)
-                        && let serde_json::Value::String(ref mut text) = value
-                        && !text.is_empty()
+                        && !value.is_null()
+                        && !matches!(&value, serde_json::Value::String(text) if text.is_empty())
                     {
-                        "[REDACTED]".clone_into(text);
+                        value = serde_json::Value::String("[REDACTED]".to_owned());
                     }
                     redacted.insert(Redactor::redact_text(&key, secrets), value);
                 }
@@ -1052,26 +1052,75 @@ pub(crate) fn redact_json_value(root: &mut serde_json::Value, secrets: Option<&S
 /// `hermes_security::redact::ASSIGNMENT_KEYWORDS` while preserving counters
 /// such as `token_count` and `max_tokens`.
 fn is_sensitive_json_key(key: &str) -> bool {
-    const KEYWORDS: &[&str] = &["password", "secret", "token", "api_key", "api-key"];
-    let trimmed = key.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    KEYWORDS.iter().any(|keyword| {
-        lower.strip_suffix(keyword).is_some_and(|prefix| {
-            if prefix.is_empty() {
-                return true;
+    const EXACT_KEYS: &[&str] = &[
+        "authorization",
+        "proxy_authorization",
+        "cookie",
+        "credential",
+        "credentials",
+        "passwd",
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "private_key",
+        "access_key",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "_authorization",
+        "_token",
+        "_secret",
+        "_password",
+        "_api_key",
+        "_apikey",
+        "_private_key",
+        "_access_key",
+    ];
+    const COUNTERS: &[&str] = &[
+        "token_count",
+        "max_tokens",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+    ];
+
+    let normalized = camel_to_snake(key.trim());
+    if COUNTERS.contains(&normalized.as_str()) {
+        return false;
+    }
+    EXACT_KEYS.contains(&normalized.as_str())
+        || SUFFIXES.iter().any(|suffix| normalized.ends_with(*suffix))
+}
+
+fn camel_to_snake(raw: &str) -> String {
+    let characters: Vec<char> = raw.chars().collect();
+    let mut normalized = String::with_capacity(raw.len());
+    for (index, character) in characters.iter().copied().enumerate() {
+        if character.is_whitespace() || (character.is_ascii_punctuation() && character != '_') {
+            normalized.push('_');
+            continue;
+        }
+        if character.is_ascii_uppercase() {
+            let previous = index
+                .checked_sub(1)
+                .and_then(|index| characters.get(index))
+                .copied();
+            let next = characters.get(index.saturating_add(1)).copied();
+            let starts_word = previous
+                .is_some_and(|previous| previous.is_ascii_lowercase() || previous.is_ascii_digit());
+            let ends_acronym = previous.is_some_and(|previous| previous.is_ascii_uppercase())
+                && next.is_some_and(|next| next.is_ascii_lowercase());
+            if (starts_word || ends_acronym) && !normalized.is_empty() && !normalized.ends_with('_')
+            {
+                normalized.push('_');
             }
-            let Some(prev) = prefix.chars().next_back() else {
-                return true;
-            };
-            if !prev.is_alphanumeric() {
-                return true;
-            }
-            trimmed
-                .get(prefix.len()..)
-                .and_then(|tail| tail.chars().next())
-                .is_some_and(|first| prev.is_ascii_lowercase() && first.is_ascii_uppercase())
-        })
-    })
+            normalized.push(character.to_ascii_lowercase());
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
+    normalized
 }
 
 /// Return `true` when the tool named `tool_name` in `actual` is enabled and not
@@ -1907,5 +1956,87 @@ mod toolset_selection_tests {
                 "todo_list"
             ])
         );
+    }
+}
+
+#[cfg(test)]
+mod json_redaction_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn sensitive_json_keys_redact_every_value_shape_but_preserve_counters() {
+        let mut value = json!({
+            "apiKey": "opaque-123",
+            "token": {"value": "opaque"},
+            "password": 123_456,
+            "authorization": "Bearer opaque",
+            "accessToken": "opaque",
+            "refreshToken": "opaque",
+            "clientSecret": "opaque",
+            "idToken": "opaque",
+            "x-api-key": "opaque",
+            "credentials": {"user": "owner", "pass": "opaque"},
+            "token_count": 42,
+            "max_tokens": 10,
+            "input_tokens": 1,
+            "output_tokens": 2,
+            "total_tokens": 3,
+            "empty_secret": ""
+        });
+
+        redact_json_value(&mut value, None);
+
+        for key in [
+            "apiKey",
+            "token",
+            "password",
+            "authorization",
+            "accessToken",
+            "refreshToken",
+            "clientSecret",
+            "idToken",
+            "x-api-key",
+            "credentials",
+        ] {
+            assert_eq!(value[key], "[REDACTED]", "{key}");
+        }
+        assert_eq!(value["token_count"], 42);
+        assert_eq!(value["max_tokens"], 10);
+        assert_eq!(value["input_tokens"], 1);
+        assert_eq!(value["output_tokens"], 2);
+        assert_eq!(value["total_tokens"], 3);
+        assert_eq!(value["empty_secret"], "");
+    }
+
+    #[test]
+    fn normalized_sensitive_json_keys_include_camel_case_and_hyphens() {
+        for key in [
+            "apiKey",
+            "accessToken",
+            "refreshToken",
+            "clientSecret",
+            "idToken",
+            "x-api-key",
+            "proxyAuthorization",
+            "credentials",
+            "passwd",
+            "private_key",
+            "access_key",
+        ] {
+            assert!(is_sensitive_json_key(key), "{key}");
+        }
+        for key in [
+            "token_count",
+            "max_tokens",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "tokenCount",
+            "maxTokens",
+        ] {
+            assert!(!is_sensitive_json_key(key), "{key}");
+        }
     }
 }

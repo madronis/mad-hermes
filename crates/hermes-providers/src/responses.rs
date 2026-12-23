@@ -887,6 +887,15 @@ const MAX_ITEM_INDEX_ENTRIES: usize = MAX_PENDING_TOOL_CALLS * 2;
 
 const MAX_EVENT_NAME_BYTES: usize = 128;
 
+/// Compact the consumed SSE buffer prefix once it reaches this size and at
+/// least half of the buffer is already consumed, keeping compaction amortized
+/// O(1) per received byte.
+const SSE_COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Hard cap on raw SSE bytes accepted for one stream, including comments,
+/// unknown events, and JSON payloads.
+const MAX_SSE_RAW_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 struct PendingToolCall {
     id: String,
@@ -1056,8 +1065,10 @@ async fn parse_stream_with_limits(
     let mut bytes = response.bytes_stream();
     let stream_deadline = tokio::time::Instant::now() + max_duration;
     let mut line_count = 0_usize;
+    let mut raw_bytes_received = 0_usize;
     let mut buffer = Vec::<u8>::new();
     let mut cursor = 0_usize;
+    let mut scan_offset = 0_usize;
     let mut state = ResponsesStreamState::new(default_model);
     let mut context = StreamContext {
         sender: stream_tx.as_ref(),
@@ -1080,6 +1091,7 @@ async fn parse_stream_with_limits(
         if !incoming.is_empty() {
             timing.first_chunk();
         }
+        charge_sse_raw_bytes(&mut raw_bytes_received, incoming.len(), MAX_SSE_RAW_BYTES)?;
         if buffer
             .len()
             .saturating_sub(cursor)
@@ -1089,13 +1101,18 @@ async fn parse_stream_with_limits(
             return Err(sse_buffer_limit_error());
         }
         buffer.extend_from_slice(&incoming);
-        while let Some(relative) = buffer[cursor..].iter().position(|byte| *byte == b'\n') {
-            let line_end = cursor + relative;
-            let mut slice = &buffer[cursor..line_end];
-            cursor = line_end + 1;
+        let mut search_from = scan_offset.max(cursor);
+        while let Some(line_end) = next_sse_newline(&buffer, search_from) {
+            let Some(line_slice) = buffer.get(cursor..line_end) else {
+                return Err(sse_buffer_limit_error());
+            };
+            let mut slice = line_slice;
+            cursor = line_end.saturating_add(1);
             charge_sse_line(&mut line_count, max_lines)?;
-            if slice.last() == Some(&b'\r') {
-                slice = &slice[..slice.len() - 1];
+            if slice.last() == Some(&b'\r')
+                && let Some(stripped) = slice.get(..slice.len().saturating_sub(1))
+            {
+                slice = stripped;
             }
             let line = std::str::from_utf8(slice).map_err(|error| {
                 protocol_error(
@@ -1104,26 +1121,22 @@ async fn parse_stream_with_limits(
                 )
             })?;
             handle_stream_line(line, &mut declared_event, &mut state, &mut context).await?;
+            search_from = cursor;
             if state.terminal {
                 break;
             }
         }
-        if cursor > 0 {
-            if cursor == buffer.len() {
-                buffer.clear();
-            } else {
-                buffer.drain(..cursor);
-            }
-            cursor = 0;
-        }
+        scan_offset = if state.terminal { cursor } else { buffer.len() };
+        compact_sse_buffer(&mut buffer, &mut cursor, &mut scan_offset);
         if state.terminal {
             break;
         }
     }
-    if !state.terminal && !buffer[cursor..].is_empty() {
+    let trailing_bytes = buffer.get(cursor..).ok_or_else(sse_buffer_limit_error)?;
+    if !state.terminal && !trailing_bytes.is_empty() {
         charge_sse_line(&mut line_count, max_lines)?;
     }
-    let trailing = std::str::from_utf8(&buffer[cursor..]).map_err(|error| {
+    let trailing = std::str::from_utf8(trailing_bytes).map_err(|error| {
         protocol_error(
             format!("OpenAI Responses stream was not UTF-8: {error}"),
             credential,
@@ -1504,6 +1517,58 @@ fn finish_tool_calls(
 
 fn sse_buffer_limit_error() -> ProviderError {
     ProviderError::Protocol("SSE stream frame exceeded maximum buffer size".to_owned())
+}
+
+/// Charge raw SSE bytes against the cumulative stream budget before they enter
+/// the frame buffer. The output [`StreamBudget`] remains independent.
+fn charge_sse_raw_bytes(
+    received: &mut usize,
+    incoming: usize,
+    limit: usize,
+) -> Result<(), ProviderError> {
+    let total = received
+        .checked_add(incoming)
+        .ok_or_else(|| sse_raw_limit_error(limit))?;
+    if total > limit {
+        return Err(sse_raw_limit_error(limit));
+    }
+    *received = total;
+    Ok(())
+}
+
+fn sse_raw_limit_error(limit: usize) -> ProviderError {
+    ProviderError::Protocol(format!(
+        "SSE stream exceeded maximum raw size of {limit} bytes"
+    ))
+}
+
+/// Find the next SSE line terminator at or after `from` without rescanning the
+/// already-searched prefix.
+fn next_sse_newline(buffer: &[u8], from: usize) -> Option<usize> {
+    buffer
+        .get(from..)?
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|relative| from.saturating_add(relative))
+}
+
+/// Drop a consumed buffer prefix only when doing so is amortized O(1) per
+/// received byte.
+fn compact_sse_buffer(buffer: &mut Vec<u8>, cursor: &mut usize, scan_offset: &mut usize) {
+    let consumed = *cursor;
+    if consumed == 0 {
+        return;
+    }
+    if consumed == buffer.len() {
+        buffer.clear();
+        *cursor = 0;
+        *scan_offset = 0;
+    } else if consumed >= SSE_COMPACT_THRESHOLD_BYTES && consumed.saturating_mul(2) >= buffer.len()
+    {
+        buffer.drain(..consumed);
+        *cursor = 0;
+        *scan_offset = (*scan_offset).saturating_sub(consumed);
+    }
 }
 
 #[cfg(test)]
@@ -2146,6 +2211,58 @@ mod tests {
         S: futures_util::Stream<Item = Result<Vec<u8>, std::convert::Infallible>> + Send + 'static,
     {
         axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into()
+    }
+
+    #[test]
+    fn raw_sse_byte_budget_is_cumulative_and_fail_closed() {
+        assert_eq!(MAX_SSE_RAW_BYTES, 64 * 1024 * 1024);
+        let mut received = 0_usize;
+        charge_sse_raw_bytes(&mut received, 3, 8).unwrap();
+        assert_eq!(received, 3);
+        charge_sse_raw_bytes(&mut received, 5, 8).unwrap();
+        assert_eq!(received, 8);
+
+        let error = charge_sse_raw_bytes(&mut received, 1, 8).unwrap_err();
+        assert_eq!(received, 8);
+        assert!(
+            matches!(&error, ProviderError::Protocol(message) if message.contains("raw size")),
+            "{error}"
+        );
+
+        let mut near_overflow = usize::MAX;
+        assert!(charge_sse_raw_bytes(&mut near_overflow, 1, MAX_SSE_RAW_BYTES).is_err());
+    }
+
+    #[tokio::test]
+    async fn chunked_sse_stream_frames_partial_lines_across_many_small_chunks() {
+        const EVENTS: usize = 4_096;
+        let mut body = String::new();
+        for _ in 0..EVENTS {
+            body.push_str("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n");
+        }
+        body.push_str(
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        );
+        let chunks = body
+            .as_bytes()
+            .chunks(17)
+            .map(|chunk| Ok::<Vec<u8>, std::convert::Infallible>(chunk.to_vec()))
+            .collect::<Vec<_>>();
+        let timing = ApiAttemptTiming::new("openai-responses-test", "test-model", true);
+        let response = parse_stream_with_limits(
+            "test-model",
+            test_response(futures_util::stream::iter(chunks)),
+            None,
+            None,
+            &timing,
+            &AtomicBool::new(false),
+            Duration::from_secs(10),
+            EVENTS.saturating_mul(2).saturating_add(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.message.content.len(), EVENTS);
+        assert!(response.message.content.bytes().all(|byte| byte == b'x'));
     }
 
     #[tokio::test]

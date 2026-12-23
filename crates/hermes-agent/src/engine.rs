@@ -57,7 +57,7 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use crate::checkpoints::{CheckpointDiff, CheckpointInfo, CheckpointManager};
 use crate::compressor::{
     AutomationCarryBundle, AutomationCarryKind, COMPRESSION_TASK_ID, CompressionOutcome,
-    ContextCompressor, collect_automation_carry_records, prune_old_tool_results,
+    ContextCompressor, collect_automation_carry_records_with_secrets, prune_old_tool_results,
     tag_compression_task_note,
 };
 use crate::delegate::{DelegateRegistry, DelegationStop, DeliveryGate, SubagentSpec};
@@ -1655,7 +1655,7 @@ impl AIAgent {
                 &disk_families,
             ));
         }
-        collect_automation_carry_records(entries)
+        collect_automation_carry_records_with_secrets(entries, Some(self.secrets.as_ref()))
     }
 
     /// Compact a session while pinning its active automation records into the summary.
@@ -3574,12 +3574,13 @@ impl AIAgent {
 
     /// Render the canonical system prompt for a new session.
     fn render_system_prompt(&self) -> HermesResult<String> {
-        prompt::build_system_prompt(
+        prompt::build_system_prompt_with_secrets(
             &self.config.config,
             &self.config.home,
             &self.config.workspace_root,
             self.skills.as_ref(),
             self.store.as_ref(),
+            Some(self.secrets.as_ref()),
         )
     }
 

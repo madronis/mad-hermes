@@ -63,6 +63,22 @@ const MAX_ENV_VALUE_BYTES: usize = 16 * 1024;
 /// Maximum combined key and value bytes across one environment map.
 const MAX_ENV_TOTAL_BYTES: usize = 64 * 1024;
 
+/// Shortest request-`env` value worth registering as a redaction secret.
+///
+/// The secret redactor only removes values at or above this length, because
+/// shorter values would match ordinary fragments of echoed command output.
+const MIN_REDACTABLE_SECRET_BYTES: usize = 6;
+
+/// Shortest sensitive request-`env` value handled by the separate short-value
+/// scrubber.
+///
+/// [`SecretScope`] and [`Redactor`] ignore values below
+/// [`MIN_REDACTABLE_SECRET_BYTES`], yet a four- or five-byte token is still
+/// secret material when its name marks it sensitive. Those values are removed
+/// from errors and rendered output directly instead of being registered in a
+/// scope that would silently skip them.
+const MIN_SHORT_SENSITIVE_SECRET_BYTES: usize = 4;
+
 /// Maximum accepted length of a caller-supplied job or session identifier.
 const MAX_JOB_ID_BYTES: usize = 128;
 
@@ -833,6 +849,10 @@ fn effective_max_timeout_secs(raw_max: u64) -> HermesResult<u64> {
 /// clamped to the backend maximum rather than the maximum itself, so one
 /// runaway command cannot occupy the session for the whole configured
 /// ceiling. Explicit timeouts are still honored up to that maximum.
+///
+/// Backend errors and the rendered output are redacted with the request's own
+/// scope, so values the request supplied through `env` cannot come back
+/// unredacted.
 async fn run_foreground(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
     let fg_max = effective_max_timeout_secs(ctx.terminal.max_timeout_secs())?;
     let limits = RequestLimits {
@@ -851,8 +871,20 @@ async fn run_foreground(args: &Value, ctx: &ToolContext) -> HermesResult<ToolRes
             "custom environment variables are only supported on the local terminal backend; refusing to pass them to a host CLI wrapper".to_owned(),
         ));
     }
-    let output = ctx.terminal.execute(&request).await?;
-    let (rendered, render_truncated) = render_exec_output(&output, &ctx.secrets);
+    // The backend is handed the request scope so it can redact request-`env`
+    // values internally; the same scope and the short sensitive values it
+    // cannot hold redact whatever it returns or fails with.
+    let redaction = RequestRedaction::from_request(ctx, &request);
+    let output = ctx
+        .terminal
+        .execute(&request)
+        .await
+        .map_err(|error| redaction.redact_error(error))?;
+    let (rendered, render_truncated) = render_exec_output(
+        &output,
+        &redaction.secrets,
+        &redaction.short_sensitive_values,
+    );
     Ok(ToolResult {
         output: rendered,
         is_error: output.exit_code != 0 || output.timed_out,
@@ -867,6 +899,11 @@ async fn run_foreground(args: &Value, ctx: &ToolContext) -> HermesResult<ToolRes
 }
 
 /// Spawn a managed background process and return its identifier.
+///
+/// The request's own scope (session secrets plus the sensitive values this
+/// request supplied through `env`) travels with it into the registry, which
+/// redacts the recorded command, working directory, and captured output, and
+/// also redacts anything the spawn fails with here.
 fn start_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
     let terminal_output_cap = ctx
         .terminal
@@ -889,10 +926,11 @@ fn start_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult>
     let pipe_stdin = optional_bool(args, "stdin", false)?;
     let request = build_request(args, ctx, limits)?;
     let timeout_secs = request.timeout_secs.unwrap_or(bg_default).min(bg_max);
+    let redaction = RequestRedaction::from_request(ctx, &request);
     let id = ctx
         .bg_processes
         .spawn_for_session_with_stdin(request, ctx.session_id.as_str(), pipe_stdin)
-        .map_err(|error| redact_error(error, &ctx.secrets))?;
+        .map_err(|error| redaction.redact_error(error))?;
     Ok(ToolResult {
         // The registry mints job identifiers itself as fresh UUIDs, never
         // from caller text, so echoing this one back needs no redaction;
@@ -911,6 +949,12 @@ fn start_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult>
 }
 
 /// List the caller's managed background process snapshots as bounded JSON.
+///
+/// The registry redacts a job's command, working directory, and captured
+/// output with the scope of the request that spawned it, so values supplied
+/// through that request's `env` are already redacted here. The session scope
+/// applied below is a second, independent pass for the secrets every turn of
+/// this session shares.
 fn list_background(ctx: &ToolContext) -> HermesResult<ToolResult> {
     let processes = ctx.bg_processes.list_for_session(ctx.session_id.as_str());
     render_background_list(&processes, &ctx.secrets, "bg_list")
@@ -1004,6 +1048,11 @@ fn indented_list_entry(pretty: &str) -> String {
 }
 
 /// Clone one job snapshot with redacted, UTF-8-bounded echoed strings.
+///
+/// The registry redacted `command`, `output_preview`, and `cwd` with the
+/// spawning request's scope — including the sensitive values that request
+/// supplied through `env` — before it stored them, so this pass only adds the
+/// caller's session scope and the UTF-8-bounded truncation.
 fn bounded_background_job(
     info: &BackgroundProcessInfo,
     secrets: &SecretScope,
@@ -1024,9 +1073,103 @@ fn bounded_background_job(
 /// Redact a string before truncating it so a secret is never bisected into a
 /// partially redacted echo.
 fn bounded_redacted_text(text: &str, max_bytes: usize, secrets: &SecretScope) -> (String, bool) {
-    let redacted = Redactor::redact_text(text, Some(secrets));
+    bounded_request_redacted_text(text, max_bytes, secrets, &[])
+}
+
+/// Redact a string with both the request scope and its short sensitive values
+/// before truncating it.
+fn bounded_request_redacted_text(
+    text: &str,
+    max_bytes: usize,
+    secrets: &SecretScope,
+    short_sensitive_values: &[String],
+) -> (String, bool) {
+    let redacted = redact_request_text(text, secrets, short_sensitive_values);
     let (bounded, truncated) = truncate_utf8(&redacted, max_bytes);
     (bounded.to_owned(), truncated)
+}
+
+/// Redact text with a request scope, then scrub the 4- and 5-byte sensitive
+/// request-`env` values [`SecretScope`] cannot hold.
+fn redact_request_text(
+    text: &str,
+    secrets: &SecretScope,
+    short_sensitive_values: &[String],
+) -> String {
+    let redacted = Redactor::redact_text(text, Some(secrets));
+    redact_short_sensitive_values(&redacted, short_sensitive_values)
+}
+
+/// Replace every short sensitive value occurrence with one placeholder,
+/// preserving already-redacted spans.
+///
+/// Four- and five-byte values are too short for [`SecretScope`] but are still
+/// secret material under a sensitive name, so they are matched on the original
+/// text and coalesced into maximal intervals. A value occurring inside an
+/// existing `[REDACTED]` placeholder is ignored; a value overlapping one
+/// expands to cover the whole placeholder, so the pass can never corrupt a
+/// redaction into a partially readable token.
+fn redact_short_sensitive_values(text: &str, values: &[String]) -> String {
+    const PLACEHOLDER: &str = "[REDACTED]";
+    if values.is_empty() {
+        return text.to_owned();
+    }
+    let placeholders = text
+        .match_indices(PLACEHOLDER)
+        .map(|(start, placeholder)| (start, start.saturating_add(placeholder.len())))
+        .collect::<Vec<_>>();
+    let mut spans = Vec::new();
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        for (match_start, matched) in text.match_indices(value.as_str()) {
+            let match_end = match_start.saturating_add(matched.len());
+            if placeholders
+                .iter()
+                .any(|&(start, end)| match_start >= start && match_end <= end)
+            {
+                continue;
+            }
+            let mut start = match_start;
+            let mut end = match_end;
+            for &(placeholder_start, placeholder_end) in &placeholders {
+                if start < placeholder_end && placeholder_start < end {
+                    start = start.min(placeholder_start);
+                    end = end.max(placeholder_end);
+                }
+            }
+            spans.push((start, end));
+        }
+    }
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        if let Some((_, previous_end)) = merged.last_mut()
+            && start <= *previous_end
+        {
+            *previous_end = (*previous_end).max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    let mut redacted = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    for (start, end) in merged {
+        let Some(prefix) = text.get(cursor..start) else {
+            continue;
+        };
+        redacted.push_str(prefix);
+        redacted.push_str(PLACEHOLDER);
+        cursor = end;
+    }
+    if let Some(tail) = text.get(cursor..) {
+        redacted.push_str(tail);
+    }
+    redacted
 }
 
 /// Redact one caller-supplied identifier before echoing it back.
@@ -1044,6 +1187,22 @@ fn reflected_message(message: &str, secrets: &SecretScope) -> String {
     bounded_redacted_text(message, MAX_ERROR_REFLECT_BYTES, secrets).0
 }
 
+/// Redact a message fragment with the request scope and its short sensitive
+/// environment values, then bound it before echoing.
+fn reflected_request_message(
+    message: &str,
+    secrets: &SecretScope,
+    short_sensitive_values: &[String],
+) -> String {
+    bounded_request_redacted_text(
+        message,
+        MAX_ERROR_REFLECT_BYTES,
+        secrets,
+        short_sensitive_values,
+    )
+    .0
+}
+
 /// Redact every string-carrying error payload while preserving its category.
 ///
 /// Lower layers reflect caller-supplied identifiers and paths inside their
@@ -1052,38 +1211,41 @@ fn reflected_message(message: &str, secrets: &SecretScope) -> String {
 /// path. I/O errors are rebuilt with a redacted message because their
 /// payload is otherwise passed through verbatim by every layer above them.
 fn redact_error(error: HermesError, secrets: &SecretScope) -> HermesError {
+    map_error_messages(error, |message| reflected_message(message, secrets))
+}
+
+/// Redact every string-carrying error payload with a request's scope and its
+/// short sensitive environment values.
+///
+/// The value scrubber runs on a per-error basis because a four- or five-byte
+/// token cannot be registered in [`SecretScope`] for text redaction.
+fn redact_request_error(
+    error: HermesError,
+    secrets: &SecretScope,
+    short_sensitive_values: &[String],
+) -> HermesError {
+    map_error_messages(error, |message| {
+        reflected_request_message(message, secrets, short_sensitive_values)
+    })
+}
+
+fn map_error_messages(error: HermesError, redact: impl Fn(&str) -> String) -> HermesError {
     match error {
-        HermesError::Config(message) => HermesError::Config(reflected_message(&message, secrets)),
-        HermesError::Serialization(message) => {
-            HermesError::Serialization(reflected_message(&message, secrets))
-        }
-        HermesError::NotFound(message) => {
-            HermesError::NotFound(reflected_message(&message, secrets))
-        }
-        HermesError::Security(message) => {
-            HermesError::Security(reflected_message(&message, secrets))
-        }
-        HermesError::Provider(message) => {
-            HermesError::Provider(reflected_message(&message, secrets))
-        }
-        HermesError::Tool(message) => HermesError::Tool(reflected_message(&message, secrets)),
-        HermesError::Storage(message) => HermesError::Storage(reflected_message(&message, secrets)),
-        HermesError::Conflict(message) => {
-            HermesError::Conflict(reflected_message(&message, secrets))
-        }
-        HermesError::Protocol(message) => {
-            HermesError::Protocol(reflected_message(&message, secrets))
-        }
-        HermesError::Validation(message) => {
-            HermesError::Validation(reflected_message(&message, secrets))
-        }
-        HermesError::Cancelled(message) => {
-            HermesError::Cancelled(reflected_message(&message, secrets))
-        }
-        HermesError::Timeout(message) => HermesError::Timeout(reflected_message(&message, secrets)),
+        HermesError::Config(message) => HermesError::Config(redact(&message)),
+        HermesError::Serialization(message) => HermesError::Serialization(redact(&message)),
+        HermesError::NotFound(message) => HermesError::NotFound(redact(&message)),
+        HermesError::Security(message) => HermesError::Security(redact(&message)),
+        HermesError::Provider(message) => HermesError::Provider(redact(&message)),
+        HermesError::Tool(message) => HermesError::Tool(redact(&message)),
+        HermesError::Storage(message) => HermesError::Storage(redact(&message)),
+        HermesError::Conflict(message) => HermesError::Conflict(redact(&message)),
+        HermesError::Protocol(message) => HermesError::Protocol(redact(&message)),
+        HermesError::Validation(message) => HermesError::Validation(redact(&message)),
+        HermesError::Cancelled(message) => HermesError::Cancelled(redact(&message)),
+        HermesError::Timeout(message) => HermesError::Timeout(redact(&message)),
         HermesError::Io(error) => HermesError::Io(std::io::Error::new(
             error.kind(),
-            reflected_message(&error.to_string(), secrets),
+            redact(&error.to_string()),
         )),
     }
 }
@@ -1151,6 +1313,15 @@ fn kill_background(args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> 
 }
 
 /// Build a normalized terminal request from model arguments.
+///
+/// Argument order matters for redaction: `command` is validated first, then
+/// `env` is parsed so the sensitive values it carries can be registered in the
+/// request's redaction scope *before* the working directory is resolved, and
+/// only then is `cwd` resolved. Values too short for [`SecretScope`]
+/// redaction are collected separately so they scrub the same `cwd` errors. A
+/// `cwd` error therefore never echoes a value that arrived through `env`, and
+/// the scope attached to the request keeps redacting those values in every
+/// later error, preview, and job snapshot.
 fn build_request(
     args: &Value,
     ctx: &ToolContext,
@@ -1174,7 +1345,10 @@ fn build_request(
         ))
         .into());
     }
-    let (cwd, cwd_fd) = resolve_cwd(args, ctx)?;
+    let env = parse_env(args, &ctx.secrets)?;
+    let secrets = request_secret_scope(ctx, &env);
+    let short_sensitive_values = short_sensitive_env_values(&env);
+    let (cwd, cwd_fd) = resolve_cwd(args, ctx, &secrets, &short_sensitive_values)?;
     let raw_timeout_secs = optional_u64(args, "timeout_secs")?;
     if raw_timeout_secs == Some(0) {
         return Err(ToolError::InvalidArguments(
@@ -1200,11 +1374,208 @@ fn build_request(
         command,
         cwd,
         timeout_secs,
-        env: parse_env(args, &ctx.secrets)?,
+        env,
         max_output_bytes,
         cwd_fd,
-        secrets: Some(Arc::clone(&ctx.secrets)),
+        secrets: Some(secrets),
     })
+}
+
+/// Pick the redaction scope one request runs under.
+///
+/// Returns the session scope unchanged when the request carries no `env`, and
+/// otherwise a clone of it extended with every sensitive request-`env` value.
+/// The clone matters: the session scope is shared by every turn in the
+/// process, so registering request values in place would both leak them across
+/// requests and let a later request shadow a session secret. Synthetic keys are
+/// used for the same reason — an environment name supplied by the caller must
+/// never replace a session secret stored under that name, which would
+/// un-redact the session value while the request runs. A synthetic key is only
+/// chosen when the clone does not already hold it, so a session secret named
+/// `HERMES_REQUEST_ENV_0` survives and the request value moves to the next
+/// free index.
+///
+/// Only values the redactor can safely remove from free text are registered
+/// (at least [`MIN_REDACTABLE_SECRET_BYTES`] and free of NUL bytes), and only
+/// when the name or the value marks them as sensitive. Registering every
+/// `env` value would redact ordinary echoed output such as `MODE=production`.
+fn request_secret_scope(ctx: &ToolContext, env: &BTreeMap<String, String>) -> Arc<SecretScope> {
+    if env.is_empty() {
+        return Arc::clone(&ctx.secrets);
+    }
+    let mut scope = (*ctx.secrets).clone();
+    let mut registered = 0_usize;
+    for (key, value) in env {
+        if !is_sensitive_env_key(key) && !has_sensitive_env_value(value) {
+            continue;
+        }
+        if value.len() < MIN_REDACTABLE_SECRET_BYTES || value.contains('\0') {
+            continue;
+        }
+        let Some((synthetic, next_index)) = free_synthetic_secret_key(&scope, registered) else {
+            // Every representable index is already occupied by a session
+            // secret; skipping this value is safer than overwriting one.
+            continue;
+        };
+        if scope.set(&synthetic, value.as_str()).is_ok() {
+            registered = next_index;
+        }
+    }
+    Arc::new(scope)
+}
+
+/// Find an unused synthetic secret key at or after `start`.
+///
+/// Returns the key text and the next index a later call should start from.
+/// The loop checks the scope's exact read method so an explicitly stored empty
+/// value also counts as occupied; overwriting it would remove a session entry
+/// from [`SecretScope::redaction_values`].
+fn free_synthetic_secret_key(scope: &SecretScope, start: usize) -> Option<(String, usize)> {
+    let mut index = start;
+    loop {
+        let candidate = format!("HERMES_REQUEST_ENV_{index}");
+        if scope.get_respecting_empty(&candidate).is_none() {
+            return Some((candidate, index.saturating_add(1)));
+        }
+        index = index.checked_add(1)?;
+    }
+}
+
+/// Collect 4- and 5-byte request-`env` values whose name or shape marks them
+/// as sensitive.
+///
+/// [`SecretScope`] deliberately ignores values below
+/// [`MIN_REDACTABLE_SECRET_BYTES`], so these values are scrubbed directly from
+/// request-scoped errors and rendered output. Longer values stay in the scope;
+/// shorter values are too ambiguous to redact safely.
+fn short_sensitive_env_values(env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut values = Vec::new();
+    for (key, value) in env {
+        if !is_sensitive_env_key(key) && !has_sensitive_env_value(value) {
+            continue;
+        }
+        if !(MIN_SHORT_SENSITIVE_SECRET_BYTES..MIN_REDACTABLE_SECRET_BYTES).contains(&value.len())
+            || value.contains('\0')
+        {
+            continue;
+        }
+        values.push(value.clone());
+    }
+    values.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    values.dedup();
+    values
+}
+
+/// Whether `key` names an environment entry whose value is secret material,
+/// matching the rule the terminal backend applies to `ExecRequest.env` before
+/// it redacts captured output.
+fn is_sensitive_env_key(key: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "SECRET",
+        "TOKEN",
+        "KEY",
+        "PASS",
+        "PWD",
+        "AUTH",
+        "CRED",
+        "COOKIE",
+        "BEARER",
+        "PRIVATE",
+        "SIGNING",
+        "ENCRYPT",
+        "JWT",
+        "DSN",
+        "CERT",
+        "WEBHOOK",
+        "OAUTH",
+        "SESSION",
+        "DATABASE_URL",
+        "DB_URL",
+        "REDIS_URL",
+        "MONGO",
+        "POSTGRES",
+        "MYSQL",
+        "AMQP",
+        "CONN_STR",
+        "CONNECTION_STRING",
+        "PIN",
+        "OTP",
+        "SEED",
+        "MNEMONIC",
+        "RECOVERY",
+        "LICENSE",
+        "SIGNATURE",
+        "HMAC",
+        "SALT",
+        "PEPPER",
+    ];
+
+    let normalized = key.to_ascii_uppercase();
+    // `PWD` and `OLDPWD` are shell working directories, not passwords.
+    if matches!(normalized.as_str(), "PWD" | "OLDPWD") {
+        return false;
+    }
+    hermes_core::is_known_env_secret_key(key)
+        || MARKERS.iter().any(|marker| normalized.contains(marker))
+}
+
+/// Whether `value` carries a credential shape regardless of the name it
+/// arrived under, mirroring the terminal backend's value heuristic.
+fn has_sensitive_env_value(value: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "glpat-",
+        "xox",
+        "akia",
+        "asia",
+        "aiza",
+        "eyj",
+        "bearer ",
+        "-----begin ",
+    ];
+
+    let normalized = value.trim_start().to_ascii_lowercase();
+    PREFIXES.iter().any(|prefix| normalized.starts_with(prefix))
+        || (normalized.contains("://") && normalized.contains('@'))
+}
+
+/// The redaction scope attached to `request`, falling back to the session
+/// scope when a backend handed the caller an unscoped request.
+fn request_redaction_scope(ctx: &ToolContext, request: &ExecRequest) -> Arc<SecretScope> {
+    request
+        .secrets
+        .clone()
+        .unwrap_or_else(|| Arc::clone(&ctx.secrets))
+}
+
+/// Everything needed to redact text produced for one request.
+///
+/// The scope covers the session secrets and every request-`env` value long
+/// enough for [`SecretScope`]; the separate list carries sensitive four- and
+/// five-byte values that scope cannot store.
+struct RequestRedaction {
+    secrets: Arc<SecretScope>,
+    short_sensitive_values: Vec<String>,
+}
+
+impl RequestRedaction {
+    /// Build the redaction inputs for one already-resolved request.
+    fn from_request(ctx: &ToolContext, request: &ExecRequest) -> Self {
+        Self {
+            secrets: request_redaction_scope(ctx, request),
+            short_sensitive_values: short_sensitive_env_values(&request.env),
+        }
+    }
+
+    fn redact_error(&self, error: HermesError) -> HermesError {
+        redact_request_error(error, &self.secrets, &self.short_sensitive_values)
+    }
 }
 
 /// Extract the optional working directory from `cwd` or its `workdir` alias.
@@ -1364,9 +1735,18 @@ fn lexically_within(root: &Path, target: &Path) -> bool {
 /// directory use, with a final canonical-containment check;
 /// `Command::current_dir` there also takes a path rather than a directory
 /// handle, so the same residual spawn-time swap window applies.
+///
+/// `secrets` is the request's own redaction scope, so a validation error that
+/// reflects the requested path is redacted against the session secrets *and*
+/// the sensitive values this request supplied through `env`.
+/// `short_sensitive_values` carries the four- and five-byte sensitive
+/// request-`env` values that [`SecretScope`] cannot register, so they are
+/// scrubbed from the same path-bearing messages.
 fn resolve_cwd(
     args: &Value,
     ctx: &ToolContext,
+    secrets: &SecretScope,
+    short_sensitive_values: &[String],
 ) -> HermesResult<(Option<PathBuf>, Option<PinnedCwd>)> {
     let requested = resolve_optional_cwd(args)?;
     if ctx.terminal.kind() != TerminalBackendKind::Local {
@@ -1386,7 +1766,7 @@ fn resolve_cwd(
         let (dir_fd, resolved) = ctx
             .path_policy
             .open_dir(target)
-            .map_err(|error| unix_cwd_error(error, target, &ctx.secrets))?;
+            .map_err(|error| unix_cwd_error(error, target, secrets, short_sensitive_values))?;
         #[cfg(target_os = "linux")]
         {
             // The pinned descriptor stays open with the request and anchors
@@ -1414,14 +1794,20 @@ fn resolve_cwd(
     }
     #[cfg(not(unix))]
     {
-        let secrets: &SecretScope = &ctx.secrets;
         // The workspace root itself is validated exactly like an explicit
         // target, so an omitted directory can never inherit a root that was
         // retargeted to a symlink, junction, or reparse point after policy
         // construction.
         let cwd = match requested.as_deref() {
-            Some(path) => confined_local_directory(ctx, Path::new(path), secrets)?,
-            None => confined_local_directory(ctx, ctx.path_policy.root(), secrets)?,
+            Some(path) => {
+                confined_local_directory(ctx, Path::new(path), secrets, short_sensitive_values)?
+            }
+            None => confined_local_directory(
+                ctx,
+                ctx.path_policy.root(),
+                secrets,
+                short_sensitive_values,
+            )?,
         };
         Ok((Some(cwd), None))
     }
@@ -1430,25 +1816,31 @@ fn resolve_cwd(
 /// Classify a failed working-directory validation on Unix.
 ///
 /// A path that names a non-directory becomes an argument error; every other
-/// failure, including lower-layer I/O errors, is routed through the session
-/// secret scope so a secret-bearing path in the underlying message can
-/// never leak back to the caller.
+/// failure, including lower-layer I/O errors, is routed through the request
+/// secret scope and the request's short sensitive values so a secret-bearing
+/// path in the underlying message can never leak back to the caller.
 #[cfg(unix)]
-fn unix_cwd_error(error: HermesError, target: &Path, secrets: &SecretScope) -> HermesError {
+fn unix_cwd_error(
+    error: HermesError,
+    target: &Path,
+    secrets: &SecretScope,
+    short_sensitive_values: &[String],
+) -> HermesError {
     if matches!(
         &error,
         HermesError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotADirectory
     ) {
-        ToolError::InvalidArguments(reflected_message(
+        ToolError::InvalidArguments(reflected_request_message(
             &format!(
                 "terminal working directory is not a directory: {}",
                 target.display()
             ),
             secrets,
+            short_sensitive_values,
         ))
         .into()
     } else {
-        redact_error(error, secrets)
+        redact_request_error(error, secrets, short_sensitive_values)
     }
 }
 
@@ -1472,6 +1864,7 @@ fn confined_local_directory(
     ctx: &ToolContext,
     target: &Path,
     secrets: &SecretScope,
+    short_sensitive_values: &[String],
 ) -> HermesResult<PathBuf> {
     // Lexical confinement runs before any filesystem call: a drive,
     // UNC, device-namespace, rooted, or `..`-escaped spelling is refused
@@ -1485,22 +1878,24 @@ fn confined_local_directory(
     }
     let joined = ctx.path_policy.root().join(target);
     let not_a_directory = || -> HermesError {
-        ToolError::InvalidArguments(reflected_message(
+        ToolError::InvalidArguments(reflected_request_message(
             &format!(
                 "terminal working directory is not a directory: {}",
                 target.display()
             ),
             secrets,
+            short_sensitive_values,
         ))
         .into()
     };
     let metadata = std::fs::symlink_metadata(&joined).map_err(|error| {
-        HermesError::Validation(reflected_message(
+        HermesError::Validation(reflected_request_message(
             &format!(
                 "terminal working directory '{}' cannot be inspected: {error}",
                 target.display()
             ),
             secrets,
+            short_sensitive_values,
         ))
     })?;
     if metadata.file_type().is_symlink() {
@@ -1514,27 +1909,29 @@ fn confined_local_directory(
     let resolved = ctx
         .path_policy
         .check_read(target)
-        .map_err(|error| redact_error(error, secrets))?;
+        .map_err(|error| redact_request_error(error, secrets, short_sensitive_values))?;
     // Final containment against the currently canonical workspace root: a
     // root path retargeted between policy construction and this call resolves
     // somewhere else and is refused here even though the pinned root looked
     // intact when the request was validated.
     let canonical = std::fs::canonicalize(&resolved).map_err(|error| {
-        HermesError::Validation(reflected_message(
+        HermesError::Validation(reflected_request_message(
             &format!(
                 "terminal working directory '{}' cannot be canonicalized: {error}",
                 target.display()
             ),
             secrets,
+            short_sensitive_values,
         ))
     })?;
     let canonical_root = std::fs::canonicalize(ctx.path_policy.root()).map_err(|error| {
-        HermesError::Validation(reflected_message(
+        HermesError::Validation(reflected_request_message(
             &format!(
                 "workspace root '{}' cannot be canonicalized: {error}",
                 ctx.path_policy.root().display()
             ),
             secrets,
+            short_sensitive_values,
         ))
     })?;
     if !canonical.starts_with(&canonical_root) {
@@ -1628,15 +2025,19 @@ fn parse_env(args: &Value, secrets: &SecretScope) -> HermesResult<BTreeMap<Strin
 /// Render stdout, stderr, and terminal-state markers without losing either
 /// captured stream.
 ///
-/// Both streams are redacted with the session's secret scope before any
-/// sizing. The returned text is guaranteed to be at most
-/// [`HARD_MAX_OUTPUT_BYTES`]; the boolean reports whether this renderer
-/// (rather than the backend) truncated the body to enforce that hard cap.
-/// When both streams are present and together overflow the body budget, a
-/// fair share of at least one third of the budget is reserved for `stderr`,
+/// Both streams are redacted with the request's secret scope and its short
+/// sensitive `env` values before any sizing. The returned text is guaranteed
+/// to be at most [`HARD_MAX_OUTPUT_BYTES`]; the boolean reports whether this
+/// renderer (rather than the backend) truncated the body to enforce that hard
+/// cap. When both streams are present and together overflow the body budget,
+/// a fair share of at least one third of the budget is reserved for `stderr`,
 /// with any unused share returned to `stdout`, so a noisy `stdout` can never
 /// drop `stderr` entirely (and vice versa).
-fn render_exec_output(output: &ExecOutput, secrets: &SecretScope) -> (String, bool) {
+fn render_exec_output(
+    output: &ExecOutput,
+    secrets: &SecretScope,
+    short_sensitive_values: &[String],
+) -> (String, bool) {
     const TRUNCATION_MARKER: &str = "[output truncated]";
     const STDERR_HEADER: &str = "[stderr]\n";
     let mut markers = String::new();
@@ -1650,8 +2051,8 @@ fn render_exec_output(output: &ExecOutput, secrets: &SecretScope) -> (String, bo
         append_marker(&mut markers, "[output truncated]");
     }
 
-    let stdout = Redactor::redact_text(&output.stdout, Some(secrets));
-    let stderr = Redactor::redact_text(&output.stderr, Some(secrets));
+    let stdout = redact_request_text(&output.stdout, secrets, short_sensitive_values);
+    let stderr = redact_request_text(&output.stderr, secrets, short_sensitive_values);
     // When the backend did not already flag truncation, reserve budget for a
     // renderer-local `[output truncated]` marker (plus its separator) so it can
     // be appended if the hard cap clamps the body.
@@ -2286,6 +2687,204 @@ mod tests {
             .expect("broadcast closed");
         assert_eq!(sleep_event.id, sleeper_id);
         assert_eq!(sleep_event.state, hermes_terminal::ProcessState::TimedOut);
+    }
+
+    /// A secret supplied through `env` joins the request scope without touching
+    /// the session scope that every turn of the process shares, and benign
+    /// values are not treated as secrets just because the request set them.
+    #[tokio::test]
+    async fn request_env_secret_extends_the_request_scope_only() {
+        let dir = TempDir::new().unwrap();
+        let stub = Arc::new(StubTerminal::new(
+            TerminalBackendKind::Local,
+            15,
+            Some(4096),
+        ));
+        let ctx = make_context(dir.path(), stub.clone());
+        let env_secret = "req-env-token-87654";
+        let benign = "production-mode";
+
+        TerminalTool::new()
+            .execute(
+                json!({
+                    "command": "echo hi",
+                    "env": {"API_TOKEN": env_secret, "APP_MODE": benign}
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let request = stub.recorded.lock().unwrap().clone().unwrap();
+        let scope = request.secrets.as_deref().unwrap();
+        assert_eq!(scope.redact(env_secret), "[REDACTED]");
+        assert_eq!(
+            scope.redact(benign),
+            benign,
+            "a benign env value must not be redacted"
+        );
+        assert_eq!(
+            ctx.secrets.redact(env_secret),
+            env_secret,
+            "the shared session scope must not be mutated"
+        );
+        assert!(
+            ctx.secrets.keys().is_empty(),
+            "request values must not be registered in the session scope"
+        );
+    }
+
+    /// A synthetic request-redaction key must never replace a session secret
+    /// that happens to use the same deterministic name.
+    #[tokio::test]
+    async fn request_env_never_overwrites_a_session_synthetic_redaction_key() {
+        let dir = TempDir::new().unwrap();
+        let stub = Arc::new(StubTerminal::new(
+            TerminalBackendKind::Local,
+            15,
+            Some(4096),
+        ));
+        let mut ctx = make_context(dir.path(), stub.clone());
+        let mut session_secrets = SecretScope::in_memory();
+        session_secrets
+            .set("HERMES_REQUEST_ENV_0", "session_opaque_secret_999")
+            .unwrap();
+        ctx.secrets = Arc::new(session_secrets);
+
+        TerminalTool::new()
+            .execute(
+                json!({
+                    "command": "echo hi",
+                    "env": {"API_TOKEN": "request_opaque_secret_888"}
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let request = stub.recorded.lock().unwrap().clone().unwrap();
+        let scope = request.secrets.as_deref().unwrap();
+        assert_eq!(
+            scope.redact("session_opaque_secret_999"),
+            "[REDACTED]",
+            "the session secret under HERMES_REQUEST_ENV_0 was overwritten"
+        );
+        assert_eq!(
+            scope.redact("request_opaque_secret_888"),
+            "[REDACTED]",
+            "the request secret must still be registered under a free key"
+        );
+    }
+
+    /// A working-directory error echoes the requested path, so a secret the
+    /// same request supplied through `env` must be redacted before the error
+    /// reaches the caller.
+    #[tokio::test]
+    async fn cwd_error_redacts_request_env_secret() {
+        let dir = TempDir::new().unwrap();
+        let env_secret = "cwd-error-token-24680";
+        std::fs::write(
+            dir.path().join(format!("job-{env_secret}")),
+            "not a directory",
+        )
+        .unwrap();
+        let terminal: Arc<dyn TerminalBackend> =
+            Arc::new(LocalTerminal::new(dir.path().to_path_buf()));
+        let ctx = make_context(dir.path(), terminal);
+
+        let error = TerminalTool::new()
+            .execute(
+                json!({
+                    "command": "pwd",
+                    "cwd": format!("job-{env_secret}"),
+                    "env": {"API_TOKEN": env_secret}
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(env_secret),
+            "request env secret leaked through the cwd error: {message}"
+        );
+        assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
+    /// Four- and five-byte sensitive `env` values are too short for the
+    /// secret scope, but they still must not survive in a cwd error.
+    #[tokio::test]
+    async fn cwd_error_redacts_short_request_env_secret() {
+        let dir = TempDir::new().unwrap();
+        let env_secret = "abcde";
+        std::fs::write(
+            dir.path().join(format!("job-{env_secret}")),
+            "not a directory",
+        )
+        .unwrap();
+        let terminal: Arc<dyn TerminalBackend> =
+            Arc::new(LocalTerminal::new(dir.path().to_path_buf()));
+        let ctx = make_context(dir.path(), terminal);
+
+        let error = TerminalTool::new()
+            .execute(
+                json!({
+                    "command": "pwd",
+                    "cwd": format!("job-{env_secret}"),
+                    "env": {"API_TOKEN": env_secret}
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(env_secret),
+            "short request env secret leaked through the cwd error: {message}"
+        );
+        assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
+    /// Job listings echo a snapshot long after its request scope is gone, so a
+    /// secret carried by `env` must already be redacted out of the recorded
+    /// working directory by the time `bg_list` formats it.
+    #[tokio::test]
+    async fn background_list_redacts_cwd_carrying_request_env_secret() {
+        let dir = TempDir::new().unwrap();
+        let env_secret = "bg-list-token-13579";
+        std::fs::create_dir(dir.path().join(format!("job-{env_secret}"))).unwrap();
+        let terminal: Arc<dyn TerminalBackend> =
+            Arc::new(LocalTerminal::new(dir.path().to_path_buf()));
+        let ctx = make_context(dir.path(), terminal);
+
+        let started = TerminalTool::new()
+            .execute(
+                json!({
+                    "action": "bg_start",
+                    "command": "printf started",
+                    "cwd": format!("job-{env_secret}"),
+                    "env": {"API_TOKEN": env_secret}
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let id = started.metadata["id"].as_str().unwrap().to_owned();
+
+        let listed = TerminalTool::new()
+            .execute(json!({"action": "bg_list"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            !listed.output.contains(env_secret),
+            "request env secret leaked into the job list: {}",
+            listed.output
+        );
+        assert!(listed.output.contains("[REDACTED]"), "{}", listed.output);
+
+        let closed = ProcessManageTool::new()
+            .execute(json!({"action": "close", "job_id": id}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(closed.metadata["removed"], json!(true));
     }
 
     #[tokio::test]
@@ -3185,7 +3784,7 @@ mod tests {
             timed_out: true,
             duration_ms: 0,
         };
-        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default());
+        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default(), &[]);
         assert!(clamped, "oversized output must report local clamping");
         assert!(
             rendered.len() <= HARD_MAX_OUTPUT_BYTES,
@@ -3205,7 +3804,7 @@ mod tests {
             duration_ms: 0,
         };
         assert_eq!(
-            super::render_exec_output(&small, &SecretScope::default()),
+            super::render_exec_output(&small, &SecretScope::default(), &[]),
             ("ok".to_owned(), false)
         );
     }
@@ -3220,7 +3819,7 @@ mod tests {
             timed_out: false,
             duration_ms: 0,
         };
-        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default());
+        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default(), &[]);
         assert!(clamped, "renderer must report local truncation");
         assert!(
             rendered.len() <= HARD_MAX_OUTPUT_BYTES,
@@ -3849,11 +4448,30 @@ mod tests {
             timed_out: false,
             duration_ms: 0,
         };
-        let (rendered, clamped) = super::render_exec_output(&output, &secrets);
+        let (rendered, clamped) = super::render_exec_output(&output, &secrets, &[]);
         assert!(!clamped);
         assert!(!rendered.contains(sentinel), "{rendered}");
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
         assert!(rendered.contains("[stderr]"), "{rendered}");
+    }
+
+    #[test]
+    fn render_exec_output_redacts_short_sensitive_env_values() {
+        let sentinel = "abcde";
+        let output = ExecOutput {
+            exit_code: 0,
+            stdout: format!("out:{sentinel}"),
+            stderr: format!("err:{sentinel}"),
+            truncated: false,
+            timed_out: false,
+            duration_ms: 0,
+        };
+        let short_values = [sentinel.to_owned()];
+        let (rendered, clamped) =
+            super::render_exec_output(&output, &SecretScope::default(), &short_values);
+        assert!(!clamped);
+        assert!(!rendered.contains(sentinel), "{rendered}");
+        assert_eq!(rendered.matches("[REDACTED]").count(), 2, "{rendered}");
     }
 
     #[test]
@@ -3867,7 +4485,7 @@ mod tests {
             timed_out: false,
             duration_ms: 0,
         };
-        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default());
+        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default(), &[]);
         assert!(clamped);
         assert!(
             rendered.len() <= HARD_MAX_OUTPUT_BYTES,
@@ -3890,7 +4508,7 @@ mod tests {
             timed_out: false,
             duration_ms: 0,
         };
-        let (rendered, clamped) = super::render_exec_output(&flipped, &SecretScope::default());
+        let (rendered, clamped) = super::render_exec_output(&flipped, &SecretScope::default(), &[]);
         assert!(clamped);
         assert!(
             rendered.len() <= HARD_MAX_OUTPUT_BYTES,
@@ -3918,7 +4536,7 @@ mod tests {
             timed_out: false,
             duration_ms: 0,
         };
-        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default());
+        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default(), &[]);
         assert!(!clamped);
         assert!(rendered.starts_with("[stderr]\n"), "{rendered}");
         assert!(rendered.contains("boom"), "{rendered}");
@@ -3939,7 +4557,7 @@ mod tests {
             timed_out: false,
             duration_ms: 0,
         };
-        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default());
+        let (rendered, clamped) = super::render_exec_output(&output, &SecretScope::default(), &[]);
         assert!(clamped);
         assert!(
             rendered.len() <= HARD_MAX_OUTPUT_BYTES,
@@ -4288,12 +4906,12 @@ mod tests {
 
         // An omitted directory resolves through the same validated path as
         // an explicit one: the workspace root itself is checked.
-        let (cwd, pinned) = super::resolve_cwd(&json!({}), &ctx).unwrap();
+        let (cwd, pinned) = super::resolve_cwd(&json!({}), &ctx, &ctx.secrets, &[]).unwrap();
         assert!(pinned.is_none());
         assert_eq!(cwd.as_deref(), Some(ctx.path_policy.root()));
 
         // A real subdirectory resolves inside the root.
-        let (cwd, _) = super::resolve_cwd(&json!({"cwd": "sub"}), &ctx).unwrap();
+        let (cwd, _) = super::resolve_cwd(&json!({"cwd": "sub"}), &ctx, &ctx.secrets, &[]).unwrap();
         let resolved = cwd.unwrap();
         assert!(resolved.starts_with(ctx.path_policy.root()));
         assert!(resolved.ends_with("sub"));
@@ -4301,7 +4919,7 @@ mod tests {
         // A file, a missing path, and escaping paths are all refused.
         for bad in ["file.txt", "missing", "..\\..", "C:\\Windows"] {
             assert!(
-                super::resolve_cwd(&json!({"cwd": bad}), &ctx).is_err(),
+                super::resolve_cwd(&json!({"cwd": bad}), &ctx, &ctx.secrets, &[]).is_err(),
                 "accepted {bad}"
             );
         }

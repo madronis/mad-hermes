@@ -106,6 +106,10 @@ pub const CHILD_BRIEF_OPEN: &str = "<child_brief>";
 pub const CHILD_BRIEF_CLOSE: &str = "</child_brief>";
 /// Maximum total characters in a formatted child brief, including delimiters.
 pub const MAX_CHILD_BRIEF_CHARS: usize = 2_000;
+/// Maximum bytes scanned from one child-brief envelope before failing closed.
+pub const MAX_CHILD_BRIEF_SCAN_BYTES: usize = 64 * 1024;
+/// Maximum bytes copied from a previous `<compressed_context>` envelope body.
+pub const MAX_PREVIOUS_SUMMARY_BYTES: usize = 64 * 1024;
 /// Opening delimiter wrapping every generated context-compression summary.
 const COMPRESSED_CONTEXT_OPEN: &str = "<compressed_context>";
 /// Closing delimiter wrapping every generated context-compression summary.
@@ -221,10 +225,10 @@ impl AutomationCarryKind {
 
 /// One active goal, loop, heartbeat, or reminder retained across compression.
 ///
-/// The source payload is bounded only by the larger pre-redaction scan limit.
-/// Scoped redaction and envelope neutralization run before the final
-/// per-record truncation and before newline flattening, so a secret cannot
-/// escape by crossing the rendered byte limit or by spanning line breaks.
+/// The source payload is redacted inside a bounded lookahead window before the
+/// final per-record truncation and before newline flattening, so a secret
+/// cannot escape by crossing the rendered byte limit or by spanning line
+/// breaks.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AutomationCarryRecord {
     /// An active goal record.
@@ -272,14 +276,43 @@ impl AutomationCarryRecord {
     /// Build one active automation record from its source payload.
     ///
     /// Empty values and session identifiers containing controls or angle
-    /// brackets are refused. Raw payloads are bounded on a UTF-8 boundary at
-    /// [`MAX_AUTOMATION_CARRY_REDACTION_BYTES`] and kept unflattened, so scoped
-    /// redaction at render time still sees complete multi-line secrets;
-    /// newline flattening and control stripping run only after that redaction.
+    /// brackets are refused. The raw payload is redacted against `secrets` plus
+    /// the built-in credential shapes inside a lookahead window wide enough to
+    /// contain a scoped secret spanning the cap, then bounded at
+    /// [`MAX_AUTOMATION_CARRY_REDACTION_BYTES`] on a clean token boundary with
+    /// any remaining incomplete PEM opening neutralized. Truncation therefore
+    /// can never split such a credential into a partial value that survives
+    /// later rendering. The bounded payload is kept unflattened, so redaction at
+    /// render time still sees complete multi-line secrets; newline flattening
+    /// and control stripping run only after that redaction.
     pub fn new(
         kind: AutomationCarryKind,
         session_id: impl Into<String>,
         payload: impl Into<String>,
+    ) -> HermesResult<Self> {
+        Self::new_with_secrets(kind, session_id, payload, None)
+    }
+
+    /// Build one active automation record, redacting `secrets` before the
+    /// payload cap as well as at render time.
+    ///
+    /// Callers that already hold a [`SecretScope`] should prefer this
+    /// constructor so a scoped secret straddling the raw byte cap is replaced
+    /// before truncation instead of being cut into a partial value.
+    pub fn new_redacted(
+        kind: AutomationCarryKind,
+        session_id: impl Into<String>,
+        payload: impl Into<String>,
+        secrets: Option<&SecretScope>,
+    ) -> HermesResult<Self> {
+        Self::new_with_secrets(kind, session_id, payload, secrets)
+    }
+
+    fn new_with_secrets(
+        kind: AutomationCarryKind,
+        session_id: impl Into<String>,
+        payload: impl Into<String>,
+        secrets: Option<&SecretScope>,
     ) -> HermesResult<Self> {
         let session_id = session_id.into();
         if session_id.trim().is_empty() {
@@ -296,14 +329,14 @@ impl AutomationCarryRecord {
             ));
         }
         let session_id = truncate_with_marker(&session_id, MAX_AUTOMATION_CARRY_SESSION_BYTES);
-        let payload = payload.into();
-        let payload = utf8_prefix(&payload, MAX_AUTOMATION_CARRY_REDACTION_BYTES);
-        if sanitize_automation_carry_text(payload).trim().is_empty() {
+        let payload: String = payload.into();
+        let payload =
+            bound_and_redact_safely(&payload, MAX_AUTOMATION_CARRY_REDACTION_BYTES, secrets);
+        if sanitize_automation_carry_text(&payload).trim().is_empty() {
             return Err(HermesError::Validation(
                 "automation carry payload must not be empty".to_owned(),
             ));
         }
-        let payload = payload.to_owned();
         Ok(match kind {
             AutomationCarryKind::Goal => Self::Goal {
                 session_id,
@@ -448,13 +481,33 @@ where
     S: Into<String>,
     T: Into<String>,
 {
+    collect_automation_carry_records_with_secrets(entries, None)
+}
+
+/// Collect active automation records, redacting each payload against `secrets`.
+///
+/// This is the secret-aware form of [`collect_automation_carry_records`]. The
+/// production carry path uses it so a scoped secret is replaced before the
+/// per-record byte cap instead of being cut into a surviving prefix.
+#[must_use]
+pub(crate) fn collect_automation_carry_records_with_secrets<I, S, T>(
+    entries: I,
+    secrets: Option<&SecretScope>,
+) -> AutomationCarryBundle
+where
+    I: IntoIterator<Item = (AutomationCarryKind, S, T)>,
+    S: Into<String>,
+    T: Into<String>,
+{
     let mut bundle = AutomationCarryBundle::new();
     let mut seen = HashSet::new();
     for (kind, session_id, raw) in entries {
         let session_id = session_id.into();
         match classify_carry_payload(&raw.into()) {
             CarryPayload::Active(payload) => {
-                let Ok(record) = AutomationCarryRecord::new(kind, session_id, payload) else {
+                let Ok(record) =
+                    AutomationCarryRecord::new_redacted(kind, session_id, payload, secrets)
+                else {
                     push_carry_diagnostic(&mut bundle, kind);
                     continue;
                 };
@@ -538,6 +591,158 @@ fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
     text.get(..end).unwrap_or_default()
 }
 
+/// Return the first ASCII-case-insensitive match offset of `needle` in `haystack`.
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let last_start = haystack.len().saturating_sub(needle.len());
+    (0..=last_start).find(|&start| {
+        haystack
+            .get(start..start.saturating_add(needle.len()))
+            .is_some_and(|window| window.eq_ignore_ascii_case(needle))
+    })
+}
+
+/// Bytes of lookahead reserved to finish a credential shape straddling a cut.
+///
+/// Scoped secrets use their measured maximum length; the built-in credential
+/// patterns need at most this many bytes for a prefix plus the minimum body, so
+/// a shape cut at the budget edge is still a complete match for redaction.
+const REDACTION_LOOKAHEAD_FLOOR_BYTES: usize = 64;
+
+/// Bound untrusted text and thoroughly redact it within `max_bytes`.
+///
+/// Text within the budget is redacted normally. Oversized text is first copied
+/// into a window that keeps `max_bytes` plus a lookahead guard of *visible*
+/// bytes, measured with the same predicate control joining uses, so padding
+/// made of stripped controls cannot push a secret past the window. The guard
+/// covers the longest scoped secret (and every built-in credential shape), so a
+/// scoped secret starting before the budget and continuing past it is fully
+/// present when redaction runs, even when it contains spaces, tabs, or
+/// newlines. Only after redaction is an edge-straddling partial token dropped.
+///
+/// A hard byte ceiling bounds the raw scan. If a control flood prevents
+/// collecting the guarded window, the result is truncated by the guard length
+/// so no prefix of a straddling secret can survive.
+///
+/// Any `-----BEGIN ` remaining after redaction failed to form a complete block
+/// (including a cut mid-`-----END` footer) and is replaced from its marker with
+/// `[REDACTED]`, so no key body survives. A final cap keeps the result within
+/// the budget without slicing a remaining word or `[REDACTED]` marker.
+fn bound_and_redact_safely(text: &str, max_bytes: usize, secrets: Option<&SecretScope>) -> String {
+    let secret_guard = secrets.map_or(0, SecretScope::max_secret_len);
+    let guard = secret_guard.max(REDACTION_LOOKAHEAD_FLOOR_BYTES);
+    let target_visible_bytes = max_bytes.saturating_add(guard);
+    let raw_scan_cap = target_visible_bytes
+        .saturating_mul(4)
+        .max(MAX_AUTOMATION_CARRY_REDACTION_BYTES);
+
+    let mut visible_bytes = 0_usize;
+    let mut raw_end = text.len();
+    let mut consumed_all = true;
+    let mut hit_raw_scan_cap = false;
+    for (index, character) in text.char_indices() {
+        if index >= raw_scan_cap {
+            raw_end = index;
+            consumed_all = false;
+            hit_raw_scan_cap = true;
+            break;
+        }
+        if retains_after_control_join(character) {
+            visible_bytes = visible_bytes.saturating_add(character.len_utf8());
+            if visible_bytes >= target_visible_bytes {
+                let end = index.saturating_add(character.len_utf8());
+                raw_end = end;
+                consumed_all = end >= text.len();
+                break;
+            }
+        }
+    }
+
+    let window = text.get(..raw_end).unwrap_or_default();
+    let mut redacted = redact_after_control_join(window, secrets);
+    let window_truncated = !consumed_all;
+    if !consumed_all {
+        if hit_raw_scan_cap {
+            let safe_cap = redacted.len().saturating_sub(guard);
+            redacted = utf8_prefix(&redacted, safe_cap).to_owned();
+        }
+        redacted = trim_partial_tail(&redacted);
+    }
+    let redacted = scrub_unterminated_pem(&redacted);
+    cap_redacted_safely(&redacted, max_bytes, window_truncated)
+}
+
+/// Drop a trailing token that was cut at the lookahead window edge.
+fn trim_partial_tail(text: &str) -> String {
+    if text.is_empty() || text.chars().next_back().is_some_and(char::is_whitespace) {
+        return text.to_owned();
+    }
+    text.char_indices()
+        .rev()
+        .find(|(_, character)| character.is_whitespace())
+        .and_then(|(index, _)| text.get(..index))
+        .map_or_else(String::new, std::borrow::ToOwned::to_owned)
+}
+
+/// Replace every remaining (therefore incomplete) PEM opening with `[REDACTED]`.
+///
+/// Complete private-key blocks were already replaced by redaction. A surviving
+/// `-----BEGIN ` can only be truncated or malformed, so everything from the
+/// earliest marker onward is neutralized rather than trusted.
+fn scrub_unterminated_pem(text: &str) -> String {
+    match find_ascii_case_insensitive(text, "-----BEGIN ") {
+        Some(begin) => {
+            let mut scrubbed = text.get(..begin).unwrap_or_default().to_owned();
+            scrubbed.push_str("[REDACTED]");
+            scrubbed
+        }
+        None => text.to_owned(),
+    }
+}
+
+/// Cap already-redacted text at `max_bytes` on a clean token boundary.
+///
+/// A `[REDACTED]` marker crossing the cap is dropped instead of being sliced.
+/// When no whitespace remains, an unbroken token is retained only if the whole
+/// input fit inside the redaction window (so every complete credential in it was
+/// already replaced); a window-truncated mega-token is cleared rather than
+/// keeping a possible credential prefix.
+fn cap_redacted_safely(text: &str, max_bytes: usize, window_truncated: bool) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let capped = utf8_prefix(text, max_bytes);
+    let crossing_marker = text
+        .match_indices("[REDACTED]")
+        .find(|(start, _)| {
+            *start < capped.len() && start.saturating_add("[REDACTED]".len()) > capped.len()
+        })
+        .map(|(start, _)| start);
+    let prefix = crossing_marker
+        .and_then(|start| text.get(..start))
+        .unwrap_or(capped);
+    if let Some((index, _)) = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, character)| character.is_whitespace())
+        && let Some(bounded) = prefix.get(..index)
+    {
+        return bounded.to_owned();
+    }
+    if prefix.starts_with("[REDACTED]") {
+        return "[REDACTED]".to_owned();
+    }
+    if window_truncated {
+        String::new()
+    } else {
+        prefix.to_owned()
+    }
+}
+
 /// Bound rendered text and make every truncation explicit.
 fn truncate_with_marker(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -558,6 +763,31 @@ fn sanitize_automation_carry_text(text: &str) -> String {
             other => Some(other),
         })
         .collect()
+}
+
+/// Whether a character survives control-join stripping as visible text.
+///
+/// This is the exact predicate [`redact_after_control_join`] uses to retain a
+/// character, so pre-redaction scanning counts only bytes that remain visible.
+fn retains_after_control_join(character: char) -> bool {
+    matches!(character, '\n' | '\r' | '\t')
+        || (!character.is_control() && !is_transcript_smuggling_format(character))
+}
+
+/// Redact before and after removing control and invisible-format characters.
+///
+/// The first pass replaces secrets that are already complete in the source.
+/// Removing C0/C1 controls and transcript-smuggling format characters can
+/// rejoin the fragments of a secret split across them, so a second pass runs
+/// on the joined text. Newlines, carriage returns, and tabs are preserved;
+/// every other control and smuggling format character is stripped.
+pub(crate) fn redact_after_control_join(text: &str, secrets: Option<&SecretScope>) -> String {
+    let first_pass = Redactor::redact_text(text, secrets);
+    let joined: String = first_pass
+        .chars()
+        .filter(|character| retains_after_control_join(*character))
+        .collect();
+    Redactor::redact_text(&joined, secrets)
 }
 
 /// Prevent any ASCII-case variant of a carried delimiter escaping the envelope.
@@ -598,10 +828,10 @@ fn render_automation_carry_record(
     secrets: Option<&SecretScope>,
 ) -> String {
     let kind = neutralize_carry_markers(record.kind().label());
-    let session = Redactor::redact_text(record.session_id(), secrets);
+    let session = redact_after_control_join(record.session_id(), secrets);
     let session = sanitize_automation_carry_text(&session);
     let session = neutralize_context_tags(&neutralize_carry_markers(&session));
-    let redacted = Redactor::redact_text(record.payload(), secrets);
+    let redacted = redact_after_control_join(record.payload(), secrets);
     let sanitized = sanitize_automation_carry_text(&redacted);
     let payload = truncate_with_marker(&sanitized, MAX_AUTOMATION_CARRY_BYTES);
     let payload = neutralize_context_tags(&neutralize_carry_markers(&payload));
@@ -684,7 +914,7 @@ pub fn append_automation_carry_to_summary(
     secrets: Option<&SecretScope>,
 ) -> String {
     let cleaned = strip_automation_carry_blocks(summary);
-    let cleaned = Redactor::redact_text(&cleaned, secrets);
+    let cleaned = redact_after_control_join(&cleaned, secrets);
     let section = render_automation_carry_section(bundle, secrets);
     if section.is_empty() {
         return cleaned;
@@ -1382,7 +1612,7 @@ impl ContextCompressor {
             // Redact at load/store time as well as inside the merge helper: a
             // secret added to the scope after an earlier summary was written
             // must never be carried into a later committed summary.
-            previous: previous.map(|(_, body)| Redactor::redact_text(&body, secrets)),
+            previous: previous.map(|(_, body)| redact_after_control_join(&body, secrets)),
             secrets,
             dropped_middle_entries: bounded.dropped_middle_entries,
             older_messages: start,
@@ -1432,7 +1662,7 @@ impl ContextCompressor {
         let previous = previous_compaction_summary(messages, start);
         let prior_index = previous.as_ref().map(|(index, _)| *index);
         let selected = summarization_messages(messages, start, prior_index);
-        let previous_body = previous.map(|(_, body)| Redactor::redact_text(&body, secrets));
+        let previous_body = previous.map(|(_, body)| redact_after_control_join(&body, secrets));
         let chunks = build_transcript_chunks(&selected, previous_body.as_deref(), secrets);
         if chunks.is_empty() {
             return Ok(tag_compression_task_note(fallback));
@@ -1467,7 +1697,7 @@ impl ContextCompressor {
         // Defense in depth: each chunk response is already redacted on receipt,
         // and the joined provider text is redacted again before it can reach a
         // merge, envelope, or committed summary.
-        let provider_summary = Redactor::redact_text(&summaries.join("\n\n"), secrets);
+        let provider_summary = redact_after_control_join(&summaries.join("\n\n"), secrets);
         let replaced_tokens = compacted_range_tokens(
             messages,
             start,
@@ -1590,7 +1820,7 @@ impl ContextCompressor {
                     );
                     return Ok(None);
                 }
-                let summary = Redactor::redact_text(response.message.content.trim(), secrets);
+                let summary = redact_after_control_join(response.message.content.trim(), secrets);
                 let summary = summary.trim();
                 if summary.is_empty() {
                     Ok(None)
@@ -2031,7 +2261,10 @@ fn previous_compaction_summary(messages: &[Message], start: usize) -> Option<(us
     let inner_start = open.checked_add(COMPRESSED_CONTEXT_OPEN.len())?;
     let inner_end = close.checked_sub(COMPRESSED_CONTEXT_CLOSE.len())?;
     let body = message.content.get(inner_start..inner_end)?.trim();
-    (!body.is_empty()).then(|| (index, body.to_owned()))
+    if body.is_empty() || body.len() > MAX_PREVIOUS_SUMMARY_BYTES {
+        return None;
+    }
+    Some((index, body.to_owned()))
 }
 
 /// Select the messages a new compaction pass must summarize.
@@ -2205,12 +2438,12 @@ fn merge_previous_summary(
     budget: usize,
     secrets: Option<&SecretScope>,
 ) -> String {
-    let current = Redactor::redact_text(&strip_automation_carry_blocks(current), secrets);
+    let current = redact_after_control_join(&strip_automation_carry_blocks(current), secrets);
     let current = current.as_str();
     let Some(previous) = previous.map(str::trim).filter(|body| !body.is_empty()) else {
         return current.to_owned();
     };
-    let previous = Redactor::redact_text(&strip_automation_carry_blocks(previous), secrets);
+    let previous = redact_after_control_join(&strip_automation_carry_blocks(previous), secrets);
     let previous = previous.trim();
     if previous.is_empty() {
         return current.to_owned();
@@ -2245,9 +2478,9 @@ fn merge_previous_summary(
     };
     // Defense in depth: every input above is already redacted, but excerpt
     // sampling and marker re-insertion re-slice the merged text, so the
-    // finished merge is redacted once more before it can reach a wrapped,
-    // committed summary.
-    Redactor::redact_text(&merged, secrets)
+    // finished merge is redacted before and after control joining before it
+    // can reach a wrapped, committed summary.
+    redact_after_control_join(&merged, secrets)
 }
 
 /// Format and sanitize a delegated role and goal as a pinned child brief.
@@ -2264,19 +2497,44 @@ pub fn format_child_brief(role: &str, goal: &str) -> String {
 /// Format and sanitize a delegated role and goal, redacting both against
 /// `secrets` before the envelope bound.
 ///
-/// Unicode control characters (C0 and C1) other than newline and tab are
-/// removed. Nested or stray context delimiters are escaped, and the complete
-/// envelope is bounded to [`MAX_CHILD_BRIEF_CHARS`] characters on UTF-8
-/// boundaries.
+/// Role and goal share one combined [`MAX_CHILD_BRIEF_SCAN_BYTES`] body budget
+/// so the formatted `Role:`/`Goal:` text stays within that bound before any
+/// cloning. Each field is cut and redacted together with
+/// `bound_and_redact_safely`, which keeps a lookahead window wide enough that
+/// a scoped secret spanning the cut is fully redacted instead of leaving an
+/// unredacted `alpha beta` prefix. Unicode control characters (C0 and C1) other
+/// than newline and tab are removed, as are invisible format characters.
+/// Nested or stray context delimiters are escaped, and the complete envelope is
+/// bounded to [`MAX_CHILD_BRIEF_CHARS`] characters on UTF-8 boundaries.
 #[must_use]
 pub fn format_child_brief_with_secrets(
     role: &str,
     goal: &str,
     secrets: Option<&SecretScope>,
 ) -> String {
-    let role = sanitize_child_brief_text(&Redactor::redact_text(role, secrets));
-    let goal = sanitize_child_brief_text(&Redactor::redact_text(goal, secrets));
-    wrap_child_brief(&format!("Role: {role}\nGoal: {goal}"))
+    let (role, goal) = bounded_child_brief_fields(role, goal, secrets);
+    let role = sanitize_child_brief_text(&role);
+    let goal = sanitize_child_brief_text(&goal);
+    wrap_child_brief(&format!("Role: {role}\nGoal: {goal}"), secrets)
+}
+
+/// Bound and redact role and goal separately within one shared body budget.
+fn bounded_child_brief_fields(
+    role: &str,
+    goal: &str,
+    secrets: Option<&SecretScope>,
+) -> (String, String) {
+    const LABEL_BYTES: usize = "Role: ".len() + "\nGoal: ".len();
+    let body_budget = MAX_CHILD_BRIEF_SCAN_BYTES.saturating_sub(LABEL_BYTES);
+    let total = role.len().saturating_add(goal.len());
+    let role_budget = if total <= body_budget {
+        role.len()
+    } else {
+        body_budget / 2
+    };
+    let role = bound_and_redact_safely(role, role_budget, secrets);
+    let goal = bound_and_redact_safely(goal, body_budget.saturating_sub(role.len()), secrets);
+    (role, goal)
 }
 
 /// Extract the first well-formed, non-empty child brief from a user message.
@@ -2314,7 +2572,7 @@ pub fn extract_child_brief_with_secrets(
         .get(initial)
         .and_then(|message| find_child_brief(&message.content))
     {
-        return Some(bounded_redacted_child_brief(brief, secrets));
+        return bounded_redacted_child_brief(brief, secrets);
     }
     let final_turn = messages
         .iter()
@@ -2327,15 +2585,25 @@ pub fn extract_child_brief_with_secrets(
     messages
         .get(final_turn)
         .and_then(|message| find_child_brief(&message.content))
-        .map(|brief| bounded_redacted_child_brief(brief, secrets))
+        .and_then(|brief| bounded_redacted_child_brief(brief, secrets))
 }
 
 /// Redact a child brief against `secrets`, then bound its characters.
-fn bounded_redacted_child_brief(brief: &str, secrets: Option<&SecretScope>) -> String {
-    truncate_head_tail(
-        &Redactor::redact_text(brief, secrets),
-        MAX_CHILD_BRIEF_CHARS,
-    )
+///
+/// A first redaction pass matches complete secrets in the source. Sanitization
+/// then removes carriage returns and other controls, which can join a split
+/// secret, and a second redaction pass observes that sanitized text before any
+/// truncation. A brief body larger than [`MAX_CHILD_BRIEF_SCAN_BYTES`] fails
+/// closed before redaction; no oversized untrusted envelope body is copied or
+/// scanned.
+fn bounded_redacted_child_brief(brief: &str, secrets: Option<&SecretScope>) -> Option<String> {
+    if brief.len() > MAX_CHILD_BRIEF_SCAN_BYTES {
+        return None;
+    }
+    let redacted = redact_after_control_join(brief, secrets);
+    let sanitized = sanitize_child_brief_text(&redacted);
+    let redacted = redact_after_control_join(&sanitized, secrets);
+    Some(truncate_head_tail(&redacted, MAX_CHILD_BRIEF_CHARS))
 }
 
 /// Prepend the wrapped `child_brief` directly ahead of `summary` unless the
@@ -2357,17 +2625,12 @@ fn summary_with_child_brief<'a>(
     };
     let retained = first_user
         .and_then(find_child_brief)
-        .map(|found| {
-            truncate_head_tail(
-                &Redactor::redact_text(found, secrets),
-                MAX_CHILD_BRIEF_CHARS,
-            )
-        })
+        .and_then(|found| bounded_redacted_child_brief(found, secrets))
         .or_else(|| extract_child_brief_with_secrets(tail, secrets));
     if retained.as_deref() == Some(brief) {
         Cow::Borrowed(summary)
     } else {
-        Cow::Owned(format!("{}\n{summary}", wrap_child_brief(brief)))
+        Cow::Owned(format!("{}\n{summary}", wrap_child_brief(brief, secrets)))
     }
 }
 
@@ -2437,6 +2700,9 @@ fn find_child_brief(text: &str) -> Option<&str> {
             if let Some(start) = inner_start {
                 let candidate = text[start..cursor].trim();
                 if !candidate.is_empty() {
+                    if candidate.len() > MAX_CHILD_BRIEF_SCAN_BYTES {
+                        return None;
+                    }
                     return Some(candidate);
                 }
                 inner_start = None;
@@ -2458,12 +2724,20 @@ fn sanitize_child_brief_text(text: &str) -> String {
     neutralize_context_tags(stripped.trim())
 }
 
-/// Wrap sanitized child-brief text within the complete character budget.
-fn wrap_child_brief(body: &str) -> String {
-    let sanitized = sanitize_child_brief_text(body);
+/// Redact and wrap child-brief text within the complete character budget.
+///
+/// A first redaction pass matches complete secrets in the source. Sanitization
+/// then removes carriage returns and other controls; redacting only before it
+/// would leave `scope-secret-\r123456` unmatched and expose the joined value.
+/// The second redaction pass observes the sanitized text, and no later
+/// control-stripping step can reconstruct a secret after that pass.
+fn wrap_child_brief(body: &str, secrets: Option<&SecretScope>) -> String {
+    let redacted = redact_after_control_join(body, secrets);
+    let sanitized = sanitize_child_brief_text(&redacted);
+    let redacted = redact_after_control_join(&sanitized, secrets);
     let envelope_chars = CHILD_BRIEF_OPEN.len() + CHILD_BRIEF_CLOSE.len() + 2;
     let bounded = truncate_head_tail(
-        &sanitized,
+        &redacted,
         MAX_CHILD_BRIEF_CHARS.saturating_sub(envelope_chars),
     );
     format!("{CHILD_BRIEF_OPEN}\n{bounded}\n{CHILD_BRIEF_CLOSE}")
@@ -2668,29 +2942,38 @@ impl SummaryToolIdentity {
         self.call_numbers.get(position).map(Vec::as_slice)
     }
 
+    /// Resolve the latest preceding call for one identifier in O(log N).
+    ///
+    /// Candidate indexes are recorded in ascending transcript order, so their
+    /// entry positions are non-decreasing. A partition point finds the first
+    /// candidate at or after `position`; the candidate immediately before it
+    /// is the latest preceding call. A second candidate sharing that
+    /// position makes the result ambiguous, exactly as a full scan would.
     fn preceding_call(
         candidates: &[usize],
         entries: &[SummaryCallEntry],
         position: usize,
     ) -> PrecedingCall {
-        let latest_position = candidates
-            .iter()
-            .filter_map(|index| entries.get(*index))
-            .filter(|entry| entry.position < position)
-            .map(|entry| entry.position)
-            .max();
-        let Some(latest_position) = latest_position else {
-            return PrecedingCall::Absent;
-        };
-        let mut latest = candidates.iter().copied().filter(|index| {
+        let after_last = candidates.partition_point(|index| {
             entries
                 .get(*index)
-                .is_some_and(|entry| entry.position == latest_position)
+                .is_some_and(|entry| entry.position < position)
         });
-        let Some(candidate) = latest.next() else {
+        let Some(last_index) = after_last.checked_sub(1) else {
             return PrecedingCall::Absent;
         };
-        if latest.next().is_some() {
+        let Some(&candidate) = candidates.get(last_index) else {
+            return PrecedingCall::Absent;
+        };
+        let Some(entry) = entries.get(candidate) else {
+            return PrecedingCall::Absent;
+        };
+        let shares_position = last_index
+            .checked_sub(1)
+            .and_then(|previous_index| candidates.get(previous_index))
+            .and_then(|previous| entries.get(*previous))
+            .is_some_and(|previous| previous.position == entry.position);
+        if shares_position {
             PrecedingCall::Ambiguous
         } else {
             PrecedingCall::One(candidate)
@@ -3016,20 +3299,31 @@ fn normalize_transcript_controls(text: &str) -> String {
     normalized
 }
 
-/// Whether a format character is a known bidi or invisible-text smuggling risk.
+/// Whether a format character is a known invisible/bidi/variation-selector
+/// smuggling risk.
+///
+/// The set covers the Unicode 16 invisible, format, bidi-control, filler,
+/// variation-selector, tag, and interlinear-annotation characters that can
+/// split a secret or forge text while rendering as nothing. Ordinary newlines,
+/// tabs, and printable Unicode text are intentionally excluded.
 fn is_transcript_smuggling_format(character: char) -> bool {
     matches!(
         character,
-        '\u{061c}'
-            | '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202f}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0000}'..='\u{e01ef}'
     )
 }
 
@@ -3823,34 +4117,38 @@ impl<'a> ToolResultPruner<'a> {
             return Ok(false);
         }
         let original_bytes = message.content.len();
-        let can_archive = self.archive_dir.is_some()
-            && self.total_archived_bytes.saturating_add(original_bytes) <= self.max_archive_bytes;
         let mut stub = format!("[tool result pruned: {original_bytes} bytes]");
         let mut archive = None;
 
-        if can_archive && let Some(dir) = self.archive_dir {
-            let path = dir.join(format!("tool-result-{index}-{}.txt", Uuid::new_v4()));
-            let archived_stub = format!(
-                "[tool result pruned: {original_bytes} bytes; archived at {}]",
-                path.display()
-            );
-            if !require_savings || archived_stub.len() < original_bytes {
-                stub = archived_stub;
-                archive = Some((dir, path));
+        if let Some(dir) = self.archive_dir {
+            // The archive budget applies to the redacted spill that is
+            // actually written. Redaction can expand a payload, so checking
+            // the pre-redaction length would admit a file past the cap.
+            let redacted_spill = Redactor::redact_text(&message.content, self.secrets);
+            let spill_bytes = redacted_spill.len();
+            if self.total_archived_bytes.saturating_add(spill_bytes) <= self.max_archive_bytes {
+                let path = dir.join(format!("tool-result-{index}-{}.txt", Uuid::new_v4()));
+                let archived_stub = format!(
+                    "[tool result pruned: {original_bytes} bytes; archived at {}]",
+                    path.display()
+                );
+                if !require_savings || archived_stub.len() < original_bytes {
+                    stub = archived_stub;
+                    archive = Some((dir, path, spill_bytes, redacted_spill));
+                }
             }
         }
         if require_savings && stub.len() >= original_bytes {
             return Ok(false);
         }
 
-        if let Some((dir, path)) = archive {
+        if let Some((dir, path, spill_bytes, redacted_spill)) = archive {
             if !self.archive_dir_ready {
                 ensure_private_archive_dir(dir)?;
                 self.archive_dir_ready = true;
             }
-            let redacted_spill = Redactor::redact_text(&message.content, self.secrets);
             write_archived_tool_result(&path, redacted_spill.as_bytes())?;
-            self.total_archived_bytes = self.total_archived_bytes.saturating_add(original_bytes);
+            self.total_archived_bytes = self.total_archived_bytes.saturating_add(spill_bytes);
             self.report.archived_paths.push(path);
         }
         self.report.bytes_saved = self
@@ -7763,5 +8061,548 @@ mod tests {
             1,
             "{content}"
         );
+    }
+
+    #[test]
+    fn control_joined_secret_is_redacted_across_carry_brief_and_summary_paths() {
+        let joined = concat!("scope-secret-", "123456");
+        let split = concat!("scope-secret-", "\u{0001}", "123456");
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("CONTROL_JOIN_SECRET", joined).unwrap();
+
+        let record = AutomationCarryRecord::new(
+            AutomationCarryKind::Goal,
+            "session",
+            format!(r#"{{"goal":"carry {split} end"}}"#),
+        )
+        .unwrap();
+        let rendered = render_automation_carry_record(&record, Some(&secrets));
+        assert!(!rendered.contains(joined), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+        let brief =
+            format_child_brief_with_secrets("worker", &format!("goal {split} end"), Some(&secrets));
+        assert!(!brief.contains(joined), "{brief}");
+        assert!(brief.contains("[REDACTED]"), "{brief}");
+
+        let delegated = vec![Message::user(format!(
+            "{CHILD_BRIEF_OPEN}\nRole: worker\nGoal: {split}\n{CHILD_BRIEF_CLOSE}"
+        ))];
+        let extracted = extract_child_brief_with_secrets(&delegated, Some(&secrets)).unwrap();
+        assert!(!extracted.contains(joined), "{extracted}");
+        assert!(extracted.contains("[REDACTED]"), "{extracted}");
+
+        let merged = merge_previous_summary(
+            None,
+            &format!("summary {split} end"),
+            SUMMARY_EXCERPT_CHARS,
+            Some(&secrets),
+        );
+        assert!(!merged.contains(joined), "{merged}");
+        assert!(merged.contains("[REDACTED]"), "{merged}");
+
+        let appended = append_automation_carry_to_summary(
+            &format!("summary {split} end"),
+            &AutomationCarryBundle::new(),
+            Some(&secrets),
+        );
+        assert!(!appended.contains(joined), "{appended}");
+        assert!(appended.contains("[REDACTED]"), "{appended}");
+    }
+
+    #[test]
+    fn child_brief_redacts_after_control_stripping_before_repinning() {
+        let joined = concat!("scope-secret-", "123456");
+        let split = concat!("scope-secret-", "\r", "123456");
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("CHILD_BRIEF_CR_SECRET", joined).unwrap();
+
+        let delegated = vec![Message::user(format!(
+            "{CHILD_BRIEF_OPEN}\nRole: worker\nGoal: {split}\n{CHILD_BRIEF_CLOSE}"
+        ))];
+        let extracted = extract_child_brief_with_secrets(&delegated, Some(&secrets)).unwrap();
+        assert!(!extracted.contains(joined), "{extracted}");
+        assert!(!extracted.contains('\r'), "{extracted}");
+        assert!(extracted.contains("[REDACTED]"), "{extracted}");
+
+        let repinned_from_extracted = summary_with_child_brief(
+            "summary",
+            Some(extracted.as_str()),
+            None,
+            &[],
+            Some(&secrets),
+        );
+        assert!(
+            !repinned_from_extracted.contains(joined),
+            "{repinned_from_extracted}"
+        );
+        assert!(
+            repinned_from_extracted.contains("[REDACTED]"),
+            "{repinned_from_extracted}"
+        );
+
+        // A brief that still contains the control-split value must be
+        // sanitized before the final redaction when it is re-pinned.
+        let raw_brief = format!("Role: worker\nGoal: {split}");
+        let repinned = summary_with_child_brief(
+            "summary",
+            Some(raw_brief.as_str()),
+            None,
+            &[],
+            Some(&secrets),
+        );
+        assert!(!repinned.contains(joined), "{repinned}");
+        assert!(repinned.contains("[REDACTED]"), "{repinned}");
+    }
+
+    #[test]
+    fn invisible_format_characters_cannot_split_scoped_or_generic_secrets() {
+        let joined_scoped = concat!("scope-secret-", "123456");
+        let joined_generic = concat!("sk-", "abcdefghijklmnopqrstuv");
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FORMAT_SPLIT_SECRET", joined_scoped).unwrap();
+
+        for separator in ['\u{200d}', '\u{00ad}', '\u{fe0f}'] {
+            let split_scoped = format!("scope-secret-{separator}123456");
+            let split_generic = format!("sk-{separator}abcdefghijklmnopqrstuv");
+            let body = format!("scoped {split_scoped} generic {split_generic} end");
+            let redacted = redact_after_control_join(&body, Some(&secrets));
+            assert!(!redacted.contains(joined_scoped), "{redacted}");
+            assert!(!redacted.contains(joined_generic), "{redacted}");
+            assert!(redacted.contains("[REDACTED]"), "{redacted}");
+
+            let brief = format_child_brief_with_secrets("worker", &body, Some(&secrets));
+            assert!(!brief.contains(joined_scoped), "{brief}");
+            assert!(!brief.contains(joined_generic), "{brief}");
+            assert!(brief.contains("[REDACTED]"), "{brief}");
+        }
+    }
+
+    #[test]
+    fn transcript_smuggling_format_covers_invisible_and_variation_selectors() {
+        for character in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202f}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{206f}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0000}',
+            '\u{e007f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(
+                is_transcript_smuggling_format(character),
+                "U+{:04X}",
+                character as u32
+            );
+        }
+        for character in ['a', '\n', '\t', '中', 'é'] {
+            assert!(
+                !is_transcript_smuggling_format(character),
+                "U+{:04X}",
+                character as u32
+            );
+        }
+    }
+
+    #[test]
+    fn child_brief_pre_redaction_bound_drops_straddling_credentials() {
+        let token = concat!("sk-", "abcdefghijklmnopqrstuv");
+        let role = format!(
+            "{}{token}",
+            "x".repeat(MAX_CHILD_BRIEF_SCAN_BYTES.saturating_sub(12))
+        );
+        let brief = format_child_brief(&role, "goal");
+        assert!(!brief.contains("sk-abcdefghi"), "{brief}");
+        assert!(!brief.contains("sk-"), "{brief}");
+
+        let bounded = bound_and_redact_safely(&role, MAX_CHILD_BRIEF_SCAN_BYTES, None);
+        assert!(!bounded.contains("sk-"), "{bounded}");
+        assert!(!bounded.contains("sk-abcdefghi"), "{bounded}");
+
+        let keep_prefix = concat!("keep this ", "sk-", "abcdefghijklmnopqrstuv");
+        assert_eq!(
+            bound_and_redact_safely(keep_prefix, 15, None),
+            "keep this",
+            "a token straddling the boundary is dropped whole"
+        );
+
+        let (bounded_role, bounded_goal) = bounded_child_brief_fields(
+            &"role token ".repeat(MAX_CHILD_BRIEF_SCAN_BYTES),
+            &"goal token ".repeat(MAX_CHILD_BRIEF_SCAN_BYTES),
+            None,
+        );
+        let body_len = "Role: "
+            .len()
+            .saturating_add(bounded_role.len())
+            .saturating_add("\nGoal: ".len())
+            .saturating_add(bounded_goal.len());
+        assert!(body_len <= MAX_CHILD_BRIEF_SCAN_BYTES, "{body_len}");
+
+        let unterminated_pem = format!(
+            "{} {}",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            "x".repeat(1_024)
+        );
+        let bounded = bound_and_redact_safely(&unterminated_pem, 64, None);
+        assert!(!bounded.contains("BEGIN"), "{bounded}");
+        assert!(bounded.contains("[REDACTED]"), "{bounded}");
+    }
+
+    #[test]
+    fn child_brief_pem_cut_after_incomplete_footer_is_fully_redacted() {
+        let header = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let body = "key-material-sentinel";
+        let text = format!("{header}\n{body}\n-----END {}", "A".repeat(512));
+        let cut = text
+            .find("-----END ")
+            .map(|index| index.saturating_add("-----END ".len()))
+            .unwrap();
+        let bounded = bound_and_redact_safely(&text, cut, None);
+        assert!(!bounded.contains(body), "{bounded}");
+        assert!(!bounded.contains("-----BEGIN"), "{bounded}");
+        assert!(!bounded.contains("-----END"), "{bounded}");
+        assert!(bounded.contains("[REDACTED]"), "{bounded}");
+    }
+
+    #[test]
+    fn child_brief_redacts_whitespace_secret_straddling_role_boundary() {
+        let secret = "alpha beta gamma";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("MULTI_WORD_SECRET", secret).unwrap();
+        let label_bytes = "Role: ".len().saturating_add("\nGoal: ".len());
+        let body_budget = MAX_CHILD_BRIEF_SCAN_BYTES.saturating_sub(label_bytes);
+        let role_budget = body_budget / 2;
+        let pad = role_budget.saturating_sub(13);
+        let role = format!("{}{secret}", "x".repeat(pad));
+        let goal = "g".repeat(body_budget.saturating_add(128));
+
+        let (bounded_role, bounded_goal) = bounded_child_brief_fields(&role, &goal, Some(&secrets));
+        assert!(!bounded_role.contains("alpha"), "{bounded_role}");
+        assert!(!bounded_role.contains("beta"), "{bounded_role}");
+        assert!(!bounded_role.contains("gamma"), "{bounded_role}");
+        assert!(bounded_role.contains("[REDACTED]"), "{bounded_role}");
+        assert!(bounded_role.len() <= role_budget, "{}", bounded_role.len());
+        assert!(
+            bounded_goal.len() <= body_budget.saturating_sub(bounded_role.len()),
+            "{}",
+            bounded_goal.len()
+        );
+
+        let brief = format_child_brief_with_secrets(&role, &goal, Some(&secrets));
+        assert!(!brief.contains("alpha beta"), "{brief}");
+        assert!(!brief.contains(secret), "{brief}");
+    }
+
+    #[test]
+    fn control_padding_cannot_push_scoped_secret_past_redaction_window() {
+        let secret = "alpha beta gamma";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("CONTROL_PADDED_SECRET", secret).unwrap();
+        let witness = format!(
+            "{}{}{}{}",
+            "x".repeat(53),
+            "alpha beta ",
+            "\u{0001}".repeat(65),
+            "gamma"
+        );
+
+        let bounded = bound_and_redact_safely(&witness, 64, Some(&secrets));
+        assert!(!bounded.contains("alpha"), "{bounded}");
+        assert!(!bounded.contains("beta"), "{bounded}");
+        assert!(!bounded.contains("gamma"), "{bounded}");
+        assert!(bounded.contains("[REDACTED]"), "{bounded}");
+
+        let label_bytes = "Role: ".len().saturating_add("\nGoal: ".len());
+        let body_budget = MAX_CHILD_BRIEF_SCAN_BYTES.saturating_sub(label_bytes);
+        let goal_budget = body_budget.saturating_sub("worker".len());
+        let padded_goal = format!(
+            "{}{}{}{}",
+            "y".repeat(goal_budget.saturating_sub(32)),
+            "alpha beta ",
+            "\u{0001}".repeat(65),
+            "gamma"
+        );
+        let brief = format_child_brief_with_secrets("worker", &padded_goal, Some(&secrets));
+        assert!(!brief.contains("alpha"), "{brief}");
+        assert!(!brief.contains("beta"), "{brief}");
+        assert!(!brief.contains("gamma"), "{brief}");
+        assert!(brief.contains("[REDACTED]"), "{brief}");
+    }
+
+    #[test]
+    fn scoped_secret_longer_than_budget_is_fully_redacted() {
+        let secret = "secret-part ".repeat(10);
+        assert!(secret.len() > 64, "{}", secret.len());
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("LONG_SCOPED_SECRET", &secret).unwrap();
+        let text = format!("{}{}{}", "x".repeat(40), secret, "z ".repeat(100));
+
+        let bounded = bound_and_redact_safely(&text, 64, Some(&secrets));
+        assert!(!bounded.contains("secret"), "{bounded}");
+        assert!(!bounded.contains("part"), "{bounded}");
+        assert!(bounded.contains("[REDACTED]"), "{bounded}");
+    }
+
+    #[test]
+    fn control_flood_fails_closed_without_leaking_partial_secret() {
+        let secret = "alpha beta gamma";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("FLOOD_PADDED_SECRET", secret).unwrap();
+        let text = format!(
+            "{}{}{}{}",
+            "x".repeat(53),
+            "alpha beta ",
+            "\u{0001}".repeat(320 * 1_024),
+            "gamma"
+        );
+
+        let started = std::time::Instant::now();
+        let bounded = bound_and_redact_safely(&text, 64, Some(&secrets));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{}",
+            started.elapsed().as_secs_f64()
+        );
+        assert!(!bounded.contains("alpha"), "{bounded}");
+        assert!(!bounded.contains("beta"), "{bounded}");
+        assert!(!bounded.contains("gamma"), "{bounded}");
+    }
+
+    #[test]
+    fn automation_carry_redaction_expansion_does_not_fracture_scoped_secret() {
+        let secret = concat!("edge-scoped-", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("EDGE_SCOPED_SECRET", secret).unwrap();
+        let empty_password = "password=\"\"\n";
+        let pad = MAX_AUTOMATION_CARRY_REDACTION_BYTES
+            .saturating_sub(32)
+            .saturating_sub(empty_password.len());
+        let payload = format!(
+            "{empty_password}{}{secret} trailing-tail-anchor",
+            "x".repeat(pad)
+        );
+        let record = AutomationCarryRecord::new_redacted(
+            AutomationCarryKind::Goal,
+            "session",
+            payload,
+            Some(&secrets),
+        )
+        .unwrap();
+        assert!(!record.payload().contains(secret), "{}", record.payload());
+        assert!(
+            !record.payload().contains("edge-scoped-"),
+            "{}",
+            record.payload()
+        );
+        assert!(
+            record.payload().contains("[REDACTED]"),
+            "{}",
+            record.payload()
+        );
+        assert!(
+            record.payload().len() <= MAX_AUTOMATION_CARRY_REDACTION_BYTES,
+            "{}",
+            record.payload().len()
+        );
+    }
+
+    #[test]
+    fn automation_carry_bounds_multi_megabyte_payload_before_redaction() {
+        let start = concat!("scope-secret-", "123456");
+        let end = concat!("carry-end-", "654321");
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("PRE_REDACT_START", start).unwrap();
+        secrets.set("PRE_REDACT_END", end).unwrap();
+        let payload = format!("{start}\n{}\n{end}", "x".repeat(3 * 1_024 * 1_024));
+        let record = AutomationCarryRecord::new_redacted(
+            AutomationCarryKind::Goal,
+            "session",
+            payload,
+            Some(&secrets),
+        )
+        .unwrap();
+        assert!(!record.payload().contains(start), "{}", record.payload());
+        assert!(!record.payload().contains(end), "{}", record.payload());
+        assert!(
+            record.payload().contains("[REDACTED]"),
+            "{}",
+            record.payload()
+        );
+        assert!(
+            record.payload().len() <= MAX_AUTOMATION_CARRY_REDACTION_BYTES,
+            "{}",
+            record.payload().len()
+        );
+
+        // Keep the trailing secret inside the lookahead window but before a
+        // multi-megabyte tail, so it must be redacted rather than simply
+        // discarded by the outer bound.
+        let payload = format!(
+            "{start}\n{}\n{end}\n{}",
+            "y".repeat(16 * 1_024),
+            "z".repeat(3 * 1_024 * 1_024)
+        );
+        let record = AutomationCarryRecord::new_redacted(
+            AutomationCarryKind::Goal,
+            "session",
+            payload,
+            Some(&secrets),
+        )
+        .unwrap();
+        assert!(!record.payload().contains(start), "{}", record.payload());
+        assert!(!record.payload().contains(end), "{}", record.payload());
+        assert!(
+            record.payload().contains("[REDACTED]"),
+            "{}",
+            record.payload()
+        );
+
+        // A credential straddling the redaction cap stays fully inside the
+        // lookahead window, so it is redacted whole.
+        let near_cap = format!(
+            "{}sk-abcdefghijklmnopqrstuv",
+            "x".repeat(MAX_AUTOMATION_CARRY_REDACTION_BYTES.saturating_sub(12))
+        );
+        let record =
+            AutomationCarryRecord::new(AutomationCarryKind::Goal, "session", near_cap).unwrap();
+        assert!(
+            !record.payload().contains("sk-abcdefghi"),
+            "{}",
+            record.payload()
+        );
+        assert!(!record.payload().contains("sk-"), "{}", record.payload());
+        assert!(
+            record.payload().contains("[REDACTED]"),
+            "{}",
+            record.payload()
+        );
+    }
+
+    #[test]
+    fn automation_carry_redacts_builtin_shapes_before_truncation() {
+        let prefix = "x".repeat(MAX_AUTOMATION_CARRY_REDACTION_BYTES.saturating_sub(10));
+        let payload = format!("{prefix}sk-abcdefghijklmnopqrstuv");
+        let record =
+            AutomationCarryRecord::new(AutomationCarryKind::Goal, "session", payload).unwrap();
+        assert!(!record.payload().contains("sk-"), "{}", record.payload());
+        assert!(
+            record.payload().contains("[REDACTED]"),
+            "{}",
+            record.payload()
+        );
+        assert!(
+            record.payload().len() <= MAX_AUTOMATION_CARRY_REDACTION_BYTES,
+            "{}",
+            record.payload().len()
+        );
+    }
+
+    #[test]
+    fn oversized_summary_and_child_brief_envelopes_fail_closed() {
+        let oversized = "x".repeat(MAX_PREVIOUS_SUMMARY_BYTES.saturating_add(1));
+        let previous =
+            format!("{COMPRESSED_CONTEXT_OPEN}\n{oversized}\n{COMPRESSED_CONTEXT_CLOSE}");
+        let messages = vec![Message::user(previous), Message::user("recent")];
+        assert!(previous_compaction_summary(&messages, 2).is_none());
+
+        let huge_brief = format!("{CHILD_BRIEF_OPEN}\n{oversized}\n{CHILD_BRIEF_CLOSE}");
+        assert!(extract_child_brief(&[Message::user(huge_brief)]).is_none());
+
+        let bounded = format_child_brief("worker", &"é".repeat(MAX_CHILD_BRIEF_SCAN_BYTES));
+        assert!(bounded.chars().count() <= MAX_CHILD_BRIEF_CHARS);
+    }
+
+    #[test]
+    fn summary_tool_identity_many_duplicate_ids_selects_latest_preceding_call() {
+        let call_count = 2_048_usize;
+        let mut messages = Vec::with_capacity(call_count.saturating_add(1));
+        for index in 0..call_count {
+            messages.push(Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "reused".to_owned(),
+                    name: format!("tool-{index}"),
+                    arguments: serde_json::json!({}),
+                }],
+            ));
+        }
+        messages.push(Message::tool_result("reused", "tool-last", "result"));
+        let emitted = vec![true; messages.len()];
+        let identity = SummaryToolIdentity::new(&messages, &emitted, None);
+        let result_position = messages.len().saturating_sub(1);
+        let entry = identity.matched_result("reused", result_position).unwrap();
+        assert_eq!(entry.number, call_count);
+        assert_eq!(entry.position, result_position.saturating_sub(1));
+
+        let same_position = vec![
+            Message::assistant(
+                "",
+                None,
+                vec![
+                    ToolCall {
+                        id: "duplicate".to_owned(),
+                        name: "alpha".to_owned(),
+                        arguments: serde_json::json!({}),
+                    },
+                    ToolCall {
+                        id: "duplicate".to_owned(),
+                        name: "beta".to_owned(),
+                        arguments: serde_json::json!({}),
+                    },
+                ],
+            ),
+            Message::tool_result("duplicate", "alpha", "result"),
+        ];
+        let identity = SummaryToolIdentity::new(&same_position, &[true, true], None);
+        assert!(identity.matched_result("duplicate", 1).is_none());
+    }
+
+    #[test]
+    fn archive_budget_uses_redacted_spill_length() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_dir = temp.path().join("archive");
+        let sentinel = "abcdef";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("ARCHIVE_EXPANSION_SECRET", sentinel).unwrap();
+        let content = sentinel.repeat(30);
+        let messages = vec![
+            Message::system("SYS"),
+            Message::tool_result("c1", "read", content),
+            Message::user("now"),
+        ];
+
+        let report = prune_old_tool_results_with_cap(
+            &messages,
+            1,
+            100,
+            Some(&archive_dir),
+            200,
+            Some(&secrets),
+        )
+        .unwrap();
+        assert_eq!(report.pruned_count, 1);
+        assert_eq!(report.archived_paths, Vec::<std::path::PathBuf>::new());
+        assert!(!archive_dir.exists());
     }
 }

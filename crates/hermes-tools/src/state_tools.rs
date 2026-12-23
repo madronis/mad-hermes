@@ -340,8 +340,15 @@ impl Tool for MemoryTool {
                 let key = raw_key.trim();
                 let raw_content = raw_required_string(&args, "content")?;
                 validate_memory_content(raw_content)?;
-                let content = raw_content.trim();
-                let tags = validated_memory_tags(args.get("tags"))?;
+                let redacted = Redactor::redact_text(raw_content, Some(ctx.secrets.as_ref()));
+                validate_memory_content(&redacted)?;
+                if redacted.trim().is_empty() {
+                    return Err(HermesError::Validation(
+                        "'content' must be a non-empty string".to_owned(),
+                    ));
+                }
+                let content = redacted.trim();
+                let tags = validated_memory_tags(args.get("tags"), Some(ctx.secrets.as_ref()))?;
                 let entry = ctx.store.upsert_memory_bounded(
                     scope,
                     key,
@@ -595,6 +602,15 @@ fn optional_search_query(args: &Value) -> HermesResult<Option<String>> {
     validated_search_query(args).map(|query| Some(query.to_owned()))
 }
 
+fn redact_search_hit_snippets(
+    hits: &mut [hermes_storage::SearchHit],
+    secrets: &hermes_core::SecretScope,
+) {
+    for hit in hits {
+        hit.snippet = Redactor::redact_text(&hit.snippet, Some(secrets));
+    }
+}
+
 fn session_not_found(session_id: &str) -> ToolResult {
     ToolResult {
         output: format!("session_id not found: {session_id}"),
@@ -644,9 +660,10 @@ impl Tool for SessionSearchTool {
                 return Ok(session_not_found(session_id));
             }
             if let Some(query) = query.as_deref() {
-                let hits =
+                let mut hits =
                     ctx.store
                         .search_session(&SessionId(session_id.to_owned()), query, limit)?;
+                redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref());
                 return json_output(json!({
                     "query": query,
                     "session_id": session_id,
@@ -673,7 +690,8 @@ impl Tool for SessionSearchTool {
             if scope.is_some() && !session_in_scope(ctx, scope.as_ref(), ctx.session_id.as_str()) {
                 return json_output(json!({"query": query, "hits": [], "count": 0}));
             }
-            let hits = ctx.store.search_session(&ctx.session_id, query, limit)?;
+            let mut hits = ctx.store.search_session(&ctx.session_id, query, limit)?;
+            redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref());
             return json_output(json!({"query": query, "hits": hits, "count": hits.len()}));
         }
         // Browse shape: recent sessions the caller may recall. The current
@@ -791,7 +809,8 @@ impl Tool for SkillsTool {
                 let result = ctx.skills.get(name)?;
                 match result {
                     Some((record, body)) => {
-                        let (body, truncated) = bounded_skill_body(&body);
+                        let redacted = Redactor::redact_text(&body, Some(ctx.secrets.as_ref()));
+                        let (body, truncated) = bounded_skill_body(&redacted);
                         json_output(json!({
                             "action": "get",
                             "found": true,
@@ -879,7 +898,8 @@ impl Tool for SkillViewTool {
         let name = required_string(&args, "name")?;
         match ctx.skills.get(name)? {
             Some((skill, body)) => {
-                let (content, truncated) = bounded_skill_body(&body);
+                let redacted = Redactor::redact_text(&body, Some(ctx.secrets.as_ref()));
+                let (content, truncated) = bounded_skill_body(&redacted);
                 json_output(json!({
                     "success": true,
                     "name": skill.name,
@@ -2043,7 +2063,10 @@ fn validate_multiline_text(
     Ok(())
 }
 
-fn validated_memory_tags(value: Option<&Value>) -> HermesResult<Vec<String>> {
+fn validated_memory_tags(
+    value: Option<&Value>,
+    secrets: Option<&hermes_core::SecretScope>,
+) -> HermesResult<Vec<String>> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(Vec::new());
     };
@@ -2061,7 +2084,9 @@ fn validated_memory_tags(value: Option<&Value>) -> HermesResult<Vec<String>> {
             HermesError::Validation("expected every array item to be a non-empty string".to_owned())
         })?;
         validate_inline_text("memory", "tag", raw, MAX_MEMORY_TAG_BYTES)?;
-        tags.push(raw.trim().to_owned());
+        let redacted = Redactor::redact_text(raw, secrets);
+        validate_inline_text("memory", "tag", &redacted, MAX_MEMORY_TAG_BYTES)?;
+        tags.push(redacted.trim().to_owned());
     }
     Ok(tags)
 }
@@ -2393,6 +2418,16 @@ mod state_tool_security_tests {
         }
     }
 
+    const SCOPED_VALUE: &str = concat!("~scoped-", "fixture-", "0123456789abcdef");
+
+    fn context_with_scoped_value(root: &Path) -> ToolContext {
+        let mut secrets = hermes_core::SecretScope::in_memory();
+        secrets.set("SCOPED_TEST_VALUE", SCOPED_VALUE).unwrap();
+        let mut ctx = test_context(root);
+        ctx.secrets = Arc::new(secrets);
+        ctx
+    }
+
     async fn delegated(tool: &DelegateTaskTool, args: Value, ctx: &ToolContext) -> Value {
         tool.execute(args, ctx).await.unwrap().metadata
     }
@@ -2429,6 +2464,163 @@ mod state_tool_security_tests {
         }
         let jobs = cron.execute(json!({"action": "list"}), &ctx).await.unwrap();
         assert_eq!(jobs.metadata["action"], "list");
+    }
+
+    #[tokio::test]
+    async fn memory_upsert_redacts_scoped_values_before_persistence() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context_with_scoped_value(directory.path());
+        let tool = MemoryTool::new();
+        let content = format!("before {SCOPED_VALUE} after");
+        let tag = format!("tag-{SCOPED_VALUE}");
+
+        tool.execute(
+            json!({
+                "action": "upsert",
+                "key": "scoped",
+                "content": content,
+                "tags": [tag, "plain-tag"]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let entries = ctx.store.list_memory(None).unwrap();
+        let entry = entries.iter().find(|entry| entry.key == "scoped").unwrap();
+        assert!(!entry.content.contains(SCOPED_VALUE));
+        assert!(entry.content.contains("[REDACTED]"));
+        assert_eq!(entry.content, "before [REDACTED] after");
+        assert!(entry.tags.iter().all(|tag| !tag.contains(SCOPED_VALUE)));
+        assert!(entry.tags.iter().any(|tag| tag.contains("[REDACTED]")));
+        assert_eq!(
+            entry.tags,
+            vec!["tag-[REDACTED]".to_owned(), "plain-tag".to_owned()]
+        );
+
+        let plain_content = "plain memory\nwith exact spacing";
+        tool.execute(
+            json!({
+                "action": "upsert",
+                "key": "plain",
+                "content": plain_content,
+                "tags": ["alpha", "beta"]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let entries = ctx.store.list_memory(None).unwrap();
+        let plain = entries.iter().find(|entry| entry.key == "plain").unwrap();
+        assert_eq!(plain.content, plain_content);
+        assert_eq!(plain.tags, vec!["alpha".to_owned(), "beta".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn skill_bodies_are_redacted_before_the_byte_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context_with_scoped_value(directory.path());
+        let prefix_len = MAX_SKILL_VIEW_BYTES - SCOPED_VALUE.len() / 2;
+        let body = format!(
+            "{}{}{}",
+            "x".repeat(prefix_len),
+            SCOPED_VALUE,
+            "y".repeat(SCOPED_VALUE.len() * 2)
+        );
+        ctx.skills
+            .create(
+                &SkillFrontmatter {
+                    name: "bounded-content".to_owned(),
+                    description: "Bounded content fixture".to_owned(),
+                    ..Default::default()
+                },
+                &body,
+            )
+            .unwrap();
+
+        let results = [
+            (
+                SkillsTool::new()
+                    .execute(json!({"action": "get", "name": "bounded-content"}), &ctx)
+                    .await
+                    .unwrap(),
+                "body",
+            ),
+            (
+                SkillViewTool::new()
+                    .execute(json!({"name": "bounded-content"}), &ctx)
+                    .await
+                    .unwrap(),
+                "content",
+            ),
+        ];
+        for (result, field) in results {
+            assert_eq!(
+                result.metadata.get("truncated").and_then(Value::as_bool),
+                Some(true)
+            );
+            let rendered = result.metadata.get(field).and_then(Value::as_str).unwrap();
+            assert!(rendered.contains("[REDACTED]"));
+            assert!(!result.output.contains(SCOPED_VALUE));
+            for end in 1..=SCOPED_VALUE.len() {
+                if let Some(prefix) = SCOPED_VALUE.get(..end) {
+                    assert!(
+                        !result.output.contains(prefix),
+                        "secret prefix ending at byte {end} was returned"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_search_redacts_snippets_before_serialization() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = context_with_scoped_value(directory.path());
+        ctx.session_id = SessionId("snippet-redaction".to_owned());
+        let now = OffsetDateTime::now_utc();
+        let session = hermes_core::SessionMetadata {
+            id: ctx.session_id.clone(),
+            title: "Search fixture".to_owned(),
+            platform: "cli".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+            cwd: directory.path().display().to_string(),
+            parent_session_id: None,
+            usage: hermes_core::TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        ctx.store.create_session(&session).unwrap();
+        ctx.store
+            .append_message(
+                &session.id,
+                &hermes_core::Message::user(format!("uniquemarker before {SCOPED_VALUE} after")),
+            )
+            .unwrap();
+
+        for args in [
+            json!({"query": "uniquemarker"}),
+            json!({"query": "uniquemarker", "session_id": ctx.session_id.as_str()}),
+        ] {
+            let result = SessionSearchTool::new().execute(args, &ctx).await.unwrap();
+            assert!(!result.output.contains(SCOPED_VALUE));
+            let hits = result
+                .metadata
+                .get("hits")
+                .and_then(Value::as_array)
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            let snippet = hits
+                .first()
+                .and_then(|hit| hit.get("snippet"))
+                .and_then(Value::as_str)
+                .unwrap();
+            assert!(!snippet.contains(SCOPED_VALUE));
+            assert!(snippet.contains("[REDACTED]"));
+            assert!(snippet.contains("uniquemarker"));
+        }
     }
 
     #[tokio::test]
