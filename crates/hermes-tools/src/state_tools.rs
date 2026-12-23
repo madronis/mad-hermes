@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SessionId, validate_subagent_schema_definition};
 use hermes_security::Redactor;
-use hermes_skills::SkillFrontmatter;
+use hermes_skills::{SkillFrontmatter, SkillViewDedup, SkillViewOutcome, serve_skill_file};
 use hermes_storage::{
     CronJobRecord, CronRunRecord, MemoryScope, SenderScope, SessionOrigin, StateStore,
 };
@@ -859,15 +859,41 @@ impl Tool for SkillsTool {
     }
 }
 
-/// Load a skill rulebook by name, capped at 128 KiB on UTF-8 boundaries.
-#[derive(Debug, Clone, Default)]
-pub struct SkillViewTool;
+/// Load a skill rulebook by name, or one linked file from its directory.
+///
+/// Repeated views within one session return the `view_dedup` unchanged stub;
+/// linked-file views are keyed by their resolved source inside the owning
+/// skill, so aliases share a revision and retargeted links are invalidated.
+/// Every instance records through the process-wide registry the agent
+/// engine's context compression invalidates.
+#[derive(Debug, Clone)]
+pub struct SkillViewTool {
+    dedup: Arc<SkillViewDedup>,
+}
 
 impl SkillViewTool {
-    /// Construct a whole-skill loading tool.
+    /// Construct a skill-viewing tool sharing the process-wide dedup
+    /// registry the engine's context compression invalidates.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            dedup: SkillViewDedup::shared(),
+        }
+    }
+
+    fn json_text_output(text: String) -> ToolResult {
+        let metadata = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+        ToolResult {
+            output: text,
+            is_error: false,
+            metadata,
+        }
+    }
+}
+
+impl Default for SkillViewTool {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -878,7 +904,7 @@ impl Tool for SkillViewTool {
     }
 
     fn description(&self) -> &str {
-        "Load the complete body and metadata of one skill by its declared name."
+        "Load the complete body and metadata of one skill by its declared name, or one linked file from its skill directory."
     }
 
     fn toolset(&self) -> &str {
@@ -889,7 +915,8 @@ impl Tool for SkillViewTool {
         json!({
             "type": "object",
             "properties": {
-                "name": {"type": "string", "minLength": 1}
+                "name": {"type": "string", "minLength": 1},
+                "file_path": {"type": "string", "minLength": 1}
             },
             "required": ["name"],
             "additionalProperties": false
@@ -898,24 +925,62 @@ impl Tool for SkillViewTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         let name = required_string(&args, "name")?;
-        match ctx.skills.get(name)? {
-            Some((skill, body)) => {
-                let redacted = Redactor::redact_text(&body, Some(ctx.secrets.as_ref()));
-                let (content, truncated) = bounded_skill_body(&redacted);
-                json_output(json!({
-                    "success": true,
-                    "name": skill.name,
-                    "skill": skill,
-                    "content": content,
-                    "truncated": truncated
-                }))
-            }
-            None => json_output(json!({
+        let file_path = optional_string(&args, "file_path")?;
+        let Some((skill, body)) = ctx.skills.get(name)? else {
+            return json_output(json!({
                 "success": false,
                 "name": name,
                 "error": "skill not found"
-            })),
+            }));
+        };
+        if let Some(file_path) = file_path {
+            let Some(skill_root) = skill.path.parent() else {
+                return Err(HermesError::Tool(format!(
+                    "skill '{}' has no containing directory",
+                    skill.name
+                )));
+            };
+            let outcome = serve_skill_file(skill_root, file_path, &skill.name, None)?;
+            let payload: Value = serde_json::from_str(&outcome.result).map_err(|error| {
+                HermesError::Tool(format!("skill file view payload is invalid: {error}"))
+            })?;
+            if payload.get("success") == Some(&Value::Bool(true))
+                && let Some(stub) = self.dedup.dedup_skill_view(
+                    Some(ctx.session_id.as_str()),
+                    &skill.name,
+                    Some(file_path),
+                    ctx.call_id.as_deref(),
+                    &payload,
+                    &outcome,
+                )
+            {
+                return Ok(Self::json_text_output(stub));
+            }
+            return Ok(Self::json_text_output(outcome.result));
         }
+        let redacted = Redactor::redact_text(&body, Some(ctx.secrets.as_ref()));
+        let (content, truncated) = bounded_skill_body(&redacted);
+        let skill_name = skill.name.clone();
+        let payload = json!({
+            "success": true,
+            "name": skill_name.clone(),
+            "skill": skill,
+            "content": content,
+            "truncated": truncated
+        });
+        let result = json_output(payload.clone())?;
+        let outcome = SkillViewOutcome::document(result.output.clone());
+        if let Some(stub) = self.dedup.dedup_skill_view(
+            Some(ctx.session_id.as_str()),
+            &skill_name,
+            None,
+            ctx.call_id.as_deref(),
+            &payload,
+            &outcome,
+        ) {
+            return Ok(Self::json_text_output(stub));
+        }
+        Ok(result)
     }
 }
 
@@ -3223,6 +3288,118 @@ mod state_tool_security_tests {
         );
         assert_eq!(results[2]["index"], 2);
         assert_eq!(results[2]["ok"], true);
+    }
+
+    /// The `skill_view` tool exercises the real `view_dedup` registry: repeat
+    /// linked views dedup, another skill's same relative path does not, whole
+    /// skill documents dedup independently, and retargeted links invalidate
+    /// the earlier full view.
+    #[tokio::test]
+    async fn skill_view_dedups_repeats_and_scopes_linked_files_to_each_skill() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = test_context(directory.path());
+        for (name, body) in [("dedup-one", "Rule one."), ("dedup-two", "Rule two.")] {
+            ctx.skills
+                .create(
+                    &hermes_skills::SkillFrontmatter {
+                        name: name.to_owned(),
+                        description: format!("{name} fixture"),
+                        ..Default::default()
+                    },
+                    body,
+                )
+                .unwrap();
+        }
+        let first = ctx.skills.find("dedup-one").unwrap().unwrap();
+        let second = ctx.skills.find("dedup-two").unwrap().unwrap();
+        for record in [&first, &second] {
+            let root = record.path.parent().unwrap();
+            std::fs::create_dir_all(root.join("references")).unwrap();
+            std::fs::write(root.join("references").join("guide.md"), "shared guide\n").unwrap();
+        }
+        let decode = |result: HermesResult<ToolResult>| -> Value {
+            serde_json::from_str(&result.unwrap().output).unwrap()
+        };
+        let tool = SkillViewTool::new();
+
+        let first_view = decode(
+            tool.execute(
+                json!({"name": "dedup-one", "file_path": "references/guide.md"}),
+                &ctx,
+            )
+            .await,
+        );
+        assert_eq!(first_view["content"], "shared guide\n");
+        assert_eq!(first_view.get("dedup"), None);
+        let repeat = decode(
+            tool.execute(
+                json!({"name": "dedup-one", "file_path": "references/guide.md"}),
+                &ctx,
+            )
+            .await,
+        );
+        assert_eq!(repeat["dedup"], true);
+        assert_eq!(repeat["content_returned"], false);
+        assert_eq!(repeat.get("content"), None);
+
+        // The same relative path in another skill is a different resolved
+        // source, so it is served in full.
+        let sibling = decode(
+            tool.execute(
+                json!({"name": "dedup-two", "file_path": "references/guide.md"}),
+                &ctx,
+            )
+            .await,
+        );
+        assert_eq!(sibling["content"], "shared guide\n");
+        assert_eq!(sibling.get("dedup"), None);
+
+        let document = decode(tool.execute(json!({"name": "dedup-one"}), &ctx).await);
+        assert_eq!(document["content"], "Rule one.");
+        let document_repeat = decode(tool.execute(json!({"name": "dedup-one"}), &ctx).await);
+        assert_eq!(document_repeat["dedup"], true);
+        assert_eq!(document_repeat["content_returned"], false);
+
+        #[cfg(unix)]
+        {
+            let root = first.path.parent().unwrap();
+            std::fs::write(root.join("references").join("one.md"), "first target\n").unwrap();
+            std::fs::write(root.join("references").join("two.md"), "second target\n").unwrap();
+            let link = root.join("references").join("current.md");
+            std::os::unix::fs::symlink("one.md", &link).unwrap();
+            let viewed = decode(
+                tool.execute(
+                    json!({"name": "dedup-one", "file_path": "references/current.md"}),
+                    &ctx,
+                )
+                .await,
+            );
+            assert_eq!(viewed["content"], "first target\n");
+
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("two.md", &link).unwrap();
+            let retargeted = decode(
+                tool.execute(
+                    json!({"name": "dedup-one", "file_path": "references/current.md"}),
+                    &ctx,
+                )
+                .await,
+            );
+            assert_eq!(retargeted["content"], "second target\n");
+            assert_eq!(retargeted.get("dedup"), None);
+
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("one.md", &link).unwrap();
+            let back = decode(
+                tool.execute(
+                    json!({"name": "dedup-one", "file_path": "references/current.md"}),
+                    &ctx,
+                )
+                .await,
+            );
+            assert_eq!(back["content"], "first target\n");
+            assert_eq!(back.get("dedup"), None);
+        }
     }
 }
 

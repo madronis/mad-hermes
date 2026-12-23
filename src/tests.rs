@@ -2107,6 +2107,721 @@ mod cli_tests {
         );
     }
 
+    /// Naming an excluded registry with `--source` refuses the filter with a
+    /// notice: exit 0, an empty result with `--json` (the notice goes to
+    /// stderr), never a usage error.
+    #[tokio::test]
+    async fn skills_hub_search_naming_an_excluded_registry_refuses_the_filter() {
+        let home = tempdir().unwrap();
+        for (source, label) in [
+            ("skills-sh", "skills.sh"),
+            ("skills.sh", "skills.sh"),
+            ("skillssh", "skills.sh"),
+            ("clawhub", "ClawHub"),
+        ] {
+            let human = invoke_human(
+                &home,
+                &["skills", "hub", "search", "notes", "--source", source],
+            )
+            .await;
+            assert!(
+                human.contains(&format!("no longer sources skills from {label}"))
+                    && human.contains("Existing installed copies are left unchanged."),
+                "{source}: {human}"
+            );
+
+            let parsed = decoded(
+                &invoke(
+                    &home,
+                    &["skills", "hub", "search", "notes", "--source", source],
+                )
+                .await,
+            );
+            assert_eq!(parsed["count"], 0, "{source}");
+            assert_eq!(
+                parsed["entries"].as_array().map(Vec::len),
+                Some(0),
+                "{source}"
+            );
+        }
+    }
+
+    /// The source spelling `skills-sh` (and its aliases) still parse, so a
+    /// script gets the notice answer rather than a usage error.
+    #[test]
+    fn skills_hub_source_arguments_parse_across_spellings() {
+        for spelling in ["skills-sh", "skills.sh", "skillssh"] {
+            let cli = Cli::try_parse_from([
+                "hermes", "skills", "hub", "search", "notes", "--source", spelling,
+            ])
+            .unwrap();
+            let Some(Command::Skills(SkillsCommand::Hub(SkillsHubCommand::Search {
+                source: Some(source),
+                ..
+            }))) = cli.command
+            else {
+                panic!("search command with --source {spelling} must parse");
+            };
+            assert_eq!(source.policy_id(), "skills-sh");
+        }
+    }
+
+    /// A pinned install uses the identifier as recorded against a supported
+    /// source's own index, without running a short-name search. An excluded
+    /// pinned source is refused before any index is contacted.
+    #[tokio::test]
+    async fn skills_hub_install_pinned_sources_are_fetched_or_refused() {
+        let home = tempdir().unwrap();
+        for (source, named) in [("official", "official"), ("github", "git_hub")] {
+            let error = invoke_result(
+                &home,
+                &["skills", "hub", "install", "skillopt", "--source", source],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::NotFound(message)
+                        if message == &format!("skills hub source '{named}' is not configured")
+                ),
+                "{source}: {error}"
+            );
+        }
+
+        for (source, label) in [
+            ("clawhub", "ClawHub"),
+            ("skills-sh", "skills.sh"),
+            ("skills.sh", "skills.sh"),
+            ("skillssh", "skills.sh"),
+        ] {
+            let error = invoke_result(
+                &home,
+                &["skills", "hub", "install", "skillopt", "--source", source],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::NotFound(message)
+                        if message.contains(&format!("no longer sources skills from {label}"))
+                            && message.contains("Existing installed copies are left unchanged.")
+                ),
+                "{source}: {error}"
+            );
+        }
+    }
+
+    /// Every explicit spelling of an excluded registry is refused before a
+    /// registry is contacted, even when `--source` and `--index-url` would
+    /// otherwise configure it.
+    #[tokio::test]
+    async fn skills_hub_install_excluded_identifiers_are_refused() {
+        let home = tempdir().unwrap();
+        for (args, label) in [
+            (vec!["clawhub/acme-notes"], "ClawHub"),
+            (vec!["clawhub/@acme/acme-notes"], "ClawHub"),
+            (vec!["@acme/acme-notes"], "ClawHub"),
+            (vec!["https://clawhub.ai/acme-notes/SKILL.md"], "ClawHub"),
+            (vec!["skills-sh/acme/skills/acme-notes"], "skills.sh"),
+            (vec!["skills.sh/acme/skills/acme-notes"], "skills.sh"),
+            (vec!["https://skills.sh/acme-notes/SKILL.md"], "skills.sh"),
+        ] {
+            let mut argv = vec!["skills", "hub", "install"];
+            argv.extend(args);
+            let error = invoke_result(&home, &argv).await.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::NotFound(message)
+                        if message.contains(&format!("no longer sources skills from {label}"))
+                            && message.contains("Existing installed copies are left unchanged.")
+                ),
+                "{argv:?}: {error}"
+            );
+        }
+
+        let configured = invoke_result(
+            &home,
+            &[
+                "skills",
+                "hub",
+                "install",
+                "clawhub/acme-notes",
+                "--source",
+                "clawhub",
+                "--index-url",
+                "http://192.0.2.10/index.json",
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &configured,
+                hermes_core::HermesError::NotFound(message)
+                    if message.contains("no longer sources skills from ClawHub")
+            ),
+            "{configured}"
+        );
+
+        let pinned_elsewhere = invoke_result(
+            &home,
+            &[
+                "skills",
+                "hub",
+                "install",
+                "clawhub/acme-notes",
+                "--source",
+                "official",
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &pinned_elsewhere,
+                hermes_core::HermesError::NotFound(message)
+                    if message.contains("no longer sources skills from ClawHub")
+            ),
+            "{pinned_elsewhere}"
+        );
+    }
+
+    /// Plain `owner/repo/skill` identifiers, including `github/...` and
+    /// `lobehub/<repo>/<skill>`, resolve through the GitHub source instead of
+    /// searching the other registries.
+    #[tokio::test]
+    async fn skills_hub_install_plain_github_shorthand_uses_the_github_source() {
+        let home = tempdir().unwrap();
+        for identifier in [
+            "acme/skills/acme-notes",
+            "github/acme-kit/acme-notes",
+            "lobehub/acme-kit/acme-notes",
+        ] {
+            let error = invoke_result(&home, &["skills", "hub", "install", identifier])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::NotFound(message)
+                        if message == "skills hub source 'git_hub' is not configured"
+                ),
+                "{identifier}: {error}"
+            );
+        }
+    }
+
+    /// A short name nothing lists is simply not found, and a stray slash does
+    /// not turn it into an identifier.
+    #[tokio::test]
+    async fn skills_hub_install_short_name_nothing_lists_is_not_found() {
+        let home = tempdir().unwrap();
+        for written in ["acme-notes", "acme-notes/", "/acme-notes"] {
+            let error = invoke_result(&home, &["skills", "hub", "install", written])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::NotFound(message)
+                        if message == "skill 'acme-notes' not found in Skills Hub"
+                ),
+                "{written}: {error}"
+            );
+        }
+    }
+
+    /// Serve one GitHub-source index over loopback HTTP. The index body is
+    /// built from the bound base URL (`index_body_for_base`), and an
+    /// optional `SKILL.md` download route is attached for installs.
+    async fn serve_github_index(
+        index_body_for_base: impl FnOnce(&str) -> String + Send + 'static,
+        skill_body: Option<&'static str>,
+    ) -> String {
+        use axum::Router;
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let index_body = index_body_for_base(&base);
+        let skill_body = skill_body.map(str::to_owned);
+        let mut app = Router::new().route(
+            "/index.json",
+            get(move || async move { index_body.clone() }),
+        );
+        if let Some(skill_body) = skill_body {
+            app = app.route("/SKILL.md", get(move || async move { skill_body.clone() }));
+        }
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    /// A full canonical `owner/repo/skill` identifier never collapses to its
+    /// final slug: `owner-a/repo-a/foo` must not resolve to a row published
+    /// as `owner-b/repo-b/foo`, while the recorded identifier and a bare
+    /// slug still resolve. Supply-chain substitution between owners is the
+    /// threat model.
+    #[tokio::test]
+    async fn skills_hub_install_full_identifier_never_matches_another_owners_row() {
+        let home = tempdir().unwrap();
+        let index_body = serde_json::json!({
+            "skills": [{
+                "name": "foo",
+                "version": "1.0.0",
+                "description": "canonical fixture",
+                "source": "git_hub",
+                "identifier": "owner-b/repo-b/foo",
+                "download_url": "https://example.invalid/foo.md",
+                "sha256": "a".repeat(64),
+            }, {
+                "name": "bar",
+                "version": "1.0.0",
+                "description": "url-provenance fixture",
+                "source": "git_hub",
+                "download_url": "https://raw.githubusercontent.com/owner-c/repo-c/main/skills/bar/SKILL.md",
+                "sha256": "a".repeat(64),
+            }]
+        })
+        .to_string();
+        let base = serve_github_index(|_| index_body, None).await;
+        let client = hermes_ecosystem::SkillsHubClient::new()
+            .with_allow_private(true)
+            .with_source_url(
+                hermes_ecosystem::SkillHubSource::GitHub,
+                format!("{base}/index.json"),
+            );
+        let lock_path = home.path().join("skills.lock.json");
+
+        for identifier in [
+            "owner-a/repo-a/foo",
+            "owner-a/repo-a/bar",
+            "owner-b/repo-b/bar",
+        ] {
+            let error = crate::commands_extra::resolve_hub_install_entry(
+                &client,
+                identifier,
+                Some(hermes_ecosystem::SkillHubSource::GitHub),
+                &lock_path,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    hermes_core::HermesError::NotFound(message)
+                        if message.contains(&format!(
+                            "skill '{identifier}' not found in Skills Hub source 'github'"
+                        ))
+                ),
+                "{identifier}: {error}"
+            );
+        }
+
+        // The recorded full canonical identifier resolves its own row.
+        let entry = crate::commands_extra::resolve_hub_install_entry(
+            &client,
+            "owner-b/repo-b/foo",
+            Some(hermes_ecosystem::SkillHubSource::GitHub),
+            &lock_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry.name, "foo");
+
+        // A download-URL-pinned `owner/repo/skill` provenance matches its
+        // own row, and a bare slug still matches by slug.
+        let entry = crate::commands_extra::resolve_hub_install_entry(
+            &client,
+            "owner-c/repo-c/bar",
+            Some(hermes_ecosystem::SkillHubSource::GitHub),
+            &lock_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry.name, "bar");
+        let entry = crate::commands_extra::resolve_hub_install_entry(
+            &client,
+            "foo",
+            Some(hermes_ecosystem::SkillHubSource::GitHub),
+            &lock_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry.name, "foo");
+
+        // The unpinned full identifier takes the GitHub source the same way.
+        let entry = crate::commands_extra::resolve_hub_install_entry(
+            &client,
+            "owner-c/repo-c/bar",
+            None,
+            &lock_path,
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry.name, "bar");
+    }
+
+    /// `hermes skills hub search` runs through the hub search policy layer:
+    /// rows a cached aggregate index still carries for excluded registries
+    /// never surface, and duplicate identifiers dedupe to the first copy in
+    /// the source-ordered merge.
+    #[tokio::test]
+    async fn skills_hub_search_merges_through_the_hub_search_policy() {
+        let row = |name: &str, version: &str, description: &str, source: &str| {
+            serde_json::json!({
+                "name": name,
+                "version": version,
+                "description": description,
+                "source": source,
+                "download_url": format!("https://example.invalid/{name}.md"),
+                "sha256": "a".repeat(64),
+            })
+        };
+        let index_body = serde_json::json!({
+            "skills": [
+                row("notes-dup", "1.0.0", "notes duplicate first", "git_hub"),
+                row("notes-dup", "2.0.0", "notes duplicate second", "git_hub"),
+                row("notes-clawhub", "1.0.0", "cached clawhub notes row", "claw_hub"),
+                row("notes-one", "1.0.0", "notes single", "git_hub"),
+                row("unrelated", "1.0.0", "nothing alike", "git_hub"),
+            ]
+        })
+        .to_string();
+        let base = serve_github_index(|_| index_body, None).await;
+        let client = hermes_ecosystem::SkillsHubClient::new()
+            .with_allow_private(true)
+            .with_source_url(
+                hermes_ecosystem::SkillHubSource::GitHub,
+                format!("{base}/index.json"),
+            );
+
+        let entries = crate::commands_extra::hub_search_entries(&client, "notes", None)
+            .await
+            .unwrap();
+        let names = entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>();
+        // The excluded clawhub row matched the query but never surfaces:
+        // the fan-out's exclusion filter dropped it from the merge.
+        assert_eq!(names, vec!["notes-dup", "notes-one"]);
+        assert_eq!(entries[0].version, "1.0.0");
+        let missing = crate::commands_extra::hub_search_entries(&client, "missing-skill", None)
+            .await
+            .unwrap();
+        assert!(missing.is_empty());
+    }
+
+    /// Two GitHub rows publishing the same slug under different owners are
+    /// distinct skills: the search identity is the row's full canonical
+    /// identifier (declared, or derived from its download-URL provenance),
+    /// so `owner-a/repo-a/dup-skill` and `owner-b/repo-b/dup-skill` both
+    /// survive the merge instead of collapsing into one
+    /// `github/dup-skill` row, while an exact duplicate canonical identifier
+    /// still keeps its first copy.
+    #[tokio::test]
+    async fn skills_hub_search_keeps_same_slug_rows_from_different_owners() {
+        let sha = "a".repeat(64);
+        let index_body = serde_json::json!({
+            "skills": [
+                {
+                    "name": "dup-skill",
+                    "version": "1.0.0",
+                    "description": "owner-a first copy",
+                    "source": "git_hub",
+                    "identifier": "owner-a/repo-a/dup-skill",
+                    "download_url": "https://example.invalid/dup-one.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "dup-skill",
+                    "version": "2.0.0",
+                    "description": "owner-b provenance copy",
+                    "source": "git_hub",
+                    "download_url": "https://raw.githubusercontent.com/owner-b/repo-b/main/skills/dup-skill/SKILL.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "dup-skill",
+                    "version": "3.0.0",
+                    "description": "owner-a exact duplicate later copy",
+                    "source": "git_hub",
+                    "identifier": "owner-a/repo-a/dup-skill",
+                    "download_url": "https://example.invalid/dup-three.md",
+                    "sha256": sha,
+                },
+            ]
+        })
+        .to_string();
+        let base = serve_github_index(|_| index_body, None).await;
+        let client = hermes_ecosystem::SkillsHubClient::new()
+            .with_allow_private(true)
+            .with_source_url(
+                hermes_ecosystem::SkillHubSource::GitHub,
+                format!("{base}/index.json"),
+            );
+
+        let entries = crate::commands_extra::hub_search_entries(&client, "dup-skill", None)
+            .await
+            .unwrap();
+        // Both owners' same-slug rows survive the dedupe, and the exact
+        // duplicate canonical identifier kept the first copy (1.0.0, not the
+        // later 3.0.0 row).
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].version, "1.0.0");
+        assert_eq!(
+            entries[0].canonical_identifier().as_deref(),
+            Some("owner-a/repo-a/dup-skill")
+        );
+        assert_eq!(entries[1].version, "2.0.0");
+        assert_eq!(
+            entries[1].canonical_identifier().as_deref(),
+            Some("owner-b/repo-b/dup-skill")
+        );
+    }
+
+    /// An aggregate index's cached `clawhub` row keeps its declared source -
+    /// it is never normalized into the fetching GitHub source - so neither a
+    /// pinned install nor a short-name resolution can launder it through the
+    /// aggregate index: the pinned fetch skips it and the short name is
+    /// refused with the exclusion notice.
+    #[tokio::test]
+    async fn skills_hub_install_rejects_cached_excluded_rows_in_an_aggregate_index() {
+        let home = tempdir().unwrap();
+        let index_body = serde_json::json!({
+            "skills": [{
+                "name": "cached-clawhub-skill",
+                "version": "1.0.0",
+                "description": "cached clawhub row",
+                "source": "claw_hub",
+                "download_url": "https://example.invalid/SKILL.md",
+                "sha256": "a".repeat(64),
+            }]
+        })
+        .to_string();
+        let base = serve_github_index(|_| index_body, None).await;
+        let client = hermes_ecosystem::SkillsHubClient::new()
+            .with_allow_private(true)
+            .with_source_url(
+                hermes_ecosystem::SkillHubSource::GitHub,
+                format!("{base}/index.json"),
+            );
+        let lock_path = home.path().join("skills.lock.json");
+
+        // A pinned install of the row's slug never resolves it.
+        let error = crate::commands_extra::resolve_hub_install_entry(
+            &client,
+            "cached-clawhub-skill",
+            Some(hermes_ecosystem::SkillHubSource::GitHub),
+            &lock_path,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                hermes_core::HermesError::NotFound(message)
+                    if message
+                        == "skill 'cached-clawhub-skill' not found in Skills Hub source 'github'"
+            ),
+            "{error}"
+        );
+
+        // The only registry listing the short name is excluded: the
+        // resolution refuses it with the notice instead of installing the
+        // laundered row.
+        let error = crate::commands_extra::resolve_hub_install_entry(
+            &client,
+            "cached-clawhub-skill",
+            None,
+            &lock_path,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                hermes_core::HermesError::NotFound(message)
+                    if message.contains("no longer sources skills from ClawHub")
+                        && message.contains("Existing installed copies are left unchanged.")
+            ),
+            "{error}"
+        );
+    }
+
+    /// A locked reinstall resolves through the lock entry's recorded
+    /// identifier as recorded against its pinned source, never a fresh
+    /// short-name search, and an update targeting an excluded registry is
+    /// refused before any index is contacted.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn skills_hub_install_locked_reinstall_uses_the_lock_identifier() {
+        let home = tempdir().unwrap();
+        let lock_path = home.path().join("skills.lock.json");
+        let lock_entry = |name: &str, source: &str, lock_identifier: &str| {
+            serde_json::json!({
+                "name": name,
+                "version": "1.0.0",
+                "source": source,
+                "lock_identifier": lock_identifier,
+                "download_url": format!("https://example.invalid/{name}.md"),
+                "sha256": "a".repeat(64),
+                "installed_at": "2026-01-01T00:00:00Z",
+                "installed_path": format!("hub/{name}"),
+            })
+        };
+        let write_lock = |entries: serde_json::Value| {
+            std::fs::write(
+                &lock_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 1,
+                    "skills": entries,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        write_lock(serde_json::json!({
+            "acme-notes": lock_entry("acme-notes", "claw_hub", "clawhub/acme-notes"),
+        }));
+        let error = invoke_result(
+            &home,
+            &["skills", "hub", "install", "acme-notes", "--force"],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                hermes_core::HermesError::NotFound(message)
+                    if message.contains("no longer sources skills from ClawHub")
+                        && message.contains("Existing installed copies are left unchanged.")
+            ),
+            "{error}"
+        );
+
+        // A github-locked skill resolves through its recorded identifier
+        // against the pinned github source: the unconfigured github index
+        // is asked directly instead of a short-name search.
+        write_lock(serde_json::json!({
+            "gadget": lock_entry("gadget", "git_hub", "github/gadget"),
+        }));
+        let error = invoke_result(&home, &["skills", "hub", "install", "gadget", "--force"])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                hermes_core::HermesError::NotFound(message)
+                    if message == "skills hub source 'git_hub' is not configured"
+            ),
+            "{error}"
+        );
+
+        // A lock identifier naming an excluded registry is refused even
+        // when the recorded source itself is still searched.
+        write_lock(serde_json::json!({
+            "laundered": lock_entry("laundered", "git_hub", "skills-sh/laundered"),
+        }));
+        let error = invoke_result(&home, &["skills", "hub", "install", "laundered", "--force"])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                hermes_core::HermesError::NotFound(message)
+                    if message.contains("no longer sources skills from skills.sh")
+            ),
+            "{error}"
+        );
+
+        // A short name nothing locked and nothing lists stays not found.
+        std::fs::remove_file(&lock_path).unwrap();
+        let error = invoke_result(&home, &["skills", "hub", "install", "unlocked", "--force"])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                hermes_core::HermesError::NotFound(message)
+                    if message == "skill 'unlocked' not found in Skills Hub"
+            ),
+            "{error}"
+        );
+
+        // A lockfile written before the field existed still resolves by its
+        // slug, and a recorded lock identifier resolves through the pinned
+        // source's own index: a source-qualified one by slug, a full
+        // canonical one canonically.
+        let index_body = serde_json::json!({
+            "skills": [{
+                "name": "gadget",
+                "version": "2.0.0",
+                "description": "locked fixture",
+                "source": "git_hub",
+                "download_url": "https://example.invalid/gadget.md",
+                "sha256": "a".repeat(64),
+            }, {
+                "name": "widget",
+                "version": "1.0.0",
+                "description": "canonical locked fixture",
+                "source": "git_hub",
+                "identifier": "owner-b/repo-b/widget",
+                "download_url": "https://example.invalid/widget.md",
+                "sha256": "a".repeat(64),
+            }]
+        })
+        .to_string();
+        let base = serve_github_index(|_| index_body, None).await;
+        let client = hermes_ecosystem::SkillsHubClient::new()
+            .with_allow_private(true)
+            .with_source_url(
+                hermes_ecosystem::SkillHubSource::GitHub,
+                format!("{base}/index.json"),
+            );
+
+        write_lock(serde_json::json!({
+            "gadget": lock_entry("gadget", "git_hub", "github/gadget"),
+            "widget": lock_entry("widget", "git_hub", "owner-b/repo-b/widget"),
+        }));
+        let entry =
+            crate::commands_extra::resolve_hub_install_entry(&client, "gadget", None, &lock_path)
+                .await
+                .unwrap();
+        assert_eq!(entry.name, "gadget");
+        assert_eq!(entry.version, "2.0.0");
+        let entry =
+            crate::commands_extra::resolve_hub_install_entry(&client, "widget", None, &lock_path)
+                .await
+                .unwrap();
+        assert_eq!(entry.name, "widget");
+
+        let legacy_entries = serde_json::json!({
+            "gadget": {
+                "name": "gadget",
+                "version": "1.0.0",
+                "source": "git_hub",
+                "download_url": "https://example.invalid/gadget.md",
+                "sha256": "a".repeat(64),
+                "installed_at": "2026-01-01T00:00:00Z",
+                "installed_path": "hub/gadget",
+            }
+        });
+        write_lock(legacy_entries);
+        let entry =
+            crate::commands_extra::resolve_hub_install_entry(&client, "gadget", None, &lock_path)
+                .await
+                .unwrap();
+        assert_eq!(entry.name, "gadget");
+    }
+
     #[tokio::test]
     async fn update_check_evaluates_local_manifest_and_blocks_downgrade_and_ssrf() {
         let home = tempdir().unwrap();

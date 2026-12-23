@@ -40,8 +40,8 @@ use hermes_security::{
     unavailable_message, verify_post_approval_effect,
 };
 use hermes_skills::{
-    LearningCurator, LearningNudgeConfig, SkillManager, build_user_message_injection,
-    parse_slash_skill,
+    LearningCurator, LearningNudgeConfig, SkillManager, SkillViewDedup,
+    build_user_message_injection, parse_slash_skill,
 };
 use hermes_storage::{
     DEFAULT_COMPRESSION_LOCK_TTL_SECS, REFUSED_ASK_DISPLAY_KIND, StateStore, SteerEvidence,
@@ -1768,6 +1768,11 @@ impl AIAgent {
                 "session transcript changed during compaction".to_owned(),
             ));
         }
+        // The compaction replaced prior tool results (skill views included):
+        // drop the session's recorded dedup views so the next `skill_view`
+        // serves full content again instead of a stub referencing a pruned
+        // turn.
+        SkillViewDedup::shared().reset(Some(session_id.as_str()));
         self.emit_for_session(
             session_id,
             AgentEvent::ContextCompressed {
@@ -4775,6 +4780,11 @@ impl AIAgent {
             *messages = self.store.load_messages(session_id)?;
             return Ok(());
         }
+        // The committed compression or pruning pass replaced prior tool
+        // results (skill views included): drop the session's recorded dedup
+        // views so the next `skill_view` serves full content again instead
+        // of a stub referencing a pruned turn.
+        SkillViewDedup::shared().reset(Some(session_id.as_str()));
         *messages = outcome.messages;
         if did_compress {
             *compressed = true;
@@ -14621,6 +14631,147 @@ mod tests {
             conflict
                 .to_string()
                 .contains("session transcript changed during compaction")
+        );
+    }
+
+    /// Compaction that replaces prior `skill_view` tool outputs invalidates
+    /// the session's recorded dedup entries: the model receives full skill
+    /// content again, never a stub referencing a pruned turn.
+    #[tokio::test]
+    async fn compaction_invalidates_prior_skill_view_dedup_entries() {
+        async fn run_skill_view(
+            agent: &AIAgent,
+            session_id: &SessionId,
+            call_id: &str,
+        ) -> serde_json::Value {
+            let mut attempted = false;
+            let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
+            let mut checkpoint = None;
+            let mut checkpoint_state = super::TurnCheckpointState {
+                turn: 1,
+                attempted: &mut attempted,
+                checkpoint: &mut checkpoint,
+                landed_writes: &mut landed_writes,
+            };
+            let result = agent
+                .run_registered_tool(
+                    session_id,
+                    &ToolCall {
+                        id: call_id.to_owned(),
+                        name: "skill_view".to_owned(),
+                        arguments: serde_json::json!({"name": "dedup-compaction"}),
+                    },
+                    0,
+                    2,
+                    &watch::channel(false).1,
+                    None,
+                    &mut checkpoint_state,
+                )
+                .await
+                .unwrap();
+            serde_json::from_str(&result.output).unwrap()
+        }
+
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        config.compression.enabled = false;
+        config.compression.keep_recent_turns = 1;
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(hermes_tools::SkillViewTool::new()));
+        let (agent, _directory) = agent_with_tools(config, registry, Vec::new());
+        agent
+            .skills
+            .create(
+                &hermes_skills::SkillFrontmatter {
+                    name: "dedup-compaction".to_owned(),
+                    description: "Fixture skill for compaction dedup tests.".to_owned(),
+                    ..hermes_skills::SkillFrontmatter::default()
+                },
+                "Run the fixture procedure fully.",
+            )
+            .unwrap();
+
+        let session = agent.new_session("skill-view-compaction", "cli").unwrap();
+        let first = run_skill_view(&agent, &session.id, "call-1").await;
+        assert!(
+            first["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("Run the fixture procedure fully.")),
+            "{first}"
+        );
+        let repeat = run_skill_view(&agent, &session.id, "call-2").await;
+        assert_eq!(repeat["dedup"], serde_json::Value::Bool(true), "{repeat}");
+
+        // Grow the transcript so a real compaction replaces the prior
+        // skill_view outputs, then verify the next view serves full content
+        // again instead of a stub referencing a pruned turn.
+        agent
+            .store
+            .append_message(
+                &session.id,
+                &Message::user(
+                    "Requested a compaction after reviewing the recorded session history, \
+                     confirmed the appended turns alternate roles as the store expects, and \
+                     kept the payload long enough that a genuine compaction strictly reduces \
+                     the estimated size of the transcript. Compared the compacted transcript \
+                     with the original, kept the event ordering intact for the subscriber, \
+                     and left the open questions beside the fixture so the reviewer can \
+                     compare both states directly.",
+                ),
+            )
+            .unwrap();
+        for turn in 1..=3 {
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::assistant(
+                        format!(
+                            "Recorded the {turn} assistant pass over the session history, \
+                             confirmed the appended turns alternate roles as the store \
+                             expects, and kept the payload long enough that a genuine \
+                             compaction strictly reduces the estimated size of the \
+                             transcript. Compared the rendered summary with the range it \
+                             replaces, verified the system prompt is copied byte for byte, \
+                             and left the remaining review notes beside the reproduction \
+                             command so the next pass can continue from the same state \
+                             without rerunning the earlier assertions."
+                        ),
+                        None,
+                        Vec::new(),
+                    ),
+                )
+                .unwrap();
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::user(format!(
+                        "Requested the {turn} compaction check after reviewing the appended \
+                         history, confirmed the retained boundary keeps the most recent \
+                         request verbatim ahead of the summary, and asked for the older \
+                         turns to be summarized once the estimated size clearly drops. \
+                         Compared the compacted transcript with the original, kept the \
+                         event ordering intact for the subscriber, and left the open \
+                         questions beside the fixture so the reviewer can compare both \
+                         states directly."
+                    )),
+                )
+                .unwrap();
+        }
+        let outcome = agent
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(outcome.compressed);
+
+        let after = run_skill_view(&agent, &session.id, "call-3").await;
+        assert!(after.get("dedup").is_none(), "{after}");
+        assert!(
+            after["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("Run the fixture procedure fully.")),
+            "{after}"
         );
     }
 

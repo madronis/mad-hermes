@@ -554,6 +554,9 @@ pub(crate) enum SkillsCommand {
         name: String,
     },
     /// Search, audit, and install skills from the remote Skills Hub.
+    ///
+    /// Hermes no longer sources skills from skills.sh or ClawHub. Install
+    /// supported skills by plain GitHub `owner/repo/skill` identifiers.
     #[command(subcommand)]
     Hub(SkillsHubCommand),
 }
@@ -561,7 +564,7 @@ pub(crate) enum SkillsCommand {
 /// Remote Skills Hub commands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum SkillsHubCommand {
-    /// Search remote Skills Hub indices.
+    /// Search remote Skills Hub indices (skills.sh and ClawHub are refused).
     Search {
         /// Case-insensitive search query.
         query: String,
@@ -578,10 +581,13 @@ pub(crate) enum SkillsHubCommand {
         path: PathBuf,
     },
     /// Download, verify, audit, and atomically install a skill from the Skills Hub.
+    ///
+    /// Plain GitHub `owner/repo/skill` identifiers use the GitHub source;
+    /// skills.sh and ClawHub identifiers are refused.
     Install {
-        /// Exact skill slug to install.
+        /// Exact skill slug or supported source identifier to install.
         name: String,
-        /// Restrict lookup to one upstream Skills Hub source.
+        /// Restrict lookup to one supported upstream Skills Hub source.
         #[arg(long, value_enum)]
         source: Option<SkillHubSourceArgument>,
         /// Register the index URL for the selected source.
@@ -598,14 +604,14 @@ pub(crate) enum SkillsHubCommand {
 pub(crate) enum SkillHubSourceArgument {
     /// Official curated Hermes registry.
     Official,
-    /// GitHub community registry.
+    /// GitHub community registry; resolves plain `owner/repo/skill` identifiers.
     #[value(name = "github")]
     GitHub,
-    /// ClawHub ecosystem registry.
+    /// ClawHub ecosystem registry; excluded, so sourcing it is refused.
     #[value(name = "clawhub")]
     ClawHub,
-    /// SkillsSh public index.
-    #[value(name = "skillssh")]
+    /// SkillsSh public index, also written `skills.sh`; excluded, so sourcing it is refused.
+    #[value(name = "skills-sh", alias = "skillssh", alias = "skills.sh")]
     SkillsSh,
 }
 
@@ -617,6 +623,16 @@ impl SkillHubSourceArgument {
             Self::GitHub => hermes_ecosystem::SkillHubSource::GitHub,
             Self::ClawHub => hermes_ecosystem::SkillHubSource::ClawHub,
             Self::SkillsSh => hermes_ecosystem::SkillHubSource::SkillsSh,
+        }
+    }
+
+    /// The Skills Hub policy-layer source id this selector names.
+    pub(crate) const fn policy_id(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::GitHub => "github",
+            Self::ClawHub => "clawhub",
+            Self::SkillsSh => "skills-sh",
         }
     }
 }

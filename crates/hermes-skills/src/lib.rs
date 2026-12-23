@@ -26,12 +26,14 @@ pub mod catalog;
 pub mod curator;
 pub mod error;
 pub mod frontmatter;
+pub mod hub_search;
 pub mod injection;
 pub mod ledger;
 pub mod linter;
 pub mod listing;
 pub mod pending_preview;
 pub mod registry;
+pub mod view_dedup;
 pub mod warmup;
 
 pub use batch::{SkillBatchAction, SkillBatchApplied, SkillBatchOp, SkillBatchOutcome};
@@ -42,6 +44,13 @@ pub use frontmatter::{
     ParsedSkill, SkillConditions, SkillFrontmatter, SkillOfferGates, parse_conditions,
     parse_environments, parse_offer_gates, parse_platforms, parse_requires_apps,
     parse_skill_markdown, render_skill_markdown,
+};
+pub use hub_search::{
+    HubSearchSource, HubSkillMeta, HubTrustLevel, IdentifierRegistry, ParallelSearchOptions,
+    ParallelSearchOutcome, SharedHubSearchSource, dedupe_by_trust, dedupe_indices_by_trust,
+    is_short_name, lookup_sources, parallel_search_sources, registry_from_identifier,
+    searched_sources, short_name_refusal, source_refusal_notice, trimmed_identifier,
+    unified_search, unsearched_registry, unsearched_short_name_refusal, unsearched_source_notice,
 };
 pub use injection::{SkillInjection, build_user_message_injection, parse_slash_skill};
 pub use ledger::{
@@ -59,6 +68,10 @@ pub use pending_preview::{
     SkillPendingStore, find_skill, skill_gist,
 };
 pub use registry::{SkillManager, SkillRecord, SkillSource};
+pub use view_dedup::{
+    LinkedFileSource, ReplacedSkillViewRow, SKILL_VIEW_DEDUP_CAP, SKILL_VIEW_DEDUP_MESSAGE,
+    SKILL_VIEW_DEDUP_SESSION_CAP, SkillViewDedup, SkillViewOutcome, serve_skill_file,
+};
 pub use warmup::{
     ActivityGate, ActivityLease, MAX_WARMUP_DEPTH, MAX_WARMUP_FILE_BYTES, MAX_WARMUP_HEADERS,
     SkillHeader, SkillHeaderMemo, SkillWarmup, WarmupCancelReason, WarmupCancellation,

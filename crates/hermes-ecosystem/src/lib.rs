@@ -393,6 +393,7 @@ mod tests {
             category: Some("devtools".to_owned()),
             tags: vec!["git".to_owned(), "workflow".to_owned()],
             author: Some("example".to_owned()),
+            identifier: None,
             extra_files: vec![SkillHubFile {
                 relative_path: "scripts/status.sh".to_owned(),
                 download_url: format!("{base}/files/git-clean/status.sh"),
@@ -409,6 +410,7 @@ mod tests {
             category: None,
             tags: vec!["rust".to_owned()],
             author: None,
+            identifier: None,
             extra_files: Vec::new(),
         };
         let claw_entry = SkillHubEntry {
@@ -421,6 +423,7 @@ mod tests {
             category: None,
             tags: vec!["docker".to_owned()],
             author: None,
+            identifier: None,
             extra_files: Vec::new(),
         };
         let skillssh_entry = SkillHubEntry {
@@ -433,6 +436,7 @@ mod tests {
             category: None,
             tags: vec!["git".to_owned()],
             author: None,
+            identifier: None,
             extra_files: Vec::new(),
         };
 
@@ -528,6 +532,7 @@ mod tests {
             category: None,
             tags: Vec::new(),
             author: None,
+            identifier: None,
             extra_files: Vec::new(),
         };
 
@@ -561,6 +566,7 @@ mod tests {
             category: None,
             tags: Vec::new(),
             author: None,
+            identifier: None,
             extra_files: Vec::new(),
         };
 
@@ -596,6 +602,7 @@ mod tests {
             category: None,
             tags: Vec::new(),
             author: None,
+            identifier: None,
             extra_files: Vec::new(),
         };
 
@@ -2057,6 +2064,7 @@ mod tests {
             category: None,
             tags: Vec::new(),
             author: None,
+            identifier: None,
             extra_files: vec![SkillHubFile {
                 relative_path: "scripts/setup.sh".to_owned(),
                 download_url: format!("{base}/setup.sh"),
@@ -2086,6 +2094,7 @@ mod tests {
             category: None,
             tags: Vec::new(),
             author: None,
+            identifier: None,
             extra_files: vec![SkillHubFile {
                 relative_path: "bin/helper".to_owned(),
                 download_url: format!("{base}/helper"),

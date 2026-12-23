@@ -1,6 +1,7 @@
 //! Extended CLI subcommands wiring `hermes-ecosystem`, `hermes-media`,
 //! `hermes-platforms`, and the React 19 web dashboard.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -14,9 +15,9 @@ use hermes_ecosystem::{
     BatchRunner, EvalRunner, HomeImporter, ImportApplyReport, ImportDisposition, ImportItem,
     ImportOptions, KanbanColumn, KanbanPriority, KanbanStore, OAuthClient, OAuthConfig,
     PluginGuard, PluginManager, ReleaseManifest, SemVer, SignatureStatus, SkillAuditVerdict,
-    SkillHubEntry, SkillSecurityScanner, SkillsHubClient, UpdateChecker, UpdateDecision,
-    WorktreeManager, clear_tokens, current_release_target, load_tokens,
-    parse_ed25519_public_key_hex,
+    SkillHubEntry, SkillHubSource, SkillLockFile, SkillSecurityScanner, SkillsHubClient,
+    UpdateChecker, UpdateDecision, WorktreeManager, clear_tokens, current_release_target,
+    load_tokens, parse_ed25519_public_key_hex,
 };
 use hermes_gateway::PlatformAdapter;
 use hermes_media::{
@@ -29,6 +30,11 @@ use hermes_platforms::{
     PlatformRegistry, SignalAdapter, SignalConfig, WhatsAppAdapter, WhatsAppConfig,
 };
 use hermes_security::{PairingGate, SsrfPolicy};
+use hermes_skills::{
+    HubSearchSource, HubSkillMeta, HubTrustLevel, IdentifierRegistry, SharedHubSearchSource,
+    is_short_name, registry_from_identifier, short_name_refusal, source_refusal_notice,
+    trimmed_identifier, unified_search, unsearched_registry, unsearched_source_notice,
+};
 use hermes_tools::{
     CONNECTOR_MCP_TIMEOUT_SECS, CONNECTOR_READ_TIMEOUT_SECS, CONNECTOR_SIGN_IN_MESSAGE,
     ConnectorReadError, ConnectorSettings, HttpHostedConnectorTransport, MCP_CONNECTOR_PREFIX,
@@ -1383,7 +1389,7 @@ fn skills_hub_client(
     if source == Some(SkillHubSourceArgument::Official) && index_url.is_some() {
         return Err(HermesError::Validation(
             "the official Skills Hub source is bundled and trusted; --index-url may only \
-             register an untrusted remote source (github, clawhub, skillssh)"
+             register the untrusted GitHub remote source"
                 .to_owned(),
         ));
     }
@@ -1423,6 +1429,124 @@ fn skills_hub_search_value(
     )
 }
 
+/// The Skills Hub policy-layer source id of one ecosystem hub source.
+const fn hub_policy_source_id(source: SkillHubSource) -> &'static str {
+    source.policy_id()
+}
+
+/// Whether an index entry comes from a registry Hermes no longer sources.
+fn hub_entry_is_excluded(entry: &SkillHubEntry) -> bool {
+    unsearched_registry(hub_policy_source_id(entry.source)).is_some()
+}
+
+/// The trust the hub search policy assigns to one ecosystem hub source.
+const fn hub_trust_level(source: SkillHubSource) -> HubTrustLevel {
+    match source {
+        SkillHubSource::Official => HubTrustLevel::Trusted,
+        SkillHubSource::GitHub | SkillHubSource::ClawHub | SkillHubSource::SkillsSh => {
+            HubTrustLevel::Community
+        }
+    }
+}
+
+/// The hub search policy metadata of one index entry: its canonical
+/// identifier (the full `owner/repo/skill` the row publishes, else its
+/// source-qualified slug) and trust, derived the same way for every
+/// surface.
+fn hub_entry_meta(entry: &SkillHubEntry) -> HubSkillMeta {
+    let source = hub_policy_source_id(entry.source);
+    HubSkillMeta {
+        name: entry.name.clone(),
+        description: entry.description.clone(),
+        source: source.to_owned(),
+        identifier: entry
+            .canonical_identifier()
+            .unwrap_or_else(|| format!("{source}/{}", entry.name)),
+        trust_level: hub_trust_level(entry.source),
+    }
+}
+
+/// Maximum entries one `hermes skills hub search` surfaces after the
+/// source-ordered merge.
+const MAX_SKILLS_HUB_SEARCH_RESULTS: usize = 200;
+
+/// One `hub_search` source adapter over the rows one Skills Hub source
+/// already matched for the query: the fan-out's exclusion filter,
+/// source-ordered merge, and trust-ranked dedupe apply on top, so the CLI
+/// search is merged by the same policy layer every other surface uses.
+struct FetchedSkillsSource {
+    id: String,
+    metas: Vec<HubSkillMeta>,
+    rows: BTreeMap<String, SkillHubEntry>,
+}
+
+impl FetchedSkillsSource {
+    /// Wrap one source's matched entries, keyed for rendering by canonical
+    /// identifier: rows publishing the same canonical identifier are exact
+    /// duplicates and keep the first copy, while same-slug rows published
+    /// by different owners stay distinct.
+    fn new(source: SkillHubSource, entries: Vec<SkillHubEntry>) -> Self {
+        let id = hub_policy_source_id(source).to_owned();
+        let mut rows = BTreeMap::new();
+        let metas = entries
+            .into_iter()
+            .map(|entry| {
+                let meta = hub_entry_meta(&entry);
+                rows.entry(meta.identifier.clone()).or_insert(entry);
+                meta
+            })
+            .collect();
+        Self { id, metas, rows }
+    }
+
+    /// The full entry behind one merged row, when this source served it.
+    fn entry_for(&self, meta: &HubSkillMeta) -> Option<SkillHubEntry> {
+        self.rows.get(&meta.identifier).cloned()
+    }
+}
+
+impl HubSearchSource for FetchedSkillsSource {
+    fn source_id(&self) -> &str {
+        &self.id
+    }
+
+    fn search(&self, _query: &str, limit: usize) -> Vec<HubSkillMeta> {
+        self.metas.iter().take(limit).cloned().collect()
+    }
+}
+
+/// Search every target source and merge the rows through the hub search
+/// policy layer: [`unified_search`] runs the parallel fan-out, drops
+/// excluded-registry rows, merges in the configured source order, dedupes
+/// by identifier with the higher-trust copy winning, and stable-sorts by
+/// trust. Per-source fetch failures abort exactly as the sequential client
+/// search did.
+pub(crate) async fn hub_search_entries(
+    client: &SkillsHubClient,
+    query: &str,
+    source: Option<SkillHubSource>,
+) -> HermesResult<Vec<SkillHubEntry>> {
+    let targets: Vec<SkillHubSource> = match source {
+        Some(specific) => vec![specific],
+        None => client.search_sources(),
+    };
+    let mut adapters: Vec<Arc<FetchedSkillsSource>> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let entries = client.search(query, Some(target)).await?;
+        adapters.push(Arc::new(FetchedSkillsSource::new(target, entries)));
+    }
+    let shared: Vec<SharedHubSearchSource> = adapters
+        .iter()
+        .cloned()
+        .map(|adapter| adapter as SharedHubSearchSource)
+        .collect();
+    let merged = unified_search(&shared, query, None, MAX_SKILLS_HUB_SEARCH_RESULTS);
+    Ok(merged
+        .iter()
+        .filter_map(|meta| adapters.iter().find_map(|adapter| adapter.entry_for(meta)))
+        .collect())
+}
+
 /// Render one human-readable `hermes skills hub search` result line.
 ///
 /// Free-form, index-controlled fields (version, description) are redacted
@@ -1439,6 +1563,12 @@ fn skills_hub_entry_line(entry: &SkillHubEntry, secrets: &SecretScope) -> String
 }
 
 /// Execute `hermes skills hub search`.
+///
+/// Naming an excluded registry (skills.sh or ClawHub) with `--source`
+/// refuses the filter instead of searching: exit 0, an empty result with
+/// `--json` (the notice on stderr), never a usage error. Every other search
+/// runs through the `hub_search` policy layer's source-ordered merge and
+/// exclusion filtering.
 async fn run_skills_hub_search(
     client: SkillsHubClient,
     query: &str,
@@ -1446,9 +1576,22 @@ async fn run_skills_hub_search(
     secrets: &SecretScope,
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
-    let entries = client
-        .search(query, source.map(SkillHubSourceArgument::as_ecosystem))
-        .await?;
+    if let Some(notice) = source
+        .map(SkillHubSourceArgument::policy_id)
+        .and_then(unsearched_source_notice)
+    {
+        if printer.json {
+            eprintln!("{notice}");
+            return printer.value(&json!({"count": 0, "entries": []}));
+        }
+        return printer.line(&notice);
+    }
+    let entries = hub_search_entries(
+        &client,
+        query,
+        source.map(SkillHubSourceArgument::as_ecosystem),
+    )
+    .await?;
     if printer.json {
         let value = skills_hub_search_value(&entries, secrets)?;
         printer.value(&value)
@@ -1459,6 +1602,261 @@ async fn run_skills_hub_search(
             printer.line(&skills_hub_entry_line(entry, secrets))?;
         }
         Ok(())
+    }
+}
+
+/// How one request identifier matches a source's index rows.
+///
+/// A short slug matches the row slug exactly. A full canonical identifier
+/// (`owner/repo/skill`) must match the row's full canonical identifier -
+/// its declared identifier or its download-URL provenance - never its slug
+/// alone, so `owner-a/repo-a/foo` can never resolve to `owner-b/repo-b/foo`.
+enum HubEntryMatch<'a> {
+    /// Match the row slug exactly.
+    Slug(&'a str),
+    /// Match the row's full canonical identifier exactly.
+    Canonical(&'a str),
+}
+
+/// The match a pinned (or lock-recorded) identifier runs against the
+/// source's own index.
+///
+/// The pinned registry's own prefix is stripped first; a single remaining
+/// segment is the skill's folder-name slug, while a multi-segment
+/// identifier is a full canonical `owner/repo/skill` that must match the
+/// row's canonical identifier, never its slug alone.
+fn pinned_entry_match<'a>(identifier: &'a str, policy_id: &str) -> HubEntryMatch<'a> {
+    let trimmed = trimmed_identifier(identifier);
+    let stripped = trimmed
+        .strip_prefix(&format!("{policy_id}/"))
+        .unwrap_or(trimmed);
+    if stripped.contains('/') {
+        HubEntryMatch::Canonical(stripped)
+    } else {
+        HubEntryMatch::Slug(stripped)
+    }
+}
+
+/// Whether one index row's canonical identifier matches the full canonical
+/// `owner/repo/skill` a request named.
+fn entry_matches_canonical_identifier(
+    entry: &SkillHubEntry,
+    requested: &str,
+    policy_id: &str,
+) -> bool {
+    let Some(declared) = entry.canonical_identifier() else {
+        return false;
+    };
+    let declared = declared
+        .strip_prefix(&format!("{policy_id}/"))
+        .unwrap_or(&declared);
+    declared.eq_ignore_ascii_case(requested)
+}
+
+/// Fetch one source's index and return the entry `match_on` selects.
+async fn fetch_hub_entry(
+    client: &SkillsHubClient,
+    source: SkillHubSource,
+    match_on: HubEntryMatch<'_>,
+    identifier: &str,
+) -> HermesResult<SkillHubEntry> {
+    let policy_id = hub_policy_source_id(source);
+    let entries = client.fetch_index(source).await?;
+    entries
+        .into_iter()
+        .filter(|candidate| !hub_entry_is_excluded(candidate))
+        .find(|candidate| match match_on {
+            HubEntryMatch::Slug(slug) => candidate.name == slug,
+            HubEntryMatch::Canonical(canonical) => {
+                entry_matches_canonical_identifier(candidate, canonical, policy_id)
+            }
+        })
+        .ok_or_else(|| {
+            HermesError::NotFound(format!(
+                "skill '{identifier}' not found in Skills Hub source '{policy_id}'"
+            ))
+        })
+}
+
+/// Resolve the index entry `hermes skills hub install` installs.
+///
+/// Excluded sourcing is refused before any registry is contacted. A pinned
+/// source uses the identifier as recorded against that source's index, the
+/// same way an update of a locked skill fetches it. Without a pin, a locked
+/// reinstall resolves through its recorded lock identifier, a plain
+/// `owner/repo/skill` identifier is resolved through the GitHub source, an
+/// `official/...` identifier through the official index, and a bare short
+/// name through a search: a single exact searched match wins, several list
+/// the choices with a single official one outranking community mirrors, and
+/// a match only an excluded registry has is refused with the notice.
+pub(crate) async fn resolve_hub_install_entry(
+    client: &SkillsHubClient,
+    identifier: &str,
+    source: Option<SkillHubSource>,
+    lock_path: &Path,
+) -> HermesResult<SkillHubEntry> {
+    if let Some(notice) = source_refusal_notice(identifier, source.map_or("", hub_policy_source_id))
+    {
+        return Err(HermesError::NotFound(notice));
+    }
+    let trimmed = trimmed_identifier(identifier);
+    if let Some(pinned) = source {
+        let policy_id = hub_policy_source_id(pinned);
+        let named = if is_short_name(trimmed) {
+            policy_id
+        } else {
+            registry_from_identifier(trimmed).as_str()
+        };
+        // Resolving an identifier that names another registry against the
+        // pinned source would change the skill's provenance.
+        if named != policy_id && named != "unresolved" {
+            return Err(HermesError::NotFound(format!(
+                "refusing to resolve '{identifier}' against source '{policy_id}': it names \
+                 source '{named}'"
+            )));
+        }
+        let match_on = pinned_entry_match(identifier, policy_id);
+        return fetch_hub_entry(client, pinned, match_on, identifier).await;
+    }
+    if is_short_name(trimmed) {
+        if let Some(entry) = resolve_locked_reinstall(client, trimmed, lock_path).await? {
+            return Ok(entry);
+        }
+        resolve_hub_short_name(client, trimmed).await
+    } else {
+        resolve_full_hub_identifier(client, trimmed).await
+    }
+}
+
+/// Resolve a locked reinstall through the lock entry's recorded identifier,
+/// used as recorded against its pinned source the same way an update of the
+/// locked skill fetches it, never through a fresh short-name search.
+///
+/// An update or reinstall whose lock entry targets a registry Hermes no
+/// longer sources (its pinned source or its lock identifier names one) is
+/// refused with the exclusion notice. [`None`] when the name is not locked.
+async fn resolve_locked_reinstall(
+    client: &SkillsHubClient,
+    name: &str,
+    lock_path: &Path,
+) -> HermesResult<Option<SkillHubEntry>> {
+    let lock = SkillLockFile::load(lock_path)?;
+    let Some(locked) = lock.get(name) else {
+        return Ok(None);
+    };
+    // The lockfile can predate a registry's exclusion: refuse the update
+    // before any registry is contacted.
+    if let Some(notice) = source_refusal_notice(&locked.lock_identifier, locked.source.policy_id())
+    {
+        return Err(HermesError::NotFound(notice));
+    }
+    // Lockfiles written before the field existed record no identifier: the
+    // slug is the identifier its source already fetched.
+    let recorded = if locked.lock_identifier.trim().is_empty() {
+        name
+    } else {
+        locked.lock_identifier.as_str()
+    };
+    let pinned = locked.source;
+    let policy_id = hub_policy_source_id(pinned);
+    let match_on = pinned_entry_match(recorded, policy_id);
+    let entry = fetch_hub_entry(client, pinned, match_on, recorded).await?;
+    Ok(Some(entry))
+}
+
+/// Resolve a full identifier that names its source.
+///
+/// Plain `owner/repo/skill` and `github/<owner>/<repo>/<skill>` identifiers
+/// use the GitHub source; `lobehub/<repo>/<skill>` is the same GitHub
+/// shorthand. Only `official/...` asks the official index, and an excluded
+/// prefix is refused rather than fetched. A full canonical identifier never
+/// collapses to its final slug: it must match the row's canonical identifier
+/// (or, under `official/`, the prefix-stripped spelling), so one
+/// `owner/repo/skill` can never substitute for another.
+async fn resolve_full_hub_identifier(
+    client: &SkillsHubClient,
+    identifier: &str,
+) -> HermesResult<SkillHubEntry> {
+    let named = registry_from_identifier(identifier);
+    let ecosystem = match named {
+        IdentifierRegistry::Official => SkillHubSource::Official,
+        IdentifierRegistry::Unresolved => SkillHubSource::GitHub,
+        IdentifierRegistry::LobeHub if identifier.matches('/').count() > 1 => {
+            SkillHubSource::GitHub
+        }
+        IdentifierRegistry::ClawHub | IdentifierRegistry::SkillsSh => {
+            let notice = source_refusal_notice(identifier, "").unwrap_or_else(|| {
+                format!("Hermes no longer sources skills from '{}'", named.as_str())
+            });
+            return Err(HermesError::NotFound(notice));
+        }
+        IdentifierRegistry::LobeHub
+        | IdentifierRegistry::BrowseSh
+        | IdentifierRegistry::WellKnown
+        | IdentifierRegistry::Url => {
+            return Err(HermesError::NotFound(format!(
+                "skills hub source '{}' is not available in this build; install from it \
+                 by --source with an --index-url",
+                named.as_str()
+            )));
+        }
+    };
+    let trimmed = trimmed_identifier(identifier);
+    let match_on = if ecosystem == SkillHubSource::Official {
+        // The `official/` prefix names the source, not an owner: the
+        // prefix-stripped spelling is the catalog's own identifier.
+        pinned_entry_match(trimmed, "official")
+    } else {
+        // Plain `owner/repo/skill`, `github/<owner>/<repo>/<skill>` (the
+        // `github` segment is an account there), and `lobehub/<repo>/<skill>`
+        // are canonical as written.
+        HubEntryMatch::Canonical(trimmed)
+    };
+    fetch_hub_entry(client, ecosystem, match_on, identifier).await
+}
+
+/// Resolve a short name through a search over the searched sources.
+async fn resolve_hub_short_name(
+    client: &SkillsHubClient,
+    name: &str,
+) -> HermesResult<SkillHubEntry> {
+    let entries = client.search(name, None).await?;
+    let exact = entries
+        .iter()
+        .filter(|candidate| candidate.name == name && !hub_entry_is_excluded(candidate))
+        .cloned()
+        .collect::<Vec<_>>();
+    if exact.is_empty() {
+        if let Some(entry) = entries
+            .iter()
+            .find(|candidate| candidate.name == name && hub_entry_is_excluded(candidate))
+            && let Some(notice) = short_name_refusal(&hub_entry_meta(entry))
+        {
+            return Err(HermesError::NotFound(notice));
+        }
+        return Err(HermesError::NotFound(format!(
+            "skill '{name}' not found in Skills Hub"
+        )));
+    }
+    if let [entry] = exact.as_slice() {
+        Ok(entry.clone())
+    } else {
+        let official: Vec<&SkillHubEntry> = exact
+            .iter()
+            .filter(|candidate| candidate.source == SkillHubSource::Official)
+            .collect();
+        if let [official] = official.as_slice() {
+            return Ok((*official).clone());
+        }
+        let identifiers = exact
+            .iter()
+            .map(|candidate| hub_entry_meta(candidate).identifier)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(HermesError::Validation(format!(
+            "multiple skills named '{name}' found in Skills Hub: {identifiers}. Use the \
+             full identifier to install a specific one"
+        )))
     }
 }
 
@@ -1558,6 +1956,11 @@ pub(crate) async fn run_skills_hub(
             index_url,
             force,
         } => {
+            if let Some(notice) =
+                source_refusal_notice(name, source.map_or("", SkillHubSourceArgument::policy_id))
+            {
+                return Err(HermesError::NotFound(notice));
+            }
             environment.home.ensure_layout()?;
             let install_cache_dir = environment.home.cache_dir().join("skills-hub");
             let client = skills_hub_client(
@@ -1567,16 +1970,14 @@ pub(crate) async fn run_skills_hub(
                 *force,
                 Some(&install_cache_dir),
             )?;
-            let entries = client
-                .search(name, source.map(SkillHubSourceArgument::as_ecosystem))
-                .await?;
-            let entry = entries
-                .into_iter()
-                .find(|candidate| candidate.name == *name)
-                .ok_or_else(|| {
-                    HermesError::NotFound(format!("skill '{name}' not found in Skills Hub"))
-                })?;
             let lock_path = environment.home.root().join("skills.lock.json");
+            let entry = resolve_hub_install_entry(
+                &client,
+                name,
+                source.map(SkillHubSourceArgument::as_ecosystem),
+                &lock_path,
+            )
+            .await?;
             let installed = client
                 .install(&entry, &environment.home.skills_dir(), &lock_path)
                 .await?;
@@ -3000,6 +3401,7 @@ mod tests {
             category: None,
             tags: Vec::new(),
             author: None,
+            identifier: None,
             extra_files: Vec::new(),
         };
 

@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_core::{HermesError, HermesResult, ensure_private_dir, reject_yaml_aliases};
 use hermes_security::{PathPolicy, Redactor};
+use hermes_skills::hub_search::{source_refusal_notice, unsearched_registry};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -86,6 +87,10 @@ const MAX_SKILL_VERSION_BYTES: usize = 128;
 /// Maximum allowed byte length of a skill or companion download URL.
 const MAX_SKILL_DOWNLOAD_URL_BYTES: usize = 8 * 1024;
 
+/// Maximum allowed byte length of an index row's declared canonical
+/// identifier (`owner/repo/skill`).
+const MAX_SKILL_IDENTIFIER_BYTES: usize = 256;
+
 /// Canonical filename for a skill definition inside its installed directory.
 const SKILL_FILENAME: &str = "SKILL.md";
 
@@ -146,6 +151,17 @@ impl SkillHubSource {
             Self::SkillsSh => "skills_sh",
         }
     }
+
+    /// The Skills Hub policy-layer source id of this source, the spelling
+    /// the excluded-registry table and lock identifiers use.
+    pub const fn policy_id(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::GitHub => "github",
+            Self::ClawHub => "clawhub",
+            Self::SkillsSh => "skills-sh",
+        }
+    }
 }
 
 impl fmt::Display for SkillHubSource {
@@ -189,9 +205,52 @@ pub struct SkillHubEntry {
     /// Optional author handle or organization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    /// Optional full canonical identifier (`owner/repo/skill`) this row
+    /// publishes; a full canonical request must match it (or the row's
+    /// download-URL provenance) exactly, never the slug alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
     /// Optional bundled scripts or companion assets verified and scanned alongside `SKILL.md`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_files: Vec<SkillHubFile>,
+}
+
+impl SkillHubEntry {
+    /// The full canonical identifier (`owner/repo/skill`) this row
+    /// publishes: its declared identifier when it carries one, else the
+    /// `owner/repo` provenance of a GitHub download URL joined with the row
+    /// slug. [`None`] when the row establishes no canonical provenance, so
+    /// a full `owner/repo/skill` request never falls back to its slug alone.
+    #[must_use]
+    pub fn canonical_identifier(&self) -> Option<String> {
+        if let Some(declared) = self
+            .identifier
+            .as_deref()
+            .map(hermes_skills::hub_search::trimmed_identifier)
+            .filter(|declared| !declared.is_empty())
+        {
+            return Some(declared.to_owned());
+        }
+        let (owner, repo) = github_download_provenance(&self.download_url)?;
+        Some(format!("{owner}/{repo}/{}", self.name))
+    }
+}
+
+/// The `(owner, repo)` a GitHub download URL pins, when it does:
+/// `https://raw.githubusercontent.com/<owner>/<repo>/...` and
+/// `https://github.com/<owner>/<repo>/...`, lowercased the way GitHub treats
+/// them.
+fn github_download_provenance(url: &str) -> Option<(String, String)> {
+    let rest = url
+        .strip_prefix("https://raw.githubusercontent.com/")
+        .or_else(|| url.strip_prefix("https://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?.trim_end_matches(".git");
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((owner.to_ascii_lowercase(), repo.to_ascii_lowercase()))
 }
 
 /// Lockfile entry recording an installed remote skill's pinned provenance and digest.
@@ -203,6 +262,12 @@ pub struct SkillLockEntry {
     pub version: String,
     /// Source hub from which the skill was installed.
     pub source: SkillHubSource,
+    /// Canonical lock identifier this entry was installed from, used to
+    /// resolve updates and locked reinstalls as recorded against the pinned
+    /// source instead of re-running a short-name search. Empty in lockfiles
+    /// written before the field existed.
+    #[serde(default)]
+    pub lock_identifier: String,
     /// Remote download URL used during installation.
     pub download_url: String,
     /// Verified lowercase hex SHA-256 digest of `SKILL.md`.
@@ -305,6 +370,12 @@ fn validate_lock_file(lock: &SkillLockFile) -> HermesResult<()> {
                 "skills lockfile entry '{key}' has an invalid SHA-256 digest: {error}"
             ))
         })?;
+        if entry.lock_identifier.len() > MAX_SKILL_IDENTIFIER_BYTES {
+            return Err(HermesError::Security(format!(
+                "skills lockfile entry '{key}' has a lock identifier exceeding the maximum \
+                 length of {MAX_SKILL_IDENTIFIER_BYTES} bytes"
+            )));
+        }
         if entry.extra_files_sha256.len() > MAX_EXTRA_FILES {
             return Err(HermesError::Security(format!(
                 "skills lockfile entry '{key}' has {} companion files, exceeding the limit of {MAX_EXTRA_FILES}",
@@ -1153,15 +1224,69 @@ struct CachedIndex {
     confirmation: IndexConfirmation,
 }
 
+/// Parse one fetched index into its rows, preserving each row's declared
+/// source until the excluded-registry check has seen it.
+///
+/// A cached or aggregate index can still carry rows that name a registry
+/// Hermes no longer sources. A row that DECLARES such a source keeps it
+/// (never overwritten with the fetching source), so every downstream
+/// exclusion filter - which inspect the row's source - still rejects it
+/// instead of a laundered copy passing as the fetching source. A row whose
+/// declared source is searched but whose slug, declared canonical
+/// identifier, or download URLs name an excluded registry launders
+/// provenance through the fetching source and is dropped. Rows declaring
+/// searched sources are normalized to the fetching source.
 fn index_entries(source: SkillHubSource, payload: IndexPayload) -> Vec<SkillHubEntry> {
-    let mut entries = match payload {
+    let entries = match payload {
         IndexPayload::List(list) => list,
         IndexPayload::Envelope { skills } => skills,
     };
-    for entry in &mut entries {
-        entry.source = source;
+    let mut kept = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        // Check the row as it was declared, before any source
+        // normalization, so the fetching source's spelling cannot mask it.
+        if index_row_laundered_excluded_registry(&entry) {
+            tracing::warn!(
+                fetching_source = %source,
+                name = %entry.name,
+                "dropping skills hub index row naming an excluded registry"
+            );
+            continue;
+        }
+        if unsearched_registry(entry.source.policy_id()).is_none() {
+            entry.source = source;
+        }
+        kept.push(entry);
     }
-    entries
+    kept
+}
+
+/// Whether one index row launders a registry Hermes no longer sources
+/// through a searched declared source: its raw slug, its declared
+/// canonical identifier, or its primary and companion download URLs name
+/// an excluded registry while the row claims to come from a source that
+/// is still searched.
+fn index_row_laundered_excluded_registry(entry: &SkillHubEntry) -> bool {
+    if unsearched_registry(entry.source.policy_id()).is_some() {
+        return false;
+    }
+    if source_refusal_notice(&entry.name, "").is_some() {
+        return true;
+    }
+    if entry
+        .identifier
+        .as_deref()
+        .is_some_and(|identifier| source_refusal_notice(identifier, "").is_some())
+    {
+        return true;
+    }
+    if source_refusal_notice(&entry.download_url, "").is_some() {
+        return true;
+    }
+    entry
+        .extra_files
+        .iter()
+        .any(|file| source_refusal_notice(&file.download_url, "").is_some())
 }
 
 fn validate_skill_entry_field_bounds(entry: &SkillHubEntry) -> HermesResult<()> {
@@ -1173,6 +1298,15 @@ fn validate_skill_entry_field_bounds(entry: &SkillHubEntry) -> HermesResult<()> 
     if entry.download_url.len() > MAX_SKILL_DOWNLOAD_URL_BYTES {
         return Err(HermesError::Security(format!(
             "skill download URL exceeds the maximum length of {MAX_SKILL_DOWNLOAD_URL_BYTES} bytes"
+        )));
+    }
+    if entry
+        .identifier
+        .as_deref()
+        .is_some_and(|identifier| identifier.len() > MAX_SKILL_IDENTIFIER_BYTES)
+    {
+        return Err(HermesError::Security(format!(
+            "skill identifier exceeds the maximum length of {MAX_SKILL_IDENTIFIER_BYTES} bytes"
         )));
     }
     if entry
@@ -1467,6 +1601,17 @@ impl SkillsHubClient {
     /// Return the configured index URL for `source`, if registered.
     pub fn source_url(&self, source: SkillHubSource) -> Option<&str> {
         self.sources.get(&source).map(String::as_str)
+    }
+
+    /// The sources this client would search: every registered index URL plus
+    /// the official optional-skills catalog when it is configured.
+    #[must_use]
+    pub fn search_sources(&self) -> Vec<SkillHubSource> {
+        let mut targets: BTreeSet<SkillHubSource> = self.sources.keys().copied().collect();
+        if self.optional_skills_dir.is_some() {
+            targets.insert(SkillHubSource::Official);
+        }
+        targets.into_iter().collect()
     }
 
     /// Fetch and parse the remote JSON skill index for a single [`SkillHubSource`].
@@ -1938,14 +2083,9 @@ impl SkillsHubClient {
         query: &str,
         source: Option<SkillHubSource>,
     ) -> HermesResult<Vec<SkillHubEntry>> {
-        let targets: Vec<SkillHubSource> = if let Some(specific) = source {
-            vec![specific]
-        } else {
-            let mut targets: BTreeSet<SkillHubSource> = self.sources.keys().copied().collect();
-            if self.optional_skills_dir.is_some() {
-                targets.insert(SkillHubSource::Official);
-            }
-            targets.into_iter().collect()
+        let targets: Vec<SkillHubSource> = match source {
+            Some(specific) => vec![specific],
+            None => self.search_sources(),
         };
         let needle = query.trim().to_ascii_lowercase();
         let mut matches = Vec::new();
@@ -2246,6 +2386,16 @@ struct VerifiedSkillBundle {
     verified_extra_files_sha256: BTreeMap<String, String>,
 }
 
+/// The canonical lock identifier recorded for one installed entry: its full
+/// canonical `owner/repo/skill` identifier when the entry establishes one,
+/// else the source-qualified `{policy id}/{name}`. Updates and locked
+/// reinstalls resolve through it as recorded against the pinned source.
+fn lock_identifier_for_entry(entry: &SkillHubEntry) -> String {
+    entry
+        .canonical_identifier()
+        .unwrap_or_else(|| format!("{}/{}", entry.source.policy_id(), entry.name))
+}
+
 async fn stage_and_commit_install(
     entry: &SkillHubEntry,
     category: &str,
@@ -2315,6 +2465,7 @@ async fn stage_and_commit_install(
         name: entry.name.clone(),
         version: entry.version.clone(),
         source: entry.source,
+        lock_identifier: lock_identifier_for_entry(entry),
         download_url: entry.download_url.clone(),
         sha256: bundle.verified_sha,
         extra_files_sha256: bundle.verified_extra_files_sha256,
@@ -2905,6 +3056,7 @@ fn optional_skill_record(
             category: Some(category),
             tags,
             author,
+            identifier: None,
             extra_files: Vec::new(),
         },
         directory: directory.to_path_buf(),
@@ -3293,6 +3445,7 @@ mod tests {
             category: None,
             tags: Vec::new(),
             author: None,
+            identifier: None,
             extra_files,
         }
     }
@@ -3315,6 +3468,7 @@ mod tests {
             name: entry.name.clone(),
             version: entry.version.clone(),
             source: entry.source,
+            lock_identifier: super::lock_identifier_for_entry(entry),
             download_url: entry.download_url.clone(),
             sha256: entry.sha256.clone(),
             extra_files_sha256: entry
@@ -3967,6 +4121,7 @@ mod tests {
             name: entry.name.clone(),
             version: entry.version.clone(),
             source: entry.source,
+            lock_identifier: super::lock_identifier_for_entry(&entry),
             download_url: entry.download_url.clone(),
             sha256: expected_sha.to_ascii_uppercase(),
             extra_files_sha256: BTreeMap::from([(
@@ -4163,6 +4318,7 @@ mod tests {
                 name: "test-skill".to_owned(),
                 version: "1.0.0".to_owned(),
                 source: SkillHubSource::Official,
+                lock_identifier: "official/test-skill".to_owned(),
                 download_url: format!("{UNUSED_URL}/SKILL.md"),
                 sha256: Redactor::sha256_hex(CLEAN_SKILL.as_bytes()),
                 extra_files_sha256: BTreeMap::new(),
@@ -4220,6 +4376,7 @@ mod tests {
                 name: "test-skill".to_owned(),
                 version: "1.0.0".to_owned(),
                 source: SkillHubSource::Official,
+                lock_identifier: "official/test-skill".to_owned(),
                 download_url: format!("{UNUSED_URL}/SKILL.md"),
                 sha256: Redactor::sha256_hex(CLEAN_SKILL.as_bytes()),
                 extra_files_sha256: BTreeMap::new(),
@@ -4275,6 +4432,7 @@ mod tests {
             name: "test-skill".to_owned(),
             version: "1.0.0".to_owned(),
             source: SkillHubSource::Official,
+            lock_identifier: "official/test-skill".to_owned(),
             download_url: format!("{UNUSED_URL}/SKILL.md"),
             sha256: Redactor::sha256_hex(CLEAN_SKILL.as_bytes()),
             extra_files_sha256: BTreeMap::new(),
@@ -4886,6 +5044,7 @@ mod tests {
             name: "test-skill".to_owned(),
             version: "1.0.0".to_owned(),
             source: SkillHubSource::Official,
+            lock_identifier: "official/test-skill".to_owned(),
             download_url: format!("{UNUSED_URL}/SKILL.md"),
             sha256: Redactor::sha256_hex(CLEAN_SKILL.as_bytes()),
             extra_files_sha256: BTreeMap::new(),
@@ -5518,6 +5677,241 @@ mod tests {
         write_lock_value(&path, &valid);
         let loaded = SkillLockFile::load(&path).unwrap();
         assert_eq!(loaded.get("test-skill").unwrap().name, "test-skill");
+    }
+
+    /// A cached or aggregate index can still carry rows that name a registry
+    /// Hermes no longer sources. A row DECLARING such a source keeps it
+    /// (never normalized into the fetching source's spelling), so every
+    /// downstream exclusion filter still rejects it; a row laundering an
+    /// excluded registry through its identifier or download URLs is dropped;
+    /// rows declaring searched sources are normalized to the fetching one.
+    #[test]
+    fn index_entries_preserve_excluded_sources_and_drop_laundered_rows() {
+        let sha = "a".repeat(64);
+        let payload: super::IndexPayload = serde_json::from_value(json!({
+            "skills": [
+                {
+                    "name": "cached-clawhub",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "claw_hub",
+                    "download_url": "https://example.invalid/one.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "cached-skills-sh",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "skills_sh",
+                    "download_url": "https://example.invalid/two.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "clawhub-identifier",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "git_hub",
+                    "identifier": "clawhub/evil",
+                    "download_url": "https://example.invalid/three.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "skills-sh-identifier",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "git_hub",
+                    "identifier": "skills.sh/evil",
+                    "download_url": "https://example.invalid/seven.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "clawhub/evil",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "git_hub",
+                    "download_url": "https://example.invalid/four.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "skills-sh-url",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "git_hub",
+                    "download_url": "https://skills.sh/evil/five.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "clawhub-extra-url",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "git_hub",
+                    "download_url": "https://example.invalid/six.md",
+                    "sha256": sha,
+                    "extra_files": [{
+                        "relative_path": "notes.txt",
+                        "download_url": "https://clawhub.ai/evil/notes.txt",
+                        "sha256": sha,
+                    }],
+                },
+                {
+                    "name": "kept-row",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "git_hub",
+                    "download_url": "https://example.invalid/kept.md",
+                    "sha256": sha,
+                },
+            ]
+        }))
+        .unwrap();
+        let entries = super::index_entries(SkillHubSource::GitHub, payload);
+        // Excluded-source rows keep their declared source for the
+        // downstream filters; searched-source rows normalize to the fetch.
+        assert_eq!(
+            entry_names(&entries),
+            ["cached-clawhub", "cached-skills-sh", "kept-row",]
+        );
+        assert_eq!(entries[0].source, SkillHubSource::ClawHub);
+        assert_eq!(entries[1].source, SkillHubSource::SkillsSh);
+        assert_eq!(entries[2].source, SkillHubSource::GitHub);
+    }
+
+    /// An aggregate index served to a real client keeps its cached excluded
+    /// rows' declared source, so the CLI's exclusion filters still see them.
+    #[tokio::test]
+    async fn aggregate_index_fetch_preserves_cached_excluded_registry_rows() {
+        let sha = "a".repeat(64);
+        let body = json!({
+            "skills": [
+                {
+                    "name": "cached-clawhub",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "claw_hub",
+                    "download_url": "https://example.invalid/one.md",
+                    "sha256": sha,
+                },
+                {
+                    "name": "kept-row",
+                    "version": "1.0.0",
+                    "description": "row",
+                    "source": "git_hub",
+                    "download_url": "https://example.invalid/kept.md",
+                    "sha256": sha,
+                },
+            ]
+        })
+        .to_string();
+        let mock = IndexMock::new(body, None);
+        let base = serve_index(&mock).await;
+        let client = SkillsHubClient::new()
+            .with_allow_private(true)
+            .with_source_url(SkillHubSource::GitHub, format!("{base}/index.json"));
+        let entries = client.fetch_index(SkillHubSource::GitHub).await.unwrap();
+        assert_eq!(entry_names(&entries), ["cached-clawhub", "kept-row"]);
+        assert_eq!(entries[0].source, SkillHubSource::ClawHub);
+        assert_eq!(entries[1].source, SkillHubSource::GitHub);
+    }
+
+    /// The lock identifier records the entry's canonical provenance: the
+    /// declared identifier when the row carries one, else the `owner/repo`
+    /// of a GitHub download URL joined with the slug, else the
+    /// source-qualified spelling.
+    #[test]
+    fn lock_identifier_derives_from_canonical_provenance() {
+        let mut entry = unused_entry(Vec::new());
+        entry.source = SkillHubSource::GitHub;
+        entry.name = "foo".to_owned();
+        entry.download_url =
+            "https://raw.githubusercontent.com/Owner-A/Repo-A/main/skills/foo/SKILL.md".to_owned();
+        assert_eq!(
+            super::lock_identifier_for_entry(&entry),
+            "owner-a/repo-a/foo"
+        );
+        entry.download_url = "https://github.com/Owner-B/Repo-B.git/raw/main/SKILL.md".to_owned();
+        assert_eq!(
+            super::lock_identifier_for_entry(&entry),
+            "owner-b/repo-b/foo"
+        );
+        entry.identifier = Some("owner-c/repo-c/foo".to_owned());
+        assert_eq!(
+            super::lock_identifier_for_entry(&entry),
+            "owner-c/repo-c/foo"
+        );
+        entry.identifier = Some("   ".to_owned());
+        assert_eq!(
+            super::lock_identifier_for_entry(&entry),
+            "owner-b/repo-b/foo"
+        );
+        let local = unused_entry(Vec::new());
+        assert_eq!(
+            super::lock_identifier_for_entry(&local),
+            "official/test-skill"
+        );
+    }
+
+    /// Lockfiles written before the field existed load with an empty lock
+    /// identifier, and installs record the derived one.
+    #[test]
+    fn lockfiles_without_the_lock_identifier_field_load_with_an_empty_one() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("skills.lock.json");
+        let legacy = json!({
+            "schema_version": 1,
+            "skills": {
+                "test-skill": {
+                    "name": "test-skill",
+                    "version": "1.0.0",
+                    "source": "official",
+                    "download_url": format!("{UNUSED_URL}/SKILL.md"),
+                    "sha256": Redactor::sha256_hex(CLEAN_SKILL.as_bytes()),
+                    "installed_at": "2026-01-01T00:00:00Z",
+                    "installed_path": "hub/test-skill",
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = SkillLockFile::load(&path).unwrap();
+        assert_eq!(loaded.get("test-skill").unwrap().lock_identifier, "");
+
+        let mut upgraded = loaded;
+        upgraded.upsert(super::SkillLockEntry {
+            lock_identifier: "official/test-skill".to_owned(),
+            ..upgraded.get("test-skill").unwrap().clone()
+        });
+        upgraded.save_atomic(&path).unwrap();
+        let round_tripped = SkillLockFile::load(&path).unwrap();
+        assert_eq!(
+            round_tripped.get("test-skill").unwrap().lock_identifier,
+            "official/test-skill"
+        );
+    }
+
+    /// An install records the derived lock identifier on its lock entry.
+    #[tokio::test]
+    async fn install_records_the_lock_identifier() {
+        let app = Router::new().route("/SKILL.md", get(|| async { CLEAN_SKILL }));
+        let base = serve(app).await;
+        let entry = hub_entry(&base, CLEAN_SKILL.as_bytes(), Vec::new());
+        let directory = tempdir().unwrap();
+        let installed = SkillsHubClient::new()
+            .with_allow_private(true)
+            .install(
+                &entry,
+                &directory.path().join("skills"),
+                &directory.path().join("skills.lock.json"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.lock_entry.lock_identifier, "official/test-skill");
+        assert_eq!(
+            SkillLockFile::load(&directory.path().join("skills.lock.json"))
+                .unwrap()
+                .get("test-skill")
+                .unwrap()
+                .lock_identifier,
+            "official/test-skill"
+        );
     }
 
     #[tokio::test]
