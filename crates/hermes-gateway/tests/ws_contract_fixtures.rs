@@ -219,6 +219,73 @@ impl WsClient {
             }
         }
     }
+
+    /// Read event frames until one of `event_type` arrives.
+    async fn next_event(&mut self, event_type: &str) -> Value {
+        loop {
+            let message = timeout(Duration::from_secs(10), self.socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if !message.is_text() {
+                continue;
+            }
+            let text = message.into_text().unwrap();
+            let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+            if frame.get("method").and_then(Value::as_str) == Some("event")
+                && frame.pointer("/params/type").and_then(Value::as_str) == Some(event_type)
+            {
+                return frame;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_ws_message_start_matches_frontend_peer_prompt_contract() {
+    let fixture = Fixture::new().await;
+    let mut client = WsClient::connect(fixture.address).await;
+    client
+        .rpc(
+            "session.create",
+            json!({"session_id": CONTRACT_SESSION, "model": CONTRACT_MODEL}),
+        )
+        .await;
+
+    let acknowledgement = client
+        .rpc(
+            "prompt.submit",
+            json!({
+                "session_id": CONTRACT_SESSION,
+                "text": "hello peer viewer",
+                "input_id": "contract-sub-1"
+            }),
+        )
+        .await;
+    assert_eq!(acknowledgement["result"], json!({"status": "streaming"}));
+
+    // The dashboard normalizes `params.type` + `params.payload`; every field
+    // below is consumed by `normalizeMessageStart` in `gatewayClient.ts`.
+    let start = client.next_event("message.start").await;
+    assert_eq!(start["params"]["session_id"], json!(CONTRACT_SESSION));
+    let payload = &start["params"]["payload"];
+    assert!(
+        payload["turn_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "start must stamp its turn: {start}"
+    );
+    assert_eq!(payload["user_text"], json!("hello peer viewer"));
+    assert_eq!(payload["user_submission_id"], json!("contract-sub-1"));
+    assert!(payload.get("user_attachment_refs").is_none());
+    assert!(payload.get("user_prompt_deferred").is_none());
+    assert!(payload.get("user_prompt_batch").is_none());
+
+    let complete = client.next_event("message.complete").await;
+    assert_eq!(complete["params"]["payload"]["status"], json!("complete"));
+    assert_eq!(
+        complete["params"]["payload"]["text"],
+        json!("contract response")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

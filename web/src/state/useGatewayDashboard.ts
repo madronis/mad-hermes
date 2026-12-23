@@ -58,6 +58,7 @@ import {
   mergeHydratedBackgroundMessages,
 } from "./backgroundResults";
 import { DEFAULT_MEMORY_PREVIEW, DEFAULT_TOOL_CATALOG } from "./offlineCatalog";
+import { appendPeerUserPrompt, peerPromptDefersHydration } from "./peerPrompts";
 import { SessionTranscriptCache } from "./sessionTranscriptCache";
 import {
   applySubagentUpdate,
@@ -295,6 +296,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
   pendingApprovalsRef.current = pendingApprovals;
 
   const inFlightApprovalKeysRef = useRef(new Set<string>());
+  // Session ids this connection holds a live subscription for: added while the
+  // subscribe RPC is in flight and kept only when the gateway reports an active
+  // turn. An idle, completed, or failed subscribe releases the id, and a turn
+  // settling clears it, so a later A -> B -> A switch can subscribe again.
+  const subscribedSessionsRef = useRef(new Set<string>());
   const connectionEpochRef = useRef(0);
   const prevConnectionStateRef = useRef<ConnectionState>(clientRef.current.connectionState);
   const sessionRequestSeqRef = useRef(0);
@@ -308,6 +314,16 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
   const sessionActionSeqRef = useRef(0);
   const sessionActionPendingRef = useRef(false);
 
+  // This window's own turn is running (it painted the optimistic prompt), so a
+  // peer prompt start must not be mistaken for a brand new bubble.
+  const isTurnRunningRef = useRef(isTurnRunning);
+  isTurnRunningRef.current = isTurnRunning;
+
+  // A peer prompt deferred its live bubble: read stored history at settle so
+  // the canonical row (a joined batch or quoted reply) replaces the guess.
+  const deferredPeerPromptRef = useRef(false);
+  const deferredBatchPeerPromptRef = useRef(false);
+
   const pendingApproval = pendingApprovals[0] ?? null;
   const pendingApprovalCount = pendingApprovals.length;
   const sessionActionPending = compactingSessionId !== null || undoingSessionId !== null;
@@ -320,6 +336,52 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     }
     transcriptsRef.current.set(activeSessionId, messages);
   }, [activeSessionId, messages]);
+
+  // Attach this window to the active session's live turn while connected, so
+  // a peer client's `message.start` and reply frames stream here without this
+  // window having submitted the turn. The gateway reports whether it now holds
+  // an active subscription: an idle or completed turn resolves `false`, so the
+  // session is forgotten and a later visit subscribes again once a new peer
+  // turn starts. Older gateways, failing RPCs, and client doubles without
+  // `subscribeTurn` degrade silently instead of surfacing an error.
+  useEffect(() => {
+    if (connectionState !== "connected" || activeSessionId === null) {
+      return;
+    }
+    const client = clientRef.current;
+    if (!client || typeof client.subscribeTurn !== "function") {
+      return;
+    }
+    const sessionId = activeSessionId;
+    if (subscribedSessionsRef.current.has(sessionId)) {
+      return;
+    }
+    subscribedSessionsRef.current.add(sessionId);
+    const connectionEpoch = connectionEpochRef.current;
+    // Only this attempt may release the id: a connection change clears the set
+    // and a late reply from the previous connection must not delete it again.
+    const releaseSubscription = (): void => {
+      if (connectionEpochRef.current !== connectionEpoch) {
+        return;
+      }
+      subscribedSessionsRef.current.delete(sessionId);
+    };
+    try {
+      void client
+        .subscribeTurn(sessionId)
+        .then((subscribed) => {
+          // Anything but an active subscription (idle, completed, legacy void)
+          // has nothing live to keep, so let a later peer turn subscribe again.
+          if (subscribed !== true) {
+            releaseSubscription();
+          }
+        })
+        .catch(releaseSubscription);
+    } catch {
+      releaseSubscription();
+      // A missing or throwing subscribeTurn must never break the dashboard.
+    }
+  }, [connectionState, activeSessionId]);
 
   const resetLiveAdminState = useCallback(() => {
     setManagedLocked(false);
@@ -346,9 +408,12 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     connectionEpochRef.current += 1;
     sessionRequestSeqRef.current += 1;
     turnRequestSeqRef.current += 1;
+    subscribedSessionsRef.current.clear();
     transcriptsRef.current.clear();
     messagesSessionIdRef.current = null;
     activeSessionRef.current = null;
+    deferredPeerPromptRef.current = false;
+    deferredBatchPeerPromptRef.current = false;
     setMessages([]);
     setActiveSessionId(null);
     setIsTurnRunning(false);
@@ -736,6 +801,39 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     }
   }, []);
 
+  // Replace the live transcript with stored history after a turn settles, but
+  // only while this window still shows the same session and no newer turn has
+  // started. Live background cards survive the merge.
+  const refreshActiveSessionHistory = useCallback(async (sessionId: string) => {
+    const client = clientRef.current;
+    if (!client || client.connectionState !== "connected") {
+      return;
+    }
+    const epoch = connectionEpochRef.current;
+    const sessionSeq = sessionRequestSeqRef.current;
+    const turnSeq = turnRequestSeqRef.current;
+    try {
+      const history = asRecordArrayField<Message>(
+        await client.getSessionHistory(sessionId),
+        "messages",
+        "history",
+      );
+      if (
+        connectionEpochRef.current !== epoch ||
+        sessionRequestSeqRef.current !== sessionSeq ||
+        turnRequestSeqRef.current !== turnSeq ||
+        activeSessionRef.current !== sessionId ||
+        messagesSessionIdRef.current !== sessionId
+      ) {
+        return;
+      }
+      setMessages((current) => mergeHydratedBackgroundMessages(history, current));
+    } catch (error) {
+      // A failed catch-up leaves the live transcript on screen.
+      setLastError(safeErrorMessage(error, "Failed to load session history"));
+    }
+  }, []);
+
   const handleGatewayEvent = useCallback(
     (notification: GatewayEventNotification) => {
       const { event, sessionId } = notification;
@@ -762,8 +860,14 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         return;
       }
 
-      if ((event.type === "turn_completed" || event.type === "turn_failed") && eventSessionId) {
-        updatePendingApprovals((prev) => prev.filter((item) => item.sessionId !== eventSessionId));
+      if (event.type === "turn_completed" || event.type === "turn_failed") {
+        const settledSessionId = eventSessionId || activeSessionRef.current;
+        if (settledSessionId) {
+          subscribedSessionsRef.current.delete(settledSessionId);
+          updatePendingApprovals((prev) =>
+            prev.filter((item) => item.sessionId !== settledSessionId),
+          );
+        }
       }
 
       const filterSessionId = event.type === "session_switched" ? sessionId : eventSessionId;
@@ -772,14 +876,31 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       }
 
       switch (event.type) {
-        case "message_start":
+        case "message_start": {
           setIsTurnRunning(true);
           if (isProducerNoticeKind(event.display_kind)) {
             setMessages((previous) =>
               appendBackgroundMessageStart(previous, event, new Date().toISOString()),
             );
+            break;
           }
+          // A peer client (Mobile, another window) started this turn: paint its
+          // message and attachments now, and let stored history replace a
+          // deferred prompt (a joined batch or quoted reply) at settle.
+          const deferred = peerPromptDefersHydration(event);
+          const awaitingLocalStart = isTurnRunningRef.current;
+          if (deferred) {
+            deferredPeerPromptRef.current = event.user_prompt_deferred === true;
+            deferredBatchPeerPromptRef.current = event.user_prompt_batch === true;
+            break;
+          }
+          const occurredAt = new Date().toISOString();
+          setMessages(
+            (previous) =>
+              appendPeerUserPrompt(previous, event, occurredAt, awaitingLocalStart).messages,
+          );
           break;
+        }
         case "turn_started":
           setIsTurnRunning(true);
           // A new turn prunes the finished rows the previous one left behind.
@@ -849,6 +970,8 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           setMessages(transcriptsRef.current.get(event.session_id) ?? []);
           setActiveSessionId(event.session_id);
           setIsTurnRunning(false);
+          deferredPeerPromptRef.current = false;
+          deferredBatchPeerPromptRef.current = false;
           setLoadingHistory(false);
           setStreamText("");
           setStreamReasoning("");
@@ -856,11 +979,15 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           setSubagentRollup(EMPTY_SUBAGENT_ROLLUP);
           setStatusBanner({ level: "info", message: `Switched to session “${event.title}”.` });
           break;
-        case "turn_completed":
+        case "turn_completed": {
           if (!eventSessionId && activeSessionRef.current) {
             const activeId = activeSessionRef.current;
             updatePendingApprovals((prev) => prev.filter((item) => item.sessionId !== activeId));
           }
+          const hydrateDeferredPrompt =
+            deferredPeerPromptRef.current || deferredBatchPeerPromptRef.current;
+          deferredPeerPromptRef.current = false;
+          deferredBatchPeerPromptRef.current = false;
           setIsTurnRunning(false);
           setStreamText("");
           setStreamReasoning("");
@@ -878,20 +1005,29 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
               },
             ];
           });
+          if (hydrateDeferredPrompt) {
+            const settledSession = eventSessionId || activeSessionRef.current;
+            if (settledSession) {
+              void refreshActiveSessionHistory(settledSession);
+            }
+          }
           setStatusBanner(null);
           break;
+        }
         case "turn_failed":
           if (!eventSessionId && activeSessionRef.current) {
             const activeId = activeSessionRef.current;
             updatePendingApprovals((prev) => prev.filter((item) => item.sessionId !== activeId));
           }
+          deferredPeerPromptRef.current = false;
+          deferredBatchPeerPromptRef.current = false;
           setIsTurnRunning(false);
           setStatusBanner({ level: "error", message: event.error });
           setLastError(event.error);
           break;
       }
     },
-    [updatePendingApprovals],
+    [refreshActiveSessionHistory, updatePendingApprovals],
   );
 
   useEffect(() => {
@@ -916,8 +1052,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         modelSwitchSeqRef.current += 1;
         modelsSeqRef.current += 1;
         sessionActionSeqRef.current += 1;
+        subscribedSessionsRef.current.clear();
         transcriptsRef.current.clear();
         messagesSessionIdRef.current = null;
+        deferredPeerPromptRef.current = false;
+        deferredBatchPeerPromptRef.current = false;
         setMessages([]);
         resetLiveAdminState();
         setMemory(DEFAULT_MEMORY_PREVIEW);
@@ -954,6 +1093,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     }
     connectionEpochRef.current += 1;
     const epoch = connectionEpochRef.current;
+    subscribedSessionsRef.current.clear();
     operationsRequestSeqRef.current += 1;
     memoryRequestSeqRef.current += 1;
     toolsetsSeqRef.current += 1;
@@ -1017,6 +1157,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     sessionActionSeqRef.current += 1;
     abortControllerRef.current?.abort();
     clientRef.current?.disconnect();
+    subscribedSessionsRef.current.clear();
     transcriptsRef.current.clear();
     messagesSessionIdRef.current = null;
     setMessages([]);
@@ -1115,6 +1256,8 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     setStreamReasoning("");
     setLiveTools([]);
     setIsTurnRunning(false);
+    deferredPeerPromptRef.current = false;
+    deferredBatchPeerPromptRef.current = false;
     setSubagentRollup(EMPTY_SUBAGENT_ROLLUP);
     const client = clientRef.current;
     if (client?.connectionState !== "connected") {
@@ -1172,6 +1315,8 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setMessages([]);
         setActiveSessionId(localSession.id);
         setIsTurnRunning(false);
+        deferredPeerPromptRef.current = false;
+        deferredBatchPeerPromptRef.current = false;
         setLoadingHistory(false);
         setStreamText("");
         setStreamReasoning("");
@@ -1183,6 +1328,8 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       const sessionSeq = sessionRequestSeqRef.current;
       turnRequestSeqRef.current += 1;
       setIsTurnRunning(false);
+      deferredPeerPromptRef.current = false;
+      deferredBatchPeerPromptRef.current = false;
       setLoadingHistory(false);
       setStreamText("");
       setStreamReasoning("");
@@ -1445,6 +1592,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         }
         setSessions((prev) => prev.filter((item) => item.id !== sessionId));
         updatePendingApprovals((prev) => prev.filter((item) => item.sessionId !== sessionId));
+        subscribedSessionsRef.current.delete(sessionId);
         // A deleted session has no transcript to show while a reopen is out.
         transcriptsRef.current.forget(sessionId);
         if (activeSessionRef.current === sessionId) {

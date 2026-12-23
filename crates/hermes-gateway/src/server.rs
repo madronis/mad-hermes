@@ -30,8 +30,8 @@ use hermes_agent::{
 };
 use hermes_core::{
     AgentEvent, ApprovalAudience, ApprovalChoice, ApprovalMode, GatewayConfig, HermesConfig,
-    HermesError, HermesHome, HermesResult, Message, SecretScope, SessionId, SessionMetadata,
-    TokenUsage,
+    HermesError, HermesHome, HermesResult, Message, PeerUserPrompt, SecretScope, SessionId,
+    SessionMetadata, TokenUsage, start_user_prompt,
 };
 use hermes_cron::CronScheduler;
 use hermes_security::approval::{PreapprovedEnableOutcome, PreapprovedRegistry, SkippedReport};
@@ -1897,6 +1897,49 @@ struct SessionTurnHubInner {
     active: HashMap<String, ActiveSessionTurn>,
     completed: HashMap<String, SessionTurnCompleted>,
     completed_order: VecDeque<String>,
+    /// Active subscriber identity keyed by `(conn_id, session_id)`.
+    ///
+    /// A connection gets at most one live subscriber task per session turn, so
+    /// a repeated `turn.subscribe` cannot duplicate every delta and completion.
+    subscribers: HashMap<(u64, String), String>,
+}
+
+/// Outcome of attaching one WebSocket connection to a session turn.
+enum SessionTurnSubscribeOutcome {
+    Active {
+        subscription: SessionTurnSubscription,
+        registration: SessionTurnSubscriberRegistration,
+    },
+    Completed(SessionTurnSubscription),
+    AlreadySubscribed {
+        turn_id: String,
+    },
+    Idle,
+}
+
+/// Removes a connection's subscriber registration when its task exits.
+struct SessionTurnSubscriberRegistration {
+    hub: Arc<SessionTurnHub>,
+    conn_id: u64,
+    session_id: String,
+    turn_id: String,
+}
+
+impl Drop for SessionTurnSubscriberRegistration {
+    fn drop(&mut self) {
+        let mut inner = match self.hub.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let key = (self.conn_id, self.session_id.clone());
+        if inner
+            .subscribers
+            .get(&key)
+            .is_some_and(|turn_id| turn_id == &self.turn_id)
+        {
+            inner.subscribers.remove(&key);
+        }
+    }
 }
 
 /// Session-owned turns survive the WebSocket connection that started them.
@@ -1974,6 +2017,7 @@ impl SessionTurnHub {
         }
     }
 
+    #[cfg(test)]
     fn subscribe(
         &self,
         session_id: &str,
@@ -2009,6 +2053,80 @@ impl SessionTurnHub {
             events: receiver,
             completed: Some(completed),
         }))
+    }
+
+    /// Attach one connection at most once to a session's active turn.
+    ///
+    /// The initiator's subscriber and a later `turn.subscribe` share the same
+    /// registration. A repeated request returns `AlreadySubscribed` instead of
+    /// creating a second receiver, while a completed snapshot is replayed
+    /// without spawning a subscriber. The returned registration clears itself
+    /// on drop, including task cancellation or connection teardown.
+    fn subscribe_for_connection(
+        self: &Arc<Self>,
+        conn_id: u64,
+        session_id: &str,
+    ) -> Result<SessionTurnSubscribeOutcome, (i64, String)> {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let active = inner.active.get(session_id).map(|active| {
+            (
+                active.turn_id.clone(),
+                active.mode,
+                active.start_payload.clone(),
+                active.events.clone(),
+            )
+        });
+        if let Some((turn_id, mode, start_payload, events)) = active {
+            let key = (conn_id, session_id.to_owned());
+            if inner
+                .subscribers
+                .get(&key)
+                .is_some_and(|registered| registered == &turn_id)
+            {
+                return Ok(SessionTurnSubscribeOutcome::AlreadySubscribed { turn_id });
+            }
+            if events.receiver_count() >= MAX_LIVE_TURN_SUBSCRIBERS_PER_SESSION {
+                return Err((
+                    -32029,
+                    "Too many live turn subscribers for this session".to_owned(),
+                ));
+            }
+            let receiver = events.subscribe();
+            inner.subscribers.insert(key, turn_id.clone());
+            let registration = SessionTurnSubscriberRegistration {
+                hub: Arc::clone(self),
+                conn_id,
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.clone(),
+            };
+            return Ok(SessionTurnSubscribeOutcome::Active {
+                subscription: SessionTurnSubscription {
+                    turn_id,
+                    mode,
+                    start_payload,
+                    events: receiver,
+                    completed: None,
+                },
+                registration,
+            });
+        }
+        let Some(completed) = inner.completed.get(session_id).cloned() else {
+            return Ok(SessionTurnSubscribeOutcome::Idle);
+        };
+        let (sender, receiver) = broadcast::channel(1);
+        drop(sender);
+        Ok(SessionTurnSubscribeOutcome::Completed(
+            SessionTurnSubscription {
+                turn_id: completed.turn_id.clone(),
+                mode: WsTurnMode::Native,
+                start_payload: json!({}),
+                events: receiver,
+                completed: Some(completed),
+            },
+        ))
     }
 
     fn active_turn_id(&self, session_id: &str) -> Option<String> {
@@ -8237,44 +8355,65 @@ async fn handle_ws_request(
     if matches!(method, "turn.subscribe" | "session.turn.subscribe") {
         return Some(match required_ws_session(&params) {
             Ok(session_id) => match connection.claim(&session_id) {
-                Ok(_) => match state.session_turns.subscribe(session_id.as_str()) {
-                    Ok(Some(subscription)) => {
+                Ok(_) => match state
+                    .session_turns
+                    .subscribe_for_connection(connection.conn_id, session_id.as_str())
+                {
+                    Ok(SessionTurnSubscribeOutcome::Active {
+                        subscription,
+                        registration,
+                    }) => {
                         let turn_id = subscription.turn_id.clone();
-                        if let Some(completed) = subscription.completed.as_ref() {
-                            ws_rpc_result(
-                                response_id,
-                                json!({
-                                    "session_id": session_id,
-                                    "turn_id": turn_id,
-                                    "status": completed.stop.subscribe_status(),
-                                    "subscribed": false,
-                                    "response": completed.content,
-                                    "usage": completed.usage,
-                                    "error": completed.stop.error_message(),
-                                    "steer_evidence": completed.steer_evidence,
-                                }),
-                            )
-                        } else {
-                            spawn_session_turn_subscriber(
-                                state,
-                                outgoing.clone(),
-                                session_id.clone(),
-                                subscription,
-                                true,
-                                tasks,
-                            );
-                            ws_rpc_result(
-                                response_id,
-                                json!({
-                                    "session_id": session_id,
-                                    "turn_id": turn_id,
-                                    "status": "running",
-                                    "subscribed": true,
-                                }),
-                            )
-                        }
+                        spawn_session_turn_subscriber(
+                            state,
+                            outgoing.clone(),
+                            session_id.clone(),
+                            subscription,
+                            registration,
+                            true,
+                            tasks,
+                        );
+                        ws_rpc_result(
+                            response_id,
+                            json!({
+                                "session_id": session_id,
+                                "turn_id": turn_id,
+                                "status": "running",
+                                "subscribed": true,
+                            }),
+                        )
                     }
-                    Ok(None) => ws_rpc_result(
+                    Ok(SessionTurnSubscribeOutcome::AlreadySubscribed { turn_id }) => {
+                        ws_rpc_result(
+                            response_id,
+                            json!({
+                                "session_id": session_id,
+                                "turn_id": turn_id,
+                                "status": "running",
+                                "subscribed": true,
+                            }),
+                        )
+                    }
+                    Ok(SessionTurnSubscribeOutcome::Completed(subscription)) => {
+                        let turn_id = subscription.turn_id.clone();
+                        let completed = subscription.completed.as_ref();
+                        ws_rpc_result(
+                            response_id,
+                            json!({
+                                "session_id": session_id,
+                                "turn_id": turn_id,
+                                "status": completed.map_or("completed", |completed| {
+                                    completed.stop.subscribe_status()
+                                }),
+                                "subscribed": false,
+                                "response": completed.map(|completed| completed.content.as_str()),
+                                "usage": completed.map(|completed| completed.usage),
+                                "error": completed.and_then(|completed| completed.stop.error_message()),
+                                "steer_evidence": completed.map(|completed| &completed.steer_evidence),
+                            }),
+                        )
+                    }
+                    Ok(SessionTurnSubscribeOutcome::Idle) => ws_rpc_result(
                         response_id,
                         json!({
                             "session_id": session_id,
@@ -8851,6 +8990,51 @@ pub(crate) enum WsTurnMode {
     PromptSubmit,
 }
 
+/// The `message.start` payload for one WebSocket turn.
+///
+/// Every start frame carries the turn identity so a re-sent frame is recognized
+/// as the same turn. A producer notice keeps its async-result card; a visible
+/// human prompt carries the public prompt fields a peer viewer needs to paint
+/// the user's message and attachments live (`hermes_core::peer_prompt`). Both
+/// the gateway's and the active profile's registered secrets are redacted
+/// before the frame is broadcast, and the prompt itself never carries sender
+/// ids, tokens, or attachment provenance.
+fn ws_turn_start_payload(
+    prompt: &str,
+    input_id: Option<&str>,
+    display_kind: Option<&str>,
+    turn_id: &str,
+    secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
+) -> Value {
+    if let Some(display_kind) = display_kind {
+        let start_text = redact_with_secret_scopes(
+            prompt.to_owned(),
+            secrets,
+            profile_secrets,
+            |text, secrets| Redactor::redact_text(&text, secrets),
+        );
+        return json!({
+            "turn_id": turn_id,
+            "text": start_text,
+            "display_kind": display_kind,
+        });
+    }
+    let fields = start_user_prompt(&PeerUserPrompt {
+        text: prompt,
+        submission_id: input_id,
+        ..PeerUserPrompt::default()
+    });
+    let mut payload = fields.to_json_object();
+    payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    redact_with_secret_scopes(
+        Value::Object(payload),
+        secrets,
+        profile_secrets,
+        redact_json_value_with_secrets,
+    )
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn spawn_ws_turn(
     state: &Arc<RuntimeState>,
@@ -8985,23 +9169,14 @@ async fn spawn_ws_turn(
         display_kind,
     };
     let profile_secrets = state.agent.profile_secrets();
-    let start_payload = if let Some(display_kind) = approval_context.display_kind.as_ref() {
-        let start_text = redact_with_secret_scopes(
-            prompt.clone(),
-            state.secrets(),
-            profile_secrets.as_deref(),
-            |text, secrets| Redactor::redact_text(&text, secrets),
-        );
-        json!({
-            "turn_id": approval_context.turn_id.as_str(),
-            "text": start_text,
-            "display_kind": display_kind,
-        })
-    } else {
-        // Ordinary human turns keep the upstream empty start payload; only a
-        // producer notice identifies its persisted row before it lands.
-        json!({})
-    };
+    let start_payload = ws_turn_start_payload(
+        &prompt,
+        input_id.as_deref(),
+        approval_context.display_kind.as_deref(),
+        approval_context.turn_id.as_str(),
+        state.secrets(),
+        profile_secrets.as_deref(),
+    );
     if !immediate_control {
         if mode == WsTurnMode::PromptSubmit {
             let mut shutdown = state.shutdown.clone();
@@ -9024,12 +9199,19 @@ async fn spawn_ws_turn(
             mode,
             start_payload.clone(),
         );
-        if let Ok(Some(subscription)) = state.session_turns.subscribe(session_id.as_str()) {
+        if let Ok(SessionTurnSubscribeOutcome::Active {
+            subscription,
+            registration,
+        }) = state
+            .session_turns
+            .subscribe_for_connection(principal_id, session_id.as_str())
+        {
             spawn_session_turn_subscriber(
                 state,
                 outgoing.clone(),
                 session_id.clone(),
                 subscription,
+                registration,
                 false,
                 tasks,
             );
@@ -9500,6 +9682,7 @@ fn spawn_session_turn_subscriber(
     outgoing: SharedSender,
     session_id: SessionId,
     subscription: SessionTurnSubscription,
+    registration: SessionTurnSubscriberRegistration,
     emit_native_completed: bool,
     tasks: &mut JoinSet<()>,
 ) {
@@ -9508,6 +9691,7 @@ fn spawn_session_turn_subscriber(
     let gateway_secrets = state.secrets().cloned();
     let profile_secrets = state.agent.profile_secrets();
     tasks.spawn(async move {
+        let _registration = registration;
         let SessionTurnSubscription {
             turn_id,
             mode,
@@ -9546,8 +9730,13 @@ fn spawn_session_turn_subscriber(
             upstream_finished: false,
             saw_message_start: false,
         };
-        if emit_native_completed && mode == WsTurnMode::PromptSubmit {
-            subscriber.saw_message_start = true;
+        if emit_native_completed {
+            // A viewer that subscribed to someone else's turn gets the start
+            // frame first, whatever mode the turn runs in, so it paints the
+            // peer's user message and attachments instead of only the reply.
+            // The submitting connection subscribes with `emit_native_completed`
+            // false and already received its own start.
+            subscriber.saw_message_start = mode == WsTurnMode::PromptSubmit;
             if !subscriber.send_message_start().await {
                 return;
             }
@@ -20662,6 +20851,153 @@ mod security_hardening_tests {
         .await;
         assert_eq!(accepted["result"]["status"], "running", "{accepted}");
         assert_eq!(accepted["result"]["subscribed"], true, "{accepted}");
+    }
+
+    #[tokio::test]
+    async fn repeated_turn_subscribe_on_one_connection_delivers_each_event_once() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let session = SessionId("single-subscriber-turn".to_owned());
+        let _events = runtime.session_turns.begin(
+            session.as_str(),
+            "turn-once",
+            WsTurnMode::PromptSubmit,
+            json!({ "turn_id": "turn-once", "text": "hello" }),
+        );
+
+        let (outgoing, mut outgoing_rx) = mpsc::channel(16);
+        let turn_permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let control_permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut tasks = JoinSet::new();
+        let mut connection = WsConnectionState::new(&runtime);
+
+        for id in [1_i64, 2] {
+            let response = handle_ws_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "turn.subscribe",
+                    "params": { "session_id": session.as_str() },
+                }),
+                &runtime,
+                &outgoing,
+                &turn_permits,
+                &control_permits,
+                &mut tasks,
+                &mut connection,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response["result"]["session_id"], session.as_str());
+            assert_eq!(response["result"]["turn_id"], "turn-once");
+            assert_eq!(response["result"]["status"], "running");
+            assert_eq!(response["result"]["subscribed"], true);
+        }
+        assert_eq!(tasks.len(), 1, "a duplicate subscribe spawned another task");
+
+        runtime.session_turns.publish(
+            session.as_str(),
+            "turn-once",
+            SessionTurnEvent::Agent(AgentEvent::TextDelta {
+                delta: "streamed once".to_owned(),
+            }),
+        );
+        runtime.session_turns.complete(
+            session.as_str(),
+            SessionTurnCompleted {
+                turn_id: "turn-once".to_owned(),
+                content: "answer once".to_owned(),
+                usage: TokenUsage::default(),
+                stop: TurnStopReason::Completed,
+                steer_evidence: BTreeMap::new(),
+            },
+        );
+
+        let mut event_names = Vec::new();
+        let mut streamed = String::new();
+        let mut completed_text = None;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let message = outgoing_rx.recv().await.unwrap();
+                let WsMessage::Text(text) = message else {
+                    continue;
+                };
+                let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                if frame["method"] != "event" {
+                    continue;
+                }
+                let event_name = frame
+                    .pointer("/params/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                event_names.push(event_name.clone());
+                if event_name == "message.delta" {
+                    if let Some(delta) = frame
+                        .pointer("/params/payload/text")
+                        .and_then(Value::as_str)
+                    {
+                        streamed.push_str(delta);
+                    }
+                } else if event_name == "message.complete" {
+                    completed_text = frame
+                        .pointer("/params/payload/text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            event_names
+                .iter()
+                .filter(|name| name.as_str() == "message.start")
+                .count(),
+            1,
+            "{event_names:?}"
+        );
+        assert_eq!(
+            event_names
+                .iter()
+                .filter(|name| name.as_str() == "message.delta")
+                .count(),
+            1,
+            "{event_names:?}"
+        );
+        assert_eq!(
+            event_names
+                .iter()
+                .filter(|name| name.as_str() == "message.complete")
+                .count(),
+            1,
+            "{event_names:?}"
+        );
+        assert_eq!(streamed, "streamed once");
+        assert_eq!(completed_text.as_deref(), Some("answer once"));
+
+        tokio::time::timeout(Duration::from_secs(2), tasks.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(tasks.is_empty());
+        assert!(
+            runtime
+                .session_turns
+                .inner
+                .lock()
+                .unwrap()
+                .subscribers
+                .is_empty(),
+            "subscriber registration leaked after task exit"
+        );
     }
 
     #[test]

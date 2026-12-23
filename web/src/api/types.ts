@@ -49,6 +49,13 @@ export interface Message {
   display_kind?: string | null;
   message_uid?: string | null;
   live_background?: boolean;
+  /** Stored presentation metadata; a queued correction's row records its
+   *  `submission_id` here so a peer bubble can be matched to the row. */
+  display_metadata?: Record<string, unknown> | null;
+  /** Client-side submission identity for an optimistic or peer user bubble. */
+  submission_id?: string | null;
+  /** Bounded `@image:` / `@file:` refs a peer user bubble renders below its text. */
+  attachment_refs?: string[];
   created_at: string;
 }
 
@@ -371,10 +378,21 @@ export type AgentEvent =
   | {
       type: "message_start";
       session_id: string;
+      /** Turn identity stamped by the gateway; empty only for legacy frames. */
       turn_id: string;
       text: string;
       display_kind?: string;
       display_text?: string;
+      /** Public prompt text for a viewer that did not submit this turn. */
+      user_text?: string;
+      /** Bounded `@image:` / `@file:` refs staged for the peer prompt. */
+      user_attachment_refs?: string[];
+      /** The submitting client's idempotent submission id. */
+      user_submission_id?: string;
+      /** The viewer hydrates the canonical stored row when the turn settles. */
+      user_prompt_deferred?: boolean;
+      /** The deferred prompt is a compiled queue batch joining several sends. */
+      user_prompt_batch?: boolean;
     }
   | { type: "text_delta"; delta: string }
   | { type: "reasoning_delta"; delta: string }

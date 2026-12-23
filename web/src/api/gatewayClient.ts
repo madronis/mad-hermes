@@ -6,6 +6,11 @@ import {
   MAX_ERROR_TEXT_BYTES,
 } from "@/lib/errorText";
 import {
+  boundedPeerAttachmentRefs,
+  hasPeerUserPrompt,
+  MAX_PEER_PROMPT_TEXT_CHARS,
+} from "@/lib/peerPrompt";
+import {
   type AgentEvent,
   type ApprovalChoice,
   type ApprovalRespondResult,
@@ -740,12 +745,32 @@ export function normalizeMessageStart(raw: unknown): AgentEvent | null {
     return null;
   }
   const payload = asRecord(params.payload);
-  const turnId = asString(payload?.turn_id);
-  if (!payload || !turnId) {
+  if (!payload) {
     return null;
   }
+  const turnId = asString(payload.turn_id);
   const displayKind = asString(payload.display_kind);
   const displayText = asString(payload.display_text);
+  const rawUserText = asString(payload.user_text);
+  const oversizedUserText = rawUserText.length > MAX_PEER_PROMPT_TEXT_CHARS;
+  const userText = oversizedUserText ? "" : rawUserText;
+  const userAttachmentRefs = boundedPeerAttachmentRefs(payload.user_attachment_refs);
+  const userSubmissionId = asString(payload.user_submission_id).trim();
+  const userPromptDeferred = payload.user_prompt_deferred === true || oversizedUserText;
+  const userPromptBatch = payload.user_prompt_batch === true;
+  const peerFields = {
+    user_text: userText,
+    user_attachment_refs: userAttachmentRefs,
+    user_submission_id: userSubmissionId,
+    user_prompt_deferred: userPromptDeferred,
+    user_prompt_batch: userPromptBatch,
+  };
+  // A start frame is only meaningful with its turn identity or, for a peer
+  // prompt, at least one public prompt field. Anything else is a legacy frame
+  // with nothing for the dashboard to paint.
+  if (!turnId && !hasPeerUserPrompt(peerFields)) {
+    return null;
+  }
   return {
     type: "message_start",
     session_id: asString(params.session_id ?? params.sessionId),
@@ -753,7 +778,80 @@ export function normalizeMessageStart(raw: unknown): AgentEvent | null {
     text: asString(payload.text),
     ...(displayKind ? { display_kind: displayKind } : {}),
     ...(displayText ? { display_text: displayText } : {}),
+    ...(userText ? { user_text: userText } : {}),
+    ...(userAttachmentRefs.length > 0 ? { user_attachment_refs: userAttachmentRefs } : {}),
+    ...(userSubmissionId ? { user_submission_id: userSubmissionId } : {}),
+    ...(userPromptDeferred ? { user_prompt_deferred: true } : {}),
+    ...(userPromptBatch ? { user_prompt_batch: true } : {}),
   };
+}
+
+/**
+ * Normalize the upstream (`prompt.submit`) reply frames a peer viewer can
+ * receive: `message.delta` and `message.complete`. The submitting connection
+ * streams native events instead, so these only arrive for a turn this window
+ * subscribed to. A non-complete terminal status surfaces as `turn_failed`.
+ */
+export function normalizeUpstreamMessageEvent(raw: unknown): AgentEvent | null {
+  const params = asRecord(raw);
+  const payload = asRecord(params?.payload);
+  if (!params || !payload) {
+    return null;
+  }
+  const sessionId = asString(params.session_id ?? params.sessionId);
+  switch (asString(params.type)) {
+    case "message.delta": {
+      const delta = asString(payload.text);
+      return delta ? { type: "text_delta", delta } : null;
+    }
+    case "message.complete": {
+      const status = asString(payload.status);
+      if (!status || status === "complete") {
+        return {
+          type: "turn_completed",
+          session_id: sessionId,
+          final_response: asString(payload.text),
+          usage: asUsage(normalizeUpstreamUsage(payload.usage)),
+        };
+      }
+      const fallback = status === "interrupted" ? "Turn interrupted" : "Turn failed";
+      return {
+        type: "turn_failed",
+        session_id: sessionId,
+        error: boundedErrorText(asString(payload.error, fallback)),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Copy the gateway's upstream usage aliases onto their native `TokenUsage`
+ * key names so a subscribed viewer's `message.complete` carries real token
+ * counts. The gateway reports `input`, `output`, `reasoning`, `cache_read`,
+ * and `cache_write`; a native snake_case key already present wins over its
+ * upstream alias, and `asUsage` still bounds every value it reads.
+ */
+function normalizeUpstreamUsage(value: unknown): unknown {
+  const rec = asRecord(value);
+  if (!rec) {
+    return value;
+  }
+  const usage: Record<string, unknown> = { ...rec };
+  const aliases: ReadonlyArray<readonly [string, string]> = [
+    ["input", "input_tokens"],
+    ["output", "output_tokens"],
+    ["reasoning", "reasoning_tokens"],
+    ["cache_read", "cache_read_tokens"],
+    ["cache_write", "cache_write_tokens"],
+  ];
+  for (const [upstream, native] of aliases) {
+    if (usage[native] === undefined && rec[upstream] !== undefined) {
+      usage[native] = rec[upstream];
+    }
+  }
+  return usage;
 }
 
 export interface ParsedSseFrame {
@@ -2272,7 +2370,10 @@ export class HermesGatewayClient {
       if (parsed.method === "event") {
         const params = asRecord(parsed.params);
         const sessionId = asString(params?.session_id ?? params?.sessionId);
-        const event = normalizeAgentEvent(params?.event) ?? normalizeMessageStart(params);
+        const event =
+          normalizeAgentEvent(params?.event) ??
+          normalizeMessageStart(params) ??
+          normalizeUpstreamMessageEvent(params);
         if (event) {
           const notification: GatewayEventNotification = { sessionId, event };
           for (const listener of this.#eventListeners) {
@@ -2381,6 +2482,20 @@ export class HermesGatewayClient {
 
   cancelTurn(sessionId: string): Promise<TurnCancelResult> {
     return this.request<TurnCancelResult>("turn.cancel", { session_id: sessionId });
+  }
+
+  /**
+   * Attach this connection to the session's currently running turn so its
+   * `message.start` and reply frames arrive live without this window having
+   * submitted the turn. Resolves `true` only when the gateway reports an active
+   * subscription; an idle or already completed turn resolves `false`, so
+   * callers can forget the session and subscribe again when a later peer turn
+   * starts. A live subscription ends by itself when the turn settles or the
+   * socket closes; the gateway has no unsubscribe RPC.
+   */
+  async subscribeTurn(sessionId: string): Promise<boolean> {
+    const result = await this.request<unknown>("turn.subscribe", { session_id: sessionId });
+    return asRecord(result)?.subscribed === true;
   }
 
   respondApproval(

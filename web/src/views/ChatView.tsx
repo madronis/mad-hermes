@@ -4,6 +4,8 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
+  Image as ImageIcon,
+  Paperclip,
   Plus,
   Send,
   Square,
@@ -21,6 +23,7 @@ import type {
 } from "@/api/types";
 import { SafeMarkdown } from "@/components/SafeMarkdown";
 import { ToolExecutionCard } from "@/components/ToolExecutionCard";
+import { attachmentRefLabel } from "@/lib/peerPrompt";
 import type { ChatTransportMode } from "@/state/useGatewayDashboard";
 import { Alert, Badge, Button, Card, CardContent, CardHeader } from "../ui";
 
@@ -311,6 +314,31 @@ export function ChatView({
             ) : null}
 
             <SafeMarkdown text={msg.content} />
+
+            {msg.attachment_refs && msg.attachment_refs.length > 0 ? (
+              <ul aria-label="Prompt attachments" className="mt-2 flex flex-wrap gap-1.5">
+                {msg.attachment_refs.map((ref) => (
+                  <li
+                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-line-subtle bg-inset px-2 py-1 text-[11px] text-content-secondary"
+                    key={ref}
+                    title={ref}
+                  >
+                    {ref.startsWith("@image:") ? (
+                      <ImageIcon
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 text-accent-text"
+                      />
+                    ) : (
+                      <Paperclip
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 text-accent-text"
+                      />
+                    )}
+                    <span className="truncate">{attachmentRefLabel(ref)}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </article>
         ))}
 

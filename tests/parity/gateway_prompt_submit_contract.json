@@ -1,11 +1,12 @@
 {
-  "upstream_sha": "37ed0a66f956e69c7d05689d7cdaa23feedd1cee",
+  "upstream_sha": "bbf8648fa950dda49851db583af44fc9c961bd8a",
   "upstream_paths": [
+    "gateway/session_display.py",
+    "tui_gateway/contracts/events.py",
     "tui_gateway/contracts/prompt_voice.py",
-    "tui_gateway/contracts/sessions.py",
-    "tui_gateway/contracts/events.py"
+    "tui_gateway/contracts/sessions.py"
   ],
-  "derivation": "Derived from upstream TUI prompt, session, and event wire contracts.",
+  "derivation": "Derived from upstream TUI prompt, session, and event wire contracts plus the gateway's public peer-prompt fields (gateway/session_display.py).",
   "family": "gateway_prompt_submit_contract",
   "description": "A scripted submission with an immediate streaming result and ordered message events.",
   "session_id": "golden-session",
@@ -38,7 +39,10 @@
       "params": {
         "type": "message.start",
         "session_id": "golden-session",
-        "payload": {}
+        "payload": {
+          "turn_id": "<turn-id>",
+          "user_text": "Golden input"
+        }
       }
     },
     {

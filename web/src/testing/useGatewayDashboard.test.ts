@@ -46,6 +46,7 @@ interface FakeClientHandle {
   sendTurn: ReturnType<
     typeof vi.fn<(sessionId: string, prompt: string) => Promise<TurnSendResult>>
   >;
+  subscribeTurn: ReturnType<typeof vi.fn<(sessionId: string) => Promise<boolean>>>;
   respondApproval: ReturnType<
     typeof vi.fn<
       (
@@ -124,6 +125,7 @@ function createFakeClient(initialState: ConnectionState = "connected"): FakeClie
       usage: { input_tokens: 1, output_tokens: 1 },
     }),
   );
+  const subscribeTurn = vi.fn<(sessionId: string) => Promise<boolean>>(async () => true);
   const respondApproval = vi.fn<
     (
       approvalId: string,
@@ -292,6 +294,7 @@ function createFakeClient(initialState: ConnectionState = "connected"): FakeClie
     createSession,
     getSessionHistory,
     sendTurn,
+    subscribeTurn,
     respondApproval,
     disconnect: vi.fn(),
     configure,
@@ -332,6 +335,7 @@ function createFakeClient(initialState: ConnectionState = "connected"): FakeClie
     createSession,
     getSessionHistory,
     sendTurn,
+    subscribeTurn,
     respondApproval,
     configure,
     connect,
@@ -2256,5 +2260,366 @@ describe("useGatewayDashboard async epoch guards", () => {
       "stale reply for sess-a",
     );
     expect(fake.listSessions).toHaveBeenCalledTimes(listCallsBefore);
+  });
+});
+
+describe("useGatewayDashboard peer prompts", () => {
+  it("paints a peer client's live prompt once and keeps its attachments", async () => {
+    const fake = createFakeClient("connected");
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-peer");
+    });
+    const historyCalls = fake.getSessionHistory.mock.calls.length;
+
+    const peerStart: GatewayEventNotification = {
+      sessionId: "sess-peer",
+      event: {
+        type: "message_start",
+        session_id: "sess-peer",
+        turn_id: "turn-peer-1",
+        text: "",
+        user_text: "Look at these screenshots",
+        user_attachment_refs: ["@image:/tmp/err 1.png"],
+        user_submission_id: "sub-phone-1",
+      },
+    };
+
+    await act(async () => {
+      fake.emit(peerStart);
+      // A re-sent frame of the same turn must not paint a second row.
+      fake.emit(peerStart);
+    });
+
+    expect(result.current.isTurnRunning).toBe(true);
+    expect(result.current.messages).toHaveLength(1);
+    expect(result.current.messages[0]).toMatchObject({
+      role: "user",
+      content: "Look at these screenshots",
+      message_uid: "user-sub-phone-1",
+      submission_id: "sub-phone-1",
+      attachment_refs: ["@image:/tmp/err 1.png"],
+    });
+
+    await act(async () => {
+      fake.emit({
+        sessionId: "sess-peer",
+        event: {
+          type: "turn_completed",
+          session_id: "sess-peer",
+          final_response: "peer reply",
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      });
+    });
+
+    expect(result.current.messages.map((message) => message.content)).toEqual([
+      "Look at these screenshots",
+      "peer reply",
+    ]);
+    // Nothing was deferred, so no extra stored-history read is needed.
+    expect(fake.getSessionHistory).toHaveBeenCalledTimes(historyCalls);
+  });
+
+  it("hydrates a deferred peer prompt from stored history when the turn settles", async () => {
+    const fake = createFakeClient("connected");
+    fake.getSessionHistory.mockResolvedValueOnce([]);
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-peer");
+    });
+    expect(fake.getSessionHistory).toHaveBeenCalledTimes(1);
+
+    fake.getSessionHistory.mockResolvedValueOnce([
+      {
+        role: "user",
+        content: "[Internal notification, not user input]\njob done\n\n[User message]\nhello",
+        created_at: "2026-01-01T00:00:01Z",
+      },
+      { role: "assistant", content: "joined reply", created_at: "2026-01-01T00:00:02Z" },
+    ]);
+
+    await act(async () => {
+      fake.emit({
+        sessionId: "sess-peer",
+        event: {
+          type: "message_start",
+          session_id: "sess-peer",
+          turn_id: "turn-batch-1",
+          text: "",
+          user_submission_id: "sub-batch-1",
+          user_prompt_deferred: true,
+          user_prompt_batch: true,
+        },
+      });
+    });
+    expect(result.current.messages).toEqual([]);
+
+    await act(async () => {
+      fake.emit({
+        sessionId: "sess-peer",
+        event: {
+          type: "turn_completed",
+          session_id: "sess-peer",
+          final_response: "joined reply",
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(fake.getSessionHistory).toHaveBeenCalledTimes(2);
+      expect(result.current.messages.map((message) => message.content)).toEqual([
+        "[Internal notification, not user input]\njob done\n\n[User message]\nhello",
+        "joined reply",
+      ]);
+    });
+  });
+
+  it("does not duplicate this window's optimistic prompt when its start arrives", async () => {
+    const fake = createFakeClient("connected");
+    const pendingTurn = deferred<TurnSendResult>();
+    fake.sendTurn.mockReturnValueOnce(pendingTurn.promise);
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-own");
+    });
+
+    let sending!: Promise<void>;
+    act(() => {
+      sending = result.current.sendMessage("typed here");
+    });
+    expect(result.current.messages.map((message) => message.content)).toEqual(["typed here"]);
+
+    await act(async () => {
+      fake.emit({
+        sessionId: "sess-own",
+        event: {
+          type: "message_start",
+          session_id: "sess-own",
+          turn_id: "turn-own",
+          text: "",
+          user_text: "typed here",
+        },
+      });
+    });
+    expect(result.current.messages.map((message) => message.content)).toEqual(["typed here"]);
+
+    await act(async () => {
+      pendingTurn.resolve({
+        session_id: "sess-own",
+        response: "own reply",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+      await sending;
+    });
+    expect(result.current.messages.map((message) => message.content)).toEqual([
+      "typed here",
+      "own reply",
+    ]);
+  });
+
+  it("subscribes to the active session's live turn while connected", async () => {
+    const fake = createFakeClient("connected");
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    // No active session yet: nothing to subscribe to.
+    expect(fake.subscribeTurn).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await result.current.selectSession("sess-peer");
+    });
+    expect(fake.subscribeTurn).toHaveBeenCalledTimes(1);
+    expect(fake.subscribeTurn).toHaveBeenCalledWith("sess-peer");
+
+    // Switching sessions re-subscribes to the newly active session.
+    await act(async () => {
+      await result.current.selectSession("sess-other");
+    });
+    expect(fake.subscribeTurn).toHaveBeenLastCalledWith("sess-other");
+
+    // While disconnected the dashboard must not subscribe, even for a new selection.
+    act(() => {
+      fake.setConnectionState("disconnected");
+    });
+    await act(async () => {
+      await result.current.selectSession("sess-third");
+    });
+    expect(fake.subscribeTurn).toHaveBeenLastCalledWith("sess-other");
+
+    // Reconnecting subscribes again to the session that is active by then.
+    act(() => {
+      fake.setConnectionState("connected");
+    });
+    expect(fake.subscribeTurn).toHaveBeenLastCalledWith("sess-third");
+  });
+
+  it("keeps A -> B -> A mid-turn switch free of duplicate text or reply bubbles", async () => {
+    const fake = createFakeClient("connected");
+    const subscriptionCounts = new Map<string, number>();
+    fake.subscribeTurn.mockImplementation(async (sessionId) => {
+      subscriptionCounts.set(sessionId, (subscriptionCounts.get(sessionId) ?? 0) + 1);
+      return true;
+    });
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+    expect(subscriptionCounts.get("sess-a")).toBe(1);
+
+    const deliverForSubscribers = (notification: GatewayEventNotification): void => {
+      const subscribers = subscriptionCounts.get(notification.sessionId) ?? 0;
+      for (let index = 0; index < subscribers; index += 1) {
+        fake.emit(notification);
+      }
+    };
+
+    act(() => {
+      deliverForSubscribers({
+        sessionId: "sess-a",
+        event: { type: "turn_started", session_id: "sess-a", turn: 1 },
+      });
+      deliverForSubscribers({
+        sessionId: "sess-a",
+        event: { type: "text_delta", delta: "first" },
+      });
+    });
+    expect(result.current.streamText).toBe("first");
+
+    await act(async () => {
+      await result.current.selectSession("sess-b");
+    });
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+
+    expect(subscriptionCounts.get("sess-a")).toBe(1);
+    expect(subscriptionCounts.get("sess-b")).toBe(1);
+    expect(fake.subscribeTurn).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      deliverForSubscribers({
+        sessionId: "sess-a",
+        event: { type: "text_delta", delta: " second" },
+      });
+    });
+    expect(result.current.streamText).toBe(" second");
+
+    act(() => {
+      deliverForSubscribers({
+        sessionId: "sess-a",
+        event: {
+          type: "turn_completed",
+          session_id: "sess-a",
+          final_response: "final answer",
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      });
+    });
+
+    const assistantMessages = result.current.messages.filter(
+      (message) => message.role === "assistant",
+    );
+    expect(assistantMessages).toHaveLength(1);
+    expect(assistantMessages.map((message) => message.content)).toEqual(["final answer"]);
+
+    // Completion releases the session, so a later visit may subscribe again.
+    await act(async () => {
+      await result.current.selectSession("sess-b");
+    });
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+    expect(subscriptionCounts.get("sess-a")).toBe(2);
+  });
+
+  it("re-subscribes after an idle turn instead of caching the session forever", async () => {
+    const fake = createFakeClient("connected");
+    const subscriptionCounts = new Map<string, number>();
+    // The first subscribe lands while the peer turn is idle, so the gateway
+    // reports no active subscription; a later attempt finds a running turn.
+    fake.subscribeTurn.mockImplementation(async (sessionId) => {
+      const count = (subscriptionCounts.get(sessionId) ?? 0) + 1;
+      subscriptionCounts.set(sessionId, count);
+      return sessionId === "sess-idle" ? count > 1 : true;
+    });
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-idle");
+    });
+    expect(subscriptionCounts.get("sess-idle")).toBe(1);
+    expect(fake.subscribeTurn).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.selectSession("sess-b");
+    });
+    expect(fake.subscribeTurn).toHaveBeenLastCalledWith("sess-b");
+
+    // The idle reply released the session, so returning to it subscribes again
+    // and a peer turn that started meanwhile is not missed.
+    await act(async () => {
+      await result.current.selectSession("sess-idle");
+    });
+    expect(subscriptionCounts.get("sess-idle")).toBe(2);
+    expect(fake.subscribeTurn).toHaveBeenCalledTimes(3);
+    expect(result.current.activeSessionId).toBe("sess-idle");
+    expect(result.current.lastError).toBeNull();
+  });
+
+  it("re-subscribes after a failed subscribe RPC", async () => {
+    const fake = createFakeClient("connected");
+    fake.subscribeTurn.mockRejectedValueOnce(new Error("subscription refused"));
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-retry");
+    });
+    expect(fake.subscribeTurn).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.selectSession("sess-b");
+    });
+    await act(async () => {
+      await result.current.selectSession("sess-retry");
+    });
+    expect(fake.subscribeTurn).toHaveBeenCalledTimes(3);
+    expect(fake.subscribeTurn).toHaveBeenLastCalledWith("sess-retry");
+    // A failing subscription must not surface as a dashboard error.
+    expect(result.current.lastError).toBeNull();
+  });
+
+  it("keeps working when the client has no subscribeTurn method", async () => {
+    const fake = createFakeClient("connected");
+    const legacyClient = fake.client as unknown as Record<string, unknown>;
+    delete legacyClient.subscribeTurn;
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-legacy");
+    });
+    expect(result.current.activeSessionId).toBe("sess-legacy");
+    expect(result.current.lastError).toBeNull();
   });
 });

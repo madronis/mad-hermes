@@ -8,6 +8,8 @@ import {
   HermesGatewayClient,
   normalizeAgentEvent,
   normalizeGatewayBaseUrl,
+  normalizeMessageStart,
+  normalizeUpstreamMessageEvent,
   parseOpenAiSseData,
   type WebSocketLike,
   writeSessionBearerToken,
@@ -18,6 +20,11 @@ import {
   GatewayApiError as TypesGatewayApiError,
 } from "@/api/types";
 import { ERROR_TEXT_FALLBACK, ERROR_TEXT_TOO_LARGE, MAX_ERROR_TEXT_BYTES } from "@/lib/errorText";
+import {
+  MAX_PEER_PROMPT_ATTACHMENT_REFS,
+  MAX_PEER_PROMPT_ATTACHMENT_REF_CHARS,
+  MAX_PEER_PROMPT_TEXT_CHARS,
+} from "@/lib/peerPrompt";
 
 class MockWebSocket implements WebSocketLike {
   readyState = 0;
@@ -131,10 +138,25 @@ describe("HermesGatewayClient", () => {
     });
     await expect(steerPromise).resolves.toEqual({ session_id: "sess-1", queued: true });
 
-    const badPromise = client.request("unknown.method");
+    const subscribePromise = client.subscribeTurn("sess-1");
+    const subscribeFrame = JSON.parse(ws?.sent[3] ?? "{}") as RpcRequest;
+    expect(subscribeFrame).toEqual({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "turn.subscribe",
+      params: { session_id: "sess-1" },
+    });
     ws?.emitServerJson({
       jsonrpc: "2.0",
       id: 4,
+      result: { session_id: "sess-1", turn_id: "turn-1", status: "running", subscribed: true },
+    });
+    await expect(subscribePromise).resolves.toBe(true);
+
+    const badPromise = client.request("unknown.method");
+    ws?.emitServerJson({
+      jsonrpc: "2.0",
+      id: 5,
       error: { code: -32601, message: "Method not found" },
     });
     await expect(badPromise).rejects.toThrow(GatewayRpcError);
@@ -143,7 +165,7 @@ describe("HermesGatewayClient", () => {
     const atLimitError = client.request("boundary.error");
     ws?.emitServerJson({
       jsonrpc: "2.0",
-      id: 5,
+      id: 6,
       error: { code: -32603, message: atLimitMessage },
     });
     await expect(atLimitError).rejects.toMatchObject({
@@ -154,10 +176,66 @@ describe("HermesGatewayClient", () => {
     const oversizedError = client.request("oversized.error");
     ws?.emitServerJson({
       jsonrpc: "2.0",
-      id: 6,
+      id: 7,
       error: { code: -32603, message: "x".repeat(MAX_ERROR_TEXT_BYTES + 1) },
     });
     await expect(oversizedError).rejects.toThrow(ERROR_TEXT_TOO_LARGE);
+
+    client.disconnect();
+  });
+
+  it("reports whether turn.subscribe attached to a live turn", async () => {
+    const sockets: MockWebSocket[] = [];
+    const client = new HermesGatewayClient({
+      baseUrl: "http://127.0.0.1:8787",
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        queueMicrotask(() => ws.open());
+        return ws;
+      },
+    });
+
+    await client.connect();
+    const ws = sockets[0];
+    expect(ws).toBeDefined();
+
+    const activePromise = client.subscribeTurn("sess-1");
+    const activeFrame = JSON.parse(ws?.sent[0] ?? "{}") as RpcRequest;
+    expect(activeFrame.method).toBe("turn.subscribe");
+    ws?.emitServerJson({
+      jsonrpc: "2.0",
+      id: activeFrame.id,
+      result: { session_id: "sess-1", turn_id: "turn-1", status: "running", subscribed: true },
+    });
+    await expect(activePromise).resolves.toBe(true);
+
+    const idlePromise = client.subscribeTurn("sess-1");
+    const idleFrame = JSON.parse(ws?.sent[1] ?? "{}") as RpcRequest;
+    expect(idleFrame.method).toBe("turn.subscribe");
+    ws?.emitServerJson({
+      jsonrpc: "2.0",
+      id: idleFrame.id,
+      result: { session_id: "sess-1", status: "idle", subscribed: false },
+    });
+    await expect(idlePromise).resolves.toBe(false);
+
+    const completedPromise = client.subscribeTurn("sess-1");
+    const completedFrame = JSON.parse(ws?.sent[2] ?? "{}") as RpcRequest;
+    expect(completedFrame.method).toBe("turn.subscribe");
+    ws?.emitServerJson({
+      jsonrpc: "2.0",
+      id: completedFrame.id,
+      result: { session_id: "sess-1", turn_id: "turn-1", status: "completed", subscribed: false },
+    });
+    await expect(completedPromise).resolves.toBe(false);
+
+    // Only an explicit `subscribed: true` counts as an active subscription.
+    const emptyPromise = client.subscribeTurn("sess-1");
+    const emptyFrame = JSON.parse(ws?.sent[3] ?? "{}") as RpcRequest;
+    expect(emptyFrame.method).toBe("turn.subscribe");
+    ws?.emitServerJson({ jsonrpc: "2.0", id: emptyFrame.id, result: {} });
+    await expect(emptyPromise).resolves.toBe(false);
 
     client.disconnect();
   });
@@ -560,6 +638,227 @@ describe("HermesGatewayClient", () => {
     }
 
     client.disconnect();
+  });
+
+  it("normalizes peer-client message.start frames with bounded public prompt fields", () => {
+    expect(
+      normalizeMessageStart({
+        type: "message.start",
+        session_id: "s-peer",
+        payload: {
+          turn_id: "turn-1",
+          user_text: "Look at this screenshot",
+          user_attachment_refs: [
+            "@image:`/tmp/err 1.png`",
+            "@file:/tmp/trace.log",
+            "@file:/tmp/trace.log",
+            42,
+            "",
+          ],
+          user_submission_id: " sub-phone-1 ",
+        },
+      }),
+    ).toEqual({
+      type: "message_start",
+      session_id: "s-peer",
+      turn_id: "turn-1",
+      text: "",
+      user_text: "Look at this screenshot",
+      user_attachment_refs: ["@image:`/tmp/err 1.png`", "@file:/tmp/trace.log"],
+      user_submission_id: "sub-phone-1",
+    });
+
+    // A frame without a turn id is still a peer prompt when it carries fields.
+    expect(
+      normalizeMessageStart({
+        type: "message.start",
+        session_id: "s-peer",
+        payload: { user_text: "no turn id" },
+      }),
+    ).toEqual({
+      type: "message_start",
+      session_id: "s-peer",
+      turn_id: "",
+      text: "",
+      user_text: "no turn id",
+    });
+
+    // Oversized text defers to stored history and never enters the transcript.
+    expect(
+      normalizeMessageStart({
+        type: "message.start",
+        session_id: "s-peer",
+        payload: {
+          turn_id: "turn-big",
+          user_text: "x".repeat(MAX_PEER_PROMPT_TEXT_CHARS + 1),
+          user_prompt_batch: true,
+        },
+      }),
+    ).toEqual({
+      type: "message_start",
+      session_id: "s-peer",
+      turn_id: "turn-big",
+      text: "",
+      user_prompt_deferred: true,
+      user_prompt_batch: true,
+    });
+
+    // Attachment metadata is bounded in count and length.
+    const boundedRefs = Array.from(
+      { length: MAX_PEER_PROMPT_ATTACHMENT_REFS + 4 },
+      (_, index) => `@image:/tmp/shot-${index}.png`,
+    );
+    const bounded = normalizeMessageStart({
+      type: "message.start",
+      payload: {
+        turn_id: "turn-refs",
+        user_attachment_refs: [
+          `@image:/tmp/${"y".repeat(MAX_PEER_PROMPT_ATTACHMENT_REF_CHARS)}.png`,
+          ...boundedRefs,
+        ],
+      },
+    });
+    expect(bounded).not.toBeNull();
+    if (bounded?.type === "message_start") {
+      expect(bounded.user_attachment_refs).toHaveLength(MAX_PEER_PROMPT_ATTACHMENT_REFS);
+      expect(bounded.user_attachment_refs?.[0]).toBe("@image:/tmp/shot-0.png");
+      expect(bounded.user_attachment_refs?.at(-1)).toBe(
+        `@image:/tmp/shot-${MAX_PEER_PROMPT_ATTACHMENT_REFS - 1}.png`,
+      );
+    }
+
+    // An empty legacy start and any non-start frame stay ignored.
+    expect(normalizeMessageStart({ type: "message.start", payload: {} })).toBeNull();
+    expect(normalizeMessageStart({ type: "notice", payload: {} })).toBeNull();
+  });
+
+  it("normalizes upstream peer reply frames for a subscribed viewer", () => {
+    expect(
+      normalizeUpstreamMessageEvent({
+        type: "message.delta",
+        session_id: "s-peer",
+        payload: { text: "streamed chunk" },
+      }),
+    ).toEqual({ type: "text_delta", delta: "streamed chunk" });
+
+    expect(
+      normalizeUpstreamMessageEvent({
+        type: "message.complete",
+        session_id: "s-peer",
+        payload: {
+          text: "peer answer",
+          status: "complete",
+          usage: {
+            input: 11,
+            output: 22,
+            reasoning: 3,
+            prompt: 11,
+            completion: 22,
+            total: 45,
+            cache_read: 4,
+            cache_write: 5,
+          },
+        },
+      }),
+    ).toEqual({
+      type: "turn_completed",
+      session_id: "s-peer",
+      final_response: "peer answer",
+      usage: {
+        input_tokens: 11,
+        output_tokens: 22,
+        cache_read_tokens: 4,
+        cache_write_tokens: 5,
+        reasoning_tokens: 3,
+      },
+    });
+
+    // Native snake_case usage keys already present win over the upstream aliases.
+    expect(
+      normalizeUpstreamMessageEvent({
+        type: "message.complete",
+        session_id: "s-peer",
+        payload: {
+          text: "native wins",
+          status: "complete",
+          usage: { input: 999, output: 999, input_tokens: 7, output_tokens: 8 },
+        },
+      }),
+    ).toMatchObject({
+      type: "turn_completed",
+      session_id: "s-peer",
+      final_response: "native wins",
+      usage: {
+        input_tokens: 7,
+        output_tokens: 8,
+      },
+    });
+
+    expect(
+      normalizeUpstreamMessageEvent({
+        type: "message.complete",
+        session_id: "s-peer",
+        payload: { text: "", status: "interrupted" },
+      }),
+    ).toEqual({
+      type: "turn_failed",
+      session_id: "s-peer",
+      error: "Turn interrupted",
+    });
+
+    expect(
+      normalizeUpstreamMessageEvent({
+        type: "message.complete",
+        session_id: "s-peer",
+        payload: { text: "", status: "error", error: "provider refused" },
+      }),
+    ).toEqual({
+      type: "turn_failed",
+      session_id: "s-peer",
+      error: "provider refused",
+    });
+
+    expect(
+      normalizeUpstreamMessageEvent({
+        type: "message.delta",
+        session_id: "s-peer",
+        payload: { text: "" },
+      }),
+    ).toBeNull();
+    expect(normalizeUpstreamMessageEvent({ type: "notice", payload: {} })).toBeNull();
+    expect(normalizeUpstreamMessageEvent({ type: "message.delta" })).toBeNull();
+  });
+
+  it("zeroes message.complete usage for null and non-object payloads without throwing", () => {
+    const zeroUsage = {
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+    };
+
+    for (const usage of [null, "invalid"]) {
+      expect(() =>
+        normalizeUpstreamMessageEvent({
+          type: "message.complete",
+          session_id: "s-peer",
+          payload: { text: "safe answer", status: "complete", usage },
+        }),
+      ).not.toThrow();
+      expect(
+        normalizeUpstreamMessageEvent({
+          type: "message.complete",
+          session_id: "s-peer",
+          payload: { text: "safe answer", status: "complete", usage },
+        }),
+      ).toEqual({
+        type: "turn_completed",
+        session_id: "s-peer",
+        final_response: "safe answer",
+        usage: zeroUsage,
+      });
+    }
   });
 
   it("streams SSE /v1/chat/completions with Authorization header and never leaks tokens in URLs", async () => {

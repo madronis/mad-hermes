@@ -26,18 +26,27 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use zeroize::Zeroizing;
 
-const UPSTREAM_SHA: &str = "37ed0a66f956e69c7d05689d7cdaa23feedd1cee";
-const UPSTREAM_PATHS: [&str; 3] = [
+const UPSTREAM_SHA: &str = "bbf8648fa950dda49851db583af44fc9c961bd8a";
+const UPSTREAM_PATHS: [&str; 4] = [
+    "gateway/session_display.py",
+    "tui_gateway/contracts/events.py",
     "tui_gateway/contracts/prompt_voice.py",
     "tui_gateway/contracts/sessions.py",
-    "tui_gateway/contracts/events.py",
 ];
+
+/// Stable stand-in for the fresh per-turn identity the gateway stamps.
+///
+/// A turn id is a UUID by contract (upstream stamps `uuid4().hex` and the Rust
+/// gateway a v4 id), so a golden transcript pins that `message.start` carries a
+/// string `turn_id`, never its random value.
+const TURN_ID_PLACEHOLDER: &str = "<turn-id>";
 
 type ClientStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct WsFixture {
     _directory: TempDir,
     agent: Arc<AIAgent>,
+    ws_url: String,
     client: ClientStream,
     server: JoinHandle<()>,
 }
@@ -132,13 +141,21 @@ impl WsFixture {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let (client, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
+        let ws_url = format!("ws://{address}/ws");
+        let (client, _) = connect_async(&ws_url).await.unwrap();
         Self {
             _directory: directory,
             agent,
+            ws_url,
             client,
             server,
         }
+    }
+
+    async fn reconnect_as_peer(&mut self) {
+        let _ = self.client.close(None).await;
+        let (client, _) = connect_async(&self.ws_url).await.unwrap();
+        self.client = client;
     }
 
     async fn send_request(&mut self, id: i64, method: &str, params: Value) {
@@ -269,7 +286,43 @@ fn usage() -> Value {
     })
 }
 
-fn upstream_events(session_id: &str, reply: &str) -> Vec<Value> {
+/// Rewrite the fresh per-turn identity in a `message.start` frame to
+/// [`TURN_ID_PLACEHOLDER`] so a transcript can be compared byte for byte.
+fn canonicalize_frame(frame: &mut Value) {
+    if frame.get("method").and_then(Value::as_str) != Some("event") {
+        return;
+    }
+    let Some(params) = frame.get_mut("params") else {
+        return;
+    };
+    if params.get("type").and_then(Value::as_str) != Some("message.start") {
+        return;
+    }
+    let Some(payload) = params.get_mut("payload").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if payload.get("turn_id").is_some_and(Value::is_string) {
+        payload.insert(
+            "turn_id".to_owned(),
+            Value::String(TURN_ID_PLACEHOLDER.to_owned()),
+        );
+    }
+}
+
+fn canonicalize_frames(frames: &mut [Value]) {
+    for frame in frames {
+        canonicalize_frame(frame);
+    }
+}
+
+/// Read `count` events and canonicalize their turn identities.
+async fn read_canonical_events(fixture: &mut WsFixture, count: usize) -> Vec<Value> {
+    let mut events = fixture.read_events(count).await;
+    canonicalize_frames(&mut events);
+    events
+}
+
+fn upstream_events(session_id: &str, input_text: &str, reply: &str) -> Vec<Value> {
     vec![
         json!({
             "jsonrpc": "2.0",
@@ -277,7 +330,10 @@ fn upstream_events(session_id: &str, reply: &str) -> Vec<Value> {
             "params": {
                 "type": "message.start",
                 "session_id": session_id,
-                "payload": {}
+                "payload": {
+                    "turn_id": TURN_ID_PLACEHOLDER,
+                    "user_text": input_text
+                }
             }
         }),
         json!({
@@ -330,8 +386,8 @@ async fn prompt_submit_starts_a_turn_with_upstream_result_shape() {
         })
     );
     assert_eq!(
-        fixture.read_events(3).await,
-        upstream_events("submit-shape", "first reply")
+        read_canonical_events(&mut fixture, 3).await,
+        upstream_events("submit-shape", "first input", "first reply")
     );
 
     fixture
@@ -473,8 +529,8 @@ async fn prompt_submit_refuses_unimplemented_parameters() {
         .await;
     assert_eq!(accepted["result"], json!({"status": "streaming"}));
     assert_eq!(
-        fixture.read_events(3).await,
-        upstream_events("strict-params", "accepted reply")
+        read_canonical_events(&mut fixture, 3).await,
+        upstream_events("strict-params", "accepted input", "accepted reply")
     );
 }
 
@@ -877,8 +933,11 @@ async fn prompt_submit_turn_emits_upstream_message_events_in_order() {
         )
         .await;
     assert_eq!(response["result"], json!({"status": "streaming"}));
-    let events = fixture.read_events(3).await;
-    assert_eq!(events, upstream_events("ordered-events", "ordered reply"));
+    let events = read_canonical_events(&mut fixture, 3).await;
+    assert_eq!(
+        events,
+        upstream_events("ordered-events", "ordered input", "ordered reply")
+    );
     let names: Vec<&str> = events
         .iter()
         .map(|event| event["params"]["type"].as_str().unwrap())
@@ -887,6 +946,316 @@ async fn prompt_submit_turn_emits_upstream_message_events_in_order() {
         names,
         ["message.start", "message.delta", "message.complete"]
     );
+}
+
+/// The public human-prompt fields a peer viewer paints before stored history
+/// catches up: prompt text, the submitter's submission id, and the turn id.
+#[tokio::test]
+async fn prompt_submit_start_frame_carries_peer_user_prompt_fields() {
+    let mut fixture = WsFixture::connect(&["peer reply"]).await;
+    let response = fixture
+        .call(
+            1,
+            "prompt.submit",
+            json!({
+                "session_id": "peer-prompt",
+                "text": "Look at these two error screenshots",
+                "input_id": "sub-mobile-1"
+            }),
+        )
+        .await;
+    assert_eq!(response["result"], json!({"status": "streaming"}));
+
+    let start = fixture.next_frame().await;
+    assert_eq!(start["params"]["type"], "message.start");
+    let payload = &start["params"]["payload"];
+    assert!(
+        payload["turn_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "start must stamp its turn: {start}"
+    );
+    assert_eq!(payload["user_submission_id"], "sub-mobile-1");
+    assert_eq!(payload["user_text"], "Look at these two error screenshots");
+    assert!(payload.get("user_attachment_refs").is_none());
+    assert!(payload.get("user_prompt_deferred").is_none());
+    assert!(payload.get("user_prompt_batch").is_none());
+    let mut keys: Vec<&str> = payload
+        .as_object()
+        .map(|object| object.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    keys.sort_unstable();
+    assert_eq!(keys, ["turn_id", "user_submission_id", "user_text"]);
+
+    let events = fixture.read_events(2).await;
+    assert_eq!(events[0]["params"]["type"], "message.delta");
+    assert_eq!(events[1]["params"]["type"], "message.complete");
+}
+
+/// A prompt too large for an inline bubble defers to stored history instead of
+/// painting a truncated message.
+#[tokio::test]
+async fn prompt_submit_start_frame_defers_oversized_pastes() {
+    let mut fixture = WsFixture::connect(&["deferred reply"]).await;
+    let oversized = "x".repeat(hermes_core::START_USER_TEXT_LIMIT_CHARS + 1);
+    let response = fixture
+        .call(
+            1,
+            "prompt.submit",
+            json!({
+                "session_id": "peer-deferred",
+                "text": oversized,
+                "input_id": "sub-big"
+            }),
+        )
+        .await;
+    assert_eq!(response["result"], json!({"status": "streaming"}));
+
+    let start = fixture.next_frame().await;
+    assert_eq!(start["params"]["type"], "message.start");
+    let payload = &start["params"]["payload"];
+    assert_eq!(payload["user_submission_id"], "sub-big");
+    assert_eq!(payload["user_prompt_deferred"], true);
+    assert!(payload.get("user_text").is_none());
+    assert!(payload.get("user_prompt_batch").is_none());
+    assert!(!start.to_string().contains(&"x".repeat(1_024)));
+
+    let events = fixture.read_events(2).await;
+    assert_eq!(events[1]["params"]["type"], "message.complete");
+}
+
+/// Both registered gateway and profile secrets are redacted from the peer's
+/// prompt before it is broadcast.
+#[tokio::test]
+async fn prompt_submit_start_frame_redacts_registered_secrets() {
+    const PROMPT_SECRET: &str = "peer-prompt-secret-4711";
+    let mut fixture =
+        WsFixture::connect_with_webhook_secret(&["redacted reply"], Some(PROMPT_SECRET)).await;
+    let response = fixture
+        .call(
+            1,
+            "prompt.submit",
+            json!({
+                "session_id": "peer-redaction",
+                "text": format!("please echo {PROMPT_SECRET} back")
+            }),
+        )
+        .await;
+    assert_eq!(response["result"], json!({"status": "streaming"}));
+
+    let start = fixture.next_frame().await;
+    assert_eq!(start["params"]["type"], "message.start");
+    assert_eq!(
+        start["params"]["payload"]["user_text"],
+        "please echo [REDACTED] back"
+    );
+    assert!(
+        !start.to_string().contains(PROMPT_SECRET),
+        "start frame leaked a registered secret: {start}"
+    );
+    let events = fixture.read_events(2).await;
+    assert_eq!(events[1]["params"]["type"], "message.complete");
+}
+
+/// A producer-notice admission keeps its async-result card and never paints a
+/// user bubble.
+#[tokio::test]
+async fn prompt_submit_start_frame_keeps_producer_notice_cards() {
+    let mut fixture = WsFixture::connect(&["card reply"]).await;
+    let response = fixture
+        .call(
+            1,
+            "prompt.submit",
+            json!({
+                "session_id": "peer-card",
+                "text": "background process finished",
+                "display_kind": "process_complete"
+            }),
+        )
+        .await;
+    assert_eq!(response["result"], json!({"status": "streaming"}));
+
+    let start = fixture.next_frame().await;
+    assert_eq!(start["params"]["type"], "message.start");
+    let payload = &start["params"]["payload"];
+    assert_eq!(payload["display_kind"], "process_complete");
+    assert_eq!(payload["text"], "background process finished");
+    assert!(payload.get("user_text").is_none());
+    assert!(payload.get("user_submission_id").is_none());
+    assert!(
+        payload["turn_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "card start must stamp its turn: {start}"
+    );
+    let events = fixture.read_events(2).await;
+    assert_eq!(events[1]["params"]["type"], "message.complete");
+}
+
+/// A viewer that subscribes to a prompt turn it did not submit receives the
+/// peer's public prompt fields on `message.start` before the streamed reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribed_peer_receives_the_public_user_prompt_start() {
+    let mut fixture = WsFixture::connect(&["peer subscriber reply"]).await;
+    let session = SessionId("peer-subscriber".to_owned());
+    let (release_tx, mut started_rx) = install_blocking_observer(&fixture);
+    fixture
+        .send_request(
+            1,
+            "prompt.submit",
+            json!({
+                "session_id": session.as_str(),
+                "text": "queued from the phone",
+                "input_id": "sub-phone-9"
+            }),
+        )
+        .await;
+    let acknowledgement = fixture.next_frame().await;
+    assert_eq!(acknowledgement["result"], json!({"status": "streaming"}));
+    let submitter_start = fixture.next_frame().await;
+    assert_eq!(submitter_start["params"]["type"], "message.start");
+    assert_eq!(
+        submitter_start["params"]["payload"]["user_submission_id"],
+        "sub-phone-9"
+    );
+    timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("turn did not start")
+        .expect("turn observer channel closed");
+
+    // Disconnect the submitting client so a peer connection can attach to the
+    // still-running detached turn and receive its public user prompt start.
+    fixture.reconnect_as_peer().await;
+
+    let mut subscribed_start = None;
+    let mut subscribe_response = None;
+    for attempt in 0_i64..20 {
+        let request_id = 2 + attempt;
+        fixture
+            .send_request(
+                request_id,
+                "turn.subscribe",
+                json!({"session_id": session.as_str()}),
+            )
+            .await;
+        let frame = fixture.next_frame().await;
+        if frame["id"] == json!(request_id) && frame["error"]["code"] == json!(-32001) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        if frame["id"] == json!(request_id) {
+            subscribe_response = Some(frame);
+        } else if frame["params"]["type"] == "message.start" {
+            subscribed_start = Some(frame);
+        }
+        while subscribed_start.is_none() || subscribe_response.is_none() {
+            let next = fixture.next_frame().await;
+            if next["id"] == json!(request_id) {
+                subscribe_response = Some(next);
+                continue;
+            }
+            if next["params"]["type"] == "message.start" {
+                subscribed_start = Some(next);
+            }
+        }
+        break;
+    }
+    assert_eq!(
+        subscribe_response
+            .as_ref()
+            .map(|frame| frame["result"]["status"].clone()),
+        Some(json!("running"))
+    );
+    let peer_start = subscribed_start.expect("peer message.start");
+    assert_eq!(
+        peer_start["params"]["payload"]["user_text"],
+        "queued from the phone"
+    );
+    assert_eq!(
+        peer_start["params"]["payload"]["user_submission_id"],
+        "sub-phone-9"
+    );
+
+    release_tx.send(()).unwrap();
+    for _ in 0..6 {
+        let frame = fixture.next_frame().await;
+        if frame["params"]["type"] == "message.complete" {
+            break;
+        }
+    }
+}
+
+/// A native (`turn.send`) turn's peer subscriber receives the public prompt
+/// fields too, even though the submitting connection streams native events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_turn_subscriber_receives_the_public_user_prompt_start() {
+    let mut fixture = WsFixture::connect(&["native peer reply"]).await;
+    let session = SessionId("native-peer-subscriber".to_owned());
+    let (release_tx, mut started_rx) = install_blocking_observer(&fixture);
+    fixture
+        .send_request(
+            1,
+            "turn.send",
+            json!({"session_id": session.as_str(), "prompt": "native input from another client"}),
+        )
+        .await;
+    timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("turn did not start")
+        .expect("turn observer channel closed");
+
+    // Disconnect the submitting client so a peer connection can attach to the
+    // still-running detached turn and receive its public user prompt start.
+    fixture.reconnect_as_peer().await;
+
+    let mut subscribed_start = None;
+    let mut subscribe_response = None;
+    for attempt in 0_i64..20 {
+        let request_id = 2 + attempt;
+        fixture
+            .send_request(
+                request_id,
+                "turn.subscribe",
+                json!({"session_id": session.as_str()}),
+            )
+            .await;
+        let frame = fixture.next_frame().await;
+        if frame["id"] == json!(request_id) && frame["error"]["code"] == json!(-32001) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        if frame["id"] == json!(request_id) {
+            subscribe_response = Some(frame);
+        } else if frame["params"]["type"] == "message.start" {
+            subscribed_start = Some(frame);
+        }
+        while subscribed_start.is_none() || subscribe_response.is_none() {
+            let next = fixture.next_frame().await;
+            if next["id"] == json!(request_id) {
+                subscribe_response = Some(next);
+                continue;
+            }
+            if next["params"]["type"] == "message.start" {
+                subscribed_start = Some(next);
+            }
+        }
+        break;
+    }
+    assert_eq!(
+        subscribe_response
+            .as_ref()
+            .map(|frame| frame["result"]["status"].clone()),
+        Some(json!("running"))
+    );
+    let peer_start = subscribed_start.expect("peer message.start");
+    assert_eq!(
+        peer_start["params"]["payload"]["user_text"],
+        "native input from another client"
+    );
+
+    release_tx.send(()).unwrap();
+    for _ in 0..12 {
+        let frame = fixture.next_frame().await;
+        if frame["params"]["event"]["type"] == "turn_completed" {
+            break;
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -924,6 +1293,7 @@ async fn evaluate_golden(contract: &GoldenFixture) -> Value {
             results.push(frame);
         }
     }
+    canonicalize_frames(&mut events);
     json!({"results": results, "events": events})
 }
 

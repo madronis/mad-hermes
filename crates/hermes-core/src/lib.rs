@@ -12,6 +12,7 @@ pub mod elision;
 pub mod error;
 pub mod i18n;
 pub mod paths;
+pub mod peer_prompt;
 pub mod profiles;
 pub mod replay_ids;
 pub mod replay_recovery;
@@ -59,6 +60,13 @@ pub use error::{HermesError, HermesResult};
 pub use i18n::{I18nCatalog, normalize_language};
 pub use paths::{
     DEFAULT_PROFILE, HermesHome, ensure_private_dir, open_regular_nofollow, validate_profile_name,
+};
+pub use peer_prompt::{
+    AttachmentKind, MAX_USER_ATTACHMENT_REF_CHARS, MAX_USER_ATTACHMENT_REFS,
+    MAX_USER_SUBMISSION_ID_CHARS, PeerPromptAttachment, PeerUserPrompt,
+    START_USER_TEXT_LIMIT_CHARS, StartUserPrompt, attachment_kind, attachment_reference,
+    format_reference_value, is_audio_video_clip, project_skill_invocation,
+    standalone_start_user_prompt, start_user_prompt,
 };
 pub use profiles::{
     DanglingProfile, DanglingProfileLink, MAX_PROFILE_SCAN_ENTRIES, PROFILES_DIR_NAME, ProfileHome,
