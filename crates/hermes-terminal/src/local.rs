@@ -176,6 +176,9 @@ impl TerminalBackend for LocalTerminal {
     }
 
     async fn execute(&self, req: &ExecRequest) -> HermesResult<ExecOutput> {
+        #[cfg(not(windows))]
+        let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), req.command.clone()];
+        #[cfg(windows)]
         let argv = vec!["sh".to_owned(), "-c".to_owned(), req.command.clone()];
         // Enforce the per-worker memory bound where the worker starts: on
         // Linux, when a systemd user manager is reachable, the argv below is
@@ -266,7 +269,10 @@ pub(crate) async fn run_argv_with_options(
     );
 
     let mut child = spawn_with_pipes(program, program_args, &options)?;
+    #[cfg(unix)]
     let pgid = child.id();
+    #[cfg(not(unix))]
+    let pgid: Option<u32> = None;
     let mut cleanup = ChildCleanupGuard::new(pgid);
 
     let stdout = child
@@ -356,8 +362,6 @@ pub(crate) async fn run_argv_with_options(
             if child.id().is_none() || reaped {
                 cleanup.child_reaped();
             }
-            stdout_task.abort();
-            stderr_task.abort();
             tokio::task::yield_now().await;
             (None, true)
         }
@@ -740,7 +744,17 @@ fn reject_symlink_cwd(path: &Path) -> HermesResult<PathBuf> {
     }
     for ancestor in normalized.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) => {
+                let is_symlink = metadata.file_type().is_symlink();
+                #[cfg(windows)]
+                let is_symlink = {
+                    use std::os::windows::fs::MetadataExt;
+
+                    is_symlink || metadata.file_attributes() & 0x0400 != 0
+                };
+                if !is_symlink {
+                    continue;
+                }
                 #[cfg(target_os = "macos")]
                 {
                     // Apple seals `/var -> private/var` and `/tmp -> private/tmp`
@@ -754,7 +768,6 @@ fn reject_symlink_cwd(path: &Path) -> HermesResult<PathBuf> {
                     "working directory must not contain symlink components".to_owned(),
                 ));
             }
-            Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
                 return Err(hermes_core::HermesError::Security(
@@ -769,7 +782,7 @@ fn reject_symlink_cwd(path: &Path) -> HermesResult<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn require_cloexec(fd: std::os::fd::RawFd) -> HermesResult<()> {
-    const O_CLOEXEC: u64 = 0o2_000_000;
+    let o_cloexec = u64::from(rustix::fs::OFlags::CLOEXEC.bits());
 
     let flags = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
         .ok()
@@ -783,7 +796,7 @@ fn require_cloexec(fd: std::os::fd::RawFd) -> HermesResult<()> {
                 "pinned working directory descriptor flags could not be verified".to_owned(),
             )
         })?;
-    if flags & O_CLOEXEC == 0 {
+    if flags & o_cloexec == 0 {
         return Err(hermes_core::HermesError::Security(
             "pinned working directory descriptor is missing O_CLOEXEC".to_owned(),
         ));
@@ -1183,7 +1196,60 @@ impl RedactScopes {
             .iter()
             .flat_map(|values| values.0.iter())
         {
-            text = text.replace(value.as_str(), REDACTED_PLACEHOLDER);
+            if value.is_empty() {
+                continue;
+            }
+            let placeholders = text
+                .match_indices(REDACTED_PLACEHOLDER)
+                .map(|(start, placeholder)| (start, start.saturating_add(placeholder.len())))
+                .collect::<Vec<_>>();
+            let mut replacements = Vec::new();
+            for (match_start, matched) in text.match_indices(value.as_str()) {
+                let match_end = match_start.saturating_add(matched.len());
+                if placeholders
+                    .iter()
+                    .any(|&(start, end)| match_start >= start && match_end <= end)
+                {
+                    continue;
+                }
+                let mut start = match_start;
+                let mut end = match_end;
+                for &(placeholder_start, placeholder_end) in &placeholders {
+                    if start < placeholder_end && placeholder_start < end {
+                        start = start.min(placeholder_start);
+                        end = end.max(placeholder_end);
+                    }
+                }
+                replacements.push((start, end));
+            }
+            replacements.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (start, end) in replacements {
+                if let Some((_, previous_end)) = merged.last_mut()
+                    && start < *previous_end
+                {
+                    *previous_end = (*previous_end).max(end);
+                } else {
+                    merged.push((start, end));
+                }
+            }
+            if merged.is_empty() {
+                continue;
+            }
+            let mut redacted = String::with_capacity(text.len());
+            let mut cursor = 0_usize;
+            for (start, end) in merged {
+                let Some(prefix) = text.get(cursor..start) else {
+                    continue;
+                };
+                redacted.push_str(prefix);
+                redacted.push_str(REDACTED_PLACEHOLDER);
+                cursor = end;
+            }
+            if let Some(tail) = text.get(cursor..) {
+                redacted.push_str(tail);
+            }
+            text = redacted;
         }
         text
     }
@@ -1220,11 +1286,13 @@ impl RedactScopes {
             .any(|scope| scope.allows_process_env_fallback())
         {
             for (key, value) in std::env::vars_os() {
-                let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
-                    continue;
-                };
-                if is_known_env_secret_key(key) {
-                    has_values |= insert_redaction_value(&mut merged, index, value);
+                let key = key.to_string_lossy();
+                let value = value.to_string_lossy();
+                if is_known_env_secret_key(&key)
+                    || is_sensitive_env_key(&key)
+                    || has_sensitive_env_value(&value)
+                {
+                    has_values |= insert_redaction_value(&mut merged, index, &value);
                     index = index.saturating_add(1);
                 }
             }
@@ -1233,10 +1301,32 @@ impl RedactScopes {
     }
 
     fn clamp_split(&self, text: &str, split: usize) -> usize {
-        self.merged_scope().map_or_else(
+        let mut clamped = self.merged_scope().map_or_else(
             || text.floor_char_boundary(split.min(text.len())),
             |scope| scope.clamp_split_for_secrets(text, split),
-        )
+        );
+        loop {
+            let previous = clamped;
+            for secret in self
+                .short_environment
+                .iter()
+                .flat_map(|values| values.0.iter())
+                .filter(|secret| !secret.is_empty())
+            {
+                for (start, _) in text.match_indices(secret.as_str()) {
+                    let end = start.saturating_add(secret.len());
+                    if start < clamped && end > clamped {
+                        clamped = text.floor_char_boundary(start);
+                    }
+                }
+                if clamped == 0 {
+                    break;
+                }
+            }
+            if clamped == previous {
+                return clamped;
+            }
+        }
     }
 
     fn scan_properties(&self) -> SecretScanProperties {
@@ -1313,7 +1403,24 @@ fn is_sensitive_env_key(key: &str) -> bool {
 }
 
 fn has_sensitive_env_value(value: &str) -> bool {
-    const PREFIXES: &[&str] = &["sk-", "ghp_", "glpat-", "xox", "Bearer ", "-----BEGIN"];
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "glpat-",
+        "xox",
+        "akia",
+        "asia",
+        "aiza",
+        "eyj",
+        "bearer ",
+        "-----begin ",
+    ];
+    let value = value.trim_start().to_ascii_lowercase();
     PREFIXES.iter().any(|prefix| value.starts_with(prefix))
         || (value.contains("://") && value.contains('@'))
 }
@@ -1365,9 +1472,9 @@ struct SecretScanProperties {
 enum DiscardState {
     /// Pending bytes are redacted normally.
     Idle,
-    /// Raw bytes are dropped until the exact pinned closing marker, or EOF when
-    /// no complete label was available.
-    Discarding { label: Option<String> },
+    /// Raw bytes are dropped until the full LIFO PEM stack closes, or EOF when
+    /// an incomplete, malformed, or over-deep marker makes recovery unsafe.
+    Discarding { stack: Option<Vec<Vec<u8>>> },
     /// Raw bytes are dropped until a pinned number of continuation bytes of an
     /// oversized configured secret has been consumed. The pinned count is an
     /// upper bound on the secret's remaining bytes, so the discard never stops
@@ -1472,22 +1579,17 @@ impl RedactingStream {
             if sub.is_empty() {
                 continue;
             }
-            if let DiscardState::Discarding { label } = &self.discard_state {
-                let previous_len = self.pending.len();
-                self.pending.extend_from_slice(sub);
-                let Some(end) = pem_block_end(&self.pending, label.as_deref()) else {
-                    let retained = self.pending.len().min(PEM_END_LOOKBEHIND);
-                    let drain = self.pending.len() - retained;
-                    self.pending.drain(..drain);
-                    continue;
-                };
-                self.pending.clear();
-                self.discard_state = DiscardState::Idle;
-                let consumed = end.saturating_sub(previous_len).min(sub.len());
-                sub = &sub[consumed..];
-                if sub.is_empty() {
+            if matches!(self.discard_state, DiscardState::Discarding { .. }) {
+                if !self.discard_pem_bytes(sub) {
                     continue;
                 }
+                if !self.pending.is_empty()
+                    && (!self.flush_newline(&mut emit) || !self.flush_overflow(&mut emit))
+                {
+                    self.clear();
+                    return;
+                }
+                continue;
             }
             if self.in_redacted_token {
                 let Some(delim) = sub
@@ -1531,11 +1633,67 @@ impl RedactingStream {
         }
         let raw = String::from_utf8_lossy(&self.pending);
         match pem_status(raw.as_bytes()) {
-            PemStatus::ClearAbove(_) => self.secrets.redact(&raw),
-            PemStatus::Unclosed { begin, .. } => {
-                let mut redacted = self.secrets.redact(&raw[..begin]);
+            PemStatus::ClearAbove(_) => self.redact_with_pem(&raw),
+            PemStatus::Unclosed { begin, .. } | PemStatus::UnclosedFailClosed { begin } => {
+                let mut redacted = self.redact_with_pem(&raw[..begin]);
                 redacted.push_str(REDACTED_PLACEHOLDER);
                 redacted
+            }
+        }
+    }
+
+    /// Redact closed LIFO private-key PEM blocks as atomic spans before
+    /// delegating non-PEM segments to the regex and scope redactors so nested
+    /// or malformed inner `END` markers can never split a private-key block.
+    fn redact_with_pem(&self, text: &str) -> String {
+        let spans = closed_private_pem_spans(text.as_bytes());
+        if spans.is_empty() {
+            return self.secrets.redact(text);
+        }
+        let mut redacted = String::with_capacity(text.len());
+        let mut cursor = 0_usize;
+        for (start, end) in spans {
+            if let Some(prefix) = text.get(cursor..start) {
+                redacted.push_str(&self.secrets.redact(prefix));
+            }
+            redacted.push_str(REDACTED_PLACEHOLDER);
+            cursor = end;
+        }
+        if let Some(tail) = text.get(cursor..) {
+            redacted.push_str(&self.secrets.redact(tail));
+        }
+        redacted
+    }
+
+    /// Scan a discarded PEM span with the same bounded LIFO marker rules as
+    /// `pem_status`. On the outermost close, retain only bytes following the
+    /// marker in `pending` and return `true` so normal redaction can resume.
+    fn discard_pem_bytes(&mut self, sub: &[u8]) -> bool {
+        if matches!(self.discard_state, DiscardState::Discarding { stack: None }) {
+            self.pending.clear();
+            return false;
+        }
+        self.pending.extend_from_slice(sub);
+        let DiscardState::Discarding { stack: Some(stack) } = &mut self.discard_state else {
+            return false;
+        };
+        match scan_discard_pem(&self.pending, stack) {
+            DiscardPemScan::Closed(marker_end) => {
+                self.pending.drain(..marker_end);
+                self.discard_state = DiscardState::Idle;
+                true
+            }
+            DiscardPemScan::FailClosed => {
+                self.pending.clear();
+                self.discard_state = DiscardState::Discarding { stack: None };
+                false
+            }
+            DiscardPemScan::Open(retain_from) => {
+                let pending_len = self.pending.len();
+                let bounded_start = pending_len.saturating_sub(PEM_END_LOOKBEHIND);
+                let drain = retain_from.max(bounded_start).min(pending_len);
+                self.pending.drain(..drain);
+                false
             }
         }
     }
@@ -1570,9 +1728,10 @@ impl RedactingStream {
     /// continuation keeps every fragment out of the output while memory stays
     /// bounded by a single counter.
     fn oversized_secret_continuation(&self, text: &str) -> Option<usize> {
-        // No variant can be longer than `text`, so no whole-text prefix match
-        // is possible and the scan can be skipped entirely.
-        if self.max_secret_len <= text.len() {
+        // Even a threefold percent-encoded expansion cannot cover all of
+        // `text`, so no whole-text prefix match is possible and this scan can
+        // be skipped entirely.
+        if self.max_secret_len.saturating_mul(3) <= text.len() {
             return None;
         }
         // The scope clamp covers raw and encoded variants: a split at the very
@@ -1611,7 +1770,7 @@ impl RedactingStream {
             if cut < pem_clear_above {
                 match pem_status(&self.pending[..cut]) {
                     PemStatus::ClearAbove(floor) => pem_clear_above = floor,
-                    PemStatus::Unclosed { begin, .. } => {
+                    PemStatus::Unclosed { begin, .. } | PemStatus::UnclosedFailClosed { begin } => {
                         let Some(prev_nl) = self.pending[..begin]
                             .iter()
                             .rposition(|&byte| byte == b'\n')
@@ -1635,7 +1794,7 @@ impl RedactingStream {
                 continue;
             }
             let prefix = String::from_utf8_lossy(&self.pending[..cut]);
-            let redacted = self.secrets.redact(&prefix);
+            let redacted = self.redact_with_pem(&prefix);
             self.pending.drain(..cut);
             return redacted.is_empty() || emit(&redacted);
         }
@@ -1652,12 +1811,28 @@ impl RedactingStream {
         }
         let trailing_utf8 = self.pending[valid_len..].to_vec();
         let text = String::from_utf8_lossy(&self.pending[..valid_len]).into_owned();
-        if let PemStatus::Unclosed { begin, label } = pem_status(text.as_bytes()) {
-            let mut redacted = self.secrets.redact(&text[..begin]);
-            redacted.push_str(REDACTED_PLACEHOLDER);
-            self.clear();
-            self.discard_state = DiscardState::Discarding { label };
-            return emit(&redacted);
+        match pem_status(text.as_bytes()) {
+            PemStatus::Unclosed { begin, stack } => {
+                let Some(raw_prefix) = text.get(..begin) else {
+                    return false;
+                };
+                let mut redacted = self.redact_with_pem(raw_prefix);
+                redacted.push_str(REDACTED_PLACEHOLDER);
+                self.clear();
+                self.discard_state = DiscardState::Discarding { stack };
+                return emit(&redacted);
+            }
+            PemStatus::UnclosedFailClosed { begin } => {
+                let Some(raw_prefix) = text.get(..begin) else {
+                    return false;
+                };
+                let mut redacted = self.redact_with_pem(raw_prefix);
+                redacted.push_str(REDACTED_PLACEHOLDER);
+                self.clear();
+                self.discard_state = DiscardState::Discarding { stack: None };
+                return emit(&redacted);
+            }
+            PemStatus::ClearAbove(_) => {}
         }
         // A configured secret longer than the flush window can still be
         // arriving: the whole pending text may be a proper prefix of its raw
@@ -1689,17 +1864,35 @@ impl RedactingStream {
         if !self.has_whitespace_secret
             && let Some(cut) = find_safe_whitespace_cut(&text, keep_start, self.overlap_bytes)
         {
-            let redacted = self.secrets.redact(&text[..cut]);
+            let redacted = self.redact_with_pem(&text[..cut]);
             self.replace_pending(&text.as_bytes()[cut..], &trailing_utf8);
             return redacted.is_empty() || emit(&redacted);
         }
 
+        // Roll back before testing tail independence so the separately redacted
+        // tail retains the same assignment or authorization context.
+        while keep_start > 0 {
+            let Some(prefix) = text.as_bytes().get(..keep_start) else {
+                break;
+            };
+            let Some(prefix_start) = pending_secret_prefix_start(prefix) else {
+                break;
+            };
+            if prefix_start >= keep_start {
+                break;
+            }
+            if prefix_start == 0 && text.len() > MAX_REDACT_OVERLAP {
+                break;
+            }
+            keep_start = text.floor_char_boundary(prefix_start);
+        }
+
         let raw_prefix = &text[..keep_start];
         let raw_tail = &text[keep_start..];
-        let redacted = self.secrets.redact(&text);
+        let redacted = self.redact_with_pem(&text);
         let tail_independent = redacted == text
             || (redacted.starts_with(raw_prefix)
-                && redacted.get(keep_start..) == Some(self.secrets.redact(raw_tail).as_str()));
+                && redacted.get(keep_start..) == Some(self.redact_with_pem(raw_tail).as_str()));
         if tail_independent {
             let keep_going = raw_prefix.is_empty() || emit(raw_prefix);
             self.replace_pending(raw_tail.as_bytes(), &trailing_utf8);
@@ -1711,8 +1904,23 @@ impl RedactingStream {
         {
             self.in_redacted_token = true;
         }
-        let emit_len =
+        let mut emit_len =
             redacted.floor_char_boundary(redacted.len().saturating_sub(self.overlap_bytes));
+        while emit_len > 0 {
+            let Some(prefix) = redacted.as_bytes().get(..emit_len) else {
+                break;
+            };
+            let Some(prefix_start) = pending_secret_prefix_start(prefix) else {
+                break;
+            };
+            if prefix_start >= emit_len {
+                break;
+            }
+            if prefix_start == 0 && redacted.len() > MAX_REDACT_OVERLAP {
+                break;
+            }
+            emit_len = redacted.floor_char_boundary(prefix_start);
+        }
         let keep_going = emit_len == 0 || emit(&redacted[..emit_len]);
         self.replace_pending(&redacted.as_bytes()[emit_len..], &trailing_utf8);
         keep_going
@@ -1725,14 +1933,173 @@ impl RedactingStream {
     }
 }
 
+fn label_contains_private_key(label: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"PRIVATE KEY";
+    label
+        .windows(NEEDLE.len())
+        .any(|window| window.eq_ignore_ascii_case(NEEDLE))
+}
+
+/// Collect top-level LIFO-closed PEM spans containing a private-key label so
+/// `RedactingStream` redacts them atomically without being split by nested or
+/// malformed inner `END` markers.
+fn closed_private_pem_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut cursor = 0_usize;
+    let mut stack: Vec<(usize, &[u8])> = Vec::new();
+    let mut has_private_key = false;
+    while cursor < bytes.len() {
+        let Some(tail) = bytes.get(cursor..) else {
+            break;
+        };
+        let Some(offset) = find_bytes(tail, PEM_DASHES) else {
+            break;
+        };
+        let marker = cursor.saturating_add(offset);
+        let Some(marker_tail) = bytes.get(marker..) else {
+            break;
+        };
+        if marker_tail.starts_with(PEM_BEGIN) {
+            match pem_marker_label(bytes, marker.saturating_add(PEM_BEGIN.len())) {
+                PemLabelScan::Complete(label, marker_end) => {
+                    if stack.len() >= MAX_PEM_NESTING {
+                        break;
+                    }
+                    if label_contains_private_key(label) {
+                        has_private_key = true;
+                    }
+                    stack.push((marker, label));
+                    cursor = marker_end;
+                }
+                PemLabelScan::Overlong => break,
+                PemLabelScan::Incomplete => {
+                    if let Some(next) = incomplete_pem_marker_resume(bytes, marker) {
+                        cursor = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if marker_tail.starts_with(PEM_END) {
+            match pem_marker_label(bytes, marker.saturating_add(PEM_END.len())) {
+                PemLabelScan::Complete(label, marker_end) => {
+                    if stack
+                        .last()
+                        .is_some_and(|&(_, top_label)| top_label == label)
+                        && let Some((begin, _)) = stack.pop()
+                        && stack.is_empty()
+                    {
+                        if has_private_key {
+                            spans.push((begin, marker_end));
+                        }
+                        has_private_key = false;
+                    }
+                    cursor = marker_end;
+                }
+                PemLabelScan::Overlong | PemLabelScan::Incomplete => {
+                    if let Some(next) = incomplete_pem_marker_resume(bytes, marker) {
+                        cursor = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if bytes
+            .get(marker.saturating_add(PEM_DASHES.len()))
+            .is_some_and(|&byte| byte == b'-')
+        {
+            cursor = marker.saturating_add(1);
+        } else {
+            cursor = marker.saturating_add(PEM_DASHES.len());
+        }
+    }
+    spans
+}
+
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|win| win == needle)
 }
 
-fn pem_block_end(bytes: &[u8], expected_label: Option<&str>) -> Option<usize> {
-    let expected_label = expected_label?;
-    let marker = format!("-----END {expected_label}-----");
-    find_bytes(bytes, marker.as_bytes()).map(|begin| begin.saturating_add(marker.len()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardPemScan {
+    Open(usize),
+    Closed(usize),
+    FailClosed,
+}
+
+/// Continue a LIFO PEM scan after overflow, returning either the suffix to
+/// retain, the end of the outermost close, or a fail-closed transition.
+fn scan_discard_pem(bytes: &[u8], stack: &mut Vec<Vec<u8>>) -> DiscardPemScan {
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        let Some(tail) = bytes.get(cursor..) else {
+            return DiscardPemScan::Open(bytes.len());
+        };
+        let Some(offset) = find_bytes(tail, PEM_DASHES) else {
+            let trailing_dashes = tail
+                .iter()
+                .rev()
+                .take(PEM_DASHES.len().saturating_sub(1))
+                .take_while(|&&byte| byte == b'-')
+                .count();
+            return DiscardPemScan::Open(
+                cursor.saturating_add(tail.len().saturating_sub(trailing_dashes)),
+            );
+        };
+        let marker = cursor.saturating_add(offset);
+        let Some(marker_tail) = bytes.get(marker..) else {
+            return DiscardPemScan::Open(marker.min(bytes.len()));
+        };
+        if marker_tail.starts_with(PEM_BEGIN) {
+            match pem_marker_label(bytes, marker.saturating_add(PEM_BEGIN.len())) {
+                PemLabelScan::Complete(label, marker_end) => {
+                    if stack.len() >= MAX_PEM_NESTING {
+                        return DiscardPemScan::FailClosed;
+                    }
+                    stack.push(label.to_vec());
+                    cursor = marker_end;
+                }
+                PemLabelScan::Overlong => return DiscardPemScan::FailClosed,
+                PemLabelScan::Incomplete => {
+                    if let Some(next) = incomplete_pem_marker_resume(bytes, marker) {
+                        cursor = next;
+                    } else {
+                        return DiscardPemScan::Open(marker);
+                    }
+                }
+            }
+        } else if marker_tail.starts_with(PEM_END) {
+            match pem_marker_label(bytes, marker.saturating_add(PEM_END.len())) {
+                PemLabelScan::Complete(label, marker_end) => {
+                    if stack.last().is_some_and(|top| top.as_slice() == label) {
+                        let _ = stack.pop();
+                        if stack.is_empty() {
+                            return DiscardPemScan::Closed(marker_end);
+                        }
+                    }
+                    cursor = marker_end;
+                }
+                PemLabelScan::Overlong | PemLabelScan::Incomplete => {
+                    if let Some(next) = incomplete_pem_marker_resume(bytes, marker) {
+                        cursor = next;
+                    } else {
+                        return DiscardPemScan::Open(marker);
+                    }
+                }
+            }
+        } else if is_partial_pem_begin_prefix(marker_tail) || is_partial_pem_end_prefix(marker_tail)
+        {
+            return DiscardPemScan::Open(marker);
+        } else if bytes
+            .get(marker.saturating_add(PEM_DASHES.len()))
+            .is_some_and(|&byte| byte == b'-')
+        {
+            cursor = marker.saturating_add(1);
+        } else {
+            cursor = marker.saturating_add(PEM_DASHES.len());
+        }
+    }
+    DiscardPemScan::Open(bytes.len())
 }
 
 /// Return whether a byte ends a redacted run so following text can be emitted.
@@ -1754,82 +2121,122 @@ enum PemStatus {
     /// block that appears later (for example a certificate) never clears an
     /// earlier unclosed private-key block, and a second unclosed block never
     /// shadows the earliest one, so no bytes of an unclosed private-key body
-    /// may be emitted raw. The label is `None` when the earliest marker is still
-    /// incomplete.
-    Unclosed { begin: usize, label: Option<String> },
+    /// may be emitted raw. The stack carries every complete open label from
+    /// outermost to innermost; `None` means the earliest BEGIN is incomplete or
+    /// an incomplete nested BEGIN makes overflow recovery fail closed.
+    Unclosed {
+        begin: usize,
+        stack: Option<Vec<Vec<u8>>>,
+    },
+    /// A malformed or over-deep marker makes the remainder unsafe to classify,
+    /// so overflow handling must discard every byte through EOF.
+    UnclosedFailClosed { begin: usize },
 }
 
 impl PemStatus {
-    fn unclosed(begin: usize, label: Option<&[u8]>) -> Self {
-        let label = label.map(|label| {
-            let label = label.strip_prefix(b" ").unwrap_or(label);
-            String::from_utf8_lossy(label).into_owned()
-        });
-        Self::Unclosed { begin, label }
+    fn unclosed(begin: usize, stack: &[(usize, &[u8])]) -> Self {
+        let stack =
+            (!stack.is_empty()).then(|| stack.iter().map(|&(_, label)| label.to_vec()).collect());
+        Self::Unclosed { begin, stack }
+    }
+
+    const fn incomplete(begin: usize) -> Self {
+        Self::Unclosed { begin, stack: None }
     }
 }
 
 /// Marker prefix opening a PEM block, before its label.
-const PEM_BEGIN: &[u8] = b"-----BEGIN";
+const PEM_BEGIN: &[u8] = b"-----BEGIN ";
 /// Marker prefix closing a PEM block, before its label.
-const PEM_END: &[u8] = b"-----END";
+const PEM_END: &[u8] = b"-----END ";
 /// Five-dash delimiter terminating every PEM marker form.
 const PEM_DASHES: &[u8] = b"-----";
+/// Maximum label size accepted before a BEGIN marker fails closed.
+const PEM_MAX_LABEL_BYTES: usize = 112;
+/// Maximum number of simultaneously open PEM markers tracked during a scan.
+const MAX_PEM_NESTING: usize = 32;
 
-/// Track every `-----BEGIN <label>-----` marker from left to right.
+/// Track every `-----BEGIN <label>-----` marker from left to right with strict
+/// last-in, first-out nesting.
 ///
-/// An `-----END <label>-----` marker closes the currently open block only when
-/// its label matches exactly, so a closed certificate block can never clear an
-/// earlier unclosed private-key block (RSA / EC / DSA / OPENSSH / ENCRYPTED /
-/// PGP, or any other label carrying `PRIVATE KEY`, matching the shapes
-/// [`hermes_security::redact`] replaces), and a mismatched `-----END` leaves
-/// the block open. When a new `-----BEGIN` arrives while a block is still open,
-/// the earliest block and its label are pinned in preference to any later marker.
-/// A `-----BEGIN` marker that is still incomplete at the end of the buffer —
-/// including a bare trailing prefix of `-----BEGIN` — is reported as unclosed
-/// because its label may still arrive and name a private-key block.
+/// An `-----END <label>-----` marker closes only the innermost open block and
+/// only when its label matches exactly, so a closed certificate block can never
+/// clear an earlier unclosed private-key block (RSA / EC / DSA / OPENSSH /
+/// ENCRYPTED / PGP, or any other label carrying `PRIVATE KEY`, matching the
+/// shapes [`hermes_security::redact`] replaces), and a mismatched `-----END`
+/// leaves the whole stack open. The earliest open block remains the redaction
+/// boundary. A `-----BEGIN` marker that is still incomplete at the end of the
+/// buffer — including a bare trailing prefix of `-----BEGIN` — is reported as
+/// unclosed because its label may still arrive and name a private-key block.
 fn pem_status(bytes: &[u8]) -> PemStatus {
-    let mut open: Option<(usize, &[u8])> = None;
-    // Earliest block pinned because a newer `-----BEGIN` opened while it was
-    // still unclosed.
-    let mut pinned: Option<(usize, &[u8])> = None;
+    let mut stack: Vec<(usize, &[u8])> = Vec::new();
     let mut clear_above = 0_usize;
     let mut cursor = 0_usize;
     while cursor < bytes.len() {
-        let Some(offset) = find_bytes(&bytes[cursor..], PEM_DASHES) else {
+        let Some(tail) = bytes.get(cursor..) else {
+            break;
+        };
+        let Some(offset) = find_bytes(tail, PEM_DASHES) else {
             break;
         };
         let marker = cursor + offset;
-        if bytes[marker..].starts_with(PEM_BEGIN) {
-            if let Some((label, marker_end)) = pem_marker_label(bytes, marker + PEM_BEGIN.len()) {
-                if open.is_some() && pinned.is_none() {
-                    pinned = open;
+        let Some(marker_tail) = bytes.get(marker..) else {
+            break;
+        };
+        if marker_tail.starts_with(PEM_BEGIN) {
+            match pem_marker_label(bytes, marker + PEM_BEGIN.len()) {
+                PemLabelScan::Complete(label, marker_end) => {
+                    if stack.len() >= MAX_PEM_NESTING {
+                        return PemStatus::UnclosedFailClosed {
+                            begin: stack.first().map_or(marker, |&(pos, _)| pos),
+                        };
+                    }
+                    stack.push((marker, label));
+                    cursor = marker_end;
                 }
-                open = Some((marker, label));
-                cursor = marker_end;
-            } else {
-                let (begin, label) = pinned
-                    .or(open)
-                    .map_or((marker, None), |(begin, label)| (begin, Some(label)));
-                return PemStatus::unclosed(begin, label);
-            }
-        } else if bytes[marker..].starts_with(PEM_END) {
-            if let Some((label, marker_end)) = pem_marker_label(bytes, marker + PEM_END.len()) {
-                if open.is_some_and(|(_, open_label)| open_label == label) {
-                    open = None;
-                    clear_above = clear_above.max(marker_end);
+                PemLabelScan::Overlong => {
+                    return PemStatus::UnclosedFailClosed {
+                        begin: stack.first().map_or(marker, |&(pos, _)| pos),
+                    };
                 }
-                cursor = marker_end;
-            } else {
-                // An incomplete `-----END` marker cannot close anything, so
-                // any open block stays open; stop scanning.
-                break;
+                PemLabelScan::Incomplete => {
+                    if let Some(next) = incomplete_pem_marker_resume(bytes, marker) {
+                        cursor = next;
+                        continue;
+                    }
+                    let begin = stack.first().map_or(marker, |&(begin, _)| begin);
+                    return PemStatus::incomplete(begin);
+                }
             }
-        } else if is_partial_pem_begin_prefix(&bytes[marker..]) {
-            let (begin, label) = pinned
-                .or(open)
-                .map_or((marker, None), |(begin, label)| (begin, Some(label)));
-            return PemStatus::unclosed(begin, label);
+        } else if marker_tail.starts_with(PEM_END) {
+            match pem_marker_label(bytes, marker + PEM_END.len()) {
+                PemLabelScan::Complete(label, marker_end) => {
+                    if stack
+                        .last()
+                        .is_some_and(|&(_, top_label)| top_label == label)
+                        && stack.pop().is_some()
+                        && stack.is_empty()
+                    {
+                        clear_above = clear_above.max(marker_end);
+                    }
+                    cursor = marker_end;
+                }
+                PemLabelScan::Overlong | PemLabelScan::Incomplete => {
+                    // A complete newline proves that this marker is malformed,
+                    // not split across a read boundary. A nested BEGIN on the
+                    // same line takes precedence over skipping past its label.
+                    if let Some(next) = incomplete_pem_marker_resume(bytes, marker) {
+                        cursor = next;
+                        continue;
+                    }
+                    // An incomplete or overlong `-----END` marker cannot close
+                    // anything, so any open block stays open.
+                    break;
+                }
+            }
+        } else if is_partial_pem_begin_prefix(marker_tail) {
+            let begin = stack.first().map_or(marker, |&(begin, _)| begin);
+            return PemStatus::incomplete(begin);
         } else if bytes
             .get(marker + PEM_DASHES.len())
             .is_some_and(|&byte| byte == b'-')
@@ -1840,25 +2247,98 @@ fn pem_status(bytes: &[u8]) -> PemStatus {
             cursor = marker + PEM_DASHES.len();
         }
     }
-    if let Some((begin, label)) = pinned.or(open) {
-        return PemStatus::unclosed(begin, Some(label));
+    if let Some(&(begin, _)) = stack.first() {
+        return PemStatus::unclosed(begin, &stack);
     }
     PemStatus::ClearAbove(clear_above)
 }
 
-/// Return the label of a `-----BEGIN`/`-----END` marker whose prefix ends at
-/// `label_start`, with the byte offset just past the marker's closing dashes,
-/// or `None` when the marker is still incomplete.
-fn pem_marker_label(bytes: &[u8], label_start: usize) -> Option<(&[u8], usize)> {
-    let tail = bytes.get(label_start..)?;
-    let offset = find_bytes(tail, PEM_DASHES)?;
-    Some((&tail[..offset], label_start + offset + PEM_DASHES.len()))
+/// Resume at a nested BEGIN on the malformed marker's line, or after that line.
+/// Return `None` while no nested marker or complete line boundary is available.
+fn incomplete_pem_marker_resume(bytes: &[u8], marker: usize) -> Option<usize> {
+    let tail = bytes.get(marker..)?;
+    let line_len = tail
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .unwrap_or(tail.len());
+    let same_line = tail.get(..line_len)?;
+    let after_initial_dashes = same_line.get(PEM_DASHES.len()..)?;
+    if let Some(offset) = find_bytes(after_initial_dashes, PEM_BEGIN) {
+        return Some(
+            marker
+                .saturating_add(PEM_DASHES.len())
+                .saturating_add(offset),
+        );
+    }
+    let newline = tail.iter().position(|byte| matches!(byte, b'\n' | b'\r'))?;
+    Some(marker.saturating_add(newline).saturating_add(1))
 }
 
-/// Whether `tail` is a proper prefix of `-----BEGIN` long enough to be the
+enum PemLabelScan<'a> {
+    Complete(&'a [u8], usize),
+    Overlong,
+    Incomplete,
+}
+
+/// Scan a `-----BEGIN `/`-----END ` label and its closing dashes on one line.
+/// Opening dashes for another marker are never consumed as a closing delimiter.
+fn pem_marker_label(bytes: &[u8], label_start: usize) -> PemLabelScan<'_> {
+    let Some(tail) = bytes.get(label_start..) else {
+        return PemLabelScan::Incomplete;
+    };
+    let Some(same_line) = tail.split(|byte| matches!(byte, b'\n' | b'\r')).next() else {
+        return PemLabelScan::Incomplete;
+    };
+    let Some(offset) = find_bytes(same_line, PEM_DASHES) else {
+        if same_line.len() > PEM_MAX_LABEL_BYTES {
+            return PemLabelScan::Overlong;
+        }
+        return PemLabelScan::Incomplete;
+    };
+    let Some(rest) = same_line.get(offset..) else {
+        return PemLabelScan::Incomplete;
+    };
+    if rest.starts_with(PEM_BEGIN)
+        || rest.starts_with(PEM_END)
+        || (rest.len() > PEM_DASHES.len()
+            && (is_partial_pem_begin_prefix(rest) || is_partial_pem_end_prefix(rest)))
+    {
+        if same_line.len() > PEM_MAX_LABEL_BYTES {
+            return PemLabelScan::Overlong;
+        }
+        return PemLabelScan::Incomplete;
+    }
+    if same_line.len() == tail.len()
+        && (is_partial_pem_begin_prefix(rest) || is_partial_pem_end_prefix(rest))
+    {
+        if same_line.len() > PEM_MAX_LABEL_BYTES {
+            return PemLabelScan::Overlong;
+        }
+        return PemLabelScan::Incomplete;
+    }
+    if offset > PEM_MAX_LABEL_BYTES {
+        return PemLabelScan::Overlong;
+    }
+    let Some(label) = tail.get(..offset) else {
+        return PemLabelScan::Incomplete;
+    };
+    PemLabelScan::Complete(
+        label,
+        label_start
+            .saturating_add(offset)
+            .saturating_add(PEM_DASHES.len()),
+    )
+}
+
+/// Whether `tail` is a proper prefix of `-----BEGIN ` long enough to be the
 /// start of a marker split across a chunk boundary.
 fn is_partial_pem_begin_prefix(tail: &[u8]) -> bool {
     (PEM_DASHES.len()..PEM_BEGIN.len()).contains(&tail.len()) && PEM_BEGIN.starts_with(tail)
+}
+
+/// Whether `tail` is a proper prefix of `-----END ` split at a buffer edge.
+fn is_partial_pem_end_prefix(tail: &[u8]) -> bool {
+    !tail.is_empty() && tail.len() < PEM_END.len() && PEM_END.starts_with(tail)
 }
 
 fn trim_end_ws_bytes(bytes: &[u8]) -> usize {
@@ -1899,6 +2379,8 @@ fn trim_end_ws_bytes(bytes: &[u8]) -> usize {
 fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
     const KEYWORDS: &[&[u8]] = &[
         b"password",
+        b"passwd",
+        b"pwd",
         b"secret",
         b"token",
         b"api_key",
@@ -1906,6 +2388,7 @@ fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
         b"basic",
         b"authorization",
     ];
+    const COMPOUND_SUFFIXES: &[&[u8]] = &[b"_token", b"_secret", b"_password", b"_key"];
 
     let trimmed_end = trim_end_ws_bytes(bytes);
     if trimmed_end == 0 {
@@ -1940,6 +2423,9 @@ fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
     if !KEYWORDS
         .iter()
         .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        && !COMPOUND_SUFFIXES
+            .iter()
+            .any(|suffix| ends_with_ascii_case_insensitive(word, suffix))
     {
         return None;
     }
@@ -1949,6 +2435,15 @@ fn pending_secret_prefix_start(bytes: &[u8]) -> Option<usize> {
         return Some(header_start);
     }
     Some(word_start)
+}
+
+fn ends_with_ascii_case_insensitive(value: &[u8], suffix: &[u8]) -> bool {
+    let Some(start) = value.len().checked_sub(suffix.len()) else {
+        return false;
+    };
+    value
+        .get(start..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 /// Walk backward from the start offset of a `basic`/`bearer` scheme word
@@ -1998,7 +2493,7 @@ fn find_safe_whitespace_cut(text: &str, keep_start: usize, overlap_bytes: usize)
         if cut < pem_clear_above {
             match pem_status(&bytes[..cut]) {
                 PemStatus::ClearAbove(floor) => pem_clear_above = floor,
-                PemStatus::Unclosed { begin, .. } => {
+                PemStatus::Unclosed { begin, .. } | PemStatus::UnclosedFailClosed { begin } => {
                     cut = begin;
                     pem_clear_above = usize::MAX;
                     continue;
@@ -2066,10 +2561,11 @@ mod tests {
 
     use super::{
         ChildCleanupGuard, DEFAULT_REDACT_OVERLAP, LocalTerminal, MAX_LOCAL_OUTPUT_BYTES,
-        MAX_REDACT_FLUSH_THRESHOLD, MAX_REDACT_OVERLAP, MAX_TIMEOUT_SECS, OutputStream, PemStatus,
-        REDACT_CHUNK_SIZE, RedactScopes, RedactingStream, RunOptions, SharedOutput,
-        ends_with_pending_secret_prefix, macos_system_root_alias_is_verified, pem_status,
-        pinned_cwd_unsupported_platform_error, resolve_spawn_cwd, run_argv_with_options,
+        MAX_PEM_NESTING, MAX_REDACT_FLUSH_THRESHOLD, MAX_REDACT_OVERLAP, MAX_TIMEOUT_SECS,
+        OutputStream, PemStatus, REDACT_CHUNK_SIZE, RedactScopes, RedactingStream, RunOptions,
+        SharedOutput, ends_with_pending_secret_prefix, has_sensitive_env_value,
+        macos_system_root_alias_is_verified, pem_status, pinned_cwd_unsupported_platform_error,
+        resolve_spawn_cwd, run_argv_with_options,
     };
     #[cfg(unix)]
     use super::{wait_error_confirms_reaped, wait_result_confirms_reaped};
@@ -2259,6 +2755,116 @@ mod tests {
         assert_eq!(output.exit_code, 0);
         assert_eq!(output.stdout, "OTP=[REDACTED]\n");
         assert!(!output.stdout.contains("56789"));
+    }
+
+    #[test]
+    fn short_environment_redaction_preserves_existing_placeholders() {
+        for secret in ["EDAC", "[RED"] {
+            let scopes = scope_with("PIN", secret);
+            let output = scopes.redact(&format!("prefix {secret}; existing [REDACTED]"));
+            assert_eq!(output, "prefix [REDACTED]; existing [REDACTED]");
+        }
+    }
+
+    #[test]
+    fn short_environment_redaction_spans_existing_placeholder_boundaries() {
+        let scopes = scope_with("PIN", "ED]X");
+        let output = scopes.redact("[REDACTED]X");
+        assert_eq!(output, "[REDACTED]");
+        assert!(!output.contains("ED]X"));
+    }
+
+    #[test]
+    fn sensitive_environment_prefixes_and_pending_assignments_are_hardened() {
+        for value in [
+            " \tBearer example-token-value",
+            " \n-----BEGIN RSA PRIVATE KEY-----",
+            "github_pat_example_1234567890",
+            "AKIAEXAMPLE1234567890",
+            "eyJhbGciOiJIUzI1NiJ9.example.signature",
+            "postgres://user:pass@example.invalid/db",
+        ] {
+            assert!(has_sensitive_env_value(value), "missed {value:?}");
+        }
+        assert!(!has_sensitive_env_value("-----BEGINNING OF LOG-----"));
+
+        for prefix in [
+            "access_token=",
+            "client_secret=",
+            "passwd=",
+            "pwd:",
+            "access_token",
+            "client_secret",
+            "service_password",
+            "private_key",
+        ] {
+            assert!(
+                ends_with_pending_secret_prefix(prefix),
+                "did not retain {prefix:?}"
+            );
+        }
+        assert!(!ends_with_pending_secret_prefix("ordinary"));
+    }
+
+    #[test]
+    fn redacting_stream_keeps_short_secret_whole_at_overflow_split() {
+        let secret = "2345";
+        let scopes = scope_with("PIN", secret);
+        let mut stream = RedactingStream::new(scopes.clone());
+        let split = stream.flush_threshold - stream.overlap_bytes;
+        let secret_start = split - 2;
+        let payload = format!(
+            "{}{secret}{}",
+            "A".repeat(secret_start),
+            "B".repeat(stream.flush_threshold - secret_start - secret.len())
+        );
+        assert_eq!(scopes.clamp_split(&payload, split), secret_start);
+
+        let mut output = String::new();
+        stream.push(payload.as_bytes(), |part| {
+            output.push_str(part);
+            true
+        });
+        assert!(stream.pending.starts_with(secret.as_bytes()));
+        assert!(
+            !output.contains("23"),
+            "short secret was bisected: {output}"
+        );
+
+        stream.finish(|part| output.push_str(part));
+        assert!(!output.contains(secret));
+        assert!(output.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacting_stream_keeps_assignment_prefix_with_value_at_overflow_split() {
+        let secret = "example-secret-value-731";
+        for prefix in ["token=", "Authorization: Bearer "] {
+            let scopes = scope_with("SPLIT_SECRET", secret);
+            let mut stream = RedactingStream::new(scopes);
+            let split = stream.flush_threshold - stream.overlap_bytes;
+            let filler_len = split - prefix.len();
+            let payload = format!(
+                "{}&{prefix}{secret}{}",
+                "A".repeat(filler_len - 1),
+                "B".repeat(stream.flush_threshold - split - secret.len())
+            );
+            let mut output = String::new();
+            stream.push(payload.as_bytes(), |part| {
+                output.push_str(part);
+                true
+            });
+
+            assert!(
+                stream.pending.starts_with(prefix.as_bytes()),
+                "detached {prefix:?} from its value"
+            );
+            assert!(!output.contains(prefix), "emitted dangling {prefix:?}");
+            stream.finish(|part| output.push_str(part));
+            assert!(!output.contains(secret), "leaked value after {prefix:?}");
+            assert!(output.contains(prefix));
+            assert!(output.contains("[REDACTED]"));
+        }
     }
 
     #[test]
@@ -2572,6 +3178,100 @@ mod tests {
     }
 
     #[test]
+    fn redacting_stream_overlong_begin_label_fails_closed_through_eof() {
+        let header = format!(
+            concat!("-----BEGIN ", "PRIVATE KEY{}-----"),
+            " ".repeat(102)
+        );
+        let payload = format!("{header}\nBASE64-KEY-BODY\n");
+        assert_eq!(
+            pem_status(payload.as_bytes()),
+            PemStatus::UnclosedFailClosed { begin: 0 }
+        );
+        for chunk_size in [1, 7, 31, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert_eq!(output, "[REDACTED]", "chunk size {chunk_size}");
+            assert!(!output.contains("BASE64-KEY-BODY"));
+        }
+
+        // A safe prefix and an oversized body force the overflow path with a
+        // nonzero redaction boundary; the overlong header must not be retained
+        // as an ordinary incomplete marker while its body escapes downstream.
+        let payload = format!(
+            "safe-prefix\n{header}\nBASE64-KEY-BODY{}\n",
+            "K".repeat(40 * 1024)
+        );
+        for chunk_size in [509, 8192] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert_eq!(output, "safe-prefix\n[REDACTED]", "chunk size {chunk_size}");
+            assert!(!output.contains("BASE64-KEY-BODY"));
+            assert!(!output.contains(&"K".repeat(64)));
+        }
+    }
+
+    #[test]
+    fn redacting_stream_undelimited_overlong_begin_fails_closed() {
+        let header = format!("-----BEGIN RSA PRIVATE KEY{}\n", " ".repeat(120));
+        let exact = format!("{header}BASE64-SECRET-BODY\n-----END RSA PRIVATE KEY-----\n");
+        let oversized = format!(
+            "{header}BASE64-SECRET-BODY\n{}\n-----END RSA PRIVATE KEY-----\n",
+            "B".repeat(40 * 1024)
+        );
+        for payload in [&exact, &oversized] {
+            assert_eq!(
+                pem_status(payload.as_bytes()),
+                PemStatus::UnclosedFailClosed { begin: 0 }
+            );
+            for chunk_size in [1, 7, 31, 4096] {
+                let mut stream = RedactingStream::new(RedactScopes::default());
+                let mut output = String::new();
+                for chunk in payload.as_bytes().chunks(chunk_size) {
+                    stream.push(chunk, |part| {
+                        output.push_str(part);
+                        true
+                    });
+                }
+                stream.finish(|part| output.push_str(part));
+
+                assert_eq!(output, "[REDACTED]", "chunk size {chunk_size}");
+                assert!(!output.contains("BASE64-SECRET-BODY"));
+            }
+        }
+
+        let benign = "-----BEGIN note\nvisible-after-short-header\n";
+        for chunk_size in [1, 7, 31, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in benign.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+            assert_eq!(output, benign, "chunk size {chunk_size}");
+        }
+    }
+
+    #[test]
     fn redacting_stream_discards_oversized_pem_until_its_close() {
         let payload = format!(
             concat!(
@@ -2594,6 +3294,314 @@ mod tests {
         assert!(!output.contains("-----BEGIN"));
         assert!(!output.contains("-----END"));
         assert!(!output.contains(&"R".repeat(64)));
+    }
+
+    #[test]
+    fn redacting_stream_ignores_malformed_cross_line_end_before_private_key() {
+        let payload = concat!(
+            "-----END OF PREVIOUS\n",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "PRIVATE-BODY-DO-NOT-EMIT\n",
+            "-----END ",
+            "RSA PRIVATE KEY-----\n"
+        );
+        for chunk_size in [1, 7, 31, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert!(output.starts_with("-----END OF PREVIOUS\n"), "{output:?}");
+            assert!(output.contains("[REDACTED]"), "{output:?}");
+            for fragment in [
+                "PRIVATE-BODY",
+                "BEGIN RSA PRIVATE KEY",
+                "END RSA PRIVATE KEY",
+            ] {
+                assert!(
+                    !output.contains(fragment),
+                    "leaked {fragment:?} with chunk size {chunk_size}: {output:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redacting_stream_recovers_nested_begin_on_a_malformed_end_line() {
+        let payload = concat!(
+            "-----END OF PREVIOUS ",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "PRIVATE-KEY-BODY-DO-NOT-EMIT\n",
+            "-----END ",
+            "RSA PRIVATE KEY-----\n"
+        );
+        assert!(
+            matches!(
+                pem_status(payload.as_bytes()),
+                PemStatus::ClearAbove(floor) if floor > 0
+            ),
+            "nested BEGIN was not recovered from the malformed END line"
+        );
+        for chunk_size in [1, 7, 31, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert!(
+                output.starts_with("-----END OF PREVIOUS "),
+                "chunk size {chunk_size}: {output:?}"
+            );
+            assert!(output.contains("[REDACTED]"), "{output:?}");
+            for fragment in [
+                "PRIVATE-KEY-BODY-DO-NOT-EMIT",
+                "BEGIN RSA PRIVATE KEY",
+                "END RSA PRIVATE KEY",
+            ] {
+                assert!(
+                    !output.contains(fragment),
+                    "leaked {fragment:?} with chunk size {chunk_size}: {output:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redacting_stream_waits_for_split_nested_begin_in_malformed_end() {
+        for oversized in [false, true] {
+            let body = if oversized {
+                "P".repeat(40 * 1024)
+            } else {
+                "short-body".to_owned()
+            };
+            let payload = format!(
+                concat!(
+                    "-----END MALFORMED -----BEGIN ",
+                    "RSA PRIVATE KEY-----\n",
+                    "{}\n",
+                    "SPLIT-BEGIN-PRIVATE-BODY\n",
+                    "-----END ",
+                    "RSA PRIVATE KEY-----\n",
+                    "AFTER-SPLIT-BEGIN\n"
+                ),
+                body
+            );
+            for chunk_size in [1, 7, 31, 4096] {
+                let mut stream = RedactingStream::new(RedactScopes::default());
+                let mut output = String::new();
+                for chunk in payload.as_bytes().chunks(chunk_size) {
+                    stream.push(chunk, |part| {
+                        output.push_str(part);
+                        true
+                    });
+                }
+                stream.finish(|part| output.push_str(part));
+
+                assert!(
+                    output.ends_with("AFTER-SPLIT-BEGIN\n"),
+                    "chunk size {chunk_size}, oversized {oversized}: {output:?}"
+                );
+                assert!(!output.contains("SPLIT-BEGIN-PRIVATE-BODY"));
+                assert!(!output.contains(&"P".repeat(64)));
+            }
+        }
+    }
+
+    #[test]
+    fn redacting_stream_waits_for_split_nested_end_in_malformed_begin() {
+        for oversized in [false, true] {
+            let body = if oversized {
+                "P".repeat(40 * 1024)
+            } else {
+                "short-body".to_owned()
+            };
+            let payload = format!(
+                concat!(
+                    "-----BEGIN ",
+                    "RSA PRIVATE KEY-----\n",
+                    "{}\n",
+                    "SPLIT-END-PRIVATE-BODY\n",
+                    "-----BEGIN MALFORMED -----END CERTIFICATE-----\n",
+                    "MALFORMED-LINE-BODY\n",
+                    "-----END ",
+                    "RSA PRIVATE KEY-----\n",
+                    "AFTER-SPLIT-END\n"
+                ),
+                body
+            );
+            for chunk_size in [1, 7, 31, 4096] {
+                let mut stream = RedactingStream::new(RedactScopes::default());
+                let mut output = String::new();
+                for chunk in payload.as_bytes().chunks(chunk_size) {
+                    stream.push(chunk, |part| {
+                        output.push_str(part);
+                        true
+                    });
+                }
+                stream.finish(|part| output.push_str(part));
+
+                assert!(
+                    output.ends_with("AFTER-SPLIT-END\n"),
+                    "chunk size {chunk_size}, oversized {oversized}: {output:?}"
+                );
+                assert!(!output.contains("SPLIT-END-PRIVATE-BODY"));
+                assert!(!output.contains("MALFORMED-LINE-BODY"));
+                assert!(!output.contains(&"P".repeat(64)));
+            }
+        }
+    }
+
+    #[test]
+    fn redacting_stream_treats_beginning_of_log_as_benign_through_overflow() {
+        let payload = format!(
+            "-----BEGINNING OF LOG-----\n{}\nAFTER-BENIGN-LOG\n",
+            "L".repeat(40 * 1024)
+        );
+        let mut stream = RedactingStream::new(RedactScopes::default());
+        let mut output = String::new();
+        for chunk in payload.as_bytes().chunks(509) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+        }
+        stream.finish(|part| output.push_str(part));
+
+        assert_eq!(output, payload);
+    }
+
+    #[test]
+    fn redacting_stream_incomplete_pem_at_overflow_fails_closed() {
+        let mut stream = RedactingStream::new(RedactScopes::default());
+        let partial = "-----BEGIN RSA";
+        let filler = "A".repeat(stream.flush_threshold - partial.len());
+        let first = format!("{filler}{partial}");
+        let mut output = String::new();
+        stream.push(first.as_bytes(), |part| {
+            output.push_str(part);
+            true
+        });
+        assert_eq!(stream.pending, [] as [u8; 0]);
+
+        stream.push(
+            b" PRIVATE KEY-----\nPRIVATE-BODY-AFTER-SPLIT\n-----END RSA PRIVATE KEY-----\nafter-split\n",
+            |part| {
+                output.push_str(part);
+                true
+            },
+        );
+        stream.finish(|part| output.push_str(part));
+
+        assert_eq!(output, format!("{filler}[REDACTED]"));
+        assert!(!output.contains("PRIVATE-BODY-AFTER-SPLIT"));
+        assert!(!output.contains("after-split"));
+    }
+
+    #[test]
+    fn redacting_stream_nested_begin_does_not_pin_closed_outer_block() {
+        let payload = concat!(
+            "before\n",
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\n",
+            "OUTER-PRIVATE-BODY\n",
+            "-----BEGIN CERTIFICATE-----\n",
+            "NESTED-CERTIFICATE\n",
+            "-----END CERTIFICATE-----\n",
+            "-----END ",
+            "RSA PRIVATE KEY-----\n",
+            "after-nested\n"
+        );
+        for chunk_size in [7, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert_eq!(output, "before\n[REDACTED]\nafter-nested\n");
+            assert!(!output.contains("OUTER-PRIVATE-BODY"));
+        }
+    }
+
+    #[test]
+    fn redacting_stream_requires_lifo_pem_closes() {
+        for (payload, private_body, outer_label, inner_label) in [
+            (
+                concat!(
+                    "safe\n",
+                    "-----BEGIN CERTIFICATE-----\n",
+                    "CERT-OUTER-BODY\n",
+                    "-----BEGIN ",
+                    "RSA PRIVATE KEY-----\n",
+                    "RSA-DEPTH-THREE-DO-NOT-EMIT\n",
+                    "-----BEGIN CERTIFICATE-----\n",
+                    "CERT-INNER-BODY\n",
+                    "-----END CERTIFICATE-----\n",
+                    "-----END CERTIFICATE-----\n"
+                ),
+                "RSA-DEPTH-THREE-DO-NOT-EMIT",
+                "CERTIFICATE",
+                "RSA PRIVATE KEY",
+            ),
+            (
+                concat!(
+                    "safe\n",
+                    "-----BEGIN ",
+                    "RSA PRIVATE KEY-----\n",
+                    "RSA-OUTER-CLOSE-FIRST-DO-NOT-EMIT\n",
+                    "-----BEGIN CERTIFICATE-----\n",
+                    "CERT-INNER-BODY\n",
+                    "-----END ",
+                    "RSA PRIVATE KEY-----\n"
+                ),
+                "RSA-OUTER-CLOSE-FIRST-DO-NOT-EMIT",
+                "RSA PRIVATE KEY",
+                "CERTIFICATE",
+            ),
+        ] {
+            assert_eq!(
+                pem_status(payload.as_bytes()),
+                PemStatus::Unclosed {
+                    begin: 5,
+                    stack: Some(vec![
+                        outer_label.as_bytes().to_vec(),
+                        inner_label.as_bytes().to_vec(),
+                    ]),
+                }
+            );
+            for chunk_size in [1, 7, 31, 4096] {
+                let mut stream = RedactingStream::new(RedactScopes::default());
+                let mut output = String::new();
+                for chunk in payload.as_bytes().chunks(chunk_size) {
+                    stream.push(chunk, |part| {
+                        output.push_str(part);
+                        true
+                    });
+                }
+                stream.finish(|part| output.push_str(part));
+
+                assert_eq!(output, "safe\n[REDACTED]", "chunk size {chunk_size}");
+                assert!(!output.contains(private_body), "{output:?}");
+                assert!(!output.contains("BEGIN RSA PRIVATE KEY"));
+                assert!(!output.contains("END RSA PRIVATE KEY"));
+            }
+        }
     }
 
     #[test]
@@ -2633,19 +3641,167 @@ mod tests {
     }
 
     #[test]
+    fn redacting_stream_overflow_discard_keeps_lifo_on_out_of_order_close() {
+        let payload = format!(
+            concat!(
+                "-----BEGIN ",
+                "RSA PRIVATE KEY-----\n",
+                "{}\n",
+                "-----BEGIN CERTIFICATE-----\n",
+                "-----END ",
+                "RSA PRIVATE KEY-----\n",
+                "LEAK-ME\n",
+                "-----END CERTIFICATE-----\n"
+            ),
+            "O".repeat(40 * 1024)
+        );
+        for chunk_size in [1, 509, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert_eq!(output, "[REDACTED]", "chunk size {chunk_size}");
+            assert!(!output.contains("LEAK-ME"), "chunk size {chunk_size}");
+        }
+    }
+
+    #[test]
+    fn redacting_stream_overflow_discard_preserves_same_label_nesting() {
+        let payload = format!(
+            concat!(
+                "-----BEGIN CERTIFICATE-----\n",
+                "{}\n",
+                "-----BEGIN CERTIFICATE-----\n",
+                "INNER-BODY\n",
+                "-----END CERTIFICATE-----\n",
+                "OUTER-AFTER-INNER\n",
+                "-----END CERTIFICATE-----\n",
+                "AFTER-OUTER\n"
+            ),
+            "O".repeat(40 * 1024)
+        );
+        for chunk_size in [1, 509, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+
+            assert_eq!(
+                output, "[REDACTED]\nAFTER-OUTER\n",
+                "chunk size {chunk_size}"
+            );
+            assert!(!output.contains("INNER-BODY"));
+            assert!(!output.contains("OUTER-AFTER-INNER"));
+        }
+    }
+
+    #[test]
+    fn redacting_stream_preserves_exact_pem_labels_across_overflow() {
+        let payload = format!(
+            concat!(
+                "safe\n",
+                "-----BEGIN  PRIVATE KEY-----\n",
+                "{}\n",
+                "-----END PRIVATE KEY-----\n",
+                "LEAK-AFTER-DOUBLE-SPACE-BEGIN\n"
+            ),
+            "K".repeat(40 * 1024)
+        );
+        for chunk_size in [1, 31, 4096] {
+            let mut stream = RedactingStream::new(RedactScopes::default());
+            let mut output = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                stream.push(chunk, |part| {
+                    output.push_str(part);
+                    true
+                });
+            }
+            stream.finish(|part| output.push_str(part));
+            assert!(
+                !output.contains("LEAK-AFTER-DOUBLE-SPACE-BEGIN"),
+                "{output:?}"
+            );
+            assert!(!output.contains(&"K".repeat(64)), "{output:?}");
+            assert!(output.starts_with("safe\n[REDACTED]"), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn redacting_stream_rejects_partial_nested_marker_at_newline_end() {
+        for oversized in [false, true] {
+            let padding = if oversized {
+                "B".repeat(40 * 1024)
+            } else {
+                "body".to_owned()
+            };
+            let payload = format!(
+                concat!(
+                    "safe\n",
+                    "-----BEGIN PRIVATE KEY-----\n",
+                    "{}\n",
+                    "-----END PRIVATE KEY-----BEGIN\n",
+                    "LEAK-SECRET-AFTER-PARTIAL-NESTED\n",
+                    "-----END PRIVATE KEY-----\n",
+                    "AFTER-REAL-END\n"
+                ),
+                padding
+            );
+            for chunk_size in [1, 7, 31, 4096] {
+                let mut stream = RedactingStream::new(RedactScopes::default());
+                let mut output = String::new();
+                for chunk in payload.as_bytes().chunks(chunk_size) {
+                    stream.push(chunk, |part| {
+                        output.push_str(part);
+                        true
+                    });
+                }
+                stream.finish(|part| output.push_str(part));
+                assert!(
+                    !output.contains("LEAK-SECRET-AFTER-PARTIAL-NESTED"),
+                    "oversized={oversized} chunk={chunk_size}: {output:?}"
+                );
+                assert!(
+                    output.ends_with("AFTER-REAL-END\n"),
+                    "oversized={oversized} chunk={chunk_size}: {output:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pem_status_fails_closed_beyond_the_nesting_limit() {
+        let payload = concat!("-----BEGIN ", "PRIVATE KEY-----\n").repeat(MAX_PEM_NESTING + 1);
+        assert_eq!(
+            pem_status(payload.as_bytes()),
+            PemStatus::UnclosedFailClosed { begin: 0 }
+        );
+    }
+
+    #[test]
     fn pem_status_tracks_every_block_and_partial_markers() {
         // A closed certificate block must never clear an earlier unclosed
         // private-key block.
         let bypass = concat!(
             "safe\n-----BEGIN ",
-            "RSA PRIVATE KEY-----\nSECRET\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
+            "RSA PRIVATE KEY-----\nSECRET\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----tail"
         )
         .as_bytes();
         assert_eq!(
             pem_status(bypass),
             PemStatus::Unclosed {
                 begin: 5,
-                label: Some("RSA PRIVATE KEY".to_owned()),
+                stack: Some(vec![b"RSA PRIVATE KEY".to_vec()]),
             }
         );
 
@@ -2660,7 +3816,10 @@ mod tests {
             pem_status(two_private),
             PemStatus::Unclosed {
                 begin: 0,
-                label: Some("RSA PRIVATE KEY".to_owned()),
+                stack: Some(vec![
+                    b"RSA PRIVATE KEY".to_vec(),
+                    b"OPENSSH PRIVATE KEY".to_vec(),
+                ]),
             }
         );
 
@@ -2674,7 +3833,7 @@ mod tests {
             pem_status(mismatched),
             PemStatus::Unclosed {
                 begin: 0,
-                label: Some("RSA PRIVATE KEY".to_owned()),
+                stack: Some(vec![b"RSA PRIVATE KEY".to_vec()]),
             }
         );
 
@@ -2696,7 +3855,7 @@ mod tests {
         ] {
             assert_eq!(
                 pem_status(bytes),
-                PemStatus::Unclosed { begin, label: None }
+                PemStatus::Unclosed { begin, stack: None }
             );
         }
 
@@ -3581,6 +4740,35 @@ mod tests {
             peak_pending <= MAX_REDACT_FLUSH_THRESHOLD + REDACT_CHUNK_SIZE,
             "pending grew to {peak_pending} bytes"
         );
+    }
+
+    #[test]
+    fn redacting_stream_detects_threefold_encoded_prefix_at_overflow_boundary() {
+        let secret = "&".repeat(4096);
+        let encoded = secret.replace('&', "%26");
+        let scopes = scope_with("ENCODED_OVERFLOW", &secret);
+        let mut stream = RedactingStream::new(scopes);
+        // Keep the fixture small while modeling raw-length metadata at an
+        // overflow boundary beyond one raw length but below 3x expansion.
+        stream.max_secret_len = secret.len();
+        stream.flush_threshold = secret.len() + secret.len() / 2;
+        stream.overlap_bytes = 256;
+        let mut output = String::new();
+        for chunk in encoded.as_bytes().chunks(509) {
+            stream.push(chunk, |part| {
+                output.push_str(part);
+                true
+            });
+        }
+        stream.push(b"\nafter-threefold-encoding\n", |part| {
+            output.push_str(part);
+            true
+        });
+        stream.finish(|part| output.push_str(part));
+
+        assert_eq!(output, "[REDACTED]\nafter-threefold-encoding\n");
+        assert!(!output.contains("%26"));
+        assert!(!output.contains(secret.as_str()));
     }
 
     #[test]

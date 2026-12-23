@@ -2382,23 +2382,31 @@ mod tests {
     fn docker_path_discards_relative_empty_and_dot_entries() {
         #[cfg(unix)]
         {
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt;
+
+            let root = tempfile::tempdir().test_value();
+            let bin_a = root.path().join("bin_a");
+            let bin_b = root.path().join("bin_b");
+            for directory in [&bin_a, &bin_b] {
+                std::fs::create_dir(directory).test_value();
+                std::fs::set_permissions(directory, Permissions::from_mode(0o755)).test_value();
+            }
+
             let path = std::env::join_paths([
-                "/usr/bin",
-                ".",
-                "",
-                "relative/bin",
-                "../bin",
-                "/usr/local/bin",
-                "/opt/../bin",
-                "/opt/./bin",
+                bin_a.as_os_str(),
+                std::ffi::OsStr::new("."),
+                std::ffi::OsStr::new(""),
+                std::ffi::OsStr::new("relative/bin"),
+                std::ffi::OsStr::new("../bin"),
+                bin_b.as_os_str(),
+                std::ffi::OsStr::new("/opt/../bin"),
+                std::ffi::OsStr::new("/opt/./bin"),
             ])
             .test_value();
             let sanitized = sanitize_path(Some(path.as_os_str())).test_value();
             let entries = std::env::split_paths(&sanitized).collect::<Vec<_>>();
-            assert_eq!(
-                entries,
-                vec![PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")]
-            );
+            assert_eq!(entries, vec![bin_a, bin_b]);
 
             let unsafe_only =
                 std::env::join_paths([".", "", "relative/bin", "/opt/../bin"]).test_value();

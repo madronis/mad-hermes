@@ -2656,7 +2656,7 @@ mod tests {
     fn legacy_directory_accepts_safe_missing_leaf_and_rejects_traversal() -> HermesResult<()> {
         let directory = tempdir()?;
         let resolved = LegacyDataDir::resolve(directory.path(), "sample")?;
-        assert_eq!(resolved, directory.path().join("sample"));
+        assert_eq!(resolved, fs::canonicalize(directory.path())?.join("sample"));
         assert!(!resolved.exists());
         fs::create_dir(&resolved)?;
         assert_eq!(
@@ -2703,7 +2703,10 @@ mod tests {
         let inside = base.path().join("inside");
         fs::create_dir(&inside)?;
         std::os::unix::fs::symlink(&inside, base.path().join("linked"))?;
-        assert_eq!(LegacyDataDir::resolve(base.path(), "linked")?, inside);
+        assert_eq!(
+            LegacyDataDir::resolve(base.path(), "linked")?,
+            fs::canonicalize(&inside)?
+        );
         Ok(())
     }
 

@@ -44,21 +44,19 @@
 //! the binary itself are root-owned, non-symlinked, and not group- or
 //! world-writable. Restricting interpreter lookup to a custom bin directory
 //! therefore never silently disables isolation. When
-//! an injected interpreter search list is in use, both the directory holding
-//! the resolved interpreter and the canonical directory of the executable
-//! itself are bind-mounted read-only inside the sandbox, so interpreters
-//! under custom paths — including a symlinked interpreter whose target lives
-//! outside the search-list directory — remain executable. The child `PATH`
-//! carries the same normalized/canonical spellings as those mounts, because
-//! a `..` component would otherwise name a parent directory that the fresh
-//! `/tmp` tmpfs never creates.
+//! an injected interpreter search list is in use, the search-list directory,
+//! every intermediate symlink parent, and the canonical directory of the final
+//! executable are bind-mounted read-only inside the sandbox. Surviving child
+//! `PATH` entries carry normalized/canonical mount spellings; `/work` and the
+//! active session tree are excluded, as are `/tmp` entries other than exact
+//! interpreter bind destinations emitted by the same invocation.
 //! [`KernelLimits::require_os_isolation`] fails closed with a security
 //! error before the interpreter spawns when no supported sandbox binary is
 //! available. An explicitly pinned binary is honored only when it passes the
 //! pinned-binary trust verification — absolute, a real executable regular
-//! file that is not a symlink, non-symlinked ancestor directories, and an
-//! immediate parent directory that is not group- or world-writable — and
-//! otherwise fails closed instead of falling back to discovery. When
+//! file that is not a symlink, and a fully checked non-symlinked ownership and
+//! permission chain from `/` — and otherwise fails closed instead of falling
+//! back to discovery. When
 //! automatic discovery finds no
 //! `bwrap` (and with `require_os_isolation` disabled), local execution
 //! provides process-group cleanup and scratch-directory
@@ -80,8 +78,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, chmodat, fchmod, fstat, openat,
-    statat,
+    AtFlags, CWD, Dir, FileType as RustixFileType, Mode, OFlags, chmodat, fchmod, fstat, mkdirat,
+    openat, statat,
 };
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -90,9 +88,15 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
-use hermes_core::{HermesError, HermesResult, SecretScope, ensure_private_dir};
+#[cfg(not(unix))]
+use hermes_core::ensure_private_dir;
+#[cfg(unix)]
+use hermes_core::paths::split_trusted_os_prefix;
+use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_security::Redactor;
-use hermes_terminal::{build_clean_env, capture_bounded, kill_optional_process_group};
+use hermes_terminal::{
+    build_clean_env, capture_bounded, kill_optional_process_group, wait_and_cleanup_group,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
@@ -366,6 +370,7 @@ impl CodeExecutionKernel {
         }
         let scratch_root = workspace_root.join(SCRATCH_DIR_NAME);
         ensure_private_kernel_dir(&scratch_root)?;
+        let scratch_root = std::fs::canonicalize(&scratch_root)?;
         Ok(Self {
             workspace_root,
             scratch_root,
@@ -382,11 +387,10 @@ impl CodeExecutionKernel {
     ///
     /// The kernel and every tool sharing it gate snippet execution on this
     /// exact search list, so the advertised languages, tool validation, and
-    /// kernel validation can never disagree. Spawned snippet processes also
-    /// run with `PATH` set to this search list (dropping empty and relative
-    /// entries, which the gate never resolves on) on top of the rebuilt
-    /// child environment from [`hermes_terminal::build_clean_env`], so the
-    /// spawned interpreter resolves on the same list that passed the gate.
+    /// kernel validation can never disagree. Spawned snippet processes use
+    /// its safety-filtered form on top of the rebuilt child environment from
+    /// [`hermes_terminal::build_clean_env`], dropping empty, relative,
+    /// root-escaping, sandbox-mount, and session-tree entries.
     #[must_use]
     pub fn with_interpreter_path(mut self, path: Option<OsString>) -> Self {
         self.interpreter_path = path;
@@ -399,12 +403,14 @@ impl CodeExecutionKernel {
     /// The pinned binary is used only when it passes the pinned-binary trust
     /// verification: it must be an absolute path resolving through
     /// `symlink_metadata` to an executable regular file (never a symlink or
-    /// directory), its immediate parent directory must not be group- or
-    /// world-writable, every ancestor up to `/` must be a real non-symlinked
-    /// directory, and the file must be owned by its parent directory's owner
-    /// or by root. Otherwise execution fails closed with a security error,
-    /// regardless of [`KernelLimits::require_os_isolation`], and never falls
-    /// back to automatic discovery.
+    /// directory), and the file and every ancestor must be owned by root or
+    /// the process's effective UID. A root-owned binary below a non-root-owned
+    /// parent is rejected. The immediate parent must not be group- or
+    /// world-writable; ancestors have the same restriction except for
+    /// root-owned sticky shared directories above the parent. Otherwise
+    /// execution fails closed with a security error, regardless of
+    /// [`KernelLimits::require_os_isolation`], and never falls back to
+    /// automatic discovery.
     #[must_use]
     pub fn with_sandbox_binary(mut self, binary: Option<PathBuf>) -> Self {
         self.sandbox_binary = binary;
@@ -449,12 +455,19 @@ impl CodeExecutionKernel {
         &self.limits
     }
 
+    fn lock_active_sessions(&self) -> std::sync::MutexGuard<'_, BTreeSet<PathBuf>> {
+        let sessions = self
+            .active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.active_sessions.clear_poison();
+        sessions
+    }
+
     /// Number of session directories currently registered as active.
     #[must_use]
     pub fn active_session_count(&self) -> usize {
-        self.active_sessions
-            .lock()
-            .map_or(0, |sessions| sessions.len())
+        self.lock_active_sessions().len()
     }
 
     /// Validate and execute `request`, returning bounded output with built-in redaction.
@@ -502,72 +515,78 @@ impl CodeExecutionKernel {
             ambient_path.as_deref(),
             self.limits.allow_network,
         )?;
-        let (session_dir, _session) = self.create_session()?;
+        let (session_dir, session) = self.create_session()?;
 
-        let file_name = format!("snippet.{}", language.file_extension());
-        write_private_snippet(&session_dir.join(&file_name), request.code.as_bytes())?;
+        let result = async {
+            let file_name = format!("snippet.{}", language.file_extension());
+            write_private_snippet(&session_dir.join(&file_name), request.code.as_bytes())?;
 
-        let stdin_bytes = match request.stdin.as_deref() {
-            Some(text) => text.as_bytes().to_vec(),
-            None => Vec::new(),
-        };
-        let mut command = build_interpreter_command(
-            language,
-            &file_name,
-            &session_dir,
-            &request.env,
-            self.interpreter_path.as_deref(),
-            !stdin_bytes.is_empty(),
-            sandbox.as_ref(),
-        )?;
+            let stdin_bytes = match request.stdin.as_deref() {
+                Some(text) => text.as_bytes().to_vec(),
+                None => Vec::new(),
+            };
+            let mut command = build_interpreter_command(
+                language,
+                &file_name,
+                &session_dir,
+                &request.env,
+                self.interpreter_path.as_deref(),
+                !stdin_bytes.is_empty(),
+                sandbox.as_ref(),
+            )?;
 
-        tracing::debug!(
-            interpreter = language.interpreter(),
-            timeout_secs,
-            code_bytes = request.code.len(),
-            allow_network = self.limits.allow_network,
-            os_isolated = sandbox.is_some(),
-            "starting code execution"
-        );
-
-        let captured = spawn_and_capture(&mut command, language, timeout_secs, stdin_bytes).await?;
-        let (stdout, stdout_truncated) =
-            finish_stream(&captured.stdout_sink, max_output_bytes, secrets);
-        let (stderr_text, stderr_truncated) =
-            finish_stream(&captured.stderr_sink, max_output_bytes, secrets);
-        let mut stderr = stderr_text;
-        if captured.timed_out {
-            let marker = format!(
-                "[code execution timed out after {timeout_secs}s and the interpreter was killed]"
+            tracing::debug!(
+                interpreter = language.interpreter(),
+                timeout_secs,
+                code_bytes = request.code.len(),
+                allow_network = self.limits.allow_network,
+                os_isolated = sandbox.is_some(),
+                "starting code execution"
             );
-            if !stderr.is_empty() && !stderr.ends_with('\n') {
-                stderr.push('\n');
+
+            let captured =
+                spawn_and_capture(&mut command, language, timeout_secs, stdin_bytes).await?;
+            let (stdout, stdout_truncated) =
+                finish_stream(&captured.stdout_sink, max_output_bytes, secrets);
+            let (stderr_text, stderr_truncated) =
+                finish_stream(&captured.stderr_sink, max_output_bytes, secrets);
+            let mut stderr = stderr_text;
+            if captured.timed_out {
+                let marker = format!(
+                    "[code execution timed out after {timeout_secs}s and the interpreter was killed]"
+                );
+                if !stderr.is_empty() && !stderr.ends_with('\n') {
+                    stderr.push('\n');
+                }
+                stderr.push_str(&marker);
             }
-            stderr.push_str(&marker);
+            let exit_code = captured
+                .exit_status
+                .as_ref()
+                .and_then(std::process::ExitStatus::code)
+                .unwrap_or(-1);
+
+            tracing::debug!(
+                interpreter = language.interpreter(),
+                exit_code,
+                timed_out = captured.timed_out,
+                duration_ms = captured.duration_ms,
+                truncated = stdout_truncated || stderr_truncated,
+                "code execution finished"
+            );
+
+            Ok(CodeExecutionOutput {
+                stdout,
+                stderr,
+                exit_code,
+                duration_ms: captured.duration_ms,
+                truncated: stdout_truncated || stderr_truncated,
+                language,
+            })
         }
-        let exit_code = captured
-            .exit_status
-            .as_ref()
-            .and_then(std::process::ExitStatus::code)
-            .unwrap_or(-1);
-
-        tracing::debug!(
-            interpreter = language.interpreter(),
-            exit_code,
-            timed_out = captured.timed_out,
-            duration_ms = captured.duration_ms,
-            truncated = stdout_truncated || stderr_truncated,
-            "code execution finished"
-        );
-
-        Ok(CodeExecutionOutput {
-            stdout,
-            stderr,
-            exit_code,
-            duration_ms: captured.duration_ms,
-            truncated: stdout_truncated || stderr_truncated,
-            language,
-        })
+        .await;
+        session.cleanup().await;
+        result
     }
 
     /// Validate the request and resolve its effective `(timeout, output bound)`.
@@ -630,11 +649,7 @@ impl CodeExecutionKernel {
     /// flag before taking the same lock, so a session can never be
     /// registered after the shutdown sweep has cleared the registry.
     fn create_session(&self) -> HermesResult<(PathBuf, ScratchGuard)> {
-        let Ok(mut sessions) = self.active_sessions.lock() else {
-            return Err(HermesError::Io(std::io::Error::other(
-                "kernel session registry lock poisoned",
-            )));
-        };
+        let mut sessions = self.lock_active_sessions();
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(kernel_shutdown_error());
         }
@@ -667,25 +682,25 @@ impl CodeExecutionKernel {
         self.shutting_down.store(true, Ordering::SeqCst);
         let mut removed = 0_usize;
         let mut failure: Option<std::io::Error> = None;
-        if let Ok(mut sessions) = self.active_sessions.lock() {
-            let mut retained = BTreeSet::new();
-            for path in &*sessions {
-                match remove_session_tree(path) {
-                    Ok(()) => removed += 1,
-                    Err(error) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %error,
-                            "failed to remove kernel session directory during shutdown; \
-                             retaining it for retry"
-                        );
-                        retained.insert(path.clone());
-                        failure = failure.or(Some(error));
-                    }
+        let mut sessions = self.lock_active_sessions();
+        let mut retained = BTreeSet::new();
+        for path in &*sessions {
+            match remove_session_tree(path) {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %error,
+                        "failed to remove kernel session directory during shutdown; \
+                         retaining it for retry"
+                    );
+                    retained.insert(path.clone());
+                    failure = failure.or(Some(error));
                 }
             }
-            *sessions = retained;
         }
+        *sessions = retained;
+        drop(sessions);
         match remove_session_tree(&self.scratch_root) {
             Ok(()) => {}
             Err(error) => {
@@ -775,41 +790,41 @@ async fn spawn_and_capture(
         .map(|pipe| tokio::spawn(write_stdin(pipe, stdin_bytes)));
     cleanup.track_tasks(&stdout_task, &stderr_task, stdin_task.as_ref());
 
-    let (exit_status, timed_out) =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
-            Ok(Ok(status)) => {
+    let (exit_status, timed_out) = match tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        wait_and_cleanup_group(&mut child, pgid, || {}),
+    )
+    .await
+    {
+        Ok(Ok(status)) => {
+            cleanup.child_reaped();
+            (Some(status), false)
+        }
+        Ok(Err(error)) => {
+            if wait_error_child_is_reaped(&mut child, &error) {
                 cleanup.child_reaped();
-                (Some(status), false)
-            }
-            Ok(Err(error)) => {
+            } else {
                 cleanup.kill_group();
                 let _ = child.start_kill();
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    cleanup.child_reaped();
-                }
-                tracing::warn!(error = %error, "failed while waiting for code execution child");
-                return Err(HermesError::Io(error));
+                reap_killed_child(&mut child, &mut cleanup).await;
             }
-            Err(_deadline_elapsed) => {
-                tracing::warn!(
-                    interpreter = language.interpreter(),
-                    timeout_secs,
-                    "code execution exceeded its deadline and is being killed"
-                );
-                cleanup.kill_group();
-                if let Err(error) = child.start_kill() {
-                    tracing::debug!(error = %error, "failed to kill timed-out interpreter");
-                }
-                if matches!(
-                    tokio::time::timeout(READER_DRAIN_GRACE, child.wait()).await,
-                    Ok(Ok(_))
-                ) || matches!(child.try_wait(), Ok(Some(_)))
-                {
-                    cleanup.child_reaped();
-                }
-                (None, true)
+            tracing::warn!(error = %error, "failed while waiting for code execution child");
+            return Err(HermesError::Io(error));
+        }
+        Err(_deadline_elapsed) => {
+            tracing::warn!(
+                interpreter = language.interpreter(),
+                timeout_secs,
+                "code execution exceeded its deadline and is being killed"
+            );
+            cleanup.kill_group();
+            if let Err(error) = child.start_kill() {
+                tracing::debug!(error = %error, "failed to kill timed-out interpreter");
             }
-        };
+            reap_killed_child(&mut child, &mut cleanup).await;
+            (None, true)
+        }
+    };
 
     let duration_ms = duration_millis(started.elapsed());
     drain_readers(stdout_task, stderr_task, stdin_task).await;
@@ -822,6 +837,42 @@ async fn spawn_and_capture(
     })
 }
 
+fn wait_error_child_is_reaped(child: &mut tokio::process::Child, error: &std::io::Error) -> bool {
+    if child.id().is_none() || wait_error_confirms_reaped(error) {
+        return true;
+    }
+    match child.try_wait() {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(probe_error) => child.id().is_none() || wait_error_confirms_reaped(&probe_error),
+    }
+}
+
+#[cfg(unix)]
+fn wait_error_confirms_reaped(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
+}
+
+#[cfg(not(unix))]
+fn wait_error_confirms_reaped(_error: &std::io::Error) -> bool {
+    false
+}
+
+async fn reap_killed_child(child: &mut tokio::process::Child, cleanup: &mut ChildCleanupGuard) {
+    let reaped = match tokio::time::timeout(READER_DRAIN_GRACE, child.wait()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => wait_error_child_is_reaped(child, &error),
+        Err(_) => match child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => child.id().is_none() || wait_error_confirms_reaped(&error),
+        },
+    };
+    if reaped {
+        cleanup.child_reaped();
+    }
+}
+
 /// Removes the session directory and unregisters it when an execution scope
 /// ends, whether it returned, errored, or was aborted.
 struct ScratchGuard {
@@ -829,27 +880,65 @@ struct ScratchGuard {
     sessions: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
+impl ScratchGuard {
+    async fn cleanup(mut self) {
+        let path = std::mem::take(&mut self.path);
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let sessions = Arc::clone(&self.sessions);
+        let cleanup_path = path.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            remove_registered_session(&path, &sessions);
+        })
+        .await
+        {
+            tracing::warn!(
+                path = %cleanup_path.display(),
+                error = %error,
+                "kernel session cleanup worker failed; the session stays registered for retry"
+            );
+        }
+    }
+}
+
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
-        // A snippet can revoke permissions on a directory it created (for
-        // example `chmod 000 sub`), which would otherwise leave the session
-        // directory unremovable and unremovable-by-descendants forever.
-        let removed = match remove_session_tree(&self.path) {
-            Ok(()) => true,
-            Err(error) => {
-                // Keep the session registered so `shutdown()` retries its
-                // removal instead of silently leaking it to disk forever.
-                tracing::warn!(
-                    path = %self.path.display(),
-                    error = %error,
-                    "failed to remove kernel session directory; it stays registered \
-                     for shutdown to retry"
-                );
-                false
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        let path = std::mem::take(&mut self.path);
+        let sessions = Arc::clone(&self.sessions);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let _cleanup_task = handle.spawn_blocking(move || {
+                    remove_registered_session(&path, &sessions);
+                });
             }
-        };
-        if removed && let Ok(mut sessions) = self.sessions.lock() {
-            sessions.remove(&self.path);
+            Err(_) => remove_registered_session(&path, &sessions),
+        }
+    }
+}
+
+fn remove_registered_session(path: &Path, sessions: &Mutex<BTreeSet<PathBuf>>) {
+    // A snippet can revoke permissions on a directory it created, so cleanup
+    // restores owner permissions before removing the tree.
+    match remove_session_tree(path) {
+        Ok(()) => {
+            let mut active_sessions = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.clear_poison();
+            active_sessions.remove(path);
+        }
+        Err(error) => {
+            // Keep the session registered so `shutdown()` retries its removal.
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to remove kernel session directory; it stays registered \
+                 for shutdown to retry"
+            );
         }
     }
 }
@@ -862,6 +951,7 @@ impl Drop for ScratchGuard {
 /// simultaneously open descriptors stays independent of a directory's width,
 /// and an adversarially wide or deep tree degrades to a bounded amount of
 /// work before the removal attempt reports what it could not clear.
+#[cfg(unix)]
 const MAX_CLEANUP_ENTRIES: usize = 65_536;
 
 /// Open `parent/name` as a directory without following a final symlink and
@@ -969,21 +1059,40 @@ fn open_unreadable_dir_and_restore_owner_perms(
     Some(fd)
 }
 
-/// Linux fallback when `/proc` is unavailable: verify the entry is a real
-/// directory, chmod it without following symlinks, reopen it without
-/// following symlinks, and require the reopened descriptor to resolve to the
-/// exact inode that was inspected.
+/// Linux fallback when `/proc` is unavailable: require a private parent,
+/// inspect the entry without following symlinks, and restore its mode. Kernels
+/// older than 6.6 can reject `AT_SYMLINK_NOFOLLOW` for `fchmodat`; only then,
+/// after repeating the private-parent and directory checks, use the ordinary
+/// chmod operation before opening with `O_NOFOLLOW` and verifying the inode.
 #[cfg(target_os = "linux")]
 fn open_unreadable_dir_without_proc(
     parent: BorrowedFd<'_>,
     name: impl rustix::path::Arg + Copy,
     owner_mode: Mode,
 ) -> Option<OwnedFd> {
-    let before = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    let parent_stat = fstat(parent).ok()?;
+    if parent_stat.st_mode & 0o077 != 0 {
+        return None;
+    }
+    let mut before = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
     if RustixFileType::from_raw_mode(before.st_mode) != RustixFileType::Directory {
         return None;
     }
-    chmodat(parent, name, owner_mode, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    match chmodat(parent, name, owner_mode, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => {
+            let parent_stat = fstat(parent).ok()?;
+            if parent_stat.st_mode & 0o077 != 0 {
+                return None;
+            }
+            before = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            if RustixFileType::from_raw_mode(before.st_mode) != RustixFileType::Directory {
+                return None;
+            }
+            chmodat(parent, name, owner_mode, AtFlags::empty()).ok()?;
+        }
+        Err(_) => return None,
+    }
     let fd = openat(
         parent,
         name,
@@ -997,6 +1106,40 @@ fn open_unreadable_dir_without_proc(
     }
     let _ = fchmod(&fd, owner_mode);
     Some(fd)
+}
+
+/// Open the real parent of an absolute cleanup root one component at a time.
+/// Only a trusted OS prefix may be canonicalized first; every component below
+/// it is pinned without following symlinks. Linux uses `O_PATH`, so an
+/// unreadable ancestor can still be pinned; other Unix platforms use a
+/// read-only directory fd.
+#[cfg(unix)]
+fn open_absolute_root_parent(root: &Path) -> Option<(OwnedFd, OsString)> {
+    use std::path::Component;
+
+    if !root.is_absolute() || !matches!(root.components().next_back(), Some(Component::Normal(_))) {
+        return None;
+    }
+    let (anchor, tail) = split_trusted_os_prefix(root);
+    let name = tail.file_name()?.to_os_string();
+    let parent = tail.parent()?;
+    #[cfg(target_os = "linux")]
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+    let mut directory = openat(CWD, anchor.as_path(), flags, Mode::empty()).ok()?;
+    for component in parent.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(component) => {
+                let next = openat(directory.as_fd(), component, flags, Mode::empty()).ok()?;
+                directory = next;
+            }
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some((directory, name))
 }
 
 /// Restore owner-only `0700` permissions on `root` and every nested
@@ -1020,8 +1163,8 @@ fn open_unreadable_dir_without_proc(
 /// No-op on non-Unix platforms where directory permission bits do not gate
 /// directory traversal and removal.
 #[cfg(unix)]
-fn restore_owner_permissions_no_follow(root: &Path) {
-    let _ = restore_owner_permissions_no_follow_bounded(root, MAX_CLEANUP_ENTRIES);
+fn restore_owner_permissions_no_follow(root: &Path) -> usize {
+    restore_owner_permissions_no_follow_bounded(root, MAX_CLEANUP_ENTRIES)
 }
 
 /// Bounded implementation of [`restore_owner_permissions_no_follow`] that
@@ -1050,7 +1193,14 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
                 if visited >= max_entries {
                     return visited;
                 }
-                let opened = open_dir_and_restore_owner_perms(CWD, name.as_os_str());
+                let opened = if root.is_absolute() {
+                    let Some((root_parent, root_name)) = open_absolute_root_parent(root) else {
+                        return visited;
+                    };
+                    open_dir_and_restore_owner_perms(root_parent.as_fd(), root_name.as_os_str())
+                } else {
+                    open_dir_and_restore_owner_perms(CWD, name.as_os_str())
+                };
                 // Only an opened root counts as visited, matching the
                 // documented "including the root when it opens" contract.
                 if opened.is_some() {
@@ -1059,7 +1209,8 @@ fn restore_owner_permissions_no_follow_bounded(root: &Path, max_entries: usize) 
                 opened
             }
             Some(index) => {
-                let Some(parent_fd) = descriptors[index].0.as_ref() else {
+                let Some(parent_fd) = descriptors.get(index).and_then(|slot| slot.0.as_ref())
+                else {
                     // The shared descriptor was already released; skip this
                     // queued name without touching the slot again.
                     continue;
@@ -1149,13 +1300,13 @@ fn release_descriptor(descriptors: &mut [(Option<OwnedFd>, usize)], index: Optio
 /// so a later attempt's bounded restoration walk reaches directories the
 /// previous attempt could not within its entry budget; the bound keeps the
 /// total work finite and the final failure explicit.
-const MAX_REMOVAL_ATTEMPTS: usize = 3;
+const MAX_REMOVAL_ATTEMPTS: usize = 8;
 
 /// Restore owner permissions on `path` and remove the tree, retrying while
 /// the bounded restoration keeps uncovering removable content.
 ///
 /// A snippet that revoked permissions on a nested directory (or created more
-/// entries than [`MAX_CLEANUP_ENTRIES`]) can make a single pass insufficient;
+/// entries than `MAX_CLEANUP_ENTRIES`) can make a single pass insufficient;
 /// each retry either finishes the removal or returns the explicit error that
 /// leaves the session registered for a later
 /// [`CodeExecutionKernel::shutdown`] retry. An already-absent path counts as
@@ -1163,13 +1314,13 @@ const MAX_REMOVAL_ATTEMPTS: usize = 3;
 fn remove_session_tree(path: &Path) -> std::io::Result<()> {
     let mut attempts = 0_usize;
     loop {
-        restore_owner_permissions_no_follow(path);
+        let visited = restore_owner_permissions_no_follow(path);
         match std::fs::remove_dir_all(path) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 attempts += 1;
-                if attempts >= MAX_REMOVAL_ATTEMPTS {
+                if attempts >= MAX_REMOVAL_ATTEMPTS || visited == 0 {
                     return Err(error);
                 }
             }
@@ -1179,7 +1330,32 @@ fn remove_session_tree(path: &Path) -> std::io::Result<()> {
 
 /// Non-Unix platforms have no directory permission bits to restore.
 #[cfg(not(unix))]
-fn restore_owner_permissions_no_follow(_root: &Path) {}
+fn restore_owner_permissions_no_follow(_root: &Path) -> usize {
+    0
+}
+
+/// Validate that one snippet name is exactly one normal path component and
+/// cannot be parsed as an interpreter option or redirected through a path
+/// separator, platform prefix, or Windows alternate stream.
+fn validate_snippet_file_name(file_name: &str) -> HermesResult<()> {
+    let mut components = Path::new(file_name).components();
+    let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if !single_normal
+        || file_name.is_empty()
+        || file_name.starts_with('-')
+        || file_name.contains(':')
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains('\0')
+    {
+        return Err(HermesError::Validation(
+            "code execution snippet file name must be one non-empty normal path component that does not start with '-'"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 /// Build the interpreter [`Command`] with a cleaned environment, piped I/O, and
 /// (on Unix) its own process group so timeouts and cancellations can terminate
@@ -1187,21 +1363,17 @@ fn restore_owner_permissions_no_follow(_root: &Path) {}
 ///
 /// When `interpreter_path` is set via
 /// [`CodeExecutionKernel::with_interpreter_path`], the child `PATH` is
-/// overridden with that gated search list so the spawned interpreter and its
-/// subprocesses resolve on exactly the list that passed the availability
-/// gate, never on the ambient `PATH`. Inside an OS-level sandbox, both the
-/// resolved interpreter directory and the canonical directory of the
-/// executable itself are additionally bind-mounted read-only so an
-/// interpreter available only under a custom path (for example `/opt/...`,
-/// a temporary bin directory, or a symlink into a runtime directory) still
-/// executes. The child `PATH` entries carry the normalized/canonical
-/// spelling of those mounts, so a `..` component cannot name a directory
-/// the sandbox never creates.
+/// overridden with its safety-filtered form rather than the ambient `PATH`.
+/// Inside an OS-level sandbox, the resolved interpreter and every directory
+/// needed to follow its symlink chain are bind-mounted read-only. Surviving
+/// child `PATH` entries carry the normalized/canonical spelling of those
+/// mounts, so a `..` component cannot name a directory the sandbox never
+/// creates.
 ///
 /// When a supported OS-level sandbox (Linux `bwrap`) was resolved for this
 /// execution, the command instead invokes that binary with the pure-argv
-/// wrapper from [`build_bwrap_args`] and the working directory is taken
-/// from the wrapper's `--chdir /work` inside the sandbox. Building the
+/// wrapper from [`build_bwrap_args_and_bound_tmp_dirs`] and the working
+/// directory is taken from the wrapper's `--chdir /work` inside the sandbox. Building the
 /// wrapper fails closed when the session directory cannot be canonicalized.
 fn build_interpreter_command(
     language: CodeLanguage,
@@ -1212,28 +1384,30 @@ fn build_interpreter_command(
     has_stdin: bool,
     sandbox: Option<&SandboxSpec>,
 ) -> HermesResult<Command> {
-    let mut command = if let Some(spec) = sandbox {
-        let mut command = Command::new(&spec.binary);
-        for arg in build_bwrap_args(
+    validate_snippet_file_name(file_name)?;
+    let (mut command, bound_tmp_dirs) = if let Some(spec) = sandbox {
+        let (args, bound_tmp_dirs) = build_bwrap_args_and_bound_tmp_dirs(
             session_dir,
             spec.allow_network,
             language.interpreter(),
             file_name,
             interpreter_path,
-        )? {
+        )?;
+        let mut command = Command::new(&spec.binary);
+        for arg in args {
             command.arg(arg);
         }
-        command
+        (command, bound_tmp_dirs)
     } else {
         let mut command = Command::new(language.interpreter());
         command.arg(file_name).current_dir(session_dir);
-        command
+        (command, Vec::new())
     };
     command
         .env_clear()
         .envs(build_clean_env(&kernel_env(extra_env)));
     if let Some(path) = interpreter_path {
-        if let Some(gated) = gated_child_path(path) {
+        if let Some(gated) = gated_child_path(path, session_dir, &bound_tmp_dirs) {
             command.env("PATH", gated);
         } else {
             command.env_remove("PATH");
@@ -1256,20 +1430,21 @@ fn build_interpreter_command(
 /// The `PATH` value handed to a spawned snippet when
 /// [`CodeExecutionKernel::with_interpreter_path`] injected a search list.
 ///
-/// Only non-empty absolute entries survive — the same entries the
-/// availability gate consults — so the child never resolves against
-/// `.`-style entries that would point at the session cwd. Every surviving
-/// entry is then rewritten to the spelling the sandbox actually mounts:
-/// canonicalization resolves symlinks and `..` components the way the
-/// kernel would, entries that no longer resolve fall back to lexical
-/// normalization, and duplicate spellings are collapsed. Leaving an entry
-/// verbatim would break lookup inside `bwrap`: a fresh `/tmp` tmpfs never
-/// creates the intermediate `unused` directory of
-/// `/opt/tools/unused/../bin`, so only the bound `/opt/tools/bin`
-/// destination still resolves. Rejoining fails only for NUL-containing
-/// entries, which the gate skips anyway; `PATH` is removed from the child
-/// environment (fail-closed) in that case.
-fn gated_child_path(path_value: &OsStr) -> Option<OsString> {
+/// Only non-empty absolute entries survive, and entries that would resolve in
+/// the session cwd or sandbox mount namespaces are dropped. Canonicalization
+/// resolves symlinks and `..` components the way the kernel would; entries
+/// that no longer resolve fall back to lexical normalization. An entry whose
+/// lexical `..` components escape `/` is discarded rather than preserved.
+/// `/work`, the session directory, and their descendants are excluded.
+/// Temporary directories are excluded too, except for an exact `/tmp/...`
+/// interpreter bind destination supplied by the same bwrap invocation. An
+/// empty filtered list or a rejoining failure removes `PATH` from the child
+/// environment (fail-closed).
+fn gated_child_path(
+    path_value: &OsStr,
+    session_dir: &Path,
+    bound_tmp_dirs: &[PathBuf],
+) -> Option<OsString> {
     let absolute: Vec<PathBuf> = std::env::split_paths(path_value)
         .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
         .collect();
@@ -1279,29 +1454,55 @@ fn gated_child_path(path_value: &OsStr) -> Option<OsString> {
     {
         return None;
     }
+    let canonical_session_dir = std::fs::canonicalize(session_dir).ok();
     let mut normalized: Vec<PathBuf> = Vec::with_capacity(absolute.len());
     for directory in absolute {
-        let directory = normalized_child_path_entry(&directory);
+        let Some(lexical) = normalized_absolute_path(&directory) else {
+            continue;
+        };
+        if is_forbidden_child_path(
+            &lexical,
+            session_dir,
+            canonical_session_dir.as_deref(),
+            bound_tmp_dirs,
+        ) {
+            continue;
+        }
+        let directory = std::fs::canonicalize(&directory).unwrap_or(lexical);
+        if is_forbidden_child_path(
+            &directory,
+            session_dir,
+            canonical_session_dir.as_deref(),
+            bound_tmp_dirs,
+        ) {
+            continue;
+        }
         if !normalized.contains(&directory) {
             normalized.push(directory);
         }
     }
+    if normalized.is_empty() {
+        return None;
+    }
     std::env::join_paths(normalized).ok()
 }
 
-/// Normalize one absolute `PATH` entry to the directory a sandbox bind
-/// exposes.
-///
-/// Canonicalization runs first so symlinked directories and any `..`
-/// component resolve exactly as the kernel resolves them; an entry that no
-/// longer exists falls back to lexical normalization, and a path that is not
-/// normalizable (it escapes the filesystem root) is preserved verbatim so no
-/// search-list entry is silently dropped.
-fn normalized_child_path_entry(directory: &Path) -> PathBuf {
-    std::fs::canonicalize(directory)
-        .ok()
-        .or_else(|| normalized_absolute_path(directory))
-        .unwrap_or_else(|| directory.to_path_buf())
+fn is_forbidden_child_path(
+    directory: &Path,
+    session_dir: &Path,
+    canonical_session_dir: Option<&Path>,
+    bound_tmp_dirs: &[PathBuf],
+) -> bool {
+    directory.starts_with("/work")
+        || (directory.starts_with("/tmp") && !is_exact_bound_tmp_dir(directory, bound_tmp_dirs))
+        || directory.starts_with(session_dir)
+        || canonical_session_dir.is_some_and(|session| directory.starts_with(session))
+}
+
+fn is_exact_bound_tmp_dir(directory: &Path, bound_tmp_dirs: &[PathBuf]) -> bool {
+    directory != Path::new("/tmp")
+        && directory.starts_with("/tmp")
+        && bound_tmp_dirs.iter().any(|bound| bound == directory)
 }
 
 /// Name of the OS-level sandbox executable discovered in trusted system
@@ -1434,13 +1635,14 @@ const SANDBOX_TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// directory, custom interpreter directory, or resolved interpreter
 /// executable that cannot be canonicalized fails closed with an error
 /// instead of binding an unverifiable path.
-fn build_bwrap_args(
+fn build_bwrap_args_and_bound_tmp_dirs(
     session_dir: &Path,
     allow_network: bool,
     interpreter: &str,
     snippet_file: &str,
     interpreter_path: Option<&OsStr>,
-) -> HermesResult<Vec<OsString>> {
+) -> HermesResult<(Vec<OsString>, Vec<PathBuf>)> {
+    validate_snippet_file_name(snippet_file)?;
     let mut args: Vec<OsString> = [
         "--die-with-parent",
         // Attempt a user namespace first so the remaining namespaces and the
@@ -1486,8 +1688,12 @@ fn build_bwrap_args(
     ]);
     // Custom interpreter mounts must follow the `/tmp` tmpfs: a custom bin
     // directory under `/tmp` would otherwise be masked by the fresh tmpfs.
+    let mut bound_tmp_dirs = Vec::new();
     if let Some(path_value) = interpreter_path {
         for (source, destination) in interpreter_bind_dirs(interpreter, path_value, &work_source)? {
+            if destination != Path::new("/tmp") && destination.starts_with("/tmp") {
+                bound_tmp_dirs.push(destination.clone());
+            }
             args.extend([
                 OsString::from("--ro-bind"),
                 source.into_os_string(),
@@ -1504,19 +1710,37 @@ fn build_bwrap_args(
         OsString::from(interpreter),
         OsString::from(snippet_file),
     ]);
-    Ok(args)
+    Ok((args, bound_tmp_dirs))
+}
+
+#[cfg(test)]
+fn build_bwrap_args(
+    session_dir: &Path,
+    allow_network: bool,
+    interpreter: &str,
+    snippet_file: &str,
+    interpreter_path: Option<&OsStr>,
+) -> HermesResult<Vec<OsString>> {
+    build_bwrap_args_and_bound_tmp_dirs(
+        session_dir,
+        allow_network,
+        interpreter,
+        snippet_file,
+        interpreter_path,
+    )
+    .map(|(args, _)| args)
 }
 
 /// Resolve the directory holding `interpreter` on a custom search list and
 /// return read-only bind pairs `(source, destination)` for it.
 ///
-/// Two directories are bound. First the canonical directory of the resolved
-/// executable itself: a custom bin directory may hold a symlinked
-/// interpreter whose real directory lives elsewhere (for example
-/// `<custom-bin>/sh -> /opt/runtime/sh`), and binding only the search-list
-/// directory would leave the executable target absent inside the sandbox.
-/// Then the canonical search-list directory that resolved it, plus that
-/// directory's normalized original spelling when the two differ.
+/// The canonical directory of the final executable and the canonical search-
+/// list directory are bound, together with every intermediate symlink's parent
+/// across at most 40 `read_link` hops. For example, binding only `<custom-bin>`
+/// for `<custom-bin>/sh -> /opt/runtime/sh` would leave the target absent;
+/// multi-hop interpreters similarly need every parent through which the next
+/// link is resolved. Normalized original search-list spellings are included
+/// when they differ from their canonical directories.
 ///
 /// Every bound directory must be safe to expose to the sandbox: never `/`,
 /// never a special or sensitive host tree ([`SENSITIVE_INTERPRETER_BIND_ROOTS`]),
@@ -1607,11 +1831,103 @@ fn interpreter_bind_dirs(
     {
         binds.push((canonical, destination));
     }
+
+    append_interpreter_symlink_binds(executable, session_dir, &mut binds)?;
     Ok(binds)
 }
 
+fn append_interpreter_symlink_binds(
+    executable: PathBuf,
+    session_dir: &Path,
+    binds: &mut Vec<(PathBuf, PathBuf)>,
+) -> HermesResult<()> {
+    const MAX_INTERPRETER_SYMLINK_HOPS: usize = 40;
+
+    let mut current = executable;
+    let mut hops = 0_usize;
+    loop {
+        let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
+            HermesError::Security(format!(
+                "custom interpreter symlink '{}' cannot be inspected: {error}",
+                current.display()
+            ))
+        })?;
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        if hops >= MAX_INTERPRETER_SYMLINK_HOPS {
+            return Err(HermesError::Security(
+                "custom interpreter exceeds the 40-hop symlink resolution limit".to_owned(),
+            ));
+        }
+        let intermediate_parent = current
+            .parent()
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .ok_or_else(|| {
+                HermesError::Security(format!(
+                    "custom interpreter symlink '{}' has no bindable parent directory",
+                    current.display()
+                ))
+            })?;
+        let canonical_parent = std::fs::canonicalize(intermediate_parent).map_err(|error| {
+            HermesError::Security(format!(
+                "intermediate interpreter directory '{}' cannot be canonicalized: {error}",
+                intermediate_parent.display()
+            ))
+        })?;
+        if !canonical_parent.is_dir()
+            || !is_bindable_interpreter_dir(&canonical_parent, session_dir)
+        {
+            return Err(HermesError::Security(format!(
+                "refusing to bind unsafe intermediate interpreter directory '{}'",
+                canonical_parent.display()
+            )));
+        }
+        if !is_system_interpreter_dir(&canonical_parent)
+            && binds
+                .iter()
+                .all(|(_, existing)| existing != &canonical_parent)
+        {
+            binds.push((canonical_parent.clone(), canonical_parent.clone()));
+        }
+        if let Some(destination) = normalized_absolute_path(intermediate_parent)
+            && destination != canonical_parent
+            && !is_system_interpreter_dir(&destination)
+            && is_bindable_interpreter_dir(&destination, session_dir)
+            && binds.iter().all(|(_, existing)| existing != &destination)
+        {
+            binds.push((canonical_parent, destination));
+        }
+        let target = std::fs::read_link(&current).map_err(|error| {
+            HermesError::Security(format!(
+                "custom interpreter symlink '{}' cannot be read: {error}",
+                current.display()
+            ))
+        })?;
+        if target.as_os_str().is_empty() {
+            return Err(HermesError::Security(format!(
+                "custom interpreter symlink '{}' has an empty target",
+                current.display()
+            )));
+        }
+        let next = if target.is_absolute() {
+            target
+        } else {
+            intermediate_parent.join(target)
+        };
+        current = normalized_absolute_path(&next).ok_or_else(|| {
+            HermesError::Security(format!(
+                "custom interpreter symlink target '{}' is not normalizable",
+                next.display()
+            ))
+        })?;
+        hops += 1;
+    }
+    Ok(())
+}
+
 /// Whether `path` is covered by one of the read-only system interpreter
-/// binds that [`build_bwrap_args`] always emits.
+/// binds that [`build_bwrap_args_and_bound_tmp_dirs`] always emits.
 fn is_system_interpreter_dir(path: &Path) -> bool {
     ["/usr", "/bin", "/lib", "/lib64"]
         .into_iter()
@@ -1662,23 +1978,33 @@ fn is_bindable_interpreter_dir(path: &Path, session_dir: &Path) -> bool {
 /// the filesystem. Returns `None` for relative paths, empty paths, and paths
 /// whose `..` components escape the filesystem root.
 fn normalized_absolute_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
     if !path.is_absolute() {
         return None;
     }
-    let mut normalized = PathBuf::from("/");
+    let mut normalized = PathBuf::new();
+    let mut anchor_components = 0_usize;
     for component in path.components() {
         match component {
-            std::path::Component::RootDir | std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !normalized.pop() {
+            Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+                anchor_components += 1;
+            }
+            Component::RootDir => {
+                normalized.push(component.as_os_str());
+                anchor_components += 1;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.components().count() <= anchor_components || !normalized.pop() {
                     return None;
                 }
             }
-            std::path::Component::Normal(name) => normalized.push(name),
-            std::path::Component::Prefix(_) => return None,
+            Component::Normal(name) => normalized.push(name),
         }
     }
-    (normalized != Path::new("/")).then_some(normalized)
+    (normalized.components().count() > anchor_components).then_some(normalized)
 }
 
 /// Resolve the OS-level sandbox wrapper for one execution.
@@ -1708,7 +2034,14 @@ fn resolve_os_sandbox_binary(
             "configured OS-level sandbox binary failed the trusted sandbox binary verification"
                 .to_owned(),
         )),
-        None => Ok(None),
+        None => {
+            #[cfg(target_os = "linux")]
+            tracing::warn!(
+                allow_network,
+                "no verified bwrap binary is available; falling back to unisolated host execution"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -1748,16 +2081,17 @@ fn resolve_supported_sandbox_binary(
 /// - `path` is absolute, contains no `..` component, and resolves through
 ///   `symlink_metadata` — the final component must be a real, executable
 ///   regular file, never a symlink, directory, or missing entry;
-/// - the file is not group- or world-writable and is owned by the owner of
-///   its immediate parent directory (or by root), so the directory that
-///   gates replacement of the binary also owns it;
-/// - the immediate parent directory is a real directory that is not group-
-///   or world-writable, so no other principal can swap or reorder the
-///   binary, while shared system spool directories above it (which do not
-///   gate replacement of the file itself) stay eligible pin targets;
+/// - the file and its immediate parent are not group- or world-writable and
+///   are owned by root or the process's effective UID. A root-owned binary is
+///   rejected below a non-root-owned parent;
+/// - the immediate parent directory is real and non-symlinked, while shared
+///   system spool directories above it (which do not gate replacement of the
+///   file itself) stay eligible pin targets;
 /// - every ancestor up to `/` is a real directory through
-///   `symlink_metadata` — never a symlink — so the pinned spelling cannot
-///   be redirected into a different subtree.
+///   `symlink_metadata` — never a symlink — owned by root or the effective
+///   UID. Ancestors must not be group- or world-writable, except root-owned
+///   sticky shared directories such as `/tmp` above the parent, so the pinned
+///   spelling cannot be redirected into a different subtree.
 #[cfg(target_os = "linux")]
 fn is_trusted_pinned_sandbox_binary(path: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1792,14 +2126,42 @@ fn is_trusted_pinned_sandbox_binary(path: &Path) -> bool {
     {
         return false;
     }
+    let euid = rustix::process::geteuid().as_raw();
     let binary_uid = binary_metadata.uid();
-    if binary_uid != parent_metadata.uid() && binary_uid != TRUSTED_SYSTEM_OWNER_UID {
+    let parent_uid = parent_metadata.uid();
+    if !pinned_sandbox_owners_are_trusted(binary_uid, parent_uid, euid) {
         return false;
     }
     path.ancestors().skip(1).all(|ancestor| {
-        std::fs::symlink_metadata(ancestor)
-            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        std::fs::symlink_metadata(ancestor).is_ok_and(|metadata| {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return false;
+            }
+            let owner_uid = metadata.uid();
+            if owner_uid != TRUSTED_SYSTEM_OWNER_UID && owner_uid != euid {
+                return false;
+            }
+            let mode = metadata.permissions().mode();
+            mode & 0o022 == 0
+                || (ancestor != parent
+                    && owner_uid == TRUSTED_SYSTEM_OWNER_UID
+                    && mode & 0o1000 != 0)
+        })
     })
+}
+
+#[cfg(target_os = "linux")]
+fn pinned_sandbox_owners_are_trusted(binary_uid: u32, parent_uid: u32, euid: u32) -> bool {
+    if parent_uid != TRUSTED_SYSTEM_OWNER_UID && parent_uid != euid {
+        return false;
+    }
+    if binary_uid != TRUSTED_SYSTEM_OWNER_UID && binary_uid != euid {
+        return false;
+    }
+    if binary_uid == TRUSTED_SYSTEM_OWNER_UID && parent_uid != TRUSTED_SYSTEM_OWNER_UID {
+        return false;
+    }
+    true
 }
 
 /// Non-Linux platforms have no supported OS-level sandbox binary, so strict
@@ -1884,8 +2246,8 @@ impl ChildCleanupGuard {
         self.stdin_abort = stdin.map(JoinHandle::abort_handle);
     }
 
-    fn kill_group(&self) {
-        kill_optional_process_group(self.pgid);
+    fn kill_group(&mut self) {
+        kill_optional_process_group(self.pgid.take());
     }
 
     fn child_reaped(&mut self) {
@@ -1909,22 +2271,120 @@ impl Drop for ChildCleanupGuard {
 }
 
 /// Ensure `path` exists as a non-symlink directory with owner-only `0700`
-/// permissions on Unix.
+/// permissions on Unix. Only a trusted OS prefix may be canonicalized; every
+/// component below that anchor is opened relative to its pinned parent without
+/// following symlinks. Missing entries are created with `mkdirat`, and the
+/// final directory is tightened through its own descriptor without
+/// re-resolving `path`.
 fn ensure_private_kernel_dir(path: &Path) -> HermesResult<()> {
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(HermesError::Security(format!(
-            "refusing symlink kernel directory: {}",
-            path.display()
-        )));
+    #[cfg(unix)]
+    {
+        ensure_private_kernel_dir_unix(path)
     }
-    ensure_private_dir(path)?;
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+    #[cfg(not(unix))]
+    {
+        ensure_private_dir(path)
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_kernel_dir_unix(path: &Path) -> HermesResult<()> {
+    use std::path::Component;
+
+    use rustix::io::Errno;
+
+    if path.as_os_str().is_empty() {
+        return Err(HermesError::Validation(
+            "kernel directory path must not be empty".to_owned(),
+        ));
+    }
+    let (anchor, tail) = split_trusted_os_prefix(path);
+    let mut names = Vec::new();
+    for component in tail.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => names.push(name),
+            Component::ParentDir => {
+                return Err(HermesError::Security(format!(
+                    "refusing parent-directory traversal in kernel directory: {}",
+                    path.display()
+                )));
+            }
+            Component::Prefix(_) => {
+                return Err(HermesError::Validation(format!(
+                    "kernel directory path has an unsupported prefix: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(HermesError::Validation(
+            "kernel directory path must name a directory below its anchor".to_owned(),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    let anchor_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let anchor_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = openat(CWD, anchor.as_path(), anchor_flags, Mode::empty())
+        .map_err(|error| kernel_dir_security_error(path, error))?;
+    let mut components = names.into_iter().peekable();
+    while let Some(name) = components.next() {
+        let is_leaf = components.peek().is_none();
+        directory = match open_private_kernel_component(directory.as_fd(), name, is_leaf) {
+            Ok(directory) => directory,
+            Err(Errno::NOENT) => {
+                match mkdirat(directory.as_fd(), name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(kernel_dir_security_error(path, error)),
+                }
+                open_private_kernel_component(directory.as_fd(), name, is_leaf)
+                    .map_err(|error| kernel_dir_security_error(path, error))?
+            }
+            Err(error) => return Err(kernel_dir_security_error(path, error)),
+        };
+    }
+    fchmod(&directory, Mode::from_raw_mode(0o700)).map_err(std::io::Error::from)?;
+    let metadata = fstat(&directory).map_err(std::io::Error::from)?;
+    if metadata.st_mode & 0o077 != 0 {
         return Err(HermesError::Security(format!(
-            "refusing symlink kernel directory: {}",
+            "kernel directory '{}' retains group or other permissions",
             path.display()
         )));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn open_private_kernel_component(
+    parent: BorrowedFd<'_>,
+    name: &OsStr,
+    is_leaf: bool,
+) -> Result<OwnedFd, rustix::io::Errno> {
+    #[cfg(target_os = "linux")]
+    let flags = if is_leaf {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    } else {
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Err(rustix::io::Errno::ACCESS) if is_leaf => {
+            open_dir_and_restore_owner_perms(parent, name).ok_or(rustix::io::Errno::ACCESS)
+        }
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn kernel_dir_security_error(path: &Path, error: rustix::io::Errno) -> HermesError {
+    HermesError::Security(format!(
+        "refusing unsafe kernel directory '{}': {error}",
+        path.display()
+    ))
 }
 
 /// Create a brand-new snippet file with owner-only `0600` permissions on Unix,
@@ -1965,7 +2425,9 @@ where
         match reader.read(&mut buffer).await {
             Ok(0) => return Ok(()),
             Ok(read) => {
-                let mut capture = sink.lock().map_err(poisoned)?;
+                let mut capture = sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let remaining = cap.saturating_sub(capture.retained.len());
                 if read > remaining {
                     // Bytes past `cap` are discarded; `finish_stream` marks
@@ -2001,27 +2463,53 @@ async fn drain_readers(
     stderr_task: tokio::task::JoinHandle<std::io::Result<()>>,
     stdin_task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 ) {
-    let stdout_abort = stdout_task.abort_handle();
-    let stderr_abort = stderr_task.abort_handle();
-    let stdin_abort = stdin_task
-        .as_ref()
-        .map(tokio::task::JoinHandle::abort_handle);
+    let mut stdout_task = stdout_task;
+    let mut stderr_task = stderr_task;
+    let mut stdin_task = stdin_task;
+    let mut stdin_drained = false;
+    let mut stdout_drained = false;
+    let mut stderr_drained = false;
     let drained = tokio::time::timeout(READER_DRAIN_GRACE, async {
-        if let Some(task) = stdin_task {
-            let _ = task.await;
-        }
-        let _ = stdout_task.await;
-        let _ = stderr_task.await;
+        let drain_stdin = async {
+            if let Some(task) = stdin_task.as_mut() {
+                let _ = task.await;
+            }
+            stdin_drained = true;
+        };
+        let drain_stdout = async {
+            let _ = (&mut stdout_task).await;
+            stdout_drained = true;
+        };
+        let drain_stderr = async {
+            let _ = (&mut stderr_task).await;
+            stderr_drained = true;
+        };
+        let _ = tokio::join!(drain_stdin, drain_stdout, drain_stderr);
     })
     .await
     .is_ok();
     if !drained {
-        if let Some(handle) = stdin_abort {
-            handle.abort();
+        if let Some(task) = stdin_task.as_ref() {
+            task.abort();
         }
-        stdout_abort.abort();
-        stderr_abort.abort();
-        tokio::task::yield_now().await;
+        stdout_task.abort();
+        stderr_task.abort();
+        let drain_stdin = async {
+            if !stdin_drained && let Some(task) = stdin_task {
+                let _ = task.await;
+            }
+        };
+        let drain_stdout = async {
+            if !stdout_drained {
+                let _ = stdout_task.await;
+            }
+        };
+        let drain_stderr = async {
+            if !stderr_drained {
+                let _ = stderr_task.await;
+            }
+        };
+        let _ = tokio::join!(drain_stdin, drain_stdout, drain_stderr);
     }
 }
 
@@ -2211,7 +2699,12 @@ fn trim_overflow_tail(redacted: &str, guard_bytes: usize) -> &str {
 fn kernel_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut filtered = BTreeMap::new();
     for (key, value) in extra {
-        if is_forbidden_env_key(key) {
+        if key.is_empty()
+            || key.contains('=')
+            || key.contains('\0')
+            || value.contains('\0')
+            || is_forbidden_env_key(key)
+        {
             tracing::debug!(
                 key,
                 "dropping forbidden environment variable from code execution request"
@@ -2227,9 +2720,9 @@ fn kernel_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 /// or interpreter resolution, and must never reach a snippet.
 ///
 /// Beyond the loader prefixes (`LD_*`, `DYLD_*`, `GLIBC_*`) and the crypto
-/// configuration prefix (`OPENSSL_*`), every interpreter and shell family
-/// prefix is blocked case-insensitively: `PYTHON*`, `NODE_*`, `RUST*`,
-/// `CARGO_*`, `BASH*`, and `SHELL*` cover startup files, module search
+/// configuration prefixes (`OPENSSL_*`, `SSL_CERT_*`), every interpreter and
+/// shell family prefix is blocked case-insensitively: `PYTHON*`, `NODE_*`,
+/// `RUST*`, `CARGO_*`, `LUA_*`, `BASH*`, and `SHELL*` cover startup files, module search
 /// paths, wrapper redirections, and shell option injection for every
 /// language the kernel executes, and the whole `GIT_*` prefix covers every
 /// Git hook, transport, and configuration channel (`GIT_SSH`,
@@ -2249,6 +2742,8 @@ fn is_forbidden_env_key(key: &str) -> bool {
         || normalized.starts_with("DYLD_")
         || normalized.starts_with("GLIBC_")
         || normalized.starts_with("OPENSSL_")
+        || normalized.starts_with("LUA_")
+        || normalized.starts_with("SSL_CERT_")
         || normalized.starts_with("PYTHON")
         || normalized.starts_with("NODE_")
         || normalized.starts_with("RUST")
@@ -2256,6 +2751,10 @@ fn is_forbidden_env_key(key: &str) -> bool {
         || normalized.starts_with("BASH")
         || normalized.starts_with("SHELL")
         || normalized.starts_with("GIT_")
+        || normalized.starts_with("ASAN_")
+        || normalized.starts_with("TSAN_")
+        || normalized.starts_with("MSAN_")
+        || normalized.starts_with("UBSAN_")
         || matches!(
             normalized.as_str(),
             "PATH"
@@ -2270,7 +2769,29 @@ fn is_forbidden_env_key(key: &str) -> bool {
                 | "JDK_JAVA_OPTIONS"
                 | "_JAVA_OPTIONS"
                 | "PERL5OPT"
+                | "PERL5LIB"
+                | "PERLLIB"
                 | "RUBYOPT"
+                | "RUBYLIB"
+                | "PHPRC"
+                | "PHP_INI_SCAN_DIR"
+                | "LUA_PATH"
+                | "LUA_CPATH"
+                | "LUA_INIT"
+                | "PS4"
+                | "FPATH"
+                | "SHINIT"
+                | "MALLOC_CONF"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "CURL_CA_BUNDLE"
+                | "REQUESTS_CA_BUNDLE"
+                | "TZDIR"
+                | "TERMINFO_DIRS"
+                | "RES_OPTIONS"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
                 | "GCONV_PATH"
                 | "LOCPATH"
                 | "NLSPATH"
@@ -2326,11 +2847,6 @@ fn is_executable(metadata: &std::fs::Metadata) -> bool {
     metadata.is_file()
 }
 
-/// Translate a lock-poisoning error into a standard I/O error.
-fn poisoned<T>(_: std::sync::PoisonError<T>) -> std::io::Error {
-    std::io::Error::other("output capture lock poisoned")
-}
-
 /// Convert a duration to milliseconds without wrapping on 32-bit targets.
 fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -2374,15 +2890,31 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// Restores the process cwd when dropped so a test that changes it cannot
-    /// leak the change into tests running on other threads.
-    #[cfg(unix)]
-    struct CwdRestore(PathBuf);
+    static CWD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    #[cfg(unix)]
+    /// Serializes tests that mutate the process cwd and restores the previous
+    /// cwd before releasing the lock.
+    struct CwdRestore {
+        previous: PathBuf,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl CwdRestore {
+        fn capture() -> Self {
+            let lock = CWD_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = std::env::current_dir().unwrap();
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
     impl Drop for CwdRestore {
         fn drop(&mut self) {
-            if let Err(err) = std::env::set_current_dir(&self.0)
+            if let Err(err) = std::env::set_current_dir(&self.previous)
                 && !std::thread::panicking()
             {
                 panic!("failed to restore cwd: {err}");
@@ -2472,7 +3004,7 @@ mod tests {
         // the empty segments of `a::b` or a trailing `:`, and relative entries
         // like `.` or `./bin`, would resolve against.
         write_interpreter_stub(&directory.path().join("sh"), 0o755);
-        let _restore_cwd = CwdRestore(std::env::current_dir().unwrap());
+        let _restore_cwd = CwdRestore::capture();
         std::env::set_current_dir(directory.path()).unwrap();
         for path_value in ["", ":", ":/nonexistent", ".:", "."] {
             assert!(
@@ -2498,25 +3030,113 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gated_child_path_drops_empty_and_relative_entries() {
+        let session = Path::new("/opt/hermes-gated-session/session");
         // Only non-empty absolute entries survive, mirroring what the
         // availability gate consults.
         let mixed = std::env::join_paths(["/abs/bin", "", ".", "rel/bin"]).unwrap();
         assert_eq!(
-            gated_child_path(mixed.as_os_str()),
+            gated_child_path(mixed.as_os_str(), session, &[]),
             Some(OsString::from("/abs/bin"))
         );
-        // A list with no absolute entry joins to an empty PATH; the gate
-        // would already have failed closed on such a list.
+        // An empty filtered list removes PATH rather than exporting PATH="".
         let relative = std::env::join_paths([".", "rel"]).unwrap();
-        assert_eq!(
-            gated_child_path(relative.as_os_str()),
-            Some(OsString::new())
-        );
+        assert_eq!(gated_child_path(relative.as_os_str(), session, &[]), None);
         // A NUL byte inside an absolute entry cannot become a child PATH.
         let nul = PathBuf::from(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
             b"/abs\0bin",
         ));
-        assert_eq!(gated_child_path(nul.as_os_str()), None);
+        assert_eq!(gated_child_path(nul.as_os_str(), session, &[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gated_child_path_drops_root_escape_sandbox_tmp_and_session_entries() {
+        let session = Path::new("/opt/hermes-gated-session/session");
+        let path_value = std::env::join_paths([
+            "/opt/hermes-tools/bin",
+            "/../work",
+            "/work",
+            "/work/bin",
+            "/tmp",
+            "/tmp/bin",
+            "/opt/hermes-gated-session/session",
+            "/opt/hermes-gated-session/session/bin",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            gated_child_path(path_value.as_os_str(), session, &[]),
+            Some(OsString::from("/opt/hermes-tools/bin"))
+        );
+        assert_eq!(
+            gated_child_path(OsStr::new("/tmp"), session, &[]),
+            None,
+            "a list whose only entry is filtered must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gated_child_path_preserves_only_exact_bound_tmp_dirs() {
+        let session = Path::new("/opt/hermes-gated-session/session");
+        let bound = PathBuf::from("/tmp/hermes-r2-bound-bin");
+        let path_value = std::env::join_paths([
+            bound.as_os_str().to_owned(),
+            OsString::from("/tmp/hermes-r2-bound-bin/nested"),
+            OsString::from("/tmp"),
+            OsString::from("/tmp/hermes-r2-unbound-bin"),
+            OsString::from("/work"),
+            session.as_os_str().to_owned(),
+            OsString::from("/opt/hermes-tools/bin"),
+        ])
+        .unwrap();
+        let expected = std::env::join_paths([
+            bound.as_os_str().to_owned(),
+            OsString::from("/opt/hermes-tools/bin"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            gated_child_path(path_value.as_os_str(), session, &[bound]),
+            Some(expected)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalized_absolute_path_rejects_unix_root_escape() {
+        assert_eq!(normalized_absolute_path(Path::new("/../work")), None);
+        assert_eq!(
+            normalized_absolute_path(Path::new("/bin/../work")),
+            Some(PathBuf::from("/work"))
+        );
+        assert_eq!(
+            normalized_absolute_path(Path::new("/bin/./tools")),
+            Some(PathBuf::from("/bin/tools"))
+        );
+        assert_eq!(normalized_absolute_path(Path::new("/")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalized_absolute_path_preserves_windows_drive_and_unc_anchors() {
+        assert_eq!(
+            normalized_absolute_path(Path::new(r"C:\bin")),
+            Some(PathBuf::from(r"C:\bin"))
+        );
+        assert_eq!(
+            normalized_absolute_path(Path::new(r"\\server\share\bin")),
+            Some(PathBuf::from(r"\\server\share\bin"))
+        );
+        assert_eq!(
+            normalized_absolute_path(Path::new(r"C:\bin\..\tools")),
+            Some(PathBuf::from(r"C:\tools"))
+        );
+        assert_eq!(normalized_absolute_path(Path::new(r"C:\..\bin")), None);
+        assert_eq!(
+            normalized_absolute_path(Path::new(r"\\server\share\..\bin")),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -2991,6 +3611,24 @@ mod tests {
         assert!(!scratch_root(&directory).exists());
     }
 
+    #[test]
+    fn active_session_registry_recovers_from_poison_during_create() {
+        let directory = tempdir().unwrap();
+        let kernel = kernel(&directory);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = kernel.active_sessions.lock().unwrap();
+            panic!("poison the active session registry");
+        }));
+        assert!(kernel.active_sessions.is_poisoned());
+
+        let (session_dir, guard) = kernel.create_session().unwrap();
+        assert!(session_dir.is_dir());
+        assert!(!kernel.active_sessions.is_poisoned());
+        assert_eq!(kernel.active_session_count(), 1);
+        drop(guard);
+        assert_eq!(kernel.active_session_count(), 0);
+    }
+
     #[tokio::test]
     async fn kernel_redacts_secrets_before_truncating_and_guards_overflow_tail() {
         let mut secrets = SecretScope::in_memory();
@@ -3319,6 +3957,69 @@ wait"#;
         );
     }
 
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "cygwin",
+            target_os = "horizon",
+            target_os = "openbsd",
+            target_os = "redox",
+            target_os = "wasi",
+        ))
+    ))]
+    #[tokio::test]
+    async fn normal_exit_kills_background_process_group_without_bwrap() {
+        if !CodeLanguage::Sh.is_available() {
+            return;
+        }
+        let directory = tempdir().unwrap();
+        let session_dir = directory.path().join("session");
+        std::fs::create_dir(&session_dir).unwrap();
+        let script = "sleep 60 </dev/null >/dev/null 2>&1 &\n\
+                      printf '%s' \"$!\" > \"$SANDBOX_PID_FILE.tmp\"\n\
+                      mv \"$SANDBOX_PID_FILE.tmp\" \"$SANDBOX_PID_FILE\"\n";
+        write_private_snippet(&session_dir.join("snippet.sh"), script.as_bytes()).unwrap();
+        let pid_file = directory.path().join("normal-exit.pid");
+        let mut env = BTreeMap::new();
+        env.insert(
+            "SANDBOX_PID_FILE".to_owned(),
+            pid_file.display().to_string(),
+        );
+        let mut command = build_interpreter_command(
+            CodeLanguage::Sh,
+            "snippet.sh",
+            &session_dir,
+            &env,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let captured = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn_and_capture(&mut command, CodeLanguage::Sh, 30, Vec::new()),
+        )
+        .await
+        .expect("normal-exit process-group cleanup hung")
+        .unwrap();
+        assert!(
+            captured
+                .exit_status
+                .as_ref()
+                .is_some_and(std::process::ExitStatus::success)
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_for_pid_exit(pid).await,
+            "background child {pid} survived the leader's normal exit"
+        );
+    }
+
     #[tokio::test]
     async fn child_cleanup_guard_aborts_tracked_tasks_on_drop() {
         let stdout_task = tokio::spawn(std::future::pending::<std::io::Result<()>>());
@@ -3331,6 +4032,37 @@ wait"#;
         assert!(stdout_task.await.unwrap_err().is_cancelled());
         assert!(stderr_task.await.unwrap_err().is_cancelled());
         assert!(stdin_task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn drain_readers_captures_output_when_stdin_stalls() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let sink = Arc::new(Mutex::new(CapturedStream::default()));
+        let stdout_task = tokio::spawn(read_capped(reader, 64, Arc::clone(&sink)));
+        let stderr_task = tokio::spawn(async { Ok::<(), std::io::Error>(()) });
+        let stdin_task = tokio::spawn(std::future::pending::<std::io::Result<()>>());
+        let writer_task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            writer.write_all(b"stdout-drain-payload").await?;
+            writer.shutdown().await
+        });
+
+        drain_readers(stdout_task, stderr_task, Some(stdin_task)).await;
+        let _ = writer_task.await.unwrap();
+
+        let captured = sink.lock().unwrap();
+        assert_eq!(captured.retained, b"stdout-drain-payload");
+        assert!(!captured.overflow);
+    }
+
+    #[test]
+    fn child_cleanup_guard_kill_group_consumes_pgid_on_the_first_call() {
+        let mut guard = ChildCleanupGuard::new(Some(u32::MAX));
+        guard.kill_group();
+        assert_eq!(guard.pgid, None);
+        guard.kill_group();
+        assert_eq!(guard.pgid, None);
+        drop(guard);
     }
 
     #[cfg(unix)]
@@ -3377,6 +4109,82 @@ wait"#;
             panic!("expected symlink scratch root to be rejected");
         };
         assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_kernel_dir_refuses_symlinks_and_enforces_owner_only_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempdir().unwrap();
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_private_kernel_dir(&real).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&real)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let link = directory.path().join("link");
+        symlink(&real, &link).unwrap();
+        let error = ensure_private_kernel_dir(&link).unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_kernel_dir_repairs_a_zero_permission_leaf() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let locked = directory.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        ensure_private_kernel_dir(&locked).unwrap();
+
+        assert_eq!(
+            std::fs::symlink_metadata(&locked)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn kernel_new_preserves_relative_workspace_root_and_canonicalizes_scratch() {
+        let restore_cwd = CwdRestore::capture();
+        let directory = tempfile::tempdir_in(&restore_cwd.previous).unwrap();
+        let other_directory = tempdir().unwrap();
+        let relative = directory
+            .path()
+            .strip_prefix(restore_cwd.previous.as_path())
+            .unwrap();
+        assert!(relative.is_relative());
+
+        let kernel = CodeExecutionKernel::new(relative, KernelLimits::default()).unwrap();
+        let expected_scratch = std::fs::canonicalize(scratch_root(&directory)).unwrap();
+        assert_eq!(kernel.workspace_root(), relative);
+        assert_eq!(kernel.scratch_root, expected_scratch);
+        assert!(kernel.scratch_root.is_absolute());
+
+        std::env::set_current_dir(other_directory.path()).unwrap();
+        kernel.shutdown().unwrap();
+        assert!(!expected_scratch.exists());
     }
 
     #[cfg(unix)]
@@ -3549,6 +4357,62 @@ wait"#;
     }
 
     #[test]
+    fn kernel_env_rejects_malformed_and_new_hijack_entries() {
+        let forbidden = [
+            "ASAN_OPTIONS",
+            "TSAN_OPTIONS",
+            "MSAN_OPTIONS",
+            "UBSAN_OPTIONS",
+            "PERL5LIB",
+            "PERLLIB",
+            "RUBYLIB",
+            "PHPRC",
+            "PHP_INI_SCAN_DIR",
+            "LUA_PATH",
+            "LUA_PATH_5_4",
+            "LUA_CPATH",
+            "LUA_INIT",
+            "PS4",
+            "FPATH",
+            "SHINIT",
+            "MALLOC_CONF",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "SSL_CERT_CUSTOM",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "TZDIR",
+            "TERMINFO_DIRS",
+            "RES_OPTIONS",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ];
+        let mut extra = BTreeMap::new();
+        for key in forbidden {
+            extra.insert(key.to_owned(), "forbidden".to_owned());
+        }
+        extra.insert(String::new(), "empty-key".to_owned());
+        extra.insert("BAD=KEY".to_owned(), "equals".to_owned());
+        extra.insert("BAD\0KEY".to_owned(), "nul-key".to_owned());
+        extra.insert("NUL_VALUE".to_owned(), "bad\0value".to_owned());
+        extra.insert("SANDBOX_KERNEL_TEST_VALUE".to_owned(), "kept".to_owned());
+
+        let filtered = kernel_env(&extra);
+        assert_eq!(filtered.len(), 1, "{filtered:?}");
+        assert_eq!(
+            filtered
+                .get("SANDBOX_KERNEL_TEST_VALUE")
+                .map(String::as_str),
+            Some("kept")
+        );
+        for key in forbidden {
+            assert!(is_forbidden_env_key(key), "{key}");
+            assert!(is_forbidden_env_key(&key.to_ascii_lowercase()), "{key}");
+        }
+    }
+
+    #[test]
     fn resolve_limits_clamps_zero_kernel_limits_to_one() {
         let directory = tempdir().unwrap();
         let kernel = CodeExecutionKernel::new(
@@ -3605,6 +4469,42 @@ wait"#;
         let mut req = request(CodeLanguage::Sh, "true");
         req.timeout_secs = Some(u64::MAX);
         assert_eq!(kernel.resolve_limits(&req).unwrap().0, 86_400);
+    }
+
+    #[test]
+    fn snippet_file_name_rejects_option_and_path_injection() {
+        for file_name in [
+            "-snippet.py",
+            "",
+            ".",
+            "..",
+            "../snippet.py",
+            r"..\snippet.py",
+            "/snippet.py",
+            "C:evil.py",
+            "snippet.py:stream",
+            "bad\0name.py",
+        ] {
+            let error = validate_snippet_file_name(file_name).unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{file_name:?}: {error}"
+            );
+        }
+
+        let directory = tempdir().unwrap();
+        let error = build_interpreter_command(
+            CodeLanguage::Python,
+            "-snippet.py",
+            directory.path(),
+            &BTreeMap::new(),
+            None,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(validate_snippet_file_name("snippet.py").is_ok());
     }
 
     #[test]
@@ -4013,15 +4913,50 @@ wait"#;
             );
         }
 
-        // The normalized child PATH names the bound search-list directory.
+        // An exact bound `/tmp/...` search-list directory remains reachable.
         let canonical_bin = std::fs::canonicalize(&bin).unwrap();
+        let expected_path = canonical_bin.display().to_string();
         assert_eq!(
             command_env(
                 &sandboxed_command(&session_dir, path_value.as_os_str()),
                 "PATH"
             ),
-            Some(canonical_bin.display().to_string())
+            Some(expected_path)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_bwrap_args_binds_every_interpreter_symlink_parent() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let bin = directory.path().join("custom-bin");
+        let intermediate = directory.path().join("intermediate");
+        let runtime = directory.path().join("runtime");
+        for path in [&bin, &intermediate, &runtime] {
+            std::fs::create_dir(path).unwrap();
+        }
+        write_interpreter_stub(&runtime.join("sh"), 0o755);
+        symlink(runtime.join("sh"), intermediate.join("sh")).unwrap();
+        symlink(intermediate.join("sh"), bin.join("sh")).unwrap();
+        let path_value = std::env::join_paths([bin.as_os_str().to_owned()]).unwrap();
+        let session_dir = directory.path().join("session");
+        std::fs::create_dir(&session_dir).unwrap();
+
+        let args = rendered_bwrap_args(&session_dir, path_value.as_os_str());
+        for source in [&bin, &intermediate, &runtime] {
+            let canonical = std::fs::canonicalize(source).unwrap();
+            let canonical = canonical.display().to_string();
+            let destinations = args
+                .windows(3)
+                .filter(|window| window[0] == "--ro-bind" && window[2] == canonical)
+                .count();
+            assert_eq!(
+                destinations, 1,
+                "expected one bind for {canonical}: {args:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4070,8 +5005,9 @@ wait"#;
             "the normalized interpreter bind must follow --tmpfs /tmp: {args:?}"
         );
 
-        // The child `PATH` must carry exactly the bound destination, not the
-        // spelling whose parent directory the tmpfs never creates.
+        // The child `PATH` carries the same normalized spelling as the exact
+        // bind, including a bound `/tmp/...` destination, and never the
+        // host-only `..` spelling.
         assert_eq!(
             command_env(
                 &sandboxed_command(&session_dir, path_value.as_os_str()),
@@ -4420,6 +5356,60 @@ wait"#;
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_sandbox_ownership_requires_euid_and_rejects_root_below_nonroot_parent() {
+        let euid = 1_000;
+        let foreign_uid = 1_001;
+        assert!(pinned_sandbox_owners_are_trusted(euid, euid, euid));
+        assert!(pinned_sandbox_owners_are_trusted(
+            TRUSTED_SYSTEM_OWNER_UID,
+            TRUSTED_SYSTEM_OWNER_UID,
+            euid
+        ));
+        assert!(pinned_sandbox_owners_are_trusted(
+            euid,
+            TRUSTED_SYSTEM_OWNER_UID,
+            euid
+        ));
+        assert!(
+            !pinned_sandbox_owners_are_trusted(TRUSTED_SYSTEM_OWNER_UID, euid, euid),
+            "a root-owned binary in a non-root-owned parent must never be trusted"
+        );
+        assert!(!pinned_sandbox_owners_are_trusted(foreign_uid, euid, euid));
+        assert!(!pinned_sandbox_owners_are_trusted(euid, foreign_uid, euid));
+        assert!(!pinned_sandbox_owners_are_trusted(
+            TRUSTED_SYSTEM_OWNER_UID,
+            foreign_uid,
+            euid
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_sandbox_binary_rejects_writable_ancestors_above_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let ancestor = directory.path().join("ancestor");
+        let bin = ancestor.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for path in [&ancestor, &bin] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let binary = bin.join("bwrap");
+        write_interpreter_stub(&binary, 0o755);
+        assert!(is_trusted_pinned_sandbox_binary(&binary));
+
+        for mode in [0o775, 0o777] {
+            std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                !is_trusted_pinned_sandbox_binary(&binary),
+                "ancestor mode {mode:o} must be rejected"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn pinned_sandbox_binary_symlink_leaf_fails_closed_end_to_end() {
@@ -4483,6 +5473,44 @@ wait"#;
         );
         // The failure happened before any session directory was created.
         assert_eq!(kernel.active_session_count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_proc_root_repair_uses_the_actual_absolute_parent() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempdir().unwrap();
+        let parent = directory.path().join("private-parent");
+        let root = parent.join("root");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let (parent_fd, name) = open_absolute_root_parent(&root).unwrap();
+        let actual_parent = fstat(&parent_fd).unwrap();
+        let expected_parent = std::fs::symlink_metadata(&parent).unwrap();
+        assert_eq!(actual_parent.st_dev, expected_parent.dev());
+        assert_eq!(actual_parent.st_ino, expected_parent.ino());
+        assert_eq!(name.as_os_str(), OsStr::new("root"));
+
+        let repaired = open_unreadable_dir_without_proc(
+            parent_fd.as_fd(),
+            name.as_os_str(),
+            Mode::from_raw_mode(0o700),
+        )
+        .expect("the 0o000 root must be repaired through its real parent fd");
+        assert_eq!(fstat(&repaired).unwrap().st_mode & 0o777, 0o700);
+        drop(repaired);
+        assert_eq!(
+            std::fs::symlink_metadata(&root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 
     #[cfg(unix)]
@@ -4648,6 +5676,24 @@ wait"#;
             !session_dir.exists(),
             "session directory with a 0o000 subdirectory must still be removed"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scratch_guard_async_cleanup_waits_for_removal_and_unregister() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().unwrap();
+        let kernel = kernel(&directory);
+        let (session_dir, guard) = kernel.create_session().unwrap();
+        let locked = session_dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        guard.cleanup().await;
+
+        assert!(!session_dir.exists());
+        assert_eq!(kernel.active_session_count(), 0);
     }
 
     #[cfg(unix)]

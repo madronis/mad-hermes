@@ -551,14 +551,17 @@ impl CloudSandboxBackend for ModalTerminal {
             self.max_output_bytes()
                 .unwrap_or(DEFAULT_CLOUD_OUTPUT_BYTES),
         );
-        let secrets = req.secrets.clone();
+        let merged_secrets =
+            merge_secret_scopes(&self.config.credential_scope()?, req.secrets.as_deref())?;
         let mut body = json!({
             "command": req.command,
             "env": req.env,
             "timeout_secs": timeout_secs,
         });
-        if let Some(sandbox_id) = self.sandbox.active_id() {
-            body["sandbox_id"] = json!(sandbox_id);
+        if let Some(sandbox_id) = self.sandbox.active_id()
+            && let Some(fields) = body.as_object_mut()
+        {
+            fields.insert("sandbox_id".to_owned(), json!(sandbox_id));
         }
         let url = format!(
             "{}/v1/run/{}/{}",
@@ -575,7 +578,7 @@ impl CloudSandboxBackend for ModalTerminal {
             CloudExecOptions {
                 timeout_secs,
                 max_output_bytes: bound,
-                secrets: secrets.as_deref(),
+                secrets: Some(&merged_secrets),
             },
         )
         .await
@@ -590,7 +593,7 @@ impl CloudSandboxBackend for ModalTerminal {
             method: Method::GET,
             headers: HeaderMap::new(),
             body: None,
-            timeout_secs: self.config.timeout_secs,
+            timeout_secs: self.max_timeout_secs(),
             secrets: None,
         })
         .await?;
@@ -610,7 +613,7 @@ impl CloudSandboxBackend for ModalTerminal {
                 "app_name": self.config.app_name,
                 "image": self.config.image,
             }),
-            self.config.timeout_secs,
+            self.max_timeout_secs(),
         )
         .await
     }
@@ -623,7 +626,7 @@ impl CloudSandboxBackend for ModalTerminal {
             self.allow_private,
             self.config.auth_headers()?,
             &self.config.credential_scope()?,
-            self.config.timeout_secs,
+            self.max_timeout_secs(),
         )
         .await
     }
@@ -680,7 +683,12 @@ impl DaytonaConfig {
     fn validate(&self, allow_private: bool) -> HermesResult<()> {
         validate_base_url("daytona", &self.api_base_url, allow_private)?;
         validate_path_segment("daytona", "sandbox id", &self.sandbox_id)?;
-        validate_timeout("daytona", self.timeout_secs)
+        validate_timeout("daytona", self.timeout_secs)?;
+        if self.bearer_token.is_some() {
+            self.auth_headers()?;
+            self.credential_scope()?;
+        }
+        Ok(())
     }
 
     /// Build the authentication headers, refusing configurations without a
@@ -808,7 +816,8 @@ impl CloudSandboxBackend for DaytonaTerminal {
             self.max_output_bytes()
                 .unwrap_or(DEFAULT_CLOUD_OUTPUT_BYTES),
         );
-        let secrets = req.secrets.clone();
+        let merged_secrets =
+            merge_secret_scopes(&self.config.credential_scope()?, req.secrets.as_deref())?;
         let target = self
             .sandbox
             .active_id()
@@ -832,7 +841,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
             CloudExecOptions {
                 timeout_secs,
                 max_output_bytes: bound,
-                secrets: secrets.as_deref(),
+                secrets: Some(&merged_secrets),
             },
         )
         .await
@@ -847,7 +856,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
             method: Method::GET,
             headers: HeaderMap::new(),
             body: None,
-            timeout_secs: self.config.timeout_secs,
+            timeout_secs: self.max_timeout_secs(),
             secrets: None,
         })
         .await?;
@@ -863,7 +872,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
             self.config.auth_headers()?,
             &self.config.credential_scope()?,
             json!({"target": self.config.sandbox_id}),
-            self.config.timeout_secs,
+            self.max_timeout_secs(),
         )
         .await
     }
@@ -876,7 +885,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
             self.allow_private,
             self.config.auth_headers()?,
             &self.config.credential_scope()?,
-            self.config.timeout_secs,
+            self.max_timeout_secs(),
         )
         .await
     }
@@ -953,7 +962,16 @@ impl VercelSandboxConfig {
         validate_path_segment("vercel sandbox", "project id", &self.project_id)?;
         validate_label("vercel sandbox", "team id", &self.team_id)?;
         validate_label("vercel sandbox", "runtime", &self.runtime)?;
-        validate_timeout("vercel sandbox", self.timeout_secs)
+        validate_timeout("vercel sandbox", self.timeout_secs)?;
+        if self.bearer_token.is_some() {
+            self.request_headers()?;
+            self.credential_scope()?;
+        } else {
+            let mut headers = HeaderMap::new();
+            insert_header(&mut headers, "x-vercel-project-id", &self.project_id)?;
+            insert_header(&mut headers, "x-vercel-team-id", &self.team_id)?;
+        }
+        Ok(())
     }
 
     /// Build the authentication and project/team headers shared by Vercel
@@ -1092,14 +1110,17 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
             self.max_output_bytes()
                 .unwrap_or(DEFAULT_CLOUD_OUTPUT_BYTES),
         );
-        let secrets = req.secrets.clone();
+        let merged_secrets =
+            merge_secret_scopes(&self.config.credential_scope()?, req.secrets.as_deref())?;
         let mut body = json!({
             "command": req.command,
             "env": req.env,
             "timeout_secs": timeout_secs,
         });
-        if let Some(sandbox_id) = self.sandbox.active_id() {
-            body["sandbox_id"] = json!(sandbox_id);
+        if let Some(sandbox_id) = self.sandbox.active_id()
+            && let Some(fields) = body.as_object_mut()
+        {
+            fields.insert("sandbox_id".to_owned(), json!(sandbox_id));
         }
         let url = format!(
             "{}/v1/sandboxes/{}/execute",
@@ -1115,7 +1136,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
             CloudExecOptions {
                 timeout_secs,
                 max_output_bytes: bound,
-                secrets: secrets.as_deref(),
+                secrets: Some(&merged_secrets),
             },
         )
         .await
@@ -1130,7 +1151,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
             method: Method::GET,
             headers: HeaderMap::new(),
             body: None,
-            timeout_secs: self.config.timeout_secs,
+            timeout_secs: self.max_timeout_secs(),
             secrets: None,
         })
         .await?;
@@ -1150,7 +1171,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
                 "team_id": self.config.team_id,
                 "runtime": self.config.runtime,
             }),
-            self.config.timeout_secs,
+            self.max_timeout_secs(),
         )
         .await
     }
@@ -1163,7 +1184,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
             self.allow_private,
             self.config.request_headers()?,
             &self.config.credential_scope()?,
-            self.config.timeout_secs,
+            self.max_timeout_secs(),
         )
         .await
     }
@@ -1181,7 +1202,7 @@ fn clamp_cloud_timeout(requested: Option<u64>, maximum: u64) -> u64 {
 
 /// Clamp an optional request output limit to the backend's maximum.
 fn clamp_cloud_output(requested: Option<usize>, maximum: usize) -> usize {
-    requested.unwrap_or(maximum).min(maximum)
+    requested.unwrap_or(maximum).clamp(1, maximum.max(1))
 }
 
 /// Reject host-local execution settings before any cloud request is sent.
@@ -1295,6 +1316,49 @@ fn build_credential_scope(
     Ok(scope)
 }
 
+/// Combine backend credentials with request secrets without allowing a key
+/// collision to discard either value from the redaction surface.
+fn merge_secret_scopes(
+    backend_scope: &SecretScope,
+    request_scope: Option<&SecretScope>,
+) -> HermesResult<SecretScope> {
+    let Some(req_scope) = request_scope else {
+        return Ok(backend_scope.clone());
+    };
+    let mut merged = req_scope.clone();
+    let mut internal_index = 0_usize;
+    for key in backend_scope.keys() {
+        let Some(value) = backend_scope.get(&key) else {
+            continue;
+        };
+        match merged.get_respecting_empty(&key) {
+            Some(existing) if existing.as_str() == value.as_str() => continue,
+            Some(_) => {}
+            None => {
+                merged.set(&key, value.as_str())?;
+                continue;
+            }
+        }
+
+        let internal_key = loop {
+            let prefixed = format!("__BACKEND_SECRET_{internal_index}_{key}");
+            let candidate = if prefixed.len() <= 128 {
+                prefixed
+            } else {
+                format!("__BACKEND_SECRET_{internal_index}")
+            };
+            if merged.get_respecting_empty(&candidate).is_none() {
+                break candidate;
+            }
+            internal_index = internal_index.checked_add(1).ok_or_else(|| {
+                HermesError::Tool("exhausted backend-secret redaction keys".to_owned())
+            })?;
+        };
+        merged.set(&internal_key, value.as_str())?;
+    }
+    Ok(merged)
+}
+
 /// Create a sandbox server-side and commit it into the tracked slot.
 ///
 /// `credentials` holds every configured backend credential; the authenticated
@@ -1377,8 +1441,17 @@ async fn destroy_sandbox_on_cloud(
 /// are appended by the backend and would otherwise land inside a
 /// caller-controlled query or fragment instead of the URL path.
 fn validate_base_url(backend: &str, raw_url: &str, allow_private: bool) -> HermesResult<()> {
+    validate_base_url_with_secrets(backend, raw_url, allow_private, None)
+}
+
+fn validate_base_url_with_secrets(
+    backend: &str,
+    raw_url: &str,
+    allow_private: bool,
+    secrets: Option<&SecretScope>,
+) -> HermesResult<()> {
     let url = SsrfPolicy::validate_url(raw_url, allow_private)
-        .map_err(|error| sanitize_url_error(error, raw_url))?;
+        .map_err(|error| sanitize_url_error(error, raw_url, secrets))?;
     if url.query().is_some() || url.fragment().is_some() {
         return Err(HermesError::Security(format!(
             "{backend} API base URL must not include a query string or fragment"
@@ -1402,8 +1475,9 @@ async fn resolve_url(
     backend: &str,
     raw_url: &str,
     allow_private: bool,
+    secrets: Option<&SecretScope>,
 ) -> HermesResult<(Url, Vec<SocketAddr>)> {
-    validate_base_url(backend, raw_url, allow_private)?;
+    validate_base_url_with_secrets(backend, raw_url, allow_private, secrets)?;
     let permit = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, DNS_SEMAPHORE.acquire())
         .await
         .map_err(|_| {
@@ -1416,7 +1490,6 @@ async fn resolve_url(
     let handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         SsrfPolicy::resolve_and_validate_url(&owned_url, allow_private)
-            .map_err(|error| sanitize_url_error(error, &owned_url))
     });
     tokio::time::timeout(DNS_LOOKUP_TIMEOUT, handle)
         .await
@@ -1424,11 +1497,12 @@ async fn resolve_url(
         .map_err(|error| {
             HermesError::Tool(format!("{backend} URL resolution task failed: {error}"))
         })?
+        .map_err(|error| sanitize_url_error(error, raw_url, secrets))
 }
 
 /// Strip credentials, paths, query strings, and fragments for `raw_url` from
-/// `message` and apply built-in secret redaction.
-fn sanitize_url_message(message: &str, raw_url: &str) -> String {
+/// `message` and apply built-in and request-scoped secret redaction.
+fn sanitize_url_message(message: &str, raw_url: &str, secrets: Option<&SecretScope>) -> String {
     let mut sanitized = message.to_owned();
     let trimmed = raw_url.trim();
     if !trimmed.is_empty() {
@@ -1449,7 +1523,7 @@ fn sanitize_url_message(message: &str, raw_url: &str) -> String {
             },
         );
         sanitized = sanitized.replace(raw_url, &replacement);
-        if !trimmed.is_empty() && trimmed != raw_url {
+        if trimmed != raw_url {
             sanitized = sanitized.replace(trimmed, &replacement);
         }
         if let Some(url) = parsed {
@@ -1463,11 +1537,18 @@ fn sanitize_url_message(message: &str, raw_url: &str) -> String {
                 sanitized = sanitized.replace(fragment, REDACTED);
             }
             if !url.username().is_empty() {
+                let username = url.username();
+                let decoded_username =
+                    percent_decode_url_component(username).filter(|decoded| decoded != username);
                 let authority = match url.password() {
-                    Some(password) => format!("{}:{password}@", url.username()),
-                    None => format!("{}@", url.username()),
+                    Some(password) => format!("{username}:{password}@"),
+                    None => format!("{username}@"),
                 };
                 sanitized = sanitized.replace(&authority, "");
+                sanitized = sanitized.replace(username, REDACTED);
+                if let Some(decoded) = decoded_username {
+                    sanitized = sanitized.replace(&decoded, REDACTED);
+                }
             } else if let Some(password) = url.password() {
                 sanitized = sanitized.replace(&format!(":{password}@"), "");
             }
@@ -1476,50 +1557,57 @@ fn sanitize_url_message(message: &str, raw_url: &str) -> String {
             }
         }
     }
-    Redactor::redact_text(&sanitized, None)
+    Redactor::redact_text(&sanitized, secrets)
+}
+
+fn percent_decode_url_component(value: &str) -> Option<String> {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let mut input = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = input.next() {
+        if byte != b'%' {
+            decoded.push(byte);
+            continue;
+        }
+        let high = input.next().and_then(hex_value)?;
+        let low = input.next().and_then(hex_value)?;
+        decoded.push((high << 4) | low);
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Sanitize any occurrence of `raw_url` embedded inside `error`.
-fn sanitize_url_error(error: HermesError, raw_url: &str) -> HermesError {
+fn sanitize_url_error(
+    error: HermesError,
+    raw_url: &str,
+    secrets: Option<&SecretScope>,
+) -> HermesError {
+    let sanitize = |message: &str| sanitize_url_message(message, raw_url, secrets);
     match error {
-        HermesError::Config(message) => {
-            HermesError::Config(sanitize_url_message(&message, raw_url))
-        }
+        HermesError::Config(message) => HermesError::Config(sanitize(&message)),
         HermesError::Io(io_error) => HermesError::Io(std::io::Error::new(
             io_error.kind(),
-            sanitize_url_message(&io_error.to_string(), raw_url),
+            sanitize(&io_error.to_string()),
         )),
-        HermesError::Serialization(message) => {
-            HermesError::Serialization(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::NotFound(message) => {
-            HermesError::NotFound(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::Security(message) => {
-            HermesError::Security(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::Provider(message) => {
-            HermesError::Provider(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::Tool(message) => HermesError::Tool(sanitize_url_message(&message, raw_url)),
-        HermesError::Storage(message) => {
-            HermesError::Storage(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::Conflict(message) => {
-            HermesError::Conflict(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::Protocol(message) => {
-            HermesError::Protocol(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::Validation(message) => {
-            HermesError::Validation(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::Cancelled(message) => {
-            HermesError::Cancelled(sanitize_url_message(&message, raw_url))
-        }
-        HermesError::Timeout(message) => {
-            HermesError::Timeout(sanitize_url_message(&message, raw_url))
-        }
+        HermesError::Serialization(message) => HermesError::Serialization(sanitize(&message)),
+        HermesError::NotFound(message) => HermesError::NotFound(sanitize(&message)),
+        HermesError::Security(message) => HermesError::Security(sanitize(&message)),
+        HermesError::Provider(message) => HermesError::Provider(sanitize(&message)),
+        HermesError::Tool(message) => HermesError::Tool(sanitize(&message)),
+        HermesError::Storage(message) => HermesError::Storage(sanitize(&message)),
+        HermesError::Conflict(message) => HermesError::Conflict(sanitize(&message)),
+        HermesError::Protocol(message) => HermesError::Protocol(sanitize(&message)),
+        HermesError::Validation(message) => HermesError::Validation(sanitize(&message)),
+        HermesError::Cancelled(message) => HermesError::Cancelled(sanitize(&message)),
+        HermesError::Timeout(message) => HermesError::Timeout(sanitize(&message)),
     }
 }
 
@@ -1560,7 +1648,8 @@ struct JsonRequest<'a> {
 /// truncating to 256 chars); redirects are never followed and each URL is
 /// re-resolved through the SSRF policy.
 async fn send_json_request(spec: JsonRequest<'_>) -> HermesResult<BoundedBody> {
-    let (url, addrs) = resolve_url(spec.backend, spec.raw_url, spec.allow_private).await?;
+    let (url, addrs) =
+        resolve_url(spec.backend, spec.raw_url, spec.allow_private, spec.secrets).await?;
     let client = pinned_client(&url, &addrs, spec.timeout_secs)?;
     let mut request = client.request(spec.method, url).headers(spec.headers);
     if let Some(payload) = spec.body {
@@ -1583,37 +1672,73 @@ async fn send_json_request(spec: JsonRequest<'_>) -> HermesResult<BoundedBody> {
     Ok(bounded)
 }
 
+const MAX_EMPTY_CHUNKS: usize = 64;
+
+struct BoundedBodyState {
+    bytes: Vec<u8>,
+    truncated: bool,
+    empty_chunks: usize,
+}
+
+impl BoundedBodyState {
+    fn new(content_length: Option<u64>) -> Self {
+        Self {
+            bytes: Vec::new(),
+            truncated: content_length.is_some_and(|length| length > MAX_CLOUD_BODY_BYTES as u64),
+            empty_chunks: 0,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> HermesResult<bool> {
+        if chunk.is_empty() {
+            self.empty_chunks = self.empty_chunks.saturating_add(1);
+            if self.empty_chunks > MAX_EMPTY_CHUNKS {
+                return Err(HermesError::Tool(format!(
+                    "cloud response body exceeded {MAX_EMPTY_CHUNKS} empty chunks"
+                )));
+            }
+            return Ok(true);
+        }
+        self.empty_chunks = 0;
+        if self.bytes.len() == MAX_CLOUD_BODY_BYTES {
+            self.truncated = true;
+            return Ok(false);
+        }
+
+        let remaining = MAX_CLOUD_BODY_BYTES.saturating_sub(self.bytes.len());
+        let take = chunk.len().min(remaining);
+        let (retained, overflow) = chunk.split_at(take);
+        self.bytes.extend_from_slice(retained);
+        if !overflow.is_empty() {
+            self.truncated = true;
+            return Ok(false);
+        }
+        Ok(self.bytes.len() < MAX_CLOUD_BODY_BYTES || !self.truncated)
+    }
+
+    fn finish(self) -> BoundedBody {
+        BoundedBody {
+            bytes: self.bytes,
+            truncated: self.truncated,
+        }
+    }
+}
+
 /// Read at most [`MAX_CLOUD_BODY_BYTES`] from `response`.
 async fn read_bounded_response(
     mut response: Response,
     secrets: Option<&SecretScope>,
 ) -> HermesResult<BoundedBody> {
-    let mut bytes = Vec::new();
-    let mut truncated = response
-        .content_length()
-        .is_some_and(|length| length > MAX_CLOUD_BODY_BYTES as u64);
+    let mut state = BoundedBodyState::new(response.content_length());
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         let sanitized = Redactor::redact_text(&error.without_url().to_string(), secrets);
         HermesError::Tool(format!("cloud response body read failed: {sanitized}"))
     })? {
-        let remaining = MAX_CLOUD_BODY_BYTES.saturating_sub(bytes.len());
-        if chunk.len() > remaining {
-            bytes.extend_from_slice(&chunk[..remaining]);
-            truncated = true;
+        if !state.push_chunk(&chunk)? {
             break;
         }
-        bytes.extend_from_slice(&chunk);
-        if bytes.len() == MAX_CLOUD_BODY_BYTES {
-            truncated = truncated
-                || response
-                    .content_length()
-                    .is_none_or(|length| length > bytes.len() as u64);
-            if truncated {
-                break;
-            }
-        }
     }
-    Ok(BoundedBody { bytes, truncated })
+    Ok(state.finish())
 }
 
 /// Classify a transport failure, mapping request timeouts to the timeout
@@ -1635,8 +1760,8 @@ fn transport_error(
     }
 }
 
-/// Apply one combined output budget, redacting before truncating so small
-/// bounds cannot split a secret across `TRUNCATION_MARKER`.
+/// Apply one combined output budget, redacting the complete body-bounded streams
+/// before truncating so no secret is split and capture retains the true tail.
 fn bounded_streams(
     stdout: &str,
     stderr: &str,
@@ -1657,6 +1782,9 @@ fn bearer_headers(token: &str) -> HermesResult<HeaderMap> {
     let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
         HermesError::Validation("bearer token contains invalid header characters".to_owned())
     })?;
+    value.to_str().map_err(|_| {
+        HermesError::Validation("bearer token contains invalid header characters".to_owned())
+    })?;
     headers.insert(AUTHORIZATION, value);
     Ok(headers)
 }
@@ -1665,6 +1793,9 @@ fn bearer_headers(token: &str) -> HermesResult<HeaderMap> {
 fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) -> HermesResult<()> {
     let header_name = HeaderName::from_static(name);
     let header_value = HeaderValue::from_str(value).map_err(|_| {
+        HermesError::Validation(format!("{name} contains invalid header characters"))
+    })?;
+    header_value.to_str().map_err(|_| {
         HermesError::Validation(format!("{name} contains invalid header characters"))
     })?;
     headers.insert(header_name, header_value);
@@ -1676,12 +1807,12 @@ fn validate_path_segment(backend: &str, label: &str, value: &str) -> HermesResul
     let invalid = value.is_empty()
         || value.len() > 128
         || matches!(value, "." | "..")
-        || value
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%'));
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
     if invalid {
         return Err(HermesError::Validation(format!(
-            "{backend} {label} must be 1-128 characters without '.', '..', separators, percent signs, or control characters"
+            "{backend} {label} must contain only 1-128 ASCII alphanumeric, '-', '_', or '.' characters and must not be '.' or '..'"
         )));
     }
     Ok(())
@@ -1722,19 +1853,24 @@ fn non_empty_trimmed<'a>(value: &'a str, label: &str) -> HermesResult<&'a str> {
     }
 }
 
-/// Render a URL without exposing userinfo, including malformed credential-like URLs.
+/// Render a URL only when it is parseable and carries no credentials, query,
+/// fragment, or opaque data.
 struct RedactedUrlDebug<'a>(&'a str);
 
 impl fmt::Debug for RedactedUrlDebug<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let should_redact = self.0.contains('@')
-            || Url::parse(self.0).is_ok_and(|url| {
-                !url.username().is_empty() || url.password().is_some() || url.cannot_be_a_base()
+        let can_emit = !self.0.contains('@')
+            && Url::parse(self.0).is_ok_and(|url| {
+                url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && !url.cannot_be_a_base()
             });
-        if should_redact {
-            fmt::Debug::fmt(REDACTED, f)
-        } else {
+        if can_emit {
             fmt::Debug::fmt(self.0, f)
+        } else {
+            fmt::Debug::fmt(REDACTED, f)
         }
     }
 }
@@ -1969,7 +2105,7 @@ mod tests {
         assert_eq!(clamp_cloud_timeout(Some(0), 30), 1);
         assert_eq!(clamp_cloud_timeout(Some(u64::MAX), 30), 30);
         assert_eq!(clamp_cloud_output(None, 128), 128);
-        assert_eq!(clamp_cloud_output(Some(0), 128), 0);
+        assert_eq!(clamp_cloud_output(Some(0), 128), 1);
         assert_eq!(clamp_cloud_output(Some(usize::MAX), 128), 128);
     }
 
@@ -2987,7 +3123,7 @@ mod tests {
             ))
             .is_err()
         );
-        let error = resolve_url("modal", "http://1.1.1.1/v1/health", false)
+        let error = resolve_url("modal", "http://1.1.1.1/v1/health", false, None)
             .await
             .unwrap_err();
         assert!(matches!(error, HermesError::Security(_)), "{error}");
@@ -3191,17 +3327,18 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let raw = "https://user:pw_cloud_secret@10.0.0.9/v1?token=tok_cloud_55#frag";
-        let err = resolve_url("modal", raw, false)
+        let err = resolve_url("modal", raw, false, None)
             .await
             .unwrap_err()
             .to_string();
         assert!(!err.contains("pw_cloud_secret"), "{err}");
         assert!(!err.contains("tok_cloud_55"), "{err}");
-        assert!(!err.contains("user:"), "{err}");
+        assert!(!err.contains("user:pw"), "{err}");
         assert!(!err.contains("frag"), "{err}");
 
         let synthesized =
-            sanitize_url_error(HermesError::Security(format!("rejected {raw}")), raw).to_string();
+            sanitize_url_error(HermesError::Security(format!("rejected {raw}")), raw, None)
+                .to_string();
         assert!(synthesized.contains("https://10.0.0.9"), "{synthesized}");
         assert!(!synthesized.contains("pw_cloud_secret"), "{synthesized}");
         assert!(!synthesized.contains("tok_cloud_55"), "{synthesized}");
@@ -3239,17 +3376,21 @@ mod tests {
     #[test]
     fn sanitize_url_handles_whitespace_password_only_and_all_error_variants() {
         // Whitespace-only raw_url must never trigger replace("", "[REDACTED_URL]").
-        assert_eq!(sanitize_url_message("plain error", "   "), "plain error");
-        assert_eq!(sanitize_url_message("a   b", "   "), "a   b");
+        assert_eq!(
+            sanitize_url_message("plain error", "   ", None),
+            "plain error"
+        );
+        assert_eq!(sanitize_url_message("a   b", "   ", None), "a   b");
 
         // Password-only URL strips `:pw@` and scrubs password; empty password is safe.
         let pw_only = "https://:only_pw_secret@example.com/path";
-        let scrubbed = sanitize_url_message(&format!("failed {pw_only} (only_pw_secret)"), pw_only);
+        let scrubbed =
+            sanitize_url_message(&format!("failed {pw_only} (only_pw_secret)"), pw_only, None);
         assert!(!scrubbed.contains("only_pw_secret"), "{scrubbed}");
         assert!(!scrubbed.contains(":only_pw_secret@"), "{scrubbed}");
 
         let empty_pw = "https://:@example.com/path";
-        let scrubbed_empty = sanitize_url_message("failed", empty_pw);
+        let scrubbed_empty = sanitize_url_message("failed", empty_pw, None);
         assert_eq!(scrubbed_empty, "failed");
 
         // Remaining HermesError variants are all scrubbed.
@@ -3264,9 +3405,427 @@ mod tests {
             HermesError::Storage(msg()),
         ];
         for err in errors {
-            let rendered = sanitize_url_error(err, secret_url).to_string();
+            let rendered = sanitize_url_error(err, secret_url, None).to_string();
             assert!(!rendered.contains("sec_variant_99"), "{rendered}");
             assert!(!rendered.contains("?k=v"), "{rendered}");
+            assert!(!rendered.contains("https://u"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn merged_secret_scopes_preserve_colliding_backend_and_request_values() {
+        let backend_value = "zqvBackendCredential918273";
+        let request_value = "wopRequestCredential564738";
+        let internal_value = "rstInternalCredential112233";
+        let mut backend = SecretScope::in_memory();
+        backend.set("SHARED", backend_value).unwrap();
+        let mut request = SecretScope::in_memory();
+        request.set("SHARED", request_value).unwrap();
+        request
+            .set("__BACKEND_SECRET_0_SHARED", internal_value)
+            .unwrap();
+
+        let merged = merge_secret_scopes(&backend, Some(&request)).unwrap();
+        assert_eq!(merged.get("SHARED").unwrap().as_str(), request_value);
+        assert_eq!(
+            merged.get("__BACKEND_SECRET_0_SHARED").unwrap().as_str(),
+            internal_value
+        );
+        assert_eq!(
+            merged.get("__BACKEND_SECRET_1_SHARED").unwrap().as_str(),
+            backend_value
+        );
+        let redacted = merged.redact(&format!("{backend_value}|{request_value}|{internal_value}"));
+        for value in [backend_value, request_value, internal_value] {
+            assert!(!redacted.contains(value), "{redacted}");
+        }
+    }
+
+    #[test]
+    fn merged_secret_scopes_preserve_file_shadowed_values_and_process_fallback() {
+        let backend_value = "zqvBackendCredential918273";
+        let persistent_value = "wopPersistentCredential564738";
+        let mounted_value = "rstMountedFileCredential112233";
+        let directory = tempfile::tempdir().unwrap();
+        let env_path = directory.path().join(".env");
+        let mounted_path = directory.path().join("mounted-secret");
+        std::fs::write(&env_path, format!("OPENAI_API_KEY={persistent_value}\n")).unwrap();
+        std::fs::write(&mounted_path, format!("{mounted_value}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for path in [&env_path, &mounted_path] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+
+        let mut request = SecretScope::load(&env_path, true).unwrap();
+        request
+            .load_file_secrets_with(|key| {
+                (key == "OPENAI_API_KEY_FILE").then(|| mounted_path.as_os_str().to_owned())
+            })
+            .unwrap();
+        assert!(request.allows_process_env_fallback());
+        assert_eq!(
+            request.get("OPENAI_API_KEY").unwrap().as_str(),
+            mounted_value
+        );
+        let mut backend = SecretScope::in_memory();
+        backend.set("OPENAI_API_KEY", backend_value).unwrap();
+
+        let merged = merge_secret_scopes(&backend, Some(&request)).unwrap();
+        assert!(merged.allows_process_env_fallback());
+        assert_eq!(
+            merged.get("OPENAI_API_KEY").unwrap().as_str(),
+            mounted_value
+        );
+        assert_eq!(
+            merged
+                .get("__BACKEND_SECRET_0_OPENAI_API_KEY")
+                .unwrap()
+                .as_str(),
+            backend_value
+        );
+        let redacted = merged.redact(&format!(
+            "{backend_value}|{persistent_value}|{mounted_value}"
+        ));
+        for value in [backend_value, persistent_value, mounted_value] {
+            assert!(!redacted.contains(value), "{redacted}");
+        }
+        assert_eq!(redacted, "[REDACTED]|[REDACTED]|[REDACTED]");
+    }
+
+    async fn merged_secret_exec_response() -> Json<Value> {
+        Json(json!({
+            "stdout": "zqvBackendCredential918273|wopRequestCredential564738",
+            "stderr": "wopRequestCredential564738|zqvBackendCredential918273",
+            "exit_code": 0,
+        }))
+    }
+
+    #[tokio::test]
+    async fn every_exec_backend_redacts_backend_and_colliding_request_secrets() {
+        const BACKEND_VALUE: &str = "zqvBackendCredential918273";
+        const REQUEST_VALUE: &str = "wopRequestCredential564738";
+
+        let endpoint = serve(Router::new().fallback(merged_secret_exec_response)).await;
+        let modal = ModalTerminal::with_allow_loopback_for_tests(
+            ModalConfig::new(endpoint.as_str(), "ws", "app")
+                .with_modal_keys("modal-id-123", BACKEND_VALUE),
+            true,
+        )
+        .unwrap();
+        let daytona = DaytonaTerminal::with_allow_loopback_for_tests(
+            DaytonaConfig::new(endpoint.as_str(), "sbx").with_bearer_token(BACKEND_VALUE),
+            true,
+        )
+        .unwrap();
+        let vercel = VercelSandboxTerminal::with_allow_loopback_for_tests(
+            VercelSandboxConfig::new(endpoint.as_str(), "project", "team")
+                .with_bearer_token(BACKEND_VALUE),
+            true,
+        )
+        .unwrap();
+        let backends: [(&dyn CloudSandboxBackend, &str); 3] = [
+            (&modal, "MODAL_TOKEN_SECRET"),
+            (&daytona, "DAYTONA_BEARER_TOKEN"),
+            (&vercel, "VERCEL_BEARER_TOKEN"),
+        ];
+
+        for (backend, request_key) in backends {
+            let mut secrets = SecretScope::in_memory();
+            secrets.set(request_key, REQUEST_VALUE).unwrap();
+            let request = exec_request("echo secrets").with_secrets(Arc::new(secrets));
+            let output = backend.exec(request).await.unwrap();
+            for stream in [&output.stdout, &output.stderr] {
+                assert!(!stream.contains(BACKEND_VALUE), "{stream}");
+                assert!(!stream.contains(REQUEST_VALUE), "{stream}");
+                assert!(stream.contains(REDACTED), "{stream}");
+            }
+        }
+    }
+
+    async fn lifecycle_success() -> Json<Value> {
+        Json(json!({"sandbox_id": "sb-lifecycle-1"}))
+    }
+
+    #[tokio::test]
+    async fn every_lifecycle_backend_clamps_excessive_configured_timeouts() {
+        let endpoint = serve(Router::new().fallback(lifecycle_success)).await;
+        let modal = ModalTerminal::with_allow_loopback_for_tests(
+            ModalConfig::new(endpoint.as_str(), "ws", "app")
+                .with_bearer_token("modal-token")
+                .with_timeout_secs(u64::MAX),
+            true,
+        )
+        .unwrap();
+        let daytona = DaytonaTerminal::with_allow_loopback_for_tests(
+            DaytonaConfig::new(endpoint.as_str(), "sbx")
+                .with_bearer_token("daytona-token")
+                .with_timeout_secs(u64::MAX),
+            true,
+        )
+        .unwrap();
+        let vercel = VercelSandboxTerminal::with_allow_loopback_for_tests(
+            VercelSandboxConfig::new(endpoint.as_str(), "project", "team")
+                .with_bearer_token("vercel-token")
+                .with_timeout_secs(u64::MAX),
+            true,
+        )
+        .unwrap();
+        let backends: [&dyn CloudSandboxBackend; 3] = [&modal, &daytona, &vercel];
+
+        for backend in backends {
+            assert_eq!(backend.max_timeout_secs(), MAX_TIMEOUT_SECS);
+            backend.health_check().await.unwrap();
+            assert_eq!(backend.create_sandbox().await.unwrap(), "sb-lifecycle-1");
+            assert!(backend.destroy_sandbox().await.unwrap());
+        }
+    }
+
+    async fn serve_raw_chunked(chunks: Vec<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            for chunk in chunks {
+                if chunk.is_empty() {
+                    continue;
+                }
+                stream
+                    .write_all(format!("{:X}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&chunk).await.unwrap();
+                stream.write_all(b"\r\n").await.unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn exact_size_chunked_response_waits_for_eof_without_truncating() {
+        let endpoint = serve_raw_chunked(vec![vec![b'x'; MAX_CLOUD_BODY_BYTES]]).await;
+        let response = Client::new()
+            .get(format!("{endpoint}/exact"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.content_length(), None);
+
+        let body = read_bounded_response(response, None).await.unwrap();
+        assert_eq!(body.bytes.len(), MAX_CLOUD_BODY_BYTES);
+        assert!(body.bytes.iter().all(|byte| *byte == b'x'));
+        assert!(!body.truncated);
+    }
+
+    #[tokio::test]
+    async fn non_empty_chunk_after_exact_size_limit_marks_truncation() {
+        let endpoint = serve_raw_chunked(vec![vec![b'x'; MAX_CLOUD_BODY_BYTES], vec![b'y']]).await;
+        let response = Client::new()
+            .get(format!("{endpoint}/overflow"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.content_length(), None);
+
+        let body = read_bounded_response(response, None).await.unwrap();
+        assert_eq!(body.bytes.len(), MAX_CLOUD_BODY_BYTES);
+        assert!(body.bytes.iter().all(|byte| *byte == b'x'));
+        assert!(body.truncated);
+    }
+
+    #[test]
+    fn bounded_body_state_fails_closed_on_empty_chunk_flood() {
+        let mut state = BoundedBodyState::new(None);
+        for _ in 0..MAX_EMPTY_CHUNKS {
+            assert!(state.push_chunk(&[]).unwrap());
+        }
+        let error = state.push_chunk(&[]).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Tool(message) if message.contains("empty chunks")),
+            "{error}"
+        );
+
+        let mut resumed = BoundedBodyState::new(None);
+        for _ in 0..3 {
+            for _ in 0..MAX_EMPTY_CHUNKS {
+                assert!(resumed.push_chunk(&[]).unwrap());
+            }
+            assert!(resumed.push_chunk(b"x").unwrap());
+        }
+        assert_eq!(resumed.bytes, vec![b'x'; 3]);
+    }
+
+    #[tokio::test]
+    async fn url_errors_use_secret_scope_and_redact_raw_and_decoded_usernames() {
+        let scoped = "zqvScopedUrlSecret918273";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("REQUEST_URL_SECRET", scoped).unwrap();
+        let raw = format!(
+            "https://alice%40example.com:pwUrlCredential44221@example.com/path?token={scoped}"
+        );
+        let message = format!(
+            "failed {scoped}; raw=alice%40example.com; decoded=alice@example.com; url={raw}"
+        );
+
+        let synthesized =
+            sanitize_url_error(HermesError::Tool(message.clone()), &raw, Some(&secrets))
+                .to_string();
+        let direct = sanitize_url_message(&message, &raw, Some(&secrets));
+        let resolved = resolve_url("modal", &raw, false, Some(&secrets))
+            .await
+            .unwrap_err()
+            .to_string();
+        for rendered in [&synthesized, &direct, &resolved] {
+            for secret in [
+                scoped,
+                "alice%40example.com",
+                "alice@example.com",
+                "pwUrlCredential44221",
+            ] {
+                assert!(!rendered.contains(secret), "{rendered}");
+            }
+        }
+        for rendered in [synthesized, direct] {
+            assert!(rendered.contains(REDACTED), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_url_queries_fragments_and_malformed_values() {
+        for raw in [
+            "https://api.example.com?api_key=secret",
+            "https://api.example.com/path#token=secret",
+            "mailto:alice@example.com",
+            "data:text/plain,secret",
+            "not-a-valid-url-with-secret",
+        ] {
+            let rendered = format!("{:?}", RedactedUrlDebug(raw));
+            assert_eq!(rendered, "\"[REDACTED]\"");
+            assert!(!rendered.contains("secret"), "{rendered}");
+        }
+
+        let plain = "https://api.example.com/safe/path";
+        assert_eq!(
+            format!("{:?}", RedactedUrlDebug(plain)),
+            format!("{plain:?}")
+        );
+    }
+
+    #[test]
+    fn supplied_bearer_tokens_and_vercel_team_headers_validate_at_new() {
+        for invalid in ["bad\nbearer", "tök en"] {
+            assert!(matches!(
+                DaytonaTerminal::new(
+                    DaytonaConfig::new("https://api.daytona.example", "sbx")
+                        .with_bearer_token(invalid)
+                ),
+                Err(HermesError::Validation(_))
+            ));
+            assert!(matches!(
+                VercelSandboxTerminal::new(
+                    VercelSandboxConfig::new("https://api.vercel.example", "project", "team")
+                        .with_bearer_token(invalid)
+                ),
+                Err(HermesError::Validation(_))
+            ));
+        }
+
+        assert!(matches!(
+            VercelSandboxTerminal::new(VercelSandboxConfig::new(
+                "https://api.vercel.example",
+                "project",
+                "tëam"
+            )),
+            Err(HermesError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn bounded_redaction_covers_secrets_crossing_small_output_boundaries() {
+        let secret = "zqvBoundaryRequestSecret918273645";
+        let max_bytes = 32;
+        let prefix_bytes = 24;
+        let final_tail = "FINAL-STREAM-END";
+        assert_eq!(final_tail.len(), max_bytes / 2);
+        assert!(prefix_bytes < max_bytes && prefix_bytes + secret.len() > max_bytes);
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("BOUNDARY_REQUEST_SECRET", secret).unwrap();
+        let input = format!(
+            "{}{}{}{}",
+            "x".repeat(prefix_bytes),
+            secret,
+            "é".repeat(8 * 1024),
+            final_tail
+        );
+
+        let (stdout, _, truncated) = bounded_streams(&input, "", max_bytes, Some(&secrets));
+        assert!(truncated);
+        assert!(!stdout.contains(secret), "{stdout}");
+        assert!(stdout.ends_with(final_tail), "{stdout}");
+
+        // The complete PEM extends beyond the old redaction prefix. Redaction
+        // must see its closing marker before head-and-tail capture runs.
+        let pem_body = "cGVtU2VjcmV0Qm9keQ";
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{pem_body}\n{}\n-----END PRIVATE KEY-----",
+            "A".repeat(max_bytes + 4096)
+        );
+        assert!(pem.len() > max_bytes + 4096);
+        let pem_input = format!("{pem}{}{final_tail}", "z".repeat(max_bytes + 4096));
+        let (pem_stdout, _, pem_truncated) = bounded_streams(&pem_input, "", max_bytes, None);
+        assert!(pem_truncated);
+        assert!(pem_stdout.contains(REDACTED), "{pem_stdout}");
+        assert!(!pem_stdout.contains("-----BEGIN"), "{pem_stdout}");
+        assert!(!pem_stdout.contains("PRIVATE KEY"), "{pem_stdout}");
+        assert!(!pem_stdout.contains(pem_body), "{pem_stdout}");
+        assert!(pem_stdout.ends_with(final_tail), "{pem_stdout}");
+    }
+
+    #[test]
+    fn path_segments_reject_whitespace_and_uri_sub_delimiters() {
+        for invalid in [
+            "has space",
+            "has\ttab",
+            "semi;colon",
+            "at@sign",
+            "colon:segment",
+            "amp&segment",
+            "equals=segment",
+            "plus+segment",
+            "comma,segment",
+            "dollar$segment",
+            "quote'segment",
+            "paren(segment",
+            "star*segment",
+            "bang!segment",
+        ] {
+            assert!(
+                validate_path_segment("modal", "sandbox id", invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        for valid in ["sandbox-1", "A_1.b", "..."] {
+            assert!(validate_path_segment("modal", "sandbox id", valid).is_ok());
+        }
+    }
+
+    #[test]
+    fn zero_output_limits_clamp_to_one_byte() {
+        assert_eq!(clamp_cloud_output(Some(0), 128), 1);
+        assert_eq!(clamp_cloud_output(Some(0), 0), 1);
+        assert_eq!(clamp_cloud_output(None, 0), 1);
     }
 }

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{
-    Arc, Mutex as StdMutex, RwLock as StdRwLock, RwLockWriteGuard as StdRwLockWriteGuard,
+    Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock,
+    RwLockWriteGuard as StdRwLockWriteGuard,
 };
 use std::time::{Duration, Instant};
 
@@ -310,8 +311,9 @@ impl BackgroundProcessRegistry {
 
     /// Spawn a background shell process owned by `session_id` with stdin redirected to null.
     ///
-    /// Explicit session identifiers must not be empty or whitespace-only; the
-    /// blank legacy owner is reachable only through [`Self::spawn`].
+    /// Explicit session identifiers must be non-blank and have no surrounding
+    /// whitespace; the blank legacy owner is reachable only through
+    /// [`Self::spawn`].
     pub fn spawn_for_session(&self, req: ExecRequest, session_id: &str) -> HermesResult<String> {
         validate_session_id(session_id)?;
         self.spawn_for_session_internal(req, session_id, false)
@@ -319,8 +321,9 @@ impl BackgroundProcessRegistry {
 
     /// Spawn a background shell process owned by `session_id`, optionally piping stdin.
     ///
-    /// Explicit session identifiers must not be empty or whitespace-only; the
-    /// blank legacy owner is reachable only through [`Self::spawn`].
+    /// Explicit session identifiers must be non-blank and have no surrounding
+    /// whitespace; the blank legacy owner is reachable only through
+    /// [`Self::spawn`].
     pub fn spawn_for_session_with_stdin(
         &self,
         req: ExecRequest,
@@ -368,6 +371,7 @@ impl BackgroundProcessRegistry {
             ))
             .into());
         }
+        validate_background_cwd(&cwd, cwd_fd.as_ref())?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             TerminalErr::Backend(
                 "background process spawning requires an active Tokio runtime".to_owned(),
@@ -593,8 +597,9 @@ impl BackgroundProcessRegistry {
 
     /// List only processes owned by `session_id`, in start-time order.
     ///
-    /// Explicit session identifiers must not be empty or whitespace-only. Blank
-    /// identifiers never see legacy or session-owned records.
+    /// Explicit session identifiers must be non-blank and have no surrounding
+    /// whitespace. Non-canonical identifiers never see legacy or session-owned
+    /// records.
     pub fn list_for_session(&self, session_id: &str) -> Vec<BackgroundProcessInfo> {
         let Some(session_id) = explicit_session_id(session_id) else {
             return Vec::new();
@@ -617,7 +622,7 @@ impl BackgroundProcessRegistry {
 
     /// Retrieve a process only when it belongs to `session_id`.
     ///
-    /// Blank and whitespace-only identifiers never resolve a record.
+    /// Blank, whitespace-padded, and reserved identifiers never resolve a record.
     pub fn get_for_session(&self, id: &str, session_id: &str) -> Option<BackgroundProcessInfo> {
         let session_id = explicit_session_id(session_id)?;
         let Ok(snapshot) = self.sync_snapshot.read() else {
@@ -634,7 +639,7 @@ impl BackgroundProcessRegistry {
         if self.get_for_session(id, session_id).is_none() {
             return Ok(false);
         }
-        self.kill_running(id)
+        Ok(self.kill_running(id))
     }
 
     /// Return redacted output captured since the previous poll.
@@ -716,7 +721,7 @@ impl BackgroundProcessRegistry {
             id: info.id,
             state: info.state,
             exit_code: exit_code(info.state),
-            output: redacted[start..end].to_owned(),
+            output: redacted.get(start..end).unwrap_or_default().to_owned(),
             offset: start,
             limit,
             next_offset: (end < total).then_some(end),
@@ -844,15 +849,15 @@ impl BackgroundProcessRegistry {
             Ok::<bool, HermesError>(closed)
         })
         .await;
-        let closed = match write_result {
-            Ok(inner) => inner?,
-            Err(_) => {
-                return Err(TerminalErr::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("timed out writing to stdin of background process '{job_id}'"),
-                ))
-                .into());
-            }
+        let closed = if let Ok(inner) = write_result {
+            inner?
+        } else {
+            close_stdin_after_write_timeout(&control).await;
+            return Err(TerminalErr::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out writing to stdin of background process '{job_id}'"),
+            ))
+            .into());
         };
         Ok(ProcessWrite {
             id: info.id,
@@ -874,9 +879,10 @@ impl BackgroundProcessRegistry {
             return Ok(None);
         };
         let (info, was_running) = {
-            let Ok(mut snapshot) = self.sync_snapshot.write() else {
-                return Ok(None);
-            };
+            let mut snapshot = self
+                .sync_snapshot
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some(info) = snapshot
                 .get(job_id)
                 .filter(|info| info.session_id == session_id)
@@ -885,36 +891,37 @@ impl BackgroundProcessRegistry {
                 return Ok(None);
             };
             let was_running = info.state == ProcessState::Running;
-            snapshot.remove(job_id);
+            let _ = snapshot.remove(job_id);
             if was_running {
-                match self.terminating.lock() {
-                    Ok(mut terminating) => {
-                        terminating.insert(job_id.to_owned(), session_id.to_owned());
-                    }
-                    Err(poisoned) => {
-                        poisoned
-                            .into_inner()
-                            .insert(job_id.to_owned(), session_id.to_owned());
-                    }
-                }
+                let _ = self
+                    .terminating
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(job_id.to_owned(), session_id.to_owned());
             }
             prune_session_completions(&self.session_completions, &snapshot);
             (info, was_running)
         };
         let killed = if was_running {
-            self.kill_running(job_id)?
+            self.kill_running(job_id)
         } else {
             false
         };
-        if let Ok(mut controls) = self.controls.lock()
-            && let Some(control) = controls.remove(job_id)
+        let control = self
+            .controls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(job_id);
+        if let Some(control) = control
             && let Ok(mut stdin) = control.stdin.try_lock()
         {
-            stdin.take();
+            let _ = stdin.take();
         }
-        if let Ok(mut captures) = self.captures.lock() {
-            captures.remove(job_id);
-        }
+        let _ = self
+            .captures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(job_id);
         Ok(Some(ProcessClose {
             id: info.id,
             state: info.state,
@@ -979,30 +986,28 @@ impl BackgroundProcessRegistry {
     /// Returns `true` when a live process was signalled and `false` when the
     /// identifier is unknown, owned by a session, or already completed.
     #[cfg(test)]
-    pub(crate) fn kill(&self, id: &str) -> HermesResult<bool> {
+    pub(crate) fn kill(&self, id: &str) -> bool {
         if self.get(id).is_none() {
-            return Ok(false);
+            return false;
         }
         self.kill_running(id)
     }
 
     /// Request termination of a running process after ownership is checked.
-    fn kill_running(&self, id: &str) -> HermesResult<bool> {
+    fn kill_running(&self, id: &str) -> bool {
         let control = {
-            let controls = self.controls.lock().map_err(|_| {
-                TerminalErr::Backend("background control lock was poisoned".to_owned())
-            })?;
+            let controls = self.controls.lock().unwrap_or_else(PoisonError::into_inner);
             controls.get(id).cloned()
         };
         let Some(control) = control else {
-            return Ok(false);
+            return false;
         };
         if control.kill_requested.swap(true, Ordering::SeqCst) {
-            return Ok(false);
+            return false;
         }
         control.signal_group();
         control.notify.notify_one();
-        Ok(true)
+        true
     }
 
     /// Subscribe to terminal-state completion events for every session.
@@ -1017,8 +1022,9 @@ impl BackgroundProcessRegistry {
 
     /// Subscribe to terminal-state completion events for `session_id` only.
     ///
-    /// Blank and whitespace-only identifiers are routed to a private unused
-    /// channel, so they can never observe legacy or session-owned events.
+    /// Blank, whitespace-padded, and reserved identifiers are routed to a
+    /// private unused channel, so they can never observe legacy or session-owned
+    /// events.
     pub fn subscribe_for_session(
         &self,
         session_id: &str,
@@ -1031,11 +1037,15 @@ impl BackgroundProcessRegistry {
     ///
     /// Returns the number of processes that were newly signalled.
     pub fn kill_all(&self) -> usize {
-        let Ok(controls) = self.controls.lock() else {
-            return 0;
-        };
+        let controls: Vec<_> = self
+            .controls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
         let mut signalled = 0;
-        for control in controls.values() {
+        for control in controls {
             if !control.kill_requested.swap(true, Ordering::SeqCst) {
                 control.signal_group();
                 control.notify.notify_one();
@@ -1063,6 +1073,11 @@ fn is_finished(state: ProcessState) -> bool {
     !matches!(state, ProcessState::Running)
 }
 
+/// Reject a spawn when either the global or the owner's running cap is full.
+///
+/// Deferred reaps remain charged to their owning session, so one session can
+/// hold at most its per-session share of the global capacity even while its
+/// children are stuck unreaped.
 fn enforce_running_cap(
     records: &BTreeMap<String, BackgroundProcessInfo>,
     terminating: &TerminatingMap,
@@ -1264,16 +1279,36 @@ struct KillControl {
 
 impl KillControl {
     fn signal_group(&self) {
-        if let Ok(pgid) = self.pgid.lock() {
-            kill_optional_process_group(*pgid);
-        }
+        let pgid = self.pgid.lock().unwrap_or_else(PoisonError::into_inner);
+        kill_optional_process_group(*pgid);
     }
 
     fn mark_reaped(&self) {
-        if let Ok(mut pgid) = self.pgid.lock() {
-            *pgid = None;
-        }
+        *self.pgid.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
+}
+
+fn live_child_process_group(child: &Child, pgid: Option<u32>) -> Option<u32> {
+    child.id().filter(|&pid| pgid == Some(pid))
+}
+
+async fn close_stdin_after_write_timeout(control: &KillControl) {
+    let _ = control.stdin.lock().await.take();
+}
+
+fn finish_capture(capture: &StdMutex<JobCapture>) {
+    capture
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .finish();
+}
+
+fn redacted_command_preview(secrets: &RedactScopes, command: &str, max_chars: usize) -> String {
+    char_preview(&secrets.redact(command), max_chars)
+}
+
+fn redacted_error_text(secrets: &RedactScopes, error: &std::io::Error) -> String {
+    secrets.redact(&error.to_string())
 }
 
 enum WaitOutcome {
@@ -1339,9 +1374,7 @@ async fn monitor_process(
         let mut sink = shared_output.lock().await;
         sink.finish()
     };
-    if let Ok(mut guard) = context.capture.lock() {
-        guard.finish();
-    }
+    finish_capture(&context.capture);
     let combined = combine_output(&stdout, &stderr);
     let redacted_combined = context.secrets.redact(&combined);
     let output_preview = char_preview(&redacted_combined, 1024);
@@ -1353,7 +1386,7 @@ async fn monitor_process(
 
     tracing::debug!(
         process_id = %context.id,
-        command = %char_preview(&context.command, 256),
+        command = %redacted_command_preview(&context.secrets, &context.command, 256),
         state = ?state,
         duration_ms,
         "background process completed"
@@ -1406,6 +1439,7 @@ async fn monitor_process(
             DeferredReap {
                 id: context.id.clone(),
                 pgid: context.pgid,
+                secrets: context.secrets.clone(),
                 control: Arc::clone(&context.control),
                 controls: Arc::clone(&context.controls),
                 terminating: Arc::clone(&context.terminating),
@@ -1442,8 +1476,7 @@ async fn wait_for_terminal_state(
                     error = %context.secrets.redact(&error.to_string()),
                     "failed while waiting for background process"
                 );
-                let live_pgid = child.id().filter(|&id| context.pgid == Some(id));
-                kill_optional_process_group(live_pgid);
+                kill_optional_process_group(live_child_process_group(child, context.pgid));
                 if let Err(kill_error) = child.start_kill() {
                     tracing::debug!(
                         process_id = %context.id,
@@ -1524,12 +1557,11 @@ async fn terminate_child(
     force_initial_reap_timeout: bool,
 ) -> bool {
     if !force_initial_reap_timeout {
-        let live_pgid = child.id().filter(|&id| pgid == Some(id));
-        kill_optional_process_group(live_pgid);
+        kill_optional_process_group(live_child_process_group(child, pgid));
         if let Err(error) = child.start_kill() {
             tracing::debug!(
                 process_id = %process_id,
-                error = %secrets.redact(&error.to_string()),
+                error = %redacted_error_text(secrets, &error),
                 "failed to signal background process"
             );
         }
@@ -1581,19 +1613,31 @@ async fn reap_child(
 
 /// Return whether a wait failure proves the child is already gone.
 ///
-/// `ECHILD` is the only wait failure that confirms the exit. Transient
-/// registration failures leave the child live, so its registry charge must be
-/// retained.
+/// `ECHILD` on Unix and an invalid process handle on Windows are the wait
+/// failures that confirm the exit. Transient registration failures leave the
+/// child live, so its registry charge must be retained.
 fn wait_error_confirms_child_gone(error: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
         error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_wait_error_confirms_child_gone(error)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = error;
         false
     }
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_ERROR_INVALID_HANDLE: i32 = 6;
+
+#[cfg(any(windows, test))]
+fn windows_wait_error_confirms_child_gone(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(WINDOWS_ERROR_INVALID_HANDLE)
 }
 
 /// Return whether a failed deferred wait proves the child is gone.
@@ -1616,6 +1660,7 @@ fn deferred_wait_confirms_child_gone(child: &mut Child, error: &std::io::Error) 
 struct DeferredReap {
     id: String,
     pgid: Option<u32>,
+    secrets: RedactScopes,
     control: Arc<KillControl>,
     controls: Arc<StdMutex<BTreeMap<String, Arc<KillControl>>>>,
     terminating: Arc<StdMutex<TerminatingMap>>,
@@ -1641,6 +1686,7 @@ async fn reap_unreaped_child(
     let DeferredReap {
         id,
         pgid,
+        secrets,
         control,
         controls,
         terminating,
@@ -1654,16 +1700,17 @@ async fn reap_unreaped_child(
                 .ok(),
         };
         let Some(resolved) = resolved else {
-            kill_optional_process_group(pgid);
+            kill_optional_process_group(live_child_process_group(&child, pgid));
             continue;
         };
         match resolved {
             Ok(_) => break,
             Err(error) => {
+                let redacted_error = redacted_error_text(&secrets, &error);
                 if deferred_wait_confirms_child_gone(&mut child, &error) {
                     tracing::debug!(
                         process_id = %id,
-                        error = %error,
+                        error = %redacted_error,
                         "deferred reap wait confirmed the background process exited"
                     );
                     break;
@@ -1672,11 +1719,11 @@ async fn reap_unreaped_child(
                     wait_error_logged = true;
                     tracing::debug!(
                         process_id = %id,
-                        error = %error,
+                        error = %redacted_error,
                         "deferred reap wait did not confirm the background process exited; retaining its charge"
                     );
                 }
-                kill_optional_process_group(pgid);
+                kill_optional_process_group(live_child_process_group(&child, pgid));
                 let _ = child.start_kill();
                 tokio::time::sleep(REAP_RESIGNAL_INTERVAL).await;
             }
@@ -1706,9 +1753,10 @@ fn char_tail(text: &str, max_chars: usize) -> String {
 }
 
 fn sync_control_removal(controls: &StdMutex<BTreeMap<String, Arc<KillControl>>>, id: &str) {
-    if let Ok(mut guard) = controls.lock() {
-        guard.remove(id);
-    }
+    let _ = controls
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(id);
 }
 
 /// Charge a job against the per-session and global running caps (`Some`) or
@@ -1738,26 +1786,30 @@ fn not_found_error(job_id: &str) -> TerminalErr {
     ))
 }
 
-/// Return `true` for an explicit, non-blank session identifier.
+/// Return the explicit session identifier when it is canonical and unreserved.
 ///
 /// The blank legacy owner and the private invalid-subscription key are reserved
-/// and can never be addressed through a session-scoped helper.
+/// even when padded with whitespace. Surrounding whitespace is rejected rather
+/// than normalized because it would otherwise create a second, visually
+/// indistinguishable owner and completion channel for the same session.
 fn explicit_session_id(session_id: &str) -> Option<&str> {
     let trimmed = session_id.trim();
     if trimmed.is_empty()
-        || session_id == LEGACY_SESSION_ID
-        || session_id == INVALID_SESSION_CHANNEL
+        || trimmed != session_id
+        || trimmed == LEGACY_SESSION_ID
+        || trimmed == INVALID_SESSION_CHANNEL
     {
         return None;
     }
-    Some(session_id)
+    Some(trimmed)
 }
 
-/// Reject blank explicit session identifiers with a caller-visible error.
+/// Reject non-canonical explicit session identifiers with a caller-visible error.
 fn validate_session_id(session_id: &str) -> HermesResult<()> {
     if explicit_session_id(session_id).is_none() {
         return Err(TerminalErr::InvalidRequest(
-            "background session id must not be empty or whitespace-only".to_owned(),
+            "background session id must not be empty, whitespace-only, or padded with whitespace"
+                .to_owned(),
         )
         .into());
     }
@@ -1775,9 +1827,10 @@ fn prune_captures(
     captures: &StdMutex<CaptureMap>,
     records: &BTreeMap<String, BackgroundProcessInfo>,
 ) {
-    if let Ok(mut captures) = captures.lock() {
-        captures.retain(|id, _| records.contains_key(id));
-    }
+    captures
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|id, _| records.contains_key(id));
 }
 
 /// Return the per-session completion sender, creating the channel on demand.
@@ -1854,8 +1907,9 @@ impl HeadTailOutput {
         let head_remaining = self.head_capacity.saturating_sub(self.head.len());
         if head_remaining > 0 {
             let take = head_remaining.min(rest.len());
-            self.head.extend_from_slice(&rest[..take]);
-            rest = &rest[take..];
+            self.head
+                .extend_from_slice(rest.get(..take).unwrap_or_default());
+            rest = rest.get(take..).unwrap_or_default();
         }
         if rest.is_empty() {
             return;
@@ -1871,9 +1925,10 @@ impl HeadTailOutput {
             }
             self.dropped = self.dropped.saturating_add(self.tail.len() as u64);
             self.tail.clear();
-            let start = rest.len() - self.tail_capacity;
+            let start = rest.len().saturating_sub(self.tail_capacity);
             self.dropped = self.dropped.saturating_add(start as u64);
-            self.tail.extend(rest[start..].iter().copied());
+            self.tail
+                .extend(rest.get(start..).unwrap_or_default().iter().copied());
         } else {
             self.tail.extend(rest.iter().copied());
             while self.tail.len() > self.tail_capacity {
@@ -1914,7 +1969,9 @@ impl HeadTailOutput {
             let start = usize::try_from(from)
                 .unwrap_or(usize::MAX)
                 .min(retained.len());
-            return String::from_utf8_lossy(&retained[start..]).into_owned();
+            let slice = retained.get(start..).unwrap_or_default();
+            let slice = trim_trailing_incomplete_utf8(trim_leading_continuations(slice));
+            return String::from_utf8_lossy(slice).into_owned();
         }
 
         let head_len = self.head.len() as u64;
@@ -1925,8 +1982,10 @@ impl HeadTailOutput {
             let start = usize::try_from(from)
                 .unwrap_or(usize::MAX)
                 .min(self.head.len());
-            let head = trim_trailing_incomplete_utf8(&self.head[start..]);
-            rendered.push_str(&String::from_utf8_lossy(trim_leading_continuations(head)));
+            let head = self.head.get(start..).unwrap_or_default();
+            rendered.push_str(&String::from_utf8_lossy(trim_leading_continuations(
+                trim_trailing_incomplete_utf8(head),
+            )));
         }
         if from < tail_start {
             rendered.push_str(&truncation_marker(self.dropped));
@@ -1935,10 +1994,29 @@ impl HeadTailOutput {
             let tail_from = from.saturating_sub(tail_start).min(tail_len);
             let start = usize::try_from(tail_from).unwrap_or(usize::MAX);
             let tail = self.tail.iter().copied().collect::<Vec<_>>();
-            let slice = trim_leading_continuations(&tail[start..]);
+            let slice = tail.get(start..).unwrap_or_default();
+            let slice = trim_trailing_incomplete_utf8(trim_leading_continuations(slice));
             rendered.push_str(&String::from_utf8_lossy(slice));
         }
         rendered
+    }
+
+    /// Highest logical offset whose bytes are complete enough to consume now.
+    ///
+    /// An incomplete trailing UTF-8 sequence is withheld by [`Self::render_since`]
+    /// until its remaining bytes arrive, so callers must not advance their read
+    /// cursor past it on a non-final poll.
+    fn unread_end(&self, finished: bool) -> u64 {
+        if finished {
+            return self.total;
+        }
+        let retained = self.retained_bytes();
+        let complete = trim_trailing_incomplete_utf8(&retained).len();
+        let held = retained.len().saturating_sub(complete);
+        let Ok(held) = u64::try_from(held) else {
+            return self.total;
+        };
+        self.total.saturating_sub(held)
     }
 }
 
@@ -1993,12 +2071,6 @@ impl JobCapture {
             return;
         }
         self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
-        if self.max_bytes == 0 {
-            self.output.push(chunk);
-            self.truncated = true;
-            self.clear_redactors();
-            return;
-        }
         let output = &mut self.output;
         let redactor = match stream {
             OutputStream::Stdout => &mut self.stdout_redactor,
@@ -2008,17 +2080,10 @@ impl JobCapture {
             output.push(emitted.as_bytes());
             true
         });
-        self.truncated = self.output.is_truncated();
+        self.truncated = self.max_bytes == 0 || self.output.is_truncated();
     }
 
     fn finish(&mut self) {
-        if self.max_bytes == 0 {
-            if !self.stdout_redactor.is_empty() || !self.stderr_redactor.is_empty() {
-                self.truncated = true;
-            }
-            self.clear_redactors();
-            return;
-        }
         let output = &mut self.output;
         self.stdout_redactor.finish(|emitted| {
             output.push(emitted.as_bytes());
@@ -2026,12 +2091,7 @@ impl JobCapture {
         self.stderr_redactor.finish(|emitted| {
             output.push(emitted.as_bytes());
         });
-        self.truncated = self.output.is_truncated();
-    }
-
-    fn clear_redactors(&mut self) {
-        self.stdout_redactor.clear();
-        self.stderr_redactor.clear();
+        self.truncated = self.max_bytes == 0 || self.output.is_truncated();
     }
 
     fn has_buffered_pending(&self) -> bool {
@@ -2057,7 +2117,8 @@ impl JobCapture {
     }
 
     fn has_incomplete_trailing_line(&self, finished: bool) -> bool {
-        !finished && self.has_buffered_pending()
+        !finished
+            && (self.has_buffered_pending() || self.output.unread_end(false) < self.output.total())
     }
 
     fn take_unread(&mut self, finished: bool) -> (String, usize, bool) {
@@ -2065,12 +2126,16 @@ impl JobCapture {
             self.finish();
         }
         let output = self.output.render_since(self.unread);
-        self.unread = self.output.total();
+        let unread_end = self.output.unread_end(finished);
+        self.unread = self.unread.max(unread_end);
         let consumed = output.len();
         (output, consumed, self.truncated)
     }
 
     fn redacted_text(&self, finished: bool) -> String {
+        if self.max_bytes == 0 {
+            return String::new();
+        }
         if !finished || !self.has_buffered_pending() {
             return self.output.render();
         }
@@ -2096,19 +2161,67 @@ where
         match reader.read(&mut buffer).await {
             Ok(0) => return Ok(()),
             Ok(read) => {
+                let bytes = buffer.get(..read).unwrap_or_default();
                 {
                     let mut sink = shared.lock().await;
-                    sink.push(stream, &buffer[..read]);
+                    sink.push(stream, bytes);
                 }
                 let mut capture = job
                     .lock()
                     .map_err(|_| std::io::Error::other("background capture lock was poisoned"))?;
-                capture.push_stream(stream, &buffer[..read]);
+                capture.push_stream(stream, bytes);
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Validate the working directory before any memory-scope probe or child spawn.
+///
+/// The shared resolver rejects parent traversal and symlinked components, and
+/// on macOS it permits only Apple's verified `/var` and `/tmp` root aliases.
+/// Windows additionally rejects every reparse-point component, including
+/// junctions that are not reported as ordinary symlinks.
+fn validate_background_cwd(cwd: &Path, cwd_fd: Option<&PinnedCwd>) -> HermesResult<()> {
+    let spawn_cwd = resolve_spawn_cwd(Some(cwd), cwd_fd)?;
+    #[cfg(windows)]
+    if let Some(spawn_cwd) = spawn_cwd.as_ref() {
+        reject_windows_reparse_components(spawn_cwd.path())?;
+    }
+    #[cfg(not(windows))]
+    let _ = spawn_cwd;
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(any(windows, test))]
+const fn windows_path_attributes_are_reparse(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(windows)]
+fn reject_windows_reparse_components(path: &Path) -> HermesResult<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    for ancestor in path.ancestors() {
+        let metadata = std::fs::symlink_metadata(ancestor).map_err(|_| {
+            HermesError::Security(
+                "working directory could not be inspected without following reparse points"
+                    .to_owned(),
+            )
+        })?;
+        if metadata.file_type().is_symlink()
+            || windows_path_attributes_are_reparse(metadata.file_attributes())
+        {
+            return Err(HermesError::Security(
+                "working directory must not contain symlinks or reparse points".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn spawn_background_child(
@@ -2156,6 +2269,7 @@ fn spawn_wrapped_background_child(
     wrapper_env: &[(String, String)],
 ) -> HermesResult<Child> {
     let spawn_cwd = resolve_spawn_cwd(Some(cwd), cwd_fd)?;
+    let has_wrapper = wrapper_argv.is_some();
     let argv = vec!["sh".to_owned(), "-c".to_owned(), command.to_owned()];
     // A decided memory scope prefixes the relay-wrapped argv: the worker's
     // command is still passed to `sh -c` untouched, behind the wrapper's
@@ -2187,8 +2301,10 @@ fn spawn_wrapped_background_child(
     // The systemd-run wrapper reaches the user manager through the bus
     // environment derived when the scope was built; the relay inside the
     // scope strips it again from the payload before the worker's command
-    // runs.
-    child_command.envs(wrapper_env.iter().cloned());
+    // runs. A direct, unwrapped spawn never receives these coordinates.
+    if has_wrapper {
+        child_command.envs(wrapper_env.iter().cloned());
+    }
     if let Some(directory) = spawn_cwd.as_ref() {
         child_command.current_dir(directory.path());
     }
@@ -2204,7 +2320,7 @@ fn spawn_wrapped_background_child(
 }
 
 fn cleanup_failed_spawn(child: &mut Child, pgid: Option<u32>) {
-    kill_optional_process_group(pgid);
+    kill_optional_process_group(live_child_process_group(child, pgid));
     let _ = child.start_kill();
 }
 
@@ -2214,7 +2330,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::{Arc, Mutex as StdMutex, PoisonError};
     use std::time::Duration;
 
     use tempfile::tempdir;
@@ -2222,15 +2338,21 @@ mod tests {
     use tokio::sync::{Mutex, Notify};
 
     use super::{
-        BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS, DeferredReap, KillControl,
-        LEGACY_SESSION_ID, MAX_CONCURRENT_RUNNING, MAX_CONCURRENT_RUNNING_PER_SESSION,
-        MAX_RETAINED_FINISHED, MAX_RETAINED_FINISHED_PER_SESSION, MAX_TIMEOUT_SECS,
-        completion_sender_for_session, evict_finished_records, reap_unreaped_child,
-        update_terminating_charge,
+        BackgroundProcessRegistry, DEFAULT_BG_TIMEOUT_SECS, DeferredReap, INVALID_SESSION_CHANNEL,
+        JobCapture, KillControl, LEGACY_SESSION_ID, MAX_CONCURRENT_RUNNING,
+        MAX_CONCURRENT_RUNNING_PER_SESSION, MAX_RETAINED_FINISHED,
+        MAX_RETAINED_FINISHED_PER_SESSION, MAX_TIMEOUT_SECS, completion_sender_for_session,
+        evict_finished_records, explicit_session_id, finish_capture, prune_captures,
+        reap_unreaped_child, redacted_command_preview, redacted_error_text, sync_control_removal,
+        update_terminating_charge, windows_path_attributes_are_reparse,
+        windows_wait_error_confirms_child_gone,
     };
     #[cfg(unix)]
-    use super::{deferred_wait_confirms_child_gone, wait_error_confirms_child_gone};
-    use crate::local::ChildCleanupGuard;
+    use super::{
+        close_stdin_after_write_timeout, deferred_wait_confirms_child_gone,
+        live_child_process_group, wait_error_confirms_child_gone,
+    };
+    use crate::local::{ChildCleanupGuard, OutputStream, RedactScopes};
     use crate::types::{BackgroundProcessInfo, ExecRequest, ProcessCompletionEvent, ProcessState};
 
     fn finished_info_for_session(
@@ -2252,6 +2374,16 @@ mod tests {
 
     fn finished_info(id: &str, started_at: OffsetDateTime) -> BackgroundProcessInfo {
         finished_info_for_session(id, "history-test", started_at)
+    }
+
+    fn test_kill_control(pgid: Option<u32>) -> Arc<KillControl> {
+        Arc::new(KillControl {
+            notify: Notify::new(),
+            kill_requested: AtomicBool::new(false),
+            pgid: StdMutex::new(pgid),
+            stdin: Mutex::new(None),
+            stdin_piped: false,
+        })
     }
 
     async fn wait_for_terminating_empty(registry: &BackgroundProcessRegistry) {
@@ -2906,7 +3038,7 @@ mod tests {
         let json = registry.list_json().unwrap();
         assert!(json.contains("\"session_id\":\"private-session\""));
         assert!(registry.get(&id).is_none());
-        assert!(!registry.kill(&id).unwrap());
+        assert!(!registry.kill(&id));
         assert_eq!(
             registry
                 .get_for_session(&id, "private-session")
@@ -3099,6 +3231,7 @@ mod tests {
             DeferredReap {
                 id: "unreaped-job".to_owned(),
                 pgid,
+                secrets: crate::local::RedactScopes::default(),
                 control: Arc::clone(&control),
                 controls: Arc::clone(&registry.controls),
                 terminating: Arc::clone(&registry.terminating),
@@ -3285,6 +3418,7 @@ mod tests {
             DeferredReap {
                 id: id.to_owned(),
                 pgid,
+                secrets: crate::local::RedactScopes::default(),
                 control: Arc::clone(&control),
                 controls: Arc::clone(&registry.controls),
                 terminating: Arc::clone(&registry.terminating),
@@ -3547,6 +3681,489 @@ mod tests {
         assert!(
             message.contains("[REDACTED]"),
             "missing redaction marker in {message}"
+        );
+    }
+
+    #[test]
+    fn zero_budget_capture_counts_only_redacted_dropped_bytes() {
+        use hermes_core::SecretScope;
+
+        let secret = "P4v-zero-budget-secret-6021";
+        let mut scope = SecretScope::in_memory();
+        scope.set("BG_ZERO_SECRET", secret).unwrap();
+        let scopes = RedactScopes::new(Some(Arc::new(scope)), None);
+        let mut capture = JobCapture::new(scopes, 0);
+
+        let first = format!("prefix {secret}\n");
+        let first_redacted = "prefix [REDACTED]\n";
+        capture.push_stream(OutputStream::Stdout, first.as_bytes());
+        assert!(capture.truncated);
+        assert_eq!(capture.redacted_text(false), "");
+        assert_eq!(capture.captured_bytes(), 0);
+        assert_eq!(capture.output.retained_bytes(), [] as [u8; 0]);
+        assert_eq!(capture.output.total(), first_redacted.len() as u64);
+        assert_eq!(capture.output.dropped, first_redacted.len() as u64);
+
+        let second = format!("suffix {secret}");
+        let second_redacted = "suffix [REDACTED]";
+        capture.push_stream(OutputStream::Stderr, second.as_bytes());
+        capture.finish();
+        assert_eq!(
+            capture.output.total(),
+            (first_redacted.len() + second_redacted.len()) as u64
+        );
+        assert_eq!(capture.output.dropped, capture.output.total());
+        assert_eq!(
+            capture.total_bytes,
+            (first.len() + second.len()) as u64,
+            "raw input accounting must remain separate from redacted drops"
+        );
+        assert_eq!(capture.redacted_text(true), "");
+    }
+
+    #[test]
+    fn take_unread_withholds_split_utf8_until_its_final_bytes_arrive() {
+        use super::HeadTailOutput;
+
+        let rocket = "🚀";
+        let bytes = rocket.as_bytes();
+        let mut capture = JobCapture::new(RedactScopes::default(), 4096);
+        capture
+            .output
+            .push(bytes.get(..2).expect("rocket has at least two bytes"));
+        let (first, _, _) = capture.take_unread(false);
+        assert_eq!(first, "");
+        assert_eq!(capture.unread, 0);
+
+        capture
+            .output
+            .push(bytes.get(2..).expect("rocket has continuation bytes"));
+        let (second, _, _) = capture.take_unread(false);
+        assert_eq!(second, rocket);
+        assert!(!second.contains('\u{fffd}'));
+
+        let mut truncated = HeadTailOutput::new(8);
+        truncated.push(b"abcd01234");
+        truncated.push(bytes.get(..3).expect("three-byte rocket prefix"));
+        let mut capture = JobCapture::new(RedactScopes::default(), 8);
+        capture.output = truncated;
+        let (head, _, _) = capture.take_unread(false);
+        assert!(head.starts_with("abcd"));
+        assert!(!head.contains('\u{fffd}'));
+        assert!(capture.unread < capture.output.total());
+
+        capture
+            .output
+            .push(bytes.get(3..).expect("rocket final byte"));
+        let (tail, _, _) = capture.take_unread(false);
+        assert!(tail.contains(rocket), "tail was {tail:?}");
+        assert!(!tail.contains('\u{fffd}'));
+        assert_eq!(capture.output.render_since(u64::MAX), "");
+
+        let mut complete = HeadTailOutput::new(16);
+        complete.push(b"abc");
+        assert_eq!(complete.render_since(u64::MAX), "");
+    }
+
+    #[test]
+    fn poisoned_kill_control_lock_still_clears_and_stops_signalling() {
+        let control = test_kill_control(Some(1));
+        let poisoned = Arc::clone(&control);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.pgid.lock().unwrap();
+            panic!("poison the process-group lock");
+        }));
+        assert!(control.pgid.is_poisoned());
+
+        control.signal_group();
+        control.mark_reaped();
+        assert!(
+            control
+                .pgid
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+        control.signal_group();
+    }
+
+    #[test]
+    fn poisoned_control_and_capture_maps_are_still_pruned() {
+        let control = test_kill_control(Some(1));
+        let controls = StdMutex::new(BTreeMap::from([(
+            "job-control".to_owned(),
+            Arc::clone(&control),
+        )]));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = controls.lock().unwrap();
+            panic!("poison the control map");
+        }));
+        assert!(controls.is_poisoned());
+        sync_control_removal(&controls, "job-control");
+        assert!(
+            controls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+
+        let captures = StdMutex::new(BTreeMap::from([(
+            "job-capture".to_owned(),
+            Arc::new(StdMutex::new(JobCapture::new(RedactScopes::default(), 16))),
+        )]));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = captures.lock().unwrap();
+            panic!("poison the capture map");
+        }));
+        assert!(captures.is_poisoned());
+        prune_captures(&captures, &BTreeMap::new());
+        assert!(
+            captures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn finish_capture_recovers_a_poisoned_capture_lock() {
+        use hermes_core::SecretScope;
+
+        let sentinel = "example-finish-fixture-value";
+        let expected = "value=[REDACTED]";
+        let mut scope = SecretScope::in_memory();
+        scope.set("BG_FINISH_SECRET", sentinel).unwrap();
+        let capture = StdMutex::new(JobCapture::new(
+            RedactScopes::new(Some(Arc::new(scope)), None),
+            64,
+        ));
+        {
+            let mut guard = capture.lock().unwrap();
+            guard.push_stream(OutputStream::Stdout, format!("value={sentinel}").as_bytes());
+        }
+        let poisoned = &capture;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison the job capture");
+        }));
+        assert!(capture.is_poisoned());
+
+        finish_capture(&capture);
+        let guard = capture.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(guard.output.total(), expected.len() as u64);
+        assert_eq!(guard.redacted_text(true), expected);
+    }
+
+    #[test]
+    fn kill_all_recovers_a_poisoned_control_map() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let control = test_kill_control(Some(0));
+        registry
+            .controls
+            .lock()
+            .unwrap()
+            .insert("poisoned-job".to_owned(), Arc::clone(&control));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.controls.lock().unwrap();
+            panic!("poison the registry control map");
+        }));
+        assert!(registry.controls.is_poisoned());
+
+        assert_eq!(registry.kill_all(), 1);
+        assert!(
+            control
+                .kill_requested
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(registry.kill_all(), 0);
+    }
+
+    #[tokio::test]
+    async fn close_recovers_poisoned_registry_locks() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "sleep 30".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "poisoned-close-session",
+            )
+            .unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.controls.lock().unwrap();
+            panic!("poison the registry control map");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.captures.lock().unwrap();
+            panic!("poison the registry capture map");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.sync_snapshot.write().unwrap();
+            panic!("poison the registry snapshot");
+        }));
+        assert!(registry.controls.is_poisoned());
+        assert!(registry.captures.is_poisoned());
+        assert!(registry.sync_snapshot.is_poisoned());
+
+        let closed = registry
+            .close("poisoned-close-session", &id)
+            .unwrap()
+            .expect("poisoned locks must not hide the owned job");
+        assert!(closed.was_running);
+        wait_for_terminating_empty(&registry).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_timeout_cleanup_closes_the_stdin_handle() {
+        use std::process::Stdio;
+
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let control = KillControl {
+            notify: Notify::new(),
+            kill_requested: AtomicBool::new(false),
+            pgid: StdMutex::new(None),
+            stdin: Mutex::new(Some(stdin)),
+            stdin_piped: true,
+        };
+
+        close_stdin_after_write_timeout(&control).await;
+        assert!(control.stdin.lock().await.is_none());
+        let _ = child.kill().await;
+    }
+
+    #[test]
+    fn explicit_session_ids_reject_padding_and_reserved_channels() {
+        let padded_reserved = format!(" {INVALID_SESSION_CHANNEL}");
+        for rejected in [
+            " session",
+            "session ",
+            "\tsession\n",
+            INVALID_SESSION_CHANNEL,
+            padded_reserved.as_str(),
+            LEGACY_SESSION_ID,
+        ] {
+            assert!(
+                explicit_session_id(rejected).is_none(),
+                "accepted {rejected:?}"
+            );
+        }
+        assert_eq!(explicit_session_id("session"), Some("session"));
+
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let error = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf should-not-run".to_owned(),
+                    ..ExecRequest::default()
+                },
+                " session",
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("padded with whitespace"),
+            "{error}"
+        );
+        assert_eq!(registry.list_for_session(" session").len(), 0);
+        assert_eq!(registry.list_for_session("session").len(), 0);
+    }
+
+    #[test]
+    fn command_and_wait_error_log_text_is_redacted() {
+        use hermes_core::SecretScope;
+
+        let secret = "L6g-log-secret-77310";
+        let mut scope = SecretScope::in_memory();
+        scope.set("BG_LOG_SECRET", secret).unwrap();
+        let scopes = RedactScopes::new(Some(Arc::new(scope)), None);
+
+        let preview = redacted_command_preview(
+            &scopes,
+            &format!("curl -H 'Authorization: Bearer {secret}'"),
+            256,
+        );
+        assert!(
+            !preview.contains(secret),
+            "leaked command secret: {preview}"
+        );
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+
+        let error = std::io::Error::other(format!("wait failed with {secret}"));
+        let logged = redacted_error_text(&scopes, &error);
+        assert!(!logged.contains(secret), "leaked error secret: {logged}");
+        assert!(logged.contains("[REDACTED]"), "{logged}");
+    }
+
+    #[test]
+    fn windows_invalid_handle_and_reparse_attributes_are_recognized() {
+        assert!(windows_wait_error_confirms_child_gone(
+            &std::io::Error::from_raw_os_error(6)
+        ));
+        assert!(!windows_wait_error_confirms_child_gone(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(windows_path_attributes_are_reparse(0x0400));
+        assert!(windows_path_attributes_are_reparse(0x0400 | 0x0010));
+        assert!(!windows_path_attributes_are_reparse(0x0200));
+    }
+
+    #[test]
+    fn background_rejects_parent_traversal_cwd_before_spawning() {
+        let directory = tempdir().unwrap();
+        let nested = directory.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let error = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf should-not-run".to_owned(),
+                    cwd: Some(nested.join("..")),
+                    ..ExecRequest::default()
+                },
+                "cwd-hardening",
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("parent-directory traversal"),
+            "{error}"
+        );
+        assert_eq!(registry.list_for_session("cwd-hardening").len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_rejects_symlinked_cwd_before_spawning() {
+        let directory = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let link = directory.path().join("linked-cwd");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let error = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf should-not-run".to_owned(),
+                    cwd: Some(link),
+                    ..ExecRequest::default()
+                },
+                "cwd-hardening",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("symlink components"), "{error}");
+        assert_eq!(registry.list_for_session("cwd-hardening").len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_spawn_never_receives_wrapper_only_environment() {
+        let directory = tempdir().unwrap();
+        let wrapper_env = [("WRAPPER_BUS_ONLY".to_owned(), "must-not-leak".to_owned())];
+        let child = super::spawn_wrapped_background_child(
+            "if [ -n \"${WRAPPER_BUS_ONLY:-}\" ]; then printf leaked; else printf clean; fi",
+            directory.path(),
+            None,
+            &BTreeMap::new(),
+            false,
+            None,
+            &wrapper_env,
+        )
+        .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "clean");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_child_process_group_rejects_a_mismatched_pgid() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        assert_eq!(live_child_process_group(&child, Some(pid)), Some(pid));
+        assert_eq!(
+            live_child_process_group(&child, Some(pid.wrapping_add(1))),
+            None
+        );
+        let _ = child.kill().await;
+    }
+
+    #[tokio::test]
+    async fn log_offset_past_the_end_is_clamped_without_panicking() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf 'abc'".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "log-offset-session",
+            )
+            .unwrap();
+        let waited = registry
+            .wait("log-offset-session", &id, 5_000)
+            .await
+            .unwrap();
+        assert!(!waited.timed_out);
+
+        let page = registry
+            .log("log-offset-session", &id, usize::MAX, 1)
+            .unwrap();
+        assert_eq!(page.offset, 3);
+        assert_eq!(page.output, "");
+        assert_eq!(page.next_offset, None);
+    }
+
+    #[test]
+    fn terminating_charges_preserve_per_session_fair_share() {
+        let mut terminating = BTreeMap::new();
+        for index in 0..MAX_CONCURRENT_RUNNING_PER_SESSION {
+            terminating.insert(
+                format!("noisy-{index}"),
+                "noisy-terminating-session".to_owned(),
+            );
+        }
+        assert!(
+            super::enforce_running_cap(&BTreeMap::new(), &terminating, "quiet-terminating-session")
+                .is_ok(),
+            "one session's terminating jobs exhausted another session's share"
+        );
+        let error =
+            super::enforce_running_cap(&BTreeMap::new(), &terminating, "noisy-terminating-session")
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("session background process limit"),
+            "{error}"
+        );
+
+        for index in 0..MAX_CONCURRENT_RUNNING_PER_SESSION {
+            terminating.insert(
+                format!("quiet-{index}"),
+                "quiet-terminating-session".to_owned(),
+            );
+        }
+        assert!(
+            super::enforce_running_cap(&BTreeMap::new(), &terminating, "fresh-terminating-session")
+                .is_ok(),
+            "two bounded sessions must not prevent a third from running"
         );
     }
 }

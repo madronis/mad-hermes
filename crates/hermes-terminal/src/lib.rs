@@ -501,13 +501,13 @@ mod tests {
         let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
         let mut receiver = registry.subscribe();
         let id = registry.spawn(request("sleep 30")).unwrap();
-        assert!(registry.kill(&id).unwrap());
+        assert!(registry.kill(&id));
         let event = next_completion(&mut receiver).await;
         assert_eq!(event.id, id);
         assert_eq!(event.state, ProcessState::Killed);
         assert_eq!(registry.get(&id).unwrap().state, ProcessState::Killed);
-        assert!(!registry.kill(&id).unwrap());
-        assert!(!registry.kill("missing-process").unwrap());
+        assert!(!registry.kill(&id));
+        assert!(!registry.kill("missing-process"));
     }
 
     #[tokio::test]
@@ -616,7 +616,7 @@ mod tests {
         let id = registry.spawn(req).unwrap();
         let pid = read_spawned_pid(&pid_path).await;
 
-        assert!(registry.kill(&id).unwrap());
+        assert!(registry.kill(&id));
         assert_process_terminated(pid).await;
     }
 

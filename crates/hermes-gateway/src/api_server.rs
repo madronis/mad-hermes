@@ -34,7 +34,7 @@
 //! `x-hermes-session-id` header is rejected with `400 invalid_session_id`
 //! instead of silently aiming the run at another session.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,6 +62,8 @@ use crate::server::{
 const RUNS_BODY_LIMIT_BYTES: usize = 256 * 1024;
 /// Maximum accepted length of a run's input text.
 const MAX_RUN_INPUT_BYTES: usize = 128 * 1024;
+/// Maximum output retained with one settled run.
+const MAX_STORED_OUTPUT_BYTES: usize = 64 * 1024;
 /// Maximum accepted length of a run or session identifier.
 const MAX_RUN_ID_BYTES: usize = 128;
 /// Maximum accepted length of an opaque run owner scope.
@@ -74,7 +76,7 @@ const MAX_PENDING_RUNS: usize = 64;
 const MAX_PENDING_RUNS_PER_SESSION: usize = 16;
 /// Longest a queued run waits for the session to become idle before it fails.
 const RUN_START_TIMEOUT: Duration = Duration::from_secs(600);
-/// Poll interval while a queued run waits for the session's running turn.
+/// Fallback delay while a queued run waits for a turn or queue notification.
 const RUN_IDLE_POLL: Duration = Duration::from_millis(25);
 
 /// Build the authenticated `/v1/runs` routes.
@@ -265,14 +267,15 @@ pub(crate) fn decide_if_busy(
 /// interrupt somebody else's turn.
 fn scopes_match(left: &str, right: &str) -> bool {
     let (left, right) = (left.as_bytes(), right.as_bytes());
-    if left.is_empty() || left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0_u8, |difference, (left, right)| {
-            difference | (left ^ right)
-        })
+    let length_difference = left.len() ^ right.len();
+    (0..MAX_OWNER_SCOPE_BYTES).fold(length_difference, |difference, index| {
+        let left_byte = left.get(index).copied().unwrap_or_default();
+        let right_byte = right.get(index).copied().unwrap_or_default();
+        difference | usize::from(left_byte ^ right_byte)
+    }) | usize::from(left.is_empty())
+        | usize::from(right.is_empty())
+        | usize::from(left.len() > MAX_OWNER_SCOPE_BYTES)
+        | usize::from(right.len() > MAX_OWNER_SCOPE_BYTES)
         == 0
 }
 
@@ -385,6 +388,10 @@ struct RunRegistryInner {
     order: VecDeque<String>,
     /// Session -> the run currently holding that session's turn.
     active: HashMap<String, ActiveRun>,
+    /// Deterministic per-session start order, with interrupts at the front.
+    queues: HashMap<String, VecDeque<String>>,
+    /// Runs whose steer or interrupt side effects are executing right now.
+    direct_dispatches: HashSet<String>,
     /// Per-run withdrawal flag observed by a queued run before it starts.
     cancels: HashMap<String, Arc<AtomicBool>>,
 }
@@ -393,6 +400,7 @@ struct RunRegistryInner {
 #[derive(Debug, Default)]
 pub(crate) struct RunRegistry {
     inner: Mutex<RunRegistryInner>,
+    turn_ready: tokio::sync::Notify,
 }
 
 impl RunRegistry {
@@ -404,6 +412,9 @@ impl RunRegistry {
     pub(crate) fn register(&self, record: RunRecord) -> Result<Arc<AtomicBool>, RunAdmissionError> {
         let cancel = Arc::new(AtomicBool::new(false));
         let run_id = record.run_id.clone();
+        let session_id = record.session_id.clone();
+        let pending = record.status.is_pending();
+        let interrupted = pending && record.delivery == Some(RunDelivery::Interrupted);
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -431,6 +442,14 @@ impl RunRegistry {
         inner.order.push_back(run_id.clone());
         inner.records.insert(run_id.clone(), record);
         inner.cancels.insert(run_id.clone(), Arc::clone(&cancel));
+        if pending {
+            let queue = inner.queues.entry(session_id).or_default();
+            if interrupted {
+                queue.push_front(run_id.clone());
+            } else {
+                queue.push_back(run_id.clone());
+            }
+        }
         while inner.order.len() > MAX_TRACKED_RUNS {
             // Pending records are never evicted, so trimming looks past them
             // for the oldest settled record instead of stopping at the front.
@@ -445,31 +464,50 @@ impl RunRegistry {
             let Some(evicted) = inner.order.remove(index) else {
                 break;
             };
-            inner.records.remove(&evicted);
-            inner.cancels.remove(&evicted);
+            if let Some(record) = inner.records.remove(&evicted) {
+                inner.cancels.remove(&evicted);
+                inner.direct_dispatches.remove(&evicted);
+                Self::remove_queued(&mut inner, &record.session_id, &evicted);
+            }
+        }
+        drop(inner);
+        if pending {
+            self.turn_ready.notify_waiters();
         }
         Ok(cancel)
     }
 
-    /// Record the decision the 202 reported.
+    /// Record the decision the 202 reported and prioritize a new interrupt.
     pub(crate) fn set_delivery(&self, run_id: &str, delivery: Option<RunDelivery>) {
         let mut inner = self.lock();
-        if let Some(record) = inner.records.get_mut(run_id) {
+        let session_id = inner.records.get_mut(run_id).and_then(|record| {
             record.delivery = delivery;
-        }
+            (record.status.is_pending() && delivery == Some(RunDelivery::Interrupted))
+                .then(|| record.session_id.clone())
+        });
+        let Some(session_id) = session_id else {
+            return;
+        };
+        Self::remove_queued(&mut inner, &session_id, run_id);
+        inner
+            .queues
+            .entry(session_id)
+            .or_default()
+            .push_front(run_id.to_owned());
+        drop(inner);
+        self.turn_ready.notify_waiters();
     }
 
     /// Mark the run as executing and bind it to its session's turn.
     ///
     /// The transition is a compare-and-set from `Queued`: a withdraw that
     /// reached the record first leaves it `Cancelled`, so this returns `false`
-    /// and the run must not execute. A settled run is equally refused. A run
-    /// already `Running` was claimed by [`Self::begin_direct_dispatch`]: its
-    /// side effects already began, so its turn may start and the binding
-    /// moves to `generation`.
+    /// and the run must not execute. A settled run is equally refused. An
+    /// already-running run may only rebind its recorded turn generation.
+    /// Every path checks the withdrawal flag, including generation rebinds.
     ///
     /// `generation` is the turn the run obtained, recorded with the binding
-    /// so [`Self::active_turn`] can refuse to splice a stale run's owner
+    /// so `active_turn` can refuse to splice a stale run's owner
     /// scope onto a newer turn.
     pub(crate) fn mark_running(&self, run_id: &str, generation: u64) -> bool {
         let mut inner = self.lock();
@@ -477,72 +515,76 @@ impl RunRegistry {
             return false;
         };
         let (session_id, status) = (record.session_id.clone(), record.status);
-        match status {
-            RunState::Running => {
-                inner.active.insert(
-                    session_id,
-                    ActiveRun {
-                        run_id: run_id.to_owned(),
-                        generation: Some(generation),
-                    },
-                );
-                true
+        let cancelled = inner
+            .cancels
+            .get(run_id)
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire));
+        if cancelled {
+            if status.is_pending()
+                && let Some(record) = inner.records.get_mut(run_id)
+            {
+                record.status = RunState::Cancelled;
             }
-            RunState::Queued => {
-                let cancelled = inner
-                    .cancels
-                    .get(run_id)
-                    .is_some_and(|cancel| cancel.load(Ordering::Acquire));
-                if let Some(record) = inner.records.get_mut(run_id) {
-                    record.status = if cancelled {
-                        RunState::Cancelled
-                    } else {
-                        RunState::Running
-                    };
-                }
-                if cancelled {
-                    return false;
-                }
-                inner.active.insert(
-                    session_id,
-                    ActiveRun {
-                        run_id: run_id.to_owned(),
-                        generation: Some(generation),
-                    },
-                );
-                true
-            }
-            _ => false,
+            inner.direct_dispatches.remove(run_id);
+            Self::clear_active(&mut inner, &session_id, run_id);
+            Self::remove_queued(&mut inner, &session_id, run_id);
+            drop(inner);
+            self.turn_ready.notify_waiters();
+            return false;
         }
+        if !matches!(status, RunState::Queued | RunState::Running) {
+            return false;
+        }
+        if let Some(record) = inner.records.get_mut(run_id) {
+            record.status = RunState::Running;
+        }
+        inner.direct_dispatches.remove(run_id);
+        inner.active.insert(
+            session_id.clone(),
+            ActiveRun {
+                run_id: run_id.to_owned(),
+                generation: Some(generation),
+            },
+        );
+        Self::remove_queued(&mut inner, &session_id, run_id);
+        drop(inner);
+        self.turn_ready.notify_waiters();
+        true
     }
 
     /// Claim a run for the direct dispatch of its busy-policy side effects.
     ///
-    /// The compare-and-set from `Queued` to `Running` happens before a steer
-    /// or interrupt side effect begins, so a withdrawal that lost the race can
-    /// no longer cancel the run — or report it withdrawn — once those effects
-    /// start. Returns `false` when the run was already withdrawn, settled, or
-    /// is unknown, and the caller must not perform the side effects.
+    /// The separate claim prevents withdrawal only while a steer or interrupt
+    /// side effect executes. The record stays `Queued` until it actually
+    /// acquires a turn, so a fallback or interrupted run remains cancellable.
     pub(crate) fn begin_direct_dispatch(&self, run_id: &str) -> bool {
         let mut inner = self.lock();
         let Some(record) = inner.records.get(run_id) else {
             return false;
         };
-        if record.status != RunState::Queued {
+        if record.status != RunState::Queued || inner.direct_dispatches.contains(run_id) {
             return false;
         }
+        let session_id = record.session_id.clone();
         let cancelled = inner
             .cancels
             .get(run_id)
             .is_some_and(|cancel| cancel.load(Ordering::Acquire));
-        if let Some(record) = inner.records.get_mut(run_id) {
-            record.status = if cancelled {
-                RunState::Cancelled
-            } else {
-                RunState::Running
-            };
+        if cancelled {
+            if let Some(record) = inner.records.get_mut(run_id) {
+                record.status = RunState::Cancelled;
+            }
+            Self::remove_queued(&mut inner, &session_id, run_id);
+            drop(inner);
+            self.turn_ready.notify_waiters();
+            return false;
         }
-        !cancelled
+        inner.direct_dispatches.insert(run_id.to_owned())
+    }
+
+    /// Release a direct-dispatch claim before its run joins the start queue.
+    fn end_direct_dispatch(&self, run_id: &str) {
+        self.lock().direct_dispatches.remove(run_id);
     }
 
     /// Close a run with its final state.
@@ -556,6 +598,7 @@ impl RunRegistry {
         output: Option<String>,
         error: Option<String>,
     ) {
+        let output = output.map(cap_stored_output);
         let mut inner = self.lock();
         let Some(session_id) = inner
             .records
@@ -571,22 +614,18 @@ impl RunRegistry {
             record.output = output;
             record.error = error;
         }
-        if inner
-            .active
-            .get(&session_id)
-            .is_some_and(|active| active.run_id == run_id)
-        {
-            inner.active.remove(&session_id);
-        }
+        inner.direct_dispatches.remove(run_id);
+        Self::clear_active(&mut inner, &session_id, run_id);
+        Self::remove_queued(&mut inner, &session_id, run_id);
+        drop(inner);
+        self.turn_ready.notify_waiters();
     }
 
     /// Withdraw a still-queued run, returning its cancelled projection.
     ///
-    /// Returns `Ok(None)` when the run is running, already settled, or unknown,
-    /// so a withdraw can never stop work that has already started. A record
-    /// bound to a non-empty owner scope is withdrawn only by a caller carrying
-    /// the same scope; anything else is refused with
-    /// [`WithdrawRefusal::OwnerMismatch`] and nothing changes.
+    /// Returns `Ok(None)` while direct-dispatch side effects are executing,
+    /// when the run is running, already settled, or unknown. Scopeless runs
+    /// accept only a scopeless caller; scoped runs require an exact match.
     pub(crate) fn withdraw(
         &self,
         run_id: &str,
@@ -596,17 +635,16 @@ impl RunRegistry {
         let Some(record) = inner.records.get(run_id) else {
             return Ok(None);
         };
-        if let Some(scope) = record
-            .owner_scope
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            && !scopes_match(scope, caller_scope)
+        let owner_scope = record.owner_scope.as_deref().unwrap_or_default();
+        if (owner_scope.is_empty() && !caller_scope.is_empty())
+            || (!owner_scope.is_empty() && !scopes_match(owner_scope, caller_scope))
         {
             return Err(WithdrawRefusal::OwnerMismatch);
         }
-        if record.status != RunState::Queued {
+        if record.status != RunState::Queued || inner.direct_dispatches.contains(run_id) {
             return Ok(None);
         }
+        let session_id = record.session_id.clone();
         if let Some(cancel) = inner.cancels.get(run_id) {
             cancel.store(true, Ordering::Release);
         }
@@ -614,7 +652,11 @@ impl RunRegistry {
             return Ok(None);
         };
         record.status = RunState::Cancelled;
-        Ok(Some(record.clone()))
+        let withdrawn = record.clone();
+        Self::remove_queued(&mut inner, &session_id, run_id);
+        drop(inner);
+        self.turn_ready.notify_waiters();
+        Ok(Some(withdrawn))
     }
 
     /// Return the run currently holding `session_id`, if the run surface
@@ -625,28 +667,47 @@ impl RunRegistry {
     /// finishing while the turn controls already moved on — matches no
     /// generation and returns `None`, so its owner scope can never splice
     /// onto a turn it is not running.
+    #[cfg(test)]
     pub(crate) fn active_turn(&self, session_id: &SessionId, generation: u64) -> Option<BusyTurn> {
         let inner = self.lock();
-        let active = inner.active.get(session_id.as_str())?;
-        if active.generation != Some(generation) {
-            return None;
-        }
-        let record = inner.records.get(&active.run_id)?;
-        Some(BusyTurn {
-            generation,
-            run_id: record.run_id.clone(),
-            owner_scope: record.owner_scope.clone().unwrap_or_default(),
-            api_owned: true,
-        })
+        active_turn_from_inner(&inner, session_id, generation)
     }
 
     /// Return whether another admitted run for this session is pending.
     pub(crate) fn has_pending_run(&self, session_id: &SessionId) -> bool {
         let inner = self.lock();
-        inner
-            .records
-            .values()
-            .any(|record| record.session_id == session_id.as_str() && record.status.is_pending())
+        has_pending_run_from_inner(&inner, session_id, None)
+    }
+
+    /// Whether this run is at the front of its session's deterministic queue.
+    fn is_next_queued(&self, session_id: &SessionId, run_id: &str) -> bool {
+        self.has_pending_run(session_id)
+            && self
+                .lock()
+                .queues
+                .get(session_id.as_str())
+                .and_then(VecDeque::front)
+                .is_some_and(|queued| queued == run_id)
+    }
+
+    fn clear_active(inner: &mut RunRegistryInner, session_id: &str, run_id: &str) {
+        if inner
+            .active
+            .get(session_id)
+            .is_some_and(|active| active.run_id == run_id)
+        {
+            inner.active.remove(session_id);
+        }
+    }
+
+    fn remove_queued(inner: &mut RunRegistryInner, session_id: &str, run_id: &str) {
+        let remove_queue = inner.queues.get_mut(session_id).is_some_and(|queue| {
+            queue.retain(|queued| queued != run_id);
+            queue.is_empty()
+        });
+        if remove_queue {
+            inner.queues.remove(session_id);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RunRegistryInner> {
@@ -657,8 +718,50 @@ impl RunRegistry {
     }
 }
 
+fn active_turn_from_inner(
+    inner: &RunRegistryInner,
+    session_id: &SessionId,
+    generation: u64,
+) -> Option<BusyTurn> {
+    let active = inner.active.get(session_id.as_str())?;
+    if active.generation != Some(generation) {
+        return None;
+    }
+    let record = inner.records.get(&active.run_id)?;
+    Some(BusyTurn {
+        generation,
+        run_id: record.run_id.clone(),
+        owner_scope: record.owner_scope.clone().unwrap_or_default(),
+        api_owned: true,
+    })
+}
+
+fn has_pending_run_from_inner(
+    inner: &RunRegistryInner,
+    session_id: &SessionId,
+    except: Option<&str>,
+) -> bool {
+    inner.records.values().any(|record| {
+        record.session_id == session_id.as_str()
+            && record.status.is_pending()
+            && except != Some(record.run_id.as_str())
+    })
+}
+
+fn cap_stored_output(mut output: String) -> String {
+    if output.len() > MAX_STORED_OUTPUT_BYTES {
+        let mut boundary = MAX_STORED_OUTPUT_BYTES;
+        while !output.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        output.truncate(boundary);
+    }
+    output
+}
+
 /// One run submission body.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RunRequest {
     /// Prompt text, or an object with a `text` string.
     #[serde(default)]
@@ -704,6 +807,15 @@ impl RunRequest {
         Ok(text)
     }
 
+    /// Whether a live steer would carry every part of the submitted input.
+    fn lossless(&self) -> bool {
+        self.input.as_ref().is_none_or(|input| {
+            input
+                .as_object()
+                .is_none_or(|object| object.len() == 1 && object.contains_key("text"))
+        })
+    }
+
     /// Extract and validate the optional owner scope.
     fn owner_scope(&self) -> Result<Option<String>, String> {
         match self.run_owner_scope.as_deref() {
@@ -728,6 +840,37 @@ fn validated_owner_scope(scope: &str) -> Result<Option<String>, String> {
         return Err("'run_owner_scope' must not contain control characters".to_owned());
     }
     Ok(Some(scope.to_owned()))
+}
+
+/// Settles an admitted run if its HTTP future is dropped before delivery.
+struct AdmittedRunGuard {
+    state: Arc<RuntimeState>,
+    run_id: String,
+    armed: bool,
+}
+
+impl AdmittedRunGuard {
+    fn new(state: &Arc<RuntimeState>, run_id: &str) -> Self {
+        Self {
+            state: Arc::clone(state),
+            run_id: run_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AdmittedRunGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state
+                .runs
+                .finish(&self.run_id, RunState::Cancelled, None, None);
+        }
+    }
 }
 
 async fn create_run(
@@ -775,18 +918,16 @@ async fn create_run(
     // over-cap request is answered with `429 too_many_runs` before it touches
     // session creation or blocking storage.
     let run_id = format!("run-{}", Uuid::new_v4().simple());
-    let running = observe_busy_turn(&state, &session_id);
     let attempt = RunAttempt {
         text: text.clone(),
         owner_scope: owner_scope.clone().unwrap_or_default(),
-        lossless: true,
+        lossless: request.lossless(),
     };
-    let outcome = policy.map(|policy| decide_if_busy(policy, running.as_ref(), &attempt));
     let record = RunRecord {
         run_id: run_id.clone(),
         session_id: session_id.to_string(),
         status: RunState::Queued,
-        delivery: outcome.as_ref().map(|outcome| outcome.delivery),
+        delivery: None,
         output: None,
         error: None,
         owner_scope,
@@ -801,6 +942,7 @@ async fn create_run(
             );
         }
     };
+    let mut admission_guard = AdmittedRunGuard::new(&state, &run_id);
     let model = state.agent.current_model();
     if let Err(error) = ensure_session_for_agent(&state, &session_id, "openai", &model).await {
         // The reserved pending slot frees at once: the run never started.
@@ -808,11 +950,19 @@ async fn create_run(
         state
             .runs
             .finish(&run_id, RunState::Failed, None, Some(message));
+        admission_guard.disarm();
         return hermes_error(&error, state.secrets());
     }
+    // Session creation can yield for an arbitrary backend. Observe busy turns
+    // and other pending runs only after it succeeds, excluding this reservation.
+    let running = observe_busy_turn(&state, &session_id, &run_id);
+    let outcome = policy.map(|policy| decide_if_busy(policy, running.as_ref(), &attempt));
+    state
+        .runs
+        .set_delivery(&run_id, outcome.as_ref().map(|outcome| outcome.delivery));
     let approval_context = http_turn_approval_context(&state, &headers, false);
 
-    match deliver_admitted_run(
+    let delivered = deliver_admitted_run(
         &state,
         &run_id,
         &session_id,
@@ -821,7 +971,9 @@ async fn create_run(
         cancel,
         outcome,
         running.is_some(),
-    ) {
+    );
+    admission_guard.disarm();
+    match delivered {
         Ok(status) => accepted_run(&run_id, &session_id, status, policy.is_some()),
         Err(response) => response,
     }
@@ -852,27 +1004,34 @@ fn parse_run_body(request: &RunRequest) -> Result<(String, Option<String>), Resp
     Ok((text, owner_scope))
 }
 
-/// Observe what a new run contends with for its session.
+/// Observe what an admitted run contends with after session creation.
 ///
-/// A running turn the run surface did not start is still busy: it may not be
-/// steered or interrupted, so every policy leaves the run queued. A run
-/// already waiting in this session's queue is busy in the same way.
-fn observe_busy_turn(state: &RuntimeState, session_id: &SessionId) -> Option<BusyTurn> {
+/// The registry lock makes the active-turn projection and pending-run check
+/// one coherent registry snapshot. The admitted run excludes itself from the
+/// pending check, while every older reservation still makes the session busy.
+fn observe_busy_turn(
+    state: &RuntimeState,
+    session_id: &SessionId,
+    admitted_run_id: &str,
+) -> Option<BusyTurn> {
+    let inner = state.runs.lock();
     match state.controls.running_generation(session_id) {
-        Some(generation) => Some(state.runs.active_turn(session_id, generation).unwrap_or(
-            BusyTurn {
+        Some(generation) => Some(
+            active_turn_from_inner(&inner, session_id, generation).unwrap_or(BusyTurn {
                 generation,
                 run_id: String::new(),
                 owner_scope: String::new(),
                 api_owned: false,
-            },
-        )),
-        None if state.runs.has_pending_run(session_id) => Some(BusyTurn {
-            generation: 0,
-            run_id: String::new(),
-            owner_scope: String::new(),
-            api_owned: false,
-        }),
+            }),
+        ),
+        None if has_pending_run_from_inner(&inner, session_id, Some(admitted_run_id)) => {
+            Some(BusyTurn {
+                generation: 0,
+                run_id: String::new(),
+                owner_scope: String::new(),
+                api_owned: false,
+            })
+        }
         None => None,
     }
 }
@@ -1009,12 +1168,55 @@ fn spawn_run(
     approval_context: TurnApprovalContext,
     cancel: Arc<AtomicBool>,
 ) {
+    state.runs.end_direct_dispatch(run_id);
     let state = Arc::clone(state);
     let run_id = run_id.to_owned();
     let session_id = session_id.clone();
     tokio::spawn(async move {
         execute_run(state, run_id, session_id, prompt, approval_context, cancel).await;
     });
+}
+
+/// Settles an executing run if its task is cancelled or unwinds unexpectedly.
+struct ExecuteRunGuard {
+    state: Arc<RuntimeState>,
+    run_id: String,
+    armed: bool,
+}
+
+impl ExecuteRunGuard {
+    fn new(state: &Arc<RuntimeState>, run_id: &str) -> Self {
+        Self {
+            state: Arc::clone(state),
+            run_id: run_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn finish(&mut self, status: RunState, output: Option<String>, error: Option<String>) {
+        self.state.runs.finish(&self.run_id, status, output, error);
+        self.armed = false;
+    }
+}
+
+impl Drop for ExecuteRunGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.runs.finish(
+                &self.run_id,
+                RunState::Failed,
+                None,
+                Some("run execution ended unexpectedly".to_owned()),
+            );
+        }
+    }
+}
+
+async fn wait_for_run_turn(state: &RuntimeState) {
+    tokio::select! {
+        () = state.runs.turn_ready.notified() => {}
+        () = tokio::time::sleep(RUN_IDLE_POLL) => {}
+    }
 }
 
 async fn execute_run(
@@ -1025,15 +1227,15 @@ async fn execute_run(
     approval_context: TurnApprovalContext,
     cancel: Arc<AtomicBool>,
 ) {
+    let mut execution_guard = ExecuteRunGuard::new(&state, &run_id);
     let deadline = tokio::time::Instant::now() + RUN_START_TIMEOUT;
     loop {
         if cancel.load(Ordering::Acquire) {
-            state.runs.finish(&run_id, RunState::Cancelled, None, None);
+            execution_guard.finish(RunState::Cancelled, None, None);
             return;
         }
         if shutdown_requested(state.shutdown.as_ref()) {
-            state.runs.finish(
-                &run_id,
+            execution_guard.finish(
                 RunState::Cancelled,
                 None,
                 Some("gateway is shutting down".to_owned()),
@@ -1041,22 +1243,30 @@ async fn execute_run(
             return;
         }
         if tokio::time::Instant::now() >= deadline {
-            state.runs.finish(
-                &run_id,
+            execution_guard.finish(
                 RunState::Failed,
                 None,
                 Some("run did not start before its deadline".to_owned()),
             );
             return;
         }
-        if state.controls.has_active_turn(&session_id) {
-            tokio::time::sleep(RUN_IDLE_POLL).await;
+        if state.controls.has_active_turn(&session_id)
+            || !state.runs.is_next_queued(&session_id, &run_id)
+        {
+            wait_for_run_turn(&state).await;
             continue;
         }
         let Ok(permit) = Arc::clone(&state.turn_permits).try_acquire_owned() else {
-            tokio::time::sleep(RUN_IDLE_POLL).await;
+            wait_for_run_turn(&state).await;
             continue;
         };
+        // Recheck priority while holding a permit: an interrupt admitted during
+        // the permit wait must run before older queued work.
+        if !state.runs.is_next_queued(&session_id, &run_id) {
+            drop(permit);
+            wait_for_run_turn(&state).await;
+            continue;
+        }
         // The session check and the reservation happen without yielding while
         // this permit is held. Another surface can still win the race across
         // threads, but it can no longer make this run fail: contention simply
@@ -1065,20 +1275,18 @@ async fn execute_run(
             Ok(Some(prebooked)) => prebooked,
             Ok(None) => {
                 drop(permit);
-                tokio::time::sleep(RUN_IDLE_POLL).await;
+                wait_for_run_turn(&state).await;
                 continue;
             }
             Err(HermesError::Cancelled(_)) => {
                 drop(permit);
-                state.runs.finish(&run_id, RunState::Cancelled, None, None);
+                execution_guard.finish(RunState::Cancelled, None, None);
                 return;
             }
             Err(error) => {
                 drop(permit);
                 let error = sanitize_hermes_error_message(&error);
-                state
-                    .runs
-                    .finish(&run_id, RunState::Failed, None, Some(error));
+                execution_guard.finish(RunState::Failed, None, Some(error));
                 return;
             }
         };
@@ -1091,7 +1299,7 @@ async fn execute_run(
         if !state.runs.mark_running(&run_id, turn_generation) {
             drop(prebooked);
             drop(permit);
-            state.runs.finish(&run_id, RunState::Cancelled, None, None);
+            execution_guard.finish(RunState::Cancelled, None, None);
             return;
         }
         let result = run_controlled_turn_prebooked_with_broker_and_context(
@@ -1108,18 +1316,14 @@ async fn execute_run(
         drop(permit);
         match result {
             Ok(output) => {
-                state
-                    .runs
-                    .finish(&run_id, RunState::Completed, Some(output.content), None);
+                execution_guard.finish(RunState::Completed, Some(output.content), None);
             }
             Err(HermesError::Cancelled(_)) => {
-                state.runs.finish(&run_id, RunState::Cancelled, None, None);
+                execution_guard.finish(RunState::Cancelled, None, None);
             }
             Err(error) => {
                 let error = sanitize_hermes_error_message(&error);
-                state
-                    .runs
-                    .finish(&run_id, RunState::Failed, None, Some(error));
+                execution_guard.finish(RunState::Failed, None, Some(error));
             }
         }
         return;
@@ -1142,6 +1346,11 @@ async fn cancel_run(
     }
     if !request_origin_allowed(&headers, &state) {
         return error_response(StatusCode::FORBIDDEN, "Forbidden origin");
+    }
+    if let Some(site) = headers.get("sec-fetch-site")
+        && !matches!(site.to_str(), Ok("same-origin" | "same-site" | "none"))
+    {
+        return error_response(StatusCode::FORBIDDEN, "Forbidden Sec-Fetch-Site");
     }
     if !valid_run_id(&run_id) {
         return coded_error(
@@ -1194,6 +1403,13 @@ async fn cancel_run(
 /// invalid_owner_scope` instead of silently dropping the scope it tried to
 /// present.
 fn header_owner_scope(headers: &HeaderMap) -> Result<Option<String>, Response> {
+    if headers.get_all("x-hermes-run-owner-scope").iter().count() > 1 {
+        return Err(coded_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_owner_scope",
+            "x-hermes-run-owner-scope must appear at most once",
+        ));
+    }
     let Some(raw) = headers.get("x-hermes-run-owner-scope") else {
         return Ok(None);
     };
@@ -1215,6 +1431,13 @@ fn header_owner_scope(headers: &HeaderMap) -> Result<Option<String>, Response> {
 }
 
 fn run_session_id(headers: &HeaderMap, request: &RunRequest) -> Result<SessionId, Response> {
+    if headers.get_all("x-hermes-session-id").iter().count() > 1 {
+        return Err(coded_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_session_id",
+            "x-hermes-session-id must appear at most once",
+        ));
+    }
     if let Some(header) = headers.get("x-hermes-session-id") {
         // A present header must be valid: silently falling back to another
         // session would aim the run somewhere the caller did not verify.
@@ -1227,11 +1450,14 @@ fn run_session_id(headers: &HeaderMap, request: &RunRequest) -> Result<SessionId
             )),
         };
     }
-    let body = request
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let body = request.session_id.as_deref().map(str::trim);
+    if body.is_some_and(str::is_empty) {
+        return Err(coded_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_session_id",
+            "session_id must not be blank",
+        ));
+    }
     if let Some(value) = body
         && !valid_session_id(value)
     {
@@ -1333,6 +1559,85 @@ mod tests {
                 content: format!("run-reply:{prompt}"),
                 usage: TokenUsage::default(),
             })
+        }
+    }
+
+    struct GatedCreateAgent {
+        started: UnboundedSender<String>,
+        release: watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for GatedCreateAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            prompt: &str,
+            _events: Option<EventSender>,
+            cancel: watch::Receiver<bool>,
+        ) -> hermes_core::HermesResult<TurnOutput> {
+            if *cancel.borrow() {
+                return Err(HermesError::Cancelled("gated run cancelled".to_owned()));
+            }
+            Ok(TurnOutput {
+                content: format!("reply:{prompt}"),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        async fn create_session(
+            &self,
+            session_id: &SessionId,
+            _platform: &str,
+        ) -> hermes_core::HermesResult<()> {
+            let _ = self.started.send(session_id.to_string());
+            let mut release = self.release.clone();
+            loop {
+                if *release.borrow() {
+                    return Ok(());
+                }
+                if release.changed().await.is_err() {
+                    return Err(HermesError::Cancelled(
+                        "session creation gate closed".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    struct PanickingRunAgent;
+
+    #[async_trait]
+    impl GatewayAgent for PanickingRunAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> hermes_core::HermesResult<TurnOutput> {
+            panic!("intentional run agent panic");
+        }
+    }
+
+    fn gated_create_runtime(
+        started: UnboundedSender<String>,
+        release: watch::Receiver<bool>,
+    ) -> Arc<RuntimeState> {
+        build_runtime_for_test_with_options(
+            Arc::new(GatedCreateAgent { started, release }),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"gated-create-pairing").unwrap(),
+            )),
+            TestRouterOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn test_approval_context() -> TurnApprovalContext {
+        TurnApprovalContext {
+            principal: "test-principal".to_owned(),
+            turn_id: String::new(),
         }
     }
 
@@ -1722,9 +2027,8 @@ mod tests {
             Some(RunState::Cancelled)
         );
 
-        // Only a still-queued record becomes running on its first claim; a
-        // run already claimed by direct dispatch re-binds to the generation
-        // of the turn it finally obtained.
+        // Only a still-queued record becomes running on its first claim; an
+        // already-running record re-binds to the generation it finally obtained.
         registry
             .register(run_record("run-live", "session-live"))
             .unwrap();
@@ -1855,11 +2159,128 @@ mod tests {
                 .is_none()
         );
 
-        // Runs without a scope stay withdrawable by any caller.
+        // A scoped caller may not downgrade a scopeless record to its own scope.
         registry
             .register(run_record("run-open", "session-open"))
             .unwrap();
+        assert_eq!(
+            registry.withdraw("run-open", "scope-1"),
+            Err(WithdrawRefusal::OwnerMismatch)
+        );
         assert!(registry.withdraw("run-open", "").unwrap().is_some());
+
+        let mut empty_scope = run_record("run-empty-scope", "session-empty-scope");
+        empty_scope.owner_scope = Some(String::new());
+        registry.register(empty_scope).unwrap();
+        assert_eq!(
+            registry.withdraw("run-empty-scope", "scope-1"),
+            Err(WithdrawRefusal::OwnerMismatch)
+        );
+        assert!(registry.withdraw("run-empty-scope", "").unwrap().is_some());
+    }
+
+    #[test]
+    fn direct_dispatch_claim_does_not_make_a_queued_run_running() {
+        let registry = RunRegistry::default();
+        registry
+            .register(run_record("run-direct", "session-direct"))
+            .unwrap();
+
+        assert!(registry.begin_direct_dispatch("run-direct"));
+        assert_eq!(run_status(&registry, "run-direct"), Some(RunState::Queued));
+        assert!(!registry.begin_direct_dispatch("run-direct"));
+        assert!(registry.withdraw("run-direct", "").unwrap().is_none());
+
+        registry.end_direct_dispatch("run-direct");
+        let withdrawn = registry.withdraw("run-direct", "").unwrap().unwrap();
+        assert_eq!(withdrawn.status, RunState::Cancelled);
+        assert!(!registry.mark_running("run-direct", 1));
+    }
+
+    #[test]
+    fn mark_running_rechecks_cancellation_during_generation_rebind() {
+        let registry = RunRegistry::default();
+        let cancel = registry
+            .register(run_record("run-rebind", "session-rebind"))
+            .unwrap();
+        assert!(registry.mark_running("run-rebind", 1));
+        cancel.store(true, Ordering::Release);
+
+        assert!(!registry.mark_running("run-rebind", 2));
+        assert_eq!(
+            run_status(&registry, "run-rebind"),
+            Some(RunState::Cancelled)
+        );
+        assert!(
+            registry
+                .active_turn(&SessionId("session-rebind".to_owned()), 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stored_output_is_capped_on_a_utf8_boundary() {
+        let registry = RunRegistry::default();
+        registry
+            .register(run_record("run-output", "session-output"))
+            .unwrap();
+        let prefix = "x".repeat(MAX_STORED_OUTPUT_BYTES - 1);
+        registry.finish(
+            "run-output",
+            RunState::Completed,
+            Some(format!("{prefix}é")),
+            None,
+        );
+
+        let stored = registry
+            .lock()
+            .records
+            .get("run-output")
+            .and_then(|record| record.output.clone())
+            .unwrap();
+        assert!(stored.len() <= MAX_STORED_OUTPUT_BYTES);
+        assert!(stored.is_char_boundary(stored.len()));
+        assert_eq!(stored, prefix);
+    }
+
+    #[test]
+    fn steering_is_lossless_only_for_plain_text_input() {
+        for body in [
+            json!({"input": "plain text"}),
+            json!({"prompt": "plain text"}),
+            json!({"input": {"text": "plain text"}}),
+        ] {
+            let request: RunRequest = serde_json::from_value(body).unwrap();
+            assert!(request.lossless());
+        }
+        for (field, input) in [
+            (
+                "media",
+                json!({"text": "do not drop this", "media": {"kept": true}}),
+            ),
+            (
+                "history",
+                json!({"text": "do not drop this", "history": {"kept": true}}),
+            ),
+            (
+                "attachments",
+                json!({"text": "do not drop this", "attachments": {"kept": true}}),
+            ),
+            (
+                "unexpected",
+                json!({"text": "do not drop this", "unexpected": {"kept": true}}),
+            ),
+        ] {
+            let request: RunRequest = serde_json::from_value(json!({"input": input})).unwrap();
+            assert!(!request.lossless(), "{field} must disable live steering");
+        }
+        assert!(
+            serde_json::from_value::<RunRequest>(json!({
+                "input": "text",
+                "unexpected": {"must_not": "be ignored"}
+            }))
+            .is_err()
+        );
     }
 
     fn run_record(run_id: &str, session_id: &str) -> RunRecord {
@@ -2038,6 +2459,173 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn dropping_create_run_during_session_creation_releases_pending_slot() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_release_tx, release_rx) = watch::channel(false);
+        let runtime = gated_create_runtime(started_tx, release_rx);
+        let session = SessionId("runs-drop-admission".to_owned());
+        for index in 0..MAX_PENDING_RUNS_PER_SESSION - 1 {
+            runtime
+                .runs
+                .register(run_record(&format!("held-{index}"), session.as_str()))
+                .unwrap();
+        }
+
+        let request = tokio::spawn(create_run(
+            axum::extract::State(Arc::clone(&runtime)),
+            run_headers(),
+            Bytes::from(
+                json!({"input": "disconnect me", "session_id": session.as_str()}).to_string(),
+            ),
+        ));
+        assert_eq!(receive(&mut started_rx).await, session.as_str());
+        request.abort();
+        let error = request.await.unwrap_err();
+        assert!(error.is_cancelled());
+
+        {
+            let inner = runtime.runs.lock();
+            let admitted = inner
+                .records
+                .values()
+                .find(|record| record.run_id.starts_with("run-"))
+                .unwrap();
+            assert_eq!(admitted.status, RunState::Cancelled);
+            assert!(
+                !inner
+                    .queues
+                    .get(session.as_str())
+                    .is_some_and(|queue| queue.iter().any(|run_id| run_id == &admitted.run_id))
+            );
+        }
+        assert!(
+            runtime
+                .runs
+                .register(run_record("run-after-disconnect", session.as_str()))
+                .is_ok(),
+            "the disconnected request must release the session's last pending slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn panic_inside_execute_run_settles_failure_and_releases_slots() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(PanickingRunAgent),
+            Arc::new(Mutex::new(
+                PairingGate::new(b"panicking-run-pairing").unwrap(),
+            )),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let session = SessionId("runs-panic".to_owned());
+        let cancel = runtime
+            .runs
+            .register(run_record("run-panic", session.as_str()))
+            .unwrap();
+        let executing = tokio::spawn(execute_run(
+            Arc::clone(&runtime),
+            "run-panic".to_owned(),
+            session.clone(),
+            "panic".to_owned(),
+            test_approval_context(),
+            cancel,
+        ));
+
+        let error = executing.await.unwrap_err();
+        assert!(error.is_panic());
+        assert_eq!(
+            run_status(&runtime.runs, "run-panic"),
+            Some(RunState::Failed)
+        );
+        assert!(!runtime.runs.lock().active.contains_key(session.as_str()));
+        for index in 0..MAX_PENDING_RUNS_PER_SESSION {
+            assert!(
+                runtime
+                    .runs
+                    .register(run_record(&format!("run-room-{index}"), session.as_str()))
+                    .is_ok(),
+                "the failed task must not retain a pending slot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_run_rechecks_a_turn_that_starts_during_session_creation() {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = watch::channel(false);
+        let runtime = gated_create_runtime(started_tx, release_rx);
+        let session = SessionId("runs-recheck-after-create".to_owned());
+        let request = tokio::spawn(create_run(
+            axum::extract::State(Arc::clone(&runtime)),
+            run_headers(),
+            Bytes::from(
+                json!({"input": "wait for me", "session_id": session.as_str()}).to_string(),
+            ),
+        ));
+        assert_eq!(receive(&mut started_rx).await, session.as_str());
+
+        let (_cancel, active) = runtime.controls.begin(session.clone()).unwrap();
+        release_tx.send(true).unwrap();
+        let response = request.await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = axum::body::to_bytes(response.into_body(), RUNS_BODY_LIMIT_BYTES)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "queued");
+        drop(active);
+    }
+
+    #[tokio::test]
+    async fn input_with_extra_fields_falls_back_from_steer_to_queue() {
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let runtime = probe_runtime(prompt_tx, steer_tx, gate_rx, TestRouterOptions::default());
+        let session = SessionId("runs-lossy-steer".to_owned());
+        let (status, first) = post_run_direct(
+            &runtime,
+            json!({
+                "input": "head turn",
+                "session_id": session.as_str(),
+                "run_owner_scope": "scope-steer"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let first_run = first["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(receive(&mut prompt_rx).await, "head turn");
+
+        let (status, queued) = post_run_direct(
+            &runtime,
+            json!({
+                "input": {
+                    "text": "payload must survive",
+                    "media": [{"kind": "image", "id": "media-1"}]
+                },
+                "session_id": session.as_str(),
+                "if_busy": "steer",
+                "run_owner_scope": "scope-steer"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["delivery"], "queued");
+        assert!(steer_rx.try_recv().is_err());
+        let queued_run = queued["run_id"].as_str().unwrap().to_owned();
+
+        gate_tx.send(true).unwrap();
+        wait_for_run_state(&runtime.runs, &first_run, RunState::Completed).await;
+        assert_eq!(receive(&mut prompt_rx).await, "payload must survive");
+        let completed = wait_for_run_state(&runtime.runs, &queued_run, RunState::Completed).await;
+        assert_eq!(
+            completed.output.as_deref(),
+            Some("reply:payload must survive")
+        );
     }
 
     #[tokio::test]
@@ -2366,6 +2954,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_run_withdraws_interrupted_and_fallback_runs_while_queued() {
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (steer_tx, _steer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_gate_tx, gate_rx) = watch::channel(false);
+        let runtime = probe_runtime(prompt_tx, steer_tx, gate_rx, TestRouterOptions::default());
+        let session = SessionId("runs-cancel-after-dispatch".to_owned());
+        let (_head_cancel, active) = runtime.controls.begin(session.clone()).unwrap();
+        let generation = runtime.controls.running_generation(&session).unwrap();
+
+        for (run_id, expected_generation, expected_status) in [
+            ("run-cancel-interrupted", generation, "interrupted"),
+            (
+                "run-cancel-fallback",
+                generation.saturating_add(1),
+                "queued",
+            ),
+        ] {
+            let mut record = run_record(run_id, session.as_str());
+            record.delivery = Some(RunDelivery::Queued);
+            let cancel = runtime.runs.register(record).unwrap();
+            let delivery = deliver_admitted_run(
+                &runtime,
+                run_id,
+                &session,
+                "cancel after dispatch".to_owned(),
+                test_approval_context(),
+                cancel,
+                Some(BusyOutcome {
+                    delivery: RunDelivery::Interrupted,
+                    steer_text: None,
+                    head_generation: Some(expected_generation),
+                    head_run_id: Some("head-run".to_owned()),
+                }),
+                true,
+            )
+            .unwrap();
+            assert_eq!(delivery, expected_status);
+            assert_eq!(run_status(&runtime.runs, run_id), Some(RunState::Queued));
+            assert!(!runtime.runs.lock().direct_dispatches.contains(run_id));
+
+            let response = cancel_run(
+                axum::extract::State(Arc::clone(&runtime)),
+                run_headers(),
+                AxumPath(run_id.to_owned()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(run_status(&runtime.runs, run_id), Some(RunState::Cancelled));
+        }
+
+        drop(active);
+        tokio::time::sleep(RUN_IDLE_POLL * 2).await;
+        assert!(prompt_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn interrupted_run_starts_before_previously_queued_runs() {
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (steer_tx, _steer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let runtime = probe_runtime(prompt_tx, steer_tx, gate_rx, TestRouterOptions::default());
+        let session = SessionId("runs-interrupt-priority".to_owned());
+        let (_head_cancel, active) = runtime.controls.begin(session.clone()).unwrap();
+        let generation = runtime.controls.running_generation(&session).unwrap();
+
+        for (run_id, prompt) in [
+            ("run-fifo-1", "first queued"),
+            ("run-fifo-2", "second queued"),
+        ] {
+            let mut record = run_record(run_id, session.as_str());
+            record.delivery = Some(RunDelivery::Queued);
+            let cancel = runtime.runs.register(record).unwrap();
+            spawn_run(
+                &runtime,
+                run_id,
+                &session,
+                prompt.to_owned(),
+                test_approval_context(),
+                cancel,
+            );
+        }
+        tokio::task::yield_now().await;
+
+        let interrupt_id = "run-interrupt-next";
+        let mut interrupt = run_record(interrupt_id, session.as_str());
+        interrupt.delivery = Some(RunDelivery::Interrupted);
+        let cancel = runtime.runs.register(interrupt).unwrap();
+        let delivery = deliver_admitted_run(
+            &runtime,
+            interrupt_id,
+            &session,
+            "interrupt next".to_owned(),
+            test_approval_context(),
+            cancel,
+            Some(BusyOutcome {
+                delivery: RunDelivery::Interrupted,
+                steer_text: None,
+                head_generation: Some(generation),
+                head_run_id: Some("head-run".to_owned()),
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(delivery, "interrupted");
+        {
+            let inner = runtime.runs.lock();
+            let ordered = inner
+                .queues
+                .get(session.as_str())
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            assert_eq!(ordered, vec![interrupt_id, "run-fifo-1", "run-fifo-2"]);
+        }
+
+        drop(active);
+        assert_eq!(receive(&mut prompt_rx).await, "interrupt next");
+        assert!(prompt_rx.try_recv().is_err());
+        gate_tx.send(true).unwrap();
+        assert_eq!(receive(&mut prompt_rx).await, "first queued");
+        assert_eq!(receive(&mut prompt_rx).await, "second queued");
+        for run_id in [interrupt_id, "run-fifo-1", "run-fifo-2"] {
+            wait_for_run_state(&runtime.runs, run_id, RunState::Completed).await;
+        }
+    }
+
+    #[tokio::test]
     async fn queued_run_waits_across_an_intervening_turn_and_starts() {
         let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel();
         let (steer_tx, _steer_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2646,6 +3362,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blank_sessions_and_duplicate_identity_headers_are_rejected() {
+        let request = |session_id: Option<&str>| RunRequest {
+            input: Some(json!("hello")),
+            prompt: None,
+            session_id: session_id.map(str::to_owned),
+            if_busy: None,
+            run_owner_scope: None,
+        };
+        for blank in ["", " ", " \t\n"] {
+            let refusal = run_session_id(&HeaderMap::new(), &request(Some(blank))).unwrap_err();
+            assert_coded(refusal, StatusCode::BAD_REQUEST, "invalid_session_id").await;
+        }
+
+        let mut session_headers = HeaderMap::new();
+        session_headers.append(
+            "x-hermes-session-id",
+            axum::http::HeaderValue::from_static("session-a"),
+        );
+        session_headers.append(
+            "x-hermes-session-id",
+            axum::http::HeaderValue::from_static("session-b"),
+        );
+        let refusal = run_session_id(&session_headers, &request(None)).unwrap_err();
+        assert_coded(refusal, StatusCode::BAD_REQUEST, "invalid_session_id").await;
+
+        let mut scope_headers = HeaderMap::new();
+        scope_headers.append(
+            "x-hermes-run-owner-scope",
+            axum::http::HeaderValue::from_static("scope-a"),
+        );
+        scope_headers.append(
+            "x-hermes-run-owner-scope",
+            axum::http::HeaderValue::from_static("scope-b"),
+        );
+        let refusal = header_owner_scope(&scope_headers).unwrap_err();
+        assert_coded(refusal, StatusCode::BAD_REQUEST, "invalid_owner_scope").await;
+    }
+
+    #[tokio::test]
+    async fn unknown_top_level_run_fields_are_rejected_before_admission() {
+        let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (steer_tx, _steer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_gate_tx, gate_rx) = watch::channel(false);
+        let runtime = probe_runtime(prompt_tx, steer_tx, gate_rx, TestRouterOptions::default());
+        let (status, body) = post_run_direct(
+            &runtime,
+            json!({"input": "hello", "attachments": [{"id": "must-not-be-ignored"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "invalid_json");
+        assert!(runtime.runs.lock().records.is_empty());
+    }
+
+    #[tokio::test]
     async fn owner_scope_header_fails_closed_on_non_utf8_bytes() {
         // A present header that is not valid UTF-8 is a scope the caller
         // tried to present, not an absent one: it fails closed instead of
@@ -2693,6 +3464,51 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn cancel_run_rejects_cross_site_fetch_metadata() {
+        let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (steer_tx, _steer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_gate_tx, gate_rx) = watch::channel(false);
+        let runtime = probe_runtime(prompt_tx, steer_tx, gate_rx, TestRouterOptions::default());
+        runtime
+            .runs
+            .register(run_record("run-csrf", "session-csrf"))
+            .unwrap();
+        let mut headers = run_headers();
+        headers.insert(
+            "sec-fetch-site",
+            axum::http::HeaderValue::from_static("cross-site"),
+        );
+
+        let response = cancel_run(
+            axum::extract::State(Arc::clone(&runtime)),
+            headers.clone(),
+            AxumPath("run-csrf".to_owned()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            run_status(&runtime.runs, "run-csrf"),
+            Some(RunState::Queued)
+        );
+
+        headers.insert(
+            "sec-fetch-site",
+            axum::http::HeaderValue::from_static("same-origin"),
+        );
+        let response = cancel_run(
+            axum::extract::State(Arc::clone(&runtime)),
+            headers,
+            AxumPath("run-csrf".to_owned()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            run_status(&runtime.runs, "run-csrf"),
+            Some(RunState::Cancelled)
+        );
     }
 
     #[tokio::test]
