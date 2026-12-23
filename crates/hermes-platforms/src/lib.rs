@@ -465,13 +465,144 @@ pub fn application_error_code(body: &str, field: &str) -> Option<i64> {
         .filter(|code| *code != 0)
 }
 
+/// Strip terminal escape sequences, invisible formatting characters, and
+/// control characters from an upstream error preview.
+///
+/// Complete ANSI/ECMA-48 CSI, OSC, DCS, SOS, PM, APC, and ESC sequences are
+/// removed as units, so a secret split by terminal control bytes is recovered
+/// before callers replace configured credentials. Carriage returns, line
+/// feeds, and tabs collapse to one space; remaining C0/C1 controls and
+/// invisible/bidi formatting characters are dropped. Callers apply the shared
+/// [`MAX_ERROR_BODY_CHARS`] cap after secret replacement so a configured
+/// credential can never be truncated in place.
+pub(crate) fn strip_error_control_sequences(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut characters = raw.chars().peekable();
+    let mut pending_space = false;
+
+    while let Some(character) = characters.next() {
+        match character {
+            '\u{1b}' => consume_escape_sequence(&mut characters),
+            '\u{9b}' => consume_csi_sequence(&mut characters),
+            '\u{9d}' => consume_escape_string_sequence(&mut characters),
+            '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => {
+                consume_escape_string_sequence(&mut characters);
+            }
+            '\t' | '\n' | '\r' => pending_space = true,
+            '\u{0}'..='\u{1f}' | '\u{7f}' | '\u{80}'..='\u{9f}' => {}
+            _ if is_invisible_format_char(character) => {}
+            _ => {
+                if pending_space {
+                    pending_space = false;
+                    if !normalized.is_empty() && !normalized.ends_with(' ') {
+                        normalized.push(' ');
+                    }
+                }
+                normalized.push(character);
+            }
+        }
+    }
+    normalized
+}
+
+/// Consume one ESC-initiated sequence after its leading `ESC` character.
+fn consume_escape_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match characters.peek().copied() {
+        Some('[') => {
+            characters.next();
+            consume_csi_sequence(characters);
+        }
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            characters.next();
+            consume_escape_string_sequence(characters);
+        }
+        Some('(' | ')' | '*' | '+' | '-' | '.' | '/' | '#' | '%') => {
+            characters.next();
+            characters.next();
+        }
+        Some(next) if ('\u{20}'..='\u{2f}').contains(&next) => {
+            while characters
+                .peek()
+                .is_some_and(|next| ('\u{20}'..='\u{2f}').contains(next))
+            {
+                characters.next();
+            }
+            if let Some(&next) = characters.peek()
+                && ('\u{30}'..='\u{7e}').contains(&next)
+            {
+                characters.next();
+            }
+        }
+        Some(next) if ('\u{30}'..='\u{7e}').contains(&next) => {
+            characters.next();
+        }
+        Some(_) | None => {}
+    }
+}
+
+/// Consume the parameter/intermediate/final bytes of a CSI sequence.
+fn consume_csi_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while characters
+        .peek()
+        .is_some_and(|next| matches!(*next, '\u{30}'..='\u{3f}' | '\u{20}'..='\u{2f}'))
+    {
+        characters.next();
+    }
+    if let Some(&next) = characters.peek()
+        && ('\u{40}'..='\u{7e}').contains(&next)
+    {
+        characters.next();
+    }
+}
+
+/// Consume an OSC/DCS/SOS/PM/APC string through BEL, ST, or C1 ST.
+fn consume_escape_string_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(character) = characters.next() {
+        if matches!(character, '\u{7}' | '\u{9c}') {
+            break;
+        }
+        if character == '\u{1b}' && characters.peek() == Some(&'\\') {
+            characters.next();
+            break;
+        }
+    }
+}
+
+/// Whether a character is an invisible or bidirectional formatting control.
+fn is_invisible_format_char(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
 /// Scrub secrets and any echoed `bearer_token` from an upstream error string
 /// before bounding it to [`MAX_ERROR_BODY_CHARS`].
 pub(crate) fn scrub_error_preview(raw: &str, bearer_token: &str) -> String {
+    let normalized = strip_error_control_sequences(raw);
     let stripped = if bearer_token.is_empty() {
-        raw.to_owned()
+        normalized
     } else {
-        raw.replace(bearer_token, "[REDACTED]")
+        normalized.replace(bearer_token, "[REDACTED]")
     };
     let redacted = Redactor::redact_text(&stripped, None);
     redacted.chars().take(MAX_ERROR_BODY_CHARS).collect()
@@ -712,6 +843,32 @@ mod tests {
         assert!(!err.contains("tok_plat_88"), "{err}");
         assert!(!err.contains("user:"), "{err}");
         assert!(!err.contains("frag"), "{err}");
+    }
+
+    #[test]
+    fn error_previews_strip_terminal_sequences_before_secret_redaction() {
+        let secret = "prefixSuffix";
+        assert_eq!(
+            strip_error_control_sequences("prefix\u{1b}[31mSuffix"),
+            secret
+        );
+        let preview = scrub_error_preview("prefix\u{1b}[31mSuffix", secret);
+        assert!(!preview.contains(secret), "{preview}");
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+        assert!(!preview.chars().any(char::is_control), "{preview}");
+
+        let normalized = strip_error_control_sequences(
+            "one\r\ntwo\tthree\u{1b}[2J\u{1b}]0;title\u{7}\u{202e}four\u{200b}five",
+        );
+        assert_eq!(normalized, "one two threefourfive");
+        assert!(!normalized.chars().any(char::is_control), "{normalized:?}");
+        assert!(!normalized.contains('\u{202e}'), "{normalized:?}");
+        assert!(!normalized.contains('\u{200b}'), "{normalized:?}");
+        assert_eq!(strip_error_control_sequences("\u{1b}7a\u{1b}8"), "a");
+        assert_eq!(strip_error_control_sequences("a\u{9b}31mb"), "ab");
+
+        let bounded = scrub_error_preview(&"x".repeat(2_000), secret);
+        assert_eq!(bounded.chars().count(), MAX_ERROR_BODY_CHARS);
     }
 
     #[test]

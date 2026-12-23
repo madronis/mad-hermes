@@ -40,7 +40,7 @@ use crate::delivery::chunk_platform_text;
 use crate::{
     MAX_ERROR_BODY_BYTES, PairingAuth, pinned_http_client, read_error_body_bounded,
     resolve_and_validate, sanitize_url_error, scrub_error_preview, scrub_url_for_debug,
-    validate_identity_field, validate_outbound,
+    strip_error_control_sequences, validate_identity_field, validate_outbound,
 };
 
 /// QQ Bot HMAC-SHA256 hasher.
@@ -61,8 +61,9 @@ pub const QQ_MAX_MESSAGE_CHARS: usize = 2_000;
 /// Maximum accepted callback clock skew, in seconds.
 pub const QQ_MAX_CLOCK_SKEW_SECS: i64 = 300;
 
-/// Replay-cache entry lifetime, in seconds: twice the maximum clock skew.
-const QQ_REPLAY_TTL_SECS: i64 = QQ_MAX_CLOCK_SKEW_SECS * 2;
+/// Replay-cache entry lifetime, in seconds: both clock-skew windows plus one
+/// second, so a timestamp accepted at either boundary stays replay-blocked.
+const QQ_REPLAY_TTL_SECS: i64 = QQ_MAX_CLOCK_SKEW_SECS * 2 + 1;
 
 /// Maximum replay-cache entries before the oldest are evicted.
 const QQ_MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
@@ -1387,7 +1388,7 @@ fn qq_transport_error(error: reqwest::Error, config: &QqConfig, access_token: &s
 
 /// Scrub app, webhook, and bearer credentials from a bounded error preview.
 fn scrub_qq_error(raw: &str, config: &QqConfig, access_token: &str) -> String {
-    let mut stripped = raw.to_owned();
+    let mut stripped = strip_error_control_sequences(raw);
     for secret in [
         config.app_secret.as_str(),
         config.webhook_secret.as_str(),
@@ -1748,6 +1749,21 @@ mod tests {
     }
 
     #[test]
+    fn error_scrubbing_strips_ansi_before_secret_replacement() {
+        let secret = "prefixSuffix";
+        let config = QqConfig::new("1024", secret, test_secret("webhook")).unwrap();
+        let preview = scrub_qq_error(
+            "prefix\u{1b}[31mSuffix\r\nterminal\u{1b}[2Jclear",
+            &config,
+            "",
+        );
+        assert!(!preview.contains(secret), "{preview}");
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+        assert!(preview.contains("terminalclear"), "{preview}");
+        assert!(!preview.chars().any(char::is_control), "{preview}");
+    }
+
+    #[test]
     fn default_config_uses_official_token_and_messaging_endpoints() {
         let config =
             QqConfig::new("1024", test_secret("app-secret"), test_secret("webhook")).unwrap();
@@ -1885,6 +1901,26 @@ mod tests {
         // Distinct tuples never collide.
         assert!(cache.check_and_record("1000", b"body", b"sig-d", later));
         assert!(cache.check_and_record("1000", b"other", b"sig-d", later));
+    }
+
+    #[test]
+    fn replay_ttl_covers_the_inclusive_skew_boundary() {
+        let adapter = default_adapter();
+        let secret = test_secret("webhook");
+        let body = br#"{"op":0,"t":"MESSAGE_CREATE"}"#;
+        let n = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = (n.unix_timestamp() + QQ_MAX_CLOCK_SKEW_SECS).to_string();
+        let signature = hmac_signature(secret.as_str(), &timestamp, body);
+        assert!(adapter.verify_hmac_signature_at(&timestamp, body, &signature, n));
+
+        let replay = n + time::Duration::seconds(QQ_MAX_CLOCK_SKEW_SECS * 2);
+        assert!(timestamp_is_fresh(&timestamp, replay));
+        assert!(!adapter.verify_hmac_signature_at(&timestamp, body, &signature, replay));
+
+        let stale = replay + time::Duration::seconds(1);
+        assert!(!timestamp_is_fresh(&timestamp, stale));
+        assert!(!adapter.verify_hmac_signature_at(&timestamp, body, &signature, stale));
+        assert_eq!(QQ_REPLAY_TTL_SECS, QQ_MAX_CLOCK_SKEW_SECS * 2 + 1);
     }
 
     #[test]

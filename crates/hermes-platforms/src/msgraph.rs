@@ -276,11 +276,21 @@ impl MsGraphAdapter {
     }
 
     /// Extract chat/channel messages from a Graph change-notification batch.
+    ///
+    /// A `value` array larger than
+    /// [`crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS`] is rejected with
+    /// [`HermesError::Validation`] before any item is inspected.
     pub fn parse_notification_messages(
         &self,
         payload: &Value,
     ) -> HermesResult<Vec<InboundMessage>> {
         if let Some(items) = payload.get("value").and_then(Value::as_array) {
+            if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+                return Err(HermesError::Validation(format!(
+                    "Microsoft Graph notification batch exceeds {} inspected items",
+                    crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS
+                )));
+            }
             for item in items {
                 let provided = item
                     .get("clientState")
@@ -418,6 +428,11 @@ pub fn verify_client_state(secret: &[u8], provided: &str) -> bool {
 }
 
 /// Parse Graph change-notification messages with optional tenant filtering.
+///
+/// A `value` array larger than
+/// [`crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS`] yields an empty vector
+/// without inspecting items. Items without bounded text or a bounded event id
+/// are skipped.
 #[must_use]
 pub fn parse_notifications(
     payload: &Value,
@@ -427,6 +442,9 @@ pub fn parse_notifications(
     let Some(items) = payload.get("value").and_then(Value::as_array) else {
         return messages;
     };
+    if items.len() > crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS {
+        return messages;
+    }
     for item in items {
         if let Some(expected) = expected_tenant_id {
             let reporting = notification_str(item, &["tenantId", "tenant_id"]).map(str::trim);
@@ -435,12 +453,21 @@ pub fn parse_notifications(
             }
         }
         let resource = item.get("resourceData").unwrap_or(item);
-        let Some(text) = resource
-            .pointer("/body/content")
-            .or_else(|| resource.get("content"))
-            .or_else(|| item.get("text"))
-            .and_then(Value::as_str)
-        else {
+        let Some(text) = crate::webhook::bounded_text(
+            resource
+                .pointer("/body/content")
+                .or_else(|| resource.get("content"))
+                .or_else(|| item.get("text")),
+        ) else {
+            continue;
+        };
+        let Some(event_id) = crate::webhook::bounded_event_id_value(
+            resource
+                .get("id")
+                .or_else(|| item.get("id"))
+                .or_else(|| item.get("eventId"))
+                .or_else(|| item.get("event_id")),
+        ) else {
             continue;
         };
         let channel_id = crate::webhook::sender_value(
@@ -467,13 +494,7 @@ pub fn parse_notifications(
             channel_id,
             chat_type: crate::webhook::session_chat_type(raw_chat_type),
             reported_chat_type: crate::webhook::reported_chat_type(raw_chat_type),
-            event_id: crate::webhook::event_id_value(
-                resource
-                    .get("id")
-                    .or_else(|| item.get("id"))
-                    .or_else(|| item.get("eventId"))
-                    .or_else(|| item.get("event_id")),
-            ),
+            event_id: Some(event_id),
             text: text.to_owned(),
             timestamp: notification_timestamp(resource.get("createdDateTime")),
         });
@@ -706,6 +727,7 @@ mod tests {
                 "clientState": "client-state-secret",
                 "tenantId": "11111111-2222-3333-4444-555555555555",
                 "resourceData": {
+                    "id": "ok-1",
                     "chatId": "19:a@thread.tacv2",
                     "from": { "user": { "id": "user-1" } },
                     "body": { "content": "hello" }
@@ -767,6 +789,7 @@ mod tests {
                     "clientState": "client-state-secret",
                     "tenantId": "11111111-2222-3333-4444-555555555555",
                     "resourceData": {
+                        "id": "2",
                         "channelId": "19:channel@thread.tacv2",
                         "from": { "id": "user-2" },
                         "content": "channel text"
@@ -836,6 +859,7 @@ mod tests {
                     "clientState": "client-state-secret",
                     "tenant_id": "11111111-2222-3333-4444-555555555555",
                     "resourceData": {
+                        "id": "expected-1",
                         "chatId": "19:expected@thread.tacv2",
                         "from": { "user": { "id": "user-1" } },
                         "body": { "content": "expected tenant" }
@@ -848,6 +872,53 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].channel_id, "19:expected@thread.tacv2");
         assert_eq!(messages[0].text, "expected tenant");
+    }
+
+    #[test]
+    fn notification_parser_enforces_item_text_and_event_id_budgets() {
+        let adapter = default_adapter();
+
+        let oversized_items: Vec<Value> = (0..=crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS)
+            .map(|_| json!({}))
+            .collect();
+        let oversized_batch = json!({ "value": oversized_items });
+        assert!(parse_notifications(&oversized_batch, None).is_empty());
+        let error = adapter
+            .parse_notification_messages(&oversized_batch)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+
+        let oversized_text = "a".repeat(crate::webhook::MAX_WEBHOOK_TEXT_BYTES + 1);
+        let text_payload = json!({
+            "value": [{
+                "resourceData": {
+                    "id": "text-1",
+                    "body": { "content": oversized_text }
+                }
+            }]
+        });
+        assert!(parse_notifications(&text_payload, None).is_empty());
+
+        let oversized_id = "e".repeat(crate::webhook::MAX_WEBHOOK_EVENT_ID_BYTES + 1);
+        let id_payload = json!({
+            "value": [{
+                "resourceData": {
+                    "id": oversized_id,
+                    "body": { "content": "bounded text" }
+                }
+            }]
+        });
+        assert!(parse_notifications(&id_payload, None).is_empty());
+
+        let bounded = json!({
+            "value": [{
+                "resourceData": {
+                    "id": "event-1",
+                    "body": { "content": "bounded text" }
+                }
+            }]
+        });
+        assert_eq!(parse_notifications(&bounded, None).len(), 1);
     }
 
     #[test]

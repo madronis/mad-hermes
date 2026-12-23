@@ -512,6 +512,15 @@ pub const MATTERMOST_MAX_INBOUND_POSTS: usize = 64;
 /// Initial Mattermost page size for one bounded newest-first poll.
 const MATTERMOST_QUERY_PAGE_SIZE: usize = 8;
 
+/// Maximum number of additional older pages fetched per poll pass while
+/// closing one cursor gap.
+///
+/// Exhausting the allowance only pauses the backfill: the public cursor stays
+/// pinned and older pages resume from the same anchor on a later poll pass, so
+/// a hostile or broken server that keeps returning full pages can neither
+/// force unbounded work in one pass nor make the cursor skip the gap.
+const MATTERMOST_MAX_BACKFILL_PAGES: usize = 8;
+
 /// Maximum number of channels polled by one native Mattermost loop.
 pub const MATTERMOST_MAX_POLL_CHANNELS: usize = 64;
 
@@ -642,8 +651,8 @@ struct MattermostPollEvent {
     event_id: String,
 }
 
-/// One channel poll result: admitted events plus the highest `create_at`
-/// timestamp among structurally valid records.
+/// One channel poll result: admitted events plus cursor and pagination
+/// metadata for structurally valid records.
 ///
 /// Malformed or far-future posts contribute neither an event nor a cursor
 /// value. Valid deleted, self-authored, or denied posts may advance the cursor
@@ -652,6 +661,51 @@ struct MattermostChannelPoll {
     events: Vec<MattermostPollEvent>,
     max_create_at: i64,
     processed_ids: Vec<String>,
+    /// Whether the response filled the requested page and may hide older posts.
+    page_full: bool,
+    /// Oldest structurally valid `create_at` on the page, including records
+    /// already seen in an earlier poll.
+    oldest_processed_create_at: Option<i64>,
+    /// Post id of the oldest structurally valid record, used as `before` for
+    /// the next bounded backfill request.
+    oldest_processed_id: Option<String>,
+}
+
+impl MattermostChannelPoll {
+    /// Whether a full page may hide posts between its oldest record and the
+    /// original public cursor.
+    ///
+    /// A full page with no structurally valid anchor must keep the gap open:
+    /// without an anchor there is no safe `before` value, and advancing the
+    /// public cursor would skip every older post the page may hide.
+    fn gap_remains(&self, original_since: i64) -> bool {
+        if !self.page_full {
+            return false;
+        }
+        if self.oldest_processed_id.is_none() {
+            return true;
+        }
+        self.oldest_processed_create_at
+            .is_some_and(|oldest| oldest > original_since)
+    }
+}
+
+/// One bounded backfill window for a single configured channel.
+///
+/// The public cursor stays at [`Self::original_since`] until the older pages
+/// reach that boundary. [`Self::pending_max_create_at`] is applied only after
+/// the contiguous range is handled; exhausting the per-pass page allowance
+/// instead pauses the backfill and resumes it on a later poll pass.
+#[derive(Debug, Clone)]
+struct MattermostBackfillState {
+    /// Oldest processed post id from the previous page; request posts before it.
+    before_id: String,
+    /// Public high-water cursor that the backfill must reach.
+    original_since: i64,
+    /// Highest `create_at` already handled while the public cursor stays put.
+    pending_max_create_at: i64,
+    /// Remaining older-page requests allowed for this gap.
+    pages_remaining: usize,
 }
 
 /// Production-grade Mattermost REST poll loop with per-channel cursor state,
@@ -663,6 +717,7 @@ pub struct MattermostNativeLoop {
     config: MattermostNativeConfig,
     cursors: std::sync::Arc<RwLock<HashMap<String, i64>>>,
     seen: std::sync::Arc<Mutex<VecDeque<String>>>,
+    backfills: std::sync::Arc<Mutex<HashMap<String, MattermostBackfillState>>>,
 }
 
 impl MattermostNativeLoop {
@@ -673,6 +728,7 @@ impl MattermostNativeLoop {
             config,
             cursors: std::sync::Arc::new(RwLock::new(HashMap::new())),
             seen: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            backfills: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -734,6 +790,8 @@ impl MattermostNativeLoop {
         for channel in self.config.channel_ids() {
             guard.insert(channel.clone(), cursor_millis);
         }
+        drop(guard);
+        self.clear_all_backfills();
         Ok(())
     }
 
@@ -760,6 +818,7 @@ impl MattermostNativeLoop {
             ));
         }
         self.store_channel_cursor(channel_id, cursor_millis);
+        self.clear_backfill(channel_id);
         Ok(())
     }
 
@@ -773,9 +832,14 @@ impl MattermostNativeLoop {
     /// advances independently only after that channel's admitted posts have
     /// completed. A loop with no restored cursor starts at local wall-clock
     /// time; an explicit `set_cursor(0)` still enables deterministic replay.
-    /// Polling is limited to one newest-first page; when a full page does not
-    /// reach the channel cursor, the loop warns that older burst posts may
-    /// have been omitted by Mattermost.
+    /// Polling starts with one newest-first page. When a full page does not
+    /// reach the channel cursor, the original public cursor is retained and a
+    /// bounded backfill window requests older pages with Mattermost's
+    /// `before` parameter. Exhausting the per-pass page allowance pauses the
+    /// backfill and resumes it from the same anchor on a later poll pass
+    /// instead of advancing the cursor. The public cursor advances only after
+    /// the backfill reaches the original cursor (or a non-full page shows that
+    /// no older posts are hidden).
     ///
     /// # Errors
     /// Returns validation, security, protocol, timeout, or provider errors.
@@ -809,6 +873,11 @@ impl MattermostNativeLoop {
                 }
                 let since = self.channel_cursor(&channel_id);
                 let seen_ids = self.seen_snapshot();
+                let backfill = self.backfill_for_channel(&channel_id);
+                let (poll_since, before_id) = match backfill.as_ref() {
+                    Some(state) => (state.original_since, Some(state.before_id.clone())),
+                    None => (since, None),
+                };
                 let poll = loop {
                     tokio::select! {
                         changed = shutdown.changed() => {
@@ -820,19 +889,20 @@ impl MattermostNativeLoop {
                             &client,
                             &auth_header,
                             &channel_id,
-                            since,
+                            poll_since,
                             &seen_ids,
+                            before_id.as_deref(),
                         ) => {
                             break poll?;
                         }
                     }
                 };
                 let mut channel_complete = true;
-                for event in poll.events {
+                for event in &poll.events {
                     if self.seen_contains(&event.event_id) {
                         continue;
                     }
-                    let message = event.message;
+                    let message = event.message.clone();
                     let reply = tokio::select! {
                         changed = shutdown.changed() => {
                             if changed.is_err() || *shutdown.borrow() {
@@ -860,12 +930,10 @@ impl MattermostNativeLoop {
                     self.mark_seen(&event.event_id);
                 }
                 if channel_complete {
-                    for event_id in poll.processed_ids {
-                        self.mark_seen(&event_id);
+                    for event_id in &poll.processed_ids {
+                        self.mark_seen(event_id);
                     }
-                    if poll.max_create_at > since {
-                        self.store_channel_cursor(&channel_id, poll.max_create_at);
-                    }
+                    self.apply_poll_progress(&channel_id, since, backfill, &poll);
                 }
             }
             tokio::select! {
@@ -887,11 +955,20 @@ impl MattermostNativeLoop {
         channel_id: &str,
         since: i64,
         seen_ids: &[String],
+        before: Option<&str>,
     ) -> HermesResult<MattermostChannelPoll> {
         let mut per_page = MATTERMOST_QUERY_PAGE_SIZE;
         loop {
             let result = self
-                .fetch_channel_page(client, auth_header, channel_id, since, seen_ids, per_page)
+                .fetch_channel_page(
+                    client,
+                    auth_header,
+                    channel_id,
+                    since,
+                    seen_ids,
+                    per_page,
+                    before,
+                )
                 .await;
             match result {
                 Err(error) if mattermost_body_capacity_error(&error) && per_page > 1 => {
@@ -920,12 +997,13 @@ impl MattermostNativeLoop {
         since: i64,
         seen_ids: &[String],
         per_page: usize,
+        before: Option<&str>,
     ) -> HermesResult<MattermostChannelPoll> {
         let base = normalize_server_url(
             self.adapter.config().server_url(),
             self.adapter.config().allow_private(),
         )?;
-        let url = build_posts_poll_url(&base, channel_id, per_page)?;
+        let url = build_posts_poll_url(&base, channel_id, per_page, before)?;
         let response = client
             .get(url)
             .header(AUTHORIZATION, auth_header.clone())
@@ -949,18 +1027,14 @@ impl MattermostNativeLoop {
         let payload = serde_json::from_slice::<Value>(&body).map_err(|_| {
             HermesError::Protocol("mattermost poll returned invalid JSON".to_owned())
         })?;
-        if mattermost_page_has_gap(&payload, since, per_page) {
-            tracing::warn!(
-                "mattermost newest-first poll page did not reach the channel cursor; older burst posts may be omitted"
-            );
-        }
-        parse_channel_poll(
+        parse_channel_poll_page(
             &payload,
             channel_id,
             &self.config,
             OffsetDateTime::now_utc(),
             since,
             seen_ids,
+            per_page,
         )
     }
 
@@ -995,6 +1069,117 @@ impl MattermostNativeLoop {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.insert(channel_id.to_owned(), cursor);
+    }
+
+    /// Advance one channel cursor only when the candidate is higher.
+    fn advance_channel_cursor(&self, channel_id: &str, candidate: i64, current: i64) {
+        if candidate > current {
+            self.store_channel_cursor(channel_id, candidate);
+        }
+    }
+
+    /// Read one channel's bounded backfill state without holding the lock.
+    fn backfill_for_channel(&self, channel_id: &str) -> Option<MattermostBackfillState> {
+        let guard = match self.backfills.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(channel_id).cloned()
+    }
+
+    /// Store one channel's bounded backfill state.
+    fn store_backfill(&self, channel_id: &str, state: MattermostBackfillState) {
+        let mut guard = match self.backfills.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(channel_id.to_owned(), state);
+    }
+
+    /// Drop one channel's backfill state.
+    fn clear_backfill(&self, channel_id: &str) {
+        let mut guard = match self.backfills.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(channel_id);
+    }
+
+    /// Drop every channel's backfill state after a caller-managed reset.
+    fn clear_all_backfills(&self) {
+        let mut guard = match self.backfills.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clear();
+    }
+
+    /// Apply one completed poll page to the public cursor or backfill state.
+    fn apply_poll_progress(
+        &self,
+        channel_id: &str,
+        public_since: i64,
+        backfill: Option<MattermostBackfillState>,
+        poll: &MattermostChannelPoll,
+    ) {
+        if let Some(mut state) = backfill {
+            state.pending_max_create_at = state.pending_max_create_at.max(poll.max_create_at);
+            if !poll.gap_remains(state.original_since) {
+                self.clear_backfill(channel_id);
+                self.advance_channel_cursor(channel_id, state.pending_max_create_at, public_since);
+                return;
+            }
+            let Some(before_id) = poll.oldest_processed_id.clone() else {
+                // A full page without a structurally valid anchor may hide
+                // older posts and offers no `before` value to page from. Keep
+                // the backfill (including its pending high-water mark) so a
+                // later pass retries the same range instead of advancing the
+                // public cursor over the unfetched gap.
+                tracing::warn!("mattermost backfill page has no pagination anchor; holding cursor");
+                self.store_backfill(channel_id, state);
+                return;
+            };
+            if before_id == state.before_id {
+                // Non-progressing server pagination must not loop forever or
+                // skip past an unfetched gap.
+                tracing::warn!("mattermost backfill made no pagination progress; holding cursor");
+                self.clear_backfill(channel_id);
+                return;
+            }
+            state.before_id = before_id;
+            state.pages_remaining = state.pages_remaining.saturating_sub(1);
+            if state.pages_remaining == 0 {
+                // Pause this channel's backfill pass at the per-pass budget and
+                // resume from `state.before_id` on subsequent poll passes without
+                // advancing the public cursor past the unfetched gap.
+                tracing::warn!(
+                    "mattermost bounded backfill hit per-pass page budget; continuing on next poll without advancing cursor"
+                );
+                state.pages_remaining = MATTERMOST_MAX_BACKFILL_PAGES;
+            }
+            self.store_backfill(channel_id, state);
+            return;
+        }
+
+        if !poll.gap_remains(public_since) {
+            self.advance_channel_cursor(channel_id, poll.max_create_at, public_since);
+            return;
+        }
+        let Some(before_id) = poll.oldest_processed_id.clone() else {
+            // The newest page is full but has no anchor to page from yet.
+            // Retry it on the next pass with the public cursor pinned.
+            tracing::warn!("mattermost poll page has no pagination anchor; holding cursor");
+            return;
+        };
+        self.store_backfill(
+            channel_id,
+            MattermostBackfillState {
+                before_id,
+                original_since: public_since,
+                pending_max_create_at: poll.max_create_at.max(public_since),
+                pages_remaining: MATTERMOST_MAX_BACKFILL_PAGES,
+            },
+        );
     }
 
     /// Whether an event id was already dispatched.
@@ -1069,7 +1254,16 @@ fn mattermost_body_capacity_error(error: &HermesError) -> bool {
 }
 
 /// Build the bounded channel-posts poll endpoint.
-fn build_posts_poll_url(server_url: &str, channel_id: &str, per_page: usize) -> HermesResult<Url> {
+///
+/// `before` requests posts older than the supplied post id for bounded
+/// backfill; it is validated with the same identifier grammar as every other
+/// Mattermost path value.
+fn build_posts_poll_url(
+    server_url: &str,
+    channel_id: &str,
+    per_page: usize,
+    before: Option<&str>,
+) -> HermesResult<Url> {
     let Ok(mut url) = Url::parse(server_url) else {
         return Err(HermesError::Validation(
             "mattermost server URL is invalid".to_owned(),
@@ -1084,9 +1278,17 @@ fn build_posts_poll_url(server_url: &str, channel_id: &str, per_page: usize) -> 
         .pop_if_empty()
         .extend(["api", "v4", "channels", channel_id, "posts"]);
     drop(segments);
-    url.query_pairs_mut()
+    if let Some(before) = before {
+        validate_id_segment("mattermost backfill post id", before)?;
+    }
+    let mut query = url.query_pairs_mut();
+    query
         .append_pair("page", "0")
         .append_pair("per_page", &per_page.to_string());
+    if let Some(before) = before {
+        query.append_pair("before", before);
+    }
+    drop(query);
     Ok(url)
 }
 
@@ -1158,22 +1360,6 @@ fn latest_mattermost_poll_records(
     Ok(records)
 }
 
-/// Detect a full newest-first page whose oldest timestamp is past the cursor.
-fn mattermost_page_has_gap(payload: &Value, since: i64, per_page: usize) -> bool {
-    let Some(object) = payload.as_object() else {
-        return false;
-    };
-    let Ok(records) = latest_mattermost_poll_records(object) else {
-        return false;
-    };
-    records.len() >= per_page
-        && records
-            .iter()
-            .filter_map(|post| post.get("create_at").and_then(Value::as_i64))
-            .min()
-            .is_some_and(|oldest| oldest > since)
-}
-
 /// Parse one `GetPostsForChannel` response into admitted poll events.
 ///
 /// A post is admitted only when it is structurally valid end to end: a
@@ -1185,6 +1371,11 @@ fn mattermost_page_has_gap(payload: &Value, since: i64, per_page: usize) -> bool
 /// a poisoned timestamp can never jump the cursor past future legitimate
 /// posts. Structurally valid deleted, self-authored, and denied posts may move
 /// `max_create_at`, but malformed records never can.
+///
+/// This wrapper assumes the initial page size; poll fetching calls
+/// [`parse_channel_poll_page`] with the page size actually requested so a full
+/// page can open a bounded backfill window.
+#[cfg(test)]
 fn parse_channel_poll(
     payload: &Value,
     expected_channel_id: &str,
@@ -1193,10 +1384,40 @@ fn parse_channel_poll(
     since: i64,
     seen_ids: &[String],
 ) -> HermesResult<MattermostChannelPoll> {
+    parse_channel_poll_page(
+        payload,
+        expected_channel_id,
+        config,
+        now,
+        since,
+        seen_ids,
+        MATTERMOST_QUERY_PAGE_SIZE,
+    )
+}
+
+/// Parse one channel response at a fixed requested page size.
+fn parse_channel_poll_page(
+    payload: &Value,
+    expected_channel_id: &str,
+    config: &MattermostNativeConfig,
+    now: OffsetDateTime,
+    since: i64,
+    seen_ids: &[String],
+    per_page: usize,
+) -> HermesResult<MattermostChannelPoll> {
     let object = payload.as_object().ok_or_else(|| {
         HermesError::Protocol("mattermost poll payload must be an object".to_owned())
     })?;
     let mut raw_posts = latest_mattermost_poll_records(object)?;
+    let page_full = per_page > 0 && raw_posts.len() >= per_page;
+    let oldest_processed = raw_posts.iter().rev().find_map(|post| {
+        mattermost_poll_record_position(post, expected_channel_id, now)
+            .map(|(create_at, post_id)| (create_at, post_id.to_owned()))
+    });
+    let (oldest_processed_create_at, oldest_processed_id) = match oldest_processed {
+        Some((create_at, post_id)) => (Some(create_at), Some(post_id)),
+        None => (None, None),
+    };
     raw_posts.retain(|post| {
         mattermost_poll_record_is_structurally_valid(post, expected_channel_id, now, since)
             && post
@@ -1302,7 +1523,46 @@ fn parse_channel_poll(
         events,
         max_create_at,
         processed_ids,
+        page_full,
+        oldest_processed_create_at,
+        oldest_processed_id,
     })
+}
+
+/// Validate a post's position and return its timestamp and validated id.
+///
+/// This deliberately ignores the lower cursor bound so a backfill page that
+/// crosses the original cursor can still be recognized as the final page.
+fn mattermost_poll_record_position<'a>(
+    post: &'a Value,
+    expected_channel_id: &str,
+    now: OffsetDateTime,
+) -> Option<(i64, &'a str)> {
+    let create_at = post
+        .get("create_at")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)?;
+    if !record_timestamp_within_future_skew(create_at, now) {
+        return None;
+    }
+    let post_id = post.get("id").and_then(Value::as_str)?;
+    let post_id = validate_id_segment("mattermost post id", post_id).ok()?;
+    if post.get("channel_id").and_then(Value::as_str) != Some(expected_channel_id) {
+        return None;
+    }
+    let user_id = post.get("user_id").and_then(Value::as_str)?;
+    validate_id_segment("mattermost sender id", user_id).ok()?;
+    create_at
+        .checked_div(1_000)
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())?;
+    let delete_at = match post.get("delete_at") {
+        None => 0,
+        Some(value) => value.as_i64().filter(|value| *value >= 0)?,
+    };
+    if delete_at == 0 && !post.get("message").is_some_and(Value::is_string) {
+        return None;
+    }
+    Some((create_at, post_id))
 }
 
 /// Validate enough of a post for bounded chunking and cursor advancement.
@@ -1312,44 +1572,14 @@ fn mattermost_poll_record_is_structurally_valid(
     now: OffsetDateTime,
     since: i64,
 ) -> bool {
-    let Some(create_at) = post
-        .get("create_at")
-        .and_then(Value::as_i64)
-        .filter(|value| *value >= 0)
-    else {
-        return false;
-    };
-    if create_at <= since || !record_timestamp_within_future_skew(create_at, now) {
-        return false;
-    }
-    let post_id_valid = post
-        .get("id")
-        .and_then(Value::as_str)
-        .is_some_and(|post_id| validate_id_segment("mattermost post id", post_id).is_ok());
-    let channel_valid = post
-        .get("channel_id")
-        .and_then(Value::as_str)
-        .is_some_and(|channel_id| channel_id == expected_channel_id);
-    let sender_valid = post
-        .get("user_id")
-        .and_then(Value::as_str)
-        .is_some_and(|user_id| validate_id_segment("mattermost sender id", user_id).is_ok());
-    let timestamp_valid = create_at
-        .checked_div(1_000)
-        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
-        .is_some();
-    let delete_at = match post.get("delete_at") {
-        None => Some(0),
-        Some(value) => value.as_i64().filter(|value| *value >= 0),
-    };
-    let message_valid = delete_at
-        .is_some_and(|value| value > 0 || post.get("message").is_some_and(Value::is_string));
-    post_id_valid && channel_valid && sender_valid && timestamp_valid && message_valid
+    mattermost_poll_record_position(post, expected_channel_id, now)
+        .is_some_and(|(create_at, _)| create_at > since)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::collections::HashSet;
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
@@ -1426,6 +1656,104 @@ mod tests {
     fn loopback_adapter(address: &SocketAddr) -> MattermostAdapter {
         MattermostAdapter::new(loopback_config(address))
             .expect("loopback mattermost adapter is valid")
+    }
+
+    /// Backfill regression mock state.
+    #[derive(Clone)]
+    struct BackfillPollState {
+        queries: Arc<Mutex<Vec<std::collections::HashMap<String, String>>>>,
+    }
+
+    /// Serve a newest-first page, then one older page when `before` is set.
+    async fn backfill_poll(
+        axum::extract::State(state): axum::extract::State<BackfillPollState>,
+        axum::extract::Path(_channel_id): axum::extract::Path<String>,
+        axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
+    ) -> (StatusCode, axum::Json<Value>) {
+        state
+            .queries
+            .lock()
+            .expect("mock query log is not poisoned")
+            .push(query.clone());
+        let post = |id: &str, user: &str, text: &str, create_at: i64| {
+            serde_json::json!({
+                "id": id,
+                "channel_id": "channel1",
+                "user_id": user,
+                "message": text,
+                "create_at": create_at,
+                "delete_at": 0
+            })
+        };
+        let posts: Vec<Value> = if query.contains_key("before") {
+            vec![
+                post("post101", "mallory", "noise-101", 101),
+                post("post100", "victim", "recovered", 100),
+            ]
+        } else {
+            (102_i64..=109)
+                .rev()
+                .map(|create_at| {
+                    post(
+                        &format!("post{create_at}"),
+                        "mallory",
+                        &format!("noise-{create_at}"),
+                        create_at,
+                    )
+                })
+                .collect()
+        };
+        (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "posts": posts })),
+        )
+    }
+
+    /// Multi-page backfill regression mock state.
+    #[derive(Clone)]
+    struct MultiPagePollState {
+        posts: Arc<Vec<Value>>,
+        queries: Arc<Mutex<Vec<std::collections::HashMap<String, String>>>>,
+    }
+
+    /// Serve bounded newest-first pages of a fixed channel history.
+    async fn multi_page_poll(
+        axum::extract::State(state): axum::extract::State<MultiPagePollState>,
+        axum::extract::Path(_channel_id): axum::extract::Path<String>,
+        axum::extract::Query(query): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >,
+    ) -> (StatusCode, axum::Json<Value>) {
+        state
+            .queries
+            .lock()
+            .expect("mock query log is not poisoned")
+            .push(query.clone());
+        let per_page = query
+            .get("per_page")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(8);
+        let start = match query.get("before") {
+            Some(before) => state
+                .posts
+                .iter()
+                .position(|post| post.get("id").and_then(Value::as_str) == Some(before.as_str()))
+                .map_or(state.posts.len(), |index| index + 1),
+            None => 0,
+        };
+        let page: Vec<Value> = state
+            .posts
+            .iter()
+            .skip(start)
+            .take(per_page)
+            .cloned()
+            .collect();
+        (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "posts": page })),
+        )
     }
 
     #[test]
@@ -1806,6 +2134,200 @@ mod tests {
     }
 
     #[test]
+    fn newest_first_gap_backfills_victim_across_poll_passes() {
+        let adapter = MattermostAdapter::new(
+            MattermostConfig::new("https://mattermost.example.org", "token").unwrap(),
+        )
+        .unwrap();
+        let config = MattermostNativeConfig::new(
+            vec!["channel1".to_owned()],
+            "bot",
+            vec!["victim".to_owned()],
+        )
+        .unwrap();
+        let native = MattermostNativeLoop::new(adapter, config.clone());
+        native.set_cursor(0).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let post = |id: &str, user: &str, text: &str, create_at: i64| {
+            serde_json::json!({
+                "id": id,
+                "channel_id": "channel1",
+                "user_id": user,
+                "message": text,
+                "create_at": create_at,
+                "delete_at": 0
+            })
+        };
+
+        let newest: Vec<Value> = (102_i64..=109)
+            .rev()
+            .map(|create_at| {
+                post(
+                    &format!("post{create_at}"),
+                    "mallory",
+                    &format!("noise-{create_at}"),
+                    create_at,
+                )
+            })
+            .collect();
+        let first = parse_channel_poll_page(
+            &serde_json::json!({ "posts": newest }),
+            "channel1",
+            &config,
+            now,
+            0,
+            &[],
+            8,
+        )
+        .unwrap();
+        assert!(first.events.is_empty());
+        assert!(first.gap_remains(0));
+        assert_eq!(first.oldest_processed_id.as_deref(), Some("post102"));
+        native.apply_poll_progress("channel1", 0, None, &first);
+        assert_eq!(native.cursor_for_channel("channel1").unwrap(), Some(0));
+        let state = native.backfill_for_channel("channel1").unwrap();
+        assert_eq!(state.before_id, "post102");
+        assert_eq!(state.original_since, 0);
+        assert_eq!(state.pending_max_create_at, 109);
+        let backfill_url = build_posts_poll_url(
+            "https://mattermost.example.org",
+            "channel1",
+            8,
+            Some(&state.before_id),
+        )
+        .unwrap();
+        assert!(
+            backfill_url
+                .query()
+                .is_some_and(|query| query.contains("before=post102")),
+            "{backfill_url}"
+        );
+        assert!(
+            build_posts_poll_url(
+                "https://mattermost.example.org",
+                "channel1",
+                8,
+                Some("post/102"),
+            )
+            .is_err()
+        );
+
+        let older = vec![
+            post("post101", "mallory", "noise-101", 101),
+            post("post100", "victim", "recovered", 100),
+        ];
+        let second = parse_channel_poll_page(
+            &serde_json::json!({ "posts": older }),
+            "channel1",
+            &config,
+            now,
+            state.original_since,
+            &[],
+            8,
+        )
+        .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].message.sender_id, "victim");
+        assert_eq!(second.events[0].message.text, "recovered");
+        assert!(!second.gap_remains(state.original_since));
+        native.apply_poll_progress("channel1", 0, Some(state), &second);
+        assert_eq!(native.cursor_for_channel("channel1").unwrap(), Some(109));
+        assert!(native.backfill_for_channel("channel1").is_none());
+    }
+
+    #[tokio::test]
+    async fn newest_first_gap_dispatches_victim_across_live_poll_passes() {
+        let state = BackfillPollState {
+            queries: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/api/v4/channels/{channel_id}/posts",
+                axum::routing::get(backfill_poll),
+            )
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("backfill mock binds a loopback port");
+        let address = listener
+            .local_addr()
+            .expect("backfill mock reports its address");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("backfill mock serves until the test ends");
+        });
+
+        let adapter = MattermostAdapter::new(
+            MattermostConfig::new_with_private_access(
+                format!("http://127.0.0.1:{}", address.port()),
+                "test-mattermost-token",
+                true,
+            )
+            .expect("loopback mattermost config is valid"),
+        )
+        .expect("loopback mattermost adapter is valid");
+        let config = MattermostNativeConfig::new(
+            vec!["channel1".to_owned()],
+            "bot",
+            vec!["victim".to_owned()],
+        )
+        .expect("native mattermost config is valid")
+        .with_poll_interval(std::time::Duration::from_millis(1))
+        .expect("poll interval is valid");
+        let native = MattermostNativeLoop::new(adapter, config);
+        native.set_cursor(0).expect("replay cursor is valid");
+        let native_for_assert = native.clone();
+
+        let (message_tx, mut message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler = move |message: InboundMessage| {
+            let message_tx = message_tx.clone();
+            async move {
+                let _ = message_tx.send(message);
+                Ok::<Option<String>, HermesError>(None)
+            }
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move { native.run(shutdown_rx, handler).await });
+
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), message_rx.recv())
+            .await
+            .expect("victim dispatch timeout")
+            .expect("victim dispatch");
+        assert_eq!(message.sender_id, "victim");
+        assert_eq!(message.text, "recovered");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if native_for_assert
+                    .cursor_for_channel("channel1")
+                    .expect("channel cursor")
+                    == Some(109)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("backfill cursor advance timeout");
+
+        shutdown_tx.send(true).expect("shutdown receiver exists");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("loop shutdown timeout")
+            .expect("loop task");
+        assert!(result.is_ok(), "{result:?}");
+
+        let queries = state.queries.lock().expect("mock query log").clone();
+        assert!(
+            queries
+                .iter()
+                .any(|query| query.get("before").map(String::as_str) == Some("post102"))
+        );
+    }
+
+    #[test]
     fn channel_cursors_advance_independently() {
         let adapter = MattermostAdapter::new(
             MattermostConfig::new("https://mattermost.example.org", "token").unwrap(),
@@ -1851,5 +2373,300 @@ mod tests {
         replay.set_cursor(0).unwrap();
         replay.initialize_missing_cursors();
         assert_eq!(replay.cursor(), 0);
+    }
+
+    /// Parse a full page of non-deleted records with no dispatchable message.
+    ///
+    /// Every record is rejected before cursor advancement, so the page has no
+    /// structurally valid pagination anchor even though the server returned a
+    /// full page.
+    fn anchorless_full_page(
+        config: &MattermostNativeConfig,
+        now: OffsetDateTime,
+        since: i64,
+    ) -> MattermostChannelPoll {
+        let posts: Vec<Value> = (0_i64..8)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("malformed{index}"),
+                    "channel_id": "channel1",
+                    "user_id": "alice",
+                    "create_at": 70 + index,
+                    "delete_at": 0
+                })
+            })
+            .collect();
+        parse_channel_poll_page(
+            &serde_json::json!({ "posts": posts }),
+            "channel1",
+            config,
+            now,
+            since,
+            &[],
+            8,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn anchorless_full_page_on_initial_poll_keeps_cursor_pinned() {
+        let adapter = MattermostAdapter::new(
+            MattermostConfig::new("https://mattermost.example.org", "token").unwrap(),
+        )
+        .unwrap();
+        let config = MattermostNativeConfig::new(
+            vec!["channel1".to_owned()],
+            "bot",
+            vec!["alice".to_owned()],
+        )
+        .unwrap();
+        let native = MattermostNativeLoop::new(adapter, config.clone());
+        native.set_cursor(0).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let anchorless = anchorless_full_page(&config, now, 0);
+        assert!(anchorless.page_full);
+        assert!(anchorless.oldest_processed_id.is_none());
+        assert!(anchorless.oldest_processed_create_at.is_none());
+        assert_eq!(anchorless.max_create_at, 0);
+        assert_eq!(anchorless.processed_ids.len(), 0);
+        assert_eq!(anchorless.events.len(), 0);
+        assert!(anchorless.gap_remains(0));
+
+        native.apply_poll_progress("channel1", 0, None, &anchorless);
+        assert_eq!(
+            native.cursor_for_channel("channel1").unwrap(),
+            Some(0),
+            "anchorless initial page must not advance the public cursor"
+        );
+        assert!(native.backfill_for_channel("channel1").is_none());
+    }
+
+    #[test]
+    fn anchorless_full_page_during_backfill_keeps_cursor_pinned() {
+        let adapter = MattermostAdapter::new(
+            MattermostConfig::new("https://mattermost.example.org", "token").unwrap(),
+        )
+        .unwrap();
+        let config = MattermostNativeConfig::new(
+            vec!["channel1".to_owned()],
+            "bot",
+            vec!["alice".to_owned()],
+        )
+        .unwrap();
+        let native = MattermostNativeLoop::new(adapter, config.clone());
+        native.set_cursor(0).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let post = |id: &str, user: &str, text: &str, create_at: i64| {
+            serde_json::json!({
+                "id": id,
+                "channel_id": "channel1",
+                "user_id": user,
+                "message": text,
+                "create_at": create_at,
+                "delete_at": 0
+            })
+        };
+
+        let newest: Vec<Value> = (73_i64..=80)
+            .rev()
+            .map(|create_at| {
+                post(
+                    &format!("post{create_at}"),
+                    "mallory",
+                    &format!("noise-{create_at}"),
+                    create_at,
+                )
+            })
+            .collect();
+        let first = parse_channel_poll_page(
+            &serde_json::json!({ "posts": newest }),
+            "channel1",
+            &config,
+            now,
+            0,
+            &[],
+            8,
+        )
+        .unwrap();
+        assert!(first.page_full);
+        assert!(first.gap_remains(0));
+        native.apply_poll_progress("channel1", 0, None, &first);
+        let state = native.backfill_for_channel("channel1").unwrap();
+        assert_eq!(state.before_id, "post73");
+        assert_eq!(state.original_since, 0);
+        assert_eq!(state.pending_max_create_at, 80);
+        assert_eq!(native.cursor_for_channel("channel1").unwrap(), Some(0));
+
+        // The server returns another full page, but none of its records is
+        // dispatchable or offers a usable anchor, so no safe `before` value
+        // exists for the next page.
+        let anchorless = anchorless_full_page(&config, now, 0);
+        native.apply_poll_progress("channel1", 0, Some(state), &anchorless);
+        assert_eq!(
+            native.cursor_for_channel("channel1").unwrap(),
+            Some(0),
+            "anchorless full page must never jump the public cursor past unfetched posts"
+        );
+        let held = native
+            .backfill_for_channel("channel1")
+            .expect("anchorless full page must preserve the backfill gap");
+        assert_eq!(held.before_id, "post73");
+        assert_eq!(held.original_since, 0);
+        assert_eq!(held.pending_max_create_at, 80);
+        assert_eq!(held.pages_remaining, MATTERMOST_MAX_BACKFILL_PAGES);
+    }
+
+    #[tokio::test]
+    async fn backfill_beyond_per_pass_budget_continues_without_skipping_victim() {
+        // Ten real newest-first pages of eight posts each (80 posts total).
+        // Allowed `victim` posts are every tenth post plus post5; the noise is
+        // posted by the denied user `mallory`. The allowed posts straddle the
+        // 8-page per-pass budget boundary: post10 arrives on the last page of
+        // the first pass and post5 on the first page of the resumed pass.
+        let allowed_create_ats = [5_i64, 10, 20, 30, 40, 50, 60, 70, 80];
+        let posts: Vec<Value> = (1_i64..=80)
+            .rev()
+            .map(|create_at| {
+                let allowed = allowed_create_ats.contains(&create_at);
+                serde_json::json!({
+                    "id": format!("post{create_at}"),
+                    "channel_id": "channel1",
+                    "user_id": if allowed { "victim" } else { "mallory" },
+                    "message": format!("post{create_at}"),
+                    "create_at": create_at,
+                    "delete_at": 0
+                })
+            })
+            .collect();
+        let expected: HashSet<String> = allowed_create_ats
+            .iter()
+            .map(|create_at| format!("post{create_at}"))
+            .collect();
+        assert_eq!(expected.len(), 9, "expected allowed victim posts");
+
+        let state = MultiPagePollState {
+            posts: Arc::new(posts),
+            queries: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/api/v4/channels/{channel_id}/posts",
+                axum::routing::get(multi_page_poll),
+            )
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("multi-page mock binds a loopback port");
+        let address = listener
+            .local_addr()
+            .expect("multi-page mock reports its address");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("multi-page mock serves until the test ends");
+        });
+
+        let adapter = MattermostAdapter::new(
+            MattermostConfig::new_with_private_access(
+                format!("http://127.0.0.1:{}", address.port()),
+                "test-mattermost-token",
+                true,
+            )
+            .expect("loopback mattermost config is valid"),
+        )
+        .expect("loopback mattermost adapter is valid");
+        let config = MattermostNativeConfig::new(
+            vec!["channel1".to_owned()],
+            "bot",
+            vec!["victim".to_owned()],
+        )
+        .expect("native mattermost config is valid")
+        .with_poll_interval(std::time::Duration::from_millis(1))
+        .expect("poll interval is valid");
+        let native = MattermostNativeLoop::new(adapter, config);
+        native.set_cursor(0).expect("replay cursor is valid");
+        let native_for_assert = native.clone();
+
+        let delivered: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let delivered_for_handler = delivered.clone();
+        let native_for_handler = native.clone();
+        let handler = move |message: InboundMessage| {
+            let delivered = delivered_for_handler.clone();
+            let cursor = native_for_handler
+                .cursor_for_channel(&message.channel_id)
+                .expect("channel cursor")
+                .expect("initialized channel cursor");
+            async move {
+                delivered
+                    .lock()
+                    .expect("delivery log is not poisoned")
+                    .push((message.text, cursor));
+                Ok::<Option<String>, HermesError>(None)
+            }
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move { native.run(shutdown_rx, handler).await });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if native_for_assert
+                    .cursor_for_channel("channel1")
+                    .expect("channel cursor")
+                    == Some(80)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("backfill completion timeout");
+
+        shutdown_tx.send(true).expect("shutdown receiver exists");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("loop shutdown timeout")
+            .expect("loop task");
+        assert!(result.is_ok(), "{result:?}");
+
+        let delivered = delivered.lock().expect("delivery log").clone();
+        let delivered_ids: Vec<String> = delivered.iter().map(|(text, _)| text.clone()).collect();
+        let delivered_set: HashSet<String> = delivered_ids.iter().cloned().collect();
+        let mut delivered_sorted = delivered_ids;
+        delivered_sorted.sort();
+        let mut expected_sorted: Vec<String> = expected.iter().cloned().collect();
+        expected_sorted.sort();
+        assert_eq!(
+            delivered_set, expected,
+            "every allowed post must be delivered"
+        );
+        assert_eq!(
+            delivered_sorted, expected_sorted,
+            "complete non-duplicate delivery set"
+        );
+        assert!(
+            delivered.iter().all(|(_, cursor)| *cursor == 0),
+            "public cursor must stay pinned until the whole backfill completes"
+        );
+        assert!(native_for_assert.backfill_for_channel("channel1").is_none());
+        assert_eq!(
+            native_for_assert.cursor_for_channel("channel1").unwrap(),
+            Some(80)
+        );
+
+        let queries = state.queries.lock().expect("mock query log").clone();
+        let before_queries: Vec<&str> = queries
+            .iter()
+            .filter_map(|query| query.get("before").map(String::as_str))
+            .collect();
+        for anchor in [
+            "post73", "post65", "post57", "post49", "post41", "post33", "post25", "post17",
+            "post9", "post1",
+        ] {
+            assert!(
+                before_queries.contains(&anchor),
+                "backfill never requested {anchor}: {before_queries:?}"
+            );
+        }
     }
 }

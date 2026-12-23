@@ -31,7 +31,7 @@ use crate::delivery::chunk_platform_text;
 use crate::{
     MAX_ERROR_BODY_BYTES, PairingAuth, pinned_http_client, read_error_body_bounded,
     resolve_and_validate, sanitize_url_error, scrub_error_preview, scrub_url_for_debug,
-    validate_identity_field, validate_outbound,
+    strip_error_control_sequences, validate_identity_field, validate_outbound,
 };
 
 /// Stable lowercase platform label.
@@ -124,7 +124,7 @@ impl SignalAuth {
 
     /// Replace every configured secret with the standard redaction marker.
     fn scrub(&self, raw: &str) -> String {
-        let mut scrubbed = raw.to_owned();
+        let mut scrubbed = strip_error_control_sequences(raw);
         match self {
             Self::None => {}
             Self::Bearer(token) => {
@@ -1860,6 +1860,17 @@ mod tests {
         let preview = scrub_signal_error(&raw, &auth);
         assert!(!preview.contains(&bearer), "{preview}");
         assert!(preview.contains("[REDACTED]"), "{preview}");
+    }
+
+    #[test]
+    fn error_scrubbing_strips_ansi_before_secret_replacement() {
+        let secret = "prefixSuffix";
+        let auth = SignalAuth::Bearer(Zeroizing::new(secret.to_owned()));
+        let preview = scrub_signal_error("prefix\u{1b}[31mSuffix\r\nterminal\u{1b}[2Jclear", &auth);
+        assert!(!preview.contains(secret), "{preview}");
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+        assert!(preview.contains("terminalclear"), "{preview}");
+        assert!(!preview.chars().any(char::is_control), "{preview}");
     }
 
     #[test]
