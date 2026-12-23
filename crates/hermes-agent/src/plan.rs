@@ -17,7 +17,7 @@ pub const PLAN_MODE_SYSTEM_NOTE: &str = "Read-only plan mode is active. Inspect 
 pub struct PlanMode {
     /// Whether read-only tool restrictions are active.
     pub enabled: bool,
-    /// Maximum allowed tool calls while active, clamped to `1..=256` by the interceptor.
+    /// Maximum allowed tool calls while active, clamped to `0..=256` by the interceptor.
     pub max_tool_calls: usize,
     /// Exact names of strictly read-only built-in tools permitted while active.
     pub allowed_read_only_tools: BTreeSet<String>,
@@ -52,10 +52,10 @@ pub struct PlanModeInterceptor {
 }
 
 impl PlanModeInterceptor {
-    /// Create an interceptor, clamping its call limit to `1..=256`.
+    /// Create an interceptor, clamping its call limit to `0..=256`.
     #[must_use]
     pub fn new(mut mode: PlanMode) -> Self {
-        mode.max_tool_calls = mode.max_tool_calls.clamp(1, 256);
+        mode.max_tool_calls = mode.max_tool_calls.clamp(0, 256);
         Self {
             mode,
             tool_calls: AtomicUsize::new(0),
@@ -102,6 +102,18 @@ impl ToolInterceptor for PlanModeInterceptor {
             ));
         }
         Ok(())
+    }
+
+    async fn before_tool(&self, _call: &ToolCall) -> HermesResult<()> {
+        Err(HermesError::Security(
+            "before_tool_call with session_id is required".to_owned(),
+        ))
+    }
+
+    async fn before_call(&self, _call: &ToolCall) -> HermesResult<()> {
+        Err(HermesError::Security(
+            "before_tool_call with session_id is required".to_owned(),
+        ))
     }
 }
 
@@ -276,7 +288,41 @@ mod tests {
             max_tool_calls: usize::MAX,
             ..PlanMode::default()
         });
-        assert_eq!(minimum.mode.max_tool_calls, 1);
+        assert_eq!(minimum.mode.max_tool_calls, 0);
         assert_eq!(maximum.mode.max_tool_calls, 256);
+    }
+
+    #[tokio::test]
+    async fn zero_call_limit_denies_every_allowlisted_tool() {
+        let interceptor = PlanModeInterceptor::new(PlanMode {
+            enabled: true,
+            max_tool_calls: 0,
+            ..PlanMode::default()
+        });
+        let session_id = SessionId::generate();
+        let error = interceptor
+            .before_tool_call(&call("read_file"), &session_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)));
+        assert_eq!(interceptor.tool_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn compatibility_hooks_fail_closed_without_a_session_id() {
+        let interceptor = enabled_interceptor();
+        for result in [
+            interceptor.before_tool(&call("read_file")).await,
+            interceptor.before_call(&call("read_file")).await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error,
+                HermesError::Security(message)
+                    if message == "before_tool_call with session_id is required"
+            ));
+        }
+        // The fail-closed compatibility hooks consume no admission budget.
+        assert_eq!(interceptor.tool_calls(), 0);
     }
 }

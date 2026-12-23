@@ -51,8 +51,10 @@ impl ApprovalRequest {
             reason,
             risk,
             request_id: None,
-            allow_always: true,
-            allow_session: true,
+            // A request grants only the single invocation unless the caller
+            // explicitly opts in to broader approval tiers.
+            allow_always: false,
+            allow_session: false,
             audience: ApprovalAudience::default(),
         }
     }
@@ -239,5 +241,23 @@ mod tests {
         assert!(!rendered.contains(&fixture), "{rendered}");
         assert!(!rendered.contains("hunter2-plain-value"), "{rendered}");
         assert!(!rendered.contains("echo"), "{rendered}");
+    }
+
+    #[test]
+    fn approval_request_denies_broader_tiers_unless_explicitly_opted_in() {
+        let request = ApprovalRequest::new(
+            SessionId("default-approval-session".to_owned()),
+            "terminal".to_owned(),
+            json!({"command": "true"}),
+            "terminal command requires approval".to_owned(),
+            RiskLevel::High,
+        );
+        assert!(!request.allow_always);
+        assert!(!request.allow_session);
+        assert_eq!(request.audience, ApprovalAudience::default());
+
+        let opted_in = request.with_approval_policy(true, true, ApprovalAudience::default());
+        assert!(opted_in.allow_always);
+        assert!(opted_in.allow_session);
     }
 }

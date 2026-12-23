@@ -9,6 +9,8 @@ use hermes_core::{HermesError, Message, Role, STEER_DISPLAY_KIND, SecretScope, T
 use hermes_providers::types::{CompletionMetadata, is_normal_stop_finish};
 use hermes_security::Redactor;
 
+use crate::hooks::is_bidi_or_format;
+
 const RETRY_NOTICE: &str = "The Hermes turn failed safely; please retry.";
 pub(crate) const VERIFY_EFFECTS_NOTICE: &str = "This turn did not complete. Some actions may already have run; verify their effects before resending.";
 
@@ -46,8 +48,9 @@ impl TurnFailureReason {
 
 /// User-facing copy for a turn that never produced a JSON-object tool call.
 ///
-/// The provider label is trimmed, stripped of control characters, and bounded so
-/// a hostile configuration cannot forge additional lines or exhaust the surface.
+/// The provider label is trimmed, stripped of control and invisible Unicode
+/// format characters, and bounded so a hostile configuration cannot forge
+/// additional lines or exhaust the surface.
 #[must_use]
 pub fn malformed_tool_call_copy(model: &str) -> String {
     let label = sanitized_failure_label(model);
@@ -60,11 +63,14 @@ pub fn malformed_tool_call_copy(model: &str) -> String {
 
 /// Build the typed `malformed_tool_call` failure returned to the turn caller.
 ///
-/// The copy is redacted with `secrets` before it reaches the surface, so a
-/// credential-shaped provider label can never leak through this path.
+/// The full provider label is redacted before the 80-character display label is
+/// truncated, then the rendered copy is redacted again after invisible format
+/// characters have been stripped. A credential can therefore never leak as a
+/// prefix at the truncation boundary or be reassembled by format stripping.
 #[must_use]
 pub fn malformed_tool_call_failure(model: &str, secrets: Option<&SecretScope>) -> HermesError {
-    let copy = Redactor::redact_text(&malformed_tool_call_copy(model), secrets);
+    let redacted_model = Redactor::redact_text(model, secrets);
+    let copy = Redactor::redact_text(&malformed_tool_call_copy(&redacted_model), secrets);
     HermesError::Provider(format!(
         "{}: {copy}",
         TurnFailureReason::MalformedToolCall.as_str()
@@ -91,7 +97,12 @@ pub fn failure_reason_from_error(error: &HermesError) -> Option<TurnFailureReaso
 
 fn sanitized_failure_label(model: &str) -> String {
     let mut label = String::new();
-    for character in model.trim().chars().take(MAX_FAILURE_LABEL_CHARS) {
+    for character in model
+        .trim()
+        .chars()
+        .filter(|character| !is_bidi_or_format(*character))
+        .take(MAX_FAILURE_LABEL_CHARS)
+    {
         if character.is_control() {
             if !label.ends_with(' ') {
                 label.push(' ');
@@ -115,12 +126,30 @@ pub const LOST_CHAT_TURN_NOTICE: &str = "Hermes restarted before it finished you
 /// Display kind of the Hermes-authored assistant row that closes a failed turn.
 pub const FAILED_TURN_DISPLAY_KIND: &str = "failed_turn";
 
+/// Provenance of a candidate row passed to [`untyped_failed_turn_display_kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedTurnRowOrigin {
+    /// A row read back from durable storage without a persisted display kind.
+    LegacyStored,
+    /// A row emitted by the live turn loop, including model-authored text.
+    Live,
+}
+
 /// Return [`FAILED_TURN_DISPLAY_KIND`] for an untyped failed-turn boundary row persisted before
-/// the closers tagged it, mirroring the upstream read-side helper. The notice comparison trims
-/// surrounding whitespace but is otherwise exact, so a real reply quoting a notice stays a reply.
+/// the closers tagged it, mirroring the upstream read-side helper.
+///
+/// Only [`FailedTurnRowOrigin::LegacyStored`] rows qualify. Live assistant text is never
+/// inspected, so a model reply that copies a notice verbatim cannot claim the display kind.
+/// The notice comparison trims surrounding whitespace but is otherwise exact, so a real reply
+/// quoting a notice stays a reply.
 #[must_use]
-pub fn untyped_failed_turn_display_kind(role: Role, content: &str) -> Option<&'static str> {
-    (role == Role::Assistant
+pub fn untyped_failed_turn_display_kind(
+    role: Role,
+    content: &str,
+    origin: FailedTurnRowOrigin,
+) -> Option<&'static str> {
+    (origin == FailedTurnRowOrigin::LegacyStored
+        && role == Role::Assistant
         && matches!(
             content.trim(),
             RETRY_NOTICE | VERIFY_EFFECTS_NOTICE | LOST_CHAT_TURN_NOTICE
@@ -337,9 +366,8 @@ fn malformed_argument_looks_truncated(call: &ToolCall) -> bool {
         return false;
     }
     let trimmed = raw.trim();
-    (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && !trimmed.ends_with('}')
-        && !trimmed.ends_with(']')
+    (trimmed.starts_with('{') && !trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && !trimmed.ends_with(']'))
 }
 
 /// Judge malformed arguments by call position, never by a shared tool name.
@@ -356,9 +384,11 @@ pub fn plan_tool_argument_batch(
         .collect();
     let truncated = !malformed_indices.is_empty()
         && (finish_reason == "length"
-            || malformed_indices
-                .iter()
-                .any(|index| malformed_argument_looks_truncated(&calls[*index])));
+            || malformed_indices.iter().any(|index| {
+                calls
+                    .get(*index)
+                    .is_some_and(malformed_argument_looks_truncated)
+            }));
     let action = if truncated {
         ToolArgumentBatchAction::RetryResponse
     } else if malformed_indices.is_empty() {
@@ -439,8 +469,8 @@ pub fn is_no_effect_read_name(resolved_name: &str, _arguments: &serde_json::Valu
 /// over `storage_offset`, allowing callers to retain the correct boundary after in-place
 /// compaction. An absent, non-user, steer-tagged, or out-of-range anchor is rejected and
 /// uses `storage_offset` when it is in bounds. An offset beyond the message count falls
-/// back to the last user message, or an empty slice when no user message exists. The
-/// returned slice is also empty when the selected boundary resolves to the end of
+/// back to the last non-steer user message, or an empty slice when no such message exists.
+/// The returned slice is also empty when the selected boundary resolves to the end of
 /// `messages`.
 #[must_use]
 pub fn failed_turn_slice(
@@ -460,10 +490,13 @@ pub fn failed_turn_slice(
         _ if storage_offset <= messages.len() => storage_offset,
         _ => messages
             .iter()
-            .rposition(|message| message.role == Role::User)
+            .rposition(|message| {
+                message.role == Role::User
+                    && message.display_kind.as_deref() != Some(STEER_DISPLAY_KIND)
+            })
             .unwrap_or(messages.len()),
     };
-    &messages[start..]
+    messages.get(start..).unwrap_or_default()
 }
 
 /// Return retry guidance based only on activity in the failed turn's message suffix.
@@ -490,6 +523,12 @@ pub fn failed_turn_notice(
 
 /// Maximum ticketed steering instructions one turn remembers at a time.
 pub const MAX_TRACKED_STEERS: usize = 256;
+
+/// Maximum unadmitted delivery tickets tracked without an admission record.
+///
+/// Unadmitted `deliver` calls are untrusted bookkeeping; capping them separately
+/// keeps them from consuming the admission budget and refusing real steers.
+const MAX_UNKNOWN_STEER_TICKETS: usize = MAX_TRACKED_STEERS / 8;
 
 /// Notice used when queued corrections could not be reconciled at all.
 ///
@@ -573,11 +612,14 @@ impl SteerEvidenceLedger {
 
     /// Record that `ticket` was admitted (buffered) for a turn.
     ///
-    /// Returns `false` when the ledger already holds the maximum number of
-    /// tracked instructions; the caller must reject the admission.
+    /// Re-admission succeeds only while the existing record is still `Queued`.
+    /// A ticket that was already delivered, answered, or settled cannot be
+    /// admitted again. Returns `false` when the ledger already holds the
+    /// maximum number of tracked instructions; the caller must reject the
+    /// admission.
     pub fn admit(&mut self, ticket: u64) -> bool {
-        if self.deliveries.contains_key(&ticket) {
-            return true;
+        if let Some(state) = self.deliveries.get(&ticket) {
+            return *state == SteerDelivery::Queued;
         }
         if self.deliveries.len() >= MAX_TRACKED_STEERS {
             return false;
@@ -590,6 +632,8 @@ impl SteerEvidenceLedger {
     ///
     /// An unadmitted ticket is remembered as delivered without evidence
     /// instead of being dropped, so reconciliation can report it as unknown.
+    /// Those unadmitted records are separately bounded so a stream of unknown
+    /// tickets cannot consume the capacity reserved for real admissions.
     pub fn deliver(&mut self, ticket: u64) {
         match self.deliveries.get(&ticket).copied() {
             Some(SteerDelivery::Queued) => {
@@ -597,7 +641,14 @@ impl SteerEvidenceLedger {
             }
             Some(_) => {}
             None => {
-                if self.deliveries.len() < MAX_TRACKED_STEERS {
+                let unknown_tickets = self
+                    .deliveries
+                    .values()
+                    .filter(|state| **state == SteerDelivery::DeliveredUnknown)
+                    .count();
+                if unknown_tickets < MAX_UNKNOWN_STEER_TICKETS
+                    && self.deliveries.len() < MAX_TRACKED_STEERS
+                {
                     self.deliveries
                         .insert(ticket, SteerDelivery::DeliveredUnknown);
                 }
@@ -645,6 +696,8 @@ impl SteerEvidenceLedger {
     ///
     /// A ticket that is still buffered is `Pending` no matter what was
     /// recorded: settlement returns it to its queue place where it runs once.
+    /// A `Queued` ticket that is no longer buffered was taken without recorded
+    /// delivery evidence, so it is `Unknown` rather than resendable `Pending`.
     #[must_use]
     pub fn reconcile(&self, buffered: &BTreeSet<u64>) -> BTreeMap<u64, SteerEvidence> {
         let mut states = BTreeMap::new();
@@ -653,10 +706,11 @@ impl SteerEvidenceLedger {
                 SteerEvidence::Pending
             } else {
                 match state {
-                    SteerDelivery::Queued => SteerEvidence::Pending,
                     SteerDelivery::Delivered => SteerEvidence::NeedsConfirmation,
                     SteerDelivery::Answered => SteerEvidence::Consumed,
-                    SteerDelivery::DeliveredUnknown => SteerEvidence::Unknown,
+                    SteerDelivery::Queued | SteerDelivery::DeliveredUnknown => {
+                        SteerEvidence::Unknown
+                    }
                 }
             };
             states.insert(*ticket, evidence);
@@ -839,6 +893,22 @@ mod tests {
     }
 
     #[test]
+    fn stale_storage_offset_fallback_skips_steer_tagged_user_rows() {
+        let mut steer = Message::user("queued correction");
+        steer.display_kind = Some(STEER_DISPLAY_KIND.to_owned());
+        let messages = vec![Message::user("current"), assistant_call("current"), steer];
+
+        assert_eq!(
+            failed_turn_slice(&messages, None, messages.len() + 1),
+            &messages[..]
+        );
+        assert_eq!(
+            failed_turn_notice(&messages, None, messages.len() + 1),
+            VERIFY_EFFECTS_NOTICE
+        );
+    }
+
+    #[test]
     fn stale_storage_offset_without_user_returns_empty() {
         let messages = vec![
             Message::system("summary"),
@@ -904,25 +974,45 @@ mod tests {
         );
         for notice in [RETRY_NOTICE, VERIFY_EFFECTS_NOTICE, LOST_CHAT_TURN_NOTICE] {
             assert_eq!(
-                untyped_failed_turn_display_kind(Role::Assistant, notice),
+                untyped_failed_turn_display_kind(
+                    Role::Assistant,
+                    notice,
+                    FailedTurnRowOrigin::LegacyStored
+                ),
                 Some(FAILED_TURN_DISPLAY_KIND)
+            );
+            // A live assistant reply that copies the notice verbatim never
+            // claims the failed-turn display kind.
+            assert_eq!(
+                untyped_failed_turn_display_kind(
+                    Role::Assistant,
+                    notice,
+                    FailedTurnRowOrigin::Live
+                ),
+                None
             );
         }
         assert_eq!(
             untyped_failed_turn_display_kind(
                 Role::Assistant,
-                &format!("\n{LOST_CHAT_TURN_NOTICE}\t")
+                &format!("\n{LOST_CHAT_TURN_NOTICE}\t"),
+                FailedTurnRowOrigin::LegacyStored
             ),
             Some(FAILED_TURN_DISPLAY_KIND)
         );
         assert_eq!(
-            untyped_failed_turn_display_kind(Role::User, LOST_CHAT_TURN_NOTICE),
+            untyped_failed_turn_display_kind(
+                Role::User,
+                LOST_CHAT_TURN_NOTICE,
+                FailedTurnRowOrigin::LegacyStored
+            ),
             None
         );
         assert_eq!(
             untyped_failed_turn_display_kind(
                 Role::Assistant,
-                &format!("Quoted: {LOST_CHAT_TURN_NOTICE}")
+                &format!("Quoted: {LOST_CHAT_TURN_NOTICE}"),
+                FailedTurnRowOrigin::LegacyStored
             ),
             None
         );
@@ -1149,6 +1239,19 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_closing_delimiters_are_treated_as_truncated() {
+        for raw in ["{\"items\": [1]", "[\"unterminated}"] {
+            let plan = plan_tool_argument_batch(
+                &[argument_call("call_bad", "read_file", json!(raw))],
+                "tool_calls",
+                |_| true,
+            );
+            assert!(plan.truncated, "raw={raw}");
+            assert_eq!(plan.action, ToolArgumentBatchAction::RetryResponse);
+        }
+    }
+
+    #[test]
     fn effectful_or_unknown_siblings_keep_whole_response_retry() {
         for name in ["write_file", "memory", "deferred_lookup"] {
             let calls = vec![
@@ -1293,6 +1396,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn malformed_tool_call_failure_redacts_before_truncating_the_label() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz";
+        // The 80-character label ends partway through the credential; redacting
+        // the truncated copy would leave its visible prefix in the message.
+        let model = format!("{} {secret} trailing", "p".repeat(70));
+        let failure = malformed_tool_call_failure(&model, None);
+        let HermesError::Provider(message) = &failure else {
+            panic!("expected a typed provider failure");
+        };
+        assert!(!message.contains(secret), "{message}");
+        assert!(!message.contains("sk-abcdef"), "{message}");
+        assert!(message.contains("[REDACTE"), "{message}");
+    }
+
+    #[test]
+    fn malformed_tool_call_copy_strips_format_characters_and_redacts_reassembled_secrets() {
+        let copy = malformed_tool_call_copy("provider\u{202E}name\u{200B} suffix");
+        assert!(copy.starts_with("providername suffix kept sending"));
+        assert!(!copy.chars().any(is_bidi_or_format));
+
+        let secret = format!("sk-{}", "a".repeat(20));
+        let split = format!("{}{}{}", &secret[..8], '\u{200B}', &secret[8..]);
+        let failure = malformed_tool_call_failure(&split, None);
+        let HermesError::Provider(message) = &failure else {
+            panic!("expected a typed provider failure");
+        };
+        assert!(!message.contains(&secret), "{message}");
+        assert!(message.contains("[REDACTED]"), "{message}");
+    }
+
     fn states(entries: &[(u64, SteerEvidence)]) -> BTreeMap<u64, SteerEvidence> {
         entries.iter().copied().collect()
     }
@@ -1321,16 +1455,21 @@ mod tests {
     fn steer_evidence_never_downgrades_or_invents_an_answer() {
         let mut ledger = SteerEvidenceLedger::new();
         assert!(ledger.admit(1));
-        ledger.deliver(1);
-        ledger.note_model_response();
-        // A repeated admission keeps the existing (advanced) state.
         assert!(ledger.admit(1));
+        assert_eq!(ledger.evidence(1), Some(SteerEvidence::Pending));
+
+        ledger.deliver(1);
+        assert!(!ledger.admit(1));
+        assert_eq!(ledger.evidence(1), Some(SteerEvidence::NeedsConfirmation));
+        ledger.note_model_response();
+        assert!(!ledger.admit(1));
         assert_eq!(ledger.evidence(1), Some(SteerEvidence::Consumed));
         // A later drain callback cannot move it back.
         ledger.deliver(1);
         assert_eq!(ledger.evidence(1), Some(SteerEvidence::Consumed));
         // A response boundary invents no evidence for unadmitted tickets.
         ledger.deliver(2);
+        assert!(!ledger.admit(2));
         ledger.note_model_response();
         assert_eq!(ledger.evidence(2), Some(SteerEvidence::Unknown));
     }
@@ -1340,6 +1479,7 @@ mod tests {
         let mut ledger = SteerEvidenceLedger::new();
         assert!(ledger.admit(11));
         assert!(ledger.admit(12));
+        assert!(ledger.admit(13));
         ledger.deliver(11);
         ledger.note_model_response();
         ledger.deliver(12);
@@ -1348,8 +1488,11 @@ mod tests {
         let reconciled = ledger.reconcile(&buffered);
         assert_eq!(reconciled.get(&11), Some(&SteerEvidence::Consumed));
         assert_eq!(reconciled.get(&12), Some(&SteerEvidence::Pending));
+        assert_eq!(reconciled.get(&13), Some(&SteerEvidence::Unknown));
+        assert!(!SteerEvidence::Unknown.is_resendable());
         // Reconciliation never mutates the ledger.
         assert_eq!(ledger.evidence(12), Some(SteerEvidence::NeedsConfirmation));
+        assert_eq!(ledger.evidence(13), Some(SteerEvidence::Pending));
     }
 
     #[test]
@@ -1367,6 +1510,21 @@ mod tests {
         assert_eq!(ledger.len(), 2);
         assert_eq!(ledger.evidence(3), Some(SteerEvidence::Pending));
         assert_eq!(ledger.evidence(4), None);
+    }
+
+    #[test]
+    fn unadmitted_deliveries_are_bounded_without_blocking_new_admissions() {
+        let mut ledger = SteerEvidenceLedger::new();
+        for ticket in 0..(MAX_TRACKED_STEERS as u64 * 2) {
+            ledger.deliver(ticket);
+        }
+        assert_eq!(ledger.len(), MAX_UNKNOWN_STEER_TICKETS);
+        assert_eq!(ledger.evidence(0), Some(SteerEvidence::Unknown));
+        assert_eq!(ledger.evidence(MAX_UNKNOWN_STEER_TICKETS as u64), None);
+
+        assert!(ledger.admit(u64::MAX));
+        assert_eq!(ledger.evidence(u64::MAX), Some(SteerEvidence::Pending));
+        assert_eq!(ledger.len(), MAX_UNKNOWN_STEER_TICKETS + 1);
     }
 
     #[test]

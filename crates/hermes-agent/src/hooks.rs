@@ -3,14 +3,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use hermes_core::paths::split_trusted_os_prefix;
 use hermes_core::{HermesError, HermesResult, SecretScope, SessionId, ToolCall};
-use hermes_security::Redactor;
+use hermes_security::{PathPolicy, Redactor, strip_windows_verbatim_drive};
 use hermes_terminal::{
     build_clean_env, capture_bounded, kill_optional_process_group, wait_and_cleanup_group,
 };
@@ -175,14 +175,16 @@ impl ShellHookInterceptor {
         let Some(payload) = self.redacted_payload(event, call, session_id)? else {
             return Ok(Self::failure(config, event, "stdin_limit"));
         };
-        validate_workspace_root(&self.workspace_root)?;
+        // Pin the directory after validation so the hook cannot follow a
+        // symlink that replaces the workspace root between check and spawn.
+        let pinned_root = pin_workspace_root(&self.workspace_root)?;
         let (program, args) = config.command.split_first().ok_or_else(|| {
             HermesError::Validation("shell hook command argv must not be empty".to_owned())
         })?;
         let mut command = Command::new(program);
         command
             .args(args)
-            .current_dir(&self.workspace_root)
+            .current_dir(pinned_root.root())
             .env_clear()
             .envs(clean_environment())
             .stdin(Stdio::piped())
@@ -192,7 +194,9 @@ impl ShellHookInterceptor {
         #[cfg(unix)]
         command.process_group(0);
 
-        let Ok(mut child) = command.spawn() else {
+        let spawn_result = command.spawn();
+        drop(pinned_root);
+        let Ok(mut child) = spawn_result else {
             return Ok(Self::failure(config, event, "spawn"));
         };
         let mut guard = HookProcessGuard::new(child.id());
@@ -345,7 +349,7 @@ impl ShellHookInterceptor {
 /// Covers the complete Unicode 16.0 General Category `Cf` set plus invisible
 /// joiners/fillers so zero-width or tag characters cannot disguise hook output
 /// or split a credential across the first redaction pass.
-const fn is_bidi_or_format(character: char) -> bool {
+pub(crate) const fn is_bidi_or_format(character: char) -> bool {
     matches!(
         character,
         '\u{00AD}'
@@ -391,6 +395,18 @@ impl ToolInterceptor for ShellHookInterceptor {
                 Ok(())
             }
         }
+    }
+
+    async fn before_tool(&self, _call: &ToolCall) -> HermesResult<()> {
+        Err(HermesError::Security(
+            "before_tool_call with session_id is required".to_owned(),
+        ))
+    }
+
+    async fn before_call(&self, _call: &ToolCall) -> HermesResult<()> {
+        Err(HermesError::Security(
+            "before_tool_call with session_id is required".to_owned(),
+        ))
     }
 
     async fn after_tool_call(&self, call: &ToolCall, _result: &ToolResult, session_id: &SessionId) {
@@ -455,6 +471,19 @@ fn validate_workspace_root(path: &Path) -> HermesResult<()> {
             "shell hook workspace root must not be empty".to_owned(),
         ));
     }
+    if !path.is_absolute() {
+        return Err(HermesError::Validation(
+            "shell hook workspace root must be an absolute path".to_owned(),
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return Err(HermesError::Security(
+            "shell hook workspace root must not contain '.' or '..' components".to_owned(),
+        ));
+    }
     // Only a trusted OS-level prefix, such as macOS `/var` -> `/private/var`,
     // is resolved. Every component prefix below it is inspected with
     // `symlink_metadata` so neither the leaf nor any ancestor may traverse a
@@ -481,6 +510,33 @@ fn validate_workspace_root(path: &Path) -> HermesResult<()> {
         }
     }
     Ok(())
+}
+
+/// Validate and pin the workspace root for one hook invocation.
+///
+/// [`PathPolicy::new`] canonicalizes the root and, on Unix, opens it with
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, so the descriptor keeps
+/// naming the verified directory even if its path is relinked during the call.
+/// The canonical path is captured before pinning and compared afterwards so a
+/// replacement between validation and open fails closed.
+fn pin_workspace_root(path: &Path) -> HermesResult<PathPolicy> {
+    validate_workspace_root(path)?;
+    let expected = path
+        .canonicalize()
+        .map(|canonical| strip_windows_verbatim_drive(&canonical))
+        .map_err(|error| {
+            HermesError::Validation(format!(
+                "shell hook workspace root could not be resolved: {}",
+                error.kind()
+            ))
+        })?;
+    let policy = PathPolicy::new(path)?;
+    if policy.root() != expected {
+        return Err(HermesError::Security(
+            "shell hook workspace root changed during validation".to_owned(),
+        ));
+    }
+    Ok(policy)
 }
 
 struct BoundedJsonWriter {
@@ -654,6 +710,28 @@ mod tests {
         assert!(!directory.path().join("hook-ran").exists());
     }
 
+    #[tokio::test]
+    async fn compatibility_hooks_fail_closed_without_a_session_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let hook = interceptor(
+            &directory,
+            config("printf ran > compatibility-ran; printf '{\"decision\":\"allow\"}'"),
+            Arc::new(SecretScope::in_memory()),
+        );
+        for result in [
+            hook.before_tool(&call(json!({}))).await,
+            hook.before_call(&call(json!({}))).await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error,
+                HermesError::Security(message)
+                    if message == "before_tool_call with session_id is required"
+            ));
+        }
+        assert!(!directory.path().join("compatibility-ran").exists());
+    }
+
     #[test]
     fn empty_or_invalid_argv_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
@@ -716,6 +794,48 @@ mod tests {
             Arc::new(SecretScope::in_memory()),
         );
         assert!(matches!(empty_result, Err(HermesError::Validation(_))));
+    }
+
+    #[test]
+    fn workspace_root_rejects_relative_and_dot_components() {
+        let directory = tempfile::tempdir().unwrap();
+        for path in [
+            PathBuf::from("relative/workspace"),
+            PathBuf::from("./workspace"),
+            Path::new("/tmp/../tmp/workspace").to_path_buf(),
+        ] {
+            let result = ShellHookInterceptor::new(
+                vec![config("true")],
+                path,
+                Arc::new(SecretScope::in_memory()),
+            );
+            assert!(matches!(
+                result,
+                Err(HermesError::Validation(_) | HermesError::Security(_))
+            ));
+        }
+        // A normal absolute directory still validates.
+        validate_workspace_root(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn validated_workspace_root_is_pinned_and_relinking_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let pinned = pin_workspace_root(&workspace).unwrap();
+        assert_eq!(pinned.root(), workspace.canonicalize().unwrap());
+
+        // Replace the validated directory with a symlink before the next pin.
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let displaced = directory.path().join("workspace-displaced");
+        fs::rename(&workspace, &displaced).unwrap();
+        std::os::unix::fs::symlink(&outside, &workspace).unwrap();
+        assert!(matches!(
+            pin_workspace_root(&workspace),
+            Err(HermesError::Security(_))
+        ));
     }
 
     #[tokio::test]
