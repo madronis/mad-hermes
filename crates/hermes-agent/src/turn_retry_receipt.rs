@@ -149,6 +149,7 @@ impl RetryReceipt {
 pub struct RetryReceiptLog {
     open: HashMap<RetryCause, RetryReceipt>,
     resolved: Vec<RetryReceipt>,
+    dropped_receipts: u32,
 }
 
 impl RetryReceiptLog {
@@ -156,6 +157,12 @@ impl RetryReceiptLog {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return how many closed receipts exceeded the retained-list bound.
+    #[must_use]
+    pub const fn dropped_receipts(&self) -> u32 {
+        self.dropped_receipts
     }
 
     /// Return whether the log currently holds an open episode.
@@ -192,28 +199,23 @@ impl RetryReceiptLog {
             .saturating_add(waited_ms)
             .min(MAX_RETRY_WAIT_MS);
         if discarded {
-            let total = visible_chars(response_text);
-            let delivered = visible_chars(delivered_text).min(total);
-            receipt.delivered_chars = receipt
-                .delivered_chars
-                .saturating_add(delivered)
-                .min(MAX_RETRY_CHARS);
-            receipt.discarded_chars = receipt
-                .discarded_chars
-                .saturating_add(total.saturating_sub(delivered))
-                .min(MAX_RETRY_CHARS);
+            let _ = note_discarded_chars(receipt, response_text, delivered_text);
         }
     }
 
     /// Close the open episode for `cause`, if any.
     ///
     /// Closing the same cause again returns `None` and never rewrites the first
-    /// resolution, so one episode produces one receipt.
+    /// resolution, so one episode produces one receipt. Resolved receipts past
+    /// [`MAX_RETRY_RECEIPTS`] are counted in [`Self::dropped_receipts`] rather
+    /// than silently discarded.
     pub fn resolve(&mut self, cause: RetryCause, outcome: RetryOutcome) -> Option<RetryReceipt> {
         let mut receipt = self.open.remove(&cause)?;
         receipt.outcome = outcome;
         if self.resolved.len() < MAX_RETRY_RECEIPTS {
             self.resolved.push(receipt.clone());
+        } else {
+            self.dropped_receipts = self.dropped_receipts.saturating_add(1);
         }
         Some(receipt)
     }
@@ -237,6 +239,32 @@ impl RetryReceiptLog {
     pub fn take_all(&mut self) -> Vec<RetryReceipt> {
         std::mem::take(&mut self.resolved)
     }
+}
+
+/// Accumulate discarded/delivered visible characters into one receipt.
+///
+/// Returns `false` without scanning when both counters already sit at
+/// [`MAX_RETRY_CHARS`], so a hostile retry stream cannot keep paying an O(N)
+/// `chars().count()` cost after the counters can no longer change.
+fn note_discarded_chars(
+    receipt: &mut RetryReceipt,
+    response_text: Option<&str>,
+    delivered_text: Option<&str>,
+) -> bool {
+    if receipt.delivered_chars >= MAX_RETRY_CHARS && receipt.discarded_chars >= MAX_RETRY_CHARS {
+        return false;
+    }
+    let total = visible_chars(response_text);
+    let delivered = visible_chars(delivered_text).min(total);
+    receipt.delivered_chars = receipt
+        .delivered_chars
+        .saturating_add(delivered)
+        .min(MAX_RETRY_CHARS);
+    receipt.discarded_chars = receipt
+        .discarded_chars
+        .saturating_add(total.saturating_sub(delivered))
+        .min(MAX_RETRY_CHARS);
+    true
 }
 
 /// Count visible characters in a response carrier without retaining its text.
@@ -409,5 +437,45 @@ mod tests {
         assert_eq!(restored.waited_ms, 0);
         assert_eq!(restored.cause, RetryCause::ProviderDelay);
         assert_eq!(restored.outcome, RetryOutcome::Aborted);
+    }
+
+    #[test]
+    fn saturated_char_counters_skip_further_visible_scans() {
+        let mut receipt = RetryReceipt {
+            cause: RetryCause::InvalidToolArgs,
+            attempts: 1,
+            discarded_chars: MAX_RETRY_CHARS,
+            delivered_chars: MAX_RETRY_CHARS,
+            waited_ms: 0,
+            outcome: RetryOutcome::Exhausted,
+        };
+        let oversized = "x".repeat(64);
+        assert!(!note_discarded_chars(
+            &mut receipt,
+            Some(&oversized),
+            Some(&oversized)
+        ));
+        assert_eq!(receipt.discarded_chars, MAX_RETRY_CHARS);
+        assert_eq!(receipt.delivered_chars, MAX_RETRY_CHARS);
+    }
+
+    #[test]
+    fn dropped_receipts_are_counted_instead_of_silently_lost() {
+        let mut log = RetryReceiptLog::new();
+        for _ in 0..(MAX_RETRY_RECEIPTS + 5) {
+            log.note_attempt(
+                RetryCause::InvalidToolArgs,
+                None,
+                None,
+                false,
+                Duration::ZERO,
+            );
+            assert!(
+                log.resolve(RetryCause::InvalidToolArgs, RetryOutcome::Succeeded)
+                    .is_some()
+            );
+        }
+        assert_eq!(log.take_all().len(), MAX_RETRY_RECEIPTS);
+        assert_eq!(log.dropped_receipts(), 5);
     }
 }

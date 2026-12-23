@@ -39,6 +39,13 @@ pub struct UsageAnchor {
     /// Fingerprint of the whole priced prefix.
     #[serde(default)]
     pub base_prefix_fp: Option<u64>,
+    /// Fingerprint of the assistant reply this anchor priced, when known.
+    ///
+    /// Older anchors and callers that only know the prompt prefix leave this
+    /// unset. When set, the delta walk skips the first assistant row only if it
+    /// is this exact reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced_reply_fp: Option<u64>,
     /// Whether the reply this anchor priced was discarded for a retry.
     #[serde(default, skip_serializing_if = "is_false")]
     pub prompt_only: bool,
@@ -61,6 +68,29 @@ fn feed_separator(hash: &mut u64, tag: u8) {
     *hash = hash.wrapping_mul(FNV_PRIME);
 }
 
+/// Bytes sampled from each end of an encoded attachment payload.
+const ATTACHMENT_FINGERPRINT_SAMPLE_BYTES: usize = 64;
+
+/// Feed a bounded content sample alongside an attachment payload length.
+///
+/// Hashing the whole base64 payload would make a large image dominate every
+/// compaction check, so a fixed-size head and tail sample provides a content
+/// signal without letting one attachment set the fingerprint cost.
+fn feed_attachment_sample(hash: &mut u64, data_base64: &str) {
+    let bytes = data_base64.as_bytes();
+    let head_end = bytes.len().min(ATTACHMENT_FINGERPRINT_SAMPLE_BYTES);
+    if let Some(head) = bytes.get(..head_end) {
+        feed_bytes(hash, head);
+    }
+    feed_separator(hash, 0xef);
+    let tail_start = bytes
+        .len()
+        .saturating_sub(ATTACHMENT_FINGERPRINT_SAMPLE_BYTES);
+    if let Some(tail) = bytes.get(tail_start..) {
+        feed_bytes(hash, tail);
+    }
+}
+
 fn role_tag(role: Role) -> u8 {
     match role {
         Role::System => 0,
@@ -70,17 +100,25 @@ fn role_tag(role: Role) -> u8 {
     }
 }
 
-/// Fingerprint one message's role, visible text, reasoning, and tool calls.
+/// Fingerprint one message's role, visible text, reasoning, tool calls, and
+/// attachments.
 ///
-/// Attachment payloads are sized rather than hashed so a large base64 image does
-/// not dominate a compaction check; the count still changes the fingerprint.
+/// Attachment payloads are sized and sampled rather than fully hashed so a
+/// large base64 image does not dominate a compaction check. Each attachment's
+/// media type, encoded payload length, bounded content sample, and detail hint
+/// still change the fingerprint, so replacing one payload with another is
+/// visible without paying the full payload cost.
 fn fingerprint_message(message: &Message) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
     feed_separator(&mut hash, role_tag(message.role));
     feed_bytes(&mut hash, message.content.as_bytes());
     feed_separator(&mut hash, 0xff);
-    if let Some(reasoning) = message.reasoning.as_deref() {
-        feed_bytes(&mut hash, reasoning.as_bytes());
+    match message.reasoning.as_deref() {
+        Some(reasoning) => {
+            feed_separator(&mut hash, 1);
+            feed_bytes(&mut hash, reasoning.as_bytes());
+        }
+        None => feed_separator(&mut hash, 0),
     }
     feed_separator(&mut hash, 0xfe);
     for call in &message.tool_calls {
@@ -91,16 +129,48 @@ fn fingerprint_message(message: &Message) -> u64 {
         feed_bytes(&mut hash, call.arguments.to_string().as_bytes());
         feed_separator(&mut hash, 0xfb);
     }
-    if let Some(tool_call_id) = message.tool_call_id.as_deref() {
-        feed_bytes(&mut hash, tool_call_id.as_bytes());
+    match message.tool_call_id.as_deref() {
+        Some(tool_call_id) => {
+            feed_separator(&mut hash, 1);
+            feed_bytes(&mut hash, tool_call_id.as_bytes());
+        }
+        None => feed_separator(&mut hash, 0),
     }
     feed_separator(&mut hash, 0xfa);
-    if let Some(name) = message.name.as_deref() {
-        feed_bytes(&mut hash, name.as_bytes());
+    match message.name.as_deref() {
+        Some(name) => {
+            feed_separator(&mut hash, 1);
+            feed_bytes(&mut hash, name.as_bytes());
+        }
+        None => feed_separator(&mut hash, 0),
     }
     feed_separator(&mut hash, 0xf9);
     feed_bytes(&mut hash, &(message.images.len() as u64).to_le_bytes());
+    for image in &message.images {
+        feed_bytes(&mut hash, image.media_type.as_bytes());
+        feed_separator(&mut hash, 0xf8);
+        feed_bytes(&mut hash, &(image.data_base64.len() as u64).to_le_bytes());
+        feed_separator(&mut hash, 0xf3);
+        feed_attachment_sample(&mut hash, &image.data_base64);
+        feed_separator(&mut hash, 0xf7);
+        match image.detail.as_deref() {
+            Some(detail) => {
+                feed_separator(&mut hash, 1);
+                feed_bytes(&mut hash, detail.as_bytes());
+            }
+            None => feed_separator(&mut hash, 0),
+        }
+        feed_separator(&mut hash, 0xf6);
+    }
     feed_bytes(&mut hash, &(message.videos.len() as u64).to_le_bytes());
+    for video in &message.videos {
+        feed_bytes(&mut hash, video.media_type.as_bytes());
+        feed_separator(&mut hash, 0xf5);
+        feed_bytes(&mut hash, &(video.data_base64.len() as u64).to_le_bytes());
+        feed_separator(&mut hash, 0xf2);
+        feed_attachment_sample(&mut hash, &video.data_base64);
+        feed_separator(&mut hash, 0xf4);
+    }
     hash
 }
 
@@ -156,24 +226,57 @@ pub fn capture_usage_anchor(messages: &[Message], usage: TokenUsage) -> Option<U
         base_last_role: last.map(|message| message.role),
         base_last_fp: last.map(fingerprint_message),
         base_prefix_fp: Some(fingerprint_prefix(messages)),
+        priced_reply_fp: None,
         prompt_only: false,
     })
 }
 
+/// Capture provider usage and record the assistant reply the request priced.
+///
+/// Callers that have the completed reply use this variant so the delta walk can
+/// distinguish that exact row from a consecutive or retried usage-less assistant
+/// message.
+#[must_use]
+pub fn capture_usage_anchor_with_reply(
+    messages: &[Message],
+    usage: TokenUsage,
+    reply: &Message,
+) -> Option<UsageAnchor> {
+    let mut anchor = capture_usage_anchor(messages, usage)?;
+    anchor.record_priced_reply(reply);
+    Some(anchor)
+}
+
+impl UsageAnchor {
+    /// Record the fingerprint of the assistant reply this anchor priced.
+    ///
+    /// Non-assistant messages are ignored because an anchor only owns a reply
+    /// when the priced completion was an assistant turn.
+    pub fn record_priced_reply(&mut self, reply: &Message) {
+        if reply.role == Role::Assistant {
+            self.priced_reply_fp = Some(fingerprint_message(reply));
+        }
+    }
+}
+
 /// Return the transcript suffix whose tokens the anchor did not price.
 ///
-/// The first assistant row is skipped only when the anchor owns that reply.
-/// A prompt-only anchor owns no reply, so nothing is skipped.
+/// The first assistant row is skipped only when the anchor owns that reply and
+/// the recorded fingerprint matches it exactly. A consecutive or retried
+/// unpriced assistant message is therefore never silently dropped. A
+/// prompt-only anchor owns no reply, and an anchor without a recorded reply
+/// fingerprint cannot prove ownership, so neither skips anything.
 #[must_use]
 pub fn unpriced_delta<'a>(messages: &'a [Message], anchor: &UsageAnchor) -> &'a [Message] {
     let start = anchor.base_count.min(messages.len());
     let delta = &messages[start..];
-    if !anchor.prompt_only
-        && delta
-            .first()
-            .is_some_and(|message| message.role == Role::Assistant)
-    {
-        &delta[1..]
+    let owns_first = anchor.priced_reply_fp.is_some_and(|fingerprint| {
+        delta.first().is_some_and(|message| {
+            message.role == Role::Assistant && fingerprint_message(message) == fingerprint
+        })
+    });
+    if !anchor.prompt_only && owns_first {
+        delta.get(1..).unwrap_or(&[])
     } else {
         delta
     }
@@ -213,6 +316,7 @@ pub fn release_discarded_reply(anchor: &UsageAnchor, messages: &[Message]) -> Op
     }
     let mut released = anchor.clone();
     released.completion_tokens = 0;
+    released.priced_reply_fp = None;
     released.prompt_only = true;
     Some(released)
 }
@@ -239,7 +343,7 @@ pub fn restore_persisted(messages: &[Message], value: &serde_json::Value) -> Opt
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hermes_core::ToolCall;
+    use hermes_core::{ImageInput, ToolCall, VideoInput};
     use serde_json::json;
 
     use super::*;
@@ -279,9 +383,11 @@ mod tests {
     #[test]
     fn anchored_reading_skips_the_owned_reply_then_estimates_the_rest() {
         let messages = transcript();
-        let anchor = capture_usage_anchor(&messages[..2], usage(100, 0)).unwrap();
+        let reply = Message::assistant("accepted reply", None, Vec::new());
+        let anchor =
+            capture_usage_anchor_with_reply(&messages[..2], usage(100, 0), &reply).unwrap();
         let mut extended = messages[..2].to_vec();
-        extended.push(Message::assistant("accepted reply", None, Vec::new()));
+        extended.push(reply);
         extended.push(Message::tool_result("call-1", "read_file", "file body"));
 
         let reading = anchored_context_tokens(&extended, &anchor).unwrap();
@@ -391,6 +497,7 @@ mod tests {
         });
         let restored = restore_persisted(&messages, &legacy).unwrap();
         assert!(!restored.prompt_only);
+        assert_eq!(restored.priced_reply_fp, None);
         assert_eq!(
             persisted_value(&UsageAnchor {
                 prompt_tokens: 0,
@@ -398,5 +505,124 @@ mod tests {
             }),
             None
         );
+    }
+
+    fn image(data_base64: &str) -> ImageInput {
+        ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: data_base64.to_owned(),
+            detail: None,
+        }
+    }
+
+    fn video(data_base64: &str) -> VideoInput {
+        VideoInput {
+            media_type: "video/mp4".to_owned(),
+            data_base64: data_base64.to_owned(),
+        }
+    }
+
+    #[test]
+    fn attachment_payload_lengths_change_the_fingerprint() {
+        let short_image = Message::with_images("image", vec![image("aaaa")]);
+        let long_image = Message::with_images("image", vec![image("aaaaaaaa")]);
+        assert_ne!(
+            fingerprint_message(&short_image),
+            fingerprint_message(&long_image)
+        );
+        assert_ne!(
+            fingerprint_prefix(&[short_image]),
+            fingerprint_prefix(&[long_image])
+        );
+
+        let same_length_changed = Message::with_images("image", vec![image("bbbb")]);
+        assert_ne!(
+            fingerprint_message(&Message::with_images("image", vec![image("aaaa")])),
+            fingerprint_message(&same_length_changed)
+        );
+
+        let short_video = Message::with_videos("video", vec![video("aaaa")]);
+        let long_video = Message::with_videos("video", vec![video("aaaaaaaa")]);
+        assert_ne!(
+            fingerprint_message(&short_video),
+            fingerprint_message(&long_video)
+        );
+
+        let detail_changed = Message::with_images(
+            "image",
+            vec![ImageInput {
+                detail: Some("high".to_owned()),
+                ..image("aaaa")
+            }],
+        );
+        assert_ne!(
+            fingerprint_message(&Message::with_images("image", vec![image("aaaa")])),
+            fingerprint_message(&detail_changed)
+        );
+    }
+
+    #[test]
+    fn absent_and_empty_optional_fields_have_distinct_fingerprints() {
+        let reasoning_none = Message::assistant("reply", None, Vec::new());
+        let reasoning_empty = Message::assistant("reply", Some(String::new()), Vec::new());
+        assert_ne!(
+            fingerprint_message(&reasoning_none),
+            fingerprint_message(&reasoning_empty)
+        );
+
+        let tool_with_empty_id = Message::tool_result("", "read_file", "body");
+        let mut tool_without_id = tool_with_empty_id.clone();
+        tool_without_id.tool_call_id = None;
+        assert_ne!(
+            fingerprint_message(&tool_with_empty_id),
+            fingerprint_message(&tool_without_id)
+        );
+
+        let tool_with_empty_name = Message::tool_result("call-1", "", "body");
+        let mut tool_without_name = tool_with_empty_name.clone();
+        tool_without_name.name = None;
+        assert_ne!(
+            fingerprint_message(&tool_with_empty_name),
+            fingerprint_message(&tool_without_name)
+        );
+    }
+
+    #[test]
+    fn priced_reply_fingerprint_controls_the_first_delta_skip() {
+        let base = vec![Message::system("SYSTEM"), Message::user("question")];
+        let priced = Message::assistant("priced reply", None, Vec::new());
+        let anchor = capture_usage_anchor_with_reply(&base, usage(100, 7), &priced).unwrap();
+        assert_eq!(anchor.priced_reply_fp, Some(fingerprint_message(&priced)));
+
+        let mut matching = base.clone();
+        matching.push(priced.clone());
+        matching.push(Message::assistant("unpriced follow-up", None, Vec::new()));
+        assert_eq!(unpriced_delta(&matching, &anchor), &matching[3..]);
+
+        let retried = Message::assistant("retried unpriced reply", None, Vec::new());
+        let mut reordered = base;
+        reordered.push(retried);
+        reordered.push(priced);
+        assert_eq!(unpriced_delta(&reordered, &anchor), &reordered[2..]);
+    }
+
+    #[test]
+    fn anchor_without_reply_fingerprint_never_skips_an_assistant_row() {
+        let mut messages = vec![Message::system("SYSTEM"), Message::user("question")];
+        let anchor = capture_usage_anchor(&messages, usage(100, 7)).unwrap();
+        assert_eq!(anchor.priced_reply_fp, None);
+        messages.push(Message::assistant("unpriced reply", None, Vec::new()));
+        assert_eq!(unpriced_delta(&messages, &anchor), &messages[2..]);
+    }
+
+    #[test]
+    fn released_anchor_clears_the_priced_reply_fingerprint() {
+        let messages = transcript();
+        let reply = Message::assistant("discarded", None, Vec::new());
+        let anchor = capture_usage_anchor_with_reply(&messages, usage(90, 10), &reply).unwrap();
+        assert!(anchor.priced_reply_fp.is_some());
+        let released = release_discarded_reply(&anchor, &messages).unwrap();
+        assert_eq!(released.priced_reply_fp, None);
+        assert!(released.prompt_only);
     }
 }

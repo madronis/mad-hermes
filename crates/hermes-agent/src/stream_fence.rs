@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::ThreadId;
 
 /// Maximum total superseded-writer callback drops counted per turn.
 pub const MAX_DROPPED_CALLBACK_COUNT: u64 = 65_535;
@@ -28,6 +29,10 @@ impl StreamWriterToken {
     pub const MAX: Self = Self(u64::MAX);
 
     /// Construct a token from its raw generation value.
+    ///
+    /// Kept public because the crate's integration contract tests construct
+    /// tokens while replaying recorded steps; production callers obtain tokens
+    /// from [`StreamDeliveryFence::claim_writer`].
     #[must_use]
     pub const fn new(value: u64) -> Self {
         Self(value)
@@ -156,6 +161,17 @@ pub struct DroppedCallbackEntry {
     pub should_log: bool,
 }
 
+/// One commentary delivery authorized but not yet confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InFlightCommentary {
+    /// Normalized dedup key reserved by the pending callback.
+    key: String,
+    /// Writer that reserved the key.
+    writer: StreamWriterToken,
+    /// Thread running the callback; a same-thread repeat is a failed retry.
+    thread: ThreadId,
+}
+
 /// Owned snapshot of the mutable stream-delivery fence state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamFenceSnapshot {
@@ -183,6 +199,7 @@ pub struct StreamDeliveryFence {
     native_reasoning_streamed: bool,
     first_output_kind: Option<StreamOutputKind>,
     delivered_commentary: VecDeque<String>,
+    in_flight_commentary: VecDeque<InFlightCommentary>,
     dropped_callbacks: u64,
     dropped_by_callback: [u64; 4],
     dropped_audit: Vec<DroppedCallbackEntry>,
@@ -201,13 +218,15 @@ impl StreamDeliveryFence {
     /// The token generation increases monotonically across claims and across
     /// [`Self::reset_turn`], so a stale token can never become current again.
     /// Claiming resets per-attempt delivery flags (`native_reasoning_streamed`
-    /// and `first_output_kind`) while retaining turn-scoped commentary dedup
-    /// and dropped-writer diagnostics. When the generation counter is
-    /// exhausted, the claim fails closed: no writer becomes active and the
-    /// saturated [`StreamWriterToken::MAX`] token is immediately superseded.
+    /// and `first_output_kind`) and clears pending commentary reservations while
+    /// retaining turn-scoped commentary dedup and dropped-writer diagnostics.
+    /// When the generation counter is exhausted, the claim fails closed: no
+    /// writer becomes active and the saturated [`StreamWriterToken::MAX`] token
+    /// is immediately superseded.
     pub fn claim_writer(&mut self) -> StreamWriterToken {
         self.native_reasoning_streamed = false;
         self.first_output_kind = None;
+        self.in_flight_commentary.clear();
         if let Some(next) = self.generation.checked_add(1) {
             let token = StreamWriterToken(next);
             self.generation = next;
@@ -340,10 +359,13 @@ impl StreamDeliveryFence {
     /// not already confirmed as delivered this turn.
     ///
     /// This only authorizes callback delivery; it does not record commentary or
-    /// stamp first output. After the callback succeeds, the caller MUST invoke
+    /// stamp first output. The normalized key is reserved as in flight so a
+    /// concurrent duplicate from another thread is suppressed. After the
+    /// callback succeeds, the caller MUST invoke
     /// [`Self::confirm_codex_commentary_delivered`] with the same token and text.
-    /// A failed or held delivery must not be confirmed, leaving the text eligible
-    /// for a later retry.
+    /// A failed delivery must invoke [`Self::cancel_codex_commentary_delivery`]
+    /// so the text is eligible for a later retry; a same-thread repeat is
+    /// treated as that retry and replaces the stale reservation.
     pub fn try_emit_codex_commentary(
         &mut self,
         token: StreamWriterToken,
@@ -364,28 +386,53 @@ impl StreamDeliveryFence {
         if self.delivered_commentary.contains(&normalized) {
             return StreamEmitDecision::Suppressed;
         }
+        let current_thread = std::thread::current().id();
+        if let Some(position) = self
+            .in_flight_commentary
+            .iter()
+            .position(|entry| entry.key == normalized)
+        {
+            let same_thread = self
+                .in_flight_commentary
+                .get(position)
+                .is_some_and(|entry| entry.thread == current_thread);
+            if !same_thread {
+                return StreamEmitDecision::Suppressed;
+            }
+            let _ = self.in_flight_commentary.remove(position);
+        }
+        if self.in_flight_commentary.len() >= MAX_DELIVERED_COMMENTARY_TEXTS {
+            return StreamEmitDecision::Suppressed;
+        }
+        self.in_flight_commentary.push_back(InFlightCommentary {
+            key: normalized,
+            writer: token,
+            thread: current_thread,
+        });
         StreamEmitDecision::Deliver
     }
 
     /// Record live Codex commentary after its interim callback succeeds.
     ///
     /// Returns `false` without changing delivery state when `token` is superseded
-    /// or `text` has no visible commentary. Otherwise, records the normalized text
-    /// in the turn-scoped bounded 64-entry FIFO dedup set, stamps commentary as
-    /// first output when unset, and returns `true`. Repeated confirmation of the
-    /// same normalized text is idempotent.
+    /// or `text` has no visible commentary. Otherwise, clears any matching
+    /// in-flight reservation, records the normalized text in the turn-scoped
+    /// bounded 64-entry FIFO dedup set, stamps commentary as first output when
+    /// unset, and returns `true`. Repeated confirmation of the same normalized
+    /// text is idempotent.
     pub fn confirm_codex_commentary_delivered(
         &mut self,
         token: StreamWriterToken,
         text: &str,
     ) -> bool {
-        if self.is_superseded(token) {
-            return false;
-        }
         let Some(visible) = visible_commentary(text) else {
             return false;
         };
         let normalized = commentary_dedup_key(visible);
+        let _ = self.remove_in_flight_commentary(token, &normalized);
+        if self.is_superseded(token) {
+            return false;
+        }
         if !self.delivered_commentary.contains(&normalized) {
             if self.delivered_commentary.len() >= MAX_DELIVERED_COMMENTARY_TEXTS {
                 let _ = self.delivered_commentary.pop_front();
@@ -394,6 +441,23 @@ impl StreamDeliveryFence {
         }
         self.record_first_output(StreamOutputKind::Commentary);
         true
+    }
+
+    /// Release an unconfirmed commentary reservation after a failed callback.
+    ///
+    /// Returns whether a matching reservation owned by `token` was cleared.
+    /// Failure to deliver must call this so the same normalized commentary can
+    /// be retried instead of staying suppressed as if it were concurrent.
+    pub fn cancel_codex_commentary_delivery(
+        &mut self,
+        token: StreamWriterToken,
+        text: &str,
+    ) -> bool {
+        let Some(visible) = visible_commentary(text) else {
+            return false;
+        };
+        let normalized = commentary_dedup_key(visible);
+        self.remove_in_flight_commentary(token, &normalized)
     }
 
     /// Return the delivery decision for a tool-generation start notification.
@@ -415,14 +479,16 @@ impl StreamDeliveryFence {
 
     /// Reset all turn-scoped delivery state while preserving monotonic tokens.
     ///
-    /// Clears the active writer, per-attempt flags, commentary dedup, and
-    /// dropped-writer diagnostics. The generation counter is retained so stale
-    /// tokens from the finished turn remain superseded.
+    /// Clears the active writer, per-attempt flags, commentary dedup, pending
+    /// commentary reservations, and dropped-writer diagnostics. The generation
+    /// counter is retained so stale tokens from the finished turn remain
+    /// superseded.
     pub fn reset_turn(&mut self) {
         self.active_writer = None;
         self.native_reasoning_streamed = false;
         self.first_output_kind = None;
         self.delivered_commentary.clear();
+        self.in_flight_commentary.clear();
         self.dropped_callbacks = 0;
         self.dropped_by_callback = [0; 4];
         self.dropped_audit.clear();
@@ -441,6 +507,17 @@ impl StreamDeliveryFence {
             dropped_audit_len: self.dropped_audit.len(),
             last_dropped_callback: self.last_dropped_callback,
         }
+    }
+
+    fn remove_in_flight_commentary(&mut self, token: StreamWriterToken, key: &str) -> bool {
+        let Some(position) = self
+            .in_flight_commentary
+            .iter()
+            .position(|entry| entry.writer == token && entry.key == key)
+        else {
+            return false;
+        };
+        self.in_flight_commentary.remove(position).is_some()
     }
 
     fn record_first_output(&mut self, kind: StreamOutputKind) {
@@ -617,6 +694,12 @@ impl SharedStreamDeliveryFence {
         fence.confirm_codex_commentary_delivered(token, text)
     }
 
+    /// Release an unconfirmed commentary reservation after a failed callback.
+    pub fn cancel_codex_commentary_delivery(&self, token: StreamWriterToken, text: &str) -> bool {
+        let mut fence = self.lock();
+        fence.cancel_codex_commentary_delivery(token, text)
+    }
+
     /// Return the delivery decision for a tool-generation start notification.
     pub fn try_emit_tool_gen_started(
         &self,
@@ -651,29 +734,32 @@ const MAX_DELIVERED_COMMENTARY_KEY_BYTES: usize = 4 * 1024;
 
 /// Bounded normalized key for turn-scoped commentary dedup.
 ///
-/// Collapses whitespace over a byte-bounded prefix of the visible text, so
+/// Collapses whitespace while appending only bytes that fit under the cap, so
 /// one hostile oversized commentary cannot grow the dedup queue's per-entry
-/// allocation or comparison cost without bound.
+/// allocation or comparison cost without bound. Normalizing before the cap
+/// means a run of leading or interleaved whitespace does not consume the whole
+/// key budget and hide meaningful text.
 fn commentary_dedup_key(text: &str) -> String {
-    let bounded = if text.len() <= MAX_DELIVERED_COMMENTARY_KEY_BYTES {
-        text
-    } else {
-        let mut end = MAX_DELIVERED_COMMENTARY_KEY_BYTES;
-        while !text.is_char_boundary(end) {
-            end = end.saturating_sub(1);
+    let mut normalized = String::with_capacity(text.len().min(MAX_DELIVERED_COMMENTARY_KEY_BYTES));
+    let mut pending_space = false;
+    for character in text.chars() {
+        if character.is_whitespace() {
+            pending_space = !normalized.is_empty();
+            continue;
         }
-        text.get(..end).unwrap_or_default()
-    };
-    normalize_interim_text(bounded)
-}
-
-fn normalize_interim_text(text: &str) -> String {
-    let mut normalized = String::new();
-    for word in text.split_whitespace() {
-        if !normalized.is_empty() {
+        let separator = usize::from(pending_space && !normalized.is_empty());
+        let next_len = normalized
+            .len()
+            .saturating_add(separator)
+            .saturating_add(character.len_utf8());
+        if next_len > MAX_DELIVERED_COMMENTARY_KEY_BYTES {
+            break;
+        }
+        if separator == 1 {
             normalized.push(' ');
         }
-        normalized.push_str(word);
+        normalized.push(character);
+        pending_space = false;
     }
     normalized
 }
@@ -1138,6 +1224,26 @@ mod tests {
     }
 
     #[test]
+    fn commentary_dedup_key_normalizes_whitespace_before_capping() {
+        let padded = format!(
+            "{}meaningful text",
+            " ".repeat(MAX_DELIVERED_COMMENTARY_KEY_BYTES * 2)
+        );
+        assert_eq!(commentary_dedup_key(&padded), "meaningful text");
+
+        let interleaved = format!(
+            "alpha{}beta",
+            " \t\n".repeat(MAX_DELIVERED_COMMENTARY_KEY_BYTES)
+        );
+        assert_eq!(commentary_dedup_key(&interleaved), "alpha beta");
+
+        let long_words = "word ".repeat(MAX_DELIVERED_COMMENTARY_KEY_BYTES);
+        let key = commentary_dedup_key(&long_words);
+        assert_ne!(key, "");
+        assert!(key.len() <= MAX_DELIVERED_COMMENTARY_KEY_BYTES);
+    }
+
+    #[test]
     fn oversized_commentary_dedups_by_its_bounded_key() {
         let (mut fence, token) = claimed_fence();
         // Past the key cap the texts differ, but their bounded keys agree, so
@@ -1181,6 +1287,68 @@ mod tests {
         assert_eq!(
             fence.try_emit_codex_commentary(token, "Retry this note.", true),
             StreamEmitDecision::Suppressed
+        );
+    }
+
+    #[test]
+    fn cancelled_commentary_delivery_can_be_retried_cleanly() {
+        let (mut fence, token) = claimed_fence();
+        assert_eq!(
+            fence.try_emit_codex_commentary(token, "Retry after failure.", true),
+            StreamEmitDecision::Deliver
+        );
+        assert!(fence.cancel_codex_commentary_delivery(token, "  Retry after failure.\n"));
+        assert!(!fence.cancel_codex_commentary_delivery(token, "Retry after failure."));
+        assert_eq!(
+            fence.try_emit_codex_commentary(token, "Retry after failure.", true),
+            StreamEmitDecision::Deliver
+        );
+        assert!(fence.confirm_codex_commentary_delivered(token, "Retry after failure."));
+        assert_eq!(
+            fence.try_emit_codex_commentary(token, "Retry after failure.", true),
+            StreamEmitDecision::Suppressed
+        );
+    }
+
+    #[test]
+    fn concurrent_commentary_duplicate_is_suppressed_until_confirmed() {
+        let fence = Arc::new(SharedStreamDeliveryFence::new());
+        let token = fence.claim_writer();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = {
+            let fence = Arc::clone(&fence);
+            thread::spawn(move || {
+                let decision = fence.try_emit_codex_commentary(token, "Checking tests now.", true);
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                let confirmed =
+                    fence.confirm_codex_commentary_delivered(token, "Checking tests now.");
+                (decision, confirmed)
+            })
+        };
+
+        let Ok(()) = entered_rx.recv_timeout(Duration::from_secs(2)) else {
+            let _ = release_tx.send(());
+            panic!("first commentary attempt did not reserve before timeout");
+        };
+        assert_eq!(
+            fence.try_emit_codex_commentary(token, "  Checking   tests now.\n", true),
+            StreamEmitDecision::Suppressed
+        );
+        let _ = release_tx.send(());
+        let Ok((decision, confirmed)) = writer.join() else {
+            panic!("commentary writer thread panicked");
+        };
+        assert_eq!(decision, StreamEmitDecision::Deliver);
+        assert!(confirmed);
+        assert_eq!(
+            fence.try_emit_codex_commentary(token, "Checking tests now.", true),
+            StreamEmitDecision::Suppressed
+        );
+        assert_eq!(
+            fence.first_output_kind(),
+            Some(StreamOutputKind::Commentary)
         );
     }
 
