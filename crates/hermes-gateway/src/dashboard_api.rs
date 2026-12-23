@@ -1225,6 +1225,11 @@ fn redact_message(
         *display_kind =
             redact_cleaned_text(display_kind.as_str(), gateway_secrets, profile_secrets);
     }
+    if let Some(metadata) = message.display_metadata.as_mut() {
+        for value in metadata.values_mut() {
+            redact_json_strings(value, gateway_secrets, profile_secrets);
+        }
+    }
     for call in &mut message.tool_calls {
         call.id = redact_cleaned_text(&call.id, gateway_secrets, profile_secrets);
         call.name = redact_cleaned_text(&call.name, gateway_secrets, profile_secrets);

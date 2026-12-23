@@ -252,6 +252,7 @@ impl DetachedResultDispatcher {
             tool_call_id: None,
             name: None,
             display_kind: Some(request.display_kind.as_str().to_owned()),
+            display_metadata: None,
             uid: None,
             created_at,
         };

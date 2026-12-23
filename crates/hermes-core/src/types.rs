@@ -619,6 +619,13 @@ pub struct Message {
     /// a stale tag cannot block a content-preserving replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_kind: Option<String>,
+    /// Presentation metadata attached to a transcript row.
+    ///
+    /// Persisted in `messages.display_metadata` and restored on load. A row a
+    /// queued correction became carries the correction's submission identity
+    /// here, so a client can match its own pending bubble to the stored row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
     /// Durable per-occurrence identity for this transcript message.
     ///
     /// A replacement or compaction re-inserts the same logical message under
@@ -646,6 +653,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             display_kind: None,
+            display_metadata: None,
             uid: None,
             created_at: OffsetDateTime::now_utc(),
         }
@@ -663,6 +671,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             display_kind: None,
+            display_metadata: None,
             uid: None,
             created_at: OffsetDateTime::now_utc(),
         }
@@ -700,6 +709,7 @@ impl Message {
             tool_call_id: None,
             name: None,
             display_kind: None,
+            display_metadata: None,
             uid: None,
             created_at: OffsetDateTime::now_utc(),
         }
@@ -721,6 +731,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
             name: Some(tool_name.into()),
             display_kind: None,
+            display_metadata: None,
             uid: None,
             created_at: OffsetDateTime::now_utc(),
         }
@@ -735,6 +746,39 @@ impl Message {
             .get_or_insert_with(|| Uuid::new_v4().to_string())
             .as_str()
     }
+}
+
+/// Build the row metadata naming every acknowledged send in `send_ids`.
+///
+/// The first identity is the row's primary `submission_id`; when a drain
+/// joined several corrections, `submission_ids` keeps each one in drain order
+/// so a client can match every pending bubble. Empty identities are skipped,
+/// and an empty input produces no metadata.
+#[must_use]
+pub fn submission_metadata(
+    send_ids: &[String],
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let ids: Vec<&String> = send_ids
+        .iter()
+        .filter(|send_id| !send_id.is_empty())
+        .collect();
+    let first = ids.first().copied()?;
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        "submission_id".to_owned(),
+        serde_json::Value::String(first.clone()),
+    );
+    if ids.len() > 1 {
+        metadata.insert(
+            "submission_ids".to_owned(),
+            serde_json::Value::Array(
+                ids.into_iter()
+                    .map(|send_id| serde_json::Value::String(send_id.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    Some(metadata)
 }
 
 /// Token consumption accounting for a turn or cumulative session.

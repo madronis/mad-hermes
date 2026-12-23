@@ -105,7 +105,7 @@ pub use tool_outcomes::{
 pub use types::{
     AgentEvent, ApprovalAudience, ApprovalChoice, ImageInput, MAX_IMAGE_BASE64_BYTES,
     MAX_IMAGE_BYTES, MAX_VIDEO_BASE64_BYTES, MAX_VIDEO_BYTES, Message, Role, STEER_DISPLAY_KIND,
-    SessionId, SessionMetadata, ThemeName, TokenUsage, ToolCall, VideoInput,
+    SessionId, SessionMetadata, ThemeName, TokenUsage, ToolCall, VideoInput, submission_metadata,
 };
 pub use voice_transcripts::{
     MAX_VOICE_ENVELOPES, MAX_VOICE_LINES, MAX_VOICE_METADATA_BYTES, MAX_VOICE_METADATA_DEPTH,

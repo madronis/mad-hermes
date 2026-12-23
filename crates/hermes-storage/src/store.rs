@@ -1478,10 +1478,12 @@ impl StateStore {
                 .execute(
                     "INSERT INTO messages (
                         session_id, seq, role, content, reasoning, tool_calls_json,
-                        tool_call_id, tool_name, created_at, message_uid, display_kind
+                        tool_call_id, tool_name, created_at, message_uid, display_kind,
+                        display_metadata
                     )
                     SELECT ?1, seq, role, content, reasoning, tool_calls_json,
-                           tool_call_id, tool_name, created_at, message_uid, display_kind
+                           tool_call_id, tool_name, created_at, message_uid, display_kind,
+                           display_metadata
                     FROM messages
                     WHERE session_id = ?2 AND COALESCE(display_kind, '') <> ?3
                     ORDER BY seq ASC, id ASC",
@@ -2712,12 +2714,18 @@ impl StateStore {
                 Some(serde_json::to_string(&message.tool_calls)?)
             };
             let created_at = encode_time(message.created_at);
+            let display_metadata = message
+                .display_metadata
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             transaction
                 .execute(
                     "INSERT INTO messages (
                         session_id, seq, role, content, reasoning, tool_calls_json,
-                        tool_call_id, tool_name, created_at, message_uid, display_kind
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        tool_call_id, tool_name, created_at, message_uid, display_kind,
+                        display_metadata
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     params![
                         session_id.as_str(),
                         seq,
@@ -2730,6 +2738,7 @@ impl StateStore {
                         created_at,
                         message.uid,
                         message.display_kind,
+                        display_metadata,
                     ],
                 )
                 .storage()?;
@@ -4186,7 +4195,7 @@ fn load_messages_page_on(
     let mut statement = connection
         .prepare(
             "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
-                    tool_name, message_uid, display_kind, created_at, seq
+                    tool_name, message_uid, display_kind, display_metadata, created_at, seq
              FROM messages
              WHERE session_id = ?1 AND seq > ?2
              ORDER BY seq ASC, id ASC
@@ -4196,7 +4205,7 @@ fn load_messages_page_on(
     let rows = statement
         .query_map(
             params![session_id.as_str(), cursor, fetch_limit, offset],
-            |row| Ok((message_from_row(row)?, row.get::<_, i64>(9)?)),
+            |row| Ok((message_from_row(row)?, row.get::<_, i64>(10)?)),
         )
         .storage()?;
     let mut messages = Vec::new();
@@ -4241,7 +4250,7 @@ fn load_connection_messages(
     let mut statement = connection
         .prepare(
             "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
-                    tool_name, message_uid, display_kind, created_at
+                    tool_name, message_uid, display_kind, display_metadata, created_at
              FROM messages WHERE session_id = ?1 ORDER BY seq ASC, id ASC",
         )
         .storage()?;
@@ -4442,6 +4451,14 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
             .map_err(|source| conversion_error(3, StorageErr::Json { column: 3, source }))?,
         None => Vec::new(),
     };
+    let display_metadata_json: Option<String> = row.get(8)?;
+    let display_metadata = match display_metadata_json {
+        Some(raw) => Some(
+            serde_json::from_str(&raw)
+                .map_err(|source| conversion_error(8, StorageErr::Json { column: 8, source }))?,
+        ),
+        None => None,
+    };
     Ok(Message {
         role,
         content: row.get(1)?,
@@ -4452,8 +4469,9 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         tool_call_id: row.get(4)?,
         name: row.get(5)?,
         display_kind: row.get(7)?,
+        display_metadata,
         uid: row.get(6)?,
-        created_at: column_time(row, 8)?,
+        created_at: column_time(row, 9)?,
     })
 }
 
@@ -4468,6 +4486,7 @@ fn stored_message_matches(stored: &Message, wanted: &Message) -> bool {
         && stored.name == wanted.name
         && (wanted.display_kind.as_deref() == Some(hermes_core::STEER_DISPLAY_KIND)
             || stored.display_kind == wanted.display_kind)
+        && stored.display_metadata == wanted.display_metadata
         && (wanted.uid.is_none() || stored.uid == wanted.uid)
         && stored.created_at == wanted.created_at
 }
@@ -4543,6 +4562,7 @@ fn validate_fork_source_rows(
                         + COALESCE(length(CAST(tool_name AS BLOB)), 0)
                         + COALESCE(length(CAST(message_uid AS BLOB)), 0)
                         + COALESCE(length(CAST(display_kind AS BLOB)), 0)
+                        + COALESCE(length(CAST(display_metadata AS BLOB)), 0)
                     ), 0)
              FROM messages WHERE session_id = ?1",
             params![source_id.as_str()],
@@ -4769,6 +4789,13 @@ fn approx_message_bytes(message: &Message) -> usize {
             .saturating_add(image.data_base64.len())
             .saturating_add(image.detail.as_ref().map_or(0, String::len))
     });
+    let display_metadata_bytes = message.display_metadata.as_ref().map_or(0, |metadata| {
+        metadata.iter().fold(0_usize, |total, (key, value)| {
+            total
+                .saturating_add(key.len())
+                .saturating_add(value.to_string().len())
+        })
+    });
     message
         .content
         .len()
@@ -4777,6 +4804,7 @@ fn approx_message_bytes(message: &Message) -> usize {
         .saturating_add(message.name.as_ref().map_or(0, String::len))
         .saturating_add(message.uid.as_ref().map_or(0, String::len))
         .saturating_add(message.display_kind.as_ref().map_or(0, String::len))
+        .saturating_add(display_metadata_bytes)
         .saturating_add(tool_bytes)
         .saturating_add(image_bytes)
 }
@@ -5193,12 +5221,18 @@ fn insert_message_at_seq(
         Some(serde_json::to_string(&msg.tool_calls)?)
     };
     let created_at = encode_time(msg.created_at);
+    let display_metadata = msg
+        .display_metadata
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     transaction
         .execute(
             "INSERT INTO messages (
                 session_id, seq, role, content, reasoning, tool_calls_json,
-                tool_call_id, tool_name, created_at, message_uid, display_kind
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                tool_call_id, tool_name, created_at, message_uid, display_kind,
+                display_metadata
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 session_id.as_str(),
                 seq,
@@ -5211,6 +5245,7 @@ fn insert_message_at_seq(
                 created_at,
                 msg.uid,
                 msg.display_kind,
+                display_metadata,
             ],
         )
         .storage()?;
@@ -5417,11 +5452,17 @@ fn rewrite_message_row(
         Some(serde_json::to_string(&msg.tool_calls)?)
     };
     let created_at = encode_time(msg.created_at);
+    let display_metadata = msg
+        .display_metadata
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     transaction
         .execute(
             "UPDATE messages SET seq = ?2, role = ?3, content = ?4, reasoning = ?5, \
              tool_calls_json = ?6, tool_call_id = ?7, tool_name = ?8, created_at = ?9, \
-             message_uid = COALESCE(NULLIF(message_uid, ''), ?10), display_kind = ?11 \
+             message_uid = COALESCE(NULLIF(message_uid, ''), ?10), display_kind = ?11, \
+             display_metadata = ?12 \
              WHERE id = ?1",
             params![
                 row_id,
@@ -5435,6 +5476,7 @@ fn rewrite_message_row(
                 created_at,
                 msg.uid,
                 msg.display_kind,
+                display_metadata,
             ],
         )
         .storage()?;
@@ -12813,12 +12855,21 @@ mod detached_result_tests {
         create_test_session(&store, "uid-delete");
         let mut steered = Message::user("correction");
         steered.display_kind = Some("steer".to_owned());
+        steered.display_metadata = hermes_core::submission_metadata(&["send-row".to_owned()]);
         steered.uid = Some("steer-row-uid".to_owned());
         store
             .append_message(&session_id, &Message::user("opening"))
             .unwrap();
         store.append_message(&session_id, &steered).unwrap();
-        assert_eq!(store.load_messages(&session_id).unwrap().len(), 2);
+        let loaded = store.load_messages(&session_id).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded[1]
+                .display_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("submission_id")),
+            Some(&serde_json::json!("send-row"))
+        );
 
         assert!(
             store

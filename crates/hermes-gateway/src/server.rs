@@ -2675,6 +2675,10 @@ pub(crate) trait GatewayAgent: Send + Sync {
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<TurnOutput>;
 
+    /// Execute one turn with gateway-supplied presentation and durable identity.
+    ///
+    /// Backends that do not carry a turn context keep the ordinary turn
+    /// behavior.
     async fn execute_turn_with_context(
         &self,
         session_id: &SessionId,
@@ -2682,6 +2686,22 @@ pub(crate) trait GatewayAgent: Send + Sync {
         events: Option<EventSender>,
         cancel: watch::Receiver<bool>,
         _execution_context: hermes_agent::TurnExecutionContext,
+    ) -> HermesResult<TurnOutput> {
+        self.execute_turn(session_id, prompt, events, cancel).await
+    }
+
+    /// Execute one turn whose opening row carries `display_metadata`.
+    ///
+    /// Backends that do not persist presentation metadata keep the ordinary
+    /// turn behavior. The local agent uses it to name the row a handed-back
+    /// queued correction became.
+    async fn execute_turn_named(
+        &self,
+        session_id: &SessionId,
+        prompt: &str,
+        _display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        events: Option<EventSender>,
+        cancel: watch::Receiver<bool>,
     ) -> HermesResult<TurnOutput> {
         self.execute_turn(session_id, prompt, events, cancel).await
     }
@@ -2735,6 +2755,19 @@ pub(crate) trait GatewayAgent: Send + Sync {
     /// Queue a mid-turn steering instruction for an active session.
     fn steer(&self, _session_id: &SessionId, _text: &str) -> HermesResult<()> {
         Ok(())
+    }
+
+    /// Queue a mid-turn steering instruction with the client send identity the
+    /// gateway acknowledged.
+    ///
+    /// Backends without send-aware steering keep the ordinary behavior.
+    fn steer_with_send_id(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        _send_id: &str,
+    ) -> HermesResult<()> {
+        self.steer(session_id, text)
     }
 
     /// Resolve a parked approval prompt handled directly by the agent backend.
@@ -3074,6 +3107,27 @@ impl GatewayAgent for AIAgent {
         .await
     }
 
+    async fn execute_turn_named(
+        &self,
+        session_id: &SessionId,
+        prompt: &str,
+        display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        events: Option<EventSender>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<TurnOutput> {
+        self.execute_turn_with_context(
+            session_id,
+            prompt,
+            events,
+            cancel,
+            hermes_agent::TurnExecutionContext {
+                display_metadata,
+                ..hermes_agent::TurnExecutionContext::default()
+            },
+        )
+        .await
+    }
+
     async fn execute_turn_with_context(
         &self,
         session_id: &SessionId,
@@ -3187,6 +3241,15 @@ impl GatewayAgent for AIAgent {
 
     fn is_completion_consumed(&self, session_id: &SessionId, process_id: &str) -> bool {
         AIAgent::is_completion_consumed(self, session_id, process_id)
+    }
+
+    fn steer_with_send_id(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        send_id: &str,
+    ) -> HermesResult<()> {
+        self.try_steer_session_with_send_id(session_id, text, Some(send_id.to_owned()))
     }
 
     fn streams_events(&self) -> bool {
@@ -3627,6 +3690,8 @@ pub struct TurnControls {
 #[derive(Debug, Clone)]
 struct QueuedSteer {
     ticket: u64,
+    /// Opaque client send identity acknowledged for this instruction.
+    send_id: String,
     text: String,
     /// Generation of the turn that may drain this instruction, when the
     /// admission was bound to the turn its caller observed. A turn of any
@@ -3672,7 +3737,8 @@ impl SteeringBook {
         session_id: &SessionId,
         text: &str,
         expected_generation: Option<u64>,
-    ) -> HermesResult<u64> {
+        send_id: Option<String>,
+    ) -> HermesResult<(u64, String)> {
         if text.trim().is_empty() {
             return Err(HermesError::Validation(
                 "steering instruction must not be empty".to_owned(),
@@ -3702,15 +3768,17 @@ impl SteeringBook {
                 "session already has {MAX_STEERING_PER_SESSION} queued steering instructions"
             )));
         }
+        let send_id = send_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         self.queues
             .entry(session_id.clone())
             .or_default()
             .push_back(QueuedSteer {
                 ticket,
+                send_id: send_id.clone(),
                 text: text.to_owned(),
                 expected_generation,
             });
-        Ok(ticket)
+        Ok((ticket, send_id))
     }
 
     /// Remove one still-buffered admission, returning whether it was present.
@@ -3738,7 +3806,17 @@ impl SteeringBook {
 pub(crate) struct TakenSteer {
     #[cfg(test)]
     pub(crate) ticket: u64,
+    /// Opaque client send identity acknowledged for this instruction.
+    pub(crate) send_id: String,
     pub(crate) text: String,
+}
+
+/// Build the opening-row metadata naming each queued steer in `steers`.
+fn steering_submission_metadata(
+    steers: &[TakenSteer],
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let send_ids: Vec<String> = steers.iter().map(|steer| steer.send_id.clone()).collect();
+    hermes_core::submission_metadata(&send_ids)
 }
 
 struct ActiveTurnSlot {
@@ -4064,12 +4142,26 @@ impl TurnControls {
     /// ticket exists, so a refused instruction can never be settled later.
     /// The instruction is not bound to a generation: whatever turn drains
     /// the session's queue next takes it.
+    #[cfg(test)]
     pub(crate) fn admit_steer(&self, session_id: &SessionId, text: &str) -> HermesResult<u64> {
+        self.admit_steer_with_send_id(session_id, text, None)
+            .map(|(ticket, _)| ticket)
+    }
+
+    /// Admit one steering instruction with a caller-supplied send identity, or
+    /// a freshly generated one, and return both the admission ticket and the
+    /// identity the client should use to match the row it becomes.
+    pub(crate) fn admit_steer_with_send_id(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        send_id: Option<String>,
+    ) -> HermesResult<(u64, String)> {
         let mut steering = self
             .steering
             .lock()
             .map_err(|_| HermesError::Storage("turn steering registry is poisoned".to_owned()))?;
-        steering.admit_instruction(session_id, text, None)
+        steering.admit_instruction(session_id, text, None, send_id)
     }
 
     /// Admit one steering instruction bound to the generation that may
@@ -4079,17 +4171,29 @@ impl TurnControls {
     /// any turn of a different generation, so a replacement turn can never
     /// drain a steer that was decided against the turn it rotated away
     /// from.
+    #[cfg(test)]
     fn admit_steer_for_generation(
         &self,
         session_id: &SessionId,
         text: &str,
         expected_generation: u64,
     ) -> HermesResult<u64> {
+        self.admit_steer_for_generation_with_send_id(session_id, text, expected_generation, None)
+            .map(|(ticket, _)| ticket)
+    }
+
+    fn admit_steer_for_generation_with_send_id(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        expected_generation: u64,
+        send_id: Option<String>,
+    ) -> HermesResult<(u64, String)> {
         let mut steering = self
             .steering
             .lock()
             .map_err(|_| HermesError::Storage("turn steering registry is poisoned".to_owned()))?;
-        steering.admit_instruction(session_id, text, Some(expected_generation))
+        steering.admit_instruction(session_id, text, Some(expected_generation), send_id)
     }
 
     /// Settle one ticketed steer by admission identity.
@@ -4208,7 +4312,7 @@ impl TurnControls {
         text: &str,
         expected_generation: u64,
         live: bool,
-        deliver: impl FnOnce() -> HermesResult<()>,
+        deliver: impl FnOnce(&str) -> HermesResult<()>,
     ) -> HermesResult<SteerHandoff> {
         let active = self.active.lock().map_err(|_| {
             HermesError::Storage("turn cancellation registry is poisoned".to_owned())
@@ -4225,13 +4329,18 @@ impl TurnControls {
         // The observed turn still holds the session and cannot rotate away
         // while the lock is held: the admission is stamped with its
         // generation, so only that turn may ever drain the instruction.
-        let ticket = self.admit_steer_for_generation(session_id, text, expected_generation)?;
+        let (ticket, send_id) = self.admit_steer_for_generation_with_send_id(
+            session_id,
+            text,
+            expected_generation,
+            None,
+        )?;
         let outcome = if live {
-            self.deliver_live_steer(session_id, ticket, deliver)
+            self.deliver_live_steer(session_id, ticket, || deliver(&send_id))
         } else {
             // A backend that cannot consume live input leaves the admission
             // buffered for the turn it was bound to.
-            deliver()?;
+            deliver(&send_id)?;
             Ok(SteerHandoff::Delivered)
         };
         match outcome {
@@ -4357,6 +4466,7 @@ impl TurnControls {
             taken.push(TakenSteer {
                 #[cfg(test)]
                 ticket: entry.ticket,
+                send_id: entry.send_id,
                 text: entry.text,
             });
         }
@@ -4523,6 +4633,7 @@ impl TurnApprovalContext {
             wire_turn_id: (producer_notice && !self.turn_id.is_empty())
                 .then(|| self.turn_id.clone()),
             display_kind: self.display_kind.clone(),
+            display_metadata: None,
         }
     }
 }
@@ -4915,6 +5026,7 @@ async fn run_controlled_turn_traced(
     // never be stamped as delivered when nothing ran. Instructions bound to
     // another generation are the turn's to discard, never to inject.
     let queued = controls.take_steering(&session_id, active.generation());
+    let steering_metadata = steering_submission_metadata(&queued);
     let prompt = if queued.is_empty() {
         prompt
     } else {
@@ -4954,6 +5066,13 @@ async fn run_controlled_turn_traced(
         hermes_agent::TurnExecutionContext::default,
         TurnApprovalContext::execution_context,
     );
+    // Queued corrections drained into this prompt keep their client send
+    // identities on the opening row, whatever presentation the approval
+    // context supplied.
+    let execution_context = hermes_agent::TurnExecutionContext {
+        display_metadata: steering_metadata,
+        ..execution_context
+    };
     // A cancelled or abandoned turn is released quietly: the transport's
     // completion event already reports the interruption, and a synthetic
     // warning would surface in the chat as a spurious failure notice.
@@ -7327,20 +7446,34 @@ fn handle_prompt_cancel(
     Ok(cancelled_input_receipt(&session_id, &input_id, &outcome))
 }
 
+#[cfg(test)]
 pub(crate) fn queue_ws_steering(
     state: &RuntimeState,
     session_id: &SessionId,
     text: &str,
 ) -> HermesResult<bool> {
-    // Every accepted instruction gets an admission id before any live handoff,
-    // so its delivery can be reconciled if the receiving turn stalls later.
-    let ticket = state.controls.admit_steer(session_id, text)?;
+    queue_ws_steering_named(state, session_id, text).map(|send_id| send_id.is_some())
+}
+
+/// Admit one steering instruction and return the send identity its ACK names.
+///
+/// Every accepted instruction gets both an admission ticket and an opaque send
+/// identity before any live handoff, so its delivery can be reconciled and the
+/// row it becomes can name the client's own send.
+pub(crate) fn queue_ws_steering_named(
+    state: &RuntimeState,
+    session_id: &SessionId,
+    text: &str,
+) -> HermesResult<Option<String>> {
+    let (ticket, send_id) = state
+        .controls
+        .admit_steer_with_send_id(session_id, text, None)?;
     // A streaming backend consumes the text now, so the admission must leave
     // the next-turn buffer as part of the same handoff. A non-streaming backend
     // cannot consume live input, so the text stays queued for the next turn.
     let retire = state.agent.streams_events().then_some(ticket);
     let accepted = match state.controls.steer_running(session_id, retire, || {
-        state.agent.steer(session_id, text)?;
+        state.agent.steer_with_send_id(session_id, text, &send_id)?;
         Ok(())
     }) {
         Ok(accepted) => accepted,
@@ -7352,12 +7485,12 @@ pub(crate) fn queue_ws_steering(
         }
     };
     if accepted {
-        return Ok(true);
+        return Ok(Some(send_id));
     }
     // No running turn took it: withdraw the admission instead of letting a
     // later turn deliver it a second time.
     let _ = state.controls.withdraw_steer(session_id, ticket);
-    Ok(false)
+    Ok(None)
 }
 
 /// Hand one steering instruction to the exact turn the caller observed.
@@ -7380,12 +7513,16 @@ pub(crate) fn queue_ws_steering_for_generation(
     // cannot consume live input, so the admission stays buffered for the turn
     // it is bound to.
     let live = state.agent.streams_events();
-    state
-        .controls
-        .steer_running_for_generation(session_id, text, expected_generation, live, || {
-            state.agent.steer(session_id, text)?;
+    state.controls.steer_running_for_generation(
+        session_id,
+        text,
+        expected_generation,
+        live,
+        |send_id| {
+            state.agent.steer_with_send_id(session_id, text, send_id)?;
             Ok(())
-        })
+        },
+    )
 }
 
 async fn ws_session_is_stored(state: &RuntimeState, session_id: &SessionId) -> HermesResult<bool> {
@@ -7426,9 +7563,13 @@ async fn handle_session_steer(
     if shutdown || !active || oversized {
         return Ok(json!({ "status": "rejected", "text": rejected_text }));
     }
-    match queue_ws_steering(state, session_id, text) {
-        Ok(true) => Ok(json!({ "status": "queued", "text": text })),
-        Ok(false) => Ok(json!({ "status": "rejected", "text": text })),
+    match queue_ws_steering_named(state, session_id, text) {
+        Ok(Some(send_id)) => Ok(json!({
+            "status": "queued",
+            "text": text,
+            "submission_id": send_id
+        })),
+        Ok(None) => Ok(json!({ "status": "rejected", "text": text })),
         Err(HermesError::Validation(_)) => {
             Ok(json!({ "status": "rejected", "text": rejected_text }))
         }
@@ -7834,9 +7975,13 @@ async fn handle_ws_request(
                 .and_then(Value::as_str)
             {
                 Some(text) if !text.trim().is_empty() => {
-                    match queue_ws_steering(state, &session_id, text) {
-                        Ok(true) => Ok(json!({ "session_id": session_id, "queued": true })),
-                        Ok(false) => Err((-32009, "turn is not accepting steering".to_owned())),
+                    match queue_ws_steering_named(state, &session_id, text) {
+                        Ok(Some(send_id)) => Ok(json!({
+                            "session_id": session_id,
+                            "queued": true,
+                            "submission_id": send_id
+                        })),
+                        Ok(None) => Err((-32009, "turn is not accepting steering".to_owned())),
                         Err(error @ HermesError::Validation(_)) => {
                             Err((-32602, sanitize_hermes_error_message(&error)))
                         }
@@ -15897,6 +16042,46 @@ mod turn_control_tests {
         assert_eq!(payload["status"], "complete");
         assert_eq!(payload["response"], "answer");
         assert!(payload["error"].is_null());
+    }
+
+    #[test]
+    fn a_late_mid_turn_message_keeps_its_send_id_as_the_next_turn() {
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("late-steer-send-id".to_owned());
+        let (_first_cancel, first) = controls.begin(session.clone()).unwrap();
+        let (ticket, send_id) = controls
+            .admit_steer_with_send_id(&session, "second message", Some("send-late".to_owned()))
+            .unwrap();
+        assert_eq!(send_id, "send-late");
+
+        // The final tool batch already passed, so the turn finishes with the
+        // correction still buffered for the turn that runs next.
+        let states = controls.complete_steering(&session, true);
+        assert_eq!(states.get(&ticket), Some(&SteerEvidence::Pending));
+        drop(first);
+
+        let (_second_cancel, second) = controls.begin(session.clone()).unwrap();
+        let taken = controls.take_steering(&session, second.generation());
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].text, "second message");
+        assert_eq!(
+            taken[0].send_id, "send-late",
+            "handing a late message to the next turn must keep its send id"
+        );
+        let metadata = steering_submission_metadata(&taken).unwrap();
+        assert_eq!(
+            metadata.get("submission_id"),
+            Some(&serde_json::json!("send-late"))
+        );
+        let mut row = Message::user(taken[0].text.clone());
+        row.display_metadata = Some(metadata);
+        assert_eq!(
+            row.display_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("submission_id")),
+            Some(&serde_json::json!("send-late"))
+        );
+        drop(second);
     }
 
     #[test]

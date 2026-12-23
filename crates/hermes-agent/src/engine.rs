@@ -113,6 +113,8 @@ pub struct SteerTicket {
     id: u64,
     origin: SteerOrigin,
     text: String,
+    /// Client send identity this admission was acknowledged with, when known.
+    send_id: Option<String>,
     read: bool,
     held: bool,
 }
@@ -134,6 +136,12 @@ impl SteerTicket {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Return the client send identity acknowledged with this admission.
+    #[must_use]
+    pub fn send_id(&self) -> Option<&str> {
+        self.send_id.as_deref()
     }
 
     /// Return whether the ticket has been drained for delivery.
@@ -192,6 +200,15 @@ pub enum SteerTicketState {
     Unknown,
 }
 
+/// One legacy steering instruction with the send identity it was queued under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SteerInstruction {
+    /// Original instruction text.
+    text: String,
+    /// Client send identity, when the surface acknowledged one.
+    send_id: Option<String>,
+}
+
 /// One transcript row a steering drain became, staged until a dispatched model
 /// request carries it.
 ///
@@ -207,19 +224,19 @@ struct UndispatchedSteerRow {
     message_uid: Option<String>,
     /// Ticketed steers the drain carried.
     tickets: Vec<SteerTicket>,
-    /// Legacy steering texts drained from the global fallback queue.
-    global_texts: Vec<String>,
-    /// Legacy steering texts drained from the session queue.
-    session_texts: Vec<String>,
+    /// Legacy steering instructions drained from the global fallback queue.
+    global_texts: Vec<SteerInstruction>,
+    /// Legacy steering instructions drained from the session queue.
+    session_texts: Vec<SteerInstruction>,
 }
 
 /// One turn boundary's steering drain: legacy texts plus ticketed steers.
 #[derive(Debug, Clone, Default)]
 struct TurnSteerDrain {
-    /// Texts drained from the global fallback queue, in FIFO order.
-    global_texts: Vec<String>,
-    /// Texts drained from the session queue, in FIFO order.
-    session_texts: Vec<String>,
+    /// Instructions drained from the global fallback queue, in FIFO order.
+    global_texts: Vec<SteerInstruction>,
+    /// Instructions drained from the session queue, in FIFO order.
+    session_texts: Vec<SteerInstruction>,
     /// Ticketed steers drained (and marked read) for the session.
     tickets: Vec<SteerTicket>,
 }
@@ -232,14 +249,41 @@ impl TurnSteerDrain {
     /// The joined transcript text this drain becomes, or `None` when empty.
     fn joined(&self) -> Option<String> {
         let mut parts: Vec<&str> = Vec::new();
-        parts.extend(self.global_texts.iter().map(String::as_str));
-        parts.extend(self.session_texts.iter().map(String::as_str));
+        parts.extend(
+            self.global_texts
+                .iter()
+                .map(|instruction| instruction.text.as_str()),
+        );
+        parts.extend(
+            self.session_texts
+                .iter()
+                .map(|instruction| instruction.text.as_str()),
+        );
         parts.extend(self.tickets.iter().map(SteerTicket::text));
         if parts.is_empty() {
             None
         } else {
             Some(parts.join("\n\n"))
         }
+    }
+
+    /// Every send identity this drain carries, in FIFO order.
+    fn send_ids(&self) -> Vec<String> {
+        self.global_texts
+            .iter()
+            .chain(self.session_texts.iter())
+            .filter_map(|instruction| instruction.send_id.clone())
+            .chain(
+                self.tickets
+                    .iter()
+                    .filter_map(|ticket| ticket.send_id.clone()),
+            )
+            .collect()
+    }
+
+    /// The row metadata naming every send this drain carries, when any.
+    fn submission_metadata(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        hermes_core::submission_metadata(&self.send_ids())
     }
 }
 
@@ -440,6 +484,9 @@ pub struct TurnExecutionContext {
     pub wire_turn_id: Option<String>,
     /// Persisted display classification for the turn's user row.
     pub display_kind: Option<String>,
+    /// Presentation metadata naming every client send this turn's opening row
+    /// carries; it is never model context.
+    pub display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl TurnExecutionContext {
@@ -561,6 +608,11 @@ fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
             && !is_interrupted_stream_row(message)
             && !hermes_core::is_machinery_no_reply(message)
     });
+    for message in &mut messages {
+        // Presentation metadata identifies the client send; it is never model
+        // context and must not reach a provider payload.
+        message.display_metadata = None;
+    }
     messages
 }
 
@@ -1054,9 +1106,9 @@ pub struct AgentInner {
     /// Ticketed session-scoped steering instructions with explicit lifecycle state.
     steer_tickets: Mutex<HashMap<SessionId, Vec<SteerTicket>>>,
     /// Pending session-scoped `/steer` instructions for the active turn.
-    steer_queue: Mutex<HashMap<SessionId, Vec<String>>>,
+    steer_queue: Mutex<HashMap<SessionId, Vec<SteerInstruction>>>,
     /// Backward-compatible global fallback steering queue.
-    global_steers: Mutex<Vec<String>>,
+    global_steers: Mutex<Vec<SteerInstruction>>,
     /// Delivery fate per ticketed steer a drain handed to a running turn.
     steer_ticket_fates: Mutex<HashMap<u64, (SessionId, SteerTicketFate)>>,
     /// Settled `Consumed` delivery receipts per session, retained after a turn's
@@ -1076,7 +1128,6 @@ pub struct AgentInner {
 struct TurnEntryGate {
     gate: Arc<DeliveryGate>,
     stop_epoch: u64,
-    execution_context: TurnExecutionContext,
 }
 
 /// Live-toggleable read-only plan-mode gate shared across cloned [`AIAgent`] handles.
@@ -2143,6 +2194,15 @@ impl AIAgent {
     /// Instructions that are empty, exceed [`MAX_STEERING_BYTES`], or exceed
     /// [`MAX_STEERING_PER_SESSION`] are dropped with a warning.
     pub fn steer(&self, instruction: impl Into<String>) {
+        self.steer_with_send_id(instruction, None);
+    }
+
+    /// Queue a global fallback `/steer` instruction with the client send
+    /// identity its surface acknowledged.
+    ///
+    /// The identity travels with the instruction through every drain and
+    /// hand-back, so the row it becomes can name the client's own send.
+    pub fn steer_with_send_id(&self, instruction: impl Into<String>, send_id: Option<String>) {
         let instruction = instruction.into();
         if instruction.trim().is_empty() {
             return;
@@ -2166,7 +2226,10 @@ impl AIAgent {
             );
             return;
         }
-        queue.push(instruction);
+        queue.push(SteerInstruction {
+            text: instruction,
+            send_id,
+        });
     }
 
     /// Queue a `/steer` instruction scoped to exactly one session, returning an
@@ -2176,6 +2239,22 @@ impl AIAgent {
         &self,
         session_id: &SessionId,
         instruction: impl Into<String>,
+    ) -> HermesResult<()> {
+        self.try_steer_session_with_send_id(session_id, instruction, None)
+    }
+
+    /// Queue a session-scoped `/steer` instruction with the client send
+    /// identity its surface acknowledged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::Validation`] under the same empty, size, and
+    /// queue-cap rules as [`AIAgent::try_steer_session`].
+    pub fn try_steer_session_with_send_id(
+        &self,
+        session_id: &SessionId,
+        instruction: impl Into<String>,
+        send_id: Option<String>,
     ) -> HermesResult<()> {
         let instruction = instruction.into();
         if instruction.trim().is_empty() {
@@ -2204,7 +2283,10 @@ impl AIAgent {
                 "session already has {MAX_STEERING_PER_SESSION} queued steering instructions"
             )));
         }
-        queue.push(instruction);
+        queue.push(SteerInstruction {
+            text: instruction,
+            send_id,
+        });
         Ok(())
     }
 
@@ -2225,6 +2307,28 @@ impl AIAgent {
         session_id: &SessionId,
         text: &str,
         origin: SteerOrigin,
+    ) -> HermesResult<u64> {
+        self.enqueue_steer_ticket_with_send_id(session_id, text, origin, None)
+    }
+
+    /// Enqueue a ticketed steering instruction with the client send identity
+    /// its surface acknowledged.
+    ///
+    /// The identity is part of the ticket and survives every drain, take-back,
+    /// and hand-back, so an interrupted correction can still name its send when
+    /// it becomes the next turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::Validation`] when `text` is empty after trimming,
+    /// exceeds [`MAX_STEERING_BYTES`], would exceed [`MAX_STEERING_SESSIONS`] or
+    /// [`MAX_STEERING_PER_SESSION`], or the ticket identifier space is exhausted.
+    pub fn enqueue_steer_ticket_with_send_id(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+        origin: SteerOrigin,
+        send_id: Option<String>,
     ) -> HermesResult<u64> {
         if text.trim().is_empty() {
             return Err(HermesError::Validation(
@@ -2265,6 +2369,7 @@ impl AIAgent {
                 id,
                 origin,
                 text: text.to_owned(),
+                send_id,
                 read: false,
                 held: false,
             });
@@ -2579,6 +2684,22 @@ impl AIAgent {
         .await
     }
 
+    /// Run one complete user turn whose opening row carries `display_metadata`.
+    ///
+    /// The gateway uses this when queued corrections, each with its own send
+    /// identity, are handed back and become the next turn's opening prompt.
+    pub async fn run_turn_named(
+        &self,
+        session_id: &SessionId,
+        user_input: &str,
+        display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<TurnOutcome> {
+        let limit = self.config.config.max_iterations;
+        self.run_turn_with_limit_named(session_id, user_input, cancel, limit, 0, display_metadata)
+            .await
+    }
+
     /// Collect `session_id` and, when requested, its ancestor parent-session chain.
     fn session_lineage(
         &self,
@@ -2753,6 +2874,28 @@ impl AIAgent {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_turn_with_limit_named(
+        &self,
+        session_id: &SessionId,
+        user_input: &str,
+        cancel: watch::Receiver<bool>,
+        max_iterations: usize,
+        delegation_depth: usize,
+        display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> HermesResult<TurnOutcome> {
+        self.run_turn_with_delegation_limit_named(
+            session_id,
+            user_input,
+            cancel,
+            max_iterations,
+            delegation_depth,
+            DEFAULT_MAX_DELEGATION_DEPTH,
+            display_metadata,
+        )
+        .await
+    }
+
     /// Run a turn with an explicit model-call limit and delegation budget.
     pub(crate) fn run_turn_with_delegation_limit<'a>(
         &'a self,
@@ -2775,6 +2918,34 @@ impl AIAgent {
         )
     }
 
+    /// Run a turn with an explicit model-call limit, delegation budget, and
+    /// opening-row display metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_turn_with_delegation_limit_named<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        user_input: &'a str,
+        cancel: watch::Receiver<bool>,
+        max_iterations: usize,
+        delegation_depth: usize,
+        max_delegation_depth: usize,
+        display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HermesResult<TurnOutcome>> + Send + 'a>>
+    {
+        self.run_turn_with_delegation_limit_context(
+            session_id,
+            user_input,
+            cancel,
+            max_iterations,
+            delegation_depth,
+            max_delegation_depth,
+            TurnExecutionContext {
+                display_metadata,
+                ..TurnExecutionContext::default()
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_turn_with_delegation_limit_context<'a>(
         &'a self,
@@ -2790,11 +2961,7 @@ impl AIAgent {
         let entry_gate = (delegation_depth == 0).then(|| {
             let gate = self.delegations.delivery_gate(session_id);
             let stop_epoch = gate.stop_epoch();
-            TurnEntryGate {
-                gate,
-                stop_epoch,
-                execution_context,
-            }
+            TurnEntryGate { gate, stop_epoch }
         });
         Box::pin(async move {
             if delegation_depth == 0 {
@@ -2807,6 +2974,7 @@ impl AIAgent {
                             max_iterations,
                             delegation_depth,
                             max_delegation_depth,
+                            execution_context.clone(),
                             Some(existing),
                             entry_gate,
                         )
@@ -2820,6 +2988,7 @@ impl AIAgent {
                             max_iterations,
                             delegation_depth,
                             max_delegation_depth,
+                            execution_context.clone(),
                             None,
                             entry_gate,
                         ))
@@ -2837,6 +3006,7 @@ impl AIAgent {
                                 max_iterations,
                                 delegation_depth,
                                 max_delegation_depth,
+                                execution_context.clone(),
                                 Some(trace),
                                 entry_gate,
                             ),
@@ -2852,6 +3022,7 @@ impl AIAgent {
                     max_iterations,
                     delegation_depth,
                     max_delegation_depth,
+                    execution_context,
                     None,
                     entry_gate,
                 ))
@@ -2869,6 +3040,7 @@ impl AIAgent {
         max_iterations: usize,
         delegation_depth: usize,
         max_delegation_depth: usize,
+        execution_context: TurnExecutionContext,
         trace: Option<TurnTrace>,
         entry_gate: Option<TurnEntryGate>,
     ) -> HermesResult<TurnOutcome> {
@@ -2882,6 +3054,7 @@ impl AIAgent {
                 max_iterations,
                 delegation_depth,
                 max_delegation_depth,
+                execution_context,
                 trace,
                 provider_turn,
                 entry_gate,
@@ -2899,6 +3072,7 @@ impl AIAgent {
         max_iterations: usize,
         delegation_depth: usize,
         max_delegation_depth: usize,
+        execution_context: TurnExecutionContext,
         trace: Option<TurnTrace>,
         provider_turn: ProviderTurnTracker,
         entry_gate: Option<TurnEntryGate>,
@@ -2921,11 +3095,6 @@ impl AIAgent {
             trace.worker_start();
             trace.agent_ready();
         }
-        let execution_context = entry_gate
-            .as_ref()
-            .map_or_else(TurnExecutionContext::default, |gate| {
-                gate.execution_context.clone()
-            });
         let mut turn_anchor = None;
         let result = self
             .run_turn_inner(
@@ -3049,6 +3218,7 @@ impl AIAgent {
                 rendered_user,
                 execution_context.display_kind.clone(),
                 execution_context.wire_turn_id.as_deref(),
+                execution_context.display_metadata.clone(),
             )?;
             *turn_anchor = Some(TurnAnchor {
                 current_turn_user_idx: messages.len().checked_sub(1),
@@ -3433,6 +3603,7 @@ impl AIAgent {
             if calls.is_empty() {
                 let steer = self.drain_turn_steers(session_id, delegation_depth == 0);
                 if let Some(text) = steer.joined() {
+                    let display_metadata = steer.submission_metadata();
                     self.emit_for_session(
                         session_id,
                         AgentEvent::ReplySegmentSealed {
@@ -3447,6 +3618,7 @@ impl AIAgent {
                         text,
                         Some(STEER_DISPLAY_KIND.to_owned()),
                         None,
+                        display_metadata,
                     )?;
                     self.stage_turn_steer_row(session_id, steer, messages.last());
                     continue;
@@ -3522,17 +3694,19 @@ impl AIAgent {
                 &mut nudge_evaluated,
             );
             if let Some(text) = steers.joined() {
+                let display_metadata = steers.submission_metadata();
                 self.append_user_message(
                     session_id,
                     &mut messages,
                     text,
                     Some(STEER_DISPLAY_KIND.to_owned()),
                     None,
+                    display_metadata,
                 )?;
                 self.stage_turn_steer_row(session_id, steers, messages.last());
             }
             if let Some(nudge) = nudge {
-                self.append_user_message(session_id, &mut messages, nudge, None, None)?;
+                self.append_user_message(session_id, &mut messages, nudge, None, None, None)?;
             }
         }
 
@@ -3895,6 +4069,7 @@ impl AIAgent {
         content: String,
         display_kind: Option<String>,
         message_uid: Option<&str>,
+        display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> HermesResult<()> {
         if content.trim().is_empty() {
             return Ok(());
@@ -3911,6 +4086,11 @@ impl AIAgent {
                     last.content.push_str("\n\n");
                 }
                 last.content.push_str(&content);
+                if let Some(metadata) = display_metadata {
+                    last.display_metadata
+                        .get_or_insert_with(serde_json::Map::new)
+                        .extend(metadata);
+                }
                 self.store.replace_messages_compressed(
                     session_id,
                     messages,
@@ -3924,6 +4104,7 @@ impl AIAgent {
         if let Some(uid) = message_uid.filter(|uid| !uid.is_empty()) {
             message.uid = Some(uid.to_owned());
         }
+        message.display_metadata = display_metadata;
         message.ensure_uid();
         let outcome = self.store.append_message_once(session_id, &message)?;
         if outcome.inserted {
@@ -3954,16 +4135,19 @@ impl AIAgent {
         let (mut global, mut session) = self.drain_steers_separated(session_id, allow_global);
         global.append(&mut session);
         global
+            .into_iter()
+            .map(|instruction| instruction.text)
+            .collect()
     }
 
     /// Drain legacy steering for one turn boundary, keeping the global fallback
-    /// and session queues separate so an interrupted turn can restore each text
-    /// to the queue it came from.
+    /// and session queues separate so an interrupted turn can restore each
+    /// instruction, with its send identity, to the queue it came from.
     fn drain_steers_separated(
         &self,
         session_id: &SessionId,
         allow_global: bool,
-    ) -> (Vec<String>, Vec<String>) {
+    ) -> (Vec<SteerInstruction>, Vec<SteerInstruction>) {
         let global = if allow_global {
             match self.global_steers.lock() {
                 Ok(mut queue) => std::mem::take(&mut *queue),
@@ -4083,8 +4267,8 @@ impl AIAgent {
         messages: &mut Vec<Message>,
     ) -> usize {
         let mut restored_tickets: Vec<SteerTicket> = Vec::new();
-        let mut restored_global: Vec<String> = Vec::new();
-        let mut restored_session: Vec<String> = Vec::new();
+        let mut restored_global: Vec<SteerInstruction> = Vec::new();
+        let mut restored_session: Vec<SteerInstruction> = Vec::new();
         let mut taken = 0_usize;
         {
             let mut rows = match self.steer_undispatched_rows.lock() {
@@ -10056,6 +10240,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupts_past_the_restart_cap_restore_each_send_id() {
+        let agent = scripted_agent(HermesConfig::default());
+        let session = SessionId("restart-cap-send-ids".to_owned());
+        agent
+            .try_steer_session_with_send_id(&session, "first correction", Some("send-1".to_owned()))
+            .unwrap();
+        agent
+            .try_steer_session_with_send_id(
+                &session,
+                "second correction",
+                Some("send-2".to_owned()),
+            )
+            .unwrap();
+
+        // The restart cap ends the turn after these corrections were drained
+        // but before a request carried them. Restoring the drain must keep
+        // every admission and its own send identity.
+        let drain = agent.drain_turn_steers(&session, true);
+        let text = drain.joined().unwrap();
+        let metadata = drain.submission_metadata().unwrap();
+        assert_eq!(
+            metadata
+                .get("submission_id")
+                .and_then(serde_json::Value::as_str),
+            Some("send-1")
+        );
+        assert_eq!(
+            metadata.get("submission_ids"),
+            Some(&serde_json::json!(["send-1", "send-2"]))
+        );
+        let mut steer_row = Message::user(text);
+        steer_row.display_kind = Some(STEER_DISPLAY_KIND.to_owned());
+        steer_row.display_metadata = Some(metadata);
+        steer_row.uid = Some("restart-cap-steer-row".to_owned());
+        agent.stage_turn_steer_row(&session, drain, Some(&steer_row));
+
+        let mut messages = vec![Message::user("opening"), steer_row];
+        assert_eq!(
+            agent.take_back_undispatched_steers(&session, &mut messages),
+            1
+        );
+        let restored = agent.drain_turn_steers(&session, false);
+        assert_eq!(
+            restored.send_ids(),
+            vec!["send-1".to_owned(), "send-2".to_owned()],
+            "the handed-back turn names each restored correction individually"
+        );
+    }
+
     #[tokio::test]
     async fn take_back_removes_the_stored_row_of_an_undispatched_steer() {
         let agent = scripted_agent(HermesConfig::default());
@@ -10339,7 +10573,7 @@ mod tests {
         {
             let queue = agent.global_steers.lock().unwrap();
             assert_eq!(queue.len(), 1);
-            assert_eq!(queue[0], "top-level steering");
+            assert_eq!(queue[0].text, "top-level steering");
         }
         assert_eq!(
             agent.drain_steers_for(&parent.id),

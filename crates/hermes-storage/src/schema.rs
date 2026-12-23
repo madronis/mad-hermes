@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -433,6 +433,10 @@ CREATE TABLE IF NOT EXISTS session_compression_locks (
 );
 ";
 
+const MIGRATION_V16_COLUMN: &str = "
+ALTER TABLE messages ADD COLUMN display_metadata TEXT NULL;
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -654,6 +658,10 @@ fn apply_pending_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Her
 
     if current < 15 {
         migrate_v15(tx)?;
+    }
+
+    if current < 16 {
+        migrate_v16(tx)?;
     }
 
     Ok(())
@@ -895,6 +903,19 @@ fn migrate_v15(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     Ok(())
 }
 
+fn migrate_v16(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if messages_table_exists(tx)? && !messages_table_has_display_metadata(tx)? {
+        tx.execute_batch(MIGRATION_V16_COLUMN)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![16],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
 fn messages_table_exists(tx: &rusqlite::Transaction<'_>) -> HermesResult<bool> {
     sessions_table_named_exists(tx, "messages")
 }
@@ -931,6 +952,10 @@ fn messages_table_has_uid(tx: &rusqlite::Transaction<'_>) -> HermesResult<bool> 
 
 fn messages_table_has_display_kind(tx: &rusqlite::Transaction<'_>) -> HermesResult<bool> {
     table_has_column(tx, "messages", "display_kind")
+}
+
+fn messages_table_has_display_metadata(tx: &rusqlite::Transaction<'_>) -> HermesResult<bool> {
+    table_has_column(tx, "messages", "display_metadata")
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> HermesResult<bool> {

@@ -513,10 +513,20 @@ async fn session_steer_returns_upstream_result_shape() {
             json!({"session_id": session.as_str(), "text": "course correction"}),
         )
         .await;
+    let result = response["result"]
+        .as_object()
+        .expect("session.steer result object");
+    assert_eq!(result.get("status").and_then(Value::as_str), Some("queued"));
     assert_eq!(
-        response["result"],
-        json!({"status": "queued", "text": "course correction"})
+        result.get("text").and_then(Value::as_str),
+        Some("course correction")
     );
+    let submission_id = result
+        .get("submission_id")
+        .and_then(Value::as_str)
+        .expect("session.steer must return submission_id");
+    assert_eq!(submission_id.len(), 32);
+    assert!(submission_id.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(
         fixture.agent.drain_steers_for(&session),
         ["course correction".to_owned()]
@@ -529,10 +539,23 @@ async fn session_steer_returns_upstream_result_shape() {
             json!({"session_id": session.as_str(), "text": "native correction"}),
         )
         .await;
+    let native_result = native["result"]
+        .as_object()
+        .expect("turn.steer result object");
     assert_eq!(
-        native["result"],
-        json!({"session_id": session.as_str(), "queued": true})
+        native_result.get("session_id").and_then(Value::as_str),
+        Some(session.as_str())
     );
+    assert_eq!(
+        native_result.get("queued").and_then(Value::as_bool),
+        Some(true)
+    );
+    let native_submission_id = native_result
+        .get("submission_id")
+        .and_then(Value::as_str)
+        .expect("turn.steer must return submission_id");
+    assert_eq!(native_submission_id.len(), 32);
+    assert!(native_submission_id.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(
         fixture.agent.drain_steers_for(&session),
         ["native correction".to_owned()]

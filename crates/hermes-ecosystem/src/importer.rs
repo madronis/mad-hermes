@@ -1301,6 +1301,7 @@ fn python_message_from_row(row: &Row<'_>) -> HermesResult<(i64, Message)> {
             tool_call_id,
             name: tool_name,
             display_kind,
+            display_metadata: None,
             uid: None,
             created_at: python_unix_seconds(timestamp, "message timestamp")?,
         },

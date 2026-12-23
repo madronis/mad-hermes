@@ -1019,6 +1019,7 @@ mod tests {
                 TurnExecutionContext {
                     wire_turn_id: Some("wire-turn-background-1".to_owned()),
                     display_kind: Some("process_complete".to_owned()),
+                    ..TurnExecutionContext::default()
                 },
             )
             .await
