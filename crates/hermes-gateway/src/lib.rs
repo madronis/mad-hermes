@@ -19,6 +19,7 @@ pub mod guard;
 pub mod http_compression;
 pub mod media_upload;
 pub mod native_loops;
+pub mod peer_files;
 pub mod plugin_platform_delivery;
 pub mod plugin_platform_reconcile;
 pub mod protocol;
@@ -77,6 +78,11 @@ pub use native_loops::{
     MAX_NATIVE_WEBHOOK_BODY_BYTES, NATIVE_INGRESS_QUEUE_CAPACITY, NATIVE_LOOP_TRANSPORT,
     NATIVE_WEBHOOK_PREFIX, NativeInboundTurn, NativeLoopConfig, NativeLoopPlatform,
     NativeLoopSupervisor, NativeSenderPolicy, NativeTurnHandler, SimplexLoopConfig,
+};
+pub use peer_files::{
+    AuditEvent, MAX_PEER_FILE_BYTES, PEER_ACCESS_CONTRACT, PEER_FILE_MAX_CONCURRENT_TRANSFERS,
+    PEER_PREFIX, PeerPrincipal, SCOPE_CONTROL, SCOPE_FILES, SCOPE_MESSAGE, issue_peer_pass,
+    safe_relative_path, verify_peer_pass,
 };
 pub use plugin_platform_delivery::*;
 pub use plugin_platform_reconcile::{

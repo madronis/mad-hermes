@@ -4048,6 +4048,7 @@ async fn serve_gateway_loaded(
         PlatformOutbox::from_secret_scope(environment.secrets.as_ref())?.map(Arc::new);
     let cron = Arc::new(
         CronScheduler::new(Arc::clone(&runtime.store), 4, MissedRunPolicy::RunOnce)?
+            .with_hermes_home(&environment.home)
             .with_secret_scope((*environment.secrets).clone())
             .with_delivery_queue(Arc::clone(&delivery_queue)),
     );

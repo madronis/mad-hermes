@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -163,11 +163,16 @@ pub fn check_managed_write_allowed<S: std::hash::BuildHasher>(
 
 /// Build the authenticated dashboard REST routes around gateway runtime state.
 pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
+    // `/api/status` gates its own sensitive snapshot so a signed-out webapp
+    // caller can still learn the version and peer-pass contract. Peer file
+    // routes likewise authenticate their own pass and scopes.
+    let public = Router::new()
+        .route("/api/status", get(api_status))
+        .merge(crate::peer_files::routes());
     let dashboard = Router::new()
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/toolsets", get(list_toolsets))
         .route("/v1/skills", get(list_skills))
-        .route("/api/status", get(api_status))
         .route("/api/sessions", get(list_sessions))
         .route(
             "/api/sessions/{id}",
@@ -206,7 +211,7 @@ pub(crate) fn routes(state: Arc<RuntimeState>) -> Router<Arc<RuntimeState>> {
         .layer(DefaultBodyLimit::max(DASHBOARD_BODY_LIMIT_BYTES));
     // The upload route carries its own, larger body limit. It is registered on a
     // separate router so the global 16 KiB dashboard limit above cannot wrap it.
-    merge_upload_routes(dashboard, state)
+    public.merge(merge_upload_routes(dashboard, state))
 }
 
 /// Attach the upload route and its larger body limit on Unix, where the files
@@ -292,7 +297,7 @@ struct PlatformOutboxRequest {
 
 #[derive(Serialize)]
 struct JobResponse {
-    job: hermes_storage::CronJobRecord,
+    job: Value,
 }
 
 #[derive(Serialize)]
@@ -355,7 +360,7 @@ struct SessionsResponse {
 
 #[derive(Serialize)]
 struct JobsResponse {
-    jobs: Vec<hermes_storage::CronJobRecord>,
+    jobs: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -1037,6 +1042,35 @@ fn redact_cron_job(
     }
 }
 
+/// Ticker age and config-only external-scheduler flag for one cron response.
+///
+/// Both lookups are best effort. A missing home, unreadable config, or
+/// unreadable heartbeat marker leaves the already loaded job list intact.
+fn cron_scheduler_annotations(state: &RuntimeState) -> (Option<f64>, bool) {
+    let Some(home) = state.write_guard_home() else {
+        return (None, false);
+    };
+    let heartbeat_age = hermes_cron::ticker_heartbeat_age(&home);
+    let external = hermes_cron::uses_external_scheduler(&home, heartbeat_age);
+    (heartbeat_age, external)
+}
+
+/// Serialize one cron job with the dashboard scheduler annotations.
+fn annotated_cron_job(
+    job: &CronJobRecord,
+    heartbeat_age: Option<f64>,
+    external_scheduler: bool,
+) -> Value {
+    let Ok(mut value) = serde_json::to_value(job) else {
+        return Value::Null;
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("scheduler_heartbeat_age_s".to_owned(), json!(heartbeat_age));
+        object.insert("external_scheduler".to_owned(), json!(external_scheduler));
+    }
+    value
+}
+
 fn redact_session_metadata(
     session: &mut hermes_core::SessionMetadata,
     gateway_secrets: Option<&SecretScope>,
@@ -1510,7 +1544,38 @@ async fn undo_session(
     }
 }
 
-async fn api_status(State(state): State<Arc<RuntimeState>>) -> Response {
+async fn api_status(State(state): State<Arc<RuntimeState>>, headers: HeaderMap) -> Response {
+    let draining = state.drain_requested();
+    let gateway_state = if draining {
+        "draining"
+    } else {
+        match state.gateway_state.as_deref() {
+            Some(gateway_state) => gateway_state,
+            None if state.gateway_running => "running",
+            None => "stopped",
+        }
+    };
+    let peer_access = crate::peer_files::peer_access_contract(&state);
+
+    // The signed-out webapp surface carries liveness and the peer-pass
+    // contract only. Profile names, the install id, platform entries, and
+    // host counts stay behind an actually supplied bearer credential.
+    let authenticated = headers.contains_key(axum::http::header::AUTHORIZATION)
+        && crate::server::require_auth(&state, &headers).is_ok();
+    if !authenticated {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "gateway_running": state.gateway_running,
+                "gateway_state": gateway_state,
+                "peer_access": peer_access
+            })),
+        )
+            .into_response();
+    }
+
     let gateway_secrets = state.secrets();
     let profile_secrets = state.agent.profile_secrets();
     let profile_secrets = profile_secrets.as_deref();
@@ -1547,16 +1612,6 @@ async fn api_status(State(state): State<Arc<RuntimeState>>) -> Response {
                 state.gateway_running,
                 state.gateway_state.as_deref(),
             );
-            let draining = state.drain_requested();
-            let gateway_state = if draining {
-                "draining"
-            } else {
-                match state.gateway_state.as_deref() {
-                    Some(gateway_state) => gateway_state,
-                    None if state.gateway_running => "running",
-                    None => "stopped",
-                }
-            };
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1566,7 +1621,8 @@ async fn api_status(State(state): State<Arc<RuntimeState>>) -> Response {
                     "job_count": job_count,
                     "platforms": platforms,
                     "draining": draining,
-                    "gateway_state": gateway_state
+                    "gateway_state": gateway_state,
+                    "peer_access": peer_access
                 })),
             )
                 .into_response()
@@ -2146,12 +2202,19 @@ async fn list_jobs(State(state): State<Arc<RuntimeState>>) -> Response {
     let jobs =
         crate::server::run_blocking_storage(&state.storage_permits, move || store.list_cron_jobs())
             .await;
+    // Scheduler metadata is an optional annotation: an unreadable config or
+    // heartbeat must never replace the job records that were already loaded.
     match jobs {
         Ok(jobs) => {
-            let mut jobs: Vec<_> = jobs.into_iter().take(MAX_JOB_LIST_LIMIT).collect();
-            for job in &mut jobs {
-                redact_cron_job(job, gateway_secrets, profile_secrets);
-            }
+            let (heartbeat_age, external_scheduler) = cron_scheduler_annotations(&state);
+            let jobs = jobs
+                .into_iter()
+                .take(MAX_JOB_LIST_LIMIT)
+                .map(|mut job| {
+                    redact_cron_job(&mut job, gateway_secrets, profile_secrets);
+                    annotated_cron_job(&job, heartbeat_age, external_scheduler)
+                })
+                .collect();
             Json(JobsResponse { jobs }).into_response()
         }
         Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
@@ -2189,7 +2252,14 @@ async fn create_job(State(state): State<Arc<RuntimeState>>, body: Bytes) -> Resp
     match created {
         Ok(mut job) => {
             redact_cron_job(&mut job, gateway_secrets, profile_secrets);
-            (StatusCode::CREATED, Json(JobResponse { job })).into_response()
+            let (heartbeat_age, external_scheduler) = cron_scheduler_annotations(&state);
+            (
+                StatusCode::CREATED,
+                Json(JobResponse {
+                    job: annotated_cron_job(&job, heartbeat_age, external_scheduler),
+                }),
+            )
+                .into_response()
         }
         Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
     }
@@ -2752,11 +2822,19 @@ async fn set_job_enabled(state: Arc<RuntimeState>, id: String, enabled: bool) ->
     })
     .await;
     match updated {
-        Ok(job) => (
-            StatusCode::OK,
-            Json(json!({ "id": job.id, "enabled": job.enabled })),
-        )
-            .into_response(),
+        Ok(job) => {
+            let (heartbeat_age, external_scheduler) = cron_scheduler_annotations(&state);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "id": job.id,
+                    "enabled": job.enabled,
+                    "scheduler_heartbeat_age_s": heartbeat_age,
+                    "external_scheduler": external_scheduler
+                })),
+            )
+                .into_response()
+        }
         Err(HermesError::NotFound(_)) => {
             crate::server::error_response(StatusCode::NOT_FOUND, "Job not found")
         }
@@ -5845,6 +5923,96 @@ mod tests {
             assert_eq!(returned["id"], stored.id.as_str());
         }
         assert!(!body.to_string().contains(secret));
+    }
+
+    #[tokio::test]
+    async fn dashboard_cron_jobs_report_ticker_age_and_external_scheduler_without_plugin_loading() {
+        let fixture = dashboard_fixture().await;
+        let home = fixture.home.path();
+        std::fs::write(home.join("config.yaml"), "cron:\n  provider: remote\n").unwrap();
+        let client = test_client();
+
+        let request = |fixture: &DashboardFixture| {
+            client
+                .get(format!("{}/api/jobs", fixture.base))
+                .bearer_auth("dashboard-token")
+        };
+
+        let jobs: Value = request(&fixture)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(jobs["jobs"][0]["external_scheduler"], true);
+        assert_eq!(jobs["jobs"][0]["scheduler_heartbeat_age_s"], Value::Null);
+
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        std::fs::create_dir_all(home.join("cron")).unwrap();
+        std::fs::write(
+            home.join("cron").join("ticker_heartbeat"),
+            format!("{} 123\n", now - 3_600),
+        )
+        .unwrap();
+        let jobs: Value = request(&fixture)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(jobs["jobs"][0]["external_scheduler"], true);
+        assert!(
+            jobs["jobs"][0]["scheduler_heartbeat_age_s"]
+                .as_f64()
+                .unwrap()
+                > 3_000.0
+        );
+
+        std::fs::write(
+            home.join("cron").join("ticker_heartbeat"),
+            format!("{now} 123\n"),
+        )
+        .unwrap();
+        let jobs: Value = request(&fixture)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(jobs["jobs"][0]["external_scheduler"], false);
+
+        std::fs::write(
+            home.join("cron").join("ticker_heartbeat"),
+            format!("{} 123\n", now - 3_600),
+        )
+        .unwrap();
+        let worker = home.join("profiles").join("worker");
+        std::fs::create_dir_all(&worker).unwrap();
+        std::fs::write(worker.join("config.yaml"), "cron:\n  provider: remote\n").unwrap();
+        let jobs: Value = request(&fixture)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(jobs["jobs"][0]["external_scheduler"], false);
+
+        // A config outage only disables the annotation; the saved job stays
+        // readable and is reported as built-in/unknown rather than vanishing.
+        std::fs::write(home.join("config.yaml"), "cron: [not-a-mapping\n").unwrap();
+        let jobs: Value = request(&fixture)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(jobs["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(jobs["jobs"][0]["external_scheduler"], false);
     }
 
     #[tokio::test]

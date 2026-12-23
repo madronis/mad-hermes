@@ -6267,9 +6267,19 @@ async fn gateway_host_guard(
     }
 }
 
-fn gateway_route_requires_bearer_auth(path: &str) -> bool {
+fn gateway_route_requires_bearer_auth(method: &Method, path: &str) -> bool {
     if path == "/api/ws" || path == "/ws" {
         // Browser WebSockets authenticate with the first JSON-RPC frame.
+        return false;
+    }
+    if path.starts_with(crate::peer_files::PEER_PREFIX) {
+        // Peer routes verify the signed peer pass and its scopes themselves;
+        // the gateway bearer is deliberately not accepted there.
+        return false;
+    }
+    if *method == Method::GET && path == "/api/status" {
+        // The status handler emits only its signed-out liveness/peer-pass
+        // projection unless it verifies the gateway bearer itself.
         return false;
     }
     path == "/v1" || path.starts_with("/v1/") || path == "/api" || path.starts_with("/api/")
@@ -6280,7 +6290,7 @@ async fn gateway_auth_guard(
     request: Request,
     next: Next,
 ) -> Response {
-    if !gateway_route_requires_bearer_auth(request.uri().path()) {
+    if !gateway_route_requires_bearer_auth(request.method(), request.uri().path()) {
         return next.run(request).await;
     }
     if let Err(response) = require_auth(&state, request.headers()) {
@@ -19684,7 +19694,7 @@ mod security_hardening_tests {
         })
         .await;
 
-        for path in ["/v1/models", "/api/status"] {
+        for path in ["/v1/models", "/api/sessions"] {
             let response = raw_http(
                 addr,
                 &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
@@ -19716,6 +19726,126 @@ mod security_hardening_tests {
         )
         .await;
         assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn w42r2_gateway_auth_exempts_status_and_signed_peer_files_only() {
+        const GATEWAY_SECRET: &str = "wave42-r2-gateway-secret";
+        const PEER_SECRET: &str = "wave42-r2-peer-secret";
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".env"),
+            format!("HERMES_PEER_PASS_SECRET={PEER_SECRET}\n"),
+        )
+        .unwrap();
+        let (addr, server) = spawn_test_router(TestRouterOptions {
+            bearer_token: Some(Zeroizing::new(GATEWAY_SECRET.to_owned())),
+            hermes_home: Some(home.path().to_path_buf()),
+            ..TestRouterOptions::default()
+        })
+        .await;
+
+        let signed_out = raw_http(
+            addr,
+            &format!("GET /api/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(signed_out.starts_with("HTTP/1.1 200"), "{signed_out}");
+        let signed_out_body = signed_out
+            .split_once("\r\n\r\n")
+            .map_or("", |(_, body)| body);
+        let status: Value = serde_json::from_str(signed_out_body).unwrap();
+        assert_eq!(
+            status["peer_access"].as_u64(),
+            Some(u64::from(crate::peer_files::PEER_ACCESS_CONTRACT)),
+            "{signed_out_body}"
+        );
+        for private in [
+            "install_id",
+            "session_count",
+            "job_count",
+            "platforms",
+            "profiles",
+        ] {
+            assert!(
+                status.get(private).is_none(),
+                "{private}: {signed_out_body}"
+            );
+        }
+        let home_text = home.path().to_string_lossy().into_owned();
+        assert!(
+            !signed_out_body.contains(home_text.as_str()),
+            "{signed_out_body}"
+        );
+
+        let authenticated = raw_http(
+            addr,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {GATEWAY_SECRET}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(authenticated.starts_with("HTTP/1.1 200"), "{authenticated}");
+        let authenticated_body = authenticated
+            .split_once("\r\n\r\n")
+            .map_or("", |(_, body)| body);
+        assert!(
+            authenticated_body.contains("\"session_count\""),
+            "{authenticated_body}"
+        );
+
+        let peer_pass = crate::peer_files::issue_peer_pass(
+            PEER_SECRET.as_bytes(),
+            "peer-router-test",
+            &[crate::peer_files::SCOPE_FILES],
+            Duration::from_secs(600),
+        )
+        .unwrap();
+        let peer_files = raw_http(
+            addr,
+            &format!(
+                "GET /api/peer/files HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {peer_pass}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(peer_files.starts_with("HTTP/1.1 200"), "{peer_files}");
+        assert!(
+            peer_files
+                .split_once("\r\n\r\n")
+                .is_some_and(|(_, body)| body.contains("\"entries\"")),
+            "{peer_files}"
+        );
+
+        let peer_on_dashboard = raw_http(
+            addr,
+            &format!(
+                "GET /api/sessions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {peer_pass}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            peer_on_dashboard.starts_with("HTTP/1.1 401"),
+            "{peer_on_dashboard}"
+        );
+
+        for request in [
+            format!(
+                "GET /api/peer/files HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {GATEWAY_SECRET}\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET /api/peer/files HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {GATEWAY_SECRET}\r\nX-Hermes-Peer-Scope: agents:files\r\nX-Hermes-Peer-Principal: forged\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET /api/peer/files HTTP/1.1\r\nHost: {addr}\r\nX-Hermes-Peer-Scope: agents:files\r\nX-Hermes-Peer-Principal: forged\r\nConnection: close\r\n\r\n"
+            ),
+        ] {
+            let rejected = raw_http(addr, &request).await;
+            assert!(
+                rejected.starts_with("HTTP/1.1 401") || rejected.starts_with("HTTP/1.1 403"),
+                "{rejected}"
+            );
+        }
         server.abort();
     }
 

@@ -5,6 +5,7 @@
 
 pub mod delivery;
 pub mod expr;
+pub mod external;
 pub mod natural;
 pub mod scheduler;
 
@@ -15,6 +16,13 @@ pub use delivery::{
     MAX_ENQUEUE_SNAPSHOT_BYTES, MAX_PENDING_DELIVERIES,
 };
 pub use expr::CronExpr;
+pub use external::{
+    TICKER_FRESHNESS_SECONDS, TICKER_HEARTBEAT_FILE, TICKER_INTERVAL_SECONDS,
+    configured_cron_provider, configured_profile_count, is_builtin_provider_name,
+    record_ticker_heartbeat, record_ticker_heartbeat_at, ticker_age_is_fresh, ticker_heartbeat_age,
+    ticker_heartbeat_age_at, uses_external_scheduler, uses_external_scheduler_at_home,
+    uses_external_scheduler_for,
+};
 pub use natural::parse_schedule_input;
 pub use scheduler::{
     CronScheduler, CronSpreadConfig, DEFAULT_JOB_TIMEOUT, JobDispatchResult, JobExecutor,

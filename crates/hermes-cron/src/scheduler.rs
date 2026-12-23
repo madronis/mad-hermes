@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
-use hermes_core::{HermesError, HermesResult, SecretScope};
+use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope};
 use hermes_security::Redactor;
 use hermes_storage::{CronJobRecord, CronRunRecord, StateStore};
 use hermes_terminal::worker_limits::effective_worker_memory_max;
@@ -157,6 +157,8 @@ pub struct CronScheduler {
     secrets: Option<SecretScope>,
     delivery_queue: Option<Arc<DeliveryQueue>>,
     default_executor: Option<Arc<dyn JobExecutor>>,
+    /// Profile home whose built-in ticker heartbeat this scheduler refreshes.
+    heartbeat_home: Option<std::path::PathBuf>,
     #[cfg(test)]
     fail_next_ticks: std::sync::atomic::AtomicUsize,
 }
@@ -175,6 +177,19 @@ impl SchedulerConfigError {
     fn into_hermes(self) -> HermesError {
         HermesError::Validation(self.to_string())
     }
+}
+
+/// Resolve the profile home whose built-in ticker heartbeat the scheduler
+/// refreshes by default.
+///
+/// Resolution is best effort: an unavailable `HERMES_HOME` or user home simply
+/// leaves the heartbeat disabled, exactly like any other best-effort marker
+/// write. Explicit [`CronScheduler::with_hermes_home`] /
+/// [`CronScheduler::with_heartbeat_home`] builders still win.
+fn default_heartbeat_home() -> Option<std::path::PathBuf> {
+    HermesHome::resolve(None, None)
+        .ok()
+        .map(|home| home.root().to_path_buf())
 }
 
 impl CronScheduler {
@@ -205,6 +220,7 @@ impl CronScheduler {
             secrets: None,
             delivery_queue: None,
             default_executor: None,
+            heartbeat_home: default_heartbeat_home(),
             #[cfg(test)]
             fail_next_ticks: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -223,6 +239,34 @@ impl CronScheduler {
     pub fn with_job_timeout(mut self, timeout: Duration) -> Self {
         self.job_timeout = timeout.clamp(MIN_JOB_TIMEOUT, MAX_JOB_TIMEOUT);
         self
+    }
+
+    /// Refresh the built-in ticker heartbeat below `home/cron/` on every loop
+    /// iteration.
+    ///
+    /// The dashboard reads the same marker through
+    /// [`crate::external::ticker_heartbeat_age`]. Heartbeat writes stay best
+    /// effort; a read-only profile home never stops scheduling.
+    pub fn with_heartbeat_home(mut self, home: impl Into<std::path::PathBuf>) -> Self {
+        self.heartbeat_home = Some(home.into());
+        self
+    }
+
+    /// Refresh the built-in ticker heartbeat below this resolved profile home.
+    ///
+    /// Equivalent to `with_heartbeat_home(home.root())`, kept as a typed form so
+    /// callers never have to strip the profile root themselves.
+    pub fn with_hermes_home(self, home: &HermesHome) -> Self {
+        self.with_heartbeat_home(home.root().to_path_buf())
+    }
+
+    fn record_heartbeat(&self) {
+        let Some(home) = self.heartbeat_home.as_deref() else {
+            return;
+        };
+        if let Err(error) = crate::external::record_ticker_heartbeat(home) {
+            tracing::debug!(%error, "cron ticker heartbeat write failed");
+        }
     }
 
     /// Attach a durable delivery queue that records one outbound
@@ -933,6 +977,10 @@ impl CronScheduler {
             "cron scheduler started"
         );
 
+        // Stamp the initial heartbeat as soon as the built-in ticker starts, so
+        // the dashboard never has to wait for the first poll interval.
+        self.record_heartbeat();
+
         loop {
             let sleep = tokio::time::sleep_until(next_poll);
             tokio::pin!(sleep);
@@ -976,6 +1024,7 @@ impl CronScheduler {
                                 .min(max_backoff);
                         }
                     }
+                    self.record_heartbeat();
                 }
             }
         }
@@ -4367,5 +4416,63 @@ mod tests {
         let stored = store.get_cron_job(&job.id).unwrap().unwrap();
         assert!(!stored.enabled);
         assert_eq!(stored.next_run_at, None);
+    }
+
+    #[tokio::test]
+    async fn default_scheduler_refreshes_the_ticker_heartbeat_for_its_home() {
+        let directory = tempdir().unwrap();
+        let home = HermesHome::new(directory.path(), "default").unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let scheduler = Arc::new(
+            CronScheduler::new(store, 1, MissedRunPolicy::RunOnce)
+                .unwrap()
+                .with_hermes_home(&home),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let running = tokio::spawn({
+            let scheduler = Arc::clone(&scheduler);
+            async move {
+                scheduler
+                    .run_loop(
+                        Arc::new(success_executor()),
+                        Duration::from_millis(20),
+                        shutdown_rx,
+                    )
+                    .await
+            }
+        });
+
+        timeout(Duration::from_secs(1), async {
+            while crate::external::ticker_heartbeat_age(directory.path()).is_none() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let marker = directory
+            .path()
+            .join("cron")
+            .join(crate::external::TICKER_HEARTBEAT_FILE);
+        let initial = std::fs::read_to_string(&marker).unwrap();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match std::fs::read_to_string(&marker) {
+                    Ok(current) if current != initial => break,
+                    _ => sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        shutdown_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let age = crate::external::ticker_heartbeat_age(directory.path()).unwrap();
+        assert!(age < 5.0, "{age}");
     }
 }
