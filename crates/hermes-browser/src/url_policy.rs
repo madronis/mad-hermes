@@ -14,8 +14,15 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use url::{Host, Url};
 
-/// Maximum number of entries accepted by either optional domain list.
+/// Maximum number of distinct rules accepted by either optional domain list
+/// after canonicalization and deduplication. Up to four times as many raw
+/// entries are validated before duplicates collapse.
 pub const MAX_DOMAIN_RULES: usize = 1_024;
+
+/// Maximum number of raw entries accepted by either optional domain list
+/// before validation. The cap bounds the per-entry validation work for
+/// duplicate-heavy input, which collapses into far fewer distinct rules.
+const MAX_RAW_DOMAIN_RULES: usize = MAX_DOMAIN_RULES * 4;
 
 const DNS_LOOKUP_CONCURRENCY: usize = 16;
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -684,6 +691,10 @@ fn collect_malformed_query_values_scrub_spans(
 /// the message length. If the cap is exceeded the entire diagnostic is
 /// replaced with [`REDACTED_URL_PLACEHOLDER`]: a dropped target could survive
 /// in a later query value, path segment, fragment, or userinfo echo.
+/// URLs containing embedded ASCII tab, newline, or carriage-return characters
+/// also run the malformed-URL scrub pass even when they parse, because
+/// WHATWG parsing silently removes those characters first and the surviving
+/// component needles no longer match the raw text echoed in the diagnostic.
 pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
     if raw_url.is_empty() {
         return Redactor::redact_text(message, None);
@@ -723,7 +734,18 @@ pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
             &mut needles,
         );
     }
-    if parsed.is_none() {
+    // WHATWG URL parsing strips ASCII tab, newline, and carriage return from
+    // anywhere in the input before splitting it into components, so the
+    // parsed query, path, and fragment needles cover only the
+    // control-character-free text. A diagnostic echoing the raw URL still
+    // carries an embedded secret with its `\t`/`\n`/`\r` intact, and that raw
+    // value matches none of the structured needles - so the malformed-URL
+    // scrub pass runs for those URLs even when they parse.
+    if parsed.is_none()
+        || trimmed
+            .bytes()
+            .any(|byte| matches!(byte, b'\t' | b'\n' | b'\r'))
+    {
         collect_malformed_url_scrub_spans(message, trimmed, &replacement, &mut spans, &mut needles);
     }
     if let Some(url) = parsed.as_ref() {
@@ -984,7 +1006,10 @@ impl BrowserUrlPolicy {
 
     /// Validate scheme, credentials, domain rules, and the literal host.
     ///
-    /// Use [`BrowserUrlPolicy::resolve_and_validate_url`] before performing a
+    /// Trailing-dot hosts are canonicalized and the rewritten URL is passed
+    /// through the SSRF policy again before it is returned, so the validated
+    /// result has itself cleared every check. Use
+    /// [`BrowserUrlPolicy::resolve_and_validate_url`] before performing a
     /// request so DNS results are checked as well.
     pub fn validate_url(&self, raw: &str) -> HermesResult<Url> {
         let trimmed = raw.trim();
@@ -1012,6 +1037,14 @@ impl BrowserUrlPolicy {
                     "browser URL host could not be canonicalized: {error}"
                 ))
             })?;
+            // The rewritten host has not itself cleared the SSRF checks, so
+            // the canonicalized URL is re-validated in full before it is
+            // returned: a trailing-dot host that strips to a loopback,
+            // link-local, blocked-suffix, or otherwise refused destination
+            // must be rejected at the rewrite instead of admitted through it.
+            let revalidated = SsrfPolicy::validate_url(parsed.as_str(), self.allow_private)
+                .map_err(|error| sanitize_url_error(error, trimmed))?;
+            parsed = revalidated;
         }
         self.validate_domain(&parsed)?;
         Ok(parsed)
@@ -1748,6 +1781,80 @@ fn png_ihdr_is_valid(data: &[u8]) -> bool {
     valid_depth && compression == 0 && filter == 0 && interlace <= 1
 }
 
+/// Bits per pixel for one `IHDR` color-type and bit-depth pair, following
+/// the PNG specification's channel counts. Returns `None` for invalid pairs.
+fn png_bits_per_pixel(color_type: u8, bit_depth: u8) -> Option<u64> {
+    let depth = u64::from(bit_depth);
+    match color_type {
+        0 | 3 => Some(depth),
+        2 => depth.checked_mul(3),
+        4 => depth.checked_mul(2),
+        6 => depth.checked_mul(4),
+        _ => None,
+    }
+}
+
+/// Exact decompressed `IDAT` byte count the `IHDR` dimensions require: one
+/// filter byte plus `ceil(width * bits_per_pixel / 8)` bytes per scanline,
+/// summed over the seven Adam7 passes for interlaced images. Returns `0`
+/// for malformed `IHDR` payloads, which fails every stream check closed.
+fn png_expected_decompressed_len(ihdr: &[u8]) -> u64 {
+    let Some(width) = ihdr
+        .get(0..4)
+        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+        .map(u32::from_be_bytes)
+    else {
+        return 0;
+    };
+    let Some(height) = ihdr
+        .get(4..8)
+        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+        .map(u32::from_be_bytes)
+    else {
+        return 0;
+    };
+    let (Some(&bit_depth), Some(&color_type), Some(&interlace)) =
+        (ihdr.get(8), ihdr.get(9), ihdr.get(12))
+    else {
+        return 0;
+    };
+    let Some(bits_per_pixel) = png_bits_per_pixel(color_type, bit_depth) else {
+        return 0;
+    };
+    let scanline_bytes = |pass_width: u64| {
+        1_u64.saturating_add(pass_width.saturating_mul(bits_per_pixel).saturating_add(7) / 8)
+    };
+    if interlace == 0 {
+        return u64::from(height).saturating_mul(scanline_bytes(u64::from(width)));
+    }
+    // Adam7 pass origins and steps (PNG specification on interlacing): each
+    // pass contributes `ceil((dimension - origin) / step)` scanlines of its
+    // own width, and every pass contributes its per-scanline filter byte.
+    let mut total = 0_u64;
+    for (x0, y0, dx, dy) in [
+        (0_u32, 0_u32, 8_u32, 8_u32),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ] {
+        let pass_width = if width > x0 {
+            u64::from(width - x0).div_ceil(u64::from(dx))
+        } else {
+            0
+        };
+        let pass_height = if height > y0 {
+            u64::from(height - y0).div_ceil(u64::from(dy))
+        } else {
+            0
+        };
+        total = total.saturating_add(pass_height.saturating_mul(scanline_bytes(pass_width)));
+    }
+    total
+}
+
 /// Validate the RFC 1950 zlib header at the start of the concatenated `IDAT`
 /// payload and require room for the header plus the four-byte Adler-32 trailer.
 fn png_idat_zlib_header_is_valid(idat: &[u8]) -> bool {
@@ -1765,6 +1872,526 @@ fn png_idat_zlib_header_is_valid(idat: &[u8]) -> bool {
         && window_bits <= 7
         && check.is_multiple_of(31)
         && preset_dictionary == 0
+}
+
+/// RFC 1951 sliding-window size in bytes; every match distance must stay
+/// within it.
+const DEFLATE_WINDOW_BYTES: usize = 32_768;
+
+/// Maximum number of bits in one RFC 1951 Huffman code.
+const DEFLATE_MAX_CODE_BITS: usize = 15;
+
+/// Length bases and extra-bit counts for RFC 1951 length symbols 257-285.
+const DEFLATE_LENGTH_BASES: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const DEFLATE_LENGTH_EXTRA_BITS: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+
+/// Distance bases and extra-bit counts for RFC 1951 distance symbols 0-29.
+const DEFLATE_DISTANCE_BASES: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DEFLATE_DISTANCE_EXTRA_BITS: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+/// Order in which the dynamic-block header transmits the code-length
+/// alphabet's own code lengths (RFC 1951 section 3.2.7).
+const DEFLATE_CODE_LENGTH_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+/// RFC 1951 bit reader over one fixed slice: bits are consumed
+/// least-significant first within each byte, and Huffman codes arrive
+/// most-significant bit first.
+struct DeflateBitReader<'a> {
+    data: &'a [u8],
+    /// Index of the byte currently being consumed.
+    byte: usize,
+    /// Bits already consumed from the current byte.
+    bit: u8,
+}
+
+impl<'a> DeflateBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            byte: 0,
+            bit: 0,
+        }
+    }
+
+    /// Consume one bit, returning `None` when the data is exhausted.
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte = *self.data.get(self.byte)?;
+        let bit = u32::from((byte >> self.bit) & 1);
+        self.bit += 1;
+        if self.bit == 8 {
+            self.bit = 0;
+            self.byte = self.byte.saturating_add(1);
+        }
+        Some(bit)
+    }
+
+    /// Consume `count` bits as one little-endian unsigned value.
+    fn read_bits(&mut self, count: u8) -> Option<u32> {
+        let mut value = 0_u32;
+        for index in 0..u32::from(count) {
+            value |= self.read_bit()? << index;
+        }
+        Some(value)
+    }
+
+    /// Discard the remaining bits of the current partially consumed byte.
+    fn align_to_byte(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.byte = self.byte.saturating_add(1);
+        }
+    }
+
+    /// Consume one whole byte after alignment, `None` at the end of data.
+    fn read_aligned_byte(&mut self) -> Option<u8> {
+        self.align_to_byte();
+        let byte = *self.data.get(self.byte)?;
+        self.byte = self.byte.saturating_add(1);
+        Some(byte)
+    }
+
+    /// Number of bits consumed so far, including the partially read byte.
+    fn consumed_bits(&self) -> usize {
+        self.byte
+            .saturating_mul(8)
+            .saturating_add(usize::from(self.bit))
+    }
+}
+
+/// One canonical Huffman decoding table built from per-symbol code lengths
+/// (RFC 1951 section 3.2.2), stored as per-length code counts plus the
+/// symbols in canonical order - the layout `puff.c` uses.
+struct DeflateHuffman {
+    counts: [u16; DEFLATE_MAX_CODE_BITS + 1],
+    symbols: Vec<u16>,
+}
+
+impl DeflateHuffman {
+    /// Build a table from per-symbol code lengths, rejecting over-subscribed
+    /// code sets outright. Incomplete sets are rejected as well, except for
+    /// the degenerate single-bit tables zlib and `puff.c` accept for the
+    /// literal and distance alphabets; an all-zero length list builds an
+    /// empty table whose decode always fails instead of rejecting the build.
+    fn from_lengths(lengths: &[u8], allow_single_bit_incomplete: bool) -> Option<Self> {
+        let mut counts = [0_u16; DEFLATE_MAX_CODE_BITS + 1];
+        for &code_length in lengths {
+            let code_length = usize::from(code_length);
+            if code_length > DEFLATE_MAX_CODE_BITS {
+                return None;
+            }
+            counts[code_length] = counts[code_length].saturating_add(1);
+        }
+        if usize::from(counts[0]) == lengths.len() {
+            return Some(Self {
+                counts,
+                symbols: Vec::new(),
+            });
+        }
+        // Kraft-sum walk: a negative remainder means over-subscription and a
+        // positive one an incomplete set, legal only when every code is at
+        // most one bit long.
+        let mut remaining = 1_i64;
+        for &count in counts.iter().take(DEFLATE_MAX_CODE_BITS + 1).skip(1) {
+            remaining = remaining.checked_mul(2)?.checked_sub(i64::from(count))?;
+            if remaining < 0 {
+                return None;
+            }
+        }
+        if remaining > 0
+            && (!allow_single_bit_incomplete || lengths.iter().any(|&length| length > 1))
+        {
+            return None;
+        }
+        let mut offsets = [0_usize; DEFLATE_MAX_CODE_BITS + 2];
+        for code_length in 1..=DEFLATE_MAX_CODE_BITS {
+            offsets[code_length + 1] =
+                offsets[code_length].saturating_add(usize::from(counts[code_length]));
+        }
+        let mut symbols = vec![0_u16; offsets[DEFLATE_MAX_CODE_BITS + 1]];
+        for (symbol_index, &code_length) in lengths.iter().enumerate() {
+            if code_length == 0 {
+                continue;
+            }
+            let position = offsets[usize::from(code_length)];
+            if let Some(target) = symbols.get_mut(position) {
+                *target = u16::try_from(symbol_index).ok()?;
+            }
+            offsets[usize::from(code_length)] = position.saturating_add(1);
+        }
+        Some(Self { counts, symbols })
+    }
+
+    /// Decode one symbol from `reader`, consuming bits most-significant
+    /// first until the accumulated code falls inside this table's canonical
+    /// prefix set. Returns `None` on bit exhaustion, an empty table, or a
+    /// code longer than any assigned length.
+    fn decode(&self, reader: &mut DeflateBitReader<'_>) -> Option<u16> {
+        let mut code = 0_u32;
+        let mut first = 0_u32;
+        let mut index = 0_usize;
+        for length in 1..=DEFLATE_MAX_CODE_BITS {
+            code |= reader.read_bit()?;
+            let count = u32::from(self.counts[length]);
+            if code < first + count {
+                let offset = usize::try_from(code - first).ok()?;
+                return self.symbols.get(index + offset).copied();
+            }
+            index = index.saturating_add(usize::from(self.counts[length]));
+            first = (first + count) * 2;
+            code *= 2;
+        }
+        None
+    }
+}
+
+/// Running output state of one DEFLATE decode: the Adler-32 accumulators,
+/// the 32 KiB match window, and the count of bytes produced so far.
+struct DeflateOutput {
+    window: Vec<u8>,
+    /// Write position inside the window, always below its length.
+    cursor: usize,
+    adler_a: u32,
+    adler_b: u32,
+    produced: u64,
+    expected: u64,
+}
+
+impl DeflateOutput {
+    fn new(expected: u64) -> Self {
+        Self {
+            window: vec![0_u8; DEFLATE_WINDOW_BYTES],
+            cursor: 0,
+            adler_a: 1,
+            adler_b: 0,
+            produced: 0,
+            expected,
+        }
+    }
+
+    /// Record one output byte in the match window and both Adler-32
+    /// accumulators, refusing to exceed the expected decompressed length.
+    fn push_byte(&mut self, byte: u8) -> bool {
+        if self.produced >= self.expected {
+            return false;
+        }
+        let Some(slot) = self.window.get_mut(self.cursor) else {
+            return false;
+        };
+        *slot = byte;
+        self.adler_a = (self.adler_a + u32::from(byte)) % 65521;
+        self.adler_b = (self.adler_b + self.adler_a) % 65521;
+        self.produced = self.produced.saturating_add(1);
+        self.cursor += 1;
+        if self.cursor == DEFLATE_WINDOW_BYTES {
+            self.cursor = 0;
+        }
+        true
+    }
+
+    /// Copy `length` bytes from `distance` bytes back (RFC 1951 sliding
+    /// window), refusing distances beyond the window or the bytes produced
+    /// so far, and outputs past the expected length. The window keeps only
+    /// the most recent 32 KiB so arbitrarily large images are validated in
+    /// bounded memory.
+    fn copy_match(&mut self, distance: u32, length: u16) -> bool {
+        let Ok(distance) = usize::try_from(distance) else {
+            return false;
+        };
+        if distance == 0 || distance > DEFLATE_WINDOW_BYTES {
+            return false;
+        }
+        if u64::try_from(distance).unwrap_or(u64::MAX) > self.produced {
+            return false;
+        }
+        for _ in 0..usize::from(length) {
+            let source = (self.cursor + DEFLATE_WINDOW_BYTES - distance) % DEFLATE_WINDOW_BYTES;
+            let Some(&byte) = self.window.get(source) else {
+                return false;
+            };
+            if !self.push_byte(byte) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Build the fixed-Huffman code tables of RFC 1951 section 3.2.6: 288
+/// literal/length codes and 32 distance codes of the stated lengths.
+fn fixed_deflate_tables() -> Option<(DeflateHuffman, DeflateHuffman)> {
+    let mut literal_lengths = [0_u8; 288];
+    for (symbol, length) in literal_lengths.iter_mut().enumerate() {
+        *length = match symbol {
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        };
+    }
+    let distance_lengths = [5_u8; 32];
+    Some((
+        DeflateHuffman::from_lengths(&literal_lengths, false)?,
+        DeflateHuffman::from_lengths(&distance_lengths, false)?,
+    ))
+}
+
+/// Parse the dynamic-block header of RFC 1951 section 3.2.7: the code-length
+/// alphabet with its Huffman table, then the literal/length and distance
+/// code lengths it encodes (including the repeat codes 16, 17, and 18).
+fn dynamic_deflate_tables(
+    reader: &mut DeflateBitReader<'_>,
+) -> Option<(DeflateHuffman, DeflateHuffman)> {
+    let literal_count = usize::try_from(reader.read_bits(5)?).ok()? + 257;
+    let distance_count = usize::try_from(reader.read_bits(5)?).ok()? + 1;
+    let code_length_count = usize::try_from(reader.read_bits(4)?).ok()? + 4;
+    if literal_count > 286 || distance_count > 30 {
+        return None;
+    }
+    let mut code_length_lengths = [0_u8; 19];
+    for &index in DEFLATE_CODE_LENGTH_ORDER.iter().take(code_length_count) {
+        let symbol_length = u8::try_from(reader.read_bits(3)?).ok()?;
+        *code_length_lengths.get_mut(index)? = symbol_length;
+    }
+    let code_length_table = DeflateHuffman::from_lengths(&code_length_lengths, false)?;
+    let mut lengths: Vec<u8> = Vec::with_capacity(literal_count + distance_count);
+    while lengths.len() < literal_count + distance_count {
+        let symbol = code_length_table.decode(reader)?;
+        match symbol {
+            0..=15 => lengths.push(u8::try_from(symbol).ok()?),
+            16 => {
+                let previous = *lengths.last()?;
+                let repeat = 3 + usize::try_from(reader.read_bits(2)?).ok()?;
+                for _ in 0..repeat {
+                    lengths.push(previous);
+                }
+            }
+            17 => {
+                let repeat = 3 + usize::try_from(reader.read_bits(3)?).ok()?;
+                lengths.extend(std::iter::repeat_n(0, repeat));
+            }
+            18 => {
+                let repeat = 11 + usize::try_from(reader.read_bits(7)?).ok()?;
+                lengths.extend(std::iter::repeat_n(0, repeat));
+            }
+            _ => return None,
+        }
+    }
+    if lengths.len() != literal_count + distance_count {
+        return None;
+    }
+    Some((
+        DeflateHuffman::from_lengths(lengths.get(..literal_count)?, true)?,
+        DeflateHuffman::from_lengths(lengths.get(literal_count..)?, true)?,
+    ))
+}
+
+/// Decode one stored (uncompressed) RFC 1951 block: align to a byte
+/// boundary, verify `LEN` against the one's complement of `NLEN`, then emit
+/// the literal bytes.
+fn decode_deflate_stored_block(
+    reader: &mut DeflateBitReader<'_>,
+    output: &mut DeflateOutput,
+) -> bool {
+    let mut header = [0_u8; 4];
+    for byte in &mut header {
+        let Some(value) = reader.read_aligned_byte() else {
+            return false;
+        };
+        *byte = value;
+    }
+    let [len_lo, len_hi, nlen_lo, nlen_hi] = header;
+    let length = u16::from(len_lo) | (u16::from(len_hi) << 8);
+    let complement = u16::from(nlen_lo) | (u16::from(nlen_hi) << 8);
+    if length != !complement {
+        return false;
+    }
+    for _ in 0..usize::from(length) {
+        let Some(byte) = reader.read_aligned_byte() else {
+            return false;
+        };
+        if !output.push_byte(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Decode the symbols of one compressed (fixed or dynamic) block - RFC 1951
+/// section 3.2.5 - until its end-of-block marker, verifying every length and
+/// distance symbol against the tables and every match against the window
+/// and the expected output bound.
+fn decode_deflate_symbols(
+    literal_table: &DeflateHuffman,
+    distance_table: &DeflateHuffman,
+    reader: &mut DeflateBitReader<'_>,
+    output: &mut DeflateOutput,
+) -> bool {
+    loop {
+        let Some(symbol) = literal_table.decode(reader) else {
+            return false;
+        };
+        if symbol < 256 {
+            let Some(byte) = u8::try_from(symbol).ok() else {
+                return false;
+            };
+            if !output.push_byte(byte) {
+                return false;
+            }
+            continue;
+        }
+        if symbol == 256 {
+            return true;
+        }
+        let Some(length_offset) = symbol.checked_sub(257) else {
+            return false;
+        };
+        let length_index = usize::from(length_offset);
+        let (Some(&length_base), Some(&length_extra)) = (
+            DEFLATE_LENGTH_BASES.get(length_index),
+            DEFLATE_LENGTH_EXTRA_BITS.get(length_index),
+        ) else {
+            return false;
+        };
+        let Some(extra) = reader.read_bits(length_extra) else {
+            return false;
+        };
+        let Some(extra_length) = u16::try_from(extra).ok() else {
+            return false;
+        };
+        let Some(length) = length_base.checked_add(extra_length) else {
+            return false;
+        };
+        let Some(distance_symbol) = distance_table.decode(reader) else {
+            return false;
+        };
+        let distance_index = usize::from(distance_symbol);
+        let (Some(&distance_base), Some(&distance_extra)) = (
+            DEFLATE_DISTANCE_BASES.get(distance_index),
+            DEFLATE_DISTANCE_EXTRA_BITS.get(distance_index),
+        ) else {
+            return false;
+        };
+        let Some(extra_distance) = reader.read_bits(distance_extra) else {
+            return false;
+        };
+        let Some(distance) = u32::from(distance_base).checked_add(extra_distance) else {
+            return false;
+        };
+        if !output.copy_match(distance, length) {
+            return false;
+        }
+    }
+}
+
+/// Validate the concatenated `IDAT` payload as one complete RFC 1950 zlib
+/// stream whose DEFLATE data decompresses to exactly `expected_output_len`
+/// bytes.
+///
+/// The two-byte header is checked first
+/// ([`png_idat_zlib_header_is_valid`]); the RFC 1951 block stream is then
+/// decoded in full - stored, fixed, and dynamic Huffman blocks alike - with
+/// every match distance verified against the 32 KiB window, every output
+/// byte folded into Adler-32, the output bounded by `expected_output_len`,
+/// and the stream accepted only when the final block ends at exactly that
+/// length with no bytes left before the big-endian Adler-32 trailer and a
+/// matching trailer value. A payload that merely prefixes a valid zlib
+/// header to arbitrary secret bytes cannot satisfy the block structure, the
+/// exact scanline size, and the checksum at once, so forged `IDAT` data
+/// cannot keep the screenshot redaction exemption.
+fn png_idat_zlib_stream_is_valid(idat: &[u8], expected_output_len: u64) -> bool {
+    if !png_idat_zlib_header_is_valid(idat) {
+        return false;
+    }
+    // Two header bytes, at least one byte of DEFLATE data, four trailer
+    // bytes.
+    let Some(trailer_start) = idat.len().checked_sub(4) else {
+        return false;
+    };
+    if trailer_start <= 2 {
+        return false;
+    }
+    let Some(deflate) = idat.get(2..trailer_start) else {
+        return false;
+    };
+    let Some(trailer) = idat.get(trailer_start..) else {
+        return false;
+    };
+    let Some(trailer_bytes) = <[u8; 4]>::try_from(trailer).ok() else {
+        return false;
+    };
+    let stored_adler = u32::from_be_bytes(trailer_bytes);
+    let Some((fixed_literal, fixed_distance)) = fixed_deflate_tables() else {
+        return false;
+    };
+    let mut reader = DeflateBitReader::new(deflate);
+    let mut output = DeflateOutput::new(expected_output_len);
+    let mut final_block_seen = false;
+    while !final_block_seen {
+        let Some(block_final) = reader.read_bit() else {
+            return false;
+        };
+        let Some(block_type) = reader.read_bits(2) else {
+            return false;
+        };
+        match block_type {
+            0 => {
+                if !decode_deflate_stored_block(&mut reader, &mut output) {
+                    return false;
+                }
+            }
+            1 => {
+                if !decode_deflate_symbols(
+                    &fixed_literal,
+                    &fixed_distance,
+                    &mut reader,
+                    &mut output,
+                ) {
+                    return false;
+                }
+            }
+            2 => {
+                let Some((literal_table, distance_table)) = dynamic_deflate_tables(&mut reader)
+                else {
+                    return false;
+                };
+                if !decode_deflate_symbols(
+                    &literal_table,
+                    &distance_table,
+                    &mut reader,
+                    &mut output,
+                ) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        final_block_seen = block_final == 1;
+    }
+    if output.produced != expected_output_len {
+        return false;
+    }
+    let adler = (output.adler_b << 16) | output.adler_a;
+    if adler != stored_adler {
+        return false;
+    }
+    // The final block must end exactly at the Adler-32 trailer: bytes left
+    // between the last DEFLATE bit and the trailer are malformed padding.
+    if reader.consumed_bits().div_ceil(8) != deflate.len() {
+        return false;
+    }
+    true
 }
 
 /// Enforce the exact PNG-specification payload bound for one permitted chunk
@@ -1793,10 +2420,12 @@ fn png_chunk_length_is_valid(chunk_type: &[u8], chunk_length: usize) -> bool {
 /// first 13-byte `IHDR` with valid dimensions and color/bit-depth fields, only
 /// rendering-critical or safe non-text ancillary chunk types, each permitted
 /// chunk at its exact PNG-specification payload bound, each singleton chunk
-/// type at most once, at least one non-empty `IDAT` with a valid RFC 1950 zlib
-/// header and room for its Adler-32 trailer, consecutive `IDAT` chunks, a
-/// correct trailing CRC-32 over `chunk_type || chunk_data` for every chunk,
-/// and an exact end at a zero-length `IEND` with no trailing bytes.
+/// type at most once, at least one non-empty `IDAT` whose concatenation is a
+/// complete RFC 1950 zlib stream decoding to exactly the scanline size the
+/// `IHDR` dimensions require (see [`png_idat_zlib_stream_is_valid`]),
+/// consecutive `IDAT` chunks, a correct trailing CRC-32 over
+/// `chunk_type || chunk_data` for every chunk, and an exact end at a
+/// zero-length `IEND` with no trailing bytes.
 /// One structurally parsed PNG chunk whose length and CRC-32 are valid.
 #[allow(clippy::struct_field_names)]
 struct PngChunk<'a> {
@@ -1848,6 +2477,7 @@ fn is_complete_png(bytes: &[u8]) -> bool {
     let mut seen_iend = false;
     let mut seen_singletons = BTreeSet::new();
     let mut idat = Vec::new();
+    let mut expected_decompressed_len = 0_u64;
     while offset < bytes.len() {
         if seen_iend {
             return false;
@@ -1891,6 +2521,7 @@ fn is_complete_png(bytes: &[u8]) -> bool {
         }
         if chunk_type == b"IHDR" {
             seen_ihdr = true;
+            expected_decompressed_len = png_expected_decompressed_len(chunk_data);
         }
         if chunk_type == b"IDAT" {
             seen_idat = true;
@@ -1903,6 +2534,7 @@ fn is_complete_png(bytes: &[u8]) -> bool {
                 || !seen_ihdr
                 || !seen_nonempty_idat
                 || !png_idat_zlib_header_is_valid(&idat)
+                || !png_idat_zlib_stream_is_valid(&idat, expected_decompressed_len)
             {
                 return false;
             }
@@ -1919,10 +2551,15 @@ where
     S: AsRef<str>,
 {
     let mut normalized = BTreeSet::new();
+    let mut raw_rules_seen = 0_usize;
     for raw in domains {
-        if normalized.len() == MAX_DOMAIN_RULES {
+        // The raw-entry cap bounds the per-entry validation work for
+        // duplicate-heavy input up front; the distinct-rule cap is enforced
+        // after canonicalization below.
+        raw_rules_seen = raw_rules_seen.saturating_add(1);
+        if raw_rules_seen > MAX_RAW_DOMAIN_RULES {
             return Err(HermesError::Validation(format!(
-                "browser domain policy accepts at most {MAX_DOMAIN_RULES} rules"
+                "browser domain policy accepts at most {MAX_RAW_DOMAIN_RULES} entries"
             )));
         }
         let candidate = raw.as_ref().trim().trim_end_matches('.');
@@ -1966,7 +2603,17 @@ where
                 raw.as_ref()
             )));
         }
-        normalized.insert(domain.trim_end_matches('.').to_ascii_lowercase());
+        let canonical = domain.trim_end_matches('.').to_ascii_lowercase();
+        // Duplicates collapse into one rule, so the distinct-rule cap is
+        // checked only when a rule would actually be inserted: repeated
+        // entries never fail on their own and `MAX_DOMAIN_RULES` distinct
+        // rules are accepted.
+        if !normalized.contains(&canonical) && normalized.len() >= MAX_DOMAIN_RULES {
+            return Err(HermesError::Validation(format!(
+                "browser domain policy accepts at most {MAX_DOMAIN_RULES} rules"
+            )));
+        }
+        normalized.insert(canonical);
     }
     Ok(normalized)
 }
@@ -2000,6 +2647,90 @@ mod tests {
         0x78, 0xDA, 0x63, 0x64, 0x60, 0x00, 0x00, 0x00, 0x06, 0x00, 0x02,
     ];
     const VALID_TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    /// Stored-block RFC 1950 zlib stream decompressing to the 3 scanline
+    /// bytes the 1x1 grayscale-plus-alpha `IHDR` above requires.
+    const RIGHT_SIZE_STORED_IDAT: &[u8] = &[
+        0x78, 0x01, 0x01, 0x03, 0x00, 0xFC, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x02,
+    ];
+
+    /// Dynamic-Huffman RFC 1950 zlib stream for a non-interlaced 33x17
+    /// 8-bit grayscale image, decompressing to exactly 578 scanline bytes.
+    const NONINTERLACED_DYNAMIC_IDAT: &[u8] = &[
+        0x78, 0xDA, 0x35, 0x51, 0x59, 0x16, 0xC4, 0x30, 0x08, 0x12, 0xF8, 0xF0, 0xFE, 0x27, 0xCE,
+        0x00, 0x76, 0xBA, 0xBC, 0xA6, 0x51, 0x16, 0xC9, 0x08, 0xE3, 0x4B, 0xC3, 0x01, 0xE9, 0x27,
+        0x0B, 0xDF, 0xF9, 0xC8, 0x05, 0xE4, 0x59, 0x60, 0x5D, 0x1E, 0xAE, 0x97, 0x4F, 0xD2, 0xEE,
+        0x3C, 0x70, 0x0D, 0xD0, 0xA0, 0x2D, 0x2F, 0x48, 0x1A, 0x40, 0x21, 0x94, 0xFE, 0x94, 0xC7,
+        0xC0, 0x2A, 0x98, 0xCB, 0x14, 0x9B, 0x0E, 0x73, 0xF8, 0x3F, 0xC0, 0x4A, 0xA7, 0x30, 0x05,
+        0xBE, 0xB1, 0x81, 0x93, 0x63, 0x00, 0x88, 0x2D, 0xBA, 0xCC, 0x36, 0xBA, 0x50, 0x2A, 0x54,
+        0xC7, 0xFA, 0x75, 0xC9, 0xAD, 0xBE, 0x84, 0x73, 0x1C, 0x5C, 0x30, 0x42, 0x36, 0x35, 0xE2,
+        0xC7, 0x0A, 0xFF, 0xB8, 0xBF, 0x83, 0xA2, 0xDC, 0xD6, 0xE5, 0x69, 0xBB, 0xA5, 0x26, 0x8F,
+        0x7E, 0x43, 0x74, 0xEB, 0xB9, 0x0C, 0xB4, 0xC1, 0xD3, 0x9E, 0xB3, 0x6D, 0x3C, 0xAF, 0x6A,
+        0xA3, 0x8A, 0xD9, 0xE9, 0x5C, 0x15, 0x39, 0x3E, 0xCB, 0x6E, 0x27, 0xE6, 0x91, 0xD8, 0xDE,
+        0xE8, 0xD3, 0x66, 0x2C, 0x3A, 0xC0, 0xCC, 0x50, 0x17, 0xE8, 0x80, 0xE7, 0xCE, 0xC9, 0x22,
+        0x09, 0xC4, 0x11, 0xF0, 0xC6, 0x89, 0x09, 0xDE, 0x64, 0xCB, 0xDA, 0xC6, 0x66, 0x8E, 0x0D,
+        0xD4, 0x96, 0x9A, 0x31, 0x92, 0x69, 0xC7, 0x5B, 0x7C, 0xC6, 0x2E, 0xF2, 0x69, 0xCD, 0xC0,
+        0xD7, 0xB4, 0x13, 0xEB, 0x9D, 0x98, 0x72, 0x72, 0x7F, 0x69, 0x75, 0xA8, 0xB9, 0x03, 0xC9,
+        0xC9, 0x26, 0xAF, 0xA8, 0x34, 0x04, 0xDE, 0x9B, 0x50, 0x9B, 0xD2, 0xAE, 0xBE, 0xF9, 0x4B,
+        0xAF, 0x1F, 0x70, 0xE5, 0x0C, 0xF7,
+    ];
+
+    /// `IHDR` for a non-interlaced 33x17 8-bit grayscale image (578
+    /// decompressed scanline bytes).
+    const NONINTERLACED_DYNAMIC_IHDR: &[u8] = &[
+        0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x11, 0x08, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    /// Dynamic-Huffman RFC 1950 zlib stream for an interlaced (Adam7) 9x9
+    /// 8-bit grayscale image, decompressing to exactly 100 scanline bytes.
+    const INTERLACED_DYNAMIC_IDAT: &[u8] = &[
+        0x78, 0xDA, 0x3D, 0x8C, 0x49, 0x0E, 0x00, 0x30, 0x08, 0x02, 0x59, 0x0E, 0xFE, 0xFF, 0xC5,
+        0x2D, 0x98, 0xA6, 0x68, 0x42, 0x74, 0x44, 0x60, 0x75, 0xC0, 0x54, 0x34, 0x60, 0xDC, 0x1D,
+        0xC4, 0xB7, 0xE4, 0x67, 0x52, 0xAD, 0x83, 0xB6, 0x4F, 0xE0, 0x60, 0xDC, 0x04, 0xE8, 0xC5,
+        0x9C, 0xDC, 0x3B, 0xB4, 0x8F, 0xD8, 0xD4, 0x05, 0x92, 0xCF, 0x02, 0x63,
+    ];
+
+    /// `IHDR` for an interlaced 9x9 8-bit grayscale image.
+    const INTERLACED_DYNAMIC_IHDR: &[u8] = &[
+        0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x09, 0x08, 0x00, 0x00, 0x00, 0x01,
+    ];
+
+    /// Forged `IDAT` carrying a valid zlib header, arbitrary secret bytes,
+    /// and a four-byte trailer.
+    const FORGED_ARBITRARY_IDAT: &[u8] = &[
+        0x78, 0x9C, 0x73, 0x6B, 0x2D, 0x66, 0x6F, 0x72, 0x67, 0x65, 0x64, 0x2D, 0x69, 0x64, 0x61,
+        0x74, 0x2D, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0x2D, 0x70, 0x61, 0x79, 0x6C, 0x6F, 0x61,
+        0x64, 0x21, 0x21, 0xDE, 0xAD, 0xBE, 0xEF,
+    ];
+
+    /// Complete stored-block zlib stream carrying a 22-byte secret, which
+    /// exceeds the 3 scanline bytes the tiny `IHDR` requires.
+    const STORED_SECRET_IDAT: &[u8] = &[
+        0x78, 0x01, 0x01, 0x16, 0x00, 0xE9, 0xFF, 0x74, 0x6F, 0x70, 0x73, 0x65, 0x63, 0x72, 0x65,
+        0x74, 0x2D, 0x74, 0x6F, 0x6B, 0x65, 0x6E, 0x2D, 0x76, 0x61, 0x6C, 0x75, 0x65, 0x21, 0x67,
+        0x09, 0x08, 0x93,
+    ];
+
+    /// Complete compressed zlib stream carrying the same 22-byte secret at
+    /// the wrong size.
+    const COMPRESSED_SECRET_IDAT: &[u8] = &[
+        0x78, 0xDA, 0x2B, 0xC9, 0x2F, 0x28, 0x4E, 0x4D, 0x2E, 0x4A, 0x2D, 0xD1, 0x2D, 0xC9, 0xCF,
+        0x4E, 0xCD, 0xD3, 0x2D, 0x4B, 0xCC, 0x29, 0x4D, 0x55, 0x04, 0x00, 0x67, 0x09, 0x08, 0x93,
+    ];
+
+    /// Structurally valid tiny stream whose Adler-32 trailer was corrupted.
+    const CORRUPT_ADLER_IDAT: &[u8] = &[
+        0x78, 0xDA, 0x63, 0x64, 0x60, 0x00, 0x00, 0x00, 0x06, 0x00, 0xFD,
+    ];
+
+    /// Structurally valid tiny stream with two garbage bytes inserted between
+    /// the DEFLATE data and the Adler-32 trailer.
+    const TRAILING_GARBAGE_IDAT: &[u8] = &[
+        0x78, 0xDA, 0x63, 0x64, 0x60, 0x00, 0x00, 0x58, 0x59, 0x00, 0x06, 0x00, 0x02,
+    ];
+
+    /// Stream whose first block declares the reserved block type 3.
+    const BTYPE3_IDAT: &[u8] = &[0x78, 0x9C, 0x07, 0x00, 0x00, 0x00, 0x00];
 
     #[tokio::test]
     async fn browser_policy_refuses_dangerous_schemes_and_local_targets() {
@@ -2444,6 +3175,31 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_url_message_scrubs_values_split_by_stripped_control_characters() {
+        // WHATWG URL parsing removes embedded `\t`/`\n`/`\r` before splitting
+        // components, so the parsed query value below is `my_secret` and none
+        // of the structured needles match the raw `my_sec\nret` text echoed
+        // in the diagnostic. The malformed-URL pass must scrub the raw value
+        // with its embedded control character intact.
+        let raw = "https://example.com/?token=my_sec\nret";
+        let message = "refused https://example.com/?token=my_sec\nret because my_sec\nret leaked";
+        let rendered = sanitize_url_message(message, raw);
+        assert!(!rendered.contains("my_sec"), "{rendered}");
+        assert!(!rendered.contains("my_sec\nret"), "{rendered}");
+        assert!(rendered.contains("https://example.com"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+
+        // A tab works the same way, and the URL text itself still collapses
+        // to its origin.
+        let raw = "https://example.com/?token=my_sec\tret";
+        let message = "refused https://example.com/?token=my_sec\tret with my_sec\tret echoed";
+        let rendered = sanitize_url_message(message, raw);
+        assert!(!rendered.contains("my_sec"), "{rendered}");
+        assert!(rendered.contains("https://example.com"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[test]
     fn sanitize_url_message_fails_closed_when_the_scrub_needle_cap_is_exceeded() {
         use std::fmt::Write as _;
 
@@ -2823,6 +3579,35 @@ mod tests {
     }
 
     #[test]
+    fn validate_url_rejects_trailing_dot_forms_of_refused_targets() {
+        // Fully-qualified and trailing-dot host spellings of loopback,
+        // link-local, and blocked destinations must never pass
+        // `validate_url` with private navigation disabled - neither through
+        // the initial SSRF validation nor through the trailing-dot
+        // canonicalization that rewrites the host afterwards.
+        let policy = BrowserUrlPolicy::new();
+        for raw in [
+            "http://127.0.0.1./",
+            "http://127.0.0.1../",
+            "http://localhost./",
+            "http://[::1]./",
+            "http://169.254.169.254./",
+        ] {
+            let error = policy.validate_url(raw).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{raw}: {error}");
+        }
+
+        // The canonicalization path itself still succeeds for hosts the
+        // policy explicitly trusts, proving the re-validation does not
+        // reject every trailing-dot rewrite.
+        let trusted = BrowserUrlPolicy::new_allow_private()
+            .with_domain_allowlist(["localhost"])
+            .unwrap();
+        let checked = trusted.validate_url("http://localhost./path").unwrap();
+        assert_eq!(checked.as_str(), "http://localhost/path");
+    }
+
+    #[test]
     fn sanitize_url_message_scrubs_percent_hex_case_variants() {
         assert_eq!(
             percent_hex_case_variant("alpha%2fbeta", true).as_deref(),
@@ -2928,6 +3713,54 @@ mod tests {
                 .with_domain_allowlist(["Example.COM."])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn normalize_domain_rules_cap_duplicates_and_raw_entries_independently() {
+        // `MAX_DOMAIN_RULES` distinct rules are accepted, and duplicates
+        // within the raw-entry cap never fail the distinct-rule cap on
+        // their own: the cap is enforced only when a new rule is inserted.
+        let unique: Vec<String> = (0..MAX_DOMAIN_RULES)
+            .map(|index| format!("host{index}.example.test"))
+            .collect();
+        let mut with_duplicates = unique.clone();
+        with_duplicates.extend(unique.iter().cloned());
+        let normalized = normalize_domain_rules(with_duplicates.clone()).unwrap();
+        assert_eq!(normalized.len(), MAX_DOMAIN_RULES);
+        assert!(normalized.contains("host0.example.test"));
+
+        // The full policy keeps working with duplicate-heavy input.
+        let policy = BrowserUrlPolicy::new()
+            .with_domain_allowlist(with_duplicates)
+            .unwrap()
+            .with_domain_denylist(["denied.example.test"])
+            .unwrap();
+        assert!(policy.validate_url("http://host0.example.test/").is_ok());
+        assert!(policy.validate_url("http://denied.example.test/").is_err());
+
+        // One distinct rule beyond the cap fails cleanly.
+        let mut overflow = unique.clone();
+        overflow.push("extra.example.test".to_owned());
+        let error = normalize_domain_rules(overflow).unwrap_err();
+        assert!(
+            matches!(error, HermesError::Validation(_)) && error.to_string().contains("rules"),
+            "{error}"
+        );
+
+        // More than `MAX_RAW_DOMAIN_RULES` raw entries fail cleanly even
+        // when every entry is a duplicate of one rule.
+        let flood = vec!["dup.example.test".to_owned(); MAX_RAW_DOMAIN_RULES + 1];
+        let error = normalize_domain_rules(flood).unwrap_err();
+        assert!(
+            matches!(error, HermesError::Validation(_)) && error.to_string().contains("entries"),
+            "{error}"
+        );
+
+        // Exactly `MAX_RAW_DOMAIN_RULES` raw duplicates stay within the cap
+        // and still collapse to a single rule.
+        let flood_ok = vec!["dup.example.test".to_owned(); MAX_RAW_DOMAIN_RULES];
+        let normalized = normalize_domain_rules(flood_ok).unwrap();
+        assert_eq!(normalized.len(), 1);
     }
 
     #[test]
@@ -3043,6 +3876,95 @@ mod tests {
 
         // An all-empty `IDAT` sequence never satisfies the non-empty rule.
         assert!(!is_complete_png(&png_with_ihdr(&TINY_PNG_IHDR, &[])));
+    }
+
+    #[test]
+    fn png_idat_must_decode_to_the_exact_scanline_size() {
+        // Genuine encodings of the 3 scanline bytes the 1x1 grayscale-plus-
+        // alpha `IHDR` requires: the fixed-Huffman fixture and a stored
+        // block. Larger real streams must match their own `IHDR` sizes,
+        // through dynamic Huffman blocks and through the seven Adam7 passes
+        // of an interlaced image.
+        assert!(png_idat_zlib_stream_is_valid(TINY_PNG_IDAT, 3));
+        assert!(png_idat_zlib_stream_is_valid(RIGHT_SIZE_STORED_IDAT, 3));
+        assert!(is_complete_png(&png_with_ihdr(
+            &TINY_PNG_IHDR,
+            RIGHT_SIZE_STORED_IDAT
+        )));
+        assert!(is_complete_png(&png_with_ihdr(
+            NONINTERLACED_DYNAMIC_IHDR,
+            NONINTERLACED_DYNAMIC_IDAT
+        )));
+        assert!(is_complete_png(&png_with_ihdr(
+            INTERLACED_DYNAMIC_IHDR,
+            INTERLACED_DYNAMIC_IDAT
+        )));
+
+        // A valid zlib header alone proves nothing: arbitrary secret bytes,
+        // complete streams of the wrong size, a corrupted Adler-32, garbage
+        // between the DEFLATE end and the trailer, and the reserved block
+        // type 3 are all rejected.
+        for stream in [
+            FORGED_ARBITRARY_IDAT,
+            STORED_SECRET_IDAT,
+            COMPRESSED_SECRET_IDAT,
+            CORRUPT_ADLER_IDAT,
+            TRAILING_GARBAGE_IDAT,
+            BTYPE3_IDAT,
+        ] {
+            assert!(
+                !png_idat_zlib_stream_is_valid(stream, 3),
+                "{stream:?} must be rejected"
+            );
+            assert!(
+                !is_complete_png(&png_with_ihdr(&TINY_PNG_IHDR, stream)),
+                "{stream:?} must be rejected by the complete PNG check"
+            );
+        }
+
+        // The right stream behind the wrong `IHDR` fails the exact-size
+        // requirement in both directions.
+        assert!(!png_idat_zlib_stream_is_valid(TINY_PNG_IDAT, 6));
+        assert!(!png_idat_zlib_stream_is_valid(RIGHT_SIZE_STORED_IDAT, 2));
+        assert!(!is_complete_png(&png_with_ihdr(
+            INTERLACED_DYNAMIC_IHDR,
+            NONINTERLACED_DYNAMIC_IDAT
+        )));
+    }
+
+    #[test]
+    fn image_base64_exemption_rejects_forged_idat_deflate_payloads() {
+        use base64::Engine as _;
+
+        // A forged `IDAT` that starts with a valid zlib header but carries
+        // arbitrary secret bytes - with a correct chunk CRC-32 over the whole
+        // payload - must lose the image exemption, so the smuggled secret is
+        // redacted like any other text instead of riding the exemption past
+        // the redactor.
+        let forged = png_with_ihdr(&TINY_PNG_IHDR, FORGED_ARBITRARY_IDAT);
+        assert!(!is_complete_png(&forged));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&forged);
+        assert!(
+            !is_valid_base64_png(&encoded),
+            "forged IDAT must not qualify for the image exemption: {encoded}"
+        );
+        assert_forged_png_falls_back_to_redaction(&forged);
+
+        // Even a complete, genuinely valid zlib stream cannot smuggle secret
+        // content at the wrong size: the exemption requires the exact
+        // scanline size the `IHDR` dimensions demand.
+        for stream in [STORED_SECRET_IDAT, COMPRESSED_SECRET_IDAT] {
+            let forged = png_with_ihdr(&TINY_PNG_IHDR, stream);
+            assert!(!is_complete_png(&forged));
+            assert_forged_png_falls_back_to_redaction(&forged);
+        }
+
+        // Real valid PNGs keep the exemption: the shared fixture and a
+        // larger dynamic-Huffman image.
+        assert!(is_valid_base64_png(VALID_TINY_PNG_BASE64));
+        let real = png_with_ihdr(NONINTERLACED_DYNAMIC_IHDR, NONINTERLACED_DYNAMIC_IDAT);
+        let real_encoded = base64::engine::general_purpose::STANDARD.encode(&real);
+        assert!(is_valid_base64_png(&real_encoded));
     }
 
     #[test]
