@@ -111,18 +111,34 @@ pub fn final_entries(entries: &[String]) -> Vec<String> {
 }
 
 /// Whether joining `entries` can create a delimiter that reload would split.
+///
+/// The next write rejoins entries after trimming them, so a separator that is
+/// only completed by that trim must be refused now instead of poisoning later
+/// saves.
 #[must_use]
 pub fn has_separator_boundary(entries: &[String]) -> bool {
     if entries.is_empty() {
         return false;
     }
     let normalized: Vec<String> = entries.iter().map(|entry| disk_text(entry)).collect();
-    let joined = normalized.join(ENTRY_DELIMITER);
+    if joining_splits_entries(&normalized) {
+        return true;
+    }
+    let trimmed: Vec<String> = normalized
+        .iter()
+        .map(|entry| entry.trim().to_owned())
+        .collect();
+    joining_splits_entries(&trimmed)
+}
+
+/// Whether `entries.join(ENTRY_DELIMITER)` no longer reloads as `entries`.
+fn joining_splits_entries(entries: &[String]) -> bool {
+    let joined = entries.join(ENTRY_DELIMITER);
     let split: Vec<&str> = joined.split(ENTRY_DELIMITER).collect();
-    split.len() != normalized.len()
+    split.len() != entries.len()
         || split
             .iter()
-            .zip(normalized.iter())
+            .zip(entries.iter())
             .any(|(part, entry)| *part != entry.as_str())
 }
 
@@ -369,6 +385,10 @@ impl MemoryStore {
         let new_total = joined_char_count(&final_entries);
         let limit = self.char_limit(target);
         if new_total > old_total && new_total > limit {
+            if let Some(message) = oversized_entry_message(target, &entries, &final_entries, limit)
+            {
+                return Ok(error_with_entries(&message, "over_budget", &entries));
+            }
             return Ok(add_overflow(&final_entries, new_total, limit));
         }
         let version = self.commit(target, &final_entries)?;
@@ -431,7 +451,9 @@ impl MemoryStore {
         let new_total = joined_char_count(&final_entries);
         let limit = self.char_limit(target);
         if new_total > limit {
-            return Ok(over_budget_error(
+            return Ok(over_budget_error_for(
+                target,
+                &entries,
                 &final_entries,
                 new_total,
                 limit,
@@ -527,7 +549,9 @@ impl MemoryStore {
         let new_total = joined_char_count(&final_entries);
         let limit = self.char_limit(target);
         if new_total > limit {
-            return Ok(over_budget_error(
+            return Ok(over_budget_error_for(
+                target,
+                &entries,
                 &final_entries,
                 new_total,
                 limit,
@@ -600,7 +624,6 @@ impl MemoryStore {
         let mut matched_entries = Vec::with_capacity(operations.len());
         let mut patched_entries = std::collections::BTreeMap::new();
         let mut unchanged_operations = Vec::new();
-        let mut single_add_content = None;
 
         for (index, operation) in operations.iter().enumerate() {
             let Some(operation) = operation.as_object() else {
@@ -638,9 +661,6 @@ impl MemoryStore {
                 if operations.len() == 1 {
                     content = disk_text(&content);
                 }
-            }
-            if action == "add" && operations.len() == 1 {
-                single_add_content = Some(content.clone());
             }
             if action == "add"
                 && !content.is_empty()
@@ -688,19 +708,14 @@ impl MemoryStore {
             ));
         }
 
+        let current_entries = entries;
         let entries = final_entries(&working);
         if let Some(error) = separator_error(&entries, &working) {
             return Err(error);
         }
 
         if enforce_budget {
-            self.check_batch_budget(
-                target,
-                operations,
-                &entries,
-                old_total,
-                single_add_content.as_deref(),
-            )?;
+            self.check_batch_budget(target, &current_entries, operations, &entries, old_total)?;
         }
 
         Ok(BatchState {
@@ -708,21 +723,20 @@ impl MemoryStore {
             matched_entries,
             patched_entries,
             unchanged_operations,
-            single_add_content,
         })
     }
 
     fn check_batch_budget(
         &self,
         target: &str,
+        current_entries: &[String],
         operations: &[Value],
         entries: &[String],
         old_total: usize,
-        single_add_content: Option<&str>,
     ) -> Result<(), Value> {
+        let target = MemoryTarget::parse(target).map_err(|error| failure_from_error(&error))?;
         let new_total = joined_char_count(entries);
-        let limit = self
-            .char_limit(MemoryTarget::parse(target).map_err(|error| failure_from_error(&error))?);
+        let limit = self.char_limit(target);
         let grows = new_total > old_total;
         let single_remove = operations.len() == 1
             && matches!(
@@ -733,21 +747,31 @@ impl MemoryStore {
                     .and_then(Value::as_str),
                 Some("remove" | "delete")
             );
+        let single_add = operations.len() == 1
+            && operations
+                .first()
+                .and_then(Value::as_object)
+                .and_then(|operation| operation.get("action"))
+                .and_then(Value::as_str)
+                == Some("add");
+
+        if let Some(error) =
+            oversized_replacement_guard(current_entries, entries, operations, limit)
+        {
+            return Err(error);
+        }
         if grows && new_total > limit && !single_remove {
-            if operations.len() == 1
-                && operations
-                    .first()
-                    .and_then(Value::as_object)
-                    .and_then(|operation| operation.get("action"))
-                    .and_then(Value::as_str)
-                    == Some("add")
+            if single_add {
+                if let Some(message) =
+                    oversized_entry_message(target, current_entries, entries, limit)
+                {
+                    return Err(batch_failure(&message, "over_budget", current_entries));
+                }
+                return Err(add_overflow(entries, new_total, limit));
+            }
+            if let Some(message) = oversized_entry_message(target, current_entries, entries, limit)
             {
-                return Err(add_overflow_with_content(
-                    entries,
-                    new_total,
-                    limit,
-                    single_add_content.unwrap_or(""),
-                ));
+                return Err(batch_failure(&message, "over_budget", current_entries));
             }
             return Err(batch_failure(
                 &format!(
@@ -792,8 +816,6 @@ struct BatchState {
     matched_entries: Vec<Value>,
     patched_entries: std::collections::BTreeMap<usize, String>,
     unchanged_operations: Vec<usize>,
-    #[allow(dead_code)]
-    single_add_content: Option<String>,
 }
 
 struct BatchOpOutcome {
@@ -1242,21 +1264,158 @@ fn no_match_error(entries: &[String], old_text: &str, verb: &str) -> Value {
     error_with_entries(&message, "no_match", entries)
 }
 
-fn add_overflow(entries: &[String], total: usize, limit: usize) -> Value {
-    add_overflow_with_content(
-        entries,
-        total,
-        limit,
-        entries.last().map_or("", String::as_str),
-    )
+fn oversized_entry_message(
+    target: MemoryTarget,
+    before: &[String],
+    after: &[String],
+    limit: usize,
+) -> Option<String> {
+    let too_long: Vec<&str> = after
+        .iter()
+        .filter(|entry| entry.chars().count() > limit && !before.contains(*entry))
+        .map(String::as_str)
+        .collect();
+    if too_long.is_empty() {
+        return None;
+    }
+    let rest: Vec<String> = after
+        .iter()
+        .filter(|entry| !too_long.contains(&entry.as_str()))
+        .cloned()
+        .collect();
+    let delimiter_chars = ENTRY_DELIMITER.chars().count();
+    let rest_chars = if rest.is_empty() {
+        0
+    } else {
+        joined_char_count(&rest)
+    };
+    let separator_count = if rest.is_empty() {
+        too_long.len().saturating_sub(1)
+    } else {
+        too_long.len()
+    };
+    let occupied = rest_chars.saturating_add(separator_count.saturating_mul(delimiter_chars));
+    let room = limit.saturating_sub(occupied);
+    let one = too_long.len() == 1;
+    let counts = too_long
+        .iter()
+        .map(|entry| entry.chars().count().to_string())
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let pronoun = if one { "it" } else { "them" };
+    let subject = if one {
+        "This entry is"
+    } else {
+        "These entries are"
+    };
+    let room_advice = if room < too_long.len() {
+        let missing = if occupied > limit {
+            too_long
+                .len()
+                .saturating_add(occupied.saturating_sub(limit))
+        } else {
+            too_long.len().saturating_sub(room)
+        };
+        format!(
+            "shortening alone cannot work. Even at one character per entry you need {missing} more \
+             chars of space including separators."
+        )
+    } else {
+        format!(
+            "{room} chars are free for {}.",
+            if one {
+                "the complete entry"
+            } else {
+                "those entries together"
+            }
+        )
+    };
+    let skill = if target == MemoryTarget::User {
+        ""
+    } else {
+        "If it is a reusable procedure or reference, keep the full text in a skill that loads \
+         only when needed, verify the skill exists, then add a short pointer entry here (for \
+         example, 'Release checklist: see skill <name>'). Add the pointer only after the skill \
+         exists so memory never points at a missing note. Do not put personal facts in a skill. "
+    };
+    let provider = "A configured memory provider with tools in this session may hold the full \
+                    text; otherwise configure one that stores long notes outside the prompt.";
+    Some(format!(
+        "{subject} {counts} chars but the whole store holds {limit} chars, so no compaction can \
+         make {pronoun} fit. Nothing was saved and the text was not truncated. Shorten the \
+         proposed text. If you retry with the same other changes in place, {room_advice} \
+         {skill}{provider}"
+    ))
 }
 
-fn add_overflow_with_content(
-    entries: &[String],
+fn over_budget_error_for(
+    target: MemoryTarget,
+    before: &[String],
+    after: &[String],
     total: usize,
     limit: usize,
-    _content: &str,
+    action: &str,
 ) -> Value {
+    if let Some(message) = oversized_entry_message(target, before, after, limit) {
+        return error_with_entries(&message, "over_budget", before);
+    }
+    over_budget_error(after, total, limit, action)
+}
+
+fn oversized_replacement_guard(
+    current: &[String],
+    after: &[String],
+    operations: &[Value],
+    limit: usize,
+) -> Option<Value> {
+    let oversized: Vec<&str> = current
+        .iter()
+        .filter(|entry| entry.chars().count() > limit)
+        .map(String::as_str)
+        .collect();
+    if oversized.is_empty() {
+        return None;
+    }
+    let mut dropped = Vec::new();
+    for operation in operations {
+        let Some(operation) = operation.as_object() else {
+            continue;
+        };
+        if !matches!(
+            operation.get("action").and_then(Value::as_str),
+            Some("remove" | "delete")
+        ) {
+            continue;
+        }
+        if let Some(matched) = operation.get("matched_entry").and_then(Value::as_str)
+            && current.iter().any(|entry| entry == matched)
+        {
+            dropped.push(matched);
+        }
+        let old_text = operation
+            .get("old_text")
+            .and_then(Value::as_str)
+            .map_or("", str::trim);
+        if !old_text.is_empty() && current.iter().any(|entry| entry == old_text) {
+            dropped.push(old_text);
+        }
+    }
+    let all_dropped = oversized.iter().all(|entry| dropped.contains(entry));
+    let has_new_entry = after.iter().any(|entry| !current.contains(entry));
+    if all_dropped || !has_new_entry {
+        return None;
+    }
+    Some(batch_failure(
+        "An existing entry is longer than the whole store limit. To replace it, remove that \
+         entry by its complete text (or by the exact text an approved edit pinned), then add the \
+         shorter version in the same batch. Naming only part is refused because text may have \
+         been appended since it was read. Nothing saved.",
+        "drift",
+        current,
+    ))
+}
+
+fn add_overflow(entries: &[String], total: usize, limit: usize) -> Value {
     error_with_entries(
         &format!(
             "Memory add would exceed the configured limit by {} chars ({} chars total, limit {} \
@@ -1505,11 +1664,15 @@ mod tests {
         store.memory_char_limit = 6;
         let add = json!({"action": "add", "content": "tea\r\nhot"});
         let overflow = store.apply_batch("memory", std::slice::from_ref(&add));
+        assert!(error_text(&overflow).contains("7 chars"), "{overflow}");
         assert!(
-            error_text(&overflow).contains("(7 chars total"),
+            error_text(&overflow).contains("whole store holds 6 chars"),
             "{overflow}"
         );
-        assert!(error_text(&overflow).contains("by 1 chars"), "{overflow}");
+        assert!(
+            error_text(&overflow).contains("Nothing was saved"),
+            "{overflow}"
+        );
         store.memory_char_limit = 7;
         assert!(success(&store.add("memory", "old")));
         let mut patch = add;
@@ -1742,6 +1905,141 @@ mod tests {
         assert_eq!(
             std::fs::read(store.path_for("memory").unwrap()).unwrap(),
             before
+        );
+    }
+
+    #[test]
+    fn separator_completed_only_by_the_next_trim_is_refused_before_it_poisons_saves() {
+        let mut store = store();
+        assert!(success(&store.add("memory", "note")));
+        let path = store.path_for("memory").unwrap().to_path_buf();
+        let before = std::fs::read(&path).unwrap();
+        let operations = [
+            json!({"action": "patch", "old_text": "note", "content": "tea\n§ "}),
+            json!({"action": "add", "content": "coffee"}),
+        ];
+        for result in [
+            store.resolve_batch_entries("memory", &operations),
+            store.apply_batch("memory", &operations),
+        ] {
+            assert!(!success(&result), "{result}");
+            assert!(error_text(&result).contains("separator"), "{result}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(success(&store.add("memory", "coffee")));
+        assert_eq!(
+            store.entries_for("memory").unwrap(),
+            vec!["note".to_owned(), "coffee".to_owned()]
+        );
+    }
+
+    #[test]
+    fn oversized_overflow_guidance_covers_every_write_path_and_delimiter_cost() {
+        let mut memory = store();
+        memory.memory_char_limit = 20;
+        let long = "x".repeat(21);
+        assert!(success(&memory.add("memory", &"a".repeat(18))));
+        let add = memory.add("memory", &long);
+        assert!(!success(&add), "{add}");
+        assert!(error_text(&add).contains("whole store holds 20 chars"));
+        assert!(error_text(&add).contains("Nothing was saved"));
+        assert!(
+            error_text(&add).contains("shortening alone cannot work"),
+            "{add}"
+        );
+        assert!(error_text(&add).contains("including separators"), "{add}");
+        assert_eq!(memory.entries_for("memory").unwrap().len(), 1);
+
+        let replace = memory.replace("memory", &"a".repeat(18), &long);
+        assert!(!success(&replace), "{replace}");
+        assert!(
+            error_text(&replace).contains("characters")
+                || error_text(&replace).contains("chars are free")
+                || error_text(&replace).contains("including separators"),
+            "{replace}"
+        );
+
+        let patch = memory.patch("memory", &"a".repeat(18), &long);
+        assert!(!success(&patch), "{patch}");
+        assert!(
+            error_text(&patch).contains("whole store holds 20 chars"),
+            "{patch}"
+        );
+
+        let batch_add = memory.apply_batch(
+            "memory",
+            &[json!({"action": "add", "content": long.clone()})],
+        );
+        assert!(!success(&batch_add), "{batch_add}");
+        assert!(
+            error_text(&batch_add).contains("whole store holds 20 chars"),
+            "{batch_add}"
+        );
+
+        let mut shortening_store = store();
+        shortening_store.memory_char_limit = 10;
+        let shortened = shortening_store.apply_batch(
+            "memory",
+            &[
+                json!({"action": "add", "content": long}),
+                json!({"action": "patch", "old_text": "x".repeat(21), "content": "short"}),
+            ],
+        );
+        assert!(success(&shortened), "{shortened}");
+        assert_eq!(
+            shortening_store.entries_for("memory").unwrap(),
+            vec!["short".to_owned()]
+        );
+    }
+
+    #[test]
+    fn reviewed_oversized_replacement_requires_the_complete_entry_text() {
+        let mut memory = store();
+        memory.memory_char_limit = 100;
+        let long = "o".repeat(30);
+        assert!(success(&memory.add("memory", &long)));
+        memory.memory_char_limit = 10;
+        let path = memory.path_for("memory").unwrap().to_path_buf();
+        let before = std::fs::read(&path).unwrap();
+
+        let partial = memory.apply_batch(
+            "memory",
+            &[
+                json!({"action": "remove", "old_text": "oooo"}),
+                json!({"action": "add", "content": "short"}),
+            ],
+        );
+        assert!(!success(&partial), "{partial}");
+        assert_eq!(
+            partial.get("failure_class").and_then(Value::as_str),
+            Some("drift")
+        );
+        assert!(error_text(&partial).contains("complete text"), "{partial}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let full = memory.apply_batch(
+            "memory",
+            &[
+                json!({"action": "remove", "old_text": long}),
+                json!({"action": "add", "content": "short"}),
+            ],
+        );
+        assert!(success(&full), "{full}");
+        assert_eq!(
+            memory.entries_for("memory").unwrap(),
+            vec!["short".to_owned()]
+        );
+
+        let mut direct = store();
+        direct.memory_char_limit = 100;
+        let long = "d".repeat(30);
+        assert!(success(&direct.add("memory", &long)));
+        direct.memory_char_limit = 10;
+        let replaced = direct.replace("memory", &"d".repeat(30), "short");
+        assert!(success(&replaced), "{replaced}");
+        assert_eq!(
+            direct.entries_for("memory").unwrap(),
+            vec!["short".to_owned()]
         );
     }
 }

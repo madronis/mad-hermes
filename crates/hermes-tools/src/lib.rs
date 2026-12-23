@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod mcp_oauth;
 pub mod memory_store;
 pub mod registry;
+pub mod result_framing;
 pub mod state_tools;
 pub mod trait_def;
 pub mod vision;
@@ -38,6 +39,7 @@ pub use mcp::*;
 pub use mcp_oauth::*;
 pub use memory_store::*;
 pub use registry::*;
+pub use result_framing::*;
 pub use state_tools::*;
 pub use trait_def::*;
 pub use vision::*;
@@ -1883,7 +1885,10 @@ mod tests {
             .execute(json!({"action": "add", "text": "item 128"}), &ctx)
             .await
             .unwrap_err();
-        assert!(matches!(overflow, HermesError::Validation(_)));
+        assert!(matches!(&overflow, HermesError::Validation(_)));
+        let message = overflow.to_string();
+        assert!(message.contains("1 item was not saved"), "{message}");
+        assert!(message.contains("128 items"), "{message}");
         assert!(tool.evict_session(&ctx.session_id));
         assert!(!tool.evict_session(&ctx.session_id));
         assert_eq!(

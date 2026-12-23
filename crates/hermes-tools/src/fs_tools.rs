@@ -14,7 +14,7 @@ use std::ffi::OsStr;
 #[cfg(any(windows, test))]
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 
@@ -643,7 +643,7 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read a text file inside the workspace, returning numbered lines with optional line offset and limit."
+        "Read a text file inside the workspace, returning numbered lines with an optional line offset (negative for the trailing lines) and limit."
     }
 
     fn toolset(&self) -> &str {
@@ -665,9 +665,8 @@ impl Tool for ReadFileTool {
                 },
                 "offset": {
                     "type": "integer",
-                    "minimum": 0,
                     "default": 1,
-                    "description": "First 1-based line to return; 0 is treated as 1."
+                    "description": "First 1-based line to return; 0 is treated as 1, and a negative value reads the last N lines."
                 },
                 "limit": {
                     "type": "integer",
@@ -683,42 +682,60 @@ impl Tool for ReadFileTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         let requested_path = required_string(&args, "path")?;
-        let offset = optional_usize(&args, "offset", 1)?.max(1);
-        let limit = optional_usize(&args, "limit", READ_FILE_DEFAULT_LIMIT)?;
-        if limit == 0 {
+        let raw_offset = optional_i64(&args, "offset", 1)?;
+        let requested_limit = optional_usize(&args, "limit", READ_FILE_DEFAULT_LIMIT)?;
+        if requested_limit == 0 {
             return Err(ToolError::InvalidArguments(
                 "'limit' must be greater than zero".to_owned(),
             )
             .into());
         }
+        let (tail, limit) = tail_request(raw_offset, requested_limit)?;
+        let offset = if raw_offset <= 0 {
+            1
+        } else {
+            usize::try_from(raw_offset).map_err(|_| {
+                ToolError::InvalidArguments("'offset' is too large for this platform".to_owned())
+            })?
+        };
 
         let workspace_root = ctx.workspace_root.clone();
         let path_policy = ctx.path_policy.clone();
         let hermes_home = ctx.hermes_home.clone();
-        let (mut page, resolved) = tokio::task::spawn_blocking(move || -> HermesResult<_> {
-            let anchored_path = anchor_requested_path(&workspace_root, Path::new(&requested_path))
-                .map_err(file_safety_error)?;
-            let safety_policy =
-                file_safety_policy_for(&workspace_root, &hermes_home).map_err(file_safety_error)?;
-            safety_policy
-                .check_read_path(&anchored_path)
-                .map_err(file_safety_error)?;
-            let (file, resolved) = path_policy.open_read_resolved(Path::new(&requested_path))?;
-            safety_policy
-                .check_read_path(&strip_windows_verbatim_drive(&resolved))
-                .map_err(file_safety_error)?;
-            let page = read_file_page(file, &resolved, offset, limit)?;
-            Ok((page, resolved))
-        })
-        .await
-        .map_err(|error| HermesError::Tool(format!("read_file worker task failed: {error}")))??;
+        let (mut page, resolved, actual_offset) =
+            tokio::task::spawn_blocking(move || -> HermesResult<_> {
+                let anchored_path =
+                    anchor_requested_path(&workspace_root, Path::new(&requested_path))
+                        .map_err(file_safety_error)?;
+                let safety_policy = file_safety_policy_for(&workspace_root, &hermes_home)
+                    .map_err(file_safety_error)?;
+                safety_policy
+                    .check_read_path(&anchored_path)
+                    .map_err(file_safety_error)?;
+                let (mut file, resolved) =
+                    path_policy.open_read_resolved(Path::new(&requested_path))?;
+                safety_policy
+                    .check_read_path(&strip_windows_verbatim_drive(&resolved))
+                    .map_err(file_safety_error)?;
+                let (page, actual_offset) = match tail {
+                    Some(tail_lines) => {
+                        read_file_tail_page(&mut file, &resolved, tail_lines, limit)?
+                    }
+                    None => (read_file_page(file, &resolved, offset, limit)?, offset),
+                };
+                Ok((page, resolved, actual_offset))
+            })
+            .await
+            .map_err(|error| {
+                HermesError::Tool(format!("read_file worker task failed: {error}"))
+            })??;
         if is_config_like_path(&resolved) {
             page.output = Redactor::redact_text(&page.output, Some(ctx.secrets.as_ref()));
         }
 
         let metadata = json!({
             "path": resolved.display().to_string(),
-            "offset": offset,
+            "offset": actual_offset,
             "limit": limit,
             "lines_returned": page.lines_returned,
             "total_lines": page.total_lines,
@@ -766,35 +783,33 @@ struct LineRead {
 }
 
 /// Page a confined file under scan, line, and output bounds.
-///
-/// Whole chunks before a deep page are counted in bulk first; the page itself
-/// is then streamed line by line.
 fn read_file_page(
-    file: File,
+    mut file: File,
     resolved: &Path,
     offset: usize,
     limit: usize,
 ) -> HermesResult<ReadFilePage> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(HermesError::Validation(format!(
-            "read target '{}' is not a regular file",
-            resolved.display()
-        )));
-    }
-    if has_multiple_hardlinks(&metadata) {
-        return Err(HermesError::Security(format!(
-            "refusing multi-link read target '{}'",
-            resolved.display()
-        )));
-    }
+    read_file_page_from(&mut file, resolved, offset, limit)
+}
+
+/// Page an open file handle, leaving the handle reusable for a tail settle.
+///
+/// Whole chunks before a deep page are counted in bulk first; the page itself
+/// is then streamed line by line.
+fn read_file_page_from(
+    file: &mut File,
+    resolved: &Path,
+    offset: usize,
+    limit: usize,
+) -> HermesResult<ReadFilePage> {
+    validate_read_file(file, resolved)?;
     let mut private_key_block = PrivateKeyBlock::default();
     let mut reader = if offset > 1 {
         // A page past the first line counts leading chunks in bulk, which
         // pays for a large fill buffer; a head page keeps the small default.
-        BufReader::with_capacity(READ_SKIP_CHUNK_BYTES, file)
+        BufReader::with_capacity(READ_SKIP_CHUNK_BYTES, &mut *file)
     } else {
-        BufReader::new(file)
+        BufReader::new(&mut *file)
     };
     let mut line = Vec::new();
     let mut output = String::new();
@@ -887,6 +902,120 @@ fn read_file_page(
         limit_truncated,
         scan_truncated,
     })
+}
+
+/// Validate an already-open read target before any bytes are consumed.
+fn validate_read_file(file: &File, resolved: &Path) -> HermesResult<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(HermesError::Validation(format!(
+            "read target '{}' is not a regular file",
+            resolved.display()
+        )));
+    }
+    if has_multiple_hardlinks(&metadata) {
+        return Err(HermesError::Security(format!(
+            "refusing multi-link read target '{}'",
+            resolved.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve a negative read offset into a tail line count and page limit.
+fn tail_request(
+    raw_offset: i64,
+    requested_limit: usize,
+) -> Result<(Option<usize>, usize), ToolError> {
+    if raw_offset >= 0 {
+        return Ok((None, requested_limit));
+    }
+    let tail = usize::try_from(raw_offset.unsigned_abs()).map_err(|_| {
+        ToolError::InvalidArguments("'offset' is too large for this platform".to_owned())
+    })?;
+    Ok((Some(tail), requested_limit.min(tail)))
+}
+
+/// First line of the last `tail` lines of a file with `total_lines` lines.
+fn tail_start_offset(total_lines: usize, tail: usize) -> usize {
+    total_lines.saturating_sub(tail).saturating_add(1).max(1)
+}
+
+/// Count physical lines in an open file without retaining any line content.
+///
+/// Counting stops at the same [`MAX_READ_SCAN_BYTES`] window the forward page
+/// scan uses, so a tail request on a huge file streams a bounded prefix
+/// instead of the whole file. The flag reports that bytes remained past the
+/// window, which makes the count a lower bound.
+fn count_file_lines(file: &mut File) -> std::io::Result<(usize, bool)> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    file.seek(SeekFrom::Start(0))?;
+    let mut buffer = vec![0_u8; CHUNK_BYTES];
+    let mut lines = 0_usize;
+    let mut saw_bytes = false;
+    let mut last_byte = 0_u8;
+    let mut scanned = 0_usize;
+    let mut truncated = false;
+    loop {
+        let remaining = MAX_READ_SCAN_BYTES.saturating_sub(scanned);
+        if remaining == 0 {
+            // One more read distinguishes a file that ends exactly at the
+            // window from one that keeps going, as the page scan's
+            // empty-buffer check does.
+            truncated = file.read(&mut buffer)? != 0;
+            break;
+        }
+        let read = file.read(&mut buffer[..CHUNK_BYTES.min(remaining)])?;
+        if read == 0 {
+            break;
+        }
+        scanned = scanned.saturating_add(read);
+        saw_bytes = true;
+        last_byte = buffer.get(read.saturating_sub(1)).copied().unwrap_or(0);
+        lines = lines.saturating_add(
+            buffer
+                .get(..read)
+                .unwrap_or_default()
+                .iter()
+                .fold(0_usize, |count, &byte| count + usize::from(byte == b'\n')),
+        );
+    }
+    if !truncated && saw_bytes && last_byte != b'\n' {
+        lines = lines.saturating_add(1);
+    }
+    Ok((lines, truncated))
+}
+
+/// Read the tail window from one open file handle, settling once if it grows.
+fn read_file_tail_page(
+    file: &mut File,
+    resolved: &Path,
+    tail: usize,
+    limit: usize,
+) -> HermesResult<(ReadFilePage, usize)> {
+    validate_read_file(file, resolved)?;
+    let (total_lines, count_truncated) = count_file_lines(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut actual_offset = tail_start_offset(total_lines, tail);
+    let mut page = read_file_page_from(file, resolved, actual_offset, limit)?;
+    let settled = tail_start_offset(page.total_lines, tail);
+    if settled != actual_offset {
+        actual_offset = settled;
+        file.seek(SeekFrom::Start(0))?;
+        page = read_file_page_from(file, resolved, actual_offset, limit)?;
+        if tail_start_offset(page.total_lines, tail) != actual_offset {
+            return Err(HermesError::Tool(
+                "file changed during the tail read; retry with the same negative offset".to_owned(),
+            ));
+        }
+    }
+    if count_truncated {
+        // The count stopped at the scan window, so the page cannot reach the
+        // file's true last lines either; report the same scan truncation a
+        // forward read of this file would.
+        page.scan_truncated = true;
+    }
+    Ok((page, actual_offset))
 }
 
 /// Count whole chunks that end before a deep page instead of walking their lines.
@@ -2391,6 +2520,16 @@ fn optional_usize(args: &Value, key: &str, default: usize) -> Result<usize, Tool
         .map_err(|_| ToolError::InvalidArguments(format!("'{key}' is too large for this platform")))
 }
 
+/// Extract an optional signed integer field, falling back to `default`.
+fn optional_i64(args: &Value, key: &str, default: i64) -> Result<i64, ToolError> {
+    if args.get(key).is_none_or(Value::is_null) {
+        return Ok(default);
+    }
+    args.get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ToolError::InvalidArguments(format!("'{key}' must be an integer")))
+}
+
 /// Extract an optional boolean field, falling back to `default`.
 fn optional_bool(args: &Value, key: &str, default: bool) -> Result<bool, ToolError> {
     if args.get(key).is_none_or(Value::is_null) {
@@ -2722,6 +2861,99 @@ mod tests {
         assert_eq!(last_page.metadata["lines_returned"], 6);
         assert_eq!(last_page.metadata["total_lines"], 3_000);
         assert!(last_page.metadata["next_offset"].is_null());
+    }
+
+    #[tokio::test]
+    async fn negative_offset_reads_trailing_lines_of_short_and_unterminated_logs() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let tool = ReadFileTool::new();
+
+        std::fs::write(
+            directory.path().join("appending.log"),
+            "one\ntwo\nthree\nfour\nfive\n",
+        )
+        .unwrap();
+        let tail = tool
+            .execute(
+                json!({"path": "appending.log", "offset": -2, "limit": 10}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tail.output, "4\tfour\n5\tfive");
+        assert_eq!(tail.metadata["offset"], 4);
+        assert_eq!(tail.metadata["limit"], 2);
+        assert_eq!(tail.metadata["lines_returned"], 2);
+        assert_eq!(tail.metadata["total_lines"], 5);
+        assert!(tail.metadata["next_offset"].is_null());
+
+        std::fs::write(directory.path().join("short.log"), "first\nsecond\n").unwrap();
+        let short = tool
+            .execute(
+                json!({"path": "short.log", "offset": -5, "limit": 10}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(short.output, "1\tfirst\n2\tsecond");
+        assert_eq!(short.metadata["offset"], 1);
+        assert_eq!(short.metadata["limit"], 5);
+        assert_eq!(short.metadata["total_lines"], 2);
+
+        std::fs::write(directory.path().join("open.log"), "alpha\nbeta").unwrap();
+        let open = tool
+            .execute(json!({"path": "open.log", "offset": -1}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(open.output, "2\tbeta");
+        assert_eq!(open.metadata["offset"], 2);
+        assert_eq!(open.metadata["total_lines"], 2);
+
+        let mut file = File::open(directory.path().join("open.log")).unwrap();
+        assert_eq!(count_file_lines(&mut file).unwrap(), (2, false));
+    }
+
+    #[test]
+    fn count_file_lines_stops_at_the_scan_bound() {
+        let directory = TempDir::new().unwrap();
+        // A file that ends exactly at the window is still counted in full:
+        // its single unterminated line is one line.
+        let exact = directory.path().join("exact.log");
+        let sparse = std::fs::File::create(&exact).unwrap();
+        sparse
+            .set_len(u64::try_from(MAX_READ_SCAN_BYTES).unwrap())
+            .unwrap();
+        drop(sparse);
+        let mut file = std::fs::File::open(&exact).unwrap();
+        assert_eq!(count_file_lines(&mut file).unwrap(), (1, false));
+
+        // One byte past the window stops counting there and reports the
+        // count as a lower bound of the file's real line count.
+        let over = directory.path().join("over.log");
+        let sparse = std::fs::File::create(&over).unwrap();
+        sparse
+            .set_len(u64::try_from(MAX_READ_SCAN_BYTES).unwrap() + 1)
+            .unwrap();
+        drop(sparse);
+        let mut file = std::fs::File::open(&over).unwrap();
+        assert_eq!(count_file_lines(&mut file).unwrap(), (0, true));
+
+        let dense = directory.path().join("dense.log");
+        std::fs::write(&dense, b"x\n".repeat(9)).unwrap();
+        let mut file = std::fs::File::open(&dense).unwrap();
+        assert_eq!(count_file_lines(&mut file).unwrap(), (9, false));
+    }
+
+    #[test]
+    fn tail_start_tracks_short_logs_and_appends_within_one_window() {
+        assert_eq!(tail_start_offset(5, 2), 4);
+        assert_eq!(tail_start_offset(6, 2), 5);
+        assert_eq!(tail_start_offset(2, 5), 1);
+        assert_eq!(tail_start_offset(0, 3), 1);
+        assert_eq!(tail_request(-4, 10).unwrap(), (Some(4), 4));
+        assert_eq!(tail_request(-4, 2).unwrap(), (Some(4), 2));
+        assert_eq!(tail_request(3, 10).unwrap(), (None, 10));
     }
 
     #[test]
@@ -4352,6 +4584,29 @@ mod tests {
         assert_eq!(result.metadata["scan_truncated"], true);
         assert_eq!(result.metadata["file_truncated"], true);
         assert_eq!(result.metadata["total_lines"], 0);
+        assert_eq!(result.metadata["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn a_tail_read_past_the_scan_bound_reports_the_scan_truncation() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        // One byte past the scan bound: the tail's line count stops at the
+        // same window a forward read scans, and the page reports the scan
+        // truncation instead of streaming the whole file twice.
+        let bounded = directory.path().join("bounded.log");
+        let sparse = std::fs::File::create(&bounded).unwrap();
+        sparse
+            .set_len(u64::try_from(MAX_READ_SCAN_BYTES).unwrap() + 1)
+            .unwrap();
+        drop(sparse);
+
+        let result = ReadFileTool::new()
+            .execute(json!({ "path": "bounded.log", "offset": -3 }), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["scan_truncated"], true);
+        assert_eq!(result.metadata["file_truncated"], true);
         assert_eq!(result.metadata["truncated"], true);
     }
 

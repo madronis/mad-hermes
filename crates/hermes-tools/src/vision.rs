@@ -82,6 +82,53 @@ struct MultimodalBackend {
     model: String,
 }
 
+/// Outcome of one auxiliary completion after a blank-reasoning retry.
+enum AuxiliaryCompletion {
+    /// Non-blank analysis text, redacted before it is returned.
+    Analysis(String),
+    /// Both attempts returned only whitespace.
+    Empty,
+    /// A provider request failed; the message is already redacted.
+    Failed(String),
+}
+
+impl MultimodalBackend {
+    /// Complete one auxiliary request, retrying a blank reply exactly once.
+    ///
+    /// A non-blank reply, even one with surrounding whitespace, is returned
+    /// unchanged on the first attempt. Provider failures are terminal and are
+    /// never retried through this path.
+    async fn complete_analysis(
+        &self,
+        kind: &str,
+        request: &ChatRequest,
+        secrets: &SecretScope,
+    ) -> AuxiliaryCompletion {
+        for attempt in 0..2 {
+            match self.provider.complete(request, None).await {
+                Ok(response) => {
+                    let analysis = Redactor::redact_text(&response.message.content, Some(secrets));
+                    if !analysis.trim().is_empty() {
+                        return AuxiliaryCompletion::Analysis(analysis);
+                    }
+                    if attempt == 0 {
+                        tracing::warn!(
+                            "{kind} provider returned a blank analysis; retrying exactly once"
+                        );
+                    }
+                }
+                Err(error) => {
+                    return AuxiliaryCompletion::Failed(format!(
+                        "{kind} provider request failed: {}",
+                        Redactor::redact_text(&error.to_string(), Some(secrets))
+                    ));
+                }
+            }
+        }
+        AuxiliaryCompletion::Empty
+    }
+}
+
 /// Analyze one image from a confined file, public HTTPS URL, or inline data URL.
 #[derive(Clone, Default)]
 pub struct VisionAnalyzeTool {
@@ -151,13 +198,19 @@ impl VisionAnalyzeTool {
             service_tier: None,
             watched_turn_fast_retry: None,
         };
-        let response = match backend.provider.complete(&request, None).await {
-            Ok(response) => response,
-            Err(error) => {
-                let message = format!(
-                    "vision provider request failed: {}",
-                    Redactor::redact_text(&error.to_string(), Some(ctx.secrets.as_ref()))
-                );
+        let analysis = match backend
+            .complete_analysis("vision", &request, ctx.secrets.as_ref())
+            .await
+        {
+            AuxiliaryCompletion::Analysis(analysis) => analysis,
+            AuxiliaryCompletion::Empty => {
+                return Ok(structured_failure(
+                    "vision provider returned an empty analysis",
+                    ctx.secrets.as_ref(),
+                    "vision analysis failed",
+                ));
+            }
+            AuxiliaryCompletion::Failed(message) => {
                 return Ok(structured_failure(
                     message,
                     ctx.secrets.as_ref(),
@@ -165,15 +218,6 @@ impl VisionAnalyzeTool {
                 ));
             }
         };
-        let analysis =
-            Redactor::redact_text(response.message.content.trim(), Some(ctx.secrets.as_ref()));
-        if analysis.is_empty() {
-            return Ok(structured_failure(
-                "vision provider returned an empty analysis",
-                ctx.secrets.as_ref(),
-                "vision analysis failed",
-            ));
-        }
         let analysis = bounded_text(&analysis, MAX_ANALYSIS_BYTES);
         let value = json!({
             "success": true,
@@ -311,13 +355,19 @@ transitions. Then answer the following question:\n\n{question}"
             service_tier: None,
             watched_turn_fast_retry: None,
         };
-        let response = match backend.provider.complete(&request, None).await {
-            Ok(response) => response,
-            Err(error) => {
-                let message = format!(
-                    "video provider request failed: {}",
-                    Redactor::redact_text(&error.to_string(), Some(ctx.secrets.as_ref()))
-                );
+        let analysis = match backend
+            .complete_analysis("video", &request, ctx.secrets.as_ref())
+            .await
+        {
+            AuxiliaryCompletion::Analysis(analysis) => analysis,
+            AuxiliaryCompletion::Empty => {
+                return Ok(structured_failure(
+                    "video provider returned an empty analysis",
+                    ctx.secrets.as_ref(),
+                    "video analysis failed",
+                ));
+            }
+            AuxiliaryCompletion::Failed(message) => {
                 return Ok(structured_failure(
                     message,
                     ctx.secrets.as_ref(),
@@ -325,15 +375,6 @@ transitions. Then answer the following question:\n\n{question}"
                 ));
             }
         };
-        let analysis =
-            Redactor::redact_text(response.message.content.trim(), Some(ctx.secrets.as_ref()));
-        if analysis.is_empty() {
-            return Ok(structured_failure(
-                "video provider returned an empty analysis",
-                ctx.secrets.as_ref(),
-                "video analysis failed",
-            ));
-        }
         let analysis = bounded_text(&analysis, MAX_ANALYSIS_BYTES);
         let value = json!({
             "success": true,
@@ -954,6 +995,15 @@ mod tests {
         format!("data:{media_type};base64,{}", image.data_base64)
     }
 
+    fn completion(content: &str) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(content.to_owned(), None, Vec::new()),
+            usage: TokenUsage::default(),
+            finish_reason: "stop".to_owned(),
+            model: "vision-test".to_owned(),
+        }
+    }
+
     #[tokio::test]
     async fn schema_and_magic_bytes_cover_every_supported_raster_format() {
         let directory = tempfile::tempdir().unwrap();
@@ -1107,6 +1157,107 @@ mod tests {
         assert_eq!(message.images[0].media_type, "image/png");
         assert_eq!(message.images[0].data_base64, "iVBORw0KGgo=");
         assert_eq!(message.images[0].detail, None);
+    }
+
+    #[tokio::test]
+    async fn blank_analysis_is_retried_once_and_a_real_reply_is_not_rewritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+
+        let provider = Arc::new(MockProvider::new(vec![
+            completion(" \n\t"),
+            completion("  A real description  "),
+        ]));
+        let backend: Arc<dyn LlmProvider> = provider.clone();
+        let result = VisionAnalyzeTool::with_provider(backend, "vision-test")
+            .execute(
+                json!({
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                    "question": "Inspect"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert_eq!(
+            result.metadata["analysis"].as_str(),
+            Some("  A real description  ")
+        );
+        assert_eq!(provider.recorded_requests().len(), 2);
+
+        let provider = Arc::new(MockProvider::new(vec![completion(
+            "  Padded but complete response  ",
+        )]));
+        let backend: Arc<dyn LlmProvider> = provider.clone();
+        let result = VisionAnalyzeTool::with_provider(backend, "vision-test")
+            .execute(
+                json!({
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                    "question": "Inspect"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert_eq!(
+            result.metadata["analysis"].as_str(),
+            Some("  Padded but complete response  ")
+        );
+        assert_eq!(provider.recorded_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_blank_analyses_fail_instead_of_returning_filler_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        let provider = Arc::new(MockProvider::new(vec![completion(""), completion("   ")]));
+        let backend: Arc<dyn LlmProvider> = provider.clone();
+        let result = VisionAnalyzeTool::with_provider(backend, "vision-test")
+            .execute(
+                json!({
+                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                    "question": "Inspect"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.metadata["success"], false);
+        assert!(
+            result.metadata["error"]
+                .as_str()
+                .unwrap()
+                .contains("empty analysis")
+        );
+        assert_eq!(provider.recorded_requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn video_blank_analysis_uses_the_same_single_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("clip.mp4"), MP4_BYTES).unwrap();
+        let ctx = context(directory.path());
+        let provider = Arc::new(MockProvider::new(vec![
+            completion(""),
+            completion("A real video description"),
+        ]));
+        let backend: Arc<dyn LlmProvider> = provider.clone();
+        let result = VideoAnalyzeTool::with_provider(backend, "video-test")
+            .execute(
+                json!({"video_url": "clip.mp4", "question": "Inspect"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert_eq!(
+            result.metadata["analysis"].as_str(),
+            Some("A real video description")
+        );
+        assert_eq!(provider.recorded_requests().len(), 2);
     }
 
     #[cfg(unix)]

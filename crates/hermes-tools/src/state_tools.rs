@@ -185,7 +185,9 @@ impl Tool for TodoTool {
                 checklist.last_touched = touched;
                 if checklist.items.len() >= MAX_TODO_ITEMS_PER_SESSION {
                     return Err(HermesError::Validation(format!(
-                        "todo list cannot exceed {MAX_TODO_ITEMS_PER_SESSION} items per session"
+                        "1 item was not saved: the list already holds {MAX_TODO_ITEMS_PER_SESSION} \
+                         items including finished ones. Remove or merge finished work, then add \
+                         the item again."
                     )));
                 }
                 let id = checklist.next_id;
