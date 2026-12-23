@@ -661,6 +661,9 @@ impl BackgroundProcessRegistry {
             .lock()
             .map_err(|_| TerminalErr::Backend("background capture lock was poisoned".to_owned()))?;
         let (output, _raw_bytes, _truncated) = guard.take_unread(finished);
+        if finished {
+            guard.completion_consumed = true;
+        }
         let output_bytes = output.len();
         let capture_truncated = guard.truncated || guard.has_pending_output();
         Ok(ProcessPoll {
@@ -674,6 +677,25 @@ impl BackgroundProcessRegistry {
             total_bytes: guard.total_bytes,
             capture_truncated,
         })
+    }
+
+    /// Return whether this session has read a finished process's exit or output.
+    ///
+    /// Running polls, unknown jobs, cross-session probes, and poisoned capture
+    /// state all return `false`, so a queued completion is never withdrawn on
+    /// incomplete evidence.
+    #[must_use]
+    pub fn is_completion_consumed(&self, session_id: &str, job_id: &str) -> bool {
+        let Some(info) = self.get_for_session(job_id, session_id) else {
+            return false;
+        };
+        if !is_finished(info.state) {
+            return false;
+        }
+        self.capture(job_id)
+            .ok()
+            .and_then(|capture| capture.lock().ok().map(|guard| guard.completion_consumed))
+            .unwrap_or(false)
     }
 
     /// Return a bounded slice of redacted captured output.
@@ -703,6 +725,7 @@ impl BackgroundProcessRegistry {
             .map_err(|_| TerminalErr::Backend("background capture lock was poisoned".to_owned()))?;
         if finished {
             guard.finish();
+            guard.completion_consumed = true;
         }
         let redacted = guard.redacted_text(finished);
         let total = redacted.len();
@@ -970,6 +993,7 @@ impl BackgroundProcessRegistry {
             .map_err(|_| TerminalErr::Backend("background capture lock was poisoned".to_owned()))?;
         if finished {
             guard.finish();
+            guard.completion_consumed = true;
         }
         let output = guard.redacted_text(finished);
         let output_bytes = output.len();
@@ -2052,6 +2076,7 @@ struct JobCapture {
     total_bytes: u64,
     truncated: bool,
     unread: u64,
+    completion_consumed: bool,
 }
 
 impl JobCapture {
@@ -2064,6 +2089,7 @@ impl JobCapture {
             total_bytes: 0,
             truncated: false,
             unread: 0,
+            completion_consumed: false,
         }
     }
 
@@ -2924,6 +2950,34 @@ mod tests {
             .expect("completion broadcast channel closed unexpectedly");
         assert_eq!(event.id, id);
         assert_eq!(event.state, ProcessState::Killed);
+    }
+
+    #[tokio::test]
+    async fn owning_poll_marks_a_finished_completion_consumed() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let mut completions = registry.subscribe_for_session("reader-session");
+        let id = registry
+            .spawn_for_session(
+                ExecRequest {
+                    command: "printf finished".to_owned(),
+                    ..ExecRequest::default()
+                },
+                "reader-session",
+            )
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(6), completions.recv())
+            .await
+            .expect("background completion was not observed")
+            .expect("completion broadcast closed");
+        assert_eq!(event.id, id);
+        assert!(!registry.is_completion_consumed("reader-session", &id));
+        assert!(!registry.is_completion_consumed("other-session", &id));
+
+        let polled = registry.poll("reader-session", &id).unwrap();
+        assert_eq!(polled.exit_code, Some(0));
+        assert!(registry.is_completion_consumed("reader-session", &id));
+        assert!(!registry.is_completion_consumed("other-session", &id));
     }
 
     #[tokio::test]

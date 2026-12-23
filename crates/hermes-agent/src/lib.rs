@@ -56,8 +56,8 @@ pub use dispatch_receipts::{
     DispatchReceipt, DispatchReceipts, FencedSummary, ReceiptOwner, prepare_auto_resume,
 };
 pub use engine::{
-    AIAgent, AgentConfig, SteerOrigin, SteerTicket, SteerTicketFate, SteerTicketState, TurnOutcome,
-    interrupted_steer_refusal_detail, steer_evidence_notice,
+    AIAgent, AgentConfig, SteerOrigin, SteerTicket, SteerTicketFate, SteerTicketState,
+    TurnExecutionContext, TurnOutcome, interrupted_steer_refusal_detail, steer_evidence_notice,
 };
 pub use hermes_providers::diagnostics::{
     FirstOutputKind, TurnTrace, TurnTraceGuard, current_turn_trace, scope_turn_trace,
@@ -990,6 +990,64 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_alternation(&harness.store.load_messages(&session.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn producer_notice_adopts_wire_uid_and_empty_reply_is_hidden_without_retry() {
+        let harness = TestHarness::new(
+            base_config(),
+            128_000,
+            vec![final_response("Already verified."), final_response("")],
+            Vec::new(),
+            Arc::new(AllowAllApprovalHandler),
+        );
+        let session = harness
+            .agent
+            .new_session("Background notice", "cli")
+            .unwrap();
+        harness
+            .agent
+            .run_turn(&session.id, "first request", watch::channel(false).1)
+            .await
+            .unwrap();
+        let outcome = harness
+            .agent
+            .run_turn_with_execution_context(
+                &session.id,
+                "checks finished",
+                watch::channel(false).1,
+                TurnExecutionContext {
+                    wire_turn_id: Some("wire-turn-background-1".to_owned()),
+                    display_kind: Some("process_complete".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.final_response, "");
+        assert_eq!(harness.provider.recorded_requests().len(), 2);
+        let requests = harness.provider.recorded_requests();
+        let provider_notice = requests[1].messages.last().unwrap();
+        assert_eq!(provider_notice.role, Role::User);
+        assert!(
+            provider_notice
+                .content
+                .starts_with("checks finished\n\n[Check these results")
+        );
+        assert!(provider_notice.content.contains("return an empty response"));
+
+        let messages = harness.store.load_messages(&session.id).unwrap();
+        let notice = messages[messages.len() - 2].clone();
+        assert_eq!(notice.role, Role::User);
+        assert_eq!(notice.content, "checks finished");
+        assert_eq!(notice.uid.as_deref(), Some("wire-turn-background-1"));
+        assert_eq!(notice.display_kind.as_deref(), Some("process_complete"));
+        assert!(!notice.content.contains("Check these results"));
+        let silent = messages.last().unwrap();
+        assert_eq!(silent.role, Role::Assistant);
+        assert_eq!(silent.content, hermes_core::MACHINERY_NO_REPLY_ROW);
+        assert_eq!(silent.display_kind.as_deref(), Some("hidden"));
+        assert!(silent.tool_calls.is_empty());
     }
 
     // ----------------------------------------------------------------- tools

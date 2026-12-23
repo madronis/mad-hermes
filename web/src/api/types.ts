@@ -46,6 +46,9 @@ export interface Message {
   tool_calls?: ToolCall[];
   tool_call_id?: string | null;
   name?: string | null;
+  display_kind?: string | null;
+  message_uid?: string | null;
+  live_background?: boolean;
   created_at: string;
 }
 
@@ -365,6 +368,14 @@ export interface OpenAiModelList {
 
 export type AgentEvent =
   | { type: "turn_started"; session_id: string; turn: number }
+  | {
+      type: "message_start";
+      session_id: string;
+      turn_id: string;
+      text: string;
+      display_kind?: string;
+      display_text?: string;
+    }
   | { type: "text_delta"; delta: string }
   | { type: "reasoning_delta"; delta: string }
   | { type: "tool_started"; call_id: string; name: string; summary: string }

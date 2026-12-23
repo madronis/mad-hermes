@@ -195,6 +195,9 @@ pub enum DetachedStoreOutcome {
         /// SQLite row ID of the appended transcript message.
         message_id: i64,
     },
+    /// The result key was committed without a transcript row because its output
+    /// had already been consumed by the running turn.
+    Withdrawn,
     /// The key already exists with the same session and payload digest.
     Duplicate,
     /// The key already exists with a different session or payload digest.
@@ -2124,6 +2127,37 @@ impl StateStore {
         recorded_at: i64,
         message: &Message,
     ) -> HermesResult<DetachedStoreOutcome> {
+        self.settle_detached_result_once(
+            result_key,
+            session_id,
+            payload_sha256,
+            recorded_at,
+            Some(message),
+        )
+    }
+
+    /// Record an already-consumed detached result without adding a recap row.
+    ///
+    /// The withdrawal tombstone has the same replay and digest-conflict behavior
+    /// as a delivered result, but commits no visible transcript message.
+    pub fn withdraw_detached_result_once(
+        &self,
+        result_key: &str,
+        session_id: &SessionId,
+        payload_sha256: &str,
+        recorded_at: i64,
+    ) -> HermesResult<DetachedStoreOutcome> {
+        self.settle_detached_result_once(result_key, session_id, payload_sha256, recorded_at, None)
+    }
+
+    fn settle_detached_result_once(
+        &self,
+        result_key: &str,
+        session_id: &SessionId,
+        payload_sha256: &str,
+        recorded_at: i64,
+        message: Option<&Message>,
+    ) -> HermesResult<DetachedStoreOutcome> {
         validate_detached_result_field("result_key", result_key)?;
         validate_detached_result_field("session_id", session_id.as_str())?;
         validate_detached_payload_sha256(payload_sha256)?;
@@ -2168,9 +2202,14 @@ impl StateStore {
                 Ok(DetachedStoreOutcome::DigestConflict)
             };
         }
-        let message_id = insert_message_in_tx(&transaction, session_id, message)?;
+        let outcome = match message {
+            Some(message) => DetachedStoreOutcome::Recorded {
+                message_id: insert_message_in_tx(&transaction, session_id, message)?,
+            },
+            None => DetachedStoreOutcome::Withdrawn,
+        };
         transaction.commit().storage()?;
-        Ok(DetachedStoreOutcome::Recorded { message_id })
+        Ok(outcome)
     }
 
     /// Return whether a detached result with `result_key` has already been recorded.
@@ -7945,6 +7984,34 @@ mod tests {
             Err(HermesError::Validation(_))
         ));
         assert_eq!(live_bodies(&store, &session_id).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_wire_uid_stays_reserved_across_a_lost_ack_retry() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("adopted-wire-uid".to_owned());
+        store.create_session(&session("adopted-wire-uid", None))?;
+        let mut prompt = Message::user("background checks finished");
+        prompt.display_kind = Some("process_complete".to_owned());
+        prompt.uid = Some("wire-turn-lost-ack".to_owned());
+        let first = store.append_message_once(&session_id, &prompt)?;
+        assert!(first.inserted);
+
+        // The first insert committed but its acknowledgement was lost. The retry
+        // owns the adopted UID just like a minted one, even after its provider
+        // input gained context, so it settles the existing prompt row in place.
+        let mut retry = prompt.clone();
+        retry
+            .content
+            .push_str("\n\nprovider-only follow-up context");
+        let settled = store.append_message_once(&session_id, &retry)?;
+        assert!(!settled.inserted);
+        assert_eq!(settled.row_id, first.row_id);
+        let rows = store.load_messages(&session_id)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].uid.as_deref(), Some("wire-turn-lost-ack"));
+        assert_eq!(rows[0].display_kind.as_deref(), Some("process_complete"));
         Ok(())
     }
 

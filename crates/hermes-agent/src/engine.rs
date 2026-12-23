@@ -433,6 +433,23 @@ impl LlmProvider for ReasoningEffortProvider {
     }
 }
 
+/// Presentation and durable identity supplied by the gateway for one turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnExecutionContext {
+    /// Claimed wire turn ID adopted by a producer notice's persisted user row.
+    pub wire_turn_id: Option<String>,
+    /// Persisted display classification for the turn's user row.
+    pub display_kind: Option<String>,
+}
+
+impl TurnExecutionContext {
+    /// Whether this turn handles a process or subagent completion notice.
+    #[must_use]
+    pub fn is_producer_notice(&self) -> bool {
+        hermes_core::is_producer_notice_display_kind(self.display_kind.as_deref())
+    }
+}
+
 /// Result of a completed user turn.
 #[derive(Debug, Clone)]
 pub struct TurnOutcome {
@@ -539,8 +556,28 @@ fn resolve_turn_anchor_index(messages: &[Message], snapshot: &TurnAnchorSnapshot
 /// tool-call repair compare against and rewrite the persisted transcript, so
 /// exclusions are applied at the request boundary instead of at load time.
 fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
-    messages.retain(|message| !is_refused_ask_row(message) && !is_interrupted_stream_row(message));
+    messages.retain(|message| {
+        !is_refused_ask_row(message)
+            && !is_interrupted_stream_row(message)
+            && !hermes_core::is_machinery_no_reply(message)
+    });
     messages
+}
+
+fn turn_model_messages(
+    messages: &[Message],
+    anchor: Option<&TurnAnchor>,
+    model_user_input: Option<&str>,
+) -> Vec<Message> {
+    let mut model_messages = messages.to_vec();
+    if let (Some(model_user_input), Some(index)) = (
+        model_user_input,
+        anchor.and_then(|anchor| anchor.current_turn_user_idx),
+    ) && let Some(user) = model_messages.get_mut(index)
+    {
+        model_user_input.clone_into(&mut user.content);
+    }
+    model_messages
 }
 
 fn is_interrupted_stream_row(message: &Message) -> bool {
@@ -1039,6 +1076,7 @@ pub struct AgentInner {
 struct TurnEntryGate {
     gate: Arc<DeliveryGate>,
     stop_epoch: u64,
+    execution_context: TurnExecutionContext,
 }
 
 /// Live-toggleable read-only plan-mode gate shared across cloned [`AIAgent`] handles.
@@ -1531,6 +1569,13 @@ impl AIAgent {
     pub fn reload_skills(&self) -> HermesResult<usize> {
         self.skills.reload();
         self.skills_catalog().map(|items| items.len())
+    }
+
+    /// Return whether a session has consumed one process completion.
+    #[must_use]
+    pub fn is_completion_consumed(&self, session_id: &SessionId, process_id: &str) -> bool {
+        self.bg_processes
+            .is_completion_consumed(session_id.as_str(), process_id)
     }
 
     /// Return non-sensitive lifecycle snapshots for managed background processes.
@@ -2504,9 +2549,34 @@ impl AIAgent {
         user_input: &str,
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<TurnOutcome> {
-        let limit = self.config.config.max_iterations;
-        self.run_turn_with_limit(session_id, user_input, cancel, limit, 0)
-            .await
+        self.run_turn_with_execution_context(
+            session_id,
+            user_input,
+            cancel,
+            TurnExecutionContext::default(),
+        )
+        .await
+    }
+
+    /// Run one turn with gateway-supplied presentation and turn identity.
+    pub async fn run_turn_with_execution_context(
+        &self,
+        session_id: &SessionId,
+        user_input: &str,
+        cancel: watch::Receiver<bool>,
+        execution_context: TurnExecutionContext,
+    ) -> HermesResult<TurnOutcome> {
+        let max_iterations = self.config.config.max_iterations;
+        self.run_turn_with_delegation_limit_context(
+            session_id,
+            user_input,
+            cancel,
+            max_iterations,
+            0,
+            DEFAULT_MAX_DELEGATION_DEPTH,
+            execution_context,
+        )
+        .await
     }
 
     /// Collect `session_id` and, when requested, its ancestor parent-session chain.
@@ -2663,6 +2733,7 @@ impl AIAgent {
     }
 
     /// Run a turn with an explicit model-call limit and delegation depth.
+    #[cfg(test)]
     pub(crate) async fn run_turn_with_limit(
         &self,
         session_id: &SessionId,
@@ -2693,10 +2764,37 @@ impl AIAgent {
         max_delegation_depth: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HermesResult<TurnOutcome>> + Send + 'a>>
     {
+        self.run_turn_with_delegation_limit_context(
+            session_id,
+            user_input,
+            cancel,
+            max_iterations,
+            delegation_depth,
+            max_delegation_depth,
+            TurnExecutionContext::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn_with_delegation_limit_context<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        user_input: &'a str,
+        cancel: watch::Receiver<bool>,
+        max_iterations: usize,
+        delegation_depth: usize,
+        max_delegation_depth: usize,
+        execution_context: TurnExecutionContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HermesResult<TurnOutcome>> + Send + 'a>>
+    {
         let entry_gate = (delegation_depth == 0).then(|| {
             let gate = self.delegations.delivery_gate(session_id);
             let stop_epoch = gate.stop_epoch();
-            TurnEntryGate { gate, stop_epoch }
+            TurnEntryGate {
+                gate,
+                stop_epoch,
+                execution_context,
+            }
         });
         Box::pin(async move {
             if delegation_depth == 0 {
@@ -2823,6 +2921,11 @@ impl AIAgent {
             trace.worker_start();
             trace.agent_ready();
         }
+        let execution_context = entry_gate
+            .as_ref()
+            .map_or_else(TurnExecutionContext::default, |gate| {
+                gate.execution_context.clone()
+            });
         let mut turn_anchor = None;
         let result = self
             .run_turn_inner(
@@ -2834,6 +2937,7 @@ impl AIAgent {
                 max_delegation_depth,
                 trace,
                 entry_gate,
+                &execution_context,
                 &mut turn_anchor,
             )
             .await;
@@ -2875,6 +2979,7 @@ impl AIAgent {
         max_delegation_depth: usize,
         trace: Option<TurnTrace>,
         entry_gate: Option<TurnEntryGate>,
+        execution_context: &TurnExecutionContext,
         turn_anchor: &mut Option<TurnAnchor>,
     ) -> HermesResult<TurnOutcome> {
         Self::ensure_not_cancelled(&cancel)?;
@@ -2932,8 +3037,19 @@ impl AIAgent {
                 trace.prompt_start();
             }
             let rendered_user = self.render_user_input(session_id, user_input)?;
+            let model_user_input = hermes_core::producer_notice_input_with_guidance(
+                &messages,
+                &rendered_user,
+                execution_context.display_kind.as_deref(),
+            );
             let storage_offset = messages.len();
-            self.append_user_message(session_id, &mut messages, rendered_user, None)?;
+            self.append_user_message(
+                session_id,
+                &mut messages,
+                rendered_user,
+                execution_context.display_kind.clone(),
+                execution_context.wire_turn_id.as_deref(),
+            )?;
             *turn_anchor = Some(TurnAnchor {
                 current_turn_user_idx: messages.len().checked_sub(1),
                 storage_offset,
@@ -3025,7 +3141,11 @@ impl AIAgent {
                 &mut cancel,
                 self.complete_with_origin(
                     session_id,
-                    messages.clone(),
+                    turn_model_messages(
+                        &messages,
+                        turn_anchor.as_ref(),
+                        model_user_input.as_deref(),
+                    ),
                     self.tool_definitions(),
                     completion_cancel,
                     turn_fast_retry.clone(),
@@ -3089,7 +3209,15 @@ impl AIAgent {
                 usage_anchor = Some(anchor.clone());
             }
             validate_tool_call_count(response.message.tool_calls.len())?;
-            if crate::turn_policy::is_blank_stop(&response.message, &response.finish_reason, None)
+            let is_blank_stop = crate::turn_policy::is_blank_stop(
+                &response.message,
+                &response.finish_reason,
+                None,
+            );
+            let silent_no_reply = execution_context.is_producer_notice()
+                && response.message.tool_calls.is_empty()
+                && is_blank_stop;
+            if (!silent_no_reply && is_blank_stop)
                 || crate::turn_policy::is_vetoed_reasoning_stop(
                     &response.message,
                     &response.finish_reason,
@@ -3113,6 +3241,11 @@ impl AIAgent {
             }
             blank_stop_retries = 0;
             let mut assistant = Self::assistant_message(&response.message, metadata);
+            if silent_no_reply {
+                hermes_core::MACHINERY_NO_REPLY_ROW.clone_into(&mut assistant.content);
+                assistant.display_kind = Some(hermes_core::HIDDEN_DISPLAY_KIND.to_owned());
+                assistant.tool_calls.clear();
+            }
             for call in &mut assistant.tool_calls {
                 if call
                     .arguments
@@ -3313,11 +3446,16 @@ impl AIAgent {
                         &mut messages,
                         text,
                         Some(STEER_DISPLAY_KIND.to_owned()),
+                        None,
                     )?;
                     self.stage_turn_steer_row(session_id, steer, messages.last());
                     continue;
                 }
-                final_response = assistant.content;
+                final_response = if silent_no_reply {
+                    String::new()
+                } else {
+                    assistant.content
+                };
                 completed = true;
                 break;
             }
@@ -3389,11 +3527,12 @@ impl AIAgent {
                     &mut messages,
                     text,
                     Some(STEER_DISPLAY_KIND.to_owned()),
+                    None,
                 )?;
                 self.stage_turn_steer_row(session_id, steers, messages.last());
             }
             if let Some(nudge) = nudge {
-                self.append_user_message(session_id, &mut messages, nudge, None)?;
+                self.append_user_message(session_id, &mut messages, nudge, None, None)?;
             }
         }
 
@@ -3424,7 +3563,11 @@ impl AIAgent {
                 &mut cancel,
                 self.complete(
                     session_id,
-                    messages.clone(),
+                    turn_model_messages(
+                        &messages,
+                        turn_anchor.as_ref(),
+                        model_user_input.as_deref(),
+                    ),
                     Vec::new(),
                     completion_cancel,
                     turn_fast_retry.clone(),
@@ -3743,19 +3886,21 @@ impl AIAgent {
         Ok(build_user_message_injection(&record, &body, task).rendered_user_message)
     }
 
-    /// Append a user message, merging only with a trailing untagged user message.
-    /// Steering rows stay distinct from opening user messages and learning nudges.
+    /// Append a user message, merging only anonymous text into a trailing user message.
+    /// Steering rows and adopted producer identities stay distinct.
     fn append_user_message(
         &self,
         session_id: &SessionId,
         messages: &mut Vec<Message>,
         content: String,
         display_kind: Option<String>,
+        message_uid: Option<&str>,
     ) -> HermesResult<()> {
         if content.trim().is_empty() {
             return Ok(());
         }
         if display_kind.is_none()
+            && message_uid.is_none()
             && messages
                 .last()
                 .is_some_and(|message| message.role == Role::User && message.display_kind.is_none())
@@ -3776,9 +3921,21 @@ impl AIAgent {
         }
         let mut message = Message::user(content);
         message.display_kind = display_kind;
+        if let Some(uid) = message_uid.filter(|uid| !uid.is_empty()) {
+            message.uid = Some(uid.to_owned());
+        }
         message.ensure_uid();
-        self.store.append_message(session_id, &message)?;
-        messages.push(message);
+        let outcome = self.store.append_message_once(session_id, &message)?;
+        if outcome.inserted {
+            messages.push(message);
+        } else if let Some(index) = messages
+            .iter()
+            .position(|existing| existing.uid == message.uid)
+        {
+            messages[index] = message;
+        } else {
+            messages.push(message);
+        }
         Ok(())
     }
 

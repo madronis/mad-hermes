@@ -258,6 +258,7 @@ impl GoldenContext {
 fn outcome_name(outcome: &DetachedDeliveryOutcome) -> &'static str {
     match outcome {
         DetachedDeliveryOutcome::Recorded { .. } => "recorded",
+        DetachedDeliveryOutcome::WithdrawnAlreadyRead { .. } => "withdrawn",
         DetachedDeliveryOutcome::Duplicate { .. } => "duplicate",
         DetachedDeliveryOutcome::DigestConflict { .. } => "digest_conflict",
         DetachedDeliveryOutcome::DeferredActiveTurn => "deferred_active_turn",
@@ -275,6 +276,10 @@ fn outcome_value(outcome: &DetachedDeliveryOutcome) -> Value {
             "message_id": message_id,
             "payload_sha256": payload_sha256,
             "truncated": truncated
+        }),
+        DetachedDeliveryOutcome::WithdrawnAlreadyRead { payload_sha256 } => json!({
+            "status": "withdrawn",
+            "payload_sha256": payload_sha256
         }),
         DetachedDeliveryOutcome::Duplicate { payload_sha256 } => json!({
             "status": "duplicate",
@@ -310,6 +315,7 @@ fn delivery_request(
         session_id: SessionId(session_id.to_owned()),
         display_kind: DetachedDisplayKind::parse(display_kind).unwrap(),
         content,
+        process_ids: Vec::new(),
         recorded_at: Some(recorded_at),
     }
 }

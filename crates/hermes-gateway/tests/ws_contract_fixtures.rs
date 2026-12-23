@@ -317,6 +317,115 @@ async fn dashboard_ws_lists_match_frontend_container_contract() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_ws_history_exposes_message_uid_contract() {
+    let fixture = Fixture::new().await;
+    let mut client = WsClient::connect(fixture.address).await;
+    client
+        .rpc(
+            "session.create",
+            json!({"session_id": CONTRACT_SESSION, "model": CONTRACT_MODEL}),
+        )
+        .await;
+
+    let session = SessionId(CONTRACT_SESSION.to_owned());
+    let mut human = ChatMessage::user("hello contract");
+    human.uid = Some("human-message-uid".to_owned());
+    fixture.store.append_message(&session, &human).unwrap();
+
+    let mut assistant = ChatMessage::assistant(
+        "assistant reply",
+        Some("assistant reasoning".to_owned()),
+        Vec::new(),
+    );
+    assistant.uid = Some("assistant-message-uid".to_owned());
+    fixture.store.append_message(&session, &assistant).unwrap();
+
+    let mut producer = ChatMessage::user("background result");
+    producer.display_kind = Some("process_complete".to_owned());
+    producer.uid = Some("producer-notice-uid".to_owned());
+    fixture.store.append_message(&session, &producer).unwrap();
+
+    // The unpaginated history stays a bare array. Every persisted row keeps
+    // its existing fields and carries the durable identity alongside them.
+    let history = client
+        .rpc("session.history", json!({"session_id": CONTRACT_SESSION}))
+        .await;
+    let rows = history["result"]
+        .as_array()
+        .expect("session.history result is an array");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["role"], json!("system"));
+    assert!(rows[0]["content"].is_string());
+    assert!(rows[0]["created_at"].is_string());
+    assert!(rows[0]["message_uid"].is_string());
+
+    // A normal human row keeps every existing field and gains its durable
+    // identity alongside them.
+    assert_eq!(rows[1]["role"], json!("user"));
+    assert_eq!(rows[1]["content"], json!("hello contract"));
+    assert!(rows[1]["created_at"].is_string());
+    assert_eq!(rows[1]["message_uid"], json!("human-message-uid"));
+    assert!(rows[1].get("display_kind").is_none());
+
+    // A normal assistant row keeps role-specific fields.
+    assert_eq!(rows[2]["role"], json!("assistant"));
+    assert_eq!(rows[2]["content"], json!("assistant reply"));
+    assert_eq!(rows[2]["reasoning"], json!("assistant reasoning"));
+    assert!(rows[2]["created_at"].is_string());
+    assert_eq!(rows[2]["message_uid"], json!("assistant-message-uid"));
+
+    // A stored producer notice exposes both its display kind and durable
+    // identity so the dashboard can dedupe hydrated background cards.
+    assert_eq!(rows[3]["role"], json!("user"));
+    assert_eq!(rows[3]["content"], json!("background result"));
+    assert_eq!(rows[3]["display_kind"], json!("process_complete"));
+    assert_eq!(rows[3]["message_uid"], json!("producer-notice-uid"));
+    assert!(rows[3]["created_at"].is_string());
+
+    // The paginated container keeps `messages`, `has_more`, and
+    // `next_after_seq` while every row gains the same `message_uid` field.
+    let first_page = client
+        .rpc(
+            "session.history",
+            json!({
+                "session_id": CONTRACT_SESSION,
+                "paginated": true,
+                "limit": 2
+            }),
+        )
+        .await;
+    assert_eq!(first_page["result"]["has_more"], json!(true));
+    assert_eq!(first_page["result"]["next_after_seq"], json!(2));
+    let rows = first_page["result"]["messages"]
+        .as_array()
+        .expect("paginated session.history messages is an array");
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0]["message_uid"].is_string());
+    assert_eq!(rows[1]["message_uid"], json!("human-message-uid"));
+
+    let second_page = client
+        .rpc(
+            "session.history",
+            json!({
+                "session_id": CONTRACT_SESSION,
+                "paginated": true,
+                "after_seq": 2,
+                "limit": 2
+            }),
+        )
+        .await;
+    assert_eq!(second_page["result"]["has_more"], json!(false));
+    assert_eq!(second_page["result"]["next_after_seq"], json!(4));
+    let rows = second_page["result"]["messages"]
+        .as_array()
+        .expect("paginated session.history messages is an array");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["message_uid"], json!("assistant-message-uid"));
+    assert_eq!(rows[1]["display_kind"], json!("process_complete"));
+    assert_eq!(rows[1]["message_uid"], json!("producer-notice-uid"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dashboard_http_views_match_frontend_container_contract() {
     let fixture = Fixture::new().await;
 

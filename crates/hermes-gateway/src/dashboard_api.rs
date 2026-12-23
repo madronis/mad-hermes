@@ -24,7 +24,9 @@ use hermes_platforms::{
     MAX_PLATFORM_LOOKUP_BYTES, PlatformDescriptor, PlatformRegistry, PlatformRuntimeStatus,
 };
 use hermes_security::Redactor;
-use hermes_storage::{CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, StateStore};
+use hermes_storage::{
+    CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage, StateStore,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -349,8 +351,42 @@ struct PairingStatusResponse {
 }
 
 #[derive(Serialize)]
-struct MessagesResponse {
-    messages: Vec<Message>,
+pub(crate) struct GatewayMessage<'a> {
+    #[serde(flatten)]
+    message: &'a Message,
+    #[serde(rename = "message_uid", skip_serializing_if = "Option::is_none")]
+    message_uid: Option<&'a str>,
+}
+
+impl<'a> From<&'a Message> for GatewayMessage<'a> {
+    fn from(message: &'a Message) -> Self {
+        Self {
+            message,
+            message_uid: message.uid.as_deref().filter(|uid| !uid.is_empty()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct GatewayMessagePage<'a> {
+    messages: Vec<GatewayMessage<'a>>,
+    has_more: bool,
+    next_after_seq: Option<i64>,
+}
+
+impl<'a> From<&'a MessagePage> for GatewayMessagePage<'a> {
+    fn from(page: &'a MessagePage) -> Self {
+        Self {
+            messages: page.messages.iter().map(GatewayMessage::from).collect(),
+            has_more: page.has_more,
+            next_after_seq: page.next_after_seq,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct MessagesResponse<'a> {
+    messages: Vec<GatewayMessage<'a>>,
 }
 
 #[derive(Serialize)]
@@ -453,6 +489,8 @@ struct DeliverDetachedResultRequest {
     result_key: String,
     display_kind: String,
     content: String,
+    #[serde(default)]
+    process_ids: Vec<String>,
 }
 
 impl std::fmt::Debug for DeliverDetachedResultRequest {
@@ -462,6 +500,7 @@ impl std::fmt::Debug for DeliverDetachedResultRequest {
             .field("result_key", &self.result_key)
             .field("display_kind", &self.display_kind)
             .field("content_len", &self.content.len())
+            .field("process_ids_len", &self.process_ids.len())
             .finish()
     }
 }
@@ -1368,6 +1407,7 @@ async fn deliver_detached_result(
         session_id,
         display_kind,
         content,
+        process_ids: request.process_ids,
         recorded_at: None,
     };
     match state.detached_dispatcher().deliver(delivery).await {
@@ -1382,6 +1422,14 @@ async fn deliver_detached_result(
                 "message_id": message_id,
                 "payload_sha256": payload_sha256,
                 "truncated": truncated
+            })),
+        )
+            .into_response(),
+        Ok(DetachedDeliveryOutcome::WithdrawnAlreadyRead { payload_sha256 }) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "withdrawn",
+                "payload_sha256": payload_sha256
             })),
         )
             .into_response(),
@@ -2118,7 +2166,10 @@ async fn session_messages(
             for message in &mut messages {
                 redact_message(message, gateway_secrets, profile_secrets);
             }
-            Json(MessagesResponse { messages }).into_response()
+            Json(MessagesResponse {
+                messages: messages.iter().map(GatewayMessage::from).collect(),
+            })
+            .into_response()
         }
         Ok(None) => crate::server::error_response(StatusCode::NOT_FOUND, "Session not found"),
         Err(error) => store_failure(&error, gateway_secrets, profile_secrets),
@@ -4030,6 +4081,7 @@ mod tests {
             result_key: "dashboard-debug-key".to_owned(),
             display_kind: "hidden".to_owned(),
             content: format!("prefix {secret} suffix"),
+            process_ids: Vec::new(),
         };
 
         let rendered = format!("{request:?}");

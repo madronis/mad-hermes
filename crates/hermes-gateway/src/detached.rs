@@ -93,6 +93,9 @@ pub struct DetachedDeliveryRequest {
     pub display_kind: DetachedDisplayKind,
     /// Raw result content (bounded and redacted before persistence).
     pub content: String,
+    /// Processes whose terminal output this process-only completion reports.
+    /// Empty for subagent and mixed batches, which cannot be checked off here.
+    pub process_ids: Vec<String>,
     /// Optional deterministic timestamp in Unix seconds.
     pub recorded_at: Option<i64>,
 }
@@ -105,6 +108,7 @@ impl std::fmt::Debug for DetachedDeliveryRequest {
             .field("session_id", &self.session_id)
             .field("display_kind", &self.display_kind)
             .field("content_len", &self.content.len())
+            .field("process_ids_len", &self.process_ids.len())
             .field("recorded_at", &self.recorded_at)
             .finish()
     }
@@ -122,6 +126,11 @@ pub enum DetachedDeliveryOutcome {
         /// Whether content was truncated at the byte cap.
         truncated: bool,
     },
+    /// Every process in the result was already consumed, so no recap row exists.
+    WithdrawnAlreadyRead {
+        /// Canonical digest of the persisted payload.
+        payload_sha256: String,
+    },
     /// The same key, session, and payload were already recorded.
     Duplicate {
         /// Canonical digest of the persisted payload.
@@ -136,12 +145,15 @@ pub enum DetachedDeliveryOutcome {
     DeferredActiveTurn,
 }
 
+type CompletionConsumedFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// Validated, bounded detached-result dispatcher.
 pub struct DetachedResultDispatcher {
     store: Arc<StateStore>,
     storage_permits: Arc<Semaphore>,
     controls: Arc<TurnControls>,
     secrets: Arc<SecretScope>,
+    completion_consumed: CompletionConsumedFn,
 }
 
 impl std::fmt::Debug for DetachedResultDispatcher {
@@ -165,20 +177,31 @@ impl DetachedResultDispatcher {
             storage_permits,
             controls,
             secrets,
+            completion_consumed: Arc::new(|_, _| false),
         }
     }
 
-    /// Deliver one detached result.
+    /// Attach the process registry's session-scoped completion-read probe.
+    #[must_use]
+    pub fn with_completion_consumption<F>(mut self, is_consumed: F) -> Self
+    where
+        F: Fn(&str, &str) -> bool + Send + Sync + 'static,
+    {
+        self.completion_consumed = Arc::new(is_consumed);
+        self
+    }
+
+    /// Deliver one detached result, or withdraw it after every result was read.
     ///
-    /// Validation and the active-turn reservation happen before any SQLite
-    /// access. The reservation is held across the blocking storage call so a
-    /// concurrent turn cannot start between the lease check and the commit.
+    /// Withdrawal precedes the active-turn reservation so a deferred retry whose
+    /// output was consumed meanwhile never claims a recap turn or inserts a row.
     pub async fn deliver(
         &self,
         request: DetachedDeliveryRequest,
     ) -> HermesResult<DetachedDeliveryOutcome> {
         validate_result_key(&request.result_key)?;
         validate_session_id(request.session_id.as_str())?;
+        validate_process_ids(&request.process_ids)?;
         if request.content.len() > MAX_RAW_DETACHED_INPUT_BYTES {
             return Err(HermesError::Validation(format!(
                 "detached content must not exceed {MAX_RAW_DETACHED_INPUT_BYTES} bytes"
@@ -190,19 +213,30 @@ impl DetachedResultDispatcher {
             ));
         }
 
-        let Some(turn_guard) = self
-            .controls
-            .try_begin_detached(request.session_id.clone())?
-        else {
-            return Ok(DetachedDeliveryOutcome::DeferredActiveTurn);
-        };
-
         let (persisted_content, truncated) = sanitize_content(&request.content, &self.secrets);
-        let payload_sha256 = detached_payload_sha256(
+        let payload_sha256 = detached_delivery_sha256(
             request.display_kind,
             request.session_id.as_str(),
             &persisted_content,
+            &request.process_ids,
         );
+        let withdrawn = hermes_core::background_results::should_withdraw_read_completion(
+            Some(request.display_kind.as_str()),
+            &request.process_ids,
+            |process_id| (self.completion_consumed)(request.session_id.as_str(), process_id),
+        );
+        let turn_guard = if withdrawn {
+            None
+        } else {
+            let Some(guard) = self
+                .controls
+                .try_begin_detached(request.session_id.clone())?
+            else {
+                return Ok(DetachedDeliveryOutcome::DeferredActiveTurn);
+            };
+            Some(guard)
+        };
+
         let recorded_at = request
             .recorded_at
             .unwrap_or_else(|| OffsetDateTime::now_utc().unix_timestamp());
@@ -227,13 +261,22 @@ impl DetachedResultDispatcher {
         let digest_for_store = payload_sha256.clone();
         let stored = run_blocking_storage(&self.storage_permits, move || {
             let _turn_guard = turn_guard;
-            store.deliver_detached_result_once(
-                &result_key,
-                &session_id,
-                &digest_for_store,
-                recorded_at,
-                &message,
-            )
+            if withdrawn {
+                store.withdraw_detached_result_once(
+                    &result_key,
+                    &session_id,
+                    &digest_for_store,
+                    recorded_at,
+                )
+            } else {
+                store.deliver_detached_result_once(
+                    &result_key,
+                    &session_id,
+                    &digest_for_store,
+                    recorded_at,
+                    &message,
+                )
+            }
         })
         .await?;
 
@@ -243,6 +286,9 @@ impl DetachedResultDispatcher {
                 payload_sha256,
                 truncated,
             },
+            DetachedStoreOutcome::Withdrawn => {
+                DetachedDeliveryOutcome::WithdrawnAlreadyRead { payload_sha256 }
+            }
             DetachedStoreOutcome::Duplicate => {
                 DetachedDeliveryOutcome::Duplicate { payload_sha256 }
             }
@@ -334,6 +380,53 @@ pub fn detached_payload_sha256(
     Redactor::sha256_hex(canonical.as_bytes())
 }
 
+fn detached_delivery_sha256(
+    display_kind: DetachedDisplayKind,
+    session_id: &str,
+    content: &str,
+    process_ids: &[String],
+) -> String {
+    let payload = detached_payload_sha256(display_kind, session_id, content);
+    if process_ids.is_empty() {
+        return payload;
+    }
+    let mut canonical = format!("process_ids:{}\n", process_ids.len());
+    for process_id in process_ids {
+        let _ = std::fmt::Write::write_fmt(
+            &mut canonical,
+            format_args!("{}:{}\n", process_id.len(), process_id),
+        );
+    }
+    canonical.push_str(&payload);
+    Redactor::sha256_hex(canonical.as_bytes())
+}
+
+fn validate_process_ids(process_ids: &[String]) -> HermesResult<()> {
+    const MAX_PROCESSES_PER_COMPLETION: usize = 64;
+    if process_ids.len() > MAX_PROCESSES_PER_COMPLETION {
+        return Err(HermesError::Validation(format!(
+            "detached process_ids must not exceed {MAX_PROCESSES_PER_COMPLETION} entries"
+        )));
+    }
+    let mut unique = std::collections::BTreeSet::new();
+    for process_id in process_ids {
+        if process_id.is_empty()
+            || process_id.len() > MAX_DETACHED_RESULT_KEY_BYTES
+            || process_id.chars().any(char::is_control)
+        {
+            return Err(HermesError::Validation(
+                "detached process_ids entries must be non-empty, at most 256 bytes, and contain no control characters".to_owned(),
+            ));
+        }
+        if !unique.insert(process_id) {
+            return Err(HermesError::Validation(
+                "detached process_ids entries must be unique".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_valid_detached_segment(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_DETACHED_SEGMENT_BYTES
@@ -420,11 +513,92 @@ mod tests {
             session_id: SessionId("debug-session".to_owned()),
             display_kind: DetachedDisplayKind::ProcessComplete,
             content: format!("prefix {marker} suffix"),
+            process_ids: Vec::new(),
             recorded_at: Some(1),
         };
 
         let rendered = format!("{request:?}");
         assert!(rendered.contains("content_len"));
         assert!(!rendered.contains(&marker));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod withdrawal_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use hermes_core::{SessionMetadata, TokenUsage};
+
+    use super::*;
+
+    fn session(session_id: &SessionId) -> SessionMetadata {
+        SessionMetadata {
+            id: session_id.clone(),
+            title: "withdrawal fixture".to_owned(),
+            platform: "test".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_completion_withdraws_only_after_every_process_was_read() {
+        let session_id = SessionId("withdrawal-session".to_owned());
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        store.create_session(&session(&session_id)).unwrap();
+        let controls = Arc::new(TurnControls::default());
+        let consumed = Arc::new(Mutex::new(BTreeSet::new()));
+        let observed = Arc::clone(&consumed);
+        let dispatcher = DetachedResultDispatcher::new(
+            Arc::clone(&store),
+            Arc::new(Semaphore::new(2)),
+            Arc::clone(&controls),
+            Arc::new(SecretScope::in_memory()),
+        )
+        .with_completion_consumption(move |_, process_id| {
+            observed.lock().unwrap().contains(process_id)
+        });
+        let request = DetachedDeliveryRequest {
+            result_key: "process-batch".to_owned(),
+            session_id: session_id.clone(),
+            display_kind: DetachedDisplayKind::ProcessComplete,
+            content: "both processes finished".to_owned(),
+            process_ids: vec!["process-a".to_owned(), "process-b".to_owned()],
+            recorded_at: Some(1),
+        };
+        let (_cancel, active) = controls.begin(session_id.clone()).unwrap();
+
+        assert!(matches!(
+            dispatcher.deliver(request.clone()).await.unwrap(),
+            DetachedDeliveryOutcome::DeferredActiveTurn
+        ));
+        consumed.lock().unwrap().insert("process-a".to_owned());
+        assert!(matches!(
+            dispatcher.deliver(request.clone()).await.unwrap(),
+            DetachedDeliveryOutcome::DeferredActiveTurn
+        ));
+        assert!(!store.has_detached_result("process-batch").unwrap());
+
+        consumed.lock().unwrap().insert("process-b".to_owned());
+        assert!(matches!(
+            dispatcher.deliver(request.clone()).await.unwrap(),
+            DetachedDeliveryOutcome::WithdrawnAlreadyRead { .. }
+        ));
+        assert!(store.has_detached_result("process-batch").unwrap());
+        assert_eq!(store.load_messages(&session_id).unwrap().len(), 0);
+        assert!(matches!(
+            dispatcher.deliver(request).await.unwrap(),
+            DetachedDeliveryOutcome::Duplicate { .. }
+        ));
+        assert_eq!(store.load_messages(&session_id).unwrap().len(), 0);
+        drop(active);
     }
 }

@@ -4005,6 +4005,7 @@ impl TelegramPoller {
                 let approval_context = TurnApprovalContext {
                     principal: telegram_approval_principal(chat),
                     turn_id: SessionId::generate().0,
+                    display_kind: None,
                 };
                 let outcome = run_controlled_turn_prebooked_with_broker_and_context(
                     Arc::clone(&self.agent),

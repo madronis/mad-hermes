@@ -734,6 +734,28 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
   }
 }
 
+export function normalizeMessageStart(raw: unknown): AgentEvent | null {
+  const params = asRecord(raw);
+  if (!params || asString(params.type) !== "message.start") {
+    return null;
+  }
+  const payload = asRecord(params.payload);
+  const turnId = asString(payload?.turn_id);
+  if (!payload || !turnId) {
+    return null;
+  }
+  const displayKind = asString(payload.display_kind);
+  const displayText = asString(payload.display_text);
+  return {
+    type: "message_start",
+    session_id: asString(params.session_id ?? params.sessionId),
+    turn_id: turnId,
+    text: asString(payload.text),
+    ...(displayKind ? { display_kind: displayKind } : {}),
+    ...(displayText ? { display_text: displayText } : {}),
+  };
+}
+
 export interface ParsedSseFrame {
   done: boolean;
   role?: string;
@@ -2250,7 +2272,7 @@ export class HermesGatewayClient {
       if (parsed.method === "event") {
         const params = asRecord(parsed.params);
         const sessionId = asString(params?.session_id ?? params?.sessionId);
-        const event = normalizeAgentEvent(params?.event);
+        const event = normalizeAgentEvent(params?.event) ?? normalizeMessageStart(params);
         if (event) {
           const notification: GatewayEventNotification = { sessionId, event };
           for (const listener of this.#eventListeners) {

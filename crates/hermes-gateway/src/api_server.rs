@@ -1863,6 +1863,7 @@ mod tests {
         TurnApprovalContext {
             principal: "test-principal".to_owned(),
             turn_id: String::new(),
+            display_kind: None,
         }
     }
 
@@ -3152,6 +3153,7 @@ mod tests {
             TurnApprovalContext {
                 principal: "test-principal".to_owned(),
                 turn_id: String::new(),
+                display_kind: None,
             },
             cancel,
             first_generation,
@@ -3196,6 +3198,7 @@ mod tests {
             TurnApprovalContext {
                 principal: "test-principal".to_owned(),
                 turn_id: String::new(),
+                display_kind: None,
             },
             steer_cancel,
             head_generation,
@@ -3235,6 +3238,7 @@ mod tests {
             TurnApprovalContext {
                 principal: "test-principal".to_owned(),
                 turn_id: String::new(),
+                display_kind: None,
             },
             interrupt_cancel,
             Some(BusyOutcome {
@@ -3436,6 +3440,7 @@ mod tests {
             TurnApprovalContext {
                 principal: "test-principal".to_owned(),
                 turn_id: String::new(),
+                display_kind: None,
             },
             cancel,
         ));

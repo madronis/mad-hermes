@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod background_results;
 pub mod config;
 pub mod context;
 pub mod display_kinds;
@@ -24,6 +25,11 @@ pub mod voice_transcripts;
 pub mod xai_retirement;
 pub mod yaml;
 
+pub use background_results::{
+    HIDDEN_DISPLAY_KIND, MACHINERY_NO_REPLY_ROW, PRODUCER_NOTICE_RECAP_GUIDANCE,
+    is_machinery_no_reply, is_producer_notice_display_kind, producer_notice_input_with_guidance,
+    should_withdraw_read_completion,
+};
 pub use config::{
     A2AConfig, AgentSection, ApprovalConfig, ApprovalMode, AuxiliaryRouteConfig, CompressionConfig,
     ConfigKeyClassification, CronConfig, DisplayConfig, GatewayConfig, GroupSessionsConfig,

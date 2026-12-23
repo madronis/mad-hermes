@@ -50,6 +50,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::dashboard_api::{GatewayMessage, GatewayMessagePage};
 use crate::detached::{
     DETACHED_PRUNE_INTERVAL, DETACHED_RESULT_RETENTION_SECS, DetachedDeliveryOutcome,
     DetachedDeliveryRequest, DetachedDisplayKind, DetachedResultDispatcher,
@@ -1873,6 +1874,7 @@ pub(crate) enum SessionTurnEvent {
 struct ActiveSessionTurn {
     turn_id: String,
     mode: WsTurnMode,
+    start_payload: Value,
     events: broadcast::Sender<SessionTurnEvent>,
 }
 
@@ -1880,6 +1882,7 @@ struct ActiveSessionTurn {
 pub(crate) struct SessionTurnSubscription {
     pub(crate) turn_id: String,
     pub(crate) mode: WsTurnMode,
+    pub(crate) start_payload: Value,
     pub(crate) events: broadcast::Receiver<SessionTurnEvent>,
     pub(crate) completed: Option<SessionTurnCompleted>,
 }
@@ -1903,6 +1906,7 @@ impl SessionTurnHub {
         session_id: &str,
         turn_id: &str,
         mode: WsTurnMode,
+        start_payload: Value,
     ) -> broadcast::Sender<SessionTurnEvent> {
         let (events, _receiver) = broadcast::channel(TURN_EVENT_CHANNEL_CAPACITY);
         let mut inner = match self.inner.lock() {
@@ -1914,6 +1918,7 @@ impl SessionTurnHub {
             ActiveSessionTurn {
                 turn_id: turn_id.to_owned(),
                 mode,
+                start_payload,
                 events: events.clone(),
             },
         );
@@ -1982,6 +1987,7 @@ impl SessionTurnHub {
             return Ok(Some(SessionTurnSubscription {
                 turn_id: active.turn_id.clone(),
                 mode: active.mode,
+                start_payload: active.start_payload.clone(),
                 events: active.events.subscribe(),
                 completed: None,
             }));
@@ -1994,6 +2000,7 @@ impl SessionTurnHub {
         Ok(Some(SessionTurnSubscription {
             turn_id: completed.turn_id.clone(),
             mode: WsTurnMode::Native,
+            start_payload: json!({}),
             events: receiver,
             completed: Some(completed),
         }))
@@ -2613,12 +2620,16 @@ impl RuntimeState {
     /// Build a dispatcher sharing this runtime's storage, semaphores, leases,
     /// and redaction scope.
     pub fn detached_dispatcher(&self) -> DetachedResultDispatcher {
+        let agent = Arc::clone(&self.agent);
         DetachedResultDispatcher::new(
             Arc::clone(&self.store),
             Arc::clone(&self.storage_permits),
             Arc::clone(&self.controls),
             Arc::clone(&self.redaction_secrets),
         )
+        .with_completion_consumption(move |session_id, process_id| {
+            agent.is_completion_consumed(&SessionId(session_id.to_owned()), process_id)
+        })
     }
 }
 
@@ -2663,6 +2674,17 @@ pub(crate) trait GatewayAgent: Send + Sync {
         events: Option<EventSender>,
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<TurnOutput>;
+
+    async fn execute_turn_with_context(
+        &self,
+        session_id: &SessionId,
+        prompt: &str,
+        events: Option<EventSender>,
+        cancel: watch::Receiver<bool>,
+        _execution_context: hermes_agent::TurnExecutionContext,
+    ) -> HermesResult<TurnOutput> {
+        self.execute_turn(session_id, prompt, events, cancel).await
+    }
 
     fn fork_session(
         &self,
@@ -2901,6 +2923,11 @@ pub(crate) trait GatewayAgent: Send + Sync {
         Ok(0)
     }
 
+    /// Return whether a session-scoped process completion has been consumed.
+    fn is_completion_consumed(&self, _session_id: &SessionId, _process_id: &str) -> bool {
+        false
+    }
+
     /// Cancel one child after verifying its direct-parent lineage.
     fn cancel_delegated_child(
         &self,
@@ -3037,6 +3064,24 @@ impl GatewayAgent for AIAgent {
         events: Option<EventSender>,
         cancel: watch::Receiver<bool>,
     ) -> HermesResult<TurnOutput> {
+        self.execute_turn_with_context(
+            session_id,
+            prompt,
+            events,
+            cancel,
+            hermes_agent::TurnExecutionContext::default(),
+        )
+        .await
+    }
+
+    async fn execute_turn_with_context(
+        &self,
+        session_id: &SessionId,
+        prompt: &str,
+        events: Option<EventSender>,
+        cancel: watch::Receiver<bool>,
+        execution_context: hermes_agent::TurnExecutionContext,
+    ) -> HermesResult<TurnOutput> {
         let output = if let Some(events) = events {
             let mut receiver = self.subscribe_session(session_id.clone());
             let (done_tx, mut done_rx) = watch::channel(false);
@@ -3083,14 +3128,17 @@ impl GatewayAgent for AIAgent {
                     }
                 }
             });
-            let result = self.run_turn(session_id, prompt, cancel).await;
+            let result = self
+                .run_turn_with_execution_context(session_id, prompt, cancel, execution_context)
+                .await;
             let _ = done_tx.send(true);
             if let Err(error) = forwarder.await {
                 tracing::warn!(%error, "gateway event forwarder task failed");
             }
             result
         } else {
-            self.run_turn(session_id, prompt, cancel).await
+            self.run_turn_with_execution_context(session_id, prompt, cancel, execution_context)
+                .await
         };
         // The audience pin is per turn: never let it leak into a later turn
         // that did not re-pin one, including on failure.
@@ -3135,6 +3183,10 @@ impl GatewayAgent for AIAgent {
 
     fn steer(&self, session_id: &SessionId, text: &str) -> HermesResult<()> {
         self.try_steer_session(session_id, text)
+    }
+
+    fn is_completion_consumed(&self, session_id: &SessionId, process_id: &str) -> bool {
+        AIAgent::is_completion_consumed(self, session_id, process_id)
     }
 
     fn streams_events(&self) -> bool {
@@ -4459,6 +4511,20 @@ pub(crate) struct TurnApprovalContext {
     /// Explicit turn capability for control requests; empty means "resolve the
     /// caller's current bound turn" (WebSocket and Telegram control surfaces).
     pub(crate) turn_id: String,
+    /// Presentation carried into the agent for a producer notice turn.
+    pub(crate) display_kind: Option<String>,
+}
+
+impl TurnApprovalContext {
+    fn execution_context(&self) -> hermes_agent::TurnExecutionContext {
+        let producer_notice =
+            hermes_core::is_producer_notice_display_kind(self.display_kind.as_deref());
+        hermes_agent::TurnExecutionContext {
+            wire_turn_id: (producer_notice && !self.turn_id.is_empty())
+                .then(|| self.turn_id.clone()),
+            display_kind: self.display_kind.clone(),
+        }
+    }
 }
 
 struct ApprovalTurnBindingGuard {
@@ -4884,12 +4950,22 @@ async fn run_controlled_turn_traced(
     }
 
     let turn_session_id = session_id.clone();
+    let execution_context = approval_context.as_ref().map_or_else(
+        hermes_agent::TurnExecutionContext::default,
+        TurnApprovalContext::execution_context,
+    );
     // A cancelled or abandoned turn is released quietly: the transport's
     // completion event already reports the interruption, and a synthetic
     // warning would surface in the chat as a spurious failure notice.
     let output = hermes_agent::scope_deferred_compression(
         deferred_compression,
-        agent.execute_turn(&turn_session_id, &prompt, events.clone(), cancel.clone()),
+        agent.execute_turn_with_context(
+            &turn_session_id,
+            &prompt,
+            events.clone(),
+            cancel.clone(),
+            execution_context,
+        ),
     )
     .await;
     // The turn has returned, so the hygiene registration published for its
@@ -5683,6 +5759,7 @@ pub(crate) fn http_turn_approval_context(
         } else {
             requested_turn_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string())
         },
+        display_kind: None,
     }
 }
 
@@ -6930,8 +7007,14 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
                                 limit,
                                 SESSION_HISTORY_MAX_BYTES,
                             ) {
-                                Ok(page) if paginated => to_value(&page),
-                                Ok(page) => to_value(&page.messages),
+                                Ok(page) if paginated => to_value(&GatewayMessagePage::from(&page)),
+                                Ok(page) => to_value(
+                                    &page
+                                        .messages
+                                        .iter()
+                                        .map(GatewayMessage::from)
+                                        .collect::<Vec<_>>(),
+                                ),
                                 Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
                             }
                         }
@@ -7147,14 +7230,14 @@ fn optional_ws_input_id(params: &Value, method: &str) -> Result<Option<String>, 
     }
 }
 
-fn parse_prompt_submit_params(
-    params: &Value,
-) -> Result<(SessionId, String, Option<String>), (i64, String)> {
+type ParsedPromptSubmitParams = (SessionId, String, Option<String>, Option<String>);
+
+fn parse_prompt_submit_params(params: &Value) -> Result<ParsedPromptSubmitParams, (i64, String)> {
     validate_upstream_params(
         params,
         "prompt.submit",
         PROMPT_SUBMIT_PARAM_KEYS,
-        &["session_id", "text", "input_id"],
+        &["session_id", "text", "input_id", "display_kind"],
     )?;
     let session_id = required_ws_session(params)?;
     let text = match params.get("text").and_then(Value::as_str) {
@@ -7167,7 +7250,21 @@ fn parse_prompt_submit_params(
         }
     };
     let input_id = optional_ws_input_id(params, "prompt.submit")?;
-    Ok((session_id, text, input_id))
+    let display_kind = match params.get("display_kind") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(kind))
+            if hermes_core::is_producer_notice_display_kind(Some(kind.as_str())) =>
+        {
+            Some(kind.clone())
+        }
+        _ => {
+            return Err((
+                -32602,
+                "prompt.submit display_kind must identify a producer notice".to_owned(),
+            ));
+        }
+    };
+    Ok((session_id, text, input_id, display_kind))
 }
 
 fn cancelled_input_receipt(
@@ -7696,6 +7793,7 @@ async fn handle_ws_request(
                         WsTurnMode::Native,
                         connection.conn_id,
                         None,
+                        None,
                     )
                     .await;
                 }
@@ -7707,7 +7805,7 @@ async fn handle_ws_request(
             Err(error) => Err(error),
         },
         "prompt.submit" => match parse_prompt_submit_params(&params) {
-            Ok((session_id, text, input_id)) => {
+            Ok((session_id, text, input_id, display_kind)) => {
                 return spawn_ws_turn(
                     state,
                     outgoing,
@@ -7720,6 +7818,7 @@ async fn handle_ws_request(
                     WsTurnMode::PromptSubmit,
                     connection.conn_id,
                     input_id,
+                    display_kind,
                 )
                 .await;
             }
@@ -7804,6 +7903,10 @@ async fn handle_ws_request(
                     "payload_sha256": payload_sha256,
                     "truncated": truncated
                 })),
+                Ok(DetachedDeliveryOutcome::WithdrawnAlreadyRead { payload_sha256 }) => Ok(json!({
+                    "status": "withdrawn",
+                    "payload_sha256": payload_sha256
+                })),
                 Ok(DetachedDeliveryOutcome::Duplicate { payload_sha256 }) => Ok(json!({
                     "status": "duplicate",
                     "payload_sha256": payload_sha256
@@ -7836,12 +7939,13 @@ async fn handle_ws_request(
 fn parse_detached_delivery_params(
     params: &Value,
 ) -> Result<DetachedDeliveryRequest, (i64, String)> {
-    const ALLOWED_KEYS: [&str; 5] = [
+    const ALLOWED_KEYS: [&str; 6] = [
         "result_key",
         "session_id",
         "sessionId",
         "display_kind",
         "content",
+        "process_ids",
     ];
     let Some(object) = params.as_object() else {
         return Err((
@@ -7889,8 +7993,35 @@ fn parse_detached_delivery_params(
         display_kind: DetachedDisplayKind::parse(display_kind)
             .map_err(|_| (-32602, "detached display_kind is invalid".to_owned()))?,
         content: content.to_owned(),
+        process_ids: parse_detached_process_ids(params)?,
         recorded_at: None,
     })
+}
+
+fn parse_detached_process_ids(params: &Value) -> Result<Vec<String>, (i64, String)> {
+    let Some(value) = params.get("process_ids") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(process_ids) = value.as_array() else {
+        return Err((
+            -32602,
+            "detached.deliver process_ids must be an array of strings".to_owned(),
+        ));
+    };
+    process_ids
+        .iter()
+        .map(|process_id| {
+            process_id.as_str().map(str::to_owned).ok_or_else(|| {
+                (
+                    -32602,
+                    "detached.deliver process_ids must be an array of strings".to_owned(),
+                )
+            })
+        })
+        .collect()
 }
 
 fn settle_ws_bound_approval(
@@ -8075,6 +8206,7 @@ async fn spawn_ws_turn(
     mode: WsTurnMode,
     principal_id: u64,
     input_id: Option<String>,
+    display_kind: Option<String>,
 ) -> Option<Value> {
     let immediate_control = mode == WsTurnMode::Native
         && matches!(
@@ -8192,6 +8324,25 @@ async fn spawn_ws_turn(
         } else {
             Uuid::new_v4().simple().to_string()
         },
+        display_kind,
+    };
+    let profile_secrets = state.agent.profile_secrets();
+    let start_payload = if let Some(display_kind) = approval_context.display_kind.as_ref() {
+        let start_text = redact_with_secret_scopes(
+            prompt.clone(),
+            state.secrets(),
+            profile_secrets.as_deref(),
+            |text, secrets| Redactor::redact_text(&text, secrets),
+        );
+        json!({
+            "turn_id": approval_context.turn_id.as_str(),
+            "text": start_text,
+            "display_kind": display_kind,
+        })
+    } else {
+        // Ordinary human turns keep the upstream empty start payload; only a
+        // producer notice identifies its persisted row before it lands.
+        json!({})
     };
     if !immediate_control {
         if mode == WsTurnMode::PromptSubmit {
@@ -8209,9 +8360,12 @@ async fn spawn_ws_turn(
                 return None;
             }
         }
-        state
-            .session_turns
-            .begin(session_id.as_str(), &approval_context.turn_id, mode);
+        state.session_turns.begin(
+            session_id.as_str(),
+            &approval_context.turn_id,
+            mode,
+            start_payload.clone(),
+        );
         if let Ok(Some(subscription)) = state.session_turns.subscribe(session_id.as_str()) {
             spawn_session_turn_subscriber(
                 state,
@@ -8232,6 +8386,7 @@ async fn spawn_ws_turn(
             prompt,
             response_id,
             mode,
+            start_payload.clone(),
             approval_context,
             prebooked,
             permits,
@@ -8297,7 +8452,7 @@ async fn spawn_ws_turn(
                 &outgoing,
                 &session_id,
                 "message.start",
-                json!({}),
+                start_payload,
                 &mut shutdown,
                 state.stream_send_timeout,
             )
@@ -8543,6 +8698,7 @@ struct SessionTurnSubscriber {
     outgoing: SharedSender,
     shutdown: Option<watch::Receiver<bool>>,
     send_timeout: Duration,
+    start_payload: Value,
     upstream: SessionTurnUpstreamFormatter,
     native: NativeAgentEventRedactor,
     reply_stream: crate::stream::ReplySegmentTracker,
@@ -8556,7 +8712,7 @@ impl SessionTurnSubscriber {
             &self.outgoing,
             &self.session_id,
             "message.start",
-            json!({}),
+            self.start_payload.clone(),
             &mut self.shutdown,
             self.send_timeout,
         )
@@ -8697,6 +8853,7 @@ fn spawn_session_turn_subscriber(
         let SessionTurnSubscription {
             turn_id,
             mode,
+            start_payload,
             mut events,
             completed,
         } = subscription;
@@ -8724,6 +8881,7 @@ fn spawn_session_turn_subscriber(
             outgoing,
             shutdown,
             send_timeout,
+            start_payload,
             upstream,
             native,
             reply_stream: crate::stream::ReplySegmentTracker::default(),
@@ -8766,6 +8924,7 @@ fn spawn_detached_session_turn(
     prompt: String,
     response_id: Value,
     mode: WsTurnMode,
+    start_payload: Value,
     approval_context: TurnApprovalContext,
     prebooked: Option<(watch::Receiver<bool>, ActiveTurn)>,
     permits: (
@@ -8812,7 +8971,7 @@ fn spawn_detached_session_turn(
                 &turn_id,
                 SessionTurnEvent::Upstream {
                     event: "message.start",
-                    payload: json!({}),
+                    payload: start_payload,
                 },
             );
         }
@@ -14328,16 +14487,61 @@ mod approval_tests {
     }
 
     #[test]
+    fn producer_context_adopts_the_claimed_wire_id_and_human_context_does_not() {
+        let human = TurnApprovalContext {
+            principal: "ws:human".to_owned(),
+            turn_id: "human-wire-turn".to_owned(),
+            display_kind: None,
+        };
+        assert_eq!(human.execution_context().wire_turn_id, None);
+
+        for display_kind in ["process_complete", "async_delegation_complete"] {
+            let producer = TurnApprovalContext {
+                principal: "ws:background".to_owned(),
+                turn_id: "background-wire-turn".to_owned(),
+                display_kind: Some(display_kind.to_owned()),
+            };
+            let execution = producer.execution_context();
+            assert_eq!(
+                execution.wire_turn_id.as_deref(),
+                Some("background-wire-turn")
+            );
+            assert_eq!(execution.display_kind.as_deref(), Some(display_kind));
+        }
+    }
+
+    #[test]
+    fn start_replay_retains_the_exact_background_turn_identity() {
+        let hub = SessionTurnHub::default();
+        let start = json!({
+            "turn_id": "background-wire-turn",
+            "text": "same summary",
+            "display_kind": "async_delegation_complete"
+        });
+        hub.begin(
+            "background-session",
+            "background-wire-turn",
+            WsTurnMode::PromptSubmit,
+            start.clone(),
+        );
+        let replay = hub.subscribe("background-session").unwrap().unwrap();
+        assert_eq!(replay.turn_id, "background-wire-turn");
+        assert_eq!(replay.start_payload, start);
+    }
+
+    #[test]
     fn late_turn_binding_guard_never_clears_the_next_turn() {
         let broker = Arc::new(GatewayApprovalBroker::new());
         let session = SessionId("binding-owner".to_owned());
         let old_context = TurnApprovalContext {
             principal: "telegram:7".to_owned(),
             turn_id: "old-turn".to_owned(),
+            display_kind: None,
         };
         let new_context = TurnApprovalContext {
             principal: "telegram:7".to_owned(),
             turn_id: "new-turn".to_owned(),
+            display_kind: None,
         };
         let old_guard = bind_turn_approvals(Some(&broker), &session, Some(&old_context)).unwrap();
         let new_guard = bind_turn_approvals(Some(&broker), &session, Some(&new_context)).unwrap();
@@ -19020,10 +19224,12 @@ mod security_hardening_tests {
         )
         .unwrap();
         let session = SessionId("bounded-live-turn".to_owned());
-        let _events =
-            runtime
-                .session_turns
-                .begin(session.as_str(), "bounded-turn", WsTurnMode::Native);
+        let _events = runtime.session_turns.begin(
+            session.as_str(),
+            "bounded-turn",
+            WsTurnMode::Native,
+            json!({}),
+        );
         let mut held = Vec::new();
         for _ in 0..MAX_LIVE_TURN_SUBSCRIBERS_PER_SESSION {
             held.push(
@@ -19910,6 +20116,7 @@ mod security_hardening_tests {
             session_id: SessionId("race-session".to_owned()),
             display_kind: DetachedDisplayKind::ProcessComplete,
             content: "race body".to_owned(),
+            process_ids: Vec::new(),
             recorded_at: Some(4_000),
         };
         let (first, second) = tokio::join!(
@@ -20839,6 +21046,7 @@ mod security_hardening_tests {
             Some(TurnApprovalContext {
                 principal: "http:attacker".to_owned(),
                 turn_id: "guessed-turn".to_owned(),
+                display_kind: None,
             }),
         )
         .await
@@ -20858,6 +21066,7 @@ mod security_hardening_tests {
             Some(TurnApprovalContext {
                 principal: "http:owner".to_owned(),
                 turn_id: "owner-turn".to_owned(),
+                display_kind: None,
             }),
         )
         .await
@@ -20966,9 +21175,12 @@ mod security_hardening_tests {
             .unwrap();
         let _pending = broker.register_scoped("delete-me", session.as_str(), true, true, "");
         broker.bind_turn(session.as_str(), "http:owner", "delete-turn");
-        runtime
-            .session_turns
-            .begin(session.as_str(), "delete-turn", WsTurnMode::Native);
+        runtime.session_turns.begin(
+            session.as_str(),
+            "delete-turn",
+            WsTurnMode::Native,
+            json!({}),
+        );
         assert!(
             runtime
                 .session_turns
@@ -21613,6 +21825,7 @@ mod hs16_35_tests {
                 WsTurnMode::Native,
                 0,
                 None,
+                None,
             )
             .await;
             assert!(
@@ -21642,6 +21855,7 @@ mod hs16_35_tests {
             WsTurnMode::Native,
             0,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -21668,6 +21882,7 @@ mod hs16_35_tests {
             json!(4),
             WsTurnMode::Native,
             0,
+            None,
             None,
         )
         .await;

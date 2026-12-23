@@ -146,6 +146,21 @@ function copyMessage(message: Message): Message | null {
   if (message.name !== undefined) {
     copy.name = typeof message.name === "string" ? truncateField(message.name) : message.name;
   }
+  if (message.display_kind !== undefined) {
+    copy.display_kind =
+      typeof message.display_kind === "string"
+        ? truncateField(message.display_kind)
+        : message.display_kind;
+  }
+  if (message.message_uid !== undefined) {
+    copy.message_uid =
+      typeof message.message_uid === "string"
+        ? truncateField(message.message_uid)
+        : message.message_uid;
+  }
+  if (message.live_background === true) {
+    copy.live_background = true;
+  }
   const bytes = serializedBytes(copy);
   if (!Number.isFinite(bytes) || bytes > MAX_CACHED_MESSAGE_BYTES) {
     return null;

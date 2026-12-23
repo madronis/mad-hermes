@@ -52,6 +52,11 @@ import type {
   UpsertMemoryRequest,
 } from "@/api/types";
 import { safeErrorMessage } from "@/lib/errorText";
+import {
+  appendBackgroundMessageStart,
+  isProducerNoticeKind,
+  mergeHydratedBackgroundMessages,
+} from "./backgroundResults";
 import { DEFAULT_MEMORY_PREVIEW, DEFAULT_TOOL_CATALOG } from "./offlineCatalog";
 import { SessionTranscriptCache } from "./sessionTranscriptCache";
 import {
@@ -404,7 +409,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         const history = asRecordArrayField<Message>(listedHistory, "messages", "history");
         if (sessionRequestSeqRef.current === requestSeq && activeSessionRef.current === firstId) {
           messagesSessionIdRef.current = firstId;
-          setMessages(history);
+          setMessages((current) => mergeHydratedBackgroundMessages(history, current));
         }
       }
     } catch (error) {
@@ -767,6 +772,14 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       }
 
       switch (event.type) {
+        case "message_start":
+          setIsTurnRunning(true);
+          if (isProducerNoticeKind(event.display_kind)) {
+            setMessages((previous) =>
+              appendBackgroundMessageStart(previous, event, new Date().toISOString()),
+            );
+          }
+          break;
         case "turn_started":
           setIsTurnRunning(true);
           // A new turn prunes the finished rows the previous one left behind.
@@ -851,15 +864,20 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           setIsTurnRunning(false);
           setStreamText("");
           setStreamReasoning("");
-          setMessages((prev) => [
-            ...prev,
-            {
-              role: "assistant",
-              content: event.final_response,
-              reasoning: streamReasoningRef.current || null,
-              created_at: new Date().toISOString(),
-            },
-          ]);
+          setMessages((prev) => {
+            if (!event.final_response.trim()) {
+              return prev;
+            }
+            return [
+              ...prev,
+              {
+                role: "assistant",
+                content: event.final_response,
+                reasoning: streamReasoningRef.current || null,
+                created_at: new Date().toISOString(),
+              },
+            ];
+          });
           setStatusBanner(null);
           break;
         case "turn_failed":
@@ -1114,7 +1132,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         return;
       }
       messagesSessionIdRef.current = sessionId;
-      setMessages(history);
+      setMessages((current) => mergeHydratedBackgroundMessages(history, current));
       setLastError(null);
     } catch (error) {
       if (sessionRequestSeqRef.current !== requestSeq || activeSessionRef.current !== sessionId) {
@@ -1197,7 +1215,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           activeSessionRef.current === created.id
         ) {
           messagesSessionIdRef.current = created.id;
-          setMessages(history);
+          setMessages((current) => mergeHydratedBackgroundMessages(history, current));
           setLastError(null);
         }
         return created;
@@ -1312,7 +1330,8 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           sessionRequestSeqRef.current === refreshHistorySeq
         ) {
           messagesSessionIdRef.current = sessionId;
-          setMessages(asRecordArrayField<Message>(refreshedHistory, "messages", "history"));
+          const history = asRecordArrayField<Message>(refreshedHistory, "messages", "history");
+          setMessages((current) => mergeHydratedBackgroundMessages(history, current));
         }
         return result;
       } catch (error) {
@@ -1398,7 +1417,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           return forked;
         }
         messagesSessionIdRef.current = forked.id;
-        setMessages(history);
+        setMessages((current) => mergeHydratedBackgroundMessages(history, current));
         setLastError(null);
         return forked;
       } catch (error) {

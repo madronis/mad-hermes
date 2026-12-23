@@ -81,7 +81,9 @@ export function ChatView({
   const promptInputId = useId();
   const steerInputId = useId();
 
-  const visibleMessages = messages.filter((msg) => msg.role !== "system");
+  const visibleMessages = messages.filter(
+    (msg) => msg.role !== "system" && msg.display_kind !== "hidden",
+  );
 
   const handleSubmit = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -270,7 +272,11 @@ export function ChatView({
                   ? "max-w-3xl rounded-xl border border-line-subtle bg-inset p-3.5"
                   : "max-w-3xl rounded-xl border border-line-subtle bg-elevated p-4"
             }
-            key={`${msg.role}-${msg.created_at}-${msg.tool_call_id ?? ""}-${msg.content.slice(0, 32)}`}
+            key={
+              msg.message_uid
+                ? `${msg.role}-uid-${msg.message_uid}`
+                : `${msg.role}-${msg.created_at}-${msg.tool_call_id ?? ""}-${msg.content.slice(0, 32)}`
+            }
           >
             <div className="mb-2 flex items-center justify-between gap-2 text-xs text-content-muted">
               <span className="inline-flex items-center gap-1.5 font-semibold text-content">
