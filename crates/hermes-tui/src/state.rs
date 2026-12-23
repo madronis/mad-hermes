@@ -123,6 +123,10 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Roll back workspace to the last checkpoint",
     },
     SlashCommandSpec {
+        name: "/retry",
+        description: "Take back the last exchange and run it again",
+    },
+    SlashCommandSpec {
         name: "/fork",
         description: "Fork the active session into a new branch",
     },
@@ -294,6 +298,8 @@ pub enum UiAction {
     Compact,
     /// Roll back the workspace to the most recent checkpoint.
     Undo,
+    /// Take back the last user exchange and run its prompt again.
+    Retry,
     /// Fork the active session into a new branch with an optional label.
     ForkSession(Option<String>),
     /// Enable or disable read-only plan mode.
@@ -1377,6 +1383,7 @@ impl AppState {
             }
             "/compact" => self.no_arg_action(arguments, "/compact", UiAction::Compact),
             "/undo" => self.no_arg_action(arguments, "/undo", UiAction::Undo),
+            "/retry" => self.no_arg_action(arguments, "/retry", UiAction::Retry),
             "/fork" => self.handle_fork_command(arguments),
             "/plan" => self.handle_plan_command(arguments),
             "/approvals" => self.handle_approvals_command(arguments),
@@ -2186,6 +2193,14 @@ mod tests {
 
         assert_eq!(state.execute_slash_command("/undo"), Some(UiAction::Undo));
         assert_eq!(state.execute_slash_command("/undo 1"), None);
+
+        assert_eq!(state.execute_slash_command("/retry"), Some(UiAction::Retry));
+        assert_eq!(state.execute_slash_command("/retry now"), None);
+        assert_eq!(
+            state.status_banner.as_ref().map(|(l, _)| l.as_str()),
+            Some("warn")
+        );
+        state.status_banner = None;
 
         assert_eq!(
             state.execute_slash_command("/fork"),

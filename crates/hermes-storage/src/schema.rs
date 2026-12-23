@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -56,6 +56,9 @@ const RUST_USER_TABLES: &[&str] = &[
     "messages_fts_idx",
     "session_compressions",
     "session_compression_locks",
+    "removed_message_identities",
+    "lost_turn_admissions",
+    "message_absorbed_identities",
     "session_stops",
     "memories",
     "cron_jobs",
@@ -442,6 +445,83 @@ const MIGRATION_V17_COLUMN: &str = "
 ALTER TABLE sessions ADD COLUMN tools TEXT NULL;
 ";
 
+/// Tombstones of transcript identities a takeback removed.
+///
+/// `/retry` and a rewind delete rows in one transaction; the identities those
+/// rows stood for are recorded here so a display read can resolve which live
+/// occurrences (a copy carried into a compression child, an equal anonymous
+/// lookalike) must stay hidden. `identity` is the row's durable `message_uid`
+/// when it carried one and `row:<id>` otherwise; `row_id` keeps the original
+/// row's position in the recency ordering, so a newer live copy of the same
+/// identity still supersedes the tombstone.
+///
+/// The ledger stores only compact SHA-256 digests of the removed payload
+/// columns plus identity and timestamp metadata, never the deleted plaintext:
+/// pairing an equal lookalike compares hashes, and a removed row's content is
+/// not retained. Every entry of one takeback shares its `takeback_seq`, so the
+/// retention prune orders whole takebacks by recency and never drops part of
+/// one.
+const MIGRATION_V18: &str = "
+CREATE TABLE IF NOT EXISTS removed_message_identities (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    identity TEXT NOT NULL,
+    row_id INTEGER NOT NULL,
+    message_uid TEXT NULL,
+    takeback_seq INTEGER NOT NULL DEFAULT 1,
+    role TEXT NULL,
+    content_sha256 TEXT NULL,
+    tool_call_id TEXT NULL,
+    tool_name TEXT NULL,
+    tool_calls_sha256 TEXT NULL,
+    created_at TEXT NULL,
+    removed_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, identity)
+);
+CREATE INDEX IF NOT EXISTS idx_removed_identities_session_removed_at
+    ON removed_message_identities(session_id, removed_at);
+";
+
+/// Durable lost-turn admission queue.
+///
+/// A webhook message that queues behind a session's lost turn is persisted
+/// here before its webhook event is acknowledged, so a process restart
+/// rehydrates the queue instead of losing the message to webhook dedupe.
+/// Terminal admissions are deleted when they settle; `running` marks a
+/// claimed admission a drain is executing, which a boot recovery requeues
+/// because the executor is gone.
+const MIGRATION_V19_LOST_TURNS: &str = "
+CREATE TABLE IF NOT EXISTS lost_turn_admissions (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    admission_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'unknown', 'settled')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, admission_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lost_turn_admissions_updated_at
+    ON lost_turn_admissions(updated_at);
+";
+
+/// Durable identity absorption recorded by an in-place compaction.
+///
+/// When a compaction summary carrier replaces the covered rows it summarized,
+/// the carrier's durable identity comes to stand for every covered row's
+/// `message_uid`. Display reads attach these `absorbed_uids` to the carrier so
+/// an absorbed copy can revive under its new carrier, and a later takeback of
+/// the carrier takes every absorbed part back.
+const MIGRATION_V19_ABSORBED: &str = "
+CREATE TABLE IF NOT EXISTS message_absorbed_identities (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    carrier_uid TEXT NOT NULL,
+    absorbed_uid TEXT NOT NULL,
+    absorbed_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, carrier_uid, absorbed_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_absorbed_identities_session
+    ON message_absorbed_identities(session_id, carrier_uid);
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -671,6 +751,14 @@ fn apply_pending_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Her
 
     if current < 17 {
         migrate_v17(tx)?;
+    }
+
+    if current < 18 {
+        migrate_v18(tx)?;
+    }
+
+    if current < 19 {
+        migrate_v19(tx)?;
     }
 
     Ok(())
@@ -941,6 +1029,188 @@ fn migrate_v17(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     Ok(())
 }
 
+fn migrate_v18(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if lost_identity_ledger_is_legacy(tx)? {
+        upgrade_legacy_removed_identity_ledger(tx)?;
+    }
+    tx.execute_batch(MIGRATION_V18)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![18],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+fn migrate_v19(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    // A database already stamped v18 can still carry the legacy plaintext
+    // ledger: v18 skips its own upgrade whenever `current >= 18`, so any
+    // existing v18 database upgrades here instead of keeping plaintext
+    // payload columns alive past the compact rewrite.
+    if lost_identity_ledger_is_legacy(tx)? {
+        upgrade_legacy_removed_identity_ledger(tx)?;
+    }
+    tx.execute_batch(MIGRATION_V19_LOST_TURNS)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute_batch(MIGRATION_V19_ABSORBED)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![19],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Whether the removed-identity ledger exists in its pre-compact shape, with
+/// plaintext payload columns instead of SHA-256 digest columns.
+fn lost_identity_ledger_is_legacy(tx: &rusqlite::Transaction<'_>) -> HermesResult<bool> {
+    if !sessions_table_named_exists(tx, "removed_message_identities")? {
+        return Ok(false);
+    }
+    Ok(!table_has_column(
+        tx,
+        "removed_message_identities",
+        "content_sha256",
+    )?)
+}
+
+/// One pre-compact removed-identity ledger row awaiting its hash upgrade.
+struct LegacyRemovedIdentity {
+    session_id: String,
+    identity: String,
+    row_id: i64,
+    message_uid: Option<String>,
+    role: Option<String>,
+    content: Option<String>,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    tool_calls_json: Option<String>,
+    created_at: Option<String>,
+    removed_at: i64,
+}
+
+/// Upgrade a pre-compact removed-identity ledger in place.
+///
+/// Every retained plaintext payload column is replaced by its SHA-256 digest
+/// inside one transaction: the rows are read, hashed, rewritten into a fresh
+/// compact table, and the old table is dropped. Entries that shared a
+/// `removed_at` value keep sharing one `takeback_seq`, assigned per session
+/// in recency order, so the upgraded ledger retains whole takebacks.
+///
+/// Only entries whose session still exists are carried over. The compact
+/// table enforces `REFERENCES sessions(id) ON DELETE CASCADE`, so a legacy
+/// tombstone whose session row was already deleted (removed before the
+/// cascade existed) is dropped instead of failing the whole migration on a
+/// foreign-key violation.
+fn upgrade_legacy_removed_identity_ledger(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    let mut rows: Vec<LegacyRemovedIdentity> = Vec::new();
+    {
+        let mut statement = tx
+            .prepare(
+                "SELECT session_id, identity, row_id, message_uid, role, content, \
+                        tool_call_id, tool_name, tool_calls_json, created_at, removed_at \
+                 FROM removed_message_identities \
+                 WHERE EXISTS ( \
+                     SELECT 1 FROM sessions s \
+                     WHERE s.id = removed_message_identities.session_id \
+                 ) \
+                 ORDER BY session_id, removed_at, identity",
+            )
+            .map_err(storage_error)?;
+        let queried = statement
+            .query_map([], |row| {
+                Ok(LegacyRemovedIdentity {
+                    session_id: row.get(0)?,
+                    identity: row.get(1)?,
+                    row_id: row.get(2)?,
+                    message_uid: row.get(3)?,
+                    role: row.get(4)?,
+                    content: row.get(5)?,
+                    tool_call_id: row.get(6)?,
+                    tool_name: row.get(7)?,
+                    tool_calls_json: row.get(8)?,
+                    created_at: row.get(9)?,
+                    removed_at: row.get(10)?,
+                })
+            })
+            .map_err(storage_error)?;
+        for row in queried {
+            rows.push(row.map_err(storage_error)?);
+        }
+    }
+    let mut takeback_seq: std::collections::HashMap<(String, i64), i64> =
+        std::collections::HashMap::new();
+    let mut next_seq_per_session: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS removed_message_identities_compact;
+         CREATE TABLE removed_message_identities_compact (
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            identity TEXT NOT NULL,
+            row_id INTEGER NOT NULL,
+            message_uid TEXT NULL,
+            takeback_seq INTEGER NOT NULL DEFAULT 1,
+            role TEXT NULL,
+            content_sha256 TEXT NULL,
+            tool_call_id TEXT NULL,
+            tool_name TEXT NULL,
+            tool_calls_sha256 TEXT NULL,
+            created_at TEXT NULL,
+            removed_at INTEGER NOT NULL,
+            PRIMARY KEY (session_id, identity)
+         );",
+    )
+    .map_err(storage_error)?;
+    for row in rows {
+        let session_seq = next_seq_per_session
+            .entry(row.session_id.clone())
+            .or_insert(0);
+        *session_seq = (*session_seq)
+            .checked_add(1)
+            .ok_or_else(|| HermesError::Storage("takeback sequence overflow".to_owned()))?;
+        let seq = *takeback_seq
+            .entry((row.session_id.clone(), row.removed_at))
+            .or_insert(*session_seq);
+        let content_sha256 = row.content.as_deref().map(crate::store::sha256_hex_of);
+        let tool_calls_sha256 = row
+            .tool_calls_json
+            .as_deref()
+            .map(crate::store::sha256_hex_of);
+        tx.execute(
+            "INSERT OR REPLACE INTO removed_message_identities_compact (
+                session_id, identity, row_id, message_uid, takeback_seq, role,
+                content_sha256, tool_call_id, tool_name, tool_calls_sha256, created_at, removed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                row.session_id,
+                row.identity,
+                row.row_id,
+                row.message_uid,
+                seq,
+                row.role,
+                content_sha256,
+                row.tool_call_id,
+                row.tool_name,
+                tool_calls_sha256,
+                row.created_at,
+                row.removed_at
+            ],
+        )
+        .map_err(storage_error)?;
+    }
+    tx.execute_batch(
+        "DROP TABLE removed_message_identities;
+         ALTER TABLE removed_message_identities_compact
+             RENAME TO removed_message_identities;
+         CREATE INDEX IF NOT EXISTS idx_removed_identities_session_removed_at
+             ON removed_message_identities(session_id, removed_at);",
+    )
+    .map_err(storage_error)?;
+    Ok(())
+}
+
 fn messages_table_exists(tx: &rusqlite::Transaction<'_>) -> HermesResult<bool> {
     sessions_table_named_exists(tx, "messages")
 }
@@ -1099,6 +1369,144 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM webhook_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn legacy_removed_identity_ledger_upgrades_to_compact_hashes() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version(version) VALUES (16);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY);
+                 INSERT INTO sessions(id) VALUES ('s1');
+                 CREATE TABLE removed_message_identities (
+                     session_id TEXT NOT NULL,
+                     identity TEXT NOT NULL,
+                     row_id INTEGER NOT NULL,
+                     message_uid TEXT NULL,
+                     role TEXT NULL,
+                     content TEXT NULL,
+                     tool_call_id TEXT NULL,
+                     tool_name TEXT NULL,
+                     tool_calls_json TEXT NULL,
+                     created_at TEXT NULL,
+                     removed_at INTEGER NOT NULL,
+                     PRIMARY KEY (session_id, identity)
+                 );
+                 INSERT INTO removed_message_identities (
+                     session_id, identity, row_id, message_uid, role, content,
+                     tool_call_id, tool_name, tool_calls_json, created_at, removed_at
+                 ) VALUES
+                     ('s1', 'row:1', 1, NULL, 'user', 'secret plaintext',
+                      NULL, NULL, NULL, '2026-01-01T00:00:00Z', 10),
+                     ('s1', 'tool:1', 3, NULL, 'tool', NULL,
+                      'call-1', 'search', '{\"query\":\"secret\"}',
+                      '2026-01-01T00:00:01Z', 20),
+                     ('s1', 'uid-a', 2, 'uid-a', 'user', 'uid plaintext',
+                      NULL, NULL, NULL, '2026-01-01T00:00:02Z', 30),
+                     ('deleted-session', 'row:9', 9, NULL, 'user',
+                      'orphan plaintext', NULL, NULL, NULL,
+                      '2026-01-01T00:00:03Z', 40);",
+            )
+            .unwrap();
+
+        initialize(&mut connection).unwrap();
+
+        // A tombstone whose session row is gone is dropped, never copied: the
+        // compact table's foreign key would otherwise fail the migration.
+        let orphaned: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM removed_message_identities \
+                 WHERE session_id = 'deleted-session'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            orphaned, 0,
+            "an orphaned legacy tombstone is dropped, never carried into the compact ledger"
+        );
+
+        // The upgraded ledger stores SHA-256 digests and identity metadata
+        // only: the deleted plaintext payload columns are gone.
+        let mut columns_statement = connection
+            .prepare("PRAGMA table_info(removed_message_identities)")
+            .unwrap();
+        let columns = columns_statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(columns_statement);
+        assert!(
+            !columns.contains(&"content".to_owned()),
+            "the plaintext payload column is dropped, never retained"
+        );
+        assert!(
+            !columns.contains(&"tool_calls_json".to_owned()),
+            "the plaintext tool-call column is dropped, never retained"
+        );
+        let rows: Vec<(String, Option<String>, Option<String>, i64)> = connection
+            .prepare(
+                "SELECT identity, content_sha256, tool_calls_sha256, takeback_seq \
+                      FROM removed_message_identities ORDER BY identity",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            3,
+            "only the live session's migrated rows survive: {rows:?}"
+        );
+        assert_eq!(rows[0].0, "row:1");
+        assert_eq!(
+            rows[0].1,
+            Some(crate::store::sha256_hex_of("secret plaintext"))
+        );
+        assert_eq!(rows[0].2, None, "row:1 carried no tool calls");
+        assert_eq!(rows[0].3, 1);
+        assert_eq!(rows[1].0, "tool:1");
+        assert_eq!(rows[1].1, None, "the tool row carried no content");
+        assert_eq!(
+            rows[1].2,
+            Some(crate::store::sha256_hex_of("{\"query\":\"secret\"}"))
+        );
+        assert_eq!(rows[1].3, 2);
+        assert_eq!(rows[2].0, "uid-a");
+        assert_eq!(
+            rows[2].1,
+            Some(crate::store::sha256_hex_of("uid plaintext"))
+        );
+        assert_eq!(rows[2].2, None, "uid-a carried no tool calls");
+        // Each distinct removed_at second takes the session's next sequence,
+        // in recency order.
+        assert_eq!(rows[2].3, 3);
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // Re-initialization is idempotent over the compact shape.
+        initialize(&mut connection).unwrap();
+        let (count, orphaned): (i64, i64) = connection
+            .query_row(
+                "SELECT COUNT(*), \
+                        (SELECT COUNT(*) FROM removed_message_identities \
+                          WHERE session_id = 'deleted-session') \
+                 FROM removed_message_identities",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(orphaned, 0, "the dropped orphan never reappears");
     }
 
     #[test]

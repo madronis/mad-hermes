@@ -77,6 +77,7 @@ const MEDIA_FAILURE_NOTICE: &str =
     "The Telegram attachment could not be processed safely; please try again.";
 const COMPACT_BUSY_NOTICE: &str = "Cannot compact while a turn is active. Use /stop first.";
 const UNDO_BUSY_NOTICE: &str = "Session is busy. Use /stop first.";
+const RETRY_BUSY_NOTICE: &str = "Cannot retry while a turn is active. Use /stop first.";
 const PLAN_BUSY_NOTICE: &str = "Cannot change plan mode while a turn is active. Use /stop first.";
 const PLAN_USAGE: &str = "Usage: /plan [on|off|status]";
 const PLAN_OWNER_REQUIRED: &str = "Only gateway admins in private chats may change plan mode.";
@@ -2644,6 +2645,9 @@ impl TelegramPoller {
                 "undo" if argument.is_empty() => {
                     return self.undo_chat_session(&session_id, chat_id, thread).await;
                 }
+                "retry" if argument.is_empty() => {
+                    return self.retry_chat_session(&session_id, chat_id, thread).await;
+                }
                 "plan" => {
                     return self
                         .handle_plan_command(message, &session_id, argument, chat_id, thread)
@@ -3431,6 +3435,116 @@ impl TelegramPoller {
             .await
     }
 
+    /// Take back the chat's last user exchange and run its prompt again.
+    ///
+    /// Serialized against turns and every other session action through the
+    /// same guards as `/compact` and `/undo`, so the takeback and the fresh
+    /// turn observe one exchange.
+    async fn retry_chat_session(
+        &self,
+        session_id: &SessionId,
+        chat_id: &str,
+        message_thread_id: Option<i64>,
+    ) -> HermesResult<()> {
+        let chat = session_chat_id(session_id)?;
+        let AcquiredSessionAction {
+            cancel_rx,
+            coord_cancel,
+            _guards,
+        } = match self.acquire_session_action_guards(chat, session_id) {
+            Ok(acquired) => acquired,
+            Err(SessionActionAcquireError::Busy) => {
+                return self
+                    .adapter
+                    .send_chunked_in_thread(chat_id, RETRY_BUSY_NOTICE, message_thread_id)
+                    .await;
+            }
+            Err(SessionActionAcquireError::Cancelled) => {
+                return self
+                    .adapter
+                    .send_chunked_in_thread(
+                        chat_id,
+                        "Retrying the last exchange failed.",
+                        message_thread_id,
+                    )
+                    .await;
+            }
+            Err(SessionActionAcquireError::Failed(error)) => {
+                tracing::warn!(
+                    error = %format_safe_log_error(&error),
+                    chat_id = chat,
+                    "Telegram /retry failed to acquire session guard"
+                );
+                return self
+                    .adapter
+                    .send_chunked_in_thread(
+                        chat_id,
+                        "Retrying the last exchange failed.",
+                        message_thread_id,
+                    )
+                    .await;
+            }
+        };
+        match self.session_exists(session_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return self
+                    .adapter
+                    .send_chunked_in_thread(
+                        chat_id,
+                        "No active session to retry.",
+                        message_thread_id,
+                    )
+                    .await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %format_safe_log_error(&error),
+                    chat_id = chat,
+                    "Telegram /retry failed to look up session"
+                );
+                return self
+                    .adapter
+                    .send_chunked_in_thread(
+                        chat_id,
+                        "Retrying the last exchange failed.",
+                        message_thread_id,
+                    )
+                    .await;
+            }
+        }
+        let reply = if *cancel_rx.borrow() || coord_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            "Retrying the last exchange failed.".to_owned()
+        } else {
+            // The real cancellation receiver propagates into the replacement
+            // turn, so a coordinator stop cancels the re-run promptly and the
+            // retry restores the taken-back exchange.
+            match self.agent.retry_last_turn(session_id, cancel_rx).await {
+                Ok(Some(retried)) => format!(
+                    "Retried the last exchange ({} messages removed):\n{}",
+                    retried.removed_rows, retried.output.content
+                ),
+                Ok(None) => "No user exchange is available to retry.".to_owned(),
+                Err(HermesError::Conflict(_)) => RETRY_BUSY_NOTICE.to_owned(),
+                Err(HermesError::NotFound(_)) => "Session or exchange not found.".to_owned(),
+                Err(HermesError::Validation(_)) => {
+                    "Retrying the last exchange is not available.".to_owned()
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format_safe_log_error(&error),
+                        chat_id = chat,
+                        "Telegram /retry failed"
+                    );
+                    "Retrying the last exchange failed.".to_owned()
+                }
+            }
+        };
+        self.adapter
+            .send_chunked_in_thread(chat_id, &reply, message_thread_id)
+            .await
+    }
+
     async fn handle_plan_command(
         &self,
         message: &TelegramIncomingMessage,
@@ -4157,7 +4271,7 @@ impl TelegramPoller {
             .and_then(|message| message.effective_text())
             .and_then(|text| self.command_for_text(text))
             .is_some_and(|(operator, argument)| {
-                matches!(operator, "compact" | "undo") && argument.is_empty()
+                matches!(operator, "compact" | "undo" | "retry") && argument.is_empty()
             })
     }
 }
@@ -4304,7 +4418,7 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
     }
 }
 
-const HELP_TEXT: &str = "Hermes operator commands:\n/start, /help - this help\n/status - readiness and session status\n/usage - session token usage and account usage\n/billing - account billing and plan\n/topup - account balance and top-up portal\n/stop - stop the active turn\n/new - reset this chat's conversation\n/compact - compact this chat's session transcript\n/undo - restore the latest workspace checkpoint\n/plan [on|off|status] - view or toggle read-only plan mode\n/approvals preapproved|off - control preapproved-only actions\n/pair <code> - redeem a single-use pairing code\n/approve <id> - approve one pending tool action\n/deny <id> - deny one pending tool action\n\nSend any other text to run a Hermes turn.";
+const HELP_TEXT: &str = "Hermes operator commands:\n/start, /help - this help\n/status - readiness and session status\n/usage - session token usage and account usage\n/billing - account billing and plan\n/topup - account balance and top-up portal\n/stop - stop the active turn\n/new - reset this chat's conversation\n/compact - compact this chat's session transcript\n/undo - restore the latest workspace checkpoint\n/retry - take back the last exchange and run it again\n/plan [on|off|status] - view or toggle read-only plan mode\n/approvals preapproved|off - control preapproved-only actions\n/pair <code> - redeem a single-use pairing code\n/approve <id> - approve one pending tool action\n/deny <id> - deny one pending tool action\n\nSend any other text to run a Hermes turn.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlanCommandArg {
@@ -4369,6 +4483,7 @@ fn is_operator_name(operator: &str) -> bool {
             | "new"
             | "compact"
             | "undo"
+            | "retry"
             | "plan"
             | "approvals"
             | "pair"
@@ -10351,11 +10466,13 @@ mod tests {
     struct SessionControlAgent {
         compact_results: Mutex<VecDeque<HermesResult<crate::server::CompactSummary>>>,
         undo_results: Mutex<VecDeque<HermesResult<Option<u64>>>>,
+        retry_results: Mutex<VecDeque<HermesResult<Option<crate::server::RetryTurn>>>>,
         set_plan_results: Mutex<VecDeque<HermesResult<()>>>,
         plan_configured: AtomicBool,
         plan_enabled: AtomicBool,
         compact_calls: AtomicUsize,
         undo_calls: AtomicUsize,
+        retry_calls: AtomicUsize,
         set_plan_calls: AtomicUsize,
         turn_calls: AtomicUsize,
         turn_started: Mutex<Option<mpsc::UnboundedSender<i64>>>,
@@ -10369,11 +10486,13 @@ mod tests {
             Self {
                 compact_results: Mutex::new(VecDeque::new()),
                 undo_results: Mutex::new(VecDeque::new()),
+                retry_results: Mutex::new(VecDeque::new()),
                 set_plan_results: Mutex::new(VecDeque::new()),
                 plan_configured: AtomicBool::new(false),
                 plan_enabled: AtomicBool::new(false),
                 compact_calls: AtomicUsize::new(0),
                 undo_calls: AtomicUsize::new(0),
+                retry_calls: AtomicUsize::new(0),
                 set_plan_calls: AtomicUsize::new(0),
                 turn_calls: AtomicUsize::new(0),
                 turn_started: Mutex::new(None),
@@ -10484,6 +10603,19 @@ mod tests {
         ) -> HermesResult<Option<u64>> {
             self.undo_calls.fetch_add(1, Ordering::SeqCst);
             self.undo_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(HermesError::Validation("unsupported".to_owned())))
+        }
+
+        async fn retry_last_turn(
+            &self,
+            _session_id: &SessionId,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<Option<crate::server::RetryTurn>> {
+            self.retry_calls.fetch_add(1, Ordering::SeqCst);
+            self.retry_results
                 .lock()
                 .unwrap()
                 .pop_front()
@@ -10671,6 +10803,80 @@ mod tests {
         assert!(sent[2].contains("/compact"));
         assert!(sent[2].contains("/undo"));
         assert!(sent[2].contains("/plan [on|off|status]"));
+    }
+
+    #[tokio::test]
+    async fn retry_handles_results_missing_session_and_extra_args() {
+        let agent = Arc::new(SessionControlAgent::default());
+        let fixture =
+            Fixture::with_agent("42", "", Arc::clone(&agent) as Arc<dyn GatewayAgent>).await;
+
+        fixture
+            .poller
+            .process_update(&update(1, 42, 42, "/retry"))
+            .await
+            .unwrap();
+        assert_eq!(agent.retry_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture.api.sent_texts(),
+            vec!["No active session to retry."]
+        );
+
+        fixture.api.calls.lock().unwrap().clear();
+        seed_telegram_session(&fixture.store, 42);
+        {
+            let mut retry = agent.retry_results.lock().unwrap();
+            retry.push_back(Ok(Some(crate::server::RetryTurn {
+                prompt: "run it again".to_owned(),
+                removed_rows: 2,
+                output: crate::server::TurnOutput {
+                    content: "fresh answer".to_owned(),
+                    usage: hermes_core::TokenUsage::default(),
+                },
+            })));
+            retry.push_back(Ok(None));
+            retry.push_back(Err(HermesError::Conflict("secret-conflict".to_owned())));
+            retry.push_back(Err(HermesError::NotFound("secret-missing".to_owned())));
+            retry.push_back(Err(HermesError::Validation(
+                "secret-unsupported".to_owned(),
+            )));
+            retry.push_back(Err(HermesError::Storage(
+                "sk-secret-retry-leak\r\ndb".to_owned(),
+            )));
+        }
+        for id in 10..16 {
+            fixture
+                .poller
+                .process_update(&update(id, 42, 42, "/retry"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            fixture.api.sent_texts(),
+            vec![
+                "Retried the last exchange (2 messages removed):\nfresh answer",
+                "No user exchange is available to retry.",
+                RETRY_BUSY_NOTICE,
+                "Session or exchange not found.",
+                "Retrying the last exchange is not available.",
+                "Retrying the last exchange failed.",
+            ]
+        );
+        assert_eq!(agent.retry_calls.load(Ordering::SeqCst), 6);
+
+        // Extra arguments and unknown spellings never reach the agent.
+        fixture.api.calls.lock().unwrap().clear();
+        let before_retry = agent.retry_calls.load(Ordering::SeqCst);
+        fixture
+            .poller
+            .process_update(&update(20, 42, 42, "/retry extra"))
+            .await
+            .unwrap();
+        assert_eq!(agent.retry_calls.load(Ordering::SeqCst), before_retry);
+        assert_eq!(
+            fixture.api.sent_texts(),
+            vec!["Invalid operator command. Use /help for usage."]
+        );
     }
 
     #[tokio::test]

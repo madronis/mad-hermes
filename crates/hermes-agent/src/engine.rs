@@ -45,8 +45,8 @@ use hermes_skills::{
     build_user_message_injection, parse_slash_skill,
 };
 use hermes_storage::{
-    DEFAULT_COMPRESSION_LOCK_TTL_SECS, REFUSED_ASK_DISPLAY_KIND, StateStore, SteerEvidence,
-    is_refused_ask_row,
+    DEFAULT_COMPRESSION_LOCK_TTL_SECS, REFUSED_ASK_DISPLAY_KIND, RetryTakeback, StateStore,
+    SteerEvidence, is_refused_ask_row,
 };
 use hermes_terminal::{BackgroundProcessRegistry, ExecOutput, ExecRequest, TerminalBackend};
 use hermes_tools::deferred::TOOL_CALL_NAME;
@@ -59,6 +59,10 @@ use time::OffsetDateTime;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::checkpoints::{CheckpointDiff, CheckpointInfo, CheckpointManager};
+use crate::compaction_state::{
+    ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
+    RequestSettlement, RequestState, ToolRefresh, ToolSnapshot,
+};
 use crate::compressor::{
     AutomationCarryBundle, AutomationCarryKind, COMPRESSION_TASK_ID, CompressionOutcome,
     ContextCompressor, collect_automation_carry_records_with_secrets, prune_old_tool_results,
@@ -995,6 +999,42 @@ impl<V> BoundedSessionMap<V> {
     }
 }
 
+/// The request one session's next provider call sends, as a compaction
+/// boundary sees it: the live published tool snapshot plus the owner token
+/// allocator that orders concurrent publishers.
+#[derive(Debug, Clone)]
+struct SessionRequestState {
+    /// Live published tool snapshot for the session.
+    tools: ToolSnapshot,
+    /// Owner token the next snapshot publisher takes.
+    next_owner: u64,
+}
+
+impl SessionRequestState {
+    /// An uninitialized book entry whose snapshot has never been published.
+    fn empty() -> Self {
+        Self {
+            tools: ToolSnapshot::new(Vec::new(), 0, 0),
+            next_owner: 0,
+        }
+    }
+}
+
+/// Publish `definitions` as a boundary's rebuilt snapshot under a fresh owner
+/// token, returning the refresh it performed.
+fn promote_request_tools(
+    state: &mut SessionRequestState,
+    definitions: Vec<ToolDefinition>,
+) -> ToolRefresh {
+    let replaced = state.tools.clone();
+    state.next_owner = state.next_owner.saturating_add(1);
+    let owner = state.next_owner;
+    let generation = state.tools.generation.saturating_add(1);
+    let published = ToolSnapshot::new(definitions, generation, owner);
+    state.tools = published.clone();
+    ToolRefresh::new(replaced, published)
+}
+
 /// Cheap identity for the profile config file used to detect live edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConfigStamp {
@@ -1127,6 +1167,9 @@ pub struct AgentInner {
     trajectory: Mutex<Option<TrajectoryWriter>>,
     /// Stable, bounded notes for each already prepared inline image.
     inline_image_fallbacks: Mutex<crate::inline_images::InlineImageFallbackCache>,
+    /// Per-session published request state, keyed by session and bounded with
+    /// activity-aware eviction.
+    request_states: Mutex<BoundedSessionMap<SessionRequestState>>,
     /// Runtime-switchable provider model identifier.
     model: RwLock<String>,
 }
@@ -1190,6 +1233,122 @@ impl Drop for CompressionLeaseGuard {
     }
 }
 
+/// The transcript store's answer to a compaction archive adoption: the
+/// compacted transcript commits with its rebuilt index-0 prompt, so the
+/// prompt travels inside the transcript receipt.
+fn store_compatibility_answer() -> serde_json::Value {
+    serde_json::json!({ "compaction_prompt": true })
+}
+
+/// Build the compression receipt one archive commits: the summary note the
+/// audit row persists beside the compacted transcript.
+fn compaction_receipt_payload(summary_note: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "summary_note".to_owned(),
+        serde_json::Value::String(summary_note.to_owned()),
+    );
+    payload
+}
+
+/// The engine's transcript store as the owner of one compaction archive.
+///
+/// The archive fronts the leased compare-and-swap commit: the compacted
+/// transcript travels as the receipt body with its summary note, and the
+/// rebuilt index-0 prompt rides inside it when the owner accepts the field,
+/// so the prompt and the summary commit atomically. A transcript that archived
+/// without its prompt row - a prompt-less legacy transcript - gets the session
+/// prompt in a second write after the commit; that write is logged by the
+/// caller, never retried as another archive, and never turns the committed
+/// compaction into an aborted one.
+struct SessionCompactionArchive<'a> {
+    agent: &'a AIAgent,
+    session_id: &'a SessionId,
+    snapshot: &'a [Message],
+    compacted: &'a [Message],
+    holder: &'a str,
+    capability: CompactionOwnerCapability,
+    failure: Option<HermesError>,
+}
+
+impl<'a> SessionCompactionArchive<'a> {
+    fn new(
+        agent: &'a AIAgent,
+        session_id: &'a SessionId,
+        snapshot: &'a [Message],
+        compacted: &'a [Message],
+        holder: &'a str,
+    ) -> Self {
+        Self {
+            agent,
+            session_id,
+            snapshot,
+            compacted,
+            holder,
+            capability: CompactionOwnerCapability::from_adoption(&store_compatibility_answer()),
+            failure: None,
+        }
+    }
+
+    /// The typed store error behind a refused archive, when one was.
+    fn take_failure(&mut self) -> Option<HermesError> {
+        self.failure.take()
+    }
+}
+
+impl CompactionWorkerStore for SessionCompactionArchive<'_> {
+    fn owner_capability(&self) -> CompactionOwnerCapability {
+        self.capability
+    }
+
+    fn archive(
+        &mut self,
+        payload: &mut serde_json::Map<String, serde_json::Value>,
+        system_prompt: Option<&str>,
+    ) -> Result<ArchivePromptShape, String> {
+        let shape = self.capability.archive_prompt(payload, system_prompt);
+        let note = payload
+            .get("summary_note")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "compaction receipt is missing its summary note".to_owned())?
+            .to_owned();
+        let committed = match self
+            .agent
+            .store
+            .replace_messages_compressed_if_unchanged_leased(
+                self.session_id,
+                self.snapshot,
+                self.compacted,
+                &note,
+                self.holder,
+            ) {
+            Ok(committed) => committed,
+            Err(error) => {
+                self.failure = Some(error);
+                return Err("compaction archive failed".to_owned());
+            }
+        };
+        if !committed {
+            return Err("session transcript changed during compaction".to_owned());
+        }
+        Ok(shape)
+    }
+
+    fn store_prompt_after_commit(&mut self, system_prompt: &str) -> Result<(), String> {
+        let mut prompt = Message::system(system_prompt.to_owned());
+        prompt.ensure_uid();
+        self.agent
+            .store
+            .prepend_system_prompt_if_missing(
+                self.session_id,
+                &prompt,
+                "restored the session prompt after a transcript-only compaction",
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
 /// Orchestrates prompt-stable agent turns over a provider, tools, and state store.
 ///
 /// Cloning an agent is cheap: all mutable runtime state lives behind an internal
@@ -1229,6 +1388,85 @@ impl Deref for AIAgent {
 impl AsRef<AIAgent> for AIAgent {
     fn as_ref(&self) -> &Self {
         self
+    }
+}
+
+/// RAII undo for a retry takeback.
+///
+/// [`AIAgent::take_back_last_user_turn`] destroys the prior exchange the
+/// moment it commits, so every caller that re-runs the taken-back prompt must
+/// arm this guard before starting the replacement turn. While armed, dropping
+/// the guard restores the exact removed exchange and rolls the retry's
+/// tombstones back through [`AIAgent::restore_retry_takeback`], so a re-run
+/// that fails, is cancelled, or is aborted mid-turn never destroys the prior
+/// exchange. Callers disarm it only after the replacement turn returns
+/// `Ok`.
+///
+/// The guard owns a cheap [`AIAgent`] clone, so it moves into a spawned
+/// re-run task and restores from `Drop` when that task is aborted: the
+/// cancelled turn's future drops before earlier-armed guards, so the session
+/// activity is already released when the restore runs and it cannot race a
+/// live turn.
+#[must_use = "dropping an armed guard restores the taken-back exchange"]
+pub struct RetryTakebackGuard {
+    agent: AIAgent,
+    session_id: SessionId,
+    takeback: RetryTakeback,
+    armed: bool,
+}
+
+impl RetryTakebackGuard {
+    /// Arm the restore for the exchange `takeback` just removed.
+    ///
+    /// The guard must be armed immediately after
+    /// [`AIAgent::take_back_last_user_turn`] succeeds and before the
+    /// replacement turn starts.
+    pub fn arm(agent: &AIAgent, session_id: &SessionId, takeback: RetryTakeback) -> Self {
+        Self {
+            agent: agent.clone(),
+            session_id: session_id.clone(),
+            takeback,
+            armed: true,
+        }
+    }
+
+    /// Keep the taken-back exchange removed.
+    ///
+    /// Call only after the replacement turn returned `Ok`; any earlier call
+    /// forfeits the restore, so a later failure leaves the exchange
+    /// destroyed.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// The re-run prompt of the guarded takeback.
+    #[must_use]
+    pub fn prompt(&self) -> &str {
+        &self.takeback.prompt
+    }
+
+    /// Transcript rows the guarded takeback removed.
+    #[must_use]
+    pub fn removed_rows(&self) -> usize {
+        self.takeback.removed_rows
+    }
+}
+
+impl Drop for RetryTakebackGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(error) = self
+            .agent
+            .restore_retry_takeback(&self.session_id, &self.takeback)
+        {
+            tracing::warn!(
+                session_id = %self.session_id,
+                %error,
+                "failed to restore the taken-back exchange after a dropped retry"
+            );
+        }
     }
 }
 
@@ -1340,6 +1578,7 @@ impl AIAgent {
                 inline_image_fallbacks: Mutex::new(
                     crate::inline_images::InlineImageFallbackCache::default(),
                 ),
+                request_states: Mutex::new(BoundedSessionMap::new(MAX_TRACKED_APPROVAL_SESSIONS)),
                 model: RwLock::new(model),
             }),
             tool_runtime: Arc::new(RwLock::new(tool_runtime)),
@@ -2059,6 +2298,13 @@ impl AIAgent {
         }
         let lease = self.acquire_compression_lease(session_id)?;
         let snapshot = self.store.load_messages(session_id)?;
+        // The boundary starts from the request the session was already
+        // sending: its index-0 system prompt and its live published tool
+        // snapshot.
+        let mut request = RequestState::capture(
+            Self::compaction_system_prompt(&snapshot),
+            self.session_tool_snapshot(session_id),
+        );
         let mut forced = self.config.config.compression.clone();
         forced.enabled = true;
         forced.threshold_pct = 0;
@@ -2092,16 +2338,63 @@ impl AIAgent {
             return Ok(outcome);
         }
         Self::ensure_not_cancelled(&cancel)?;
-        if !self.store.replace_messages_compressed_if_unchanged_leased(
+        // The boundary rebuilds the request before it commits: the compacted
+        // transcript's index-0 prompt plus a refreshed tool snapshot
+        // published under the boundary's owner token.
+        let rebuilt_prompt = Self::compaction_system_prompt(&outcome.messages);
+        let refresh = self.refresh_request_tools(session_id);
+        request.rebuilt(rebuilt_prompt.clone(), refresh.published.clone());
+        request.note_tool_refresh(refresh);
+        // The compacted transcript archives through the session's compaction
+        // store: the rebuilt prompt travels inside the transcript receipt, so
+        // the prompt and the summary commit in one leased compare-and-swap.
+        let mut worker = SessionCompactionArchive::new(
+            self,
             session_id,
             &snapshot,
             &outcome.messages,
-            &outcome.note,
             lease.holder(),
-        )? {
-            return Err(HermesError::Conflict(
-                "session transcript changed during compaction".to_owned(),
-            ));
+        );
+        let mut receipt = compaction_receipt_payload(&outcome.note);
+        let shape = match worker.archive(
+            &mut receipt,
+            rebuilt_prompt
+                .as_ref()
+                .map(|prompt| prompt.content.as_str()),
+        ) {
+            Ok(shape) => shape,
+            Err(reason) => {
+                // The boundary aborted before anything committed: settle the
+                // request back to the prompt and tools it was already sending.
+                // A concurrent tool reload that published after this
+                // boundary's refresh stays untouched.
+                let _settlement = self.settle_request_state(session_id, &request, true);
+                if let Some(error) = worker.take_failure() {
+                    return Err(error);
+                }
+                return Err(HermesError::Conflict(reason));
+            }
+        };
+        let _settlement = self.settle_request_state(session_id, &request, false);
+        // The transcript is durable now: post-commit annotation failures are
+        // recorded and logged, and never abort the committed compaction or
+        // repeat its rows.
+        let mut annotations = PostCommitAnnotations::new();
+        if shape == ArchivePromptShape::Separate {
+            annotations.apply(|| {
+                let prompt = self
+                    .render_system_prompt()
+                    .map_err(|error| error.to_string())?;
+                worker.store_prompt_after_commit(&prompt)
+            });
+        }
+        for failure in annotations.failures() {
+            tracing::warn!(
+                task = COMPRESSION_TASK_ID,
+                session_id = %session_id,
+                failure = %failure,
+                "post-commit compaction annotation failed"
+            );
         }
         // The compaction replaced prior tool results (skill views included):
         // drop the session's recorded dedup views so the next `skill_view`
@@ -2116,6 +2409,14 @@ impl AIAgent {
             },
         );
         Ok(outcome)
+    }
+
+    /// The transcript's index-0 system prompt, when it carries one.
+    fn compaction_system_prompt(messages: &[Message]) -> Option<Message> {
+        messages
+            .first()
+            .filter(|message| message.role == Role::System)
+            .cloned()
     }
 
     /// Copy a session into a new root session.
@@ -2257,6 +2558,49 @@ impl AIAgent {
         }
         self.store
             .delete_messages_after(session_id, keep_through_seq)
+    }
+
+    /// Take back the last real user turn so its prompt can run again.
+    ///
+    /// `/retry` removes the newest user prompt and everything that followed it
+    /// in one transaction, then returns the prompt text and durable identity for
+    /// the caller to send as a fresh turn. A compaction that already replaced an
+    /// older exchange leaves it summarized, so the takeback never revives the
+    /// archived or parent copy of the question.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::Conflict`] while a turn, delegated subagent, or
+    /// another rollback is active for `session_id`, [`HermesError::NotFound`]
+    /// for an unknown session, or storage errors.
+    pub fn take_back_last_user_turn(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<Option<RetryTakeback>> {
+        let _rollback_guard = SessionRollbackGuard::acquire(&self.session_activity, session_id)?;
+        self.store.retry_last_user_turn(session_id)
+    }
+
+    /// Restore the exact exchange a failed retry took back.
+    ///
+    /// A replacement turn that errors, is cancelled, or never runs must never
+    /// destroy the prior exchange, so the caller holds the takeback returned by
+    /// [`Self::take_back_last_user_turn`] and hands it back here on failure:
+    /// the removed rows return atomically and the retry's tombstones roll
+    /// back, leaving the prior exchange exactly as it was.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::Conflict`] while a turn, delegated subagent, or
+    /// another rollback is active for `session_id`, [`HermesError::NotFound`]
+    /// for an unknown session, or storage errors.
+    pub fn restore_retry_takeback(
+        &self,
+        session_id: &SessionId,
+        takeback: &RetryTakeback,
+    ) -> HermesResult<()> {
+        let _rollback_guard = SessionRollbackGuard::acquire(&self.session_activity, session_id)?;
+        self.store.restore_retry_takeback(session_id, takeback)
     }
 
     /// Restore the agent workspace to a checkpoint owned by `session_id`.
@@ -3527,6 +3871,10 @@ impl AIAgent {
             let completion_cancel = cancel.clone();
             // The completion builder stamps dispatch only after its final fit check.
             let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
+            // The request's tool list publishes through the session's request
+            // book, so a compaction boundary settles against exactly what the
+            // request sends.
+            let request_tools = self.request_tool_definitions(session_id);
             let completion = Self::await_with_cancel(
                 &mut cancel,
                 scope_prepared_deferral(
@@ -3538,7 +3886,7 @@ impl AIAgent {
                             turn_anchor.as_ref(),
                             model_user_input.as_deref(),
                         ),
-                        self.tool_definitions(session_id),
+                        request_tools,
                         completion_cancel,
                         turn_fast_retry.clone(),
                         Arc::clone(&stream_usage),
@@ -5681,6 +6029,110 @@ impl AIAgent {
         self.tool_runtime_for_session(session_id)
             .definitions()
             .to_vec()
+    }
+
+    /// The live published tool snapshot for one session.
+    ///
+    /// A session that has not published a request yet reads the registry
+    /// catalog as an unpublished generation-zero snapshot, so a boundary can
+    /// capture the request the session was about to send.
+    fn session_tool_snapshot(&self, session_id: &SessionId) -> ToolSnapshot {
+        let mut states = self.lock_request_states();
+        if let Some(state) = states.get_mut(session_id) {
+            return state.tools.clone();
+        }
+        ToolSnapshot::new(self.tool_definitions(session_id), 0, 0)
+    }
+
+    /// The tool definitions the session's next provider request sends.
+    ///
+    /// The registry catalog publishes through the session's request book: a
+    /// reload that changed the catalog publishes a fresh snapshot under a new
+    /// owner token, and the book's live snapshot is what requests send, so a
+    /// compaction boundary can capture and settle the exact tool list the
+    /// request was using.
+    fn request_tool_definitions(&self, session_id: &SessionId) -> Vec<ToolDefinition> {
+        let definitions = self.tool_definitions(session_id);
+        let mut states = self.lock_request_states();
+        let Some(state) = states.get_mut(session_id) else {
+            let state = SessionRequestState {
+                tools: ToolSnapshot::new(definitions.clone(), 1, 1),
+                next_owner: 1,
+            };
+            let definitions = state.tools.definitions.clone();
+            states.insert(session_id.clone(), state);
+            return definitions;
+        };
+        if state.tools.definitions != definitions {
+            state.next_owner = state.next_owner.saturating_add(1);
+            let owner = state.next_owner;
+            let generation = state.tools.generation.saturating_add(1);
+            state.tools = ToolSnapshot::new(definitions, generation, owner);
+        }
+        state.tools.definitions.clone()
+    }
+
+    /// Publish the tool snapshot a compaction boundary rebuilt, returning the
+    /// refresh it performed.
+    ///
+    /// The boundary re-renders the request its compacted transcript will send:
+    /// the registry catalog publishes under the boundary's owner token, so an
+    /// aborted boundary can take back exactly this refresh while a reload that
+    /// published afterwards stays.
+    fn refresh_request_tools(&self, session_id: &SessionId) -> ToolRefresh {
+        let definitions = self.tool_definitions(session_id);
+        let mut states = self.lock_request_states();
+        let Some(state) = states.get_mut(session_id) else {
+            let mut state = SessionRequestState::empty();
+            let refresh = promote_request_tools(&mut state, definitions);
+            states.insert(session_id.clone(), state);
+            return refresh;
+        };
+        promote_request_tools(state, definitions)
+    }
+
+    /// Settle a compaction boundary's request for the session's next call.
+    ///
+    /// A committed boundary keeps the rebuilt request. An aborted one puts
+    /// back the prior prompt and takes back its tool refresh only while the
+    /// live snapshot is still the one the refresh published; the settlement's
+    /// snapshot becomes the book's live state, so a concurrent reload that
+    /// published after the boundary stays untouched.
+    fn settle_request_state(
+        &self,
+        session_id: &SessionId,
+        request: &RequestState,
+        rolled_back: bool,
+    ) -> RequestSettlement {
+        let live = self.session_tool_snapshot(session_id);
+        let settlement = request.settle(rolled_back, &live);
+        let mut states = self.lock_request_states();
+        match states.get_mut(session_id) {
+            Some(state) => {
+                state.next_owner = state.next_owner.max(settlement.tool_state.owner);
+                state.tools = settlement.tool_state.clone();
+            }
+            None => {
+                states.insert(
+                    session_id.clone(),
+                    SessionRequestState {
+                        tools: settlement.tool_state.clone(),
+                        next_owner: settlement.tool_state.owner,
+                    },
+                );
+            }
+        }
+        settlement
+    }
+
+    /// Lock the per-session request book, recovering from a poisoned lock.
+    fn lock_request_states(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BoundedSessionMap<SessionRequestState>> {
+        match self.request_states.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
     }
 
     fn effective_max_tokens(&self, model: &str) -> Option<u32> {
@@ -8556,6 +9008,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use crate::compaction_state::CompactionWorkerStore;
     use crate::{DeferredRoute, SteerTicket, is_request_deferred_error};
     use hermes_core::{
         ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult,
@@ -8588,11 +9041,12 @@ mod tests {
         AIAgent, AgentConfig, AllowAllApprovalHandler, ApprovalDecision, ApprovalHandler,
         BoundedSessionMap, INTERRUPTED_TOOL_OUTPUT, MAX_APPROVED_TOOLS_PER_SESSION,
         MAX_STEERING_BYTES, MAX_STEERING_PER_SESSION, MAX_STEERING_SESSIONS,
-        MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS, NullTerminal, RetryCause,
-        RetryOutcome, SteerOrigin, SteerTicketFate, SteerTicketState, ToolCall, TurnAnchor,
-        TurnAnchorSnapshot, UsageAnchor, approval_pattern_for_call, capture_failed_turn_notice,
-        capture_turn_anchor_snapshot, capture_usage_anchor, connector_session_grant_key,
-        format_tool_result_for_model, format_turn_failed_error, interrupted_steer_refusal_detail,
+        MAX_TOOL_CALLS_PER_RESPONSE, MAX_TRACKED_APPROVAL_SESSIONS, NullTerminal,
+        PostCommitAnnotations, RetryCause, RetryOutcome, SessionCompactionArchive, SteerOrigin,
+        SteerTicketFate, SteerTicketState, ToolCall, TurnAnchor, TurnAnchorSnapshot, UsageAnchor,
+        approval_pattern_for_call, capture_failed_turn_notice, capture_turn_anchor_snapshot,
+        capture_usage_anchor, connector_session_grant_key, format_tool_result_for_model,
+        format_turn_failed_error, interrupted_steer_refusal_detail,
         release_usage_anchor_for_discarded_reply, repair_tool_call_pairing,
         resolve_turn_anchor_index, steer_evidence_notice,
     };
@@ -16085,6 +16539,33 @@ mod tests {
         assert_eq!(write_calls.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn take_back_last_user_turn_removes_the_exchange_and_returns_the_prompt() {
+        let agent = scripted_agent(HermesConfig::default());
+        let session = agent.new_session("retry-takeback", "cli").unwrap();
+        agent
+            .store
+            .append_message(&session.id, &Message::user("question to retry"))
+            .unwrap();
+        agent
+            .store
+            .append_message(
+                &session.id,
+                &Message::assistant("answer to discard", None, Vec::new()),
+            )
+            .unwrap();
+
+        let takeback = agent
+            .take_back_last_user_turn(&session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(takeback.prompt, "question to retry");
+        assert_eq!(takeback.removed_rows, 2);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].role, Role::System);
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn compact_session_rejects_active_turn_cancelled_and_missing_session_and_compacts_long_history()
@@ -16521,6 +17002,184 @@ mod tests {
         );
         // The commit went through the leased path: the audit row is recorded.
         assert_eq!(agent.store.list_compressions(&session.id).unwrap().len(), 1);
+    }
+
+    /// A summary provider that loses the compare-and-swap race while a tool
+    /// reload publishes a newer request snapshot behind the boundary.
+    struct ReloadingSummaryProvider {
+        store: Arc<StateStore>,
+        session_id: SessionId,
+        agent: AIAgent,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ReloadingSummaryProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn name(&self) -> &str {
+            "reloading-summary"
+        }
+
+        async fn complete(
+            &self,
+            _request: &hermes_providers::types::ChatRequest,
+            _stream_tx: Option<hermes_providers::types::ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.store
+                .append_message(&self.session_id, &Message::user("concurrent"))?;
+            let _reload = self.agent.refresh_request_tools(&self.session_id);
+            Ok(ChatResponse {
+                message: Message::assistant("summary", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "mock-model".to_owned(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_aborted_compaction_settles_the_prior_request_and_keeps_reloads() {
+        let mut config = HermesConfig::default();
+        config.compression.enabled = false;
+        config.compression.keep_recent_turns = 1;
+        let agent = scripted_agent(config);
+        let session = agent
+            .new_session("compact-request-rollback", "cli")
+            .unwrap();
+        for idx in 0..4 {
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::assistant(
+                        format!(
+                            "Recorded pass {idx} over the session history, confirmed the appended turns alternate roles as the store expects, and kept the payload long enough that a genuine compaction strictly reduces the estimated size of the transcript while the summary the provider renders stays far shorter than the range it replaces."
+                        ),
+                        None,
+                        Vec::new(),
+                    ),
+                )
+                .unwrap();
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::user(format!(
+                        "Requested the {idx} compaction check after reviewing the appended history and asked for the older turns to be summarized once the estimated size clearly drops, keeping the retained boundary on the most recent request verbatim."
+                    )),
+                )
+                .unwrap();
+        }
+        // The session's request published its tool snapshot.
+        let _published = agent.request_tool_definitions(&session.id);
+        let before = agent.session_tool_snapshot(&session.id);
+        assert_eq!(before.generation, 1);
+        let prompt_before = agent.store.load_messages(&session.id).unwrap()[0].clone();
+
+        let racing = agent.clone().with_compression_provider(
+            Arc::new(ReloadingSummaryProvider {
+                store: Arc::clone(&agent.store),
+                session_id: session.id.clone(),
+                agent: agent.clone(),
+            }),
+            "mock-model",
+        );
+        let conflict = racing
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, HermesError::Conflict(_)));
+        assert!(
+            conflict
+                .to_string()
+                .contains("session transcript changed during compaction")
+        );
+
+        // The aborted boundary took back only its own refresh: the reload the
+        // provider published before the boundary's refresh is the settled
+        // live snapshot again, a generation above the published request.
+        let after = agent.session_tool_snapshot(&session.id);
+        assert_eq!(after.generation, 2);
+        assert_eq!(after.owner, before.owner + 1);
+        assert_eq!(after.definitions, before.definitions);
+
+        // The prior prompt is preserved at index 0 and the concurrent append
+        // the provider made is untouched.
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored[0], prompt_before);
+        assert!(stored.iter().any(|message| message.content == "concurrent"));
+    }
+
+    #[tokio::test]
+    async fn a_prompt_less_compaction_stores_the_prompt_after_the_commit() {
+        let mut config = HermesConfig::default();
+        config.compression.enabled = false;
+        config.compression.keep_recent_turns = 1;
+        let agent = scripted_agent(config);
+        let session = agent.new_session("compact-promptless", "cli").unwrap();
+        // Rebuild the transcript without its index-0 system row, the shape a
+        // legacy prompt-less transcript keeps.
+        agent
+            .store
+            .replace_messages_compressed(
+                &session.id,
+                &[
+                    Message::assistant(
+                        "Recorded the first pass over the prompt-less session history, confirmed the appended turns alternate roles as the store expects, and kept the payload long enough that a genuine compaction strictly reduces the estimated size of the transcript while the summary stays far shorter than the range it replaces.",
+                        None,
+                        Vec::new(),
+                    ),
+                    Message::user(
+                        "Requested the first compaction check after reviewing the appended history and asked for the older turns to be summarized once the estimated size clearly drops, keeping the retained boundary on the most recent request verbatim.",
+                    ),
+                    Message::assistant(
+                        "Recorded the second pass over the prompt-less session history, confirmed the transcript still alternates roles as the store expects, and kept the payload long enough that the compaction reduces the estimated size again while the summary the provider renders stays shorter than the replaced range.",
+                        None,
+                        Vec::new(),
+                    ),
+                    Message::user(
+                        "Requested the second compaction check after the earlier review, asked for the older turns to be summarized once the estimated size clearly drops again, and kept the retained boundary on the newest request verbatim so the compacted transcript stays replayable.",
+                    ),
+                    Message::assistant(
+                        "Recorded the third pass over the prompt-less session history, rechecked the alternating roles the store expects, and kept the payload long enough that a genuine compaction still strictly reduces the estimated size of the transcript while the rendered summary stays shorter than the range it replaces.",
+                        None,
+                        Vec::new(),
+                    ),
+                    Message::user(
+                        "Requested the third compaction check after the second review, asked once more for the older turns to be summarized once the estimated size clearly drops, and kept the retained boundary on the newest request verbatim so the compacted transcript stays replayable for the next pass.",
+                    ),
+                ],
+                "rebuilt the fixture without its system row",
+            )
+            .unwrap();
+
+        let outcome = agent
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(outcome.compressed);
+
+        // The compacted transcript archived without its prompt row, so the
+        // session prompt followed the commit as a post-commit annotation:
+        // the compaction still succeeded and index 0 is a system row again.
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored[0].role, Role::System);
+        assert!(stored.len() < 7);
+    }
+
+    #[test]
+    fn a_transcript_only_archive_records_prompt_store_failures_as_annotations() {
+        let agent = scripted_agent(HermesConfig::default());
+        let missing = SessionId("missing-annotation-session".to_owned());
+        let compacted = vec![Message::user("prompt-less")];
+        let mut worker = SessionCompactionArchive::new(&agent, &missing, &[], &compacted, "holder");
+        let mut annotations = PostCommitAnnotations::new();
+        annotations.apply(|| worker.store_prompt_after_commit("rendered prompt"));
+
+        assert!(
+            !annotations.is_clean(),
+            "the missing session makes the separate prompt write fail"
+        );
+        assert_eq!(annotations.failures().len(), 1);
     }
 
     #[tokio::test]

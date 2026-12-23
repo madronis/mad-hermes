@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use hermes_agent::{AIAgent, ApprovalHandler, ApprovalRequest};
+use hermes_agent::{AIAgent, ApprovalHandler, ApprovalRequest, RetryTakebackGuard};
 use hermes_core::{
     AgentEvent, ApprovalChoice, ApprovalMode, HermesError, HermesResult, SecretScope, SessionId,
     SessionMetadata, TokenUsage,
@@ -675,6 +675,56 @@ impl TuiDriver for AgentTuiDriver {
             Ok(Some(format!(
                 "Rolled back workspace to checkpoint for turn {}.",
                 restored.turn
+            )))
+        })
+    }
+
+    fn retry(&self) -> DriverFuture<'_, Option<String>> {
+        Box::pin(async move {
+            // Reserve the turn before taking the exchange back so a concurrent
+            // `switch_session` or `submit_prompt` cannot move the target
+            // session underneath the respawned prompt.
+            let running_guard =
+                self.acquire_idle("a turn is already running; steer or cancel it")?;
+            let session_id = self.active_session.read().await.clone();
+            // Take back the newest user exchange in one transaction; the
+            // returned prompt runs again as a fresh turn.
+            let Some(takeback) = self
+                .agent
+                .take_back_last_user_turn(&session_id)
+                .map_err(|err| self.redact_error(err))?
+            else {
+                return Ok(Some("No user exchange is available to retry.".to_owned()));
+            };
+            // Armed the moment the takeback commits: if this re-run fails,
+            // is cancelled, or its task is aborted mid-turn, the guard
+            // restores the exact exchange and rolls the retry's tombstones
+            // back, so the prior exchange is never destroyed.
+            let retry_guard = RetryTakebackGuard::arm(&self.agent, &session_id, takeback);
+            self.cancel_tx.send_replace(false);
+            let cancel_rx = self.cancel_tx.subscribe();
+            let prompt = retry_guard.prompt().to_owned();
+            let removed_rows = retry_guard.removed_rows();
+            let agent = Arc::clone(&self.agent);
+            tokio::spawn(async move {
+                let _running_guard = running_guard;
+                let mut retry_guard = retry_guard;
+                // `AIAgent::run_turn` emits a single redacted `TurnFailed`
+                // event on error, so the driver avoids duplicating it here.
+                // A failed or cancelled re-run is failure-atomic: the guard
+                // restores the exchange the retry took back exactly, and an
+                // aborted task restores it from `Drop` as well.
+                if let Err(error) = agent.run_turn(&session_id, &prompt, cancel_rx).await {
+                    tracing::warn!(
+                        %error,
+                        "retry re-run failed; the takeback guard restores the removed exchange"
+                    );
+                } else {
+                    retry_guard.disarm();
+                }
+            });
+            Ok(Some(format!(
+                "Retrying the last exchange ({removed_rows} messages removed)."
             )))
         })
     }
@@ -1966,6 +2016,98 @@ mod tests {
         let after = fixture.store.load_messages(&fixture.session_id).unwrap();
         assert!(after.len() < before.len());
         assert!(!fixture.driver.running.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn driver_retry_takes_back_the_exchange_and_runs_the_prompt_again() {
+        let provider: Arc<dyn hermes_providers::types::LlmProvider> =
+            Arc::new(hermes_providers::types::MockProvider::new(vec![
+                ChatResponse {
+                    message: hermes_core::Message::assistant("retried answer", None, Vec::new()),
+                    usage: hermes_core::TokenUsage::default(),
+                    finish_reason: "stop".to_owned(),
+                    model: "mock-model".to_owned(),
+                },
+            ]));
+        let fixture = make_driver_with_provider(
+            false,
+            SecretScope::in_memory(),
+            None,
+            hermes_core::HermesConfig::default(),
+            provider,
+        );
+        let mut events = fixture.driver.subscribe_events().await.unwrap();
+
+        // A session with no user exchange reports there is nothing to retry.
+        let empty = fixture.driver.retry().await.unwrap().unwrap();
+        assert!(empty.contains("No user exchange"), "{empty}");
+        assert!(!fixture.driver.running.load(Ordering::Acquire));
+
+        // An active turn blocks the takeback.
+        fixture.driver.running.store(true, Ordering::Release);
+        let busy = fixture.driver.retry().await.unwrap_err();
+        assert!(matches!(busy, HermesError::Validation(_)));
+        fixture.driver.running.store(false, Ordering::Release);
+
+        fixture
+            .store
+            .append_message(
+                &fixture.session_id,
+                &hermes_core::Message::user("please answer this"),
+            )
+            .unwrap();
+        fixture
+            .store
+            .append_message(
+                &fixture.session_id,
+                &hermes_core::Message::assistant("first answer", None, Vec::new()),
+            )
+            .unwrap();
+
+        let notice = fixture.driver.retry().await.unwrap().unwrap();
+        assert!(
+            notice.contains("Retrying the last exchange") && notice.contains("2 messages"),
+            "{notice}"
+        );
+        loop {
+            if matches!(
+                within_two_seconds(events.recv()).await.unwrap(),
+                AgentEvent::TurnCompleted { .. } | AgentEvent::TurnFailed { .. }
+            ) {
+                break;
+            }
+        }
+        while fixture.driver.running.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+
+        // The exchange was taken back and the prompt ran again as a fresh
+        // turn with a new durable identity.
+        let stored = fixture.store.load_messages(&fixture.session_id).unwrap();
+        let contents: Vec<&str> = stored
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(
+            contents.contains(&"please answer this"),
+            "the taken-back prompt runs again: {contents:?}"
+        );
+        assert!(
+            contents.contains(&"retried answer"),
+            "the fresh turn answered: {contents:?}"
+        );
+        assert!(
+            !contents.contains(&"first answer"),
+            "the taken-back answer is gone: {contents:?}"
+        );
+        assert_eq!(
+            contents
+                .iter()
+                .filter(|content| **content == "please answer this")
+                .count(),
+            1,
+            "the prompt appears exactly once after the retry"
+        );
     }
 
     #[tokio::test]

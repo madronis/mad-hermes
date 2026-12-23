@@ -42,8 +42,9 @@ pub use context::{
     truncate_head_tail,
 };
 pub use display_kinds::{
-    INTERNAL_NOTIFICATION_DISPLAY_KIND, INTERRUPTED_STREAM_DISPLAY_KIND, MACHINERY_DISPLAY_KINDS,
-    PRODUCER_NOTICE_DISPLAY_KINDS, is_machinery_display_kind,
+    HIDDEN_DISPLAY_KINDS, HIDDEN_MARKER_DISPLAY_KIND, INTERNAL_NOTIFICATION_DISPLAY_KIND,
+    INTERRUPTED_STREAM_DISPLAY_KIND, MACHINERY_DISPLAY_KINDS, PRODUCER_NOTICE_DISPLAY_KINDS,
+    is_hidden_display_kind, is_machinery_display_kind,
 };
 pub use effect_fence::{
     EffectFence, FenceKind, FenceStatus, FencedOperation, MAX_EFFECT_FENCE_OPS,

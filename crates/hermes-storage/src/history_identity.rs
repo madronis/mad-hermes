@@ -1,0 +1,770 @@
+//! Display identity resolution for a history query.
+//!
+//! A transcript may hold several copies of one logical message: the live row,
+//! an archived copy left by an in-place compaction, and a copy carried into a
+//! compression child. Copies normally share `message_uid`. A rotation written
+//! before the uid was carried stored the parent's tail in the child under new
+//! uids, so only the display digest (role, content, timestamp, tool columns)
+//! links them. This module resolves those identities once per query and reports
+//! the row ids a display read may show.
+//!
+//! Two rules keep distinct messages distinct:
+//!
+//! * Equal messages with different uids inside one segment are different
+//!   messages. A legacy copy pairs the nth equal message of one segment with
+//!   the nth of another segment, never with another copy in its own segment.
+//! * A carried uid is reserved across every segment before a same-second
+//!   lookalike that appears earlier in the child can claim its number.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+
+/// Durable disposition of one history row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryCopyState {
+    /// Active live row.
+    Live,
+    /// Archived (compacted) generation that is still durable.
+    Archived,
+    /// Taken back by a rewind or `/retry`; it is not a display occurrence.
+    Removed,
+}
+
+/// One row a display query reads, ordered by `id` before resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct HistoryCopy {
+    /// SQLite row id; ordering and tie-breaking use it.
+    pub id: i64,
+    /// Transcript segment the row belongs to (a session or a compression child).
+    pub segment: String,
+    /// Durable per-occurrence identity, when the row carries one.
+    pub uid: Option<String>,
+    /// Durable identities of rows a micro-compaction merged into this one.
+    pub absorbed_uids: Vec<String>,
+    /// Display digest shared by legacy copies of one logical message.
+    pub digest: DisplayDigest,
+    /// Whether this row is live, archived, or taken back.
+    pub state: HistoryCopyState,
+    /// Whether this row is a compaction summary carrier.
+    pub summary: bool,
+    /// Whether this row is model-only and never takes a display slot.
+    pub model_only: bool,
+    /// Whether a later copy of the same identity already supersedes this row.
+    pub later_copy: bool,
+}
+
+impl HistoryCopy {
+    /// Construct a live row with no durable identity.
+    #[must_use]
+    pub fn display(id: i64, segment: impl Into<String>, digest: DisplayDigest) -> Self {
+        Self {
+            id,
+            segment: segment.into(),
+            uid: None,
+            absorbed_uids: Vec::new(),
+            digest,
+            state: HistoryCopyState::Live,
+            summary: false,
+            model_only: false,
+            later_copy: false,
+        }
+    }
+
+    /// Attach a durable per-occurrence identity.
+    #[must_use]
+    pub fn with_uid(mut self, uid: impl Into<String>) -> Self {
+        self.uid = Some(uid.into());
+        self
+    }
+
+    /// Mark this row as the merged carrier of the listed identities.
+    #[must_use]
+    pub fn with_absorbed_uids(mut self, absorbed_uids: Vec<String>) -> Self {
+        self.absorbed_uids = absorbed_uids;
+        self
+    }
+
+    /// Mark this row as taken back.
+    #[must_use]
+    pub fn taken_back(mut self) -> Self {
+        self.state = HistoryCopyState::Removed;
+        self
+    }
+
+    /// Mark this row as an archived generation.
+    #[must_use]
+    pub fn archived(mut self) -> Self {
+        self.state = HistoryCopyState::Archived;
+        self
+    }
+
+    /// Mark this row as a compaction summary carrier.
+    #[must_use]
+    pub fn summary(mut self) -> Self {
+        self.summary = true;
+        self
+    }
+
+    /// Mark this row as model-only.
+    #[must_use]
+    pub fn model_only(mut self) -> Self {
+        self.model_only = true;
+        self
+    }
+
+    /// Mark this row as superseded by a later copy.
+    #[must_use]
+    pub fn later_copy(mut self) -> Self {
+        self.later_copy = true;
+        self
+    }
+}
+
+/// Provider-facing comparison key of a legacy display copy.
+///
+/// Text is never compared directly across logical messages: two equal prompts
+/// on the same clock tick are still two messages. This digest only pairs copies
+/// that a rotation stored under new identities. The payload columns are
+/// compared through their SHA-256 digests, never their plaintext, so a
+/// tombstone can pair with a live lookalike without retaining the removed
+/// payload.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DisplayDigest {
+    /// Stored role discriminator.
+    pub role: String,
+    /// SHA-256 hex digest of the stored text payload.
+    pub content_digest: String,
+    /// Stored second-resolution timestamp.
+    pub timestamp: i64,
+    /// Matching tool-call id, when the row is a tool result.
+    pub tool_call_id: Option<String>,
+    /// Tool name, when the row is a tool result.
+    pub tool_name: Option<String>,
+    /// SHA-256 hex digest of the serialized tool calls.
+    pub tool_calls_digest: String,
+}
+
+impl DisplayDigest {
+    /// Construct the digest of a row with no tool columns.
+    #[must_use]
+    pub fn text(role: impl Into<String>, content: impl Into<String>, timestamp: i64) -> Self {
+        Self {
+            role: role.into(),
+            content_digest: crate::store::sha256_hex_of(&content.into()),
+            timestamp,
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls_digest: crate::store::sha256_hex_of(""),
+        }
+    }
+
+    /// Add the tool columns that make two same-text rows different messages.
+    #[must_use]
+    pub fn with_tools(
+        mut self,
+        tool_call_id: Option<String>,
+        tool_name: Option<String>,
+        tool_calls: impl Into<String>,
+    ) -> Self {
+        self.tool_calls_digest = crate::store::sha256_hex_of(&tool_calls.into());
+        self.tool_call_id = tool_call_id;
+        self.tool_name = tool_name;
+        self
+    }
+
+    /// Construct a tombstone digest directly from persisted hash columns.
+    ///
+    /// The plaintext is unavailable by design: a removed row's payload is
+    /// never retained, so the pairing key is the stored SHA-256 digest.
+    #[must_use]
+    pub fn hashed(
+        role: impl Into<String>,
+        content_digest: impl Into<String>,
+        timestamp: i64,
+        tool_call_id: Option<String>,
+        tool_name: Option<String>,
+        tool_calls_digest: impl Into<String>,
+    ) -> Self {
+        Self {
+            role: role.into(),
+            content_digest: content_digest.into(),
+            timestamp,
+            tool_call_id,
+            tool_name,
+            tool_calls_digest: tool_calls_digest.into(),
+        }
+    }
+}
+
+/// One identity a copy stands for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CopyIdentity {
+    /// Content identity shared by legacy copies across segments.
+    Digest(DisplayDigest),
+    /// A durable per-occurrence identity, including an absorbed one.
+    Uid(String),
+    /// Which equal message of a segment a legacy copy stands for.
+    Nth(usize, DisplayDigest),
+}
+
+/// The rows a display query may show, plus how much identity work it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryResolution {
+    /// Display row ids in transcript order.
+    pub visible_ids: Vec<i64>,
+    /// Distinct identities whose newest copy was taken back.
+    pub removed_identities: usize,
+    /// Identity entries resolved while scanning the query's rows.
+    pub resolved_identities: usize,
+}
+
+/// Resolve the display rows of one history query.
+///
+/// The scanner runs in row-id order, resolves each copy's identities once, and
+/// chooses the newest live row per display slot. A slot whose selected copy
+/// names an identity whose newest copy was taken back stays hidden.
+#[must_use]
+pub fn resolve_history(copies: &[HistoryCopy]) -> HistoryResolution {
+    let lineage = has_uid_lineage(copies);
+    resolve_history_with_lineage(copies, lineage)
+}
+
+/// Resolve display rows while the caller states whether uids span segments.
+///
+/// `lineage` is true when a rotation carried uids between segments, so a legacy
+/// digest may pair copies that do not share a uid. A row set with no lineage
+/// compares durable uids only.
+#[must_use]
+pub fn resolve_history_with_lineage(copies: &[HistoryCopy], lineage: bool) -> HistoryResolution {
+    let mut ordered = copies.to_vec();
+    ordered.sort_by_key(|copy| copy.id);
+    let removed_timestamps: BTreeSet<i64> = ordered
+        .iter()
+        .filter(|copy| copy.state == HistoryCopyState::Removed)
+        .map(|copy| copy.digest.timestamp)
+        .collect();
+    let mut digest_copies = DigestCopies::default();
+    if lineage {
+        digest_copies.reserve_carried(&ordered, &removed_timestamps);
+    }
+    let mut removed_state: BTreeMap<CopyIdentity, bool> = BTreeMap::new();
+    let mut first_slots: BTreeMap<String, DisplayKey> = BTreeMap::new();
+    let mut groups: BTreeMap<DisplayKey, GroupState> = BTreeMap::new();
+    let mut resolved_identities = 0_usize;
+    for copy in &ordered {
+        let identities = build_identities(
+            copy,
+            lineage,
+            &removed_timestamps,
+            &mut digest_copies,
+            &mut resolved_identities,
+        );
+        let removed_now = copy.state == HistoryCopyState::Removed;
+        for identity in &identities {
+            // A digest identity is what an anonymous row stands for, and equal
+            // anonymous rows in one second are indistinguishable, so a removed
+            // digest never comes back: a live lookalike with a higher row id
+            // cannot un-hide it by overwriting the entry. Uid-bearing
+            // identities keep the newest copy's state, because a later row
+            // (a re-sent prompt, a merged carrier) legitimately revives them.
+            let digest_lookalike = matches!(identity, CopyIdentity::Digest(_));
+            match removed_state.entry(identity.clone()) {
+                Entry::Vacant(vacant) => {
+                    vacant.insert(removed_now);
+                }
+                Entry::Occupied(mut occupied) => {
+                    if removed_now || !digest_lookalike {
+                        occupied.insert(removed_now);
+                    }
+                }
+            }
+        }
+        if copy.state == HistoryCopyState::Removed || copy.model_only || copy.later_copy {
+            continue;
+        }
+        let key = display_key(copy, &first_slots);
+        if let Some(uid) = copy.uid.as_deref().filter(|uid| !uid.is_empty()) {
+            first_slots
+                .entry(uid.to_owned())
+                .or_insert_with(|| key.clone());
+            for absorbed in &copy.absorbed_uids {
+                if !absorbed.is_empty() {
+                    first_slots
+                        .entry(absorbed.clone())
+                        .or_insert_with(|| key.clone());
+                }
+            }
+        }
+        let group = groups
+            .entry(key)
+            .or_insert_with(|| GroupState::new(copy.id));
+        group.first_id = group.first_id.min(copy.id);
+        if copy.state == HistoryCopyState::Archived {
+            group.archived.push((copy.id, identities));
+        } else {
+            group.live.push((copy.id, identities));
+        }
+    }
+    let mut shown: Vec<(i64, i64)> = Vec::new();
+    for group in groups.values() {
+        if group.live.len() > 1 {
+            for (id, identities) in &group.live {
+                if !taken_back(identities, &removed_state) {
+                    shown.push((group.first_id, *id));
+                }
+            }
+        } else if let Some((id, identities)) = group.live.first() {
+            if !taken_back(identities, &removed_state) {
+                shown.push((group.first_id, *id));
+            }
+        } else if let Some((id, identities)) = group.archived.first()
+            && !taken_back(identities, &removed_state)
+        {
+            shown.push((group.first_id, *id));
+        }
+    }
+    shown.sort_unstable();
+    let visible_ids = shown.into_iter().map(|(_, id)| id).collect();
+    let removed_identities = removed_state.values().filter(|removed| **removed).count();
+    HistoryResolution {
+        visible_ids,
+        removed_identities,
+        resolved_identities,
+    }
+}
+
+/// The visible row ids of one history query.
+#[must_use]
+pub fn visible_history_ids(copies: &[HistoryCopy]) -> Vec<i64> {
+    resolve_history(copies).visible_ids
+}
+
+/// One display slot's live and archived occurrences.
+#[derive(Debug)]
+struct GroupState {
+    first_id: i64,
+    live: Vec<(i64, Vec<CopyIdentity>)>,
+    archived: Vec<(i64, Vec<CopyIdentity>)>,
+}
+
+impl GroupState {
+    fn new(first_id: i64) -> Self {
+        Self {
+            first_id,
+            live: Vec::new(),
+            archived: Vec::new(),
+        }
+    }
+}
+
+/// A display slot: one row's own slot, or one uid inside one segment.
+///
+/// Rows without a uid are never folded, so equal anonymous rows stay distinct.
+/// A uid is a slot per segment; a carried uid across a rotation is the same
+/// logical message but a separate group, linked by its digest identities.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum DisplayKey {
+    Uid { segment: String, uid: String },
+    Row(i64),
+}
+
+fn taken_back(identities: &[CopyIdentity], removed: &BTreeMap<CopyIdentity, bool>) -> bool {
+    identities
+        .iter()
+        .any(|identity| removed.get(identity).copied().unwrap_or(false))
+}
+
+fn has_uid_lineage(copies: &[HistoryCopy]) -> bool {
+    let mut segments: HashMap<String, String> = HashMap::new();
+    for copy in copies {
+        let Some(uid) = copy.uid.as_deref().filter(|uid| !uid.is_empty()) else {
+            continue;
+        };
+        if let Some(segment) = segments.get(uid) {
+            if segment != &copy.segment {
+                return true;
+            }
+        } else {
+            segments.insert(uid.to_owned(), copy.segment.clone());
+        }
+    }
+    false
+}
+
+fn display_key(copy: &HistoryCopy, first_slots: &BTreeMap<String, DisplayKey>) -> DisplayKey {
+    let Some(uid) = copy.uid.as_deref().filter(|uid| !uid.is_empty()) else {
+        return DisplayKey::Row(copy.id);
+    };
+    if copy.summary {
+        let folded = std::iter::once(uid)
+            .chain(copy.absorbed_uids.iter().map(String::as_str))
+            .filter(|candidate| !candidate.is_empty())
+            .find_map(|candidate| first_slots.get(candidate).cloned());
+        if let Some(key) = folded {
+            return key;
+        }
+    }
+    DisplayKey::Uid {
+        segment: copy.segment.clone(),
+        uid: uid.to_owned(),
+    }
+}
+
+fn build_identities(
+    copy: &HistoryCopy,
+    lineage: bool,
+    removed_timestamps: &BTreeSet<i64>,
+    digest_copies: &mut DigestCopies,
+    resolved_identities: &mut usize,
+) -> Vec<CopyIdentity> {
+    let uid = copy.uid.as_deref().filter(|uid| !uid.is_empty());
+    let legacy = lineage || uid.is_none();
+    let removed = copy.state == HistoryCopyState::Removed;
+    let mut identities = Vec::new();
+    if legacy && (removed || removed_timestamps.contains(&copy.digest.timestamp)) {
+        identities.extend(digest_copies.identities(&copy.digest, &copy.segment, uid, removed));
+    }
+    if let Some(uid) = uid {
+        identities.push(CopyIdentity::Uid(uid.to_owned()));
+    }
+    for absorbed in &copy.absorbed_uids {
+        if !absorbed.is_empty() {
+            identities.push(CopyIdentity::Uid(absorbed.clone()));
+        }
+    }
+    *resolved_identities = resolved_identities.saturating_add(identities.len());
+    identities
+}
+
+/// The legacy digest identities of a display read's rows.
+///
+/// Equal rows with different uids inside one segment are different messages,
+/// so the link pairs the nth equal message of one segment with the nth of
+/// another, never two of the same segment. A carried uid is reserved across
+/// every segment it appears in before any same-second lookalike is numbered.
+#[derive(Debug, Default)]
+struct DigestCopies {
+    segments: HashMap<String, BTreeSet<String>>,
+    numbers: HashMap<DisplayDigest, HashMap<String, usize>>,
+    taken: HashMap<(String, DisplayDigest), BTreeSet<usize>>,
+    next_free: HashMap<(DisplayDigest, Vec<String>), usize>,
+}
+
+impl DigestCopies {
+    /// Reserve each carried uid in every segment that holds a removed copy of
+    /// its timestamp, so an earlier child lookalike cannot claim its number.
+    fn reserve_carried(&mut self, copies: &[HistoryCopy], removed_timestamps: &BTreeSet<i64>) {
+        self.segments.clear();
+        for copy in copies {
+            let Some(uid) = copy.uid.as_deref().filter(|uid| !uid.is_empty()) else {
+                continue;
+            };
+            if removed_timestamps.contains(&copy.digest.timestamp) {
+                self.segments
+                    .entry(uid.to_owned())
+                    .or_default()
+                    .insert(copy.segment.clone());
+            }
+        }
+    }
+
+    /// The identities `uid` stands for inside `segment`.
+    ///
+    /// A removed row carries its numbered identity only, so its removal hides
+    /// that occurrence rather than every equal row. A visible row also carries
+    /// the bare digest so a legacy copy in another segment folds onto it.
+    fn identities(
+        &mut self,
+        digest: &DisplayDigest,
+        segment: &str,
+        uid: Option<&str>,
+        gone: bool,
+    ) -> Vec<CopyIdentity> {
+        let Some(uid) = uid.filter(|uid| !uid.is_empty()) else {
+            return vec![CopyIdentity::Digest(digest.clone())];
+        };
+        let number = self.number_for(digest, segment, uid);
+        self.taken
+            .entry((segment.to_owned(), digest.clone()))
+            .or_default()
+            .insert(number);
+        let nth = CopyIdentity::Nth(number, digest.clone());
+        if gone {
+            vec![nth]
+        } else {
+            vec![nth, CopyIdentity::Digest(digest.clone())]
+        }
+    }
+
+    fn number_for(&mut self, digest: &DisplayDigest, segment: &str, uid: &str) -> usize {
+        if let Some(number) = self
+            .numbers
+            .get(digest)
+            .and_then(|numbers| numbers.get(uid))
+            .copied()
+        {
+            return number;
+        }
+        let mut destinations: Vec<String> = self.segments.get(uid).map_or_else(
+            || vec![segment.to_owned()],
+            |segments| segments.iter().cloned().collect(),
+        );
+        destinations.sort();
+        destinations.dedup();
+        let key = (digest.clone(), destinations.clone());
+        let mut number = self.next_free.get(&key).copied().unwrap_or(0);
+        loop {
+            let blocked = destinations.iter().any(|destination| {
+                self.taken
+                    .get(&(destination.clone(), digest.clone()))
+                    .is_some_and(|numbers| numbers.contains(&number))
+            });
+            if !blocked {
+                break;
+            }
+            number = number.saturating_add(1);
+        }
+        for destination in &destinations {
+            self.taken
+                .entry((destination.clone(), digest.clone()))
+                .or_default()
+                .insert(number);
+        }
+        self.next_free.insert(key, number.saturating_add(1));
+        self.numbers
+            .entry(digest.clone())
+            .or_default()
+            .insert(uid.to_owned(), number);
+        number
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::{
+        CopyIdentity, DisplayDigest, HistoryCopy, resolve_history, resolve_history_with_lineage,
+        visible_history_ids,
+    };
+
+    fn user(text: &str, timestamp: i64) -> DisplayDigest {
+        DisplayDigest::text("user", text, timestamp)
+    }
+
+    fn assistant(text: &str, timestamp: i64) -> DisplayDigest {
+        DisplayDigest::text("assistant", text, timestamp)
+    }
+
+    #[test]
+    fn a_removed_copy_hides_the_parent_copy_it_was_carried_from() {
+        let copies = vec![
+            HistoryCopy::display(1, "parent", user("earlier", 100)).with_uid("parent-q"),
+            HistoryCopy::display(2, "parent", user("continue", 200)).with_uid("carried-q"),
+            HistoryCopy::display(3, "child", user("continue", 200))
+                .with_uid("carried-q")
+                .taken_back(),
+            HistoryCopy::display(4, "child", assistant("new answer", 200))
+                .with_uid("carried-a")
+                .taken_back(),
+        ];
+
+        let resolution = resolve_history(&copies);
+        assert_eq!(resolution.visible_ids, vec![1]);
+        assert!(resolution.removed_identities >= 2);
+    }
+
+    #[test]
+    fn a_later_visible_row_that_absorbed_an_identity_keeps_the_message() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("part", 100))
+                .with_uid("part")
+                .archived(),
+            HistoryCopy::display(2, "s", user("part", 100))
+                .with_uid("part")
+                .taken_back(),
+            HistoryCopy::display(3, "s", user("merged", 100))
+                .with_uid("merged")
+                .with_absorbed_uids(vec!["part".to_owned()])
+                .summary(),
+        ];
+
+        assert_eq!(
+            visible_history_ids(&copies),
+            vec![3],
+            "the merged carrier stands for the archived part it absorbed"
+        );
+    }
+
+    #[test]
+    fn removing_a_merged_question_takes_its_archived_parts_back() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("part one", 100))
+                .with_uid("part-one")
+                .archived(),
+            HistoryCopy::display(2, "s", user("part two", 100))
+                .with_uid("part-two")
+                .archived(),
+            HistoryCopy::display(3, "s", user("merged", 100))
+                .with_uid("merged")
+                .with_absorbed_uids(vec!["part-one".to_owned(), "part-two".to_owned()])
+                .taken_back(),
+            HistoryCopy::display(4, "s", assistant("kept answer", 100)).with_uid("answer"),
+        ];
+
+        assert_eq!(visible_history_ids(&copies), vec![4]);
+    }
+
+    #[test]
+    fn an_equal_question_asked_in_the_same_second_stays_distinct() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("yes", 100))
+                .with_uid("first")
+                .archived(),
+            HistoryCopy::display(2, "s", user("yes", 100)).with_uid("second"),
+            HistoryCopy::display(3, "s", user("yes", 100))
+                .with_uid("second")
+                .taken_back(),
+            HistoryCopy::display(4, "s", assistant("answer", 100)).with_uid("answer"),
+        ];
+
+        assert_eq!(visible_history_ids(&copies), vec![1, 4]);
+    }
+
+    #[test]
+    fn a_carried_identity_is_reserved_before_an_earlier_child_lookalike() {
+        let parent =
+            HistoryCopy::display(1, "parent", user("copied question", 200)).with_uid("carried");
+        let own = HistoryCopy::display(2, "child", user("copied question", 200)).with_uid("own");
+        let carried = HistoryCopy::display(3, "child", user("copied question", 200))
+            .with_uid("carried")
+            .taken_back();
+        let copies = vec![parent, own, carried];
+
+        let resolution = resolve_history_with_lineage(&copies, true);
+        assert_eq!(
+            resolution.visible_ids,
+            vec![2],
+            "taking back the carried uid hides both of its copies and never the child's own"
+        );
+    }
+
+    #[test]
+    fn equal_anonymous_rows_are_never_folded_together() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("same", 100)),
+            HistoryCopy::display(2, "s", user("same", 100)),
+        ];
+
+        assert_eq!(visible_history_ids(&copies), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_removed_legacy_copy_pairs_by_its_occurrence_number() {
+        let parent_first = HistoryCopy::display(1, "parent", user("same", 100)).with_uid("p1");
+        let parent_second = HistoryCopy::display(2, "parent", user("same", 100)).with_uid("p2");
+        let child_first = HistoryCopy::display(3, "child", user("same", 100))
+            .with_uid("c1")
+            .taken_back();
+        let child_second = HistoryCopy::display(4, "child", user("same", 100)).with_uid("c2");
+        let copies = vec![parent_first, parent_second, child_first, child_second];
+
+        let resolution = resolve_history_with_lineage(&copies, true);
+        assert_eq!(
+            resolution.visible_ids,
+            vec![2, 4],
+            "the first equal copy on each side pairs, so removing it leaves the second pair visible"
+        );
+    }
+
+    #[test]
+    fn a_removed_row_without_a_uid_hides_equal_anonymous_rows() {
+        let copies = vec![
+            HistoryCopy::display(1, "parent", user("same", 100)),
+            HistoryCopy::display(2, "child", user("same", 100)).taken_back(),
+        ];
+
+        assert_eq!(visible_history_ids(&copies), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn a_live_anonymous_lookalike_after_a_removed_copy_cannot_unhide_it() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("same", 100)).taken_back(),
+            HistoryCopy::display(2, "s", user("same", 100)),
+        ];
+
+        assert_eq!(
+            visible_history_ids(&copies),
+            Vec::<i64>::new(),
+            "removed-before-live row-id order must not un-hide the removed identity"
+        );
+    }
+
+    #[test]
+    fn a_resend_under_the_removed_uid_keeps_the_newest_copy_visible() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("question", 100))
+                .with_uid("prompt")
+                .taken_back(),
+            HistoryCopy::display(2, "s", user("question", 100)).with_uid("prompt"),
+        ];
+
+        assert_eq!(
+            visible_history_ids(&copies),
+            vec![2],
+            "the re-sent copy under the same durable identity is the newest copy, so it shows"
+        );
+    }
+
+    #[test]
+    fn model_only_and_superseded_rows_never_take_a_display_slot() {
+        let copies = vec![
+            HistoryCopy::display(1, "s", user("shown", 100)).with_uid("shown"),
+            HistoryCopy::display(2, "s", user("hidden", 100))
+                .with_uid("hidden")
+                .model_only(),
+            HistoryCopy::display(3, "s", user("old copy", 100))
+                .with_uid("old")
+                .later_copy(),
+        ];
+
+        assert_eq!(visible_history_ids(&copies), vec![1]);
+    }
+
+    #[test]
+    fn identity_resolution_scans_each_row_once_and_is_stable() {
+        let mut copies = Vec::new();
+        for index in 0..256_i64 {
+            let mut copy = HistoryCopy::display(
+                index,
+                "s",
+                user(if index % 2 == 0 { "even" } else { "odd" }, index),
+            )
+            .with_uid(format!("uid-{index}"));
+            if index % 7 == 0 {
+                copy = copy.taken_back();
+            }
+            copies.push(copy);
+        }
+
+        let first = resolve_history(&copies);
+        let second = resolve_history(&copies);
+        assert_eq!(first, second);
+        assert!(
+            first.resolved_identities <= copies.len().saturating_mul(2),
+            "each row resolves its uid identities at most once"
+        );
+    }
+
+    #[test]
+    fn a_nth_identity_is_only_equal_within_the_same_number() {
+        assert_eq!(
+            CopyIdentity::Nth(0, user("same", 100)),
+            CopyIdentity::Nth(0, user("same", 100))
+        );
+        assert_ne!(
+            CopyIdentity::Nth(0, user("same", 100)),
+            CopyIdentity::Nth(1, user("same", 100))
+        );
+    }
+}

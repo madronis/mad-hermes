@@ -1186,6 +1186,7 @@ mod tests {
         for (action, needle) in [
             (UiAction::Compact, "Context compaction"),
             (UiAction::Undo, "Checkpoint rollback"),
+            (UiAction::Retry, "Retrying the last exchange"),
             (UiAction::ForkSession(Some("branch".to_owned())), "forking"),
             (UiAction::ShowStatus, "session-1"),
             (UiAction::ShowCron, "Cron job"),

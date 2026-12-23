@@ -2612,8 +2612,9 @@ mod tests {
         let store = Arc::new(StateStore::open_in_memory().unwrap());
         let controls = acp_turn_controls(Arc::clone(&store));
         assert!(controls.compression_hold_gate().is_some());
-        // The gate reads the very store the ACP agent persists to.
-        assert_eq!(Arc::strong_count(&store), 2);
+        // Both the compression-hold gate and durable lost-turn recovery hold
+        // clones of the very store the ACP agent persists to.
+        assert_eq!(Arc::strong_count(&store), 3);
     }
 
     #[derive(Clone, Copy)]

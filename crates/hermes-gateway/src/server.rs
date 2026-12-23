@@ -25,8 +25,8 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt, stream};
 use hermes_agent::turn_policy::{SteerEvidence, SteerEvidenceLedger};
 use hermes_agent::{
-    AIAgent, ApprovalHandler, ApprovalRequest, CheckpointDiff, CheckpointInfo, TurnTraceGuard,
-    current_turn_trace, scope_turn_trace,
+    AIAgent, ApprovalHandler, ApprovalRequest, CheckpointDiff, CheckpointInfo, RetryTakebackGuard,
+    TurnTraceGuard, current_turn_trace, scope_turn_trace,
 };
 use hermes_core::{
     AgentEvent, ApprovalAudience, ApprovalChoice, ApprovalMode, GatewayConfig, HermesConfig,
@@ -36,7 +36,9 @@ use hermes_core::{
 use hermes_cron::CronScheduler;
 use hermes_security::approval::{PreapprovedEnableOutcome, PreapprovedRegistry, SkippedReport};
 use hermes_security::{PairingGate, Redactor};
-use hermes_storage::{SessionOrigin, StateStore, WebhookEventClaim, WebhookEventStatus};
+use hermes_storage::{
+    LostTurnAdmissionState, SessionOrigin, StateStore, WebhookEventClaim, WebhookEventStatus,
+};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -55,6 +57,7 @@ use crate::detached::{
     DETACHED_PRUNE_INTERVAL, DETACHED_RESULT_RETENTION_SECS, DetachedDeliveryOutcome,
     DetachedDeliveryRequest, DetachedDisplayKind, DetachedResultDispatcher,
 };
+use crate::lost_turn::{BootRecovery, DiscardTiming, LostTurnOutcome, LostTurnRecovery};
 use crate::protocol::{OpenAiChatResponse, PROTOCOL_VERSION};
 use crate::telegram_poller::TelegramPollerHealth;
 
@@ -168,6 +171,8 @@ const MAX_STEERING_SESSIONS: usize = 1_024;
 const MAX_STEERING_PER_SESSION: usize = 32;
 /// Maximum byte length accepted for a single queued steering instruction (64 KiB).
 const MAX_STEERING_BYTES: usize = 64 * 1024;
+/// Maximum settled steering admissions remembered so a repeated withdrawal is idempotent.
+const MAX_WITHDRAWN_STEERS: usize = 4_096;
 
 /// Maximum number of parked approvals and `call_id` aliases retained by `GatewayApprovalBroker`.
 const MAX_PENDING_APPROVALS: usize = 512;
@@ -2665,6 +2670,18 @@ pub struct CompactSummary {
     pub after_messages: usize,
 }
 
+/// One re-run exchange returned by `GatewayAgent::retry_last_turn`.
+#[derive(Debug, Clone)]
+pub(crate) struct RetryTurn {
+    /// Prompt text of the taken-back exchange, which ran again.
+    #[allow(dead_code)]
+    pub(crate) prompt: String,
+    /// Transcript rows the takeback removed before the re-run.
+    pub(crate) removed_rows: usize,
+    /// The fresh turn's answer.
+    pub(crate) output: TurnOutput,
+}
+
 #[async_trait]
 pub(crate) trait GatewayAgent: Send + Sync {
     async fn execute_turn(
@@ -2889,6 +2906,23 @@ pub(crate) trait GatewayAgent: Send + Sync {
     ) -> HermesResult<CompactSummary> {
         Err(HermesError::Validation(
             "session compaction is not supported by this backend".to_owned(),
+        ))
+    }
+
+    /// Take back the session's last user exchange and run its prompt again.
+    ///
+    /// The takeback and the fresh turn run in one call, so a caller holding
+    /// the session's action guards observes a single serialized exchange.
+    /// `cancel` cooperatively cancels the replacement turn; a re-run that
+    /// fails, is cancelled, or is dropped restores the taken-back exchange.
+    /// `None` means the session has no retryable user exchange.
+    async fn retry_last_turn(
+        &self,
+        _session_id: &SessionId,
+        _cancel: watch::Receiver<bool>,
+    ) -> HermesResult<Option<RetryTurn>> {
+        Err(HermesError::Validation(
+            "session retry is not supported by this backend".to_owned(),
         ))
     }
 
@@ -3317,6 +3351,33 @@ impl GatewayAgent for AIAgent {
         })
     }
 
+    async fn retry_last_turn(
+        &self,
+        session_id: &SessionId,
+        cancel: watch::Receiver<bool>,
+    ) -> HermesResult<Option<RetryTurn>> {
+        let Some(takeback) = AIAgent::take_back_last_user_turn(self, session_id)? else {
+            return Ok(None);
+        };
+        // The re-run is failure-, cancellation-, and abort-atomic: from the
+        // takeback until the fresh turn succeeds, this guard restores the
+        // exact removed exchange and rolls the retry's tombstones back, so a
+        // re-run that errors, is cancelled through `cancel`, or is dropped
+        // mid-turn never destroys the prior exchange.
+        let mut retry_guard = RetryTakebackGuard::arm(self, session_id, takeback);
+        // The takeback and the re-run share this call, so the session's
+        // action guards serialize the whole exchange.
+        let output = self
+            .execute_turn(session_id, retry_guard.prompt(), None, cancel)
+            .await?;
+        retry_guard.disarm();
+        Ok(Some(RetryTurn {
+            prompt: retry_guard.prompt().to_owned(),
+            removed_rows: retry_guard.removed_rows(),
+            output,
+        }))
+    }
+
     async fn list_checkpoints(
         &self,
         session_id: &SessionId,
@@ -3393,6 +3454,7 @@ impl GatewayAgent for AIAgent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlAction {
     Stop,
+    Discard,
     Approve(ApprovalChoice),
     ApproveAll(ApprovalChoice),
     Approvals(String),
@@ -3481,6 +3543,7 @@ pub(crate) fn control_action(input: &str) -> ControlAction {
                 .map_or(ControlAction::None, ControlAction::Approve)
         }
         "/deny" | "/reject" => ControlAction::Approve(ApprovalChoice::Deny),
+        "/discard" if words.next().is_none() => ControlAction::Discard,
         "/approvals" => ControlAction::Approvals(words.collect::<Vec<_>>().join(" ")),
         "/pair" => words.next().map_or(ControlAction::None, |code| {
             ControlAction::Pair(code.to_owned())
@@ -3671,6 +3734,25 @@ pub(crate) enum InputCancelOutcome {
     PreAdmission,
 }
 
+/// Forget a session's lost-turn book once nothing can still use it.
+///
+/// A book stays while any admission is still unknown (the queue pauses behind
+/// it until a `/discard` or a recovery pass settles it) or a drain still owns
+/// the running admission (a worker that is lost later must find its book).
+/// Only a fully settled, drained, and idle book is removed.
+fn prune_finished_lost_turn_book(
+    lost: &mut HashMap<SessionId, LostTurnRecovery>,
+    session_id: &SessionId,
+) {
+    if lost.get(session_id).is_some_and(|recovery| {
+        !recovery.unknown_admission_current()
+            && !recovery.running_admission_current()
+            && recovery.queued_texts().is_empty()
+    }) {
+        lost.remove(session_id);
+    }
+}
+
 /// Shared per-session active-turn cancellation and steering registry.
 #[derive(Default)]
 pub struct TurnControls {
@@ -3678,6 +3760,17 @@ pub struct TurnControls {
     shutting_down: AtomicBool,
     next_generation: AtomicU64,
     steering: Mutex<SteeringBook>,
+    /// Per-session lost-turn recovery book. A worker that exits without
+    /// settling its turn leaves the session's admission unknown, and the
+    /// messages that arrive behind it queue there until a `/discard` or a
+    /// recovery pass settles it.
+    lost_turns: Mutex<HashMap<SessionId, LostTurnRecovery>>,
+    /// Durable store behind the lost-turn admission queue, when one is
+    /// attached. Admissions queued behind a lost turn are persisted here
+    /// before their webhook is acknowledged, and a boot recovery pass
+    /// rehydrates them, so a restart never loses the queue while webhook
+    /// dedupe blocks redelivery.
+    lost_turn_store: Option<Arc<StateStore>>,
     cancel_tombstones: Mutex<CancelTombstones>,
     /// Optional compression hold gate: when present, every admitted fresh
     /// turn waits behind the session's in-flight context compression before
@@ -3685,6 +3778,12 @@ pub struct TurnControls {
     /// unchanged for callers that do not arm it.
     compression_hold: Option<Arc<crate::compression_lock::CompressionHoldGate>>,
 }
+
+/// Maximum sessions the lost-turn book may track at once.
+const MAX_LOST_TURN_SESSIONS: usize = 256;
+
+/// Maximum messages one session may hold queued behind a lost turn.
+const MAX_LOST_TURN_QUEUED: usize = 64;
 
 /// One admitted steering instruction waiting for a turn to take it.
 #[derive(Debug, Clone)]
@@ -3710,6 +3809,11 @@ struct SteeringBook {
     /// Reconciled state of the most recently finished turn, kept for the
     /// interrupted-turn settlement so a lost acknowledgement can be matched.
     last_evidence: HashMap<SessionId, BTreeMap<u64, SteerEvidence>>,
+    /// Tickets already settled by a withdrawal, keyed with the session that
+    /// owned them. A repeated withdrawal of the same suggestion card is
+    /// accepted instead of reported as unknown, while the same ticket number
+    /// in another session stays unknown.
+    withdrawn: BTreeSet<(String, u64)>,
     next_ticket: u64,
 }
 
@@ -3799,6 +3903,30 @@ impl SteeringBook {
     fn prune(&mut self) {
         self.queues.retain(|_, queue| !queue.is_empty());
         self.ledgers.retain(|_, ledger| !ledger.is_empty());
+    }
+
+    /// Remember a withdrawal so the same card can be withdrawn again.
+    ///
+    /// The entry is keyed by the withdrawing session: ticket numbers are
+    /// registry-wide but withdrawal idempotency is per session, so the same
+    /// number in another session still reports an unknown admission. The set
+    /// is bounded by evicting the smallest recorded key once the cap is
+    /// exceeded, which keeps the memory finite while idempotency for recent
+    /// sessions is retained.
+    fn remember_withdrawal(&mut self, session_id: &SessionId, ticket: u64) {
+        self.withdrawn
+            .insert((session_id.as_str().to_owned(), ticket));
+        while self.withdrawn.len() > MAX_WITHDRAWN_STEERS {
+            let Some(smallest) = self.withdrawn.first().cloned() else {
+                break;
+            };
+            self.withdrawn.remove(&smallest);
+        }
+    }
+
+    fn was_withdrawn(&self, session_id: &SessionId, ticket: u64) -> bool {
+        self.withdrawn
+            .contains(&(session_id.as_str().to_owned(), ticket))
     }
 }
 
@@ -4060,12 +4188,23 @@ impl TurnControls {
     /// `store`, within [`crate::compression_lock::DEFAULT_TURN_HOLD_BUDGET`],
     /// on the process-wide hold coordinator.
     pub fn with_store_compression_hold(store: Arc<StateStore>) -> Self {
-        Self::default().with_compression_hold(Arc::new(
-            crate::compression_lock::CompressionHoldGate::new(
-                store,
+        Self::default()
+            .with_compression_hold(Arc::new(crate::compression_lock::CompressionHoldGate::new(
+                Arc::clone(&store),
                 crate::compression_lock::DEFAULT_TURN_HOLD_BUDGET,
-            ),
-        ))
+            )))
+            .with_store(store)
+    }
+
+    /// Attach the durable store behind the lost-turn admission queue.
+    ///
+    /// Admissions queued behind a lost turn persist there before their
+    /// webhook is acknowledged, and a boot recovery pass rehydrates them, so
+    /// a restart never loses the queue while webhook dedupe blocks
+    /// redelivery.
+    pub fn with_store(mut self, store: Arc<StateStore>) -> Self {
+        self.lost_turn_store = Some(store);
+        self
     }
 
     pub(crate) fn ws_control_status(&self, session_id: &SessionId) -> (bool, bool, bool) {
@@ -4215,11 +4354,19 @@ impl TurnControls {
         }
         let evidence = steering.ledger(session_id).withdraw(ticket);
         let Some(evidence) = evidence else {
+            // The card's queue check and the message's arrival can both see the
+            // message, so the owner may send the same withdrawal twice. The
+            // second one has nothing left to withdraw but must not fail.
+            if steering.was_withdrawn(session_id, ticket) {
+                steering.prune();
+                return Ok(false);
+            }
             steering.prune();
             return Err(HermesError::NotFound(
                 "steering admission not found".to_owned(),
             ));
         };
+        steering.remember_withdrawal(session_id, ticket);
         steering.prune();
         Ok(buffered && evidence.is_resendable())
     }
@@ -4235,6 +4382,330 @@ impl TurnControls {
             .lock()
             .ok()
             .and_then(|steering| steering.ledgers.get(session_id)?.evidence(ticket))
+    }
+
+    /// Lock the per-session lost-turn book, recovering from a poisoned lock.
+    fn lock_lost_turns(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, LostTurnRecovery>> {
+        match self.lost_turns.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Mark one durable admission's state, when a store is attached and the
+    /// row still exists. Failures are logged and never abort the in-memory
+    /// transition: the boot recovery pass re-hydrates from whatever rows are
+    /// durable, and an unpersisted transition only costs a duplicate
+    /// execution, never a lost one.
+    fn persist_lost_admission_state(
+        &self,
+        session_id: &SessionId,
+        admission_id: &str,
+        state: LostTurnAdmissionState,
+    ) {
+        let Some(store) = self.lost_turn_store.as_ref() else {
+            return;
+        };
+        if admission_id.starts_with("turn-") {
+            // The turn pipeline's own head admission is never persisted: its
+            // recovery action at boot is to settle or discard, not to re-run.
+            return;
+        }
+        match store.mark_lost_turn_admission(session_id, admission_id, state) {
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    %error,
+                    "failed to persist lost-turn admission state"
+                );
+            }
+        }
+    }
+
+    /// Delete one durable admission after it settled terminally.
+    fn persist_lost_admission_settled(&self, session_id: &SessionId, admission_id: &str) {
+        let Some(store) = self.lost_turn_store.as_ref() else {
+            return;
+        };
+        if admission_id.starts_with("turn-") {
+            return;
+        }
+        match store.delete_lost_turn_admission(session_id, admission_id) {
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    %error,
+                    "failed to settle the durable lost-turn admission"
+                );
+            }
+        }
+    }
+
+    /// Record the admission a drain is about to run for one session.
+    ///
+    /// The admission is identified by the turn's registry generation, so a
+    /// lost exit can be matched back to the turn that never settled. A
+    /// session paused behind a lost turn keeps its queue untouched: a turn
+    /// from a surface that does not queue does not settle the lost admission
+    /// or drain its followers. A turn whose session already owns a claimed
+    /// queued follower IS that follower's execution, so no duplicate
+    /// admission is recorded for it.
+    pub(crate) fn note_turn_admission(
+        &self,
+        session_id: &SessionId,
+        admission_id: u64,
+        text: &str,
+    ) {
+        let mut lost = self.lock_lost_turns();
+        if lost.len() >= MAX_LOST_TURN_SESSIONS && !lost.contains_key(session_id) {
+            return;
+        }
+        let recovery = lost.entry(session_id.clone()).or_default();
+        if recovery.unknown_admission_current() || recovery.running_admission_current() {
+            return;
+        }
+        recovery.submit(format!("turn-{admission_id}"), text);
+        recovery.begin_next();
+    }
+
+    /// Settle the session's running admission after its worker returned.
+    ///
+    /// A claimed queued follower settles only after a successful turn; on
+    /// error or cancellation it is requeued so its message stays recoverable
+    /// for a later drain. A head admission settles on any return, because
+    /// its outcome was already reported to the chat.
+    pub(crate) fn note_turn_returned(&self, session_id: &SessionId, succeeded: bool) {
+        let mut lost = self.lock_lost_turns();
+        let mut settled_id: Option<String> = None;
+        let mut requeued_id: Option<String> = None;
+        if let Some(recovery) = lost.get_mut(session_id) {
+            let running = recovery.running_admission().map(str::to_owned);
+            let was_follower = recovery.running_from_queue();
+            recovery.settle_running_after_turn(succeeded);
+            match (running.as_deref(), was_follower, succeeded) {
+                (Some(id), true, true) => settled_id = Some(id.to_owned()),
+                (Some(id), true, false) => requeued_id = Some(id.to_owned()),
+                _ => {}
+            }
+        }
+        prune_finished_lost_turn_book(&mut lost, session_id);
+        drop(lost);
+        if let Some(id) = settled_id {
+            self.persist_lost_admission_settled(session_id, &id);
+        }
+        if let Some(id) = requeued_id {
+            self.persist_lost_admission_state(session_id, &id, LostTurnAdmissionState::Queued);
+        }
+    }
+
+    /// Record that the session's running worker exited without settling.
+    ///
+    /// A head admission stays `unknown`, so the session's queue pauses behind
+    /// it until a `/discard` or a recovery pass settles it. A claimed queued
+    /// follower requeues instead: its text is fully known, so the message
+    /// stays recoverable for the next drain.
+    pub(crate) fn note_worker_exit(&self, session_id: &SessionId) {
+        let mut lost = self.lock_lost_turns();
+        let mut requeued_id: Option<String> = None;
+        if let Some(recovery) = lost.get_mut(session_id) {
+            let was_follower = recovery.running_from_queue();
+            let id = recovery.lose_running();
+            if was_follower {
+                requeued_id = id;
+            }
+        }
+        drop(lost);
+        if let Some(id) = requeued_id {
+            self.persist_lost_admission_state(session_id, &id, LostTurnAdmissionState::Queued);
+        }
+    }
+
+    /// Whether the session's lost-turn queue would admit `text` right now.
+    ///
+    /// The check alone queues nothing; the durable queue path persists the
+    /// payload first and then submits through [`Self::submit_lost_admission`].
+    pub(crate) fn would_queue_behind_lost_turn(&self, session_id: &SessionId) -> bool {
+        let lost = self.lock_lost_turns();
+        lost.get(session_id).is_some_and(|recovery| {
+            recovery.unknown_admission_current()
+                && recovery.queued_texts().len() < MAX_LOST_TURN_QUEUED
+        })
+    }
+
+    /// Queue one durably persisted admission into the in-memory queue.
+    ///
+    /// Returns `false` when the queue no longer admits it - the lost turn
+    /// settled or the per-session queue cap was reached while the payload
+    /// persisted - in which case the caller removes the durable row and falls
+    /// through to ordinary admission.
+    pub(crate) fn submit_lost_admission(
+        &self,
+        session_id: &SessionId,
+        admission_id: &str,
+        text: &str,
+    ) -> bool {
+        let mut lost = self.lock_lost_turns();
+        let Some(recovery) = lost.get_mut(session_id) else {
+            return false;
+        };
+        if !recovery.unknown_admission_current()
+            || recovery.queued_texts().len() >= MAX_LOST_TURN_QUEUED
+        {
+            return false;
+        }
+        let queued = recovery.submit_follower(admission_id, text);
+        recovery.wake();
+        queued
+    }
+
+    /// Settle the session's lost turns the way a `/discard` does and report
+    /// whether the chat's queue may now run.
+    ///
+    /// The discard lands after the lost exit paused the queue, so the drain
+    /// settles the row; the queue is then drained one follower at a time
+    /// through [`Self::claim_next_lost_turn_follower`].
+    pub(crate) fn discard_lost_turn_followers(&self, session_id: &SessionId) -> bool {
+        let mut lost = self.lock_lost_turns();
+        let Some(recovery) = lost.get_mut(session_id) else {
+            return false;
+        };
+        let outcome = recovery.exit_lost_worker(DiscardTiming::AfterPause, 0);
+        prune_finished_lost_turn_book(&mut lost, session_id);
+        matches!(outcome, LostTurnOutcome::Runnable)
+    }
+
+    /// Claim the next queued follower for one drain to execute.
+    ///
+    /// Only one admission at a time is claimed, and the caller settles it
+    /// through [`Self::note_turn_returned`] (or
+    /// [`Self::settle_claimed_lost_admission`] when the drain runs the turn
+    /// directly) only after the turn returned successfully; a failed or
+    /// interrupted follower is requeued so its message stays recoverable.
+    pub(crate) fn claim_next_lost_turn_follower(&self, session_id: &SessionId) -> Option<String> {
+        let mut lost = self.lock_lost_turns();
+        if lost
+            .get(session_id)
+            .is_some_and(super::lost_turn::LostTurnRecovery::running_admission_current)
+        {
+            return None;
+        }
+        let recovery = lost.get_mut(session_id)?;
+        let text = recovery.claim_next_follower()?;
+        let claimed_id = recovery.running_admission().map(str::to_owned);
+        drop(lost);
+        if let Some(id) = claimed_id {
+            self.persist_lost_admission_state(session_id, &id, LostTurnAdmissionState::Running);
+        }
+        Some(text)
+    }
+
+    /// Settle or requeue the session's claimed follower after its turn.
+    ///
+    /// Drains that run a follower's turn directly - the boot recovery pass,
+    /// which bypasses the turn pipeline - settle their own claim here, so the
+    /// admission only settles after a successful execution.
+    pub(crate) fn settle_claimed_lost_admission(&self, session_id: &SessionId, succeeded: bool) {
+        self.note_turn_returned(session_id, succeeded);
+    }
+
+    /// Whether the session still holds an admission a lost worker left
+    /// unknown.
+    pub(crate) fn lost_turn_paused(&self, session_id: &SessionId) -> bool {
+        let lost = self.lock_lost_turns();
+        lost.get(session_id)
+            .is_some_and(LostTurnRecovery::unknown_admission_current)
+    }
+
+    /// Sessions currently paused behind an unknown admission.
+    pub(crate) fn lost_turn_sessions(&self) -> Vec<SessionId> {
+        let lost = self.lock_lost_turns();
+        lost.iter()
+            .filter(|(_, recovery)| recovery.unknown_admission_current())
+            .map(|(session_id, _)| session_id.clone())
+            .collect()
+    }
+
+    /// Sessions whose lost-turn queue holds a claimable follower and nothing
+    /// unknown, so a drain may run their queue now.
+    pub(crate) fn queued_lost_turn_sessions(&self) -> Vec<SessionId> {
+        let lost = self.lock_lost_turns();
+        lost.iter()
+            .filter(|(_, recovery)| recovery.has_claimable_follower())
+            .map(|(session_id, _)| session_id.clone())
+            .collect()
+    }
+
+    /// Rehydrate the durable lost-turn admission queue from the store.
+    ///
+    /// Every unsettled persisted admission returns as a queued follower of its
+    /// session, oldest first; a row persisted as `running` was claimed by a
+    /// drain the previous process was executing when it died, so it requeues
+    /// as an interrupted execution whose message must stay recoverable.
+    /// Submission is idempotent by identifier, so a pass that runs twice
+    /// re-submits nothing new. Returns how many admissions were rehydrated.
+    pub(crate) fn hydrate_lost_turns_from_store(&self) -> HermesResult<usize> {
+        let Some(store) = self.lost_turn_store.as_ref() else {
+            return Ok(0);
+        };
+        let records = store.list_unsettled_lost_turn_admissions()?;
+        let mut rehydrated = 0_usize;
+        let mut lost = self.lock_lost_turns();
+        for record in records {
+            if lost.len() >= MAX_LOST_TURN_SESSIONS && !lost.contains_key(&record.session_id) {
+                tracing::warn!(
+                    session_id = %record.session_id,
+                    "lost-turn book is at its session cap; a durable admission stays on disk"
+                );
+                continue;
+            }
+            let recovery = lost.entry(record.session_id.clone()).or_default();
+            if recovery.state(&record.admission_id).is_some() {
+                continue;
+            }
+            recovery.submit_follower(record.admission_id.clone(), record.text.clone());
+            if record.state == LostTurnAdmissionState::Running {
+                // A claimed admission the previous process was executing is
+                // an interrupted execution: its outcome is unknown, so the
+                // message requeues for the next drain instead of being lost.
+                if store
+                    .mark_lost_turn_admission(
+                        &record.session_id,
+                        &record.admission_id,
+                        LostTurnAdmissionState::Queued,
+                    )
+                    .is_err()
+                {
+                    tracing::warn!(
+                        session_id = %record.session_id,
+                        "failed to requeue a durable lost-turn admission claimed before a restart"
+                    );
+                }
+            }
+            rehydrated = rehydrated.saturating_add(1);
+        }
+        Ok(rehydrated)
+    }
+
+    /// One boot recovery pass over a session.
+    ///
+    /// A pass that finds the row already settled - by a concurrent
+    /// `/discard` or a racing recovery pass - reports the chat's queue
+    /// runnable; a row that is still unknown right now keeps the queue
+    /// paused.
+    pub(crate) fn recover_lost_turn_at_boot(
+        &self,
+        session_id: &SessionId,
+        recovery: BootRecovery,
+    ) -> LostTurnOutcome {
+        let mut lost = self.lock_lost_turns();
+        let Some(book) = lost.get_mut(session_id) else {
+            return LostTurnOutcome::Runnable;
+        };
+        let outcome = book.recover_at_boot(recovery);
+        prune_finished_lost_turn_book(&mut lost, session_id);
+        outcome
     }
 
     /// Close the steering ledger of a finished turn and return its
@@ -4605,11 +5076,23 @@ impl Drop for ActiveTurn {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lost = active.get(&self.session_id).is_some_and(|slot| {
+            slot.generation == self.generation && slot.phase == ActiveTurnPhase::Running
+        });
         if active
             .get(&self.session_id)
             .is_some_and(|slot| slot.generation == self.generation)
         {
             active.remove(&self.session_id);
+        }
+        drop(active);
+        if lost {
+            // A slot still in the Running phase means the worker exited
+            // without storing its result - the turn task was aborted or
+            // dropped mid-flight. The session's admission stays unknown, so
+            // the chat's queue pauses behind it until a `/discard` or a
+            // recovery pass settles it.
+            self.controls.note_worker_exit(&self.session_id);
         }
     }
 }
@@ -4847,7 +5330,9 @@ async fn run_control_command(
     approval_broker: Option<&Arc<GatewayApprovalBroker>>,
     session_id: &SessionId,
     prompt: &str,
+    events: Option<EventSender>,
     approval_context: Option<&TurnApprovalContext>,
+    prebooked: &mut Option<(watch::Receiver<bool>, ActiveTurn)>,
 ) -> HermesResult<Option<TurnOutput>> {
     match control_action(prompt) {
         ControlAction::Stop => {
@@ -4864,6 +5349,60 @@ async fn run_control_command(
             Err(HermesError::Cancelled(
                 "turn stopped by control command".to_owned(),
             ))
+        }
+        ControlAction::Discard => {
+            // The person's discard settles the lost turn; the followers
+            // already queued behind it run in this same drain, one at a time:
+            // each follower is claimed as its own turn and settles only after
+            // that turn succeeded, so a drain lost or failed mid-follower
+            // leaves every remaining message recoverable.
+            controls.discard_lost_turn_followers(session_id);
+            // The `/discard` message's own reservation is released first so
+            // each follower can claim the session itself.
+            *prebooked = None;
+            let mut content = String::new();
+            let mut usage = TokenUsage::default();
+            let mut claimed_any = false;
+            while let Some(text) = controls.claim_next_lost_turn_follower(session_id) {
+                claimed_any = true;
+                // The recursion is boxed: the drain re-enters the turn
+                // pipeline for each follower, and a boxed future keeps the
+                // mutually recursive pair finite.
+                let output = Box::pin(run_controlled_turn_traced(
+                    Arc::clone(agent),
+                    Arc::clone(controls),
+                    approval_broker.cloned(),
+                    session_id.clone(),
+                    text,
+                    events.clone(),
+                    None,
+                    approval_context.cloned(),
+                ))
+                .await;
+                match output {
+                    Ok(output) => {
+                        if !content.is_empty() {
+                            content.push_str("\n\n");
+                        }
+                        content.push_str(&output.content);
+                        usage.add_assign(output.usage);
+                    }
+                    Err(error) => {
+                        // The failed follower requeued inside the turn
+                        // pipeline's settlement, and the later followers
+                        // keep their queued positions: stop the drain and
+                        // surface the error so nothing is lost.
+                        return Err(error);
+                    }
+                }
+            }
+            if !claimed_any {
+                return Ok(Some(TurnOutput {
+                    content: "No lost turn to discard.".to_owned(),
+                    usage: TokenUsage::default(),
+                }));
+            }
+            Ok(Some(TurnOutput { content, usage }))
         }
         ControlAction::Approve(choice) => {
             let settled = approval_broker.and_then(|broker| match approval_context {
@@ -4957,13 +5496,16 @@ async fn run_controlled_turn_traced(
     prebooked: Option<(watch::Receiver<bool>, ActiveTurn)>,
     approval_context: Option<TurnApprovalContext>,
 ) -> HermesResult<TurnOutput> {
+    let mut prebooked = prebooked;
     if let Some(output) = run_control_command(
         &agent,
         &controls,
         approval_broker.as_ref(),
         &session_id,
         &prompt,
+        events.clone(),
         approval_context.as_ref(),
+        &mut prebooked,
     )
     .await?
     {
@@ -5025,6 +5567,10 @@ async fn run_controlled_turn_traced(
     // begin must leave every queued instruction untouched, and a drain must
     // never be stamped as delivered when nothing ran. Instructions bound to
     // another generation are the turn's to discard, never to inject.
+    // The session authority records the admission this drain is running, so a
+    // worker that exits without settling leaves an unknown row the chat's
+    // queue pauses behind.
+    controls.note_turn_admission(&session_id, active.generation(), &prompt);
     let queued = controls.take_steering(&session_id, active.generation());
     let steering_metadata = steering_submission_metadata(&queued);
     let prompt = if queued.is_empty() {
@@ -5095,6 +5641,9 @@ async fn run_controlled_turn_traced(
     // final events are emitted, but atomically close it to Stop and steer before doing any of that
     // work. This is the Rust equivalent of storing a claim's return result before settlement.
     let _ = active.mark_returned();
+    // A claimed queued follower settles only on a successful turn; a failed
+    // or cancelled one requeues so its message stays recoverable.
+    controls.note_turn_returned(&session_id, output.is_ok());
     let deferred = output
         .as_ref()
         .err()
@@ -12729,7 +13278,7 @@ async fn dispatch_webhook_message(
                 }),
             ));
         }
-        ControlAction::Pair(_) | ControlAction::None => {}
+        ControlAction::Pair(_) | ControlAction::Discard | ControlAction::None => {}
     }
     if text.trim().is_empty() {
         if let Err(error) =
@@ -12738,6 +13287,43 @@ async fn dispatch_webhook_message(
             return Err(hermes_error(&error, state.secrets()));
         }
         return Ok((StatusCode::ACCEPTED, json!({ "accepted": true })));
+    }
+    let plain_turn = matches!(control_action(text), ControlAction::None);
+    // A session paused behind a lost worker queues the message instead of
+    // running it: the person's `/discard` or a recovery pass settles the lost
+    // turn, and the queue runs in that same drain. The payload persists
+    // durably BEFORE the webhook event is acknowledged as completed, so a
+    // process restart rehydrates the queue instead of losing the message to
+    // webhook dedupe.
+    if plain_turn && state.controls.would_queue_behind_lost_turn(&session_id) {
+        match queue_behind_lost_turn_durably(state, &session_id, text).await {
+            Ok(true) => {
+                let response = json!({
+                    "accepted": true,
+                    "queued_behind_lost_turn": true,
+                    "session_id": session_id,
+                });
+                if let Err(error) =
+                    finish_webhook_attempt(state, &mut claim_guard, WebhookEventStatus::Completed)
+                        .await
+                {
+                    return Err(hermes_error(&error, state.secrets()));
+                }
+                return Ok((StatusCode::ACCEPTED, response));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // The payload is not durably queued, so the event is never
+                // acknowledged as completed: webhook dedupe stays open for
+                // redelivery instead of silently dropping the message.
+                return Err(release_webhook_claim(
+                    state,
+                    &mut claim_guard,
+                    hermes_error(&error, state.secrets()),
+                )
+                .await);
+            }
+        }
     }
     let Ok(_turn_permit) = Arc::clone(&state.turn_permits).try_acquire_owned() else {
         return Err(release_webhook_claim(
@@ -13255,6 +13841,65 @@ impl Drop for WebhookClaimGuard {
             }
         });
     }
+}
+
+/// Persist one lost-turn follower durably, then queue it in memory.
+///
+/// The payload is committed to the store BEFORE the caller acknowledges the
+/// webhook event as completed, so a process restart rehydrates the queue
+/// instead of losing the message while webhook dedupe blocks redelivery. An
+/// in-memory queue that stopped admitting - the lost turn settled, or the
+/// per-session cap was reached while the payload persisted - removes the
+/// durable row again and reports `false`, so the message falls through to
+/// ordinary admission and is not replayed at the next boot.
+async fn queue_behind_lost_turn_durably(
+    state: &Arc<RuntimeState>,
+    session_id: &SessionId,
+    text: &str,
+) -> HermesResult<bool> {
+    let store = Arc::clone(&state.store);
+    let owned_session = session_id.clone();
+    let owned_text = text.to_owned();
+    let admission_id = match run_blocking_storage(&state.storage_permits, move || {
+        store.record_lost_turn_admission(&owned_session, &owned_text)
+    })
+    .await
+    {
+        Ok(admission_id) => admission_id,
+        // A payload the durable queue refuses to retain (an oversized text,
+        // for example) is queued nowhere: fall through to ordinary
+        // admission instead of failing the delivery.
+        Err(HermesError::Validation(reason)) => {
+            tracing::warn!(
+                session_id = %session_id,
+                reason,
+                "lost-turn payload is not durably retainable; running it now"
+            );
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let controls = Arc::clone(&state.controls);
+    if !controls.submit_lost_admission(session_id, &admission_id, text) {
+        // The queue stopped admitting while the payload persisted: remove
+        // the durable row so the ordinary admission is not replayed at the
+        // next boot.
+        let store = Arc::clone(&state.store);
+        let owned_session = session_id.clone();
+        let owned_admission = admission_id;
+        if let Err(error) = run_blocking_storage(&state.storage_permits, move || {
+            store.delete_lost_turn_admission(&owned_session, &owned_admission)
+        })
+        .await
+        {
+            tracing::warn!(
+                %error,
+                "failed to remove an unqueued durable lost-turn admission"
+            );
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 async fn release_webhook_claim(
@@ -14004,7 +14649,7 @@ fn reclaim_all_stale_webhook_events(store: &StateStore, lease_secs: i64) -> Herm
 }
 
 fn spawn_webhook_reclaim_task(
-    store: Arc<StateStore>,
+    runtime: Arc<RuntimeState>,
     interval: Duration,
     lease_secs: i64,
     mut shutdown: watch::Receiver<bool>,
@@ -14017,7 +14662,7 @@ fn spawn_webhook_reclaim_task(
             tokio::select! {
                 () = wait_for_shutdown(&mut shutdown) => break,
                 _ = ticker.tick() => {
-                    let store = Arc::clone(&store);
+                    let store = Arc::clone(&runtime.store);
                     match tokio::task::spawn_blocking(move || {
                         reclaim_all_stale_webhook_events(&store, lease_secs)
                     })
@@ -14033,6 +14678,14 @@ fn spawn_webhook_reclaim_task(
                         Err(error) => {
                             tracing::warn!(%error, "periodic webhook reclaim task aborted");
                         }
+                    }
+                    // Every sweep is another recovery pass for sessions paused
+                    // behind a lost worker: a row a concurrent `/discard`
+                    // already settled runs its queue here, and a row that is
+                    // still unknown stays paused.
+                    let recovered = recover_lost_turns_at_boot(&runtime).await;
+                    if recovered > 0 {
+                        tracing::info!(recovered, "periodic recovery pass ran lost-turn queues");
                     }
                 }
             }
@@ -14091,6 +14744,97 @@ fn spawn_detached_prune_task(
     })
 }
 
+/// Run one session's claimed lost-turn followers, one at a time.
+///
+/// Each follower is claimed as its own turn and settles only after that turn
+/// returned successfully; an error or interruption requeues the current
+/// follower and leaves the later ones queued, so every message stays
+/// recoverable for a later drain. Returns how many followers executed.
+async fn run_lost_turn_followers(runtime: &Arc<RuntimeState>, session_id: &SessionId) -> usize {
+    let mut executed = 0_usize;
+    while let Some(text) = runtime.controls.claim_next_lost_turn_follower(session_id) {
+        match runtime
+            .agent
+            .execute_turn(session_id, &text, None, watch::channel(false).1)
+            .await
+        {
+            Ok(_) => {
+                executed = executed.saturating_add(1);
+                runtime
+                    .controls
+                    .settle_claimed_lost_admission(session_id, true);
+            }
+            Err(error) => {
+                // The failed follower requeues and the later followers keep
+                // their queued positions; stop this drain so the messages
+                // stay recoverable for the next pass.
+                runtime
+                    .controls
+                    .settle_claimed_lost_admission(session_id, false);
+                tracing::warn!(
+                    session_id = %session_id,
+                    %error,
+                    "recovery could not run a message queued behind a lost turn"
+                );
+                break;
+            }
+        }
+    }
+    executed
+}
+
+/// One boot recovery pass over every session a lost worker left paused.
+///
+/// Durable admissions queued behind a lost turn are rehydrated from the store
+/// first, so a restart recovers the queue even though webhook dedupe blocks
+/// redelivery of the payloads. Each pass then re-reads its session before
+/// settling: a concurrent `/discard` (or a racing recovery pass) may already
+/// have settled the row, in which case the chat's queue runs here; a row that
+/// is still unknown right now keeps its queue paused. Returns how many
+/// sessions ran their queue.
+async fn recover_lost_turns_at_boot(runtime: &Arc<RuntimeState>) -> usize {
+    // Rehydrate the durable queue before listing the books, so persisted
+    // followers join their sessions before any pass claims them. A failed
+    // rehydrate is logged and never aborts the pass: the in-memory books
+    // still recover, and the durable rows simply stay on disk for the next
+    // boot.
+    let controls = Arc::clone(&runtime.controls);
+    if let Err(error) = run_blocking_storage(&runtime.storage_permits, move || {
+        controls.hydrate_lost_turns_from_store()
+    })
+    .await
+    {
+        tracing::warn!(
+            %error,
+            "boot recovery could not rehydrate durable lost-turn admissions"
+        );
+    }
+    let mut recovered_sessions: BTreeSet<String> = BTreeSet::new();
+    for session_id in runtime.controls.lost_turn_sessions() {
+        let recovery = if runtime.controls.lost_turn_paused(&session_id) {
+            BootRecovery::Unresolved
+        } else {
+            BootRecovery::AnotherPassSettled
+        };
+        if let LostTurnOutcome::Runnable = runtime
+            .controls
+            .recover_lost_turn_at_boot(&session_id, recovery)
+            && run_lost_turn_followers(runtime, &session_id).await > 0
+        {
+            recovered_sessions.insert(session_id.as_str().to_owned());
+        }
+    }
+    // Sessions with a runnable queue and nothing unknown - a hydrated
+    // durable queue, or a discard that settled while the passes ran - drain
+    // their followers here too.
+    for session_id in runtime.controls.queued_lost_turn_sessions() {
+        if run_lost_turn_followers(runtime, &session_id).await > 0 {
+            recovered_sessions.insert(session_id.as_str().to_owned());
+        }
+    }
+    recovered_sessions.len()
+}
+
 async fn serve_runtime(
     listener: TcpListener,
     runtime: Arc<RuntimeState>,
@@ -14108,6 +14852,14 @@ async fn serve_runtime(
     if reclaimed > 0 {
         tracing::warn!(reclaimed, "reclaimed stale processing webhook events");
     }
+    // Boot recovery settles sessions whose lost workers left their queue
+    // paused: a row a concurrent `/discard` or racing pass already settled
+    // runs its queue here, and a row that is still unknown stays paused
+    // until a person discards it or a later recovery pass settles it.
+    let recovered = recover_lost_turns_at_boot(&runtime).await;
+    if recovered > 0 {
+        tracing::warn!(recovered, "recovered lost turns at boot");
+    }
     let pruned = {
         let store = Arc::clone(&runtime.store);
         let now_secs = OffsetDateTime::now_utc().unix_timestamp();
@@ -14121,7 +14873,7 @@ async fn serve_runtime(
         tracing::info!(pruned, "pruned expired detached results at startup");
     }
     let mut reclaim_task = spawn_webhook_reclaim_task(
-        Arc::clone(&runtime.store),
+        Arc::clone(&runtime),
         WEBHOOK_RECLAIM_INTERVAL,
         WEBHOOK_PROCESSING_LEASE_SECS,
         shutdown.clone(),
@@ -14334,7 +15086,9 @@ pub(crate) fn build_runtime_for_test_with_options(
         2,
         hermes_cron::MissedRunPolicy::RunOnce,
     )?);
-    let controls = Arc::new(TurnControls::default());
+    // Test controls carry the store exactly like production, so durable
+    // lost-turn admission bookkeeping is exercised end-to-end.
+    let controls = Arc::new(TurnControls::default().with_store(Arc::clone(&store)));
     let bearer_token = normalize_secret(options.bearer_token);
     let webhook_secret = normalize_secret(options.webhook_secret);
     let whatsapp_app_secret = normalize_secret(options.whatsapp_app_secret);
@@ -14864,7 +15618,7 @@ mod approval_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod turn_control_tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     use super::*;
 
@@ -16146,10 +16900,10 @@ mod turn_control_tests {
         assert!(controls.withdraw_steer(&session, ticket).unwrap());
         assert_eq!(controls.steer_evidence(&session, ticket), None);
         assert!(controls.take_steering(&session, 1).is_empty());
-        assert!(matches!(
-            controls.withdraw_steer(&session, ticket),
-            Err(HermesError::NotFound(_))
-        ));
+        assert!(
+            !controls.withdraw_steer(&session, ticket).unwrap(),
+            "a repeated withdrawal of the same card is accepted"
+        );
 
         let delivered = controls.admit_steer(&session, "second").unwrap();
         let _ = controls.take_steering(&session, 1);
@@ -16159,10 +16913,505 @@ mod turn_control_tests {
         );
         // A turn already took it: it never runs again.
         assert!(!controls.withdraw_steer(&session, delivered).unwrap());
+        assert!(
+            !controls.withdraw_steer(&session, delivered).unwrap(),
+            "a repeated withdrawal of a delivered card is accepted too"
+        );
+    }
+
+    #[test]
+    fn withdrawal_idempotency_is_scoped_to_the_withdrawing_session() {
+        let controls = TurnControls::default();
+        let session = SessionId("steer-withdraw-owner".to_owned());
+        let other = SessionId("steer-withdraw-other".to_owned());
+        let ticket = controls
+            .admit_steer(&session, "owner's correction")
+            .unwrap();
+
+        assert!(controls.withdraw_steer(&session, ticket).unwrap());
+
+        // The same ticket number in another session was never admitted there:
+        // withdrawing it reports an unknown admission instead of borrowing the
+        // owner session's idempotency.
         assert!(matches!(
-            controls.withdraw_steer(&session, delivered),
+            controls.withdraw_steer(&other, ticket),
             Err(HermesError::NotFound(_))
         ));
+        // The owner session keeps its own repeated-withdrawal idempotency.
+        assert!(!controls.withdraw_steer(&session, ticket).unwrap());
+    }
+
+    /// Queue one follower behind the session's lost turn the way the durable
+    /// webhook path submits a persisted admission: the book still holds an
+    /// unknown admission and the per-session queue cap has room.
+    fn queue_follower_behind_lost_turn(
+        controls: &Arc<TurnControls>,
+        session: &SessionId,
+        text: &str,
+    ) -> bool {
+        static NEXT_ADMISSION: AtomicU64 = AtomicU64::new(0);
+        let admission = NEXT_ADMISSION
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let mut lost = controls.lock_lost_turns();
+        let Some(recovery) = lost.get_mut(session) else {
+            return false;
+        };
+        if !recovery.unknown_admission_current()
+            || recovery.queued_texts().len() >= MAX_LOST_TURN_QUEUED
+        {
+            return false;
+        }
+        let queued = recovery.submit_follower(format!("queued-{admission}"), text);
+        recovery.wake();
+        queued
+    }
+
+    /// A turn worker that gates its first completion so a test can lose it.
+    struct GatedLostTurnAgent {
+        turn_calls: Arc<AtomicUsize>,
+        turn_started: Mutex<mpsc::UnboundedSender<()>>,
+        block_first: AtomicBool,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for GatedLostTurnAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            prompt: &str,
+            _events: Option<EventSender>,
+            mut cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            self.turn_calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_first.swap(false, Ordering::SeqCst) {
+                let _ = self.turn_started.lock().unwrap().send(());
+                // Park until the test aborts the turn task: the dropped
+                // future is the lost worker.
+                let _ = cancel.changed().await;
+                return Err(HermesError::Cancelled("lost turn was cancelled".to_owned()));
+            }
+            Ok(TurnOutput {
+                content: format!("ran:{prompt}"),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    /// Lose one worker through the real turn pipeline and return the
+    /// resulting paused session.
+    async fn lose_one_turn(
+        agent: &Arc<GatedLostTurnAgent>,
+        controls: &Arc<TurnControls>,
+        session: &SessionId,
+        prompt: &str,
+    ) {
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        *agent.turn_started.lock().unwrap() = started_tx;
+        let turn_agent: Arc<dyn GatewayAgent> = Arc::clone(agent) as Arc<dyn GatewayAgent>;
+        let turn_controls = Arc::clone(controls);
+        let turn_session = session.clone();
+        let turn_prompt = prompt.to_owned();
+        let lost_turn = tokio::spawn(async move {
+            run_controlled_turn(turn_agent, turn_controls, turn_session, turn_prompt, None).await
+        });
+        assert!(started_rx.recv().await.is_some());
+        lost_turn.abort();
+        // Awaiting the aborted task guarantees its guards were dropped, so
+        // the session authority has recorded the lost worker exit.
+        let _ = lost_turn.await;
+        assert!(
+            controls.lost_turn_paused(session),
+            "the lost worker leaves the session paused"
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_settles_a_lost_turn_and_runs_the_queued_followers() {
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let agent = Arc::new(GatedLostTurnAgent {
+            turn_calls: Arc::clone(&turn_calls),
+            turn_started: Mutex::new(mpsc::unbounded_channel().0),
+            block_first: AtomicBool::new(true),
+        });
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("lost-turn-discard".to_owned());
+
+        lose_one_turn(&agent, &controls, &session, "lost prompt").await;
+        // Messages that arrive behind the lost turn queue instead of running.
+        assert!(queue_follower_behind_lost_turn(
+            &controls,
+            &session,
+            "follower message"
+        ));
+        assert!(queue_follower_behind_lost_turn(
+            &controls,
+            &session,
+            "second follower"
+        ));
+        assert_eq!(turn_calls.load(Ordering::SeqCst), 1);
+
+        // The person's `/discard` settles the lost turn and runs the queued
+        // followers in the same drain.
+        let drain_agent: Arc<dyn GatewayAgent> = Arc::clone(&agent) as Arc<dyn GatewayAgent>;
+        let reply = run_controlled_turn(
+            drain_agent,
+            Arc::clone(&controls),
+            session.clone(),
+            "/discard".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.content.contains("ran:follower message")
+                && reply.content.contains("ran:second follower"),
+            "the followers ran in the discard drain: {}",
+            reply.content
+        );
+        assert_eq!(turn_calls.load(Ordering::SeqCst), 3);
+        assert!(!controls.lost_turn_paused(&session));
+
+        // A repeated discard is a no-op that runs nothing.
+        let again_agent: Arc<dyn GatewayAgent> = Arc::clone(&agent) as Arc<dyn GatewayAgent>;
+        let again = run_controlled_turn(
+            again_agent,
+            Arc::clone(&controls),
+            session.clone(),
+            "/discard".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.content, "No lost turn to discard.");
+        assert_eq!(turn_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_discarded_session_accepts_new_turns_again() {
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let agent = Arc::new(GatedLostTurnAgent {
+            turn_calls: Arc::clone(&turn_calls),
+            turn_started: Mutex::new(mpsc::unbounded_channel().0),
+            block_first: AtomicBool::new(true),
+        });
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("lost-turn-resume".to_owned());
+
+        lose_one_turn(&agent, &controls, &session, "lost prompt").await;
+        assert!(queue_follower_behind_lost_turn(
+            &controls,
+            &session,
+            "follower message"
+        ));
+        let drain_agent: Arc<dyn GatewayAgent> = Arc::clone(&agent) as Arc<dyn GatewayAgent>;
+        let _ = run_controlled_turn(
+            drain_agent,
+            Arc::clone(&controls),
+            session.clone(),
+            "/discard".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The discarded session is free: an ordinary turn runs normally and
+        // settles without pausing.
+        let turn_agent: Arc<dyn GatewayAgent> = Arc::clone(&agent) as Arc<dyn GatewayAgent>;
+        let output = run_controlled_turn(
+            turn_agent,
+            Arc::clone(&controls),
+            session.clone(),
+            "fresh turn".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.content, "ran:fresh turn");
+        assert_eq!(turn_calls.load(Ordering::SeqCst), 3);
+        assert!(!controls.lost_turn_paused(&session));
+        assert_eq!(controls.lost_turn_sessions(), Vec::<SessionId>::new());
+    }
+
+    #[tokio::test]
+    async fn concurrent_boot_recovery_racing_a_discard_runs_the_queue_exactly_once() {
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let agent = Arc::new(GatedLostTurnAgent {
+            turn_calls: Arc::clone(&turn_calls),
+            turn_started: Mutex::new(mpsc::unbounded_channel().0),
+            block_first: AtomicBool::new(true),
+        });
+        let runtime = build_runtime_for_test_with_options(
+            Arc::clone(&agent) as Arc<dyn GatewayAgent>,
+            Arc::new(Mutex::new(
+                PairingGate::new(b"lost-turn-boot-pairing").unwrap(),
+            )),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let session = SessionId("lost-turn-boot".to_owned());
+
+        lose_one_turn(&agent, &runtime.controls, &session, "lost prompt").await;
+        assert!(queue_follower_behind_lost_turn(
+            &runtime.controls,
+            &session,
+            "follower message"
+        ));
+
+        // The first boot pass reads the row while it is still unknown: the
+        // queue stays paused.
+        assert_eq!(recover_lost_turns_at_boot(&runtime).await, 0);
+        assert!(runtime.controls.lost_turn_paused(&session));
+
+        // A `/discard` drain races the next boot pass. Whichever wins, the
+        // follower runs exactly once and the session settles.
+        let boot_runtime = Arc::clone(&runtime);
+        let drain_agent: Arc<dyn GatewayAgent> = Arc::clone(&agent) as Arc<dyn GatewayAgent>;
+        let drain_controls = Arc::clone(&runtime.controls);
+        let drain_session = session.clone();
+        let (boot, drain) = tokio::join!(
+            async { recover_lost_turns_at_boot(&boot_runtime).await },
+            async move {
+                run_controlled_turn(
+                    drain_agent,
+                    drain_controls,
+                    drain_session,
+                    "/discard".to_owned(),
+                    None,
+                )
+                .await
+            }
+        );
+        let reply = drain.unwrap();
+        assert!(
+            reply.content.contains("ran:follower message")
+                || reply.content == "No lost turn to discard.",
+            "whichever drain won, the reply is a settled outcome: {}",
+            reply.content
+        );
+        assert!(boot <= 1, "at most one pass runs the queue");
+        assert_eq!(
+            turn_calls.load(Ordering::SeqCst),
+            2,
+            "the queued follower ran exactly once across both drains"
+        );
+        assert!(!runtime.controls.lost_turn_paused(&session));
+    }
+
+    /// A turn worker that can lose its first turn, fail one follower once,
+    /// and otherwise succeed.
+    struct FailingFollowerAgent {
+        turn_calls: Arc<AtomicUsize>,
+        turn_started: Mutex<mpsc::UnboundedSender<()>>,
+        block_first: AtomicBool,
+        fail_once: (String, AtomicBool),
+    }
+
+    #[async_trait::async_trait]
+    impl GatewayAgent for FailingFollowerAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            prompt: &str,
+            _events: Option<EventSender>,
+            mut cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            self.turn_calls.fetch_add(1, Ordering::SeqCst);
+            if self.block_first.swap(false, Ordering::SeqCst) {
+                let _ = self.turn_started.lock().unwrap().send(());
+                // Park until the test aborts the turn task: the dropped
+                // future is the lost worker.
+                let _ = cancel.changed().await;
+                return Err(HermesError::Cancelled("lost turn was cancelled".to_owned()));
+            }
+            if prompt == self.fail_once.0 && self.fail_once.1.swap(false, Ordering::SeqCst) {
+                return Err(HermesError::Validation("follower one failed".to_owned()));
+            }
+            Ok(TurnOutput {
+                content: format!("ran:{prompt}"),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    /// Lose one `FailingFollowerAgent` worker through the real turn pipeline.
+    async fn lose_one_failing_turn(
+        agent: &Arc<FailingFollowerAgent>,
+        controls: &Arc<TurnControls>,
+        session: &SessionId,
+        prompt: &str,
+    ) {
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        *agent.turn_started.lock().unwrap() = started_tx;
+        let turn_agent: Arc<dyn GatewayAgent> = Arc::clone(agent) as Arc<dyn GatewayAgent>;
+        let turn_controls = Arc::clone(controls);
+        let turn_session = session.clone();
+        let turn_prompt = prompt.to_owned();
+        let lost_turn = tokio::spawn(async move {
+            run_controlled_turn(turn_agent, turn_controls, turn_session, turn_prompt, None).await
+        });
+        assert!(started_rx.recv().await.is_some());
+        lost_turn.abort();
+        let _ = lost_turn.await;
+        assert!(
+            controls.lost_turn_paused(session),
+            "the lost worker leaves the session paused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_follower_is_preserved_with_the_rest_of_the_queue_for_recovery() {
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let agent = Arc::new(FailingFollowerAgent {
+            turn_calls: Arc::clone(&turn_calls),
+            turn_started: Mutex::new(mpsc::unbounded_channel().0),
+            block_first: AtomicBool::new(true),
+            fail_once: ("follower one".to_owned(), AtomicBool::new(true)),
+        });
+        let controls = Arc::new(TurnControls::default());
+        let session = SessionId("lost-turn-follower-failure".to_owned());
+
+        lose_one_failing_turn(&agent, &controls, &session, "lost prompt").await;
+        assert!(queue_follower_behind_lost_turn(
+            &controls,
+            &session,
+            "follower one"
+        ));
+        assert!(queue_follower_behind_lost_turn(
+            &controls,
+            &session,
+            "follower two"
+        ));
+
+        // The `/discard` drain claims follower one; its turn fails, so the
+        // drain surfaces the error instead of settling it.
+        let drain_agent: Arc<dyn GatewayAgent> = Arc::clone(&agent) as Arc<dyn GatewayAgent>;
+        let failed = run_controlled_turn(
+            drain_agent,
+            Arc::clone(&controls),
+            session.clone(),
+            "/discard".to_owned(),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(failed, Err(HermesError::Validation(ref error)) if error.contains("follower one failed")),
+            "the failed follower surfaces its error: {failed:?}"
+        );
+
+        // The failed follower requeued and the later follower kept its
+        // queued position, so both messages stay recoverable.
+        assert!(!controls.lost_turn_paused(&session));
+        assert_eq!(
+            controls.queued_lost_turn_sessions(),
+            vec![session.clone()],
+            "both followers stay queued for subsequent recovery"
+        );
+
+        // A later drain runs both followers, in queue order, and each
+        // settles only after its turn succeeded.
+        let retry_agent: Arc<dyn GatewayAgent> = Arc::clone(&agent) as Arc<dyn GatewayAgent>;
+        let reply = run_controlled_turn(
+            retry_agent,
+            Arc::clone(&controls),
+            session.clone(),
+            "/discard".to_owned(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            reply.content.contains("ran:follower one")
+                && reply.content.contains("ran:follower two"),
+            "both preserved followers ran in the later drain: {}",
+            reply.content
+        );
+        assert_eq!(turn_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            controls.queued_lost_turn_sessions(),
+            Vec::<SessionId>::new(),
+            "the queue drained completely"
+        );
+    }
+
+    #[test]
+    fn queued_lost_turn_admissions_survive_a_fresh_controls_over_a_reopened_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("lost-turn-reopen.db");
+        let session = SessionId("lost-turn-reopen".to_owned());
+        let session_row = {
+            let now = OffsetDateTime::now_utc();
+            SessionMetadata {
+                id: session.clone(),
+                title: "Lost turn reopen".to_owned(),
+                platform: "test".to_owned(),
+                provider: "test".to_owned(),
+                model: "test".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: None,
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: now,
+                updated_at: now,
+            }
+        };
+
+        let store = Arc::new(StateStore::open(&database).unwrap());
+        store.create_session(&session_row).unwrap();
+        let controls = Arc::new(TurnControls::default().with_store(Arc::clone(&store)));
+
+        // The session's worker is lost, and two webhook messages queue behind
+        // it durably: each payload persists before its webhook is
+        // acknowledged, so the queue survives even though dedupe blocks
+        // redelivery.
+        controls.note_turn_admission(&session, 1, "lost prompt");
+        controls.note_worker_exit(&session);
+        assert!(controls.lost_turn_paused(&session));
+        let first = store
+            .record_lost_turn_admission(&session, "first message")
+            .unwrap();
+        assert!(controls.submit_lost_admission(&session, &first, "first message"));
+        let second = store
+            .record_lost_turn_admission(&session, "second message")
+            .unwrap();
+        assert!(controls.submit_lost_admission(&session, &second, "second message"));
+        // The first follower was claimed when the process died mid-execution:
+        // its durable row is left `running`.
+        assert!(
+            store
+                .mark_lost_turn_admission(&session, &first, LostTurnAdmissionState::Running)
+                .unwrap()
+        );
+        drop(controls);
+
+        // A fresh registry over the reopened store rehydrates the queue: the
+        // interrupted claim requeues and the untouched follower stays queued,
+        // so neither message is lost to the restart.
+        let reopened = Arc::new(StateStore::open(&database).unwrap());
+        let fresh = Arc::new(TurnControls::default().with_store(Arc::clone(&reopened)));
+        assert_eq!(fresh.hydrate_lost_turns_from_store().unwrap(), 2);
+        assert_eq!(
+            fresh.claim_next_lost_turn_follower(&session).as_deref(),
+            Some("first message"),
+            "the interrupted claim requeued and claims first"
+        );
+        assert!(fresh.claim_next_lost_turn_follower(&session).is_none());
+        fresh.settle_claimed_lost_admission(&session, true);
+        assert_eq!(
+            fresh.claim_next_lost_turn_follower(&session).as_deref(),
+            Some("second message")
+        );
+        fresh.settle_claimed_lost_admission(&session, true);
+        assert!(fresh.claim_next_lost_turn_follower(&session).is_none());
+
+        // Settled admissions leave the durable queue empty.
+        assert_eq!(
+            reopened
+                .list_unsettled_lost_turn_admissions()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -18752,7 +20001,7 @@ mod security_hardening_tests {
         );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let reclaim_task = spawn_webhook_reclaim_task(
-            Arc::clone(&store),
+            Arc::clone(&runtime),
             Duration::from_millis(20),
             900,
             shutdown_rx,
@@ -22583,7 +23832,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::http::header::{CACHE_CONTROL, WWW_AUTHENTICATE};
-    use hermes_agent::{AIAgent, AgentConfig};
+    use hermes_agent::{AIAgent, AgentConfig, ChatRequest, ChatResponse, ChunkSender, LlmProvider};
     use hermes_core::{HermesConfig, HermesHome};
     use hermes_cron::MissedRunPolicy;
     use tempfile::{TempDir, tempdir};
@@ -22828,6 +24077,339 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rpc_response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn gateway_agent_retry_last_turn_takes_back_and_re_runs_the_exchange() {
+        let GatewayFixture {
+            state,
+            directory: _directory,
+        } = gateway_fixture();
+        let session = state.agent.new_session("gateway-retry", "cli").unwrap();
+        state
+            .store
+            .append_message(
+                &session.id,
+                &hermes_core::Message::user("question to run again"),
+            )
+            .unwrap();
+        state
+            .store
+            .append_message(
+                &session.id,
+                &hermes_core::Message::assistant("stale answer", None, Vec::new()),
+            )
+            .unwrap();
+
+        // A missing session fails the takeback; an empty session reports
+        // there is nothing to retry.
+        let missing = SessionId("missing-retry-session".to_owned());
+        assert!(matches!(
+            state
+                .agent
+                .retry_last_turn(&missing, watch::channel(false).1)
+                .await
+                .unwrap_err(),
+            HermesError::NotFound(_)
+        ));
+        let fresh = state
+            .agent
+            .new_session("gateway-retry-empty", "cli")
+            .unwrap();
+        assert!(
+            state
+                .agent
+                .retry_last_turn(&fresh.id, watch::channel(false).1)
+                .await
+                .unwrap()
+                .is_none(),
+            "a session without a user exchange has nothing to retry"
+        );
+
+        let retried = state
+            .agent
+            .retry_last_turn(&session.id, watch::channel(false).1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried.prompt, "question to run again");
+        assert_eq!(retried.removed_rows, 2);
+        assert_eq!(retried.output.content, "gateway test response");
+
+        let stored = state.store.load_messages(&session.id).unwrap();
+        let contents: Vec<&str> = stored
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents
+                .iter()
+                .filter(|content| **content == "question to run again")
+                .count(),
+            1,
+            "the taken-back prompt ran again exactly once"
+        );
+        assert!(
+            contents.contains(&"gateway test response"),
+            "the fresh turn answered: {contents:?}"
+        );
+        assert!(
+            !contents.contains(&"stale answer"),
+            "the taken-back answer is gone: {contents:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_agent_retry_restores_the_exchange_when_the_re_run_fails() {
+        let directory = tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        // An empty script: the replacement turn's provider call fails.
+        let agent = Arc::new(
+            AIAgent::new_scripted(
+                AgentConfig {
+                    config: HermesConfig::default(),
+                    context_window: 128_000,
+                    workspace_root: workspace,
+                    home,
+                },
+                Arc::clone(&store),
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let session = agent.new_session("gateway-retry-failure", "cli").unwrap();
+        store
+            .append_message(
+                &session.id,
+                &hermes_core::Message::user("please keep this exchange"),
+            )
+            .unwrap();
+        store
+            .append_message(
+                &session.id,
+                &hermes_core::Message::assistant("kept answer", None, Vec::new()),
+            )
+            .unwrap();
+        let before = store.load_messages(&session.id).unwrap();
+        assert_eq!(before.len(), 3);
+
+        let result = agent
+            .retry_last_turn(&session.id, watch::channel(false).1)
+            .await;
+        assert!(
+            result.is_err(),
+            "the replacement turn fails without a scripted response"
+        );
+
+        // The failed retry restored the exact prior exchange and rolled its
+        // tombstones back, so the original exchange is intact, not destroyed.
+        let after = store.load_messages(&session.id).unwrap();
+        assert_eq!(
+            after, before,
+            "a failing retry restores the original exchange intact"
+        );
+        let page = store
+            .load_display_history_page_bounded(&session.id, None, 0, 16, 1024 * 1024)
+            .unwrap();
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(
+            contents.contains(&"please keep this exchange") && contents.contains(&"kept answer"),
+            "the restored exchange is visible in display history: {contents:?}"
+        );
+    }
+
+    /// A provider whose completions park inside the live turn until the
+    /// cancellation receiver fires, so a retry can be cancelled or aborted
+    /// mid-turn on demand.
+    struct GatedRetryProvider {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for GatedRetryProvider {
+        fn name(&self) -> &'static str {
+            "gated-retry"
+        }
+
+        async fn complete(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+        ) -> HermesResult<ChatResponse> {
+            self.started.notify_waiters();
+            std::future::pending().await
+        }
+
+        async fn complete_with_cancellation(
+            &self,
+            _request: &ChatRequest,
+            _stream_tx: Option<ChunkSender>,
+            mut cancel: watch::Receiver<bool>,
+        ) -> HermesResult<ChatResponse> {
+            self.started.notify_waiters();
+            loop {
+                if *cancel.borrow() {
+                    return Err(HermesError::Cancelled(
+                        "gated retry provider was cancelled".to_owned(),
+                    ));
+                }
+                if cancel.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    /// One gated-retry fixture: a real [`AIAgent`] whose provider parks
+    /// inside the live turn, plus its store and the provider-started signal.
+    struct GatedRetryFixture {
+        agent: Arc<AIAgent>,
+        store: Arc<StateStore>,
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    fn gated_retry_fixture() -> GatedRetryFixture {
+        let directory = tempdir().unwrap();
+        let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let agent = Arc::new(
+            AIAgent::new_scripted_with_provider(
+                AgentConfig {
+                    config: HermesConfig::default(),
+                    context_window: 128_000,
+                    workspace_root: workspace,
+                    home,
+                },
+                Arc::clone(&store),
+                Arc::new(GatedRetryProvider {
+                    started: Arc::clone(&started),
+                }),
+            )
+            .unwrap(),
+        );
+        GatedRetryFixture {
+            agent,
+            store,
+            started,
+        }
+    }
+
+    /// Seed one retryable exchange and return the session with the stored
+    /// transcript before the retry.
+    fn seed_gated_retry_exchange(
+        fixture: &GatedRetryFixture,
+        label: &str,
+    ) -> (SessionId, Vec<hermes_core::Message>) {
+        let session = fixture.agent.new_session(label, "cli").unwrap();
+        fixture
+            .store
+            .append_message(
+                &session.id,
+                &hermes_core::Message::user("please keep this exchange"),
+            )
+            .unwrap();
+        fixture
+            .store
+            .append_message(
+                &session.id,
+                &hermes_core::Message::assistant("kept answer", None, Vec::new()),
+            )
+            .unwrap();
+        let before = fixture.store.load_messages(&session.id).unwrap();
+        assert_eq!(before.len(), 3);
+        (session.id.clone(), before)
+    }
+
+    /// Assert the original exchange is restored exactly and its retry
+    /// tombstones rolled back, so display history shows it again.
+    fn assert_gated_retry_restored(
+        store: &StateStore,
+        session_id: &SessionId,
+        before: &[hermes_core::Message],
+    ) {
+        let after = store.load_messages(session_id).unwrap();
+        assert_eq!(
+            after, before,
+            "the interrupted retry restores the original exchange exactly"
+        );
+        let page = store
+            .load_display_history_page_bounded(session_id, None, 0, 16, 1024 * 1024)
+            .unwrap();
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(
+            contents.contains(&"please keep this exchange") && contents.contains(&"kept answer"),
+            "the restored exchange is visible in display history: {contents:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_agent_retry_cancellation_restores_the_exchange() {
+        let fixture = gated_retry_fixture();
+        let (session_id, before) = seed_gated_retry_exchange(&fixture, "gateway-retry-cancel");
+
+        // The replacement turn parks inside the provider; the real cancel
+        // receiver propagated through the retry fails the re-run promptly.
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let agent = Arc::clone(&fixture.agent);
+        let retry_session = session_id.clone();
+        let retry =
+            tokio::spawn(async move { agent.retry_last_turn(&retry_session, cancel_rx).await });
+        tokio::time::timeout(Duration::from_secs(5), fixture.started.notified())
+            .await
+            .unwrap();
+        cancel_tx.send_replace(true);
+        let result = tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result, Err(HermesError::Cancelled(_))),
+            "cooperative cancellation fails the replacement turn: {result:?}"
+        );
+
+        assert_gated_retry_restored(&fixture.store, &session_id, &before);
+    }
+
+    #[tokio::test]
+    async fn gateway_agent_retry_abort_restores_the_exchange() {
+        let fixture = gated_retry_fixture();
+        let (session_id, before) = seed_gated_retry_exchange(&fixture, "gateway-retry-abort");
+
+        // A cancel receiver that never fires: only aborting the retry task
+        // can end the parked replacement turn.
+        let agent = Arc::clone(&fixture.agent);
+        let retry_session = session_id.clone();
+        let retry = tokio::spawn(async move {
+            agent
+                .retry_last_turn(&retry_session, watch::channel(false).1)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), fixture.started.notified())
+            .await
+            .unwrap();
+        retry.abort();
+        // Awaiting the aborted task guarantees its guards were dropped, so
+        // the takeback guard has restored the exchange.
+        let join_error = retry.await.unwrap_err();
+        assert!(join_error.is_cancelled());
+
+        assert_gated_retry_restored(&fixture.store, &session_id, &before);
     }
 
     #[tokio::test]

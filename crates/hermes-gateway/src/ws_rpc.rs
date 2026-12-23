@@ -1098,7 +1098,12 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
-/// Load a bounded transcript page for a read RPC answering a waiting client.
+/// Load a bounded display-history page for a read RPC answering a waiting
+/// client.
+///
+/// The reply renders the display projection, so identities taken back by
+/// `/retry` or a rewind keep hiding their live copies and producer bookkeeping
+/// rows never take a display slot.
 fn message_page(
     state: &RuntimeState,
     session_id: &SessionId,
@@ -1109,7 +1114,13 @@ fn message_page(
 ) -> Result<hermes_storage::MessagePage, (i64, String)> {
     state
         .store
-        .load_messages_page_bounded_snapshot(session_id, after_seq, offset, limit, maximum_bytes)
+        .load_display_history_page_bounded_snapshot(
+            session_id,
+            after_seq,
+            offset,
+            limit,
+            maximum_bytes,
+        )
         .map_err(|error| internal_error(&error))
 }
 

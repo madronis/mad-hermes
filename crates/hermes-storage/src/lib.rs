@@ -7,10 +7,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod history_identity;
 pub mod models;
 pub mod schema;
 pub mod store;
 
+pub use history_identity::{
+    CopyIdentity, DisplayDigest, HistoryCopy, HistoryCopyState, HistoryResolution, resolve_history,
+    resolve_history_with_lineage, visible_history_ids,
+};
 pub use models::{
     CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
     SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse, ToolPin,
@@ -19,9 +24,10 @@ pub use models::{
 pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{
     AppendOnceOutcome, DEFAULT_COMPRESSION_LOCK_TTL_SECS, DetachedStoreOutcome,
-    InPlaceCompactionOutcome, LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES,
-    MAX_COMPRESSION_LOCK_HOLDER_BYTES, MAX_WEBHOOK_REPLY_BYTES, REFUSED_ASK_DISPLAY_KIND,
-    StateStore, WebhookEventClaim, WebhookEventStatus, is_refused_ask_row,
+    InPlaceCompactionOutcome, LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES, LostTurnAdmissionRecord,
+    LostTurnAdmissionState, MAX_COMPRESSION_LOCK_HOLDER_BYTES, MAX_WEBHOOK_REPLY_BYTES,
+    REFUSED_ASK_DISPLAY_KIND, RemovedMessageRow, RetryTakeback, StateStore, WebhookEventClaim,
+    WebhookEventStatus, is_refused_ask_row,
 };
 
 /// Crate version string.
@@ -1078,8 +1084,17 @@ mod tests {
         assert!(tiny.has_more);
         assert_eq!(tiny.next_after_seq, Some(1));
 
+        // Each newly appended row is minted a 36-byte UUID occurrence identity,
+        // so "msg-01" + uid = 42 bytes and two rows fit inside 84 bytes.
+        let one_msg = store
+            .load_messages_page_bounded(&session.id, None, 0, 10, 83)
+            .unwrap();
+        assert_eq!(one_msg.messages.len(), 1);
+        assert!(one_msg.has_more);
+        assert_eq!(one_msg.next_after_seq, Some(1));
+
         let two_msgs = store
-            .load_messages_page_bounded(&session.id, None, 0, 10, 12)
+            .load_messages_page_bounded(&session.id, None, 0, 10, 84)
             .unwrap();
         assert_eq!(two_msgs.messages.len(), 2);
         assert!(two_msgs.has_more);
@@ -1113,7 +1128,12 @@ mod tests {
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
 
         let loaded = store.load_messages(&session.id).unwrap();
-        assert_eq!(loaded, messages);
+        assert!(loaded.iter().all(|message| message.uid.is_some()));
+        let mut normalized = loaded.clone();
+        for message in &mut normalized {
+            message.uid = None;
+        }
+        assert_eq!(normalized, messages);
         assert_eq!(loaded[2].role, Role::Assistant);
         assert_eq!(loaded[3].role, Role::Tool);
         assert_eq!(loaded[3].tool_call_id.as_deref(), Some("call-7"));

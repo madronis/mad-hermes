@@ -5586,8 +5586,9 @@ mod gateway_supervision_tests {
         let store = Arc::new(StateStore::open_in_memory().unwrap());
         let controls = gateway_turn_controls(&store);
         assert!(controls.compression_hold_gate().is_some());
-        // The gate reads the very store the gateway serves.
-        assert_eq!(Arc::strong_count(&store), 2);
+        // Both the compression-hold gate and durable lost-turn recovery hold
+        // clones of the very store the gateway serves.
+        assert_eq!(Arc::strong_count(&store), 3);
     }
 
     #[tokio::test]

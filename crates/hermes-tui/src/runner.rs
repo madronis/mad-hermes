@@ -116,6 +116,18 @@ pub trait TuiDriver: Send + Sync {
         })
     }
 
+    /// Take back the last user exchange and run its prompt again.
+    ///
+    /// Defaults to returning an informative unsupported notice so existing
+    /// drivers remain source-compatible.
+    fn retry(&self) -> DriverFuture<'_, Option<String>> {
+        Box::pin(async {
+            Ok(Some(
+                "Retrying the last exchange is not supported by the active driver.".to_owned(),
+            ))
+        })
+    }
+
     /// Fork the active session into a new branch, optionally titled `label`.
     ///
     /// Defaults to returning an informative unsupported notice so existing
@@ -384,6 +396,7 @@ pub(crate) async fn dispatch_action(
         }
         UiAction::Compact => apply_optional_notice(state, driver.compact().await),
         UiAction::Undo => apply_optional_notice(state, driver.undo().await),
+        UiAction::Retry => apply_optional_notice(state, driver.retry().await),
         UiAction::ForkSession(label) => {
             apply_optional_notice(state, driver.fork_session(label).await);
         }

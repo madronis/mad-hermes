@@ -17,6 +17,7 @@ pub mod detached;
 pub mod drain_control;
 pub mod guard;
 pub mod http_compression;
+pub mod lost_turn;
 pub mod media_upload;
 pub mod native_loops;
 pub mod peer_files;
@@ -66,6 +67,10 @@ pub use http_compression::{
     accepts_gzip, build_etag, content_digest, evaluate_revalidation,
     evaluate_revalidation_for_response, if_match_matches, if_none_match_matches, merge_vary,
     safe_cache_control, should_compress_response,
+};
+pub use lost_turn::{
+    BootRecovery, DiscardTiming, LostAdmission, LostAdmissionState, LostTurnOutcome,
+    LostTurnRecovery,
 };
 pub use media_upload::{
     DEFAULT_MEDIA_PREPARATION_PERMITS, DEFAULT_OUTBOUND_MEDIA_MAX_BYTES, MultipartBody,

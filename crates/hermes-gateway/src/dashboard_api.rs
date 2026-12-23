@@ -2189,7 +2189,9 @@ fn load_session_messages_page(
     if store.get_session(session_id)?.is_none() {
         return Ok(None);
     }
-    let page = store.load_messages_page_bounded(
+    // The dashboard renders the display projection: taken-back identities and
+    // producer bookkeeping never take a display slot.
+    let page = store.load_display_history_page_bounded(
         session_id,
         None,
         0,

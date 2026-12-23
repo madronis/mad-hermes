@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checkpoints;
+pub mod compaction_state;
 pub mod compressor;
 pub mod deferred_send;
 pub mod delegate;
@@ -31,6 +32,10 @@ pub mod usage_anchor;
 
 pub use checkpoints::{
     CheckpointDiff, CheckpointInfo, CheckpointManager, DEFAULT_MAX_CHECKPOINTS, undo_hint,
+};
+pub use compaction_state::{
+    ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
+    RequestSettlement, RequestState, ToolRefresh, ToolSnapshot,
 };
 pub use compressor::{
     CHILD_BRIEF_CLOSE, CHILD_BRIEF_OPEN, COMPRESSION_TASK_ID, CompressionDeadline,
@@ -58,13 +63,15 @@ pub use dispatch_receipts::{
     DispatchReceipt, DispatchReceipts, FencedSummary, ReceiptOwner, prepare_auto_resume,
 };
 pub use engine::{
-    AIAgent, AgentConfig, SteerOrigin, SteerTicket, SteerTicketFate, SteerTicketState,
-    TurnExecutionContext, TurnOutcome, interrupted_steer_refusal_detail, steer_evidence_notice,
+    AIAgent, AgentConfig, RetryTakebackGuard, SteerOrigin, SteerTicket, SteerTicketFate,
+    SteerTicketState, TurnExecutionContext, TurnOutcome, interrupted_steer_refusal_detail,
+    steer_evidence_notice,
 };
 pub use hermes_providers::diagnostics::{
     FirstOutputKind, TurnTrace, TurnTraceGuard, current_turn_trace, scope_turn_trace,
     scope_without_turn_trace,
 };
+pub use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider};
 pub use hooks::{HookDecision, HookEvent, MAX_SHELL_HOOKS, ShellHookConfig, ShellHookInterceptor};
 pub use inline_images::{
     INLINE_IMAGE_FILE_LIMIT_MIB, InlineImageFallbackCache, MAX_INLINE_IMAGE_BASE64_BYTES,

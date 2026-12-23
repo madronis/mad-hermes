@@ -10,7 +10,7 @@
 //! Exact readers and write barriers stay on the writer connection, so work a
 //! request starts but does not await still observes every committed token.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -19,19 +19,22 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
 use hermes_core::{
-    HermesError, HermesResult, MemoryConfig, Message, Role, SessionId, SessionMetadata, TokenUsage,
-    ensure_private_dir,
+    HermesError, HermesResult, MemoryConfig, Message, Role, STEER_DISPLAY_KIND, SessionId,
+    SessionMetadata, TokenUsage, ensure_private_dir, is_hidden_display_kind,
+    is_machinery_display_kind,
 };
 use rusqlite::types::Type;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime, UtcOffset};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history};
 use crate::models::{
     CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
     SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse, ToolPin,
@@ -137,6 +140,41 @@ const MAX_LOAD_MESSAGES_ROWS: usize = 1_000_000;
 /// Conservative row ceiling for list queries so oversized tables cannot exhaust
 /// process memory while materializing results.
 const MAX_LIST_ROWS: i64 = 10_000;
+/// Maximum compact removed-identity tombstones retained per session for
+/// display reads.
+///
+/// Every tombstone entry stores only SHA-256 digests and identity metadata,
+/// so the ledger holds compact hash entries rather than removed payloads. The
+/// ledger is pruned to the newest entries per session after every takeback,
+/// ordered by whole takebacks, so the boundary never drops part of a single
+/// takeback and a long-lived session cannot grow it without bound.
+const MAX_REMOVED_IDENTITIES_PER_SESSION: usize = 4096;
+/// Maximum ancestor sessions a display read resolves tombstones through.
+///
+/// The chain is walked with a visited set, so a cyclic lineage terminates at
+/// this bound instead of looping.
+const MAX_DISPLAY_ANCESTOR_CHAIN: usize = 64;
+/// Maximum retained bytes of one durable lost-turn admission payload.
+const MAX_LOST_TURN_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum durable absorption rows retained per session.
+///
+/// Each row is a compact uid pair, and terminal sessions delete theirs with
+/// the session row; the bound keeps a pathological compaction history from
+/// growing one session's ledger without limit.
+const MAX_ABSORBED_IDENTITIES_PER_SESSION: usize = 4096;
+
+/// The lowercase SHA-256 hex digest of `text`.
+pub(crate) fn sha256_hex_of(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 /// Display kind of a user row retained for display only after a safety
 /// refusal.
@@ -156,6 +194,17 @@ pub const REFUSED_ASK_DISPLAY_KIND: &str = "content_refused";
 #[must_use]
 pub fn is_refused_ask_row(message: &Message) -> bool {
     message.display_kind.as_deref() == Some(REFUSED_ASK_DISPLAY_KIND)
+}
+
+/// Whether a stored row is a real user turn `/retry` may take back.
+///
+/// Steering corrections, producer bookkeeping, and refused-ask display rows are
+/// not user turns a retry can re-send.
+fn is_retryable_user_row(role: &str, display_kind: Option<&str>) -> bool {
+    role == "user"
+        && display_kind != Some(STEER_DISPLAY_KIND)
+        && display_kind != Some(REFUSED_ASK_DISPLAY_KIND)
+        && !is_machinery_display_kind(display_kind)
 }
 
 /// Terminal state for a claimed webhook event.
@@ -232,6 +281,114 @@ pub struct AppendOnceOutcome {
     /// a row under the message's durable uid and that row was rewritten in
     /// place with the live body instead.
     pub inserted: bool,
+}
+
+/// One removed transcript row snapshotted by a retry takeback.
+///
+/// The snapshot holds every stored column of the row, so a failed re-run can
+/// restore the exact prior exchange. It never persists anywhere: it lives only
+/// inside the takeback the caller holds while the replacement turn runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedMessageRow {
+    /// Transcript sequence of the removed row.
+    pub seq: i64,
+    /// Stored role discriminator.
+    pub role: String,
+    /// Stored text payload.
+    pub content: String,
+    /// Stored reasoning trace, when the row carried one.
+    pub reasoning: Option<String>,
+    /// Stored serialized tool calls, when the row issued any.
+    pub tool_calls_json: Option<String>,
+    /// Matching tool-call id, when the row is a tool result.
+    pub tool_call_id: Option<String>,
+    /// Tool name, when the row is a tool result.
+    pub tool_name: Option<String>,
+    /// Row creation timestamp in RFC 3339 form.
+    pub created_at: String,
+    /// Durable per-occurrence identity, when the row carried one.
+    pub message_uid: Option<String>,
+    /// Persisted display kind, when the row carried one.
+    pub display_kind: Option<String>,
+    /// Persisted display metadata JSON, when the row carried one.
+    pub display_metadata: Option<String>,
+}
+
+/// Outcome of taking back the last user turn for `/retry`.
+///
+/// The replaced exchange is removed from the live transcript, so an archived or
+/// parent copy of the question never becomes visible again. The prompt text is
+/// returned for the caller to run as a fresh turn, and the removed rows are
+/// snapshotted so a failed re-run can restore the exact prior exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryTakeback {
+    /// Prompt text of the removed user turn.
+    pub prompt: String,
+    /// Durable identity of the removed prompt, when it carried one.
+    pub prompt_uid: Option<String>,
+    /// Number of transcript rows removed by the takeback.
+    pub removed_rows: usize,
+    /// Sequence the transcript was cut after; `0` means nothing preceded it.
+    pub keep_through_seq: i64,
+    /// Monotonic per-session sequence stamped on this takeback's tombstones.
+    pub takeback_seq: i64,
+    /// Exact stored rows the takeback removed, in transcript order.
+    pub snapshot: Vec<RemovedMessageRow>,
+}
+
+/// State of a durable lost-turn admission row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostTurnAdmissionState {
+    /// Waiting behind an earlier admission.
+    Queued,
+    /// Claimed by a drain that is executing it.
+    Running,
+    /// The executor exited without settling the turn.
+    Unknown,
+    /// Resolved terminally; the row is deleted.
+    Settled,
+}
+
+impl LostTurnAdmissionState {
+    /// Canonical persisted state string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Unknown => "unknown",
+            Self::Settled => "settled",
+        }
+    }
+
+    /// Parse a persisted state string, failing closed on anything unknown.
+    pub fn parse(raw: &str) -> HermesResult<Self> {
+        match raw {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "unknown" => Ok(Self::Unknown),
+            "settled" => Ok(Self::Settled),
+            other => Err(HermesError::Storage(format!(
+                "unknown lost-turn admission state: {other}"
+            ))),
+        }
+    }
+}
+
+/// One durable lost-turn admission row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostTurnAdmissionRecord {
+    /// Session whose lost-turn queue holds the admission.
+    pub session_id: SessionId,
+    /// Admission identifier, unique within the session.
+    pub admission_id: String,
+    /// Text the admission will run.
+    pub text: String,
+    /// Current persisted lifecycle state.
+    pub state: LostTurnAdmissionState,
+    /// Creation time in Unix milliseconds.
+    pub created_at: i64,
+    /// Last state transition time in Unix milliseconds.
+    pub updated_at: i64,
 }
 
 /// Internal conversion error attached to `rusqlite` column failures.
@@ -1435,10 +1592,33 @@ impl StateStore {
             .optional()
             .storage()?
             .ok_or_else(|| HermesError::NotFound(format!("session {source_id}")))?;
-        let message_count = if let Some(history) = history {
-            history.len()
+        // The fork's transcript is a model context, so display-only refused
+        // asks are never replayed into it, and rows the source's display
+        // projection hides through removal tombstones are filtered out too:
+        // a fork must never resurrect a message that was taken back anywhere
+        // in the source's lineage.
+        let tombstoned: BTreeSet<String> = if history.is_some() {
+            tombstoned_identities_on(&transaction, source_id)?
         } else {
-            validate_fork_source_rows(&transaction, source_id)?
+            BTreeSet::new()
+        };
+        let hidden_rows: BTreeSet<i64> = if history.is_none() {
+            hidden_removed_row_ids(&transaction, source_id)?
+        } else {
+            BTreeSet::new()
+        };
+        let message_count = if let Some(history) = history {
+            history
+                .iter()
+                .filter(|message| {
+                    message
+                        .uid
+                        .as_deref()
+                        .is_none_or(|uid| !tombstoned.contains(uid))
+                })
+                .count()
+        } else {
+            validate_fork_source_rows(&transaction, source_id)?.saturating_sub(hidden_rows.len())
         };
         let title = fork_title(&source.title, title);
         let now = OffsetDateTime::now_utc();
@@ -1467,33 +1647,20 @@ impl StateStore {
             .storage()?;
         if let Some(history) = history {
             for message in history {
+                let uid = message.uid.as_deref();
+                if uid.is_some_and(|uid| tombstoned.contains(uid)) {
+                    continue;
+                }
                 let _ = insert_message_in_tx(&transaction, &forked.id, message)?;
             }
         } else {
             // The copied transcript is a model context, so a display-only
             // refused ask is not replayed into the fork, mirroring upstream's
             // archived-row isolation on resume. History reads of the source
-            // keep the row visible.
-            transaction
-                .execute(
-                    "INSERT INTO messages (
-                        session_id, seq, role, content, reasoning, tool_calls_json,
-                        tool_call_id, tool_name, created_at, message_uid, display_kind,
-                        display_metadata
-                    )
-                    SELECT ?1, seq, role, content, reasoning, tool_calls_json,
-                           tool_call_id, tool_name, created_at, message_uid, display_kind,
-                           display_metadata
-                    FROM messages
-                    WHERE session_id = ?2 AND COALESCE(display_kind, '') <> ?3
-                    ORDER BY seq ASC, id ASC",
-                    params![
-                        forked.id.as_str(),
-                        source_id.as_str(),
-                        REFUSED_ASK_DISPLAY_KIND
-                    ],
-                )
-                .storage()?;
+            // keep the row visible. Rows hidden through removal tombstones
+            // are filtered the same way, so a taken-back message never
+            // resurrects in the fork.
+            fork_copy_source_rows(&transaction, source_id, &forked.id, &hidden_rows)?;
         }
         // `messages_fts_after_insert` indexes the copied rows atomically.
         let query = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
@@ -1947,6 +2114,17 @@ impl StateStore {
         if !exists {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
+        // Record the identities the rewind is about to remove, so display
+        // reads can keep resolving which live lookalikes stay hidden.
+        let removed_at = wall_unix_millis(OffsetDateTime::now_utc())?;
+        let takeback_seq = next_removed_identity_takeback_seq(&transaction, session_id)?;
+        write_removed_identities(
+            &transaction,
+            session_id,
+            keep_through_seq.saturating_add(1),
+            removed_at,
+            takeback_seq,
+        )?;
         let deleted = transaction
             .execute(
                 "DELETE FROM messages WHERE session_id = ?1 AND seq > ?2",
@@ -2036,6 +2214,273 @@ impl StateStore {
         }
         transaction.commit().storage()?;
         Ok(true)
+    }
+
+    /// Take back the last real user turn and the exchange that followed it.
+    ///
+    /// The newest user row that is not machinery, a steering correction, or a
+    /// refused-ask display row is the retry target. Every row at or after that
+    /// row's sequence is removed in one immediate transaction, so the prompt
+    /// and its answer disappear together. The prompt text and durable identity
+    /// are returned for the caller to re-send as a fresh turn.
+    ///
+    /// The target is selected by a bounded reverse scan that never materializes
+    /// the transcript: the scan reads only each row's sequence, role, identity,
+    /// and display kind, stops at the first retryable row, and reads that row's
+    /// payload alone. The scan is bounded by the same row and byte budgets as a
+    /// full-transcript load, so a transcript whose newest retryable row lies
+    /// beyond them fails with [`HermesError::Storage`] instead of walking the
+    /// whole table.
+    ///
+    /// A compaction that replaced the prompt leaves only its summary and
+    /// retained tail in the live transcript, so this takeback never brings an
+    /// archived or parent copy of the replaced question back. Two equal prompts
+    /// on the same clock tick keep their own identities and timestamps; only
+    /// the newest one is taken back. The identities of the removed rows are
+    /// recorded in the session's removed-identity ledger so display reads can
+    /// resolve which live lookalikes must stay hidden.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::NotFound`] for an unknown session,
+    /// [`HermesError::Storage`] when the reverse scan or the target payload
+    /// exceeds the load budgets, and storage errors for a failed read or write.
+    pub fn retry_last_user_turn(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<Option<RetryTakeback>> {
+        self.retry_last_user_turn_bounded(session_id, MAX_LOAD_MESSAGES_ROWS)
+    }
+
+    /// The bounded form of [`StateStore::retry_last_user_turn`], selectable for
+    /// bounds-enforcement coverage.
+    fn retry_last_user_turn_bounded(
+        &self,
+        session_id: &SessionId,
+        row_cap: usize,
+    ) -> HermesResult<Option<RetryTakeback>> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !exists {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        // Newest-first scan over identity columns only: the trailing
+        // machinery, steering, and answer rows are examined without their
+        // payloads ever being read.
+        let scan_cap = usize_to_i64(row_cap)?;
+        let mut scanned = 0_usize;
+        let mut target: Option<(i64, i64)> = None;
+        {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT seq, id, role, display_kind FROM messages \
+                     WHERE session_id = ?1 ORDER BY seq DESC, id DESC LIMIT ?2",
+                )
+                .storage()?;
+            let mut rows = statement
+                .query(params![session_id.as_str(), scan_cap])
+                .storage()?;
+            while let Some(row) = rows.next().storage()? {
+                scanned = scanned.saturating_add(1);
+                let seq: i64 = row.get(0).storage()?;
+                let id: i64 = row.get(1).storage()?;
+                let role: String = row.get(2).storage()?;
+                let display_kind: Option<String> = row.get(3).storage()?;
+                if is_retryable_user_row(&role, display_kind.as_deref()) {
+                    target = Some((seq, id));
+                    break;
+                }
+            }
+        }
+        let Some((target_seq, target_id)) = target else {
+            if scanned >= row_cap {
+                return Err(HermesError::Storage(
+                    "retry target scan exceeds the maximum transcript row budget".to_owned(),
+                ));
+            }
+            return Ok(None);
+        };
+        let prompt: String = transaction
+            .query_row(
+                "SELECT content FROM messages WHERE id = ?1",
+                params![target_id],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if prompt.len() > MAX_LOAD_MESSAGES_BYTES {
+            return Err(HermesError::Storage(
+                "retry target payload exceeds the maximum in-memory load budget".to_owned(),
+            ));
+        }
+        let prompt_uid: Option<String> = transaction
+            .query_row(
+                "SELECT message_uid FROM messages WHERE id = ?1",
+                params![target_id],
+                |row| row.get(0),
+            )
+            .storage()?;
+        let keep_through_seq: i64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?1 AND seq < ?2",
+                params![session_id.as_str(), target_seq],
+                |row| row.get(0),
+            )
+            .storage()?;
+        let removed_at = wall_unix_millis(OffsetDateTime::now_utc())?;
+        let takeback_seq = next_removed_identity_takeback_seq(&transaction, session_id)?;
+        let snapshot = snapshot_removed_rows(&transaction, session_id, target_seq)?;
+        write_removed_identities(
+            &transaction,
+            session_id,
+            target_seq,
+            removed_at,
+            takeback_seq,
+        )?;
+        let removed_rows = transaction
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2",
+                params![session_id.as_str(), target_seq],
+            )
+            .storage()?;
+        let remaining: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        let changed = transaction
+            .execute(
+                "UPDATE sessions SET message_count = ?2, updated_at = ?3 WHERE id = ?1",
+                params![
+                    session_id.as_str(),
+                    remaining,
+                    encode_time(OffsetDateTime::now_utc()),
+                ],
+            )
+            .storage()?;
+        if changed == 0 {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        transaction.commit().storage()?;
+        Ok(Some(RetryTakeback {
+            prompt,
+            prompt_uid,
+            removed_rows,
+            keep_through_seq,
+            takeback_seq,
+            snapshot,
+        }))
+    }
+
+    /// Restore the exact exchange a failed retry took back.
+    ///
+    /// A replacement turn that errors, is cancelled, or never runs must never
+    /// destroy the prior exchange, so the takeback snapshots the removed rows
+    /// and this restore undoes it inside one `IMMEDIATE` transaction: any rows
+    /// the replacement turn appended below the cut are removed, the exact
+    /// snapshotted rows return at their original transcript positions, and
+    /// this takeback's tombstones roll back so the restored exchange is
+    /// visible again. The retry's action guards serialize the exchange, so no
+    /// other takeback can interleave.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::NotFound`] for an unknown session and storage
+    /// errors for a failed read or write.
+    pub fn restore_retry_takeback(
+        &self,
+        session_id: &SessionId,
+        takeback: &RetryTakeback,
+    ) -> HermesResult<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !exists {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        // Rows the replacement turn appended live strictly after the cut; they
+        // belong to the failed re-run and are removed before the snapshot
+        // returns.
+        transaction
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND seq > ?2",
+                params![session_id.as_str(), takeback.keep_through_seq],
+            )
+            .storage()?;
+        for row in &takeback.snapshot {
+            transaction
+                .execute(
+                    "INSERT INTO messages (
+                        session_id, seq, role, content, reasoning, tool_calls_json,
+                        tool_call_id, tool_name, created_at, message_uid, display_kind,
+                        display_metadata
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        session_id.as_str(),
+                        row.seq,
+                        row.role,
+                        row.content,
+                        row.reasoning,
+                        row.tool_calls_json,
+                        row.tool_call_id,
+                        row.tool_name,
+                        row.created_at,
+                        row.message_uid,
+                        row.display_kind,
+                        row.display_metadata,
+                    ],
+                )
+                .storage()?;
+        }
+        // Roll this takeback's tombstones back, so the restored exchange's
+        // identities are visible to display reads again.
+        transaction
+            .execute(
+                "DELETE FROM removed_message_identities \
+                 WHERE session_id = ?1 AND takeback_seq = ?2",
+                params![session_id.as_str(), takeback.takeback_seq],
+            )
+            .storage()?;
+        let remaining: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        let changed = transaction
+            .execute(
+                "UPDATE sessions SET message_count = ?2, updated_at = ?3 WHERE id = ?1",
+                params![
+                    session_id.as_str(),
+                    remaining,
+                    encode_time(OffsetDateTime::now_utc()),
+                ],
+            )
+            .storage()?;
+        if changed == 0 {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        transaction.commit().storage()?;
+        Ok(())
     }
 
     /// Persist a response payload.
@@ -2385,12 +2830,19 @@ impl StateStore {
 
     /// Append a message to a session and return its SQLite row ID. Video attachments
     /// and messages over the 32 MiB approximate byte budget are rejected.
+    ///
+    /// A message that arrives without a durable occurrence identity is minted
+    /// one, so every new occurrence - including a genuine resend of a prompt
+    /// whose earlier copy was taken back - is its own scoped identity that
+    /// display reads resolve independently of content-digest pairing.
     pub fn append_message(&self, session_id: &SessionId, msg: &Message) -> HermesResult<i64> {
+        let mut minted = msg.clone();
+        minted.ensure_uid();
         let mut connection = self.lock()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .storage()?;
-        let row_id = insert_message_in_tx(&transaction, session_id, msg)?;
+        let row_id = insert_message_in_tx(&transaction, session_id, &minted)?;
         transaction.commit().storage()?;
         Ok(row_id)
     }
@@ -2603,6 +3055,57 @@ impl StateStore {
     ) -> HermesResult<MessagePage> {
         let connection = self.lock()?;
         load_messages_page_on(&connection, session_id, after_seq, offset, limit, max_bytes)
+    }
+
+    /// Load one page of the session's display history.
+    ///
+    /// The projection resolves removed identities once per query: rows taken
+    /// back by `/retry` or a rewind are gone from the transcript, but the
+    /// identities they stood for keep hiding the live occurrences that share
+    /// them - a copy carried into this session from its parent, or an equal
+    /// anonymous lookalike written in the same second. Producer-bookkeeping
+    /// rows never take a display slot. Visibility is resolved over the page's
+    /// rows together with the session's and its parent's removed-identity
+    /// ledgers, so paging never re-runs resolution for rows outside the
+    /// window.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for a failed read, and
+    /// [`HermesError::Validation`] when `offset` or `limit` exceed SQLite's
+    /// integer range.
+    pub fn load_display_history_page_bounded(
+        &self,
+        session_id: &SessionId,
+        after_seq: Option<i64>,
+        offset: usize,
+        limit: usize,
+        max_bytes: usize,
+    ) -> HermesResult<MessagePage> {
+        let connection = self.lock()?;
+        display_history_page_on(&connection, session_id, after_seq, offset, limit, max_bytes)
+    }
+
+    /// Snapshot form of [`StateStore::load_display_history_page_bounded`] for
+    /// replies to waiting clients.
+    ///
+    /// Takes SQLite's last committed snapshot without waiting for in-flight
+    /// token accounting, mirroring
+    /// [`StateStore::load_messages_page_bounded_snapshot`].
+    pub fn load_display_history_page_bounded_snapshot(
+        &self,
+        session_id: &SessionId,
+        after_seq: Option<i64>,
+        offset: usize,
+        limit: usize,
+        max_bytes: usize,
+    ) -> HermesResult<MessagePage> {
+        let Some(connection) = self.snapshot_connection()? else {
+            return self.load_display_history_page_bounded(
+                session_id, after_seq, offset, limit, max_bytes,
+            );
+        };
+        display_history_page_on(&connection, session_id, after_seq, offset, limit, max_bytes)
     }
 
     /// Atomically replace a transcript with a compressed set of messages.
@@ -2941,6 +3444,11 @@ impl StateStore {
         }
         let claims = resolve_retained_claims(&covered, retained);
         let claimed: Vec<i64> = claims.iter().copied().flatten().collect();
+        // A summary carrier stands for every covered row it archived out of
+        // the live transcript: its durable identity comes to carry each
+        // archived row's uid, so a display read can revive an absorbed copy
+        // under its carrier end-to-end.
+        record_absorbed_identities(&transaction, session_id, summary, &covered, &claimed)?;
 
         let mut archived_rows = 0_usize;
         for row in covered.iter().filter(|row| !claimed.contains(&row.id)) {
@@ -2993,6 +3501,244 @@ impl StateStore {
             concurrent_tail_rows: tail.len(),
             inserted_rows,
         })
+    }
+
+    /// Prepend a missing index-0 system prompt atomically.
+    ///
+    /// The transcript's first row is checked and the prompt inserted inside
+    /// one `IMMEDIATE` transaction, so a concurrent append between the check
+    /// and the write cannot be wiped: appends committed before the
+    /// transaction are shifted one sequence forward, and appends after it see
+    /// the prompt in place. Returns `true` when the prompt was inserted and
+    /// `false` when the transcript already opened with a system prompt (or is
+    /// empty). A compression audit row records the repair, mirroring the
+    /// transcript replacement the repair used to perform.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::NotFound`] for an unknown session, validation
+    /// errors for an invalid prompt, and storage errors for a failed write.
+    pub fn prepend_system_prompt_if_missing(
+        &self,
+        session_id: &SessionId,
+        prompt: &Message,
+        summary_note: &str,
+    ) -> HermesResult<bool> {
+        validate_message_for_storage(prompt)?;
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !exists {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        let first_role: Option<String> = transaction
+            .query_row(
+                "SELECT role FROM messages WHERE session_id = ?1 ORDER BY seq ASC, id ASC \
+                 LIMIT 1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        if first_role.as_deref() == Some("system") {
+            return Ok(false);
+        }
+        let before_count: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        transaction
+            .execute(
+                "UPDATE messages SET seq = seq + 1 WHERE session_id = ?1",
+                params![session_id.as_str()],
+            )
+            .storage()?;
+        insert_message_at_seq(&transaction, session_id, prompt, 1)?;
+        let after_count = before_count.saturating_add(1);
+        let now = encode_time(OffsetDateTime::now_utc());
+        transaction
+            .execute(
+                "INSERT INTO session_compressions (
+                    session_id, before_count, after_count, summary_note, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session_id.as_str(),
+                    before_count,
+                    after_count,
+                    summary_note,
+                    now,
+                ],
+            )
+            .storage()?;
+        let changed = transaction
+            .execute(
+                "UPDATE sessions SET message_count = ?2, updated_at = ?3 WHERE id = ?1",
+                params![session_id.as_str(), after_count, now],
+            )
+            .storage()?;
+        if changed == 0 {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        transaction.commit().storage()?;
+        Ok(true)
+    }
+
+    /// Record one durable lost-turn admission as queued.
+    ///
+    /// The row is committed before the caller acknowledges the webhook that
+    /// carried the payload, so a process restart rehydrates the queue instead
+    /// of losing the message to webhook dedupe. Returns the admission id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HermesError::NotFound`] for an unknown session, validation
+    /// errors for an empty session id or text over the retained byte cap, and
+    /// storage errors for a failed write.
+    pub fn record_lost_turn_admission(
+        &self,
+        session_id: &SessionId,
+        text: &str,
+    ) -> HermesResult<String> {
+        if session_id.as_str().is_empty() {
+            return Err(HermesError::Validation(
+                "lost-turn admission requires a session id".to_owned(),
+            ));
+        }
+        if text.len() > MAX_LOST_TURN_TEXT_BYTES {
+            return Err(HermesError::Validation(format!(
+                "lost-turn admission text must not exceed {MAX_LOST_TURN_TEXT_BYTES} bytes"
+            )));
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !exists {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        let admission_id = format!("lost-{}", Uuid::new_v4().simple());
+        let now = wall_unix_millis(OffsetDateTime::now_utc())?;
+        transaction
+            .execute(
+                "INSERT INTO lost_turn_admissions \
+                    (session_id, admission_id, text, state, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?4)",
+                params![session_id.as_str(), admission_id, text, now],
+            )
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(admission_id)
+    }
+
+    /// Transition one durable lost-turn admission, when the row still exists.
+    ///
+    /// Returns `false` when no row matches, so a caller that already deleted
+    /// the admission (or never persisted one) treats the miss as a no-op.
+    pub fn mark_lost_turn_admission(
+        &self,
+        session_id: &SessionId,
+        admission_id: &str,
+        state: LostTurnAdmissionState,
+    ) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        let now = wall_unix_millis(OffsetDateTime::now_utc())?;
+        let changed = connection
+            .execute(
+                "UPDATE lost_turn_admissions SET state = ?3, updated_at = ?4 \
+                 WHERE session_id = ?1 AND admission_id = ?2",
+                params![session_id.as_str(), admission_id, state.as_str(), now],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Delete one durable lost-turn admission after it settled terminally.
+    ///
+    /// Returns `false` when no row matched, which a repeated settlement
+    /// accepts as a no-op.
+    pub fn delete_lost_turn_admission(
+        &self,
+        session_id: &SessionId,
+        admission_id: &str,
+    ) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "DELETE FROM lost_turn_admissions \
+                 WHERE session_id = ?1 AND admission_id = ?2",
+                params![session_id.as_str(), admission_id],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Every durable lost-turn admission that has not settled terminally,
+    /// oldest first, for boot recovery to rehydrate.
+    pub fn list_unsettled_lost_turn_admissions(
+        &self,
+    ) -> HermesResult<Vec<LostTurnAdmissionRecord>> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT session_id, admission_id, text, state, created_at, updated_at \
+                 FROM lost_turn_admissions \
+                 WHERE state <> 'settled' \
+                 ORDER BY created_at ASC, session_id ASC, admission_id ASC",
+            )
+            .storage()?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .storage()?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (session_id, admission_id, text, state, created_at, updated_at) = row.storage()?;
+            records.push(LostTurnAdmissionRecord {
+                session_id: SessionId(session_id),
+                admission_id,
+                text,
+                state: LostTurnAdmissionState::parse(&state)?,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(records)
+    }
+
+    /// The durable identities each carrier uid in `session_id` absorbed, as
+    /// recorded by an in-place compaction, keyed by carrier uid.
+    pub fn session_absorbed_identities(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<BTreeMap<String, Vec<String>>> {
+        let connection = self.lock()?;
+        absorbed_identities_on(&connection, session_id)
     }
 
     /// List up to 10,000 compression audit records for a session, newest first.
@@ -4285,6 +5031,512 @@ fn load_messages_page_on(
 /// Used by compare-and-swap transcript replacement, which must hold the stored
 /// transcript next to the caller's expectation; oversized transcripts fail with
 /// [`HermesError::Storage`] instead of being materialized.
+/// One row of a display-history page, with the identity columns resolution
+/// needs beside the materialized message.
+struct DisplayHistoryRow {
+    /// SQLite row id; visibility is resolved per row id.
+    id: i64,
+    /// Transcript sequence of the row.
+    seq: i64,
+    /// Materialized message for rows that stay visible.
+    message: Message,
+    /// Durable per-occurrence identity, when the row carries one.
+    uid: Option<String>,
+    /// Provider-facing comparison key of the row's display columns.
+    digest: DisplayDigest,
+    /// Whether the row is producer bookkeeping and never takes a display slot.
+    model_only: bool,
+}
+
+/// Load one page of a session's display history through `connection`.
+///
+/// The raw page is fetched exactly like [`load_messages_page_on`]; visibility
+/// is then resolved once over the page's rows together with the session's and
+/// its parent's removed-identity ledgers. Hidden rows still advance the
+/// cursor, so a page whose rows are all hidden makes forward progress, and
+/// `has_more` is reported whenever the fetch overflowed the limit or the
+/// byte budget stopped early.
+fn display_history_page_on(
+    connection: &Connection,
+    session_id: &SessionId,
+    after_seq: Option<i64>,
+    offset: usize,
+    limit: usize,
+    max_bytes: usize,
+) -> HermesResult<MessagePage> {
+    let cursor = after_seq.unwrap_or(i64::MIN);
+    let offset_i64 = usize_to_i64(offset)?;
+    let fetch_limit = usize_to_i64(limit.saturating_add(1))?;
+    let mut raw: Vec<DisplayHistoryRow> = Vec::new();
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
+                        tool_name, message_uid, display_kind, display_metadata,
+                        created_at, id, seq
+                 FROM messages
+                 WHERE session_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC, id ASC
+                 LIMIT ?3 OFFSET ?4",
+            )
+            .storage()?;
+        let mut rows = statement
+            .query(params![
+                session_id.as_str(),
+                cursor,
+                fetch_limit,
+                offset_i64
+            ])
+            .storage()?;
+        while let Some(row) = rows.next().storage()? {
+            let message = message_from_row(row).storage()?;
+            let role: String = row.get(0).storage()?;
+            let content: String = row.get(1).storage()?;
+            let tool_calls_json: Option<String> = row.get(3).storage()?;
+            let tool_call_id: Option<String> = row.get(4).storage()?;
+            let tool_name: Option<String> = row.get(5).storage()?;
+            let uid: Option<String> = row.get(6).storage()?;
+            let display_kind: Option<String> = row.get(7).storage()?;
+            let created_at = column_time(row, 9).storage()?;
+            let id: i64 = row.get(10).storage()?;
+            let seq: i64 = row.get(11).storage()?;
+            let digest = DisplayDigest::text(role, content, created_at.unix_timestamp())
+                .with_tools(tool_call_id, tool_name, tool_calls_json.unwrap_or_default());
+            raw.push(DisplayHistoryRow {
+                id,
+                seq,
+                message,
+                uid: uid.filter(|uid| !uid.is_empty()),
+                digest,
+                model_only: is_hidden_display_kind(display_kind.as_deref()),
+            });
+        }
+    }
+    let overflow = raw.len() > limit;
+    raw.truncate(limit);
+    let visible = resolve_display_history(connection, session_id, &raw)?;
+    let mut messages = Vec::new();
+    let mut has_more = overflow;
+    let mut next_after_seq = None;
+    let mut used_bytes = 0_usize;
+    for row in &raw {
+        if !visible.contains(&row.id) {
+            next_after_seq = Some(row.seq);
+            continue;
+        }
+        let message_bytes = approx_message_bytes(&row.message);
+        if !messages.is_empty() && used_bytes.saturating_add(message_bytes) > max_bytes {
+            has_more = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(message_bytes);
+        next_after_seq = Some(row.seq);
+        messages.push(row.message.clone());
+    }
+    Ok(MessagePage {
+        messages,
+        has_more,
+        next_after_seq,
+    })
+}
+
+/// Resolve which of the page's rows a display read may show.
+///
+/// The copies carry the live rows plus the removed-identity tombstones of the
+/// session and its complete ancestor chain, so an identity taken back
+/// anywhere in the lineage hides its live occurrences here. Rows whose
+/// durable identity absorbed other identities carry them, so an absorbed
+/// copy can revive under its carrier.
+fn resolve_display_history(
+    connection: &Connection,
+    session_id: &SessionId,
+    rows: &[DisplayHistoryRow],
+) -> HermesResult<BTreeSet<i64>> {
+    let segment = session_id.as_str().to_owned();
+    let mut copies: Vec<HistoryCopy> = Vec::with_capacity(rows.len());
+    let absorbed = absorbed_identities_on(connection, session_id)?;
+    for row in rows {
+        let mut copy = HistoryCopy::display(row.id, segment.clone(), row.digest.clone());
+        if let Some(uid) = row.uid.as_deref() {
+            copy = copy.with_uid(uid.to_owned());
+            if let Some(absorbed_uids) = absorbed.get(uid) {
+                copy = copy.with_absorbed_uids(absorbed_uids.clone()).summary();
+            }
+        }
+        if row.model_only {
+            copy = copy.model_only();
+        }
+        copies.push(copy);
+    }
+    append_removed_identity_copies(connection, session_id, &segment, &mut copies)?;
+    // Walk the COMPLETE ancestor chain: a tombstone written anywhere in the
+    // lineage must hide its live occurrences here.
+    for ancestor in session_lineage_on(connection, session_id)?
+        .into_iter()
+        .skip(1)
+    {
+        append_removed_identity_copies(connection, &ancestor, ancestor.as_str(), &mut copies)?;
+    }
+    Ok(resolve_history(&copies).visible_ids.into_iter().collect())
+}
+
+/// The session itself plus its complete ancestor chain, bounded by
+/// [`MAX_DISPLAY_ANCESTOR_CHAIN`] and cut short by a visited set so a cyclic
+/// lineage terminates instead of looping.
+fn session_lineage_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<Vec<SessionId>> {
+    let mut lineage = vec![session_id.clone()];
+    let mut visited = BTreeSet::from([session_id.as_str().to_owned()]);
+    let mut current = parent_session_id_on(connection, session_id)?;
+    while let Some(id) = current {
+        if lineage.len() > MAX_DISPLAY_ANCESTOR_CHAIN || !visited.insert(id.as_str().to_owned()) {
+            break;
+        }
+        lineage.push(id.clone());
+        current = parent_session_id_on(connection, &id)?;
+    }
+    Ok(lineage)
+}
+
+/// The removed-identity tombstone identities recorded for `session_id` and
+/// its complete ancestor chain.
+fn tombstoned_identities_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<BTreeSet<String>> {
+    let mut identities = BTreeSet::new();
+    for member in session_lineage_on(connection, session_id)? {
+        let mut statement = connection
+            .prepare("SELECT identity FROM removed_message_identities WHERE session_id = ?1")
+            .storage()?;
+        let mut rows = statement.query(params![member.as_str()]).storage()?;
+        while let Some(row) = rows.next().storage()? {
+            let identity: String = row.get(0).storage()?;
+            identities.insert(identity);
+        }
+    }
+    Ok(identities)
+}
+
+/// The source rows a fork must not copy: live rows whose display visibility
+/// is hidden by a removal tombstone anywhere in the source's lineage.
+///
+/// Producer-bookkeeping rows stay in the fork's model context even though
+/// they never take a display slot, so they are never reported hidden here.
+fn hidden_removed_row_ids(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<BTreeSet<i64>> {
+    let segment = session_id.as_str().to_owned();
+    let mut copies: Vec<HistoryCopy> = Vec::new();
+    let mut model_only_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut live_ids: BTreeSet<i64> = BTreeSet::new();
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT id, role, content, tool_calls_json, tool_call_id, tool_name, \
+                        message_uid, display_kind, created_at \
+                 FROM messages WHERE session_id = ?1 ORDER BY seq ASC, id ASC",
+            )
+            .storage()?;
+        let mut rows = statement.query(params![session_id.as_str()]).storage()?;
+        while let Some(row) = rows.next().storage()? {
+            let id: i64 = row.get(0).storage()?;
+            let role: String = row.get(1).storage()?;
+            let content: String = row.get(2).storage()?;
+            let tool_calls_json: Option<String> = row.get(3).storage()?;
+            let tool_call_id: Option<String> = row.get(4).storage()?;
+            let tool_name: Option<String> = row.get(5).storage()?;
+            let uid: Option<String> = row.get(6).storage()?;
+            let display_kind: Option<String> = row.get(7).storage()?;
+            let created_at = column_time(row, 8).storage()?;
+            let mut copy = HistoryCopy::display(
+                id,
+                segment.clone(),
+                DisplayDigest::text(role, content, created_at.unix_timestamp()).with_tools(
+                    tool_call_id,
+                    tool_name,
+                    tool_calls_json.unwrap_or_default(),
+                ),
+            );
+            if let Some(uid) = uid.as_deref().filter(|uid| !uid.is_empty()) {
+                copy = copy.with_uid(uid.to_owned());
+            }
+            if is_machinery_display_kind(display_kind.as_deref()) {
+                model_only_ids.insert(id);
+                copy = copy.model_only();
+            }
+            live_ids.insert(id);
+            copies.push(copy);
+        }
+    }
+    for member in session_lineage_on(connection, session_id)? {
+        append_removed_identity_copies(connection, &member, member.as_str(), &mut copies)?;
+    }
+    let visible: BTreeSet<i64> = resolve_history(&copies).visible_ids.into_iter().collect();
+    Ok(live_ids
+        .into_iter()
+        .filter(|id| !visible.contains(id) && !model_only_ids.contains(id))
+        .collect())
+}
+
+/// The durable identities each carrier uid in `session_id` absorbed, as
+/// recorded by an in-place compaction.
+fn absorbed_identities_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<BTreeMap<String, Vec<String>>> {
+    let mut absorbed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut statement = connection
+        .prepare(
+            "SELECT carrier_uid, absorbed_uid FROM message_absorbed_identities \
+             WHERE session_id = ?1 ORDER BY carrier_uid, absorbed_uid",
+        )
+        .storage()?;
+    let mut rows = statement.query(params![session_id.as_str()]).storage()?;
+    while let Some(row) = rows.next().storage()? {
+        let carrier_uid: String = row.get(0).storage()?;
+        let absorbed_uid: String = row.get(1).storage()?;
+        if carrier_uid.is_empty() || absorbed_uid.is_empty() {
+            continue;
+        }
+        absorbed.entry(carrier_uid).or_default().push(absorbed_uid);
+    }
+    Ok(absorbed)
+}
+
+/// Append one session's removed-identity tombstones as removed copies.
+///
+/// A tombstone keeps its original row id, so the newest-copy ordering in
+/// resolution stays truthful: a live copy written after the takeback
+/// supersedes the tombstone, and an older copy stays hidden. The pairing
+/// digest is built from the tombstone's stored SHA-256 columns, never from a
+/// retained payload.
+fn append_removed_identity_copies(
+    connection: &Connection,
+    session_id: &SessionId,
+    segment: &str,
+    copies: &mut Vec<HistoryCopy>,
+) -> HermesResult<()> {
+    let mut statement = connection
+        .prepare(
+            "SELECT row_id, message_uid, role, content_sha256, tool_call_id, tool_name, \
+                    tool_calls_sha256, created_at \
+             FROM removed_message_identities WHERE session_id = ?1 ORDER BY identity",
+        )
+        .storage()?;
+    let mut rows = statement.query(params![session_id.as_str()]).storage()?;
+    while let Some(row) = rows.next().storage()? {
+        let row_id: i64 = row.get(0).storage()?;
+        let message_uid: Option<String> = row.get(1).storage()?;
+        let role: Option<String> = row.get(2).storage()?;
+        let content_sha256: Option<String> = row.get(3).storage()?;
+        let tool_call_id: Option<String> = row.get(4).storage()?;
+        let tool_name: Option<String> = row.get(5).storage()?;
+        let tool_calls_sha256: Option<String> = row.get(6).storage()?;
+        let created_at: Option<String> = row.get(7).storage()?;
+        let timestamp = created_at
+            .as_deref()
+            .and_then(|stamp| parse_time(7, stamp).ok())
+            .map_or(0, time::OffsetDateTime::unix_timestamp);
+        // A tombstone without a stored payload hash pairs with nothing: its
+        // digest is keyed on its own row id so no live row can match it.
+        let content_digest = content_sha256.unwrap_or_else(|| {
+            let fallback = format!("removed-row:{row_id}");
+            sha256_hex_of(&fallback)
+        });
+        let digest = DisplayDigest::hashed(
+            role.unwrap_or_default(),
+            content_digest,
+            timestamp,
+            tool_call_id,
+            tool_name,
+            tool_calls_sha256.unwrap_or_else(|| sha256_hex_of("")),
+        );
+        let mut copy = HistoryCopy::display(row_id, segment.to_owned(), digest);
+        if let Some(uid) = message_uid.as_deref().filter(|uid| !uid.is_empty()) {
+            copy = copy.with_uid(uid.to_owned());
+        }
+        copies.push(copy.taken_back());
+    }
+    Ok(())
+}
+
+/// The parent session of `session_id`, when one is recorded.
+fn parent_session_id_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<Option<SessionId>> {
+    Ok(connection
+        .query_row(
+            "SELECT parent_session_id FROM sessions WHERE id = ?1",
+            params![session_id.as_str()],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .storage()?
+        .flatten()
+        .map(SessionId))
+}
+
+/// Snapshot the stored rows a takeback is about to remove, in transcript
+/// order, so a failed re-run can restore the exact prior exchange.
+fn snapshot_removed_rows(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    from_seq: i64,
+) -> HermesResult<Vec<RemovedMessageRow>> {
+    let mut snapshot = Vec::new();
+    let mut used_bytes = 0_usize;
+    let mut statement = transaction
+        .prepare(
+            "SELECT seq, role, content, reasoning, tool_calls_json, tool_call_id, \
+                    tool_name, created_at, message_uid, display_kind, display_metadata \
+             FROM messages WHERE session_id = ?1 AND seq >= ?2 ORDER BY seq ASC, id ASC",
+        )
+        .storage()?;
+    let mut rows = statement
+        .query(params![session_id.as_str(), from_seq])
+        .storage()?;
+    while let Some(row) = rows.next().storage()? {
+        let content: String = row.get(2).storage()?;
+        let tool_calls_json: Option<String> = row.get(4).storage()?;
+        let row_bytes = content
+            .len()
+            .saturating_add(tool_calls_json.as_deref().map_or(0, str::len));
+        if snapshot.len() >= MAX_LOAD_MESSAGES_ROWS
+            || used_bytes.saturating_add(row_bytes) > MAX_LOAD_MESSAGES_BYTES
+        {
+            return Err(HermesError::Storage(
+                "retry snapshot exceeds maximum in-memory load budget".to_owned(),
+            ));
+        }
+        used_bytes = used_bytes.saturating_add(row_bytes);
+        snapshot.push(RemovedMessageRow {
+            seq: row.get(0).storage()?,
+            role: row.get(1).storage()?,
+            content,
+            reasoning: row.get(3).storage()?,
+            tool_calls_json,
+            tool_call_id: row.get(5).storage()?,
+            tool_name: row.get(6).storage()?,
+            created_at: row.get(7).storage()?,
+            message_uid: row.get(8).storage()?,
+            display_kind: row.get(9).storage()?,
+            display_metadata: row.get(10).storage()?,
+        });
+    }
+    Ok(snapshot)
+}
+
+/// The next per-session takeback sequence, one above the newest recorded.
+fn next_removed_identity_takeback_seq(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+) -> HermesResult<i64> {
+    let latest: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(MAX(takeback_seq), 0) FROM removed_message_identities \
+             WHERE session_id = ?1",
+            params![session_id.as_str()],
+            |row| row.get(0),
+        )
+        .storage()?;
+    latest
+        .checked_add(1)
+        .ok_or_else(|| HermesError::Storage("takeback sequence overflow".to_owned()))
+}
+
+/// Record the identities of the rows a takeback is about to remove.
+///
+/// Every removed row keeps a compact tombstone: its durable identity, the
+/// original row id for recency ordering, and SHA-256 digests of its payload
+/// columns so equal anonymous lookalikes can pair with it without the
+/// removed plaintext ever being retained. All entries of one takeback share
+/// its `takeback_seq`; the retention prune keeps the newest
+/// [`MAX_REMOVED_IDENTITIES_PER_SESSION`] entries ordered by whole takebacks,
+/// so the boundary never drops part of a single takeback.
+fn write_removed_identities(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    from_seq: i64,
+    removed_at: i64,
+    takeback_seq: i64,
+) -> HermesResult<()> {
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT id, message_uid, role, content, tool_call_id, tool_name, \
+                        tool_calls_json, created_at \
+                 FROM messages WHERE session_id = ?1 AND seq >= ?2 ORDER BY seq ASC, id ASC",
+            )
+            .storage()?;
+        let mut rows = statement
+            .query(params![session_id.as_str(), from_seq])
+            .storage()?;
+        while let Some(row) = rows.next().storage()? {
+            let row_id: i64 = row.get(0).storage()?;
+            let message_uid: Option<String> = row.get(1).storage()?;
+            let role: Option<String> = row.get(2).storage()?;
+            let content: Option<String> = row.get(3).storage()?;
+            let tool_call_id: Option<String> = row.get(4).storage()?;
+            let tool_name: Option<String> = row.get(5).storage()?;
+            let tool_calls_json: Option<String> = row.get(6).storage()?;
+            let created_at: Option<String> = row.get(7).storage()?;
+            let identity = match message_uid.as_deref() {
+                Some(uid) if !uid.is_empty() => uid.to_owned(),
+                _ => format!("row:{row_id}"),
+            };
+            let content_sha256 = content.as_deref().map_or_else(
+                || sha256_hex_of(&format!("removed-row:{row_id}")),
+                sha256_hex_of,
+            );
+            let tool_calls_sha256 = tool_calls_json
+                .as_deref()
+                .map_or_else(|| sha256_hex_of(""), sha256_hex_of);
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO removed_message_identities \
+                        (session_id, identity, row_id, message_uid, takeback_seq, role, \
+                         content_sha256, tool_call_id, tool_name, tool_calls_sha256, \
+                         created_at, removed_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        session_id.as_str(),
+                        identity,
+                        row_id,
+                        message_uid.filter(|uid| !uid.is_empty()),
+                        takeback_seq,
+                        role,
+                        content_sha256,
+                        tool_call_id,
+                        tool_name,
+                        tool_calls_sha256,
+                        created_at,
+                        removed_at
+                    ],
+                )
+                .storage()?;
+        }
+    }
+    let retained = i64::try_from(MAX_REMOVED_IDENTITIES_PER_SESSION).unwrap_or(i64::MAX);
+    // Prune to the newest compact entries, ordered by whole takebacks: the
+    // boundary lands on a takeback_seq and deletes strictly older takebacks,
+    // so no single takeback is ever partially dropped. A NULL boundary means
+    // the ledger is already within the bound.
+    transaction
+        .execute(
+            "DELETE FROM removed_message_identities WHERE session_id = ?1 AND takeback_seq < (\
+                SELECT takeback_seq FROM removed_message_identities WHERE session_id = ?1 \
+                ORDER BY takeback_seq DESC, identity DESC LIMIT 1 OFFSET ?2)",
+            params![session_id.as_str(), retained.saturating_sub(1)],
+        )
+        .storage()?;
+    Ok(())
+}
+
 fn load_connection_messages(
     connection: &Connection,
     session_id: &SessionId,
@@ -4589,6 +5841,72 @@ fn validate_messages_for_storage(messages: &[Message]) -> HermesResult<()> {
 /// their presence marks a tampered or pre-validation legacy store and fails
 /// with [`HermesError::Storage`]. Everything is checked before the forked
 /// session row is created.
+/// Copy a source session's stored rows into a fork's transcript.
+///
+/// Display-only refused asks are never replayed (the fork's transcript is a
+/// model context), and rows whose display visibility a removal tombstone
+/// hides anywhere in the source's lineage are dropped, so a taken-back
+/// message never resurrects in the fork. Rows keep their original transcript
+/// positions.
+fn fork_copy_source_rows(
+    transaction: &Transaction<'_>,
+    source_id: &SessionId,
+    forked_id: &SessionId,
+    hidden_rows: &BTreeSet<i64>,
+) -> HermesResult<()> {
+    if hidden_rows.is_empty() {
+        transaction
+            .execute(
+                "INSERT INTO messages (
+                    session_id, seq, role, content, reasoning, tool_calls_json,
+                    tool_call_id, tool_name, created_at, message_uid, display_kind,
+                    display_metadata
+                )
+                SELECT ?1, seq, role, content, reasoning, tool_calls_json,
+                       tool_call_id, tool_name, created_at, message_uid, display_kind,
+                       display_metadata
+                FROM messages
+                WHERE session_id = ?2 AND COALESCE(display_kind, '') <> ?3
+                ORDER BY seq ASC, id ASC",
+                params![
+                    forked_id.as_str(),
+                    source_id.as_str(),
+                    REFUSED_ASK_DISPLAY_KIND
+                ],
+            )
+            .storage()?;
+        return Ok(());
+    }
+    let mut statement = transaction
+        .prepare(
+            "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
+                    tool_name, message_uid, display_kind, display_metadata, created_at, seq, id
+             FROM messages
+             WHERE session_id = ?1 AND COALESCE(display_kind, '') <> ?2
+             ORDER BY seq ASC, id ASC",
+        )
+        .storage()?;
+    let mut rows = statement
+        .query(params![source_id.as_str(), REFUSED_ASK_DISPLAY_KIND])
+        .storage()?;
+    let mut copied: Vec<(Message, i64)> = Vec::new();
+    while let Some(row) = rows.next().storage()? {
+        let id: i64 = row.get(11).storage()?;
+        if hidden_rows.contains(&id) {
+            continue;
+        }
+        let message = message_from_row(row).storage()?;
+        let seq: i64 = row.get(10).storage()?;
+        copied.push((message, seq));
+    }
+    drop(rows);
+    drop(statement);
+    for (message, seq) in &copied {
+        insert_message_at_seq(transaction, forked_id, message, *seq)?;
+    }
+    Ok(())
+}
+
 fn validate_fork_source_rows(
     transaction: &Transaction<'_>,
     source_id: &SessionId,
@@ -5387,41 +6705,67 @@ fn load_compaction_rows(
 
 /// Resolve which covered row each retained message claims.
 ///
-/// A retained message carrying a `message_uid` claims the covered row that
-/// still carries the same identity. A message without one - an unpersisted
-/// turn prompt - claims the single covered row without a durable uid whose
-/// stored role and content it replays; ambiguity claims nothing so the copy is
-/// inserted instead of guessing an occurrence. A uid-bearing row is only ever
-/// claimed by its own identity, so an anonymous carry with equal text can
-/// neither take it from its uid-bearing copy nor erase its identity. Rows
-/// appended after the watermark are never candidates: they are concurrent
-/// appends outside the compressor's coverage, and equal text is not the same
-/// occurrence.
+/// Durable identities are reserved first: a retained message carrying a
+/// `message_uid` claims the covered row that still carries the same identity.
+/// Only then may a message without one - an unpersisted turn prompt - claim an
+/// uncovered row that replays its stored role and content. Reserved identities
+/// therefore never lose their row to an anonymous lookalike.
+///
+/// Anonymous messages are paired with the first free matching occurrence in
+/// covered order, one for one. Two equal prompts written in the same second are
+/// still two messages, so equal counts pair positionally instead of claiming
+/// nothing; unequal counts stay ambiguous and claim nothing. A uid-bearing row
+/// is only ever claimed by its own identity, and rows appended after the
+/// watermark are never candidates: they are concurrent appends outside the
+/// compressor's coverage, and equal text is not the same occurrence.
 fn resolve_retained_claims(covered: &[CompactionRow], retained: &[Message]) -> Vec<Option<i64>> {
-    let mut claimed: Vec<i64> = Vec::new();
-    let mut claims = Vec::with_capacity(retained.len());
-    for message in retained {
-        let claim = if let Some(uid) = message.uid.as_deref() {
-            covered
-                .iter()
-                .find(|row| row.message_uid.as_deref() == Some(uid) && !claimed.contains(&row.id))
-                .map(|row| row.id)
-        } else {
-            let mut matches = covered.iter().filter(|row| {
-                !row.has_durable_uid()
-                    && row.role == role_to_str(message.role)
-                    && row.content == message.content
-                    && !claimed.contains(&row.id)
-            });
-            match (matches.next(), matches.next()) {
-                (Some(row), None) => Some(row.id),
-                _ => None,
-            }
+    let mut claims = vec![None; retained.len()];
+    let mut claimed: BTreeSet<i64> = BTreeSet::new();
+    for (index, message) in retained.iter().enumerate() {
+        let Some(uid) = message.uid.as_deref().filter(|uid| !uid.is_empty()) else {
+            continue;
         };
-        if let Some(id) = claim {
-            claimed.push(id);
+        let row = covered
+            .iter()
+            .find(|row| row.message_uid.as_deref() == Some(uid) && !claimed.contains(&row.id));
+        let Some(row) = row else {
+            continue;
+        };
+        claims[index] = Some(row.id);
+        claimed.insert(row.id);
+    }
+
+    let mut anonymous: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (index, message) in retained.iter().enumerate() {
+        if claims[index].is_some() || message.uid.as_deref().is_some_and(|uid| !uid.is_empty()) {
+            continue;
         }
-        claims.push(claim);
+        anonymous
+            .entry((
+                role_to_str(message.role).to_owned(),
+                message.content.clone(),
+            ))
+            .or_default()
+            .push(index);
+    }
+    for ((role, content), indices) in anonymous {
+        let candidates: Vec<i64> = covered
+            .iter()
+            .filter(|row| {
+                !row.has_durable_uid()
+                    && !claimed.contains(&row.id)
+                    && row.role == role
+                    && row.content == content
+            })
+            .map(|row| row.id)
+            .collect();
+        if candidates.len() != indices.len() {
+            continue;
+        }
+        for (index, row_id) in indices.into_iter().zip(candidates) {
+            claims[index] = Some(row_id);
+            claimed.insert(row_id);
+        }
     }
     claims
 }
@@ -5433,6 +6777,61 @@ fn bump_compaction_seq(next_seq: &mut i64) -> HermesResult<i64> {
         .ok_or_else(|| HermesError::Validation("message sequence overflow".to_owned()))?;
     *next_seq = value;
     Ok(value)
+}
+
+/// Record the durable identities a compaction summary carrier absorbed.
+///
+/// Every covered row the compaction archived out of the live transcript had
+/// its `message_uid` absorbed by each summary carrier's durable identity, so
+/// a display read attaches the absorbed uids to the carrier and an absorbed
+/// copy can revive under it. Rows a retained message claimed keep their own
+/// identity live in the transcript, so they are not absorbed. The ledger is
+/// pruned to the newest [`MAX_ABSORBED_IDENTITIES_PER_SESSION`] rows.
+fn record_absorbed_identities(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    summary: &[Message],
+    covered: &[CompactionRow],
+    claimed: &[i64],
+) -> HermesResult<()> {
+    let carriers: Vec<&str> = summary
+        .iter()
+        .filter_map(|message| message.uid.as_deref().filter(|uid| !uid.is_empty()))
+        .collect();
+    if carriers.is_empty() {
+        return Ok(());
+    }
+    let absorbed_at = wall_unix_millis(OffsetDateTime::now_utc())?;
+    let archived_uids: Vec<&str> = covered
+        .iter()
+        .filter(|row| !claimed.contains(&row.id))
+        .filter_map(|row| row.message_uid.as_deref().filter(|uid| !uid.is_empty()))
+        .collect();
+    if archived_uids.is_empty() {
+        return Ok(());
+    }
+    for carrier in &carriers {
+        for absorbed in &archived_uids {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO message_absorbed_identities \
+                        (session_id, carrier_uid, absorbed_uid, absorbed_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![session_id.as_str(), carrier, absorbed, absorbed_at],
+                )
+                .storage()?;
+        }
+    }
+    let retained = i64::try_from(MAX_ABSORBED_IDENTITIES_PER_SESSION).unwrap_or(i64::MAX);
+    transaction
+        .execute(
+            "DELETE FROM message_absorbed_identities WHERE session_id = ?1 AND absorbed_at < (\
+                SELECT absorbed_at FROM message_absorbed_identities WHERE session_id = ?1 \
+                ORDER BY absorbed_at DESC LIMIT 1 OFFSET ?2)",
+            params![session_id.as_str(), retained.saturating_sub(1)],
+        )
+        .storage()?;
+    Ok(())
 }
 
 /// Write the compacted transcript: summary and retained messages first - a
@@ -7354,7 +8753,7 @@ fn tighten_existing_file_mode(path: &Path, must_exist: bool) -> HermesResult<()>
 
 #[cfg(test)]
 mod tests {
-    use hermes_core::STEER_DISPLAY_KIND;
+    use hermes_core::{INTERNAL_NOTIFICATION_DISPLAY_KIND, STEER_DISPLAY_KIND};
 
     use super::isolation_bounds_tests::session;
     use super::*;
@@ -7805,14 +9204,19 @@ mod tests {
         let session_id = SessionId("in-place-claims".to_owned());
         store.create_session(&session("in-place-claims", None))?;
         let mut persisted_tail = Vec::new();
-        for index in 0..6 {
+        // The first row was persisted without a durable identity, the way a
+        // legacy import preserves a source row verbatim.
+        let mut first = Message::user("m0");
+        first.uid = None;
+        store.append_imported_messages(&session_id, &[first.clone()], OffsetDateTime::now_utc())?;
+        persisted_tail.push(first);
+        for index in 1..6 {
             let mut message = if index % 2 == 0 {
                 Message::user(format!("m{index}"))
             } else {
                 Message::assistant(format!("m{index}"), None, Vec::new())
             };
-            // The first row was persisted without a durable identity.
-            message.uid = (index > 0).then(|| format!("uid-{index}"));
+            message.uid = Some(format!("uid-{index}"));
             store.append_message(&session_id, &message)?;
             persisted_tail.push(message);
         }
@@ -7902,6 +9306,1081 @@ mod tests {
     }
 
     #[test]
+    fn in_place_compaction_writes_the_prompt_in_its_own_transaction() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-prompt-transaction".to_owned());
+        store.create_session(&session("in-place-prompt-transaction", None))?;
+        store.append_message(&session_id, &Message::system("OLD"))?;
+        store.append_message(&session_id, &Message::user("old question"))?;
+        let watermark = store.active_transcript_watermark(&session_id)?;
+        let holder = "in-place-attempt";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        let summary = vec![
+            Message::system("NEW"),
+            Message::assistant("summary", None, Vec::new()),
+        ];
+        expire_compression_lock(&store, &session_id);
+        assert!(matches!(
+            store.replace_messages_in_place_compressed(
+                &session_id,
+                &summary,
+                &[],
+                watermark,
+                holder,
+                "in-place summary",
+            ),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(store.load_messages(&session_id)?[0].content, "OLD");
+
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        store.replace_messages_in_place_compressed(
+            &session_id,
+            &summary,
+            &[],
+            watermark,
+            holder,
+            "in-place summary",
+        )?;
+        assert_eq!(store.load_messages(&session_id)?[0].content, "NEW");
+        Ok(())
+    }
+
+    #[test]
+    fn equal_anonymous_same_second_prompts_pair_in_first_free_order() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-equal-same-second".to_owned());
+        store.create_session(&session("in-place-equal-same-second", None))?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_000_000);
+        let mut first = Message::user("same question");
+        first.created_at = stamp;
+        let mut second = Message::user("same question");
+        second.created_at = stamp;
+        // The two equal prompts are anonymous legacy rows, the way an import
+        // preserves them verbatim.
+        store.append_imported_messages(&session_id, &[first, second], OffsetDateTime::now_utc())?;
+        let original_ids: Vec<i64> = {
+            let connection = store.lock()?;
+            let mut statement = connection
+                .prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY seq, id")
+                .storage()?;
+            statement
+                .query_map(params![session_id.as_str()], |row| row.get::<_, i64>(0))
+                .storage()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .storage()?
+        };
+        let watermark = store.active_transcript_watermark(&session_id)?;
+        let mut retained_first = Message::user("same question");
+        retained_first.created_at = stamp;
+        let mut retained_second = Message::user("same question");
+        retained_second.created_at = stamp;
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let holder = "in-place-attempt";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        let outcome = store.replace_messages_in_place_compressed(
+            &session_id,
+            &summary,
+            &[retained_first, retained_second],
+            watermark,
+            holder,
+            "in-place summary",
+        )?;
+        assert_eq!(outcome.claimed_rows, 2);
+        assert_eq!(outcome.archived_rows, 0);
+        assert_eq!(outcome.inserted_rows, 1);
+        let stored: Vec<(i64, String)> = {
+            let connection = store.lock()?;
+            let mut statement = connection
+                .prepare("SELECT id, content FROM messages WHERE session_id = ?1 ORDER BY seq, id")
+                .storage()?;
+            statement
+                .query_map(params![session_id.as_str()], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .storage()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .storage()?
+        };
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[0].1, "summary");
+        assert_eq!(stored[1], (original_ids[0], "same question".to_owned()));
+        assert_eq!(stored[2], (original_ids[1], "same question".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_uid_carry_is_reserved_before_an_anonymous_lookalike() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("in-place-carried-priority".to_owned());
+        store.create_session(&session("in-place-carried-priority", None))?;
+        let legacy_row_id = store.append_message(&session_id, &Message::user("same"))?;
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "UPDATE messages SET message_uid = NULL WHERE id = ?1",
+                    params![legacy_row_id],
+                )
+                .storage()?;
+        }
+        let mut carried = Message::user("same");
+        carried.uid = Some("carried".to_owned());
+        store.append_message(&session_id, &carried)?;
+        let watermark = store.active_transcript_watermark(&session_id)?;
+        let anonymous = Message::user("same");
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let holder = "in-place-attempt";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        let outcome = store.replace_messages_in_place_compressed(
+            &session_id,
+            &summary,
+            &[anonymous, carried],
+            watermark,
+            holder,
+            "in-place summary",
+        )?;
+        assert_eq!(outcome.claimed_rows, 2);
+        assert_eq!(outcome.archived_rows, 0);
+        assert_eq!(outcome.inserted_rows, 1);
+        let stored = store.load_messages(&session_id)?;
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[2].uid.as_deref(), Some("carried"));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_a_compaction_never_brings_the_old_question_back() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-after-compaction".to_owned());
+        store.create_session(&session("retry-after-compaction", None))?;
+        store.append_message(&session_id, &Message::user("old question"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("old answer", None, Vec::new()),
+        )?;
+        store.replace_messages_compressed(
+            &session_id,
+            &[
+                Message::assistant("summary of the older exchange", None, Vec::new()),
+                Message::user("recent question"),
+                Message::assistant("recent answer", None, Vec::new()),
+            ],
+            "replaced the older exchange",
+        )?;
+        store.append_message(&session_id, &Message::user("current question"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("current answer", None, Vec::new()),
+        )?;
+
+        let Some(takeback) = store.retry_last_user_turn(&session_id)? else {
+            return Err(HermesError::Storage(
+                "retry target was not found".to_owned(),
+            ));
+        };
+        assert_eq!(takeback.prompt, "current question");
+        assert_eq!(takeback.removed_rows, 2);
+        let stored = store.load_messages(&session_id)?;
+        assert!(
+            stored
+                .iter()
+                .all(|message| message.content != "old question"),
+            "a compaction-replaced question stays archived, never visible again"
+        );
+        assert!(
+            stored
+                .iter()
+                .all(|message| message.content != "current question")
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|message| message.content == "recent question")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_keeps_the_first_of_two_equal_same_second_prompts() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-same-second".to_owned());
+        store.create_session(&session("retry-same-second", None))?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_000_000);
+        let mut first = Message::user("same question");
+        first.created_at = stamp;
+        first.uid = Some("first".to_owned());
+        store.append_message(&session_id, &first)?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("first answer", None, Vec::new()),
+        )?;
+        let mut second = Message::user("same question");
+        second.created_at = stamp;
+        second.uid = Some("second".to_owned());
+        store.append_message(&session_id, &second)?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("second answer", None, Vec::new()),
+        )?;
+
+        let Some(takeback) = store.retry_last_user_turn(&session_id)? else {
+            return Err(HermesError::Storage(
+                "retry target was not found".to_owned(),
+            ));
+        };
+        assert_eq!(takeback.prompt, "same question");
+        assert_eq!(takeback.prompt_uid.as_deref(), Some("second"));
+        let stored = store.load_messages(&session_id)?;
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|message| message.content == "same question")
+                .count(),
+            1
+        );
+        assert_eq!(stored[0].uid.as_deref(), Some("first"));
+        assert!(
+            stored
+                .iter()
+                .any(|message| message.content == "first answer")
+        );
+        assert!(
+            stored
+                .iter()
+                .all(|message| message.content != "second answer")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_ignores_a_trailing_steering_correction() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-steer-target".to_owned());
+        store.create_session(&session("retry-steer-target", None))?;
+        store.append_message(&session_id, &Message::user("real question"))?;
+        store.append_message(&session_id, &Message::assistant("answer", None, Vec::new()))?;
+        let mut steer = Message::user("correction");
+        steer.display_kind = Some(STEER_DISPLAY_KIND.to_owned());
+        store.append_message(&session_id, &steer)?;
+
+        let Some(takeback) = store.retry_last_user_turn(&session_id)? else {
+            return Err(HermesError::Storage(
+                "retry target was not found".to_owned(),
+            ));
+        };
+        assert_eq!(takeback.prompt, "real question");
+        assert_eq!(store.load_messages(&session_id)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_scan_bounds_are_enforced_without_removing_anything() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-scan-bounds".to_owned());
+        store.create_session(&session("retry-scan-bounds", None))?;
+        store.append_message(&session_id, &Message::user("first question"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("first answer", None, Vec::new()),
+        )?;
+        store.append_message(&session_id, &Message::user("target question"))?;
+        for index in 0..3 {
+            store.append_message(
+                &session_id,
+                &Message::assistant(format!("trailing row {index}"), None, Vec::new()),
+            )?;
+        }
+
+        // A scan budget smaller than the non-retryable rows burying the
+        // target refuses the takeback instead of walking the whole
+        // transcript, and nothing is removed by the refusal.
+        assert!(matches!(
+            store.retry_last_user_turn_bounded(&session_id, 2),
+            Err(HermesError::Storage(_))
+        ));
+        assert_eq!(store.load_messages(&session_id)?.len(), 6);
+
+        // A budget that covers the reverse scan finds the newest retryable
+        // row and removes exactly the rows at or after it.
+        let Some(takeback) = store.retry_last_user_turn_bounded(&session_id, 16)? else {
+            return Err(HermesError::Storage(
+                "retry target was not found".to_owned(),
+            ));
+        };
+        assert_eq!(takeback.prompt, "target question");
+        assert_eq!(takeback.removed_rows, 4);
+        assert_eq!(takeback.keep_through_seq, 2);
+        let stored = store.load_messages(&session_id)?;
+        let contents: Vec<&str> = stored
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["first question", "first answer"]);
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_hides_removed_lookalikes_and_machinery() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("display-removed".to_owned());
+        store.create_session(&session("display-removed", None))?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_000_000);
+        let mut question = Message::user("tell me the answer");
+        question.created_at = stamp;
+        question.uid = Some("question-uid".to_owned());
+        store.append_message(&session_id, &question)?;
+        let mut notice = Message::assistant("process finished", None, Vec::new());
+        notice.display_kind = Some(INTERNAL_NOTIFICATION_DISPLAY_KIND.to_owned());
+        store.append_message(&session_id, &notice)?;
+        store.append_message(&session_id, &Message::assistant("answer", None, Vec::new()))?;
+
+        // The takeback removes the exchange and tombstones its identities.
+        let Some(takeback) = store.retry_last_user_turn(&session_id)? else {
+            return Err(HermesError::Storage(
+                "retry target was not found".to_owned(),
+            ));
+        };
+        assert_eq!(takeback.prompt, "tell me the answer");
+
+        // A re-send under the taken-back identity is the newest copy, so it
+        // shows; machinery rows never take a display slot.
+        let mut resend = Message::user("tell me the answer");
+        resend.created_at = stamp;
+        resend.uid = takeback.prompt_uid.clone();
+        store.append_message(&session_id, &resend)?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("fresh answer", None, Vec::new()),
+        )?;
+
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["tell me the answer", "fresh answer"],
+            "the re-sent prompt shows, while machinery and taken-back rows stay hidden"
+        );
+        assert!(!page.has_more);
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_keeps_a_later_resend_after_takeback_visible() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("display-anonymous".to_owned());
+        store.create_session(&session("display-anonymous", None))?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_100_000);
+        let mut first = Message::user("same question");
+        first.created_at = stamp;
+        store.append_message(&session_id, &first)?;
+        store.append_message(&session_id, &Message::assistant("answer", None, Vec::new()))?;
+
+        let takeback = store
+            .retry_last_user_turn(&session_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        // The removed prompt was given a durable occurrence identity by the
+        // append, so its tombstone is scoped to that occurrence.
+        assert!(takeback.prompt_uid.is_some());
+
+        // A genuine later resend is a NEW occurrence with its own durable
+        // identity: it never pairs with the removed occurrence's digest
+        // tombstone, so it stays visible instead of being suppressed.
+        let mut resend = Message::user("same question");
+        resend.created_at = stamp;
+        store.append_message(&session_id, &resend)?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("retry answer", None, Vec::new()),
+        )?;
+
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["same question", "retry answer"],
+            "a genuine later resend after a takeback stays visible"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_hides_a_parents_taken_back_identity_in_the_child() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let parent_id = SessionId("display-parent".to_owned());
+        store.create_session(&session("display-parent", None))?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_300_000);
+        let mut carried = Message::user("carried question");
+        carried.created_at = stamp;
+
+        // The parent's tail is anonymous legacy data, the way a rotation or
+        // fork carried a transcript forward without durable identities; the
+        // import path preserves those rows exactly as they were.
+        store.append_imported_messages(&parent_id, &[carried], OffsetDateTime::now_utc())?;
+
+        // The child holds a copy of the parent's tail under the same anonymous
+        // payload and second.
+        let child_id = SessionId("display-child".to_owned());
+        store.create_session(&session("display-child", Some(&parent_id)))?;
+        let mut carried_copy = Message::user("carried question");
+        carried_copy.created_at = stamp;
+        store.append_imported_messages(&child_id, &[carried_copy], OffsetDateTime::now_utc())?;
+        store.append_message(
+            &child_id,
+            &Message::assistant("child answer", None, Vec::new()),
+        )?;
+
+        let before =
+            store.load_display_history_page_bounded(&child_id, None, 0, 16, 1024 * 1024)?;
+        assert_eq!(before.messages.len(), 2);
+
+        // The parent takes its copy back: the child's carried lookalike shares
+        // the removed identity, so the child's display hides it too.
+        let takeback = store
+            .retry_last_user_turn(&parent_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        assert_eq!(takeback.prompt, "carried question");
+        let after = store.load_display_history_page_bounded(&child_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = after
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["child answer"]);
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_hides_a_grandparents_taken_back_identity_in_the_grandchild()
+    -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_400_000);
+
+        // A three-generation lineage of anonymous carried copies: the
+        // grandparent's original, the parent's carried copy, and the child's
+        // carried copy of the same second.
+        let grandparent_id = SessionId("display-grandparent".to_owned());
+        store.create_session(&session("display-grandparent", None))?;
+        let mut original = Message::user("deep question");
+        original.created_at = stamp;
+        store.append_imported_messages(&grandparent_id, &[original], OffsetDateTime::now_utc())?;
+
+        let parent_id = SessionId("display-parent-2g".to_owned());
+        store.create_session(&session("display-parent-2g", Some(&grandparent_id)))?;
+        let mut parent_copy = Message::user("deep question");
+        parent_copy.created_at = stamp;
+        store.append_imported_messages(&parent_id, &[parent_copy], OffsetDateTime::now_utc())?;
+
+        let child_id = SessionId("display-child-2g".to_owned());
+        store.create_session(&session("display-child-2g", Some(&parent_id)))?;
+        let mut child_copy = Message::user("deep question");
+        child_copy.created_at = stamp;
+        store.append_imported_messages(&child_id, &[child_copy], OffsetDateTime::now_utc())?;
+        store.append_message(
+            &child_id,
+            &Message::assistant("child answer", None, Vec::new()),
+        )?;
+
+        let before =
+            store.load_display_history_page_bounded(&child_id, None, 0, 16, 1024 * 1024)?;
+        assert_eq!(before.messages.len(), 2);
+
+        // The grandparent takes its copy back: the tombstone lives two
+        // generations up, so only a complete ancestor-chain resolution hides
+        // the grandchild's carried copy.
+        let takeback = store
+            .retry_last_user_turn(&grandparent_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        assert_eq!(takeback.prompt, "deep question");
+        let after = store.load_display_history_page_bounded(&child_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = after
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["child answer"],
+            "a grandparent's takeback hides the grandchild's carried copy"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fork_session_does_not_resurrect_a_removed_message() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_500_000);
+
+        // The parent holds an anonymous original; the child holds a carried
+        // anonymous copy the parent's later takeback hides in display.
+        let parent_id = SessionId("fork-display-parent".to_owned());
+        store.create_session(&session("fork-display-parent", None))?;
+        let mut original = Message::user("resurrecting question");
+        original.created_at = stamp;
+        store.append_imported_messages(&parent_id, &[original], OffsetDateTime::now_utc())?;
+
+        let child_id = SessionId("fork-display-child".to_owned());
+        store.create_session(&session("fork-display-child", Some(&parent_id)))?;
+        let mut carried = Message::user("resurrecting question");
+        carried.created_at = stamp;
+        store.append_imported_messages(&child_id, &[carried], OffsetDateTime::now_utc())?;
+        store.append_message(
+            &child_id,
+            &Message::assistant("kept answer", None, Vec::new()),
+        )?;
+
+        let takeback = store
+            .retry_last_user_turn(&parent_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        assert_eq!(takeback.prompt, "resurrecting question");
+        let hidden =
+            store.load_display_history_page_bounded(&child_id, None, 0, 16, 1024 * 1024)?;
+        assert_eq!(
+            hidden.messages.len(),
+            1,
+            "the carried copy is display-hidden"
+        );
+
+        // The fork filters the copied transcript through display visibility,
+        // so the hidden row never resurrects in the fork.
+        let forked = store.fork_session(&child_id, None)?;
+        let fork_rows = store.load_messages(&forked.id)?;
+        let contents: Vec<&str> = fork_rows
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["kept answer"],
+            "a taken-back message must not resurrect in a fork"
+        );
+        assert_eq!(forked.message_count, 1);
+        let fork_display =
+            store.load_display_history_page_bounded(&forked.id, None, 0, 16, 1024 * 1024)?;
+        assert_eq!(fork_display.messages.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_retry_restores_the_original_exchange_intact() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-restore".to_owned());
+        store.create_session(&session("retry-restore", None))?;
+        store.append_message(&session_id, &Message::user("question to keep"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("answer to keep", None, Vec::new()),
+        )?;
+        let before = store.load_messages(&session_id)?;
+
+        let takeback = store
+            .retry_last_user_turn(&session_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        assert_eq!(takeback.removed_rows, 2);
+        assert_eq!(
+            store.load_messages(&session_id)?.len(),
+            0,
+            "the takeback removed the exchange"
+        );
+
+        // The replacement turn fails after appending its own rows: the re-run
+        // prompt and a partial trailing row.
+        store.append_message(&session_id, &Message::user("question to keep"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("partial replacement output", None, Vec::new()),
+        )?;
+
+        // The failed retry restores the exact removed rows and rolls its
+        // tombstones back in one transaction.
+        store.restore_retry_takeback(&session_id, &takeback)?;
+        let after = store.load_messages(&session_id)?;
+        assert_eq!(
+            after, before,
+            "a failed retry restores the original exchange exactly"
+        );
+        assert_eq!(
+            store
+                .get_session(&session_id)?
+                .map(|meta| meta.message_count),
+            Some(before.len())
+        );
+
+        // The restored exchange is visible in display history again: this
+        // takeback's tombstones rolled back.
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["question to keep", "answer to keep"]);
+        let tombstones = removed_identity_count(&store, &session_id)?;
+        assert_eq!(
+            tombstones, 0,
+            "the failed retry's tombstones rolled back with the exchange"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_takeback_preserves_every_compact_tombstone() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-many-tombstones".to_owned());
+        store.create_session(&session("retry-many-tombstones", None))?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_600_000);
+        let mut question = Message::user("question with a long tail");
+        question.created_at = stamp;
+        store.append_message(&session_id, &question)?;
+        for index in 0..100 {
+            let mut trailing =
+                Message::assistant(format!("trailing row {index}"), None, Vec::new());
+            trailing.created_at = stamp;
+            store.append_message(&session_id, &trailing)?;
+        }
+
+        let takeback = store
+            .retry_last_user_turn(&session_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        assert_eq!(takeback.removed_rows, 101);
+
+        // A 101-row exchange keeps all 101 compact tombstones: the retention
+        // bound orders whole takebacks, so the boundary never drops part of
+        // one.
+        let tombstones = removed_identity_count(&store, &session_id)?;
+        assert_eq!(
+            tombstones, 101,
+            "a takeback larger than the old 64-entry cap preserves every tombstone"
+        );
+
+        // The ledger holds only compact digests and identity metadata: the
+        // deleted plaintext payload columns are gone, and every retained
+        // content entry is a 64-character hex digest.
+        let connection = store.lock()?;
+        let columns = table_columns(&connection, "removed_message_identities")?;
+        assert!(!columns.contains(&"content".to_owned()));
+        assert!(!columns.contains(&"tool_calls_json".to_owned()));
+        assert!(columns.contains(&"content_sha256".to_owned()));
+        let malformed: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM removed_message_identities \
+                 WHERE LENGTH(content_sha256) IS NOT 64",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        assert_eq!(
+            malformed, 0,
+            "every tombstone stores a compact SHA-256 digest"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tombstone_cap_evicts_older_whole_takebacks_without_splitting_a_survivor() -> HermesResult<()>
+    {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("retry-tombstone-cap".to_owned());
+        store.create_session(&session("retry-tombstone-cap", None))?;
+
+        // Seed two older takebacks' compact tombstones directly, so the
+        // ledger crosses the retention cap without appending thousands of
+        // transcript rows: 100 entries from the first takeback and 4096
+        // from the second.
+        {
+            let connection = store.lock()?;
+            let mut insert = connection
+                .prepare(
+                    "INSERT INTO removed_message_identities (
+                        session_id, identity, row_id, message_uid, takeback_seq, role,
+                        content_sha256, tool_call_id, tool_name, tool_calls_sha256,
+                        created_at, removed_at
+                    ) VALUES (?1, ?2, ?3, NULL, ?4, 'user', ?5, NULL, NULL, NULL, NULL, ?6)",
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+            for (takeback_seq, count, removed_at) in
+                [(1_i64, 100_i64, 1_000_i64), (2_i64, 4096_i64, 2_000_i64)]
+            {
+                for index in 0..count {
+                    insert
+                        .execute(params![
+                            session_id.as_str(),
+                            format!("synthetic-{takeback_seq}-{index}"),
+                            index,
+                            takeback_seq,
+                            format!("{index:064x}"),
+                            removed_at + index,
+                        ])
+                        .map_err(|error| HermesError::Storage(error.to_string()))?;
+                }
+            }
+        }
+
+        // The live takeback (takeback_seq 3) removes a two-row exchange, so
+        // the ledger holds 4198 entries across three takebacks and the
+        // retention prune must run.
+        store.append_message(&session_id, &Message::user("cap question"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("cap answer", None, Vec::new()),
+        )?;
+        let takeback = store
+            .retry_last_user_turn(&session_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        assert_eq!(takeback.removed_rows, 2);
+        assert_eq!(takeback.takeback_seq, 3);
+
+        // The prune orders whole takebacks: the boundary lands on the
+        // second takeback, so the first is evicted cleanly while both
+        // survivors stay whole even though the ledger exceeds the cap.
+        assert_eq!(
+            removed_identity_count_for_seq(&store, &session_id, 1)?,
+            0,
+            "the oldest whole takeback is evicted"
+        );
+        assert_eq!(
+            removed_identity_count_for_seq(&store, &session_id, 2)?,
+            4096,
+            "the boundary takeback is never split"
+        );
+        assert_eq!(
+            removed_identity_count_for_seq(&store, &session_id, 3)?,
+            2,
+            "the newest takeback keeps every entry"
+        );
+        assert_eq!(
+            removed_identity_count(&store, &session_id)?,
+            4098,
+            "the ledger keeps whole takebacks even past the entry cap"
+        );
+        Ok(())
+    }
+
+    /// Count the session's retained removed-identity tombstones.
+    fn removed_identity_count(store: &StateStore, session_id: &SessionId) -> HermesResult<i64> {
+        let connection = store.lock()?;
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM removed_message_identities WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))
+    }
+
+    /// Count the session's retained tombstones belonging to one takeback.
+    fn removed_identity_count_for_seq(
+        store: &StateStore,
+        session_id: &SessionId,
+        takeback_seq: i64,
+    ) -> HermesResult<i64> {
+        let connection = store.lock()?;
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM removed_message_identities \
+                 WHERE session_id = ?1 AND takeback_seq = ?2",
+                params![session_id.as_str(), takeback_seq],
+                |row| row.get(0),
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))
+    }
+
+    /// The column names of one table, for schema-shape assertions.
+    fn table_columns(connection: &Connection, table: &str) -> HermesResult<Vec<String>> {
+        let mut statement = connection
+            .prepare("SELECT name FROM pragma_table_info(?1)")
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        let rows = statement
+            .query_map(params![table], |row| row.get::<_, String>(0))
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        let mut columns = Vec::new();
+        for row in rows {
+            columns.push(row.map_err(|error| HermesError::Storage(error.to_string()))?);
+        }
+        Ok(columns)
+    }
+
+    #[test]
+    fn visible_detached_completions_stay_visible_and_internal_notices_stay_hidden()
+    -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("display-detached".to_owned());
+        store.create_session(&session("display-detached", None))?;
+        store.append_message(&session_id, &Message::user("run the build"))?;
+        let mut process_notice = Message::assistant("process finished", None, Vec::new());
+        process_notice.display_kind = Some("process_complete".to_owned());
+        store.append_message(&session_id, &process_notice)?;
+        let mut delegation_notice = Message::assistant("delegation finished", None, Vec::new());
+        delegation_notice.display_kind = Some("async_delegation_complete".to_owned());
+        store.append_message(&session_id, &delegation_notice)?;
+        let mut internal = Message::assistant("internal note", None, Vec::new());
+        internal.display_kind = Some(INTERNAL_NOTIFICATION_DISPLAY_KIND.to_owned());
+        store.append_message(&session_id, &internal)?;
+        let mut hidden_marker = Message::assistant("hidden marker", None, Vec::new());
+        hidden_marker.display_kind = Some("hidden".to_owned());
+        store.append_message(&session_id, &hidden_marker)?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("final answer", None, Vec::new()),
+        )?;
+
+        // Visible detached completion notices stay in display history; only
+        // genuinely internal bookkeeping (internal notifications and hidden
+        // detached markers) never takes a display slot.
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        let contents: Vec<&str> = page
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                "run the build",
+                "process finished",
+                "delegation finished",
+                "final answer"
+            ],
+            "visible detached completions stay visible while internal rows stay hidden"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_repair_prepends_atomically_and_never_wipes_a_concurrent_append() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("prompt-repair".to_owned());
+        store.create_session(&session("prompt-repair", None))?;
+        store.append_message(&session_id, &Message::user("question"))?;
+        store.append_message(&session_id, &Message::assistant("answer", None, Vec::new()))?;
+
+        // The repair loads the transcript and finds no system prompt; while
+        // it prepares the repair, a concurrent writer appends. The atomic
+        // prepend shifts that append instead of wiping it, where the old
+        // load-and-replace repair would have deleted it.
+        let observed = store.load_messages(&session_id)?;
+        assert!(
+            !observed
+                .first()
+                .is_some_and(|message| message.role == Role::System)
+        );
+        store.append_message(
+            &session_id,
+            &Message::assistant("concurrent append", None, Vec::new()),
+        )?;
+        let mut prompt = Message::system("You are the assistant.".to_owned());
+        prompt.ensure_uid();
+        let inserted = store.prepend_system_prompt_if_missing(
+            &session_id,
+            &prompt,
+            "restored the session prompt after a transcript-only compaction",
+        )?;
+        assert!(inserted);
+
+        let stored = store.load_messages(&session_id)?;
+        let contents: Vec<&str> = stored
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                "You are the assistant.",
+                "question",
+                "answer",
+                "concurrent append"
+            ],
+            "the concurrent append is shifted, never wiped, by the repair"
+        );
+        assert_eq!(stored[0].role, Role::System);
+
+        // A transcript that already opens with a system prompt is left
+        // untouched.
+        let mut later_prompt = Message::system("replacement".to_owned());
+        later_prompt.ensure_uid();
+        let repaired_again = store.prepend_system_prompt_if_missing(
+            &session_id,
+            &later_prompt,
+            "restored the session prompt after a transcript-only compaction",
+        )?;
+        assert!(!repaired_again, "an existing prompt is never duplicated");
+        assert_eq!(store.load_messages(&session_id)?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn durable_lost_turn_admissions_survive_a_store_reopen() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("lost-turn-admissions.db");
+        let session_id = SessionId("lost-turn-durable".to_owned());
+        {
+            let store = StateStore::open(&database)?;
+            store.create_session(&session("lost-turn-durable", None))?;
+            let first = store.record_lost_turn_admission(&session_id, "first message")?;
+            let second = store.record_lost_turn_admission(&session_id, "second message")?;
+            assert!(!first.is_empty() && !second.is_empty() && first != second);
+            assert!(store.mark_lost_turn_admission(
+                &session_id,
+                &first,
+                LostTurnAdmissionState::Running
+            )?);
+            let unsettled = store.list_unsettled_lost_turn_admissions()?;
+            assert_eq!(unsettled.len(), 2);
+            assert_eq!(unsettled[0].text, "first message");
+            assert_eq!(unsettled[0].state, LostTurnAdmissionState::Running);
+            assert_eq!(unsettled[1].state, LostTurnAdmissionState::Queued);
+
+            // A settled admission is deleted from the durable queue.
+            assert!(store.mark_lost_turn_admission(
+                &session_id,
+                &second,
+                LostTurnAdmissionState::Settled
+            )?);
+            assert!(store.delete_lost_turn_admission(&session_id, &second)?);
+        }
+
+        // A reopened store keeps the queued payloads and their states: a
+        // fresh registry constructed against it rehydrates the queue, with
+        // the row claimed before the restart readable as an interrupted
+        // execution.
+        let store = StateStore::open(&database)?;
+        let unsettled = store.list_unsettled_lost_turn_admissions()?;
+        assert_eq!(
+            unsettled.len(),
+            1,
+            "queued lost-turn admissions survive the reopen"
+        );
+        assert_eq!(unsettled[0].text, "first message");
+        assert_eq!(unsettled[0].state, LostTurnAdmissionState::Running);
+        assert_eq!(unsettled[0].session_id, session_id);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_compaction_persists_absorbed_identities_durably() -> HermesResult<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("absorbed-identities.db");
+        let session_id = SessionId("absorbed-compaction".to_owned());
+        {
+            let store = StateStore::open(&database)?;
+            store.create_session(&session("absorbed-compaction", None))?;
+            let mut covered_one = Message::user("first part");
+            covered_one.uid = Some("covered-one".to_owned());
+            let mut covered_two = Message::user("second part");
+            covered_two.uid = Some("covered-two".to_owned());
+            store.append_message(&session_id, &covered_one)?;
+            store.append_message(&session_id, &covered_two)?;
+
+            // A summary carrier absorbs both covered identities when the
+            // in-place compaction archives them.
+            let mut summary = Message::assistant("summary of both parts", None, Vec::new());
+            summary.ensure_uid();
+            let holder = "compaction-holder";
+            assert!(store.try_acquire_compression_lock(
+                &session_id,
+                holder,
+                DEFAULT_COMPRESSION_LOCK_TTL_SECS
+            )?);
+            let watermark = latest_message_row_id(&store, &session_id)?;
+            store.replace_messages_in_place_compressed(
+                &session_id,
+                &[summary],
+                &[],
+                watermark,
+                holder,
+                "absorbing compaction",
+            )?;
+            store.release_compression_lock(&session_id, holder)?;
+        }
+
+        // The absorption map survives a reopen and display reads still show
+        // the carrier.
+        let store = StateStore::open(&database)?;
+        let absorbed = store.session_absorbed_identities(&session_id)?;
+        assert_eq!(absorbed.len(), 1, "one carrier holds the absorbed uids");
+        let (carrier, uids) = absorbed
+            .iter()
+            .next()
+            .ok_or_else(|| HermesError::Storage("absorption map was empty".to_owned()))?;
+        assert!(
+            uids.contains(&"covered-one".to_owned()) && uids.contains(&"covered-two".to_owned()),
+            "the carrier absorbed both covered identities: {uids:?}"
+        );
+        let page =
+            store.load_display_history_page_bounded(&session_id, None, 0, 16, 1024 * 1024)?;
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].uid.as_deref(), Some(carrier.as_str()));
+        Ok(())
+    }
+
+    /// The newest message row id of a session, as an in-place compaction's
+    /// watermark.
+    fn latest_message_row_id(store: &StateStore, session_id: &SessionId) -> HermesResult<i64> {
+        let connection = store.lock()?;
+        connection
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))
+    }
+
+    #[test]
+    fn display_history_pages_past_fully_hidden_windows() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("display-paging".to_owned());
+        store.create_session(&session("display-paging", None))?;
+        let stamp = OffsetDateTime::UNIX_EPOCH + TimeDuration::seconds(1_780_200_000);
+        for index in 0..3 {
+            let mut notice = Message::assistant(format!("notice {index}"), None, Vec::new());
+            notice.display_kind = Some(INTERNAL_NOTIFICATION_DISPLAY_KIND.to_owned());
+            notice.created_at = stamp;
+            store.append_message(&session_id, &notice)?;
+        }
+        let mut question = Message::user("visible question");
+        question.created_at = stamp;
+        store.append_message(&session_id, &question)?;
+
+        let first =
+            store.load_display_history_page_bounded(&session_id, None, 0, 3, 1024 * 1024)?;
+        assert_eq!(first.messages, Vec::<hermes_core::Message>::new());
+        assert!(first.has_more, "a fully hidden window still reports more");
+        let Some(cursor) = first.next_after_seq else {
+            return Err(HermesError::Storage(
+                "hidden rows must still advance the cursor".to_owned(),
+            ));
+        };
+        let second = store.load_display_history_page_bounded(
+            &session_id,
+            Some(cursor),
+            0,
+            3,
+            1024 * 1024,
+        )?;
+        let contents: Vec<&str> = second
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["visible question"]);
+        assert!(!second.has_more);
+        Ok(())
+    }
+
+    #[test]
     fn uid_less_carry_never_claims_or_erases_a_durable_uid() -> HermesResult<()> {
         let store = StateStore::open_in_memory()?;
         let session_id = SessionId("in-place-durable-uid".to_owned());
@@ -7912,7 +10391,16 @@ mod tests {
         let mut durable_reply = Message::assistant("reply", None, Vec::new());
         durable_reply.uid = Some("uid-reply".to_owned());
         store.append_message(&session_id, &durable_reply)?;
-        store.append_message(&session_id, &Message::user("prompt"))?;
+        let legacy_prompt_id = store.append_message(&session_id, &Message::user("prompt"))?;
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "UPDATE messages SET message_uid = NULL WHERE id = ?1",
+                    params![legacy_prompt_id],
+                )
+                .storage()?;
+        }
         let watermark = store.active_transcript_watermark(&session_id)?;
         let row_ids: Vec<i64> = {
             let connection = store.lock()?;

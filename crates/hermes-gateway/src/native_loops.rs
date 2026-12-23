@@ -495,7 +495,9 @@ impl NativeTurnHandler for GatewayNativeTurnHandler {
             ControlAction::Approvals(_) => {
                 return Ok(NATIVE_APPROVALS_UNSUPPORTED_NOTICE.to_owned());
             }
-            ControlAction::Pair(_) | ControlAction::None => {}
+            // `/discard` drains the session's lost-turn queue inside the
+            // turn pipeline's control interception.
+            ControlAction::Pair(_) | ControlAction::Discard | ControlAction::None => {}
         }
         self.agent
             .create_session(&turn.session_id, turn.platform.slug())
@@ -1291,7 +1293,7 @@ impl NativeDispatcher {
             );
             return None;
         }
-        let _permit = if matches!(action, ControlAction::None) {
+        let _permit = if matches!(action, ControlAction::None | ControlAction::Discard) {
             let Ok(permit) = Arc::clone(&self.turn_permits).try_acquire_owned() else {
                 return Some(NATIVE_BUSY_NOTICE.to_owned());
             };
