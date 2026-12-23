@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
-use hermes_security::{PathPolicy, Redactor};
+use hermes_security::{PathPolicy, Redactor, strip_windows_verbatim_drive};
 use hermes_tools::{Tool, ToolContext, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -766,8 +766,19 @@ fn resolved_workspace_path(allowed_root: &Path, path: &Path) -> HermesResult<Pat
             "kanban workspace path must not be user-relative".to_owned(),
         ));
     }
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(HermesError::Security(
+            "kanban workspace path must not contain '..' components".to_owned(),
+        ));
+    }
+
+    let allowed_root = strip_windows_verbatim_drive(allowed_root);
+    let is_absolute = path.is_absolute();
+    let absolute = if is_absolute {
+        strip_windows_verbatim_drive(path)
     } else {
         allowed_root.join(path)
     };
@@ -785,12 +796,73 @@ fn resolved_workspace_path(allowed_root: &Path, path: &Path) -> HermesResult<Pat
             }
         }
     }
-    if normalized == allowed_root || !normalized.starts_with(allowed_root) {
-        return Err(HermesError::Security(
-            "kanban workspace path escapes the board-managed workspace root".to_owned(),
-        ));
+
+    let reanchored = if normalized.starts_with(&allowed_root) {
+        normalized
+    } else if is_absolute {
+        let Some(reanchored) = reanchor_workspace_path(&allowed_root, &normalized) else {
+            return Err(workspace_path_escape_error());
+        };
+        reanchored
+    } else {
+        return Err(workspace_path_escape_error());
+    };
+    if reanchored == allowed_root || !reanchored.starts_with(&allowed_root) {
+        return Err(workspace_path_escape_error());
     }
-    Ok(normalized)
+
+    let suffix = reanchored
+        .strip_prefix(&allowed_root)
+        .map_err(|_| workspace_path_escape_error())?;
+    let mut probe = allowed_root;
+    for component in suffix.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        probe.push(name);
+        match std::fs::symlink_metadata(&probe) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(HermesError::Security(
+                    "refusing recursive cleanup through a workspace symlink".to_owned(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(reanchored)
+}
+
+/// Re-anchor a lexically normalized workspace path when one of its ancestors is
+/// an alias of the canonical board root. Ancestors are tried shortest-first so a
+/// match at the board root stops the search before any component of the relative
+/// suffix below it is used to re-anchor the path.
+fn reanchor_workspace_path(allowed_root: &Path, normalized: &Path) -> Option<PathBuf> {
+    let ancestors = normalized.ancestors().collect::<Vec<_>>();
+    for ancestor in ancestors.into_iter().rev() {
+        let Ok(canonical) = std::fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let canonical = strip_windows_verbatim_drive(&canonical);
+        if canonical == allowed_root {
+            let suffix = normalized.strip_prefix(ancestor).ok()?;
+            return Some(allowed_root.join(suffix));
+        }
+        if canonical.starts_with(allowed_root) {
+            // Reaching an in-root descendant before an exact match means this
+            // is not a trustworthy board-root alias boundary; fail closed
+            // rather than dropping an unverified suffix component.
+            return None;
+        }
+    }
+    None
+}
+
+fn workspace_path_escape_error() -> HermesError {
+    HermesError::Security(
+        "kanban workspace path escapes the board-managed workspace root".to_owned(),
+    )
 }
 
 fn sanitize_labels(labels: Vec<String>) -> Vec<String> {
@@ -2884,5 +2956,58 @@ mod tests {
         assert!(matches!(&error, HermesError::Security(_)), "{error}");
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
         assert!(actual.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_workspace_path_reanchors_an_alias_without_following_suffix_symlinks() {
+        let dir = tempdir().unwrap();
+        let board_root = dir.path().join("board");
+        std::fs::create_dir(&board_root).unwrap();
+        std::fs::create_dir(board_root.join("work")).unwrap();
+        let alias_parent = dir.path().join("alias-parent");
+        std::os::unix::fs::symlink(dir.path(), &alias_parent).unwrap();
+        let aliased_board = alias_parent.join("board");
+        let policy = PathPolicy::new(&board_root).unwrap();
+
+        assert_eq!(
+            resolved_workspace_path(policy.root(), &aliased_board.join("work")).unwrap(),
+            policy.root().join("work")
+        );
+
+        let external_parent = dir.path().join("external-parent");
+        let external_child = external_parent.join("child");
+        std::fs::create_dir_all(&external_child).unwrap();
+        let marker = external_child.join("keep.txt");
+        std::fs::write(&marker, "keep").unwrap();
+        let linked_parent = board_root.join("linked-parent");
+        std::os::unix::fs::symlink(&external_parent, &linked_parent).unwrap();
+        let linked = board_root.join("linked");
+        std::os::unix::fs::symlink(&external_child, &linked).unwrap();
+
+        for escaped in [
+            aliased_board.join("linked-parent").join("child"),
+            aliased_board.join("linked"),
+        ] {
+            let error = resolved_workspace_path(policy.root(), &escaped).unwrap_err();
+            assert!(matches!(&error, HermesError::Security(_)), "{error}");
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+        }
+
+        let external = dir.path().join("external");
+        for refused in [
+            PathBuf::from("~"),
+            PathBuf::from(".."),
+            PathBuf::from("/"),
+            policy.root().to_path_buf(),
+            aliased_board,
+            external,
+        ] {
+            let error = resolved_workspace_path(policy.root(), &refused).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(_)),
+                "accepted {refused:?}: {error}"
+            );
+        }
     }
 }

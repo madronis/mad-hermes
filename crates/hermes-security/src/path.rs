@@ -1490,8 +1490,10 @@ impl PathPolicy {
                 ))
                 .into());
             }
-            std::fs::remove_dir_all(&resolved)?;
-            Ok(())
+            let base_depth = resolved
+                .strip_prefix(&self.root)
+                .map_or(0, |relative| relative.components().count());
+            remove_dir_bounded(&resolved, base_depth, 0)
         }
     }
 
@@ -2423,6 +2425,48 @@ fn rename_noreplace_error(err: Errno) -> std::io::Error {
 
 #[cfg(unix)]
 const REMOVE_DIR_BATCH_SIZE: usize = 256;
+
+/// Remove one directory tree on platforms without descriptor-relative
+/// directory operations, enforcing the same walk-depth bound as the Unix
+/// implementation. Symbolic links are removed as links and never traversed.
+#[cfg(not(unix))]
+fn remove_dir_bounded(path: &Path, base_depth: usize, depth: usize) -> HermesResult<()> {
+    if base_depth.saturating_add(depth) >= MAX_WALK_DEPTH {
+        return Err(SecurityViolation::PathEscape(format!(
+            "removal target '{}' exceeds the maximum directory depth",
+            path.display()
+        ))
+        .into());
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(SecurityViolation::PathEscape(format!(
+            "removal target '{}' is not a real directory",
+            path.display()
+        ))
+        .into());
+    }
+    for entry in std::fs::read_dir(path)? {
+        let child = entry?.path();
+        let child_metadata = std::fs::symlink_metadata(&child)?;
+        let file_type = child_metadata.file_type();
+        #[cfg(windows)]
+        let is_symlink_dir = std::os::windows::fs::FileTypeExt::is_symlink_dir(&file_type);
+        #[cfg(not(windows))]
+        let is_symlink_dir = false;
+        if is_symlink_dir {
+            std::fs::remove_dir(&child)?;
+        } else if file_type.is_symlink() {
+            std::fs::remove_file(&child)?;
+        } else if child_metadata.is_dir() {
+            remove_dir_bounded(&child, base_depth, depth.saturating_add(1))?;
+        } else {
+            std::fs::remove_file(&child)?;
+        }
+    }
+    std::fs::remove_dir(path)?;
+    Ok(())
+}
 
 #[cfg(unix)]
 fn remove_open_dir_at(

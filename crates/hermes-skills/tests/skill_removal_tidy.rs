@@ -12,7 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hermes_core::HermesHome;
-use hermes_skills::{SkillBatchOp, SkillFrontmatter, SkillManager};
+#[cfg(unix)]
+use hermes_skills::SkillBatchOp;
+use hermes_skills::{SkillFrontmatter, SkillManager};
 use tempfile::TempDir;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -94,14 +96,15 @@ fn interrupted_deletion_reports_partial_result() -> TestResult {
     let skill_dir: PathBuf = home.path().join("skills/custom/deep-fail");
     write_skill(&skill_dir, "deep-fail")?;
     // A directory chain under a pruned support directory that is deeper
-    // than the confined removal walk allows: the recursive removal fails
-    // partway through the tree.
+    // than the confined removal walk allows (256 levels) while keeping the
+    // full path under macOS PATH_MAX (1024 bytes): the recursive removal
+    // fails partway through the tree on every platform.
     let mut chain = skill_dir.join("references");
-    for index in 0..300 {
-        chain = chain.join(format!("d{index:03}"));
+    for _ in 0..265 {
+        chain.push("a");
     }
     fs::create_dir_all(&chain)?;
-    fs::write(chain.join("bottom.txt"), "deep")?;
+    fs::write(chain.join("b"), "deep")?;
 
     let error = manager
         .remove("deep-fail")
@@ -123,6 +126,7 @@ fn interrupted_deletion_reports_partial_result() -> TestResult {
 /// Removing a supporting file tidies the directory it emptied, strictly
 /// inside the skill; the skill itself (still holding its `SKILL.md`)
 /// always survives.
+#[cfg(unix)]
 #[test]
 fn completed_file_removal_survives_the_parent_cleanup() -> TestResult {
     let (_home, manager) = manager()?;
@@ -150,6 +154,7 @@ fn completed_file_removal_survives_the_parent_cleanup() -> TestResult {
 
 /// A supporting-file removal whose parent directory still holds entries
 /// never tidies that parent.
+#[cfg(unix)]
 #[test]
 fn file_removal_keeps_a_nonempty_parent_directory() -> TestResult {
     let (_home, manager) = manager()?;

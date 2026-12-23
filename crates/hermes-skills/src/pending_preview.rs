@@ -2623,8 +2623,16 @@ mod tests {
                 remove_supporting_file_std(&skills_root, &directory, path).is_err(),
                 "accepted aliased removal path {path}"
             );
-            assert!(!directory.join(path).exists());
         }
+        let entries = fs::read_dir(&directory)?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(entries.len(), 1, "alias probes changed the directory");
+        let entry = entries.first().ok_or("aliased directory is empty")?;
+        let file_name = entry.file_name();
+        assert_eq!(file_name.as_os_str(), std::ffi::OsStr::new(SKILL_LABEL));
+        assert_eq!(
+            fs::read_to_string(directory.join(SKILL_LABEL))?,
+            "---\nname: aliased-files\ndescription: Alias fixture.\n---\n# Aliased files\n"
+        );
         Ok(())
     }
 
