@@ -14,6 +14,7 @@ pub mod bounded;
 pub mod docker;
 pub mod local;
 pub mod machines;
+pub mod plugin_shell;
 mod process_group;
 pub mod types;
 pub mod verify;
@@ -36,6 +37,10 @@ pub use docker::{
 };
 pub use local::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, LocalTerminal, MAX_TIMEOUT_SECS};
 pub use machines::{MAX_REGISTERED_MACHINES, MachineBinding, MachineRegistry, MachineSpec};
+pub use plugin_shell::{
+    EnvironmentConnectionError, PrefixedShell, SANDBOX_KILL_WAIT, SANDBOX_LAUNCH_WAIT,
+    ShellBackend, ShellOpenOptions, WorkingDirectory,
+};
 pub use process_group::{kill_optional_process_group, wait_and_cleanup_group};
 pub use types::{
     BackgroundProcessInfo, ExecOutput, ExecRequest, PinnedCwd, ProcessCompletionEvent,

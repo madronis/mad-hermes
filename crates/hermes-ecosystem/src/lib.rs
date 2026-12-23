@@ -14,9 +14,13 @@ pub mod oauth;
 pub mod plugin_hooks;
 pub mod plugin_running_guard;
 pub mod plugin_sdk;
+pub mod plugin_sdk_cli;
 pub mod plugin_sdk_config_services;
 pub mod plugin_sdk_core_parity;
 pub mod plugin_sdk_delivery;
+pub mod plugin_sdk_owner;
+pub mod plugin_sdk_platform;
+pub mod plugin_sdk_read_services;
 pub mod plugins;
 pub mod secret_store;
 pub mod skills_hub;
@@ -58,15 +62,23 @@ pub use plugin_running_guard::{
     plan_removal_cleanup, plugin_with_catalog_name, scan_profile_markers, scan_root_markers,
 };
 pub use plugin_sdk::{
-    ActivationState, ActivationTicket, CallbackBinding, CallbackDeclaration, CompanionFinding,
-    CompanionOutcome, CompanionProviderRegistry, CtxResolution, FacadeFence, GrantKey, ModelFacts,
-    ModelPricingBook, ModelServices, OAuthClientSpec, OAuthGrantState, PluginActivationHost,
-    PluginCliAction, PluginCliArgKind, PluginCliArgSpec, PluginCliExit, PluginCliScalar,
-    PluginHomeMoved, PluginHostServices, PluginOAuthGrantRegistry, PluginReasoningEffort,
-    PluginRoute, PluginRouteTable, PluginTokenUsage, PricedModelRoute, ProviderFamilyKey,
-    ProviderFamilyRegistry, RouteResolution, SecretOwner, SecretOwnership, ServiceRequest,
-    ServiceResponse, ServingHomeSource, TokenCounts, TokenRates, UsageCost, UsageCostBreakdown,
-    UsageRates, UsageTokenRates, UsageTokens,
+    AccountUsage, ActivationState, ActivationTicket, CallbackBinding, CallbackDeclaration,
+    CompanionFinding, CompanionOutcome, CompanionProviderRegistry, CtxResolution, FacadeFence,
+    GrantKey, ModelFacts, ModelPricingBook, ModelRoute, ModelServices, OAuthClientSpec,
+    OAuthGrantState, PluginActivationHost, PluginCliAction, PluginCliArgKind, PluginCliArgSpec,
+    PluginCliExit, PluginCliScalar, PluginHomeMoved, PluginHostServices, PluginOAuthGrantRegistry,
+    PluginReasoningEffort, PluginRoute, PluginRouteTable, PluginTokenUsage, PricedModelRoute,
+    ProviderFamilyKey, ProviderFamilyRegistry, ProviderRow, ProviderTimeoutDefaults,
+    RouteResolution, SecretOwner, SecretOwnership, ServiceRequest, ServiceResponse,
+    ServingHomeSource, TokenCounts, TokenRates, UsageCost, UsageCostBreakdown, UsageRates,
+    UsageTokenRates, UsageTokens, UsageWindow, preview_base_url, public_endpoint,
+    same_custom_endpoint, validate_cli_action_tree,
+};
+pub use plugin_sdk_cli::{
+    CallerTerminal, CliAliasRegistry, CliCommandHandle, CliContext, CliStyle, MAX_CLI_READ_BYTES,
+    NativeCallerTerminal, ProviderBindError, ProviderBindOutcome, ProviderRegistry,
+    TerminalRestorationRegistry, read_bounded_input, run_cli_action, safe_web_url,
+    terminal_restorations, validate_cli_alias, validate_read_limit,
 };
 pub use plugin_sdk_config_services::{
     BackendCallContext, BackendConfigReceipt, BackendFamily, BackendSelectionReceipt,
@@ -79,6 +91,14 @@ pub use plugin_sdk_config_services::{
     parse_legacy_config_key, parse_legacy_config_key_with_known_plugins,
     parse_legacy_config_key_with_plugins, provider_section, validate_provider_url,
 };
+pub use plugin_sdk_core_parity::{
+    DEFAULT_MCP_TEXT_RESULT_CHARS, HERMES_STATE_STANDIN_REMOVAL_RELEASE,
+    MIN_SYSTEM_PROMPT_SECTIONS_CHARS, PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
+    PluginSystemPromptRegistry, PluginSystemPromptSection, RenderedPluginSystemPromptSection,
+    format_system_prompt_section, format_system_prompt_sections, hermes_state_standin_supported,
+    is_valid_system_prompt_section_id, mcp_envelope, mcp_envelope_with_limit,
+    render_system_prompt_sections, restore_system_prompt_sections, system_prompt_sections_limit,
+};
 pub use plugin_sdk_delivery::{
     BackoffDecision, CallbackGateGuard, CallbackGateKey, CallbackGateRegistry,
     DEFAULT_PLUGIN_CALLBACK_TIMEOUT, DeliveryDisposition, DeliveryError, DeliveryFailure,
@@ -90,6 +110,24 @@ pub use plugin_sdk_delivery::{
     ProjectionStats, SdkEventDelivery, SdkValue, WithheldNotice, apply_model_request_replacement,
     project_model_request_for_plugin, project_sdk_event, project_sdk_event_with_stats,
     validate_host_rebuild, validate_middleware_replacement,
+};
+pub use plugin_sdk_owner::{
+    OwnerBinding, OwnerProfilePolicy, OwnerSecrets, PlatformManifest, ProfileBindingKind,
+    ProfileCaller, ProfileProcessOverlay, ProfileValues, SavedHomeChat, SavedPlatformPolicy,
+    SavedPlatformSettings, saved_platform_settings,
+};
+pub use plugin_sdk_platform::{
+    AccessPolicy, ChatKind, DeliveryLedger, DeliverySettlement, Inbound, Outbound,
+    PlatformConnection, PlatformDashboard, PlatformDeclaration, PlatformEnvRule, PlatformTraits,
+    Receipt, ResumeResponse, SendPolicy, SendResult, SenderFacts, TargetRef, VoiceNote,
+    is_ogg_opus, resolve_target, resume_send, send_opus, send_result,
+};
+pub use plugin_sdk_read_services::{
+    CURATED_MEMORY_DELIMITER, ClientInfo, ClientPresence, InMemorySessionStore, MessageDisplayKind,
+    MessagePart, PlatformInventoryBuilder, PluginSessionStore, ProfileSessionSnapshot,
+    RegisteredPlatform, SessionInfo, SessionListQuery, SessionMessage, SessionReader,
+    SessionRelation, SessionStoreError, StoredMessage, StoredSession, ToolOutputKind,
+    TranscriptView, TurnFacts, cli_prefix, configure_sqlite,
 };
 pub use plugins::{
     DEFAULT_SWEEP_WAIT_TIMEOUT, DiscoveredPlugin, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,

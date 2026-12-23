@@ -17,7 +17,8 @@ use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
-use crate::support::validate_slug;
+use crate::support::{atomic_write_private, reject_symlink, validate_slug};
+use crate::updater::SemVer;
 
 const MASK: &str = "***";
 const REDACTION_SENTINEL: &str = "[redaction-unverified]";
@@ -1890,6 +1891,531 @@ impl LoopbackTlsListenerState {
     }
 }
 
+/// Release that may remove the `hermes_state` stand-in and the legacy module names
+/// documented alongside it. All 1.0, 1.1, and 1.2 releases retain the stand-in.
+pub const HERMES_STATE_STANDIN_REMOVAL_RELEASE: &str = "v1.3.0";
+
+/// Whether `running` predates removal of the legacy plugin stand-ins.
+#[must_use]
+pub fn hermes_state_standin_supported(running: &SemVer) -> bool {
+    running < &SemVer::new(1, 3, 0)
+}
+
+/// Canonical start marker for persisted plugin prompt sections.
+pub const PLUGIN_SECTIONS_START: &str = "<!-- hermes-plugin-sections:start -->";
+/// Canonical end marker for persisted plugin prompt sections.
+pub const PLUGIN_SECTIONS_END: &str = "<!-- hermes-plugin-sections:end -->";
+/// Minimum aggregate content budget, even when context files have a smaller one.
+pub const MIN_SYSTEM_PROMPT_SECTIONS_CHARS: usize = 8_000;
+/// Maximum plain-text MCP result size before visible elision.
+pub const DEFAULT_MCP_TEXT_RESULT_CHARS: usize = 100_000;
+
+const SECTION_STUB_CHARS: usize = 500;
+const SYSTEM_PROMPT_SECTION_HEADING: &str = "## Plugin Context: ";
+const SYSTEM_PROMPT_SECTION_CHARS_PREFIX: &str = "<!-- hermes-plugin-section-chars:";
+const SPILL_CLAUSE: &str = "full content saved to ";
+const SPILL_READ_CLAUSE: &str = "; open it with read_file";
+
+/// One statically declared plugin-owned system-prompt section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSystemPromptSection {
+    /// Stable, heading-safe section identifier.
+    pub id: String,
+    /// Full section text before its individual and aggregate budgets apply.
+    pub content: String,
+    /// Placement in the prompt; currently `after_memory` only.
+    pub position: String,
+    /// Optional lower limit owned by this section, independent of the shared limit.
+    pub max_chars: Option<usize>,
+    /// Plugin identity named by a spill stub.
+    pub plugin: String,
+}
+
+impl PluginSystemPromptSection {
+    /// Build a validated static prompt section.
+    pub fn new(
+        id: &str,
+        content: impl Into<String>,
+        max_chars: Option<usize>,
+        plugin: &str,
+    ) -> HermesResult<Self> {
+        let section = Self {
+            id: id.to_owned(),
+            content: content.into(),
+            position: "after_memory".to_owned(),
+            max_chars,
+            plugin: plugin.to_owned(),
+        };
+        section.validate()?;
+        Ok(section)
+    }
+
+    fn validate(&self) -> HermesResult<()> {
+        if !is_valid_system_prompt_section_id(&self.id) {
+            return Err(HermesError::Validation(
+                "system prompt section ids must be 1-128 lowercase letters, digits, '.', '_', or '-'"
+                    .to_owned(),
+            ));
+        }
+        if self.position != "after_memory" {
+            return Err(HermesError::Validation(
+                "system prompt section position must be after_memory".to_owned(),
+            ));
+        }
+        if self.max_chars == Some(0) {
+            return Err(HermesError::Validation(
+                "system prompt section max_chars must be positive or None".to_owned(),
+            ));
+        }
+        validate_slug(&self.plugin, "plugin")
+    }
+}
+
+/// Whether `value` is a stable system-prompt section identifier.
+#[must_use]
+pub fn is_valid_system_prompt_section_id(value: &str) -> bool {
+    if value.is_empty() || value.len() > 128 {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
+
+/// Validated prompt bytes frozen in the owning session prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPluginSystemPromptSection {
+    /// Stable section identifier.
+    pub id: String,
+    /// Full text or a deterministic stub naming its spill file.
+    pub content: String,
+    /// Prompt placement.
+    pub position: String,
+    /// Owning plugin, or `persisted-prompt` after restoration.
+    pub plugin: String,
+}
+
+impl RenderedPluginSystemPromptSection {
+    fn from_section(section: &PluginSystemPromptSection, content: String) -> Self {
+        Self {
+            id: section.id.clone(),
+            content,
+            position: section.position.clone(),
+            plugin: section.plugin.clone(),
+        }
+    }
+}
+
+/// ID-ordered registry of prompt sections for one plugin host.
+#[derive(Debug, Default)]
+pub struct PluginSystemPromptRegistry {
+    sections: BTreeMap<String, PluginSystemPromptSection>,
+}
+
+impl PluginSystemPromptRegistry {
+    /// Construct an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register one section without replacing another plugin's identical ID.
+    pub fn register(&mut self, section: PluginSystemPromptSection) -> HermesResult<()> {
+        section.validate()?;
+        match self.sections.entry(section.id.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(section);
+                Ok(())
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                Err(HermesError::Conflict(format!(
+                    "system prompt section '{}' is already registered",
+                    entry.key()
+                )))
+            }
+        }
+    }
+
+    /// Render all sections in ID order, spilling instead of dropping any overflow.
+    pub fn render(
+        &self,
+        spill_dir: &Path,
+        context_file_limit: Option<usize>,
+        pinned_limit: Option<usize>,
+    ) -> HermesResult<Vec<RenderedPluginSystemPromptSection>> {
+        render_sections(
+            self.sections.values(),
+            spill_dir,
+            context_file_limit,
+            pinned_limit,
+        )
+    }
+}
+
+/// Resolve the aggregate limit shared by every prompt section.
+#[must_use]
+pub fn system_prompt_sections_limit(
+    context_file_limit: Option<usize>,
+    pinned_limit: Option<usize>,
+) -> usize {
+    pinned_limit.filter(|limit| *limit > 0).unwrap_or_else(|| {
+        context_file_limit
+            .unwrap_or(100_000)
+            .max(MIN_SYSTEM_PROMPT_SECTIONS_CHARS)
+    })
+}
+
+/// Render static prompt sections without dropping any that exceed a budget.
+///
+/// Individual limits spill immediately. For the shared limit, the largest full
+/// sections give way first so small sections remain inline. Each spill file is
+/// named by its content, making repeated renders byte-for-byte deterministic.
+pub fn render_system_prompt_sections(
+    sections: &[PluginSystemPromptSection],
+    spill_dir: &Path,
+    context_file_limit: Option<usize>,
+    pinned_limit: Option<usize>,
+) -> HermesResult<Vec<RenderedPluginSystemPromptSection>> {
+    render_sections(sections.iter(), spill_dir, context_file_limit, pinned_limit)
+}
+
+fn render_sections<'a>(
+    sections: impl IntoIterator<Item = &'a PluginSystemPromptSection>,
+    spill_dir: &Path,
+    context_file_limit: Option<usize>,
+    pinned_limit: Option<usize>,
+) -> HermesResult<Vec<RenderedPluginSystemPromptSection>> {
+    let mut ordered: Vec<&PluginSystemPromptSection> = sections.into_iter().collect();
+    ordered.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut rendered = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut whole = Vec::new();
+    for section in ordered {
+        section.validate()?;
+        if !seen.insert(section.id.as_str()) {
+            return Err(HermesError::Conflict(format!(
+                "system prompt section '{}' is already registered",
+                section.id
+            )));
+        }
+        let text = section.content.trim();
+        if text.is_empty()
+            || text.contains(PLUGIN_SECTIONS_START)
+            || text.contains(PLUGIN_SECTIONS_END)
+        {
+            continue;
+        }
+        let individual_limit = section
+            .max_chars
+            .filter(|limit| text.chars().count() > *limit);
+        let content = if let Some(limit) = individual_limit {
+            section_stub(section, text, limit, spill_dir)
+        } else {
+            whole.push(section);
+            text.to_owned()
+        };
+        rendered.insert(
+            section.id.clone(),
+            RenderedPluginSystemPromptSection::from_section(section, content),
+        );
+    }
+    let shared_limit = system_prompt_sections_limit(context_file_limit, pinned_limit);
+    whole.sort_by(|left, right| {
+        let length = |id: &str| {
+            rendered
+                .get(id)
+                .map_or(0, |item: &RenderedPluginSystemPromptSection| {
+                    item.content.chars().count()
+                })
+        };
+        length(&right.id)
+            .cmp(&length(&left.id))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    for section in whole {
+        let Some(current) = rendered.get(&section.id) else {
+            continue;
+        };
+        if current.content.chars().count() < SECTION_STUB_CHARS
+            || formatted_sections_len(rendered.values()) <= shared_limit
+        {
+            break;
+        }
+        let stub = section_stub(section, &current.content, shared_limit, spill_dir);
+        rendered.insert(
+            section.id.clone(),
+            RenderedPluginSystemPromptSection::from_section(section, stub),
+        );
+    }
+    Ok(rendered.into_values().collect())
+}
+
+fn section_stub(
+    section: &PluginSystemPromptSection,
+    text: &str,
+    limit: usize,
+    spill_dir: &Path,
+) -> String {
+    let recovery = save_prompt_text(text, spill_dir).map_or_else(
+        |_| "full content unavailable - spill write failed".to_owned(),
+        |path| {
+            format!(
+                "full content saved to {}; open it with read_file",
+                path.display()
+            )
+        },
+    );
+    format!(
+        "[This section of plugin {} is not shown: {} characters, over its limit of {}; {}. Read that file before work this plugin covers.]",
+        section.plugin,
+        format_count(text.chars().count()),
+        format_count(limit),
+        recovery
+    )
+}
+
+fn save_prompt_text(text: &str, spill_dir: &Path) -> HermesResult<PathBuf> {
+    let data = if text.ends_with('\n') {
+        text.to_owned()
+    } else {
+        format!("{text}\n")
+    };
+    let digest = Redactor::sha256_hex(data.as_bytes());
+    let name = digest.get(..32).unwrap_or(digest.as_str());
+    let path = spill_dir.join(format!("{name}.txt"));
+    atomic_write_private(&path, data.as_bytes())?;
+    Ok(path)
+}
+
+/// Render one auditable, character-length-framed prompt block.
+#[must_use]
+pub fn format_system_prompt_section(section_id: &str, content: &str) -> String {
+    format!(
+        "{SYSTEM_PROMPT_SECTION_HEADING}{section_id}\n{SYSTEM_PROMPT_SECTION_CHARS_PREFIX}{} -->\n\n{content}",
+        content.chars().count()
+    )
+}
+
+/// Render the canonical container restored after a resume.
+#[must_use]
+pub fn format_system_prompt_sections(sections: &[RenderedPluginSystemPromptSection]) -> String {
+    if sections.is_empty() {
+        return String::new();
+    }
+    let blocks: Vec<String> = sections
+        .iter()
+        .map(|section| format_system_prompt_section(&section.id, &section.content))
+        .collect();
+    format!(
+        "{PLUGIN_SECTIONS_START}\n{}\n{PLUGIN_SECTIONS_END}",
+        blocks.join("\n\n")
+    )
+}
+
+fn formatted_sections_len<'a>(
+    sections: impl IntoIterator<Item = &'a RenderedPluginSystemPromptSection>,
+) -> usize {
+    let mut sections = sections.into_iter();
+    let Some(first) = sections.next() else {
+        return 0;
+    };
+    let mut total = PLUGIN_SECTIONS_START.len()
+        + PLUGIN_SECTIONS_END.len()
+        + 2
+        + format_system_prompt_section(&first.id, &first.content)
+            .chars()
+            .count();
+    for section in sections {
+        total = total.saturating_add(2).saturating_add(
+            format_system_prompt_section(&section.id, &section.content)
+                .chars()
+                .count(),
+        );
+    }
+    total
+}
+
+/// Restore all canonical frames, including sections larger than the old 4,000-character cap.
+/// Spill files named by restored stubs are touched so an active session keeps them alive.
+#[must_use]
+pub fn restore_system_prompt_sections(
+    prompt: &str,
+    spill_dir: &Path,
+) -> Vec<RenderedPluginSystemPromptSection> {
+    let Some(restored) = parse_system_prompt_sections(prompt) else {
+        return Vec::new();
+    };
+    for section in &restored {
+        let Some(path) = prompt_spill_path(&section.content, spill_dir) else {
+            continue;
+        };
+        if reject_symlink(&path).is_ok()
+            && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path)
+            && file.metadata().is_ok_and(|metadata| metadata.is_file())
+        {
+            let now = std::time::SystemTime::now();
+            let _ = file.set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(now)
+                    .set_modified(now),
+            );
+        }
+    }
+    restored
+}
+
+fn parse_system_prompt_sections(prompt: &str) -> Option<Vec<RenderedPluginSystemPromptSection>> {
+    let start = prompt.rfind(PLUGIN_SECTIONS_START)?;
+    let body_start = start.checked_add(PLUGIN_SECTIONS_START.len())?;
+    let end = prompt.get(body_start..)?.find(PLUGIN_SECTIONS_END)? + body_start;
+    let framed = prompt.get(body_start..end)?;
+    let mut remaining = framed.strip_prefix('\n')?;
+    let mut restored = Vec::new();
+    loop {
+        let header_end = remaining.find("\n\n")?;
+        let (heading, length_line) = remaining.get(..header_end)?.split_once('\n')?;
+        let id = heading.strip_prefix(SYSTEM_PROMPT_SECTION_HEADING)?;
+        if !is_valid_system_prompt_section_id(id) {
+            return None;
+        }
+        let digits = length_line
+            .strip_prefix(SYSTEM_PROMPT_SECTION_CHARS_PREFIX)?
+            .strip_suffix(" -->")?;
+        if digits.is_empty()
+            || digits.len() > 9
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let content_len = digits.parse::<usize>().ok()?;
+        let body = remaining.get(header_end.checked_add(2)?..)?;
+        let (content, after) = split_at_chars(body, content_len)?;
+        restored.push(RenderedPluginSystemPromptSection {
+            id: id.to_owned(),
+            content: content.to_owned(),
+            position: "after_memory".to_owned(),
+            plugin: "persisted-prompt".to_owned(),
+        });
+        if after == "\n" {
+            return Some(restored);
+        }
+        remaining = after.strip_prefix("\n\n")?;
+    }
+}
+
+fn split_at_chars(text: &str, count: usize) -> Option<(&str, &str)> {
+    let boundary = text
+        .char_indices()
+        .nth(count)
+        .map_or(text.len(), |(index, _)| index);
+    let (content, after) = text.split_at(boundary);
+    (content.chars().count() == count).then_some((content, after))
+}
+
+fn prompt_spill_path(text: &str, spill_dir: &Path) -> Option<PathBuf> {
+    let after = text.split(SPILL_CLAUSE).nth(1)?;
+    let saved = after.split(SPILL_READ_CLAUSE).next()?;
+    let path = Path::new(saved);
+    if path.parent() != Some(spill_dir) {
+        return None;
+    }
+    let stem = path.file_name()?.to_str()?.strip_suffix(".txt")?;
+    if stem.len() != 32 || !stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+/// Normalize one MCP reply into the plugin envelope without ever slicing JSON first.
+/// Only non-JSON string payloads longer than 100,000 characters are elided.
+#[must_use]
+pub fn mcp_envelope(raw: Option<&str>) -> Value {
+    mcp_envelope_with_limit(raw, DEFAULT_MCP_TEXT_RESULT_CHARS)
+}
+
+/// Normalize an MCP reply with an explicit plain-text elision limit.
+#[must_use]
+pub fn mcp_envelope_with_limit(raw: Option<&str>, text_limit: usize) -> Value {
+    let raw = raw.unwrap_or_default();
+    let parsed = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
+    let (ok, key, mut payload, structured) = match parsed {
+        Value::Object(mut object) if object.contains_key("error") => (
+            false,
+            "error",
+            object.remove("error").unwrap_or(Value::Null),
+            None,
+        ),
+        Value::Object(mut object) if object.contains_key("result") => (
+            true,
+            "result",
+            object.remove("result").unwrap_or(Value::Null),
+            object.remove("structuredContent"),
+        ),
+        value => (true, "result", value, None),
+    };
+    let truncated = truncate_mcp_payload(&mut payload, text_limit);
+    let mut envelope = Map::new();
+    envelope.insert("ok".to_owned(), Value::Bool(ok));
+    envelope.insert(key.to_owned(), payload);
+    if let Some(structured) = structured {
+        envelope.insert("structuredContent".to_owned(), structured);
+    }
+    if truncated {
+        envelope.insert("truncated".to_owned(), Value::Bool(true));
+    }
+    Value::Object(envelope)
+}
+
+fn truncate_mcp_payload(payload: &mut Value, text_limit: usize) -> bool {
+    let Some(text) = payload.as_str() else {
+        return false;
+    };
+    if text.chars().count() <= text_limit || serde_json::from_str::<Value>(text).is_ok() {
+        return false;
+    }
+    *payload = Value::String(elide_plugin_text(text, text_limit));
+    true
+}
+
+fn elide_plugin_text(text: &str, limit: usize) -> String {
+    let total = text.chars().count();
+    if total <= limit {
+        return text.to_owned();
+    }
+    let marker_bound = elision_marker(total, total).chars().count();
+    let head_len = limit.saturating_sub(marker_bound);
+    if head_len == 0 {
+        return elision_marker(total, total);
+    }
+    let kept: String = text.chars().take(head_len).collect();
+    let kept = kept.trim_end();
+    let omitted = total.saturating_sub(kept.chars().count());
+    format!("{kept}{}", elision_marker(omitted, total))
+}
+
+fn elision_marker(omitted: usize, total: usize) -> String {
+    format!(
+        "⟪HERMES-CONTEXT-COMPRESSION: {} of {} chars omitted here by Hermes's context compressor.⟫",
+        format_count(omitted),
+        format_count(total)
+    )
+}
+
+fn format_count(value: usize) -> String {
+    let digits = value.to_string();
+    let mut formatted = String::with_capacity(digits.len().saturating_add(digits.len() / 3));
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push(',');
+        }
+        formatted.push(character);
+    }
+    formatted
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -3000,5 +3526,156 @@ mod tests {
         assert!(state.is_closed());
         assert_eq!(state.begin_response(), None);
         assert_eq!(state.in_flight_responses(), 0);
+    }
+
+    #[test]
+    fn hermes_state_standin_survives_every_release_before_1_3() -> HermesResult<()> {
+        for version in ["v0.23.6", "v1.0.8", "v1.1.0", "v1.2.99"] {
+            assert!(
+                hermes_state_standin_supported(&SemVer::parse_tag(version)?),
+                "{version}"
+            );
+        }
+        assert!(!hermes_state_standin_supported(&SemVer::parse_tag(
+            HERMES_STATE_STANDIN_REMOVAL_RELEASE
+        )?));
+        Ok(())
+    }
+
+    #[test]
+    fn individual_prompt_limits_leave_restorable_spill_stubs() -> HermesResult<()> {
+        let directory = tempdir()?;
+        let mut registry = PluginSystemPromptRegistry::new();
+        registry.register(PluginSystemPromptSection::new(
+            "example.rules",
+            "12345",
+            Some(4),
+            "example-plugin",
+        )?)?;
+        assert!(PluginSystemPromptSection::new("Bad", "x", None, "example-plugin").is_err());
+        assert!(PluginSystemPromptSection::new("zero", "x", Some(0), "example-plugin").is_err());
+        assert!(
+            registry
+                .register(PluginSystemPromptSection::new(
+                    "example.rules",
+                    "again",
+                    None,
+                    "other-plugin",
+                )?)
+                .is_err()
+        );
+
+        let rendered = registry.render(directory.path(), Some(8_000), None)?;
+        assert_eq!(rendered.len(), 1);
+        let stub = &rendered[0].content;
+        assert!(stub.contains("example-plugin"), "{stub}");
+        assert!(stub.contains("is not shown"), "{stub}");
+        let path =
+            prompt_spill_path(stub, directory.path()).ok_or_else(|| missing("spill path"))?;
+        assert_eq!(fs::read_to_string(path)?, "12345\n");
+        let framed = format_system_prompt_sections(&rendered);
+        let restored = restore_system_prompt_sections(&framed, directory.path());
+        assert_eq!(restored.len(), rendered.len());
+        for (recovered, original) in restored.iter().zip(&rendered) {
+            assert_eq!(recovered.id, original.id);
+            assert_eq!(recovered.content, original.content);
+            assert_eq!(recovered.position, original.position);
+            assert_eq!(recovered.plugin, "persisted-prompt");
+        }
+        let long = vec![RenderedPluginSystemPromptSection {
+            id: "long.section".to_owned(),
+            content: "é".repeat(5_001),
+            position: "after_memory".to_owned(),
+            plugin: "example-plugin".to_owned(),
+        }];
+        let restored =
+            restore_system_prompt_sections(&format_system_prompt_sections(&long), directory.path());
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].content, long[0].content);
+        Ok(())
+    }
+
+    #[test]
+    fn large_prompt_sections_give_way_first_and_render_deterministically() -> HermesResult<()> {
+        let directory = tempdir()?;
+        let huge = "h".repeat(900_000);
+        let small = ["a".repeat(6_000), "b".repeat(6_000), "c".repeat(6_000)];
+        let mut registry = PluginSystemPromptRegistry::new();
+        registry.register(PluginSystemPromptSection::new(
+            "a.huge",
+            &huge,
+            None,
+            "example-plugin",
+        )?)?;
+        for (index, content) in small.iter().enumerate() {
+            registry.register(PluginSystemPromptSection::new(
+                &format!("b.small-{index:02}"),
+                content,
+                None,
+                "example-plugin",
+            )?)?;
+        }
+        let rendered = registry.render(directory.path(), Some(200_000), None)?;
+        assert_eq!(rendered.len(), 4);
+        assert!(rendered[0].content.contains("900,000"));
+        for (item, expected) in rendered[1..].iter().zip(&small) {
+            assert_eq!(&item.content, expected);
+        }
+        assert_eq!(
+            registry.render(directory.path(), Some(200_000), None)?,
+            rendered
+        );
+        let path = prompt_spill_path(&rendered[0].content, directory.path())
+            .ok_or_else(|| missing("large spill path"))?;
+        assert_eq!(fs::read_to_string(path)?, format!("{huge}\n"));
+
+        let pinned = registry.render(directory.path(), Some(200_000), Some(3_000))?;
+        assert!(
+            pinned
+                .iter()
+                .all(|item| item.content.contains("is not shown"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_envelope_preserves_json_and_truncates_only_plain_text() -> HermesResult<()> {
+        let rows = json!({"rows": vec!["x".repeat(90); 2_000]});
+        let nested_json = serde_json::to_string(&rows)?;
+        let answer = json!({"result": nested_json});
+        let envelope = mcp_envelope(Some(&answer.to_string()));
+        assert_eq!(envelope.get("ok"), Some(&Value::Bool(true)));
+        assert_eq!(envelope.get("result"), answer.get("result"));
+        assert_eq!(envelope.get("truncated"), None);
+
+        let answer = json!({"result": "summary", "structuredContent": rows});
+        let envelope = mcp_envelope(Some(&answer.to_string()));
+        assert_eq!(envelope.get("result"), answer.get("result"));
+        assert_eq!(
+            envelope.get("structuredContent"),
+            answer.get("structuredContent")
+        );
+        assert_eq!(envelope.get("truncated"), None);
+
+        for (key, ok) in [("result", true), ("error", false)] {
+            let mut object = Map::new();
+            object.insert(key.to_owned(), Value::String("word ".repeat(60_000)));
+            let envelope = mcp_envelope(Some(&Value::Object(object).to_string()));
+            assert_eq!(envelope.get("ok"), Some(&Value::Bool(ok)));
+            assert_eq!(envelope.get("truncated"), Some(&Value::Bool(true)));
+            let text = envelope
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| missing("truncated MCP text"))?;
+            assert!(text.starts_with("word word"), "{text}");
+            assert!(text.contains("chars omitted"), "{text}");
+            assert!(text.chars().count() <= DEFAULT_MCP_TEXT_RESULT_CHARS);
+        }
+        let short = json!({"result": "word ".repeat(15_000)});
+        assert_eq!(
+            mcp_envelope(Some(&short.to_string())).get("truncated"),
+            None
+        );
+        Ok(())
     }
 }

@@ -224,9 +224,9 @@ impl PluginCliScalar {
 /// `default` use converted values; `optional` applies only to a positional and
 /// `repeat` collects every option occurrence into a list.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // the upstream CliArgument declares all four
+#[allow(clippy::struct_excessive_bools)]
 pub struct PluginCliArgSpec {
-    /// Argument name: a long option with the `--` prefix, else a positional.
+    /// Argument name: a long option, else a positional. Short forms are aliases.
     pub name: String,
     /// Help text shown by `--help`.
     pub help: String,
@@ -244,6 +244,10 @@ pub struct PluginCliArgSpec {
     pub repeat: bool,
     /// Whether the `--no-<name>` form is declared for this flag.
     pub negatable: bool,
+    /// Other option spellings that bind the same parsed value.
+    pub aliases: Vec<String>,
+    /// Whether this option is omitted from `--help` output.
+    pub hidden: bool,
 }
 
 /// The refusal for an argument name the CLI parser cannot bind.
@@ -261,17 +265,21 @@ fn is_identifier(bind: &str) -> bool {
 }
 
 impl PluginCliArgSpec {
-    /// The name an argument's parsed value binds to: `--log-level` binds `log_level`.
+    /// The name an argument binds: `--log-level` becomes `log_level`.
     fn bind_name(name: &str) -> String {
-        name.strip_prefix("--").unwrap_or(name).replace('-', "_")
+        name.strip_prefix("--")
+            .or_else(|| name.strip_prefix('-'))
+            .unwrap_or(name)
+            .replace('-', "_")
+    }
+
+    fn is_option_name(name: &str) -> bool {
+        name.starts_with("--") && crate::plugin_sdk_cli::validate_cli_alias(name).is_ok()
     }
 
     /// Validate and build one argument descriptor.
     ///
-    /// Port of the upstream `CliArgument` checks: the binding name must be an
-    /// identifier outside the reserved set, flags take no values, `optional` applies
-    /// only to a positional, `repeat` only to an option, and defaults and choices
-    /// must match the declared kind.
+    /// Aliases start empty and help starts visible, preserving old declarations.
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     pub fn new(
         name: &str,
@@ -285,16 +293,16 @@ impl PluginCliArgSpec {
         negatable: bool,
     ) -> HermesResult<Self> {
         let bind = Self::bind_name(name);
-        if bind.is_empty()
-            || !is_identifier(&bind)
-            || bind.starts_with('_')
-            || matches!(bind.as_str(), "func" | "command" | "help")
-        {
+        let reserved_or_private =
+            bind.starts_with('_') || matches!(bind.as_str(), "func" | "command" | "help");
+        let option = Self::is_option_name(name) && !reserved_or_private;
+        let positional = is_identifier(&bind) && !reserved_or_private && !name.starts_with('-');
+        if bind.is_empty() || (!option && !positional) {
             return Err(invalid_argument(name));
         }
-        if flag && !name.starts_with("--") {
+        if flag && !option {
             return Err(HermesError::Validation(
-                "boolean flags must start with --".to_owned(),
+                "boolean flags must be options".to_owned(),
             ));
         }
         if flag && (!choices.is_empty() || default.is_some() || kind != PluginCliArgKind::Text) {
@@ -302,12 +310,12 @@ impl PluginCliArgSpec {
                 "flags cannot declare values".to_owned(),
             ));
         }
-        if optional && name.starts_with("--") {
+        if optional && option {
             return Err(HermesError::Validation(
                 "use optional only on a positional".to_owned(),
             ));
         }
-        if repeat && !name.starts_with("--") {
+        if repeat && !option {
             return Err(HermesError::Validation(
                 "repeat an option, not a positional".to_owned(),
             ));
@@ -332,16 +340,80 @@ impl PluginCliArgSpec {
             optional,
             repeat,
             negatable,
+            aliases: Vec::new(),
+            hidden: false,
         })
     }
 
+    /// Add aliases that all bind this argument's canonical destination.
+    pub fn with_aliases(mut self, aliases: &[String]) -> HermesResult<Self> {
+        if !Self::is_option_name(&self.name) {
+            return Err(HermesError::Validation(
+                "only an option can have aliases".to_owned(),
+            ));
+        }
+        let mut forms = BTreeSet::from([self.name.clone()]);
+        for alias in aliases {
+            crate::plugin_sdk_cli::validate_cli_alias(alias)?;
+            if !forms.insert(alias.clone()) {
+                return Err(HermesError::Validation(format!(
+                    "{} repeats an alias",
+                    self.name
+                )));
+            }
+        }
+        self.aliases = aliases.to_vec();
+        let negated = if self.flag && self.negatable {
+            std::iter::once(&self.name)
+                .chain(&self.aliases)
+                .filter(|name| name.starts_with("--"))
+                .count()
+        } else {
+            0
+        };
+        if self.forms().len() != 1 + self.aliases.len() + negated {
+            return Err(HermesError::Validation(format!(
+                "an alias of '{}' collides with its negated form",
+                self.name
+            )));
+        }
+        Ok(self)
+    }
+
+    /// Hide this option from help. Positionals cannot be hidden.
+    pub fn hidden(mut self) -> HermesResult<Self> {
+        if !Self::is_option_name(&self.name) {
+            return Err(HermesError::Validation(
+                "hide an option, not a positional".to_owned(),
+            ));
+        }
+        self.hidden = true;
+        Ok(self)
+    }
+
+    /// Whether this declaration is an option rather than a positional.
+    pub fn is_option(&self) -> bool {
+        Self::is_option_name(&self.name)
+    }
+
     /// The `--no-<name>` form a negatable flag answers to.
-    ///
-    /// Only a flag declared `negatable` has one: a plain flag must never grow an
-    /// undeclared `--no-` form a caller could bind by accident.
     pub fn negated_form(&self) -> Option<String> {
         let bare = self.name.strip_prefix("--")?;
         (self.flag && self.negatable).then(|| format!("--no-{bare}"))
+    }
+
+    /// Every accepted spelling, including aliases and all long negated forms.
+    pub fn forms(&self) -> Vec<String> {
+        let mut forms = BTreeSet::from([self.name.clone()]);
+        forms.extend(self.aliases.iter().cloned());
+        if self.flag && self.negatable {
+            for name in std::iter::once(&self.name).chain(&self.aliases) {
+                if let Some(bare) = name.strip_prefix("--") {
+                    forms.insert(format!("--no-{bare}"));
+                }
+            }
+        }
+        forms.into_iter().collect()
     }
 }
 
@@ -358,20 +430,22 @@ pub struct PluginCliAction {
     pub arguments: Vec<PluginCliArgSpec>,
     /// Host-side handler key the dispatch resolves this action with.
     pub handler: String,
+    /// Aliases replacing the last word of this action's invocation.
+    pub aliases: Vec<String>,
+    /// Whether the handler receives the caller's terminal capabilities.
+    pub terminal: bool,
 }
 
 impl PluginCliAction {
     /// The name an argument or path segment binds to.
     fn bind_name(name: &str) -> String {
-        name.strip_prefix("--").unwrap_or(name).replace('-', "_")
+        name.strip_prefix("--")
+            .or_else(|| name.strip_prefix('-'))
+            .unwrap_or(name)
+            .replace('-', "_")
     }
 
     /// Build one nested action from its command, subcommand path and arguments.
-    ///
-    /// The command must be a slug, every path segment an identifier, the handler key
-    /// non-empty, and no two arguments may bind the same name or the same
-    /// `--no-<name>` form - declaring the negated form of a flag again is refused
-    /// when the command is declared.
     pub fn new(
         command: &str,
         path: &[&str],
@@ -396,6 +470,7 @@ impl PluginCliAction {
             segments.push((*segment).to_owned());
         }
         let mut bound = BTreeSet::new();
+        let mut forms = BTreeSet::new();
         for spec in &arguments {
             let bind = Self::bind_name(&spec.name);
             if !bound.insert(bind) {
@@ -404,16 +479,12 @@ impl PluginCliAction {
                     spec.name
                 )));
             }
-        }
-        for spec in &arguments {
-            let Some(form) = spec.negated_form() else {
-                continue;
-            };
-            if bound.contains(&Self::bind_name(&form)) {
-                return Err(HermesError::Validation(format!(
-                    "the --no- form of '{}' collides with a declared argument",
-                    spec.name
-                )));
+            for form in spec.forms() {
+                if !forms.insert(form.clone()) {
+                    return Err(HermesError::Validation(format!(
+                        "CLI option '{form}' is declared twice"
+                    )));
+                }
             }
         }
         Ok(Self {
@@ -422,7 +493,35 @@ impl PluginCliAction {
             description: description.to_owned(),
             arguments,
             handler: handler.to_owned(),
+            aliases: Vec::new(),
+            terminal: false,
         })
+    }
+
+    /// Declare aliases for this action's last path segment.
+    pub fn with_aliases(mut self, aliases: &[String]) -> HermesResult<Self> {
+        let mut names = BTreeSet::new();
+        for alias in aliases {
+            let bind = Self::bind_name(alias);
+            if bind.is_empty() || !is_identifier(&bind) || alias.starts_with('-') {
+                return Err(HermesError::Validation(format!(
+                    "invalid CLI command alias: {alias}"
+                )));
+            }
+            if !names.insert(alias.clone()) {
+                return Err(HermesError::Validation(format!(
+                    "CLI command alias '{alias}' is declared twice"
+                )));
+            }
+        }
+        self.aliases = aliases.to_vec();
+        Ok(self)
+    }
+
+    /// Pass the calling process's terminal to this handler.
+    pub fn with_caller_terminal(mut self) -> Self {
+        self.terminal = true;
+        self
     }
 
     /// The full invocation name (`backup list`).
@@ -431,6 +530,77 @@ impl PluginCliAction {
         parts.extend(self.path.iter().cloned());
         parts.join(" ")
     }
+}
+
+/// Validate command-path aliases and inherited option namespaces in one action tree.
+pub fn validate_cli_action_tree(actions: &[PluginCliAction]) -> HermesResult<()> {
+    fn full_path(action: &PluginCliAction) -> String {
+        action.invocation()
+    }
+
+    fn aliased_path(action: &PluginCliAction, alias: &str) -> String {
+        let mut path = vec![action.command.clone()];
+        path.extend(action.path.iter().cloned());
+        if let Some(last) = path.last_mut() {
+            alias.clone_into(last);
+        }
+        path.join(" ")
+    }
+
+    let mut paths = BTreeSet::new();
+    let mut groups = BTreeSet::new();
+    for action in actions {
+        let full = full_path(action);
+        if !paths.insert(full.clone()) {
+            return Err(HermesError::Validation(format!(
+                "CLI command '{full}' is declared twice"
+            )));
+        }
+        for end in 0..=action.path.len() {
+            let mut group = vec![action.command.clone()];
+            group.extend(action.path.get(..end).unwrap_or_default().iter().cloned());
+            groups.insert(group.join(" "));
+        }
+    }
+    for action in actions {
+        let leaf = action.path.last().unwrap_or(&action.command);
+        if action.aliases.contains(leaf) {
+            return Err(HermesError::Validation(format!(
+                "CLI command '{}' repeats its alias",
+                action.invocation()
+            )));
+        }
+        for alias in &action.aliases {
+            let path = aliased_path(action, alias);
+            if groups.contains(&path) || !paths.insert(path.clone()) {
+                return Err(HermesError::Validation(format!(
+                    "CLI alias '{alias}' of '{}' is already a command",
+                    action.invocation()
+                )));
+            }
+        }
+        for parent in actions {
+            let proper_parent = parent.command == action.command
+                && parent.path.len() < action.path.len()
+                && action.path.starts_with(&parent.path);
+            if !proper_parent {
+                continue;
+            }
+            let inherited: BTreeSet<String> = parent
+                .arguments
+                .iter()
+                .flat_map(PluginCliArgSpec::forms)
+                .collect();
+            for form in action.arguments.iter().flat_map(PluginCliArgSpec::forms) {
+                if inherited.contains(&form) {
+                    return Err(HermesError::Validation(format!(
+                        "CLI option '{form}' repeats an argument of a parent command"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Text and process status a CLI action returns.
@@ -553,6 +723,14 @@ fn is_reserved_env_name(name: &str) -> bool {
         || RESERVED_HOST_ENV_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether an OAuth manifest must never name `name` as a credential source.
+///
+/// QQ settings remain valid declared secrets of the qqbot plugin, but another
+/// manifest must not make Hermes send those values to an OAuth token endpoint.
+fn is_hermes_owned_oauth_env(name: &str) -> bool {
+    name.starts_with("QQ_") || name.starts_with("QQBOT_")
 }
 
 /// Owner of a secret environment variable.
@@ -888,7 +1066,7 @@ fn client_from_entry(
         problems.push(format!(
             "{where_at}.client_id_env: {client_id_env:?} must be an UPPER_SNAKE environment variable name"
         ));
-    } else if is_reserved_env_name(client_id_env) {
+    } else if is_reserved_env_name(client_id_env) || is_hermes_owned_oauth_env(client_id_env) {
         problems.push(format!(
             "{where_at}.client_id_env: {client_id_env:?} is a runtime variable the host keeps for itself"
         ));
@@ -899,7 +1077,9 @@ fn client_from_entry(
             problems.push(format!(
                 "{where_at}.client_secret_env: {client_secret_env:?} must be an UPPER_SNAKE environment variable name"
             ));
-        } else if is_reserved_env_name(client_secret_env) {
+        } else if is_reserved_env_name(client_secret_env)
+            || is_hermes_owned_oauth_env(client_secret_env)
+        {
             problems.push(format!(
                 "{where_at}.client_secret_env: {client_secret_env:?} is a runtime variable the host keeps for itself"
             ));
@@ -4252,6 +4432,276 @@ impl ModelPricingBook {
     }
 }
 
+/// The provider and model a conversation route uses, plus its certain public endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoute {
+    /// Canonical or runtime-named provider.
+    pub provider: String,
+    /// Model identifier on that provider.
+    pub model: String,
+    /// Public HTTP endpoint, empty whenever runtime selection is uncertain.
+    #[serde(default)]
+    pub base_url: String,
+}
+
+/// One provider available to a profile's model picker.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRow {
+    /// Stable provider identifier.
+    pub id: String,
+    /// Human-readable provider label.
+    pub label: String,
+    /// Whether this is a user-defined endpoint rather than a registered provider.
+    #[serde(default)]
+    pub custom: bool,
+    /// Public custom endpoint, without credentials, query, or fragment.
+    #[serde(default)]
+    pub base_url: String,
+    /// Whether access uses account sign-in rather than a direct API key.
+    #[serde(default)]
+    pub sign_in: bool,
+    /// Number of models the picker lists.
+    #[serde(default)]
+    pub model_count: usize,
+}
+
+impl ProviderRow {
+    /// Build a picker row, retaining a base URL only for a valid custom endpoint.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        custom: bool,
+        base_url: &str,
+        sign_in: bool,
+        model_count: usize,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            custom,
+            base_url: if custom {
+                public_endpoint(base_url).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            sign_in,
+            model_count,
+        }
+    }
+}
+
+/// One allowance window reported by a provider usage endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    /// Display name of the window.
+    pub label: String,
+    /// Percentage of the allowance already used.
+    pub used_percent: f64,
+    /// Reset time in epoch seconds, when supplied.
+    #[serde(default)]
+    pub reset_at: Option<f64>,
+    /// Additional provider-supplied display detail.
+    #[serde(default)]
+    pub detail: String,
+    /// Scope of the allowance, such as account or model.
+    #[serde(default)]
+    pub scope: String,
+}
+
+/// Provider account limits without credentials or the raw response.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountUsage {
+    /// Provider whose account was read.
+    pub provider: String,
+    /// Display title for the account or plan.
+    #[serde(default)]
+    pub title: String,
+    /// Fetch time in epoch seconds.
+    pub fetched_at: f64,
+    /// Provider's plan name.
+    #[serde(default)]
+    pub plan: String,
+    /// Reported allowance windows.
+    #[serde(default)]
+    pub windows: Vec<UsageWindow>,
+    /// Safe provider-facing details.
+    #[serde(default)]
+    pub details: Vec<String>,
+    /// Why limits were unavailable, or empty when they were read.
+    #[serde(default)]
+    pub unavailable_reason: String,
+    /// Model and share pairs describing parts of an allowance, not per-model limits.
+    #[serde(default)]
+    pub model_shares: Vec<(String, f64)>,
+}
+
+/// Optional request and stale timeouts declared by a provider profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ProviderTimeoutDefaults {
+    /// Default buffered request budget in seconds.
+    pub request_timeout_seconds: Option<f64>,
+    /// Default stream stale deadline in seconds.
+    pub stale_timeout_seconds: Option<f64>,
+}
+
+fn valid_timeout(value: Option<f64>) -> Option<f64> {
+    value.filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+}
+
+impl ProviderTimeoutDefaults {
+    /// Construct finite, positive provider defaults.
+    pub fn new(
+        request_timeout_seconds: Option<f64>,
+        stale_timeout_seconds: Option<f64>,
+    ) -> HermesResult<Self> {
+        if request_timeout_seconds.is_some_and(|value| valid_timeout(Some(value)).is_none())
+            || stale_timeout_seconds.is_some_and(|value| valid_timeout(Some(value)).is_none())
+        {
+            return Err(HermesError::Validation(
+                "provider timeout defaults must be finite and positive".to_owned(),
+            ));
+        }
+        Ok(Self {
+            request_timeout_seconds,
+            stale_timeout_seconds,
+        })
+    }
+
+    /// Resolve a request timeout with user and streaming-environment precedence.
+    ///
+    /// The stream-read variable suppresses the profile default only for a stream
+    /// that actually consumes it. The caller receives `None` when its own
+    /// environment value must be read instead.
+    #[must_use]
+    pub fn request_timeout(
+        &self,
+        configured: Option<f64>,
+        api_timeout_environment: bool,
+        stream_read_environment: bool,
+        streaming: bool,
+    ) -> Option<f64> {
+        let configured = valid_timeout(configured);
+        if configured.is_some() || api_timeout_environment || (streaming && stream_read_environment)
+        {
+            configured
+        } else {
+            valid_timeout(self.request_timeout_seconds)
+        }
+    }
+
+    /// Resolve the provider's stale default unless a local override takes its place.
+    #[must_use]
+    pub fn default_stale_timeout(&self, local: bool, local_override: bool) -> Option<f64> {
+        if local && local_override {
+            None
+        } else {
+            valid_timeout(self.stale_timeout_seconds)
+        }
+    }
+
+    /// Preview a stream's socket read budget.
+    ///
+    /// A user-configured request timeout applies exactly as written. A profile
+    /// default must not finish a stream before its finite stale deadline, or
+    /// before a local server's 1800-second prompt-read allowance. `None` means
+    /// the supplied request timeout was not finite and positive.
+    #[must_use]
+    pub fn stream_read_timeout(
+        request_timeout_seconds: f64,
+        user_configured: bool,
+        stale_timeout_seconds: Option<f64>,
+        local: bool,
+    ) -> Option<f64> {
+        let request = valid_timeout(Some(request_timeout_seconds))?;
+        if user_configured {
+            return Some(request);
+        }
+        let stale = stale_timeout_seconds
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .unwrap_or(0.0);
+        let local_floor = if local { 1800.0 } else { 0.0 };
+        Some(request.max(stale).max(local_floor))
+    }
+}
+
+/// Return a full public HTTP(S) endpoint, rejecting embedded credentials,
+/// query strings, fragments, and malformed addresses.
+#[must_use]
+pub fn public_endpoint(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.host_str().is_none()
+    {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&path);
+    Some(url.to_string().trim_end_matches('/').to_owned())
+}
+
+fn route_identity(raw: &str, without_v1: bool) -> Option<String> {
+    let mut url = Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.host_str().is_none()
+    {
+        return None;
+    }
+    let mut path = url.path().trim_end_matches('/').to_owned();
+    if without_v1 && let Some(stripped) = path.strip_suffix("/v1") {
+        path = stripped.trim_end_matches('/').to_owned();
+    }
+    url.set_path(&path);
+    Some(url.to_string().trim_end_matches('/').to_owned())
+}
+
+/// Whether two custom endpoint spellings name one route.
+///
+/// URL host normalization, default ports, trailing slashes, and a trailing
+/// `/v1` are equivalent. Path case and the query remain significant.
+#[must_use]
+pub fn same_custom_endpoint(first: &str, second: &str) -> bool {
+    let Some(first_exact) = route_identity(first, false) else {
+        return false;
+    };
+    let Some(second_exact) = route_identity(second, false) else {
+        return false;
+    };
+    first_exact == second_exact || route_identity(first, true) == route_identity(second, true)
+}
+
+/// Preview an endpoint only when every possible runtime choice agrees.
+///
+/// Empty or malformed candidates fail closed. Equivalent duplicates are
+/// normalized before checking for ambiguity.
+#[must_use]
+pub fn preview_base_url<I, S>(candidates: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut endpoints = BTreeSet::new();
+    for candidate in candidates {
+        endpoints.insert(public_endpoint(candidate.as_ref())?);
+    }
+    if endpoints.len() == 1 {
+        endpoints.into_iter().next()
+    } else {
+        None
+    }
+}
+
 /// The serving profile's model/provider facts.
 ///
 /// The structure owns only profile configuration and endpoint/region environment
@@ -4467,6 +4917,40 @@ impl ModelFacts {
         &self.environment
     }
 
+    /// Describe the profile's main model route without consulting credentials.
+    #[must_use]
+    pub fn route(&self) -> ModelRoute {
+        let provider = self.main_model_provider().unwrap_or_default();
+        let model = self.main_model_name().unwrap_or_default();
+        self.route_to(&provider, &model, &[])
+    }
+
+    /// Describe a picker route, failing closed when login candidates disagree.
+    ///
+    /// Only this route's own configuration and supplied candidates participate.
+    /// A different provider never inherits the main route's saved base URL.
+    #[must_use]
+    pub fn route_to(&self, provider: &str, model: &str, candidates: &[&str]) -> ModelRoute {
+        let resolved = self.effective_route(provider);
+        let base_url = if model.trim().is_empty() {
+            None
+        } else {
+            preview_base_url(
+                resolved
+                    .base_url
+                    .iter()
+                    .map(String::as_str)
+                    .chain(candidates.iter().copied()),
+            )
+        }
+        .unwrap_or_default();
+        ModelRoute {
+            provider: resolved.provider,
+            model: model.trim().to_owned(),
+            base_url,
+        }
+    }
+
     /// Normalize a provider id, preserving a runtime-named provider first.
     ///
     /// Both `providers:` keys/display names and legacy `custom_providers:`
@@ -4619,6 +5103,36 @@ impl ModelFacts {
             }
         }
         false
+    }
+
+    /// The model selected by the main route, including a nested route mapping.
+    fn main_model_name(&self) -> Option<String> {
+        let section = self.config.get("model")?;
+        if let Some(model) = section
+            .as_str()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            return Some(model.to_owned());
+        }
+        for key in ["default", "model"] {
+            let Some(selected) = section.get(key) else {
+                continue;
+            };
+            if let Some(model) = selected
+                .as_str()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                return Some(model.to_owned());
+            }
+            if let Some(model) =
+                yaml_string(selected, "model").or_else(|| yaml_string(selected, "name"))
+            {
+                return Some(model);
+            }
+        }
+        None
     }
 
     /// The provider named by the main model route, canonicalized.
@@ -8191,6 +8705,153 @@ mod tests {
 
     fn test_model_facts(yaml: &str) -> ModelFacts {
         ModelFacts::from_yaml(yaml).unwrap()
+    }
+
+    #[test]
+    fn model_routes_stay_at_their_own_endpoint_and_refuse_ambiguity() {
+        let facts = test_model_facts(
+            "model:\n  provider: custom\n  default: q-1\n  base_url: https://CFG.example.invalid/v1/\nproviders:\n  other:\n    base_url: https://other.example.invalid/v1\n",
+        );
+        assert_eq!(
+            facts.route(),
+            ModelRoute {
+                provider: "custom".to_owned(),
+                model: "q-1".to_owned(),
+                base_url: "https://cfg.example.invalid/v1".to_owned(),
+            }
+        );
+        assert_eq!(
+            facts.route_to("other", "q-2", &[]).base_url,
+            "https://other.example.invalid/v1"
+        );
+        assert_eq!(facts.route_to("anthropic", "claude", &[]).base_url, "");
+        assert_eq!(
+            facts
+                .route_to("custom", "q-1", &["https://pool.example.invalid/v1"])
+                .base_url,
+            ""
+        );
+        assert_eq!(
+            preview_base_url([
+                "https://cfg.example.invalid/v1",
+                "https://cfg.example.invalid/v1/",
+            ]),
+            Some("https://cfg.example.invalid/v1".to_owned())
+        );
+        assert_eq!(
+            preview_base_url([
+                "https://one.example.invalid/v1",
+                "https://two.example.invalid/v1",
+            ]),
+            None
+        );
+        assert_eq!(
+            preview_base_url(["https://user:pw@example.invalid/v1"]),
+            None
+        );
+        assert_eq!(
+            preview_base_url(["https://example.invalid/v1?key=value"]),
+            None
+        );
+        assert!(same_custom_endpoint(
+            "https://EXAMPLE.invalid:443/v1/",
+            "https://example.invalid"
+        ));
+        assert!(!same_custom_endpoint(
+            "https://example.invalid/V1",
+            "https://example.invalid"
+        ));
+    }
+
+    #[test]
+    fn provider_timeout_defaults_preserve_user_budgets_and_stream_deadlines() {
+        let defaults = ProviderTimeoutDefaults::new(Some(2100.0), Some(2000.0)).unwrap();
+        assert_eq!(
+            defaults.request_timeout(None, false, true, false),
+            Some(2100.0)
+        );
+        assert_eq!(defaults.request_timeout(None, false, true, true), None);
+        assert_eq!(defaults.request_timeout(None, true, false, false), None);
+        assert_eq!(
+            defaults.request_timeout(Some(70.0), true, true, true),
+            Some(70.0)
+        );
+        assert_eq!(defaults.default_stale_timeout(false, true), Some(2000.0));
+        assert_eq!(defaults.default_stale_timeout(true, true), None);
+        assert_eq!(
+            ProviderTimeoutDefaults::stream_read_timeout(300.0, false, Some(2000.0), false),
+            Some(2000.0)
+        );
+        assert_eq!(
+            ProviderTimeoutDefaults::stream_read_timeout(300.0, false, Some(60.0), true),
+            Some(1800.0)
+        );
+        assert_eq!(
+            ProviderTimeoutDefaults::stream_read_timeout(70.0, true, Some(2000.0), true),
+            Some(70.0)
+        );
+        assert_eq!(
+            ProviderTimeoutDefaults::stream_read_timeout(300.0, false, Some(f64::INFINITY), false),
+            Some(300.0)
+        );
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(ProviderTimeoutDefaults::new(Some(invalid), None).is_err());
+            assert_eq!(
+                ProviderTimeoutDefaults::stream_read_timeout(invalid, false, None, false),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn model_fact_values_carry_sign_in_counts_and_usage_shares() {
+        let row = ProviderRow::new(
+            "custom",
+            "Custom endpoint",
+            true,
+            "https://custom.example.invalid/v1/",
+            true,
+            3,
+        );
+        assert!(row.sign_in);
+        assert_eq!(row.model_count, 3);
+        assert_eq!(row.base_url, "https://custom.example.invalid/v1");
+        assert_eq!(
+            ProviderRow::new(
+                "bad",
+                "Bad",
+                true,
+                "https://example.invalid/?key=value",
+                false,
+                0
+            )
+            .base_url,
+            ""
+        );
+        assert_eq!(
+            ProviderRow::new(
+                "openai",
+                "OpenAI",
+                false,
+                "https://ignored.example",
+                false,
+                2
+            )
+            .base_url,
+            ""
+        );
+
+        let usage = AccountUsage {
+            provider: "quotaco".to_owned(),
+            model_shares: vec![("q-1".to_owned(), 0.75), ("q-2".to_owned(), 0.25)],
+            ..AccountUsage::default()
+        };
+        let encoded = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            encoded.get("model_shares"),
+            Some(&serde_json::json!([["q-1", 0.75], ["q-2", 0.25]]))
+        );
+        assert_eq!(usage.model_shares[0].0, "q-1");
     }
 
     #[test]

@@ -132,6 +132,13 @@ const REVIEWED_LISTINGS: &[ReviewedListing] = &[
         tier: "community",
     },
     ReviewedListing {
+        name: "market-desk",
+        repo: "https://github.com/NousResearch/hermes-labs-plugins",
+        subdir: "market-desk",
+        sha: "928f26bbb461baac80b9cefe540a2ccb71596add",
+        tier: "community",
+    },
+    ReviewedListing {
         name: "model-explainer",
         repo: "https://github.com/tuancookiez-hub/hermes-model-explainer",
         subdir: "",
@@ -680,7 +687,7 @@ fn catalog_migrations_reject_mutable_candidate_and_stored_pins() {
 }
 
 /// Catalog names added or repinned in the latest reviewed batch.
-const NEWEST_REVIEWED_LISTINGS: [&str; 3] = ["loredocs", "opendockit", "strata"];
+const NEWEST_REVIEWED_LISTINGS: [&str; 4] = ["loredocs", "market-desk", "opendockit", "strata"];
 
 /// One reviewed listing by name.
 fn reviewed_listing(name: &str) -> &'static ReviewedListing {

@@ -7,6 +7,7 @@ pub mod delivery;
 pub mod expr;
 pub mod external;
 pub mod natural;
+pub mod plugin_sdk;
 pub mod scheduler;
 pub mod session_notes;
 pub mod store;
@@ -26,6 +27,11 @@ pub use external::{
     uses_external_scheduler_for,
 };
 pub use natural::parse_schedule_input;
+pub use plugin_sdk::{
+    COMPLETED_RETENTION_DAYS, CronBackendError, CronCreateOptions, CronServiceError,
+    CronServiceResult, MemoryCronBackend, PluginCronBackend, PluginCronJob, PluginCronService,
+    StandaloneSendResult,
+};
 pub use scheduler::{
     CronScheduler, CronSpreadConfig, DEFAULT_JOB_TIMEOUT, JobDispatchResult, JobExecutor,
     JobFuture, MAX_CRON_SPREAD_SECS, MissedRunPolicy, cron_spread_offset_secs, effective_due_at,

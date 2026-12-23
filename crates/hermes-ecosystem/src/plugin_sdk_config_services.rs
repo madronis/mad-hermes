@@ -5,8 +5,8 @@
 //!
 //! * [`HostSettingsPolicy`] / [`HostSettingsService`] gate `host_settings`
 //!   reads: a plugin may read an explicit allowlist of non-secret host keys
-//!   across the `terminal`, `browser`, `web`, `gateway`, `voice`, and
-//!   `auxiliary.vision` sections, plus its own `terminal.<plugin>_*` and
+//!   across the `display`, `terminal`, `browser`, `web`, `gateway`, `voice`,
+//!   and `auxiliary.vision` sections, plus its own `terminal.<plugin>_*` and
 //!   `browser.<plugin>.*` namespace. Namespace ownership is judged against
 //!   every installed or configured plugin regardless of enabled state or
 //!   load order, so one plugin can never read a key another plugin owns.
@@ -197,10 +197,10 @@ pub fn is_secret_key(key: &str) -> bool {
 // ── Host settings read policy ──────────────────────────────────────────────────────
 
 /// The explicit allowlist of non-secret host settings a plugin may read:
-/// every non-secret key of the `terminal`, `browser`, `web`, `gateway`,
-/// `voice`, and `auxiliary.vision` sections of the default schema. Secret
-/// bearers - `auxiliary.vision.api_key`, the live-voice `auth` blocks - are
-/// left out on purpose; a plugin's own namespace answers below.
+/// every non-secret key of the `display`, `terminal`, `browser`, `web`,
+/// `gateway`, `voice`, and `auxiliary.vision` sections of the default schema.
+/// Secret bearers - `auxiliary.vision.api_key`, the live-voice `auth` blocks -
+/// are left out on purpose; a plugin's own namespace answers below.
 pub const HOST_SETTINGS_ALLOWLIST: &[&str] = &[
     // auxiliary.vision
     "auxiliary.vision.base_url",
@@ -225,6 +225,8 @@ pub const HOST_SETTINGS_ALLOWLIST: &[&str] = &[
     "browser.real_profile_pin",
     "browser.use_real_profile",
     "browser.user_data_dir",
+    // display
+    "display.language",
     // gateway
     "gateway.allow_all_users",
     "gateway.api_port",
@@ -739,6 +741,7 @@ pub const RESERVED_PLUGINS_SUBKEYS: &[&str] = &[
     "policy",
     "safe_mode",
     "settings",
+    "system_prompt_sections_max_chars",
     "trusted",
 ];
 
@@ -1064,16 +1067,15 @@ fn collect_nested_setting_value<'a>(
                 "{context} must not contain tagged YAML values"
             )));
         }
-        other => {
-            if let Some(url) = url_text(other) {
-                if urls.len() >= MAX_PROVIDER_URLS {
-                    return Err(HermesError::Security(format!(
-                        "{context} exceeds the URL limit of {MAX_PROVIDER_URLS}"
-                    )));
-                }
-                urls.push(url);
+        other => match url_text(other) {
+            Some(_) if urls.len() >= MAX_PROVIDER_URLS => {
+                return Err(HermesError::Security(format!(
+                    "{context} exceeds the URL limit of {MAX_PROVIDER_URLS}"
+                )));
             }
-        }
+            Some(url) => urls.push(url),
+            None => {}
+        },
     }
     Ok(())
 }
@@ -1564,6 +1566,15 @@ impl PluginSecretsService {
             }
         }
         Ok(())
+    }
+
+    /// Check whether `plugin` declared and may read `name` in this profile.
+    ///
+    /// The exact declaration and cross-plugin ownership guards used for writes
+    /// also apply to reads. A caller still needs to choose its owning profile's
+    /// scope before reading the value itself.
+    pub fn check_read(&self, plugin: &str, name: &str) -> HermesResult<()> {
+        self.check_access(plugin, name)
     }
 
     /// `secrets.set`: store one declared value of `plugin` in the profile
@@ -3477,6 +3488,7 @@ mod tests {
             "policy",
             "safe_mode",
             "settings",
+            "system_prompt_sections_max_chars",
             "trusted",
         ] {
             assert!(is_reserved_plugins_subkey(subkey), "{subkey}");
