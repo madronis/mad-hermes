@@ -2642,6 +2642,9 @@ impl SlackSocketDispatcher {
         }
         let text = native_required_field(event, "text", MAX_SLACK_ENVELOPE_BYTES)?;
         let thread_ts = native_optional_field(event, "thread_ts", MAX_SLACK_CALLBACK_TYPE_BYTES);
+        let chat_type = native_chat_type(event.get("channel_type"), &channel_id);
+        let session_anchor =
+            native_session_anchor(event, thread_ts.as_deref(), chat_type.as_deref());
         let thread_ts = match thread_ts {
             Some(timestamp) => Some(timestamp),
             None if event_type == "app_mention" => Some(native_required_field(
@@ -2651,10 +2654,16 @@ impl SlackSocketDispatcher {
             )?),
             None => None,
         };
-        let chat_type = native_chat_type(event.get("channel_type"), &channel_id);
         Some(SlackNativeWork {
             turn: native_turn(
-                envelope, team_id, channel_id, user_id, text, chat_type, thread_ts,
+                envelope,
+                team_id,
+                channel_id,
+                user_id,
+                text,
+                chat_type,
+                thread_ts,
+                session_anchor.as_deref(),
             ),
             response_url: None,
             inbound_files: parse_slack_inbound_files(event),
@@ -2696,7 +2705,7 @@ impl SlackSocketDispatcher {
         validate_slack_response_url(&response_url, native.delivery.allow_loopback).ok()?;
         Some(SlackNativeWork {
             turn: native_turn(
-                envelope, team_id, channel_id, user_id, text, chat_type, None,
+                envelope, team_id, channel_id, user_id, text, chat_type, None, None,
             ),
             response_url: Some(Zeroizing::new(response_url)),
             inbound_files: Vec::new(),
@@ -2892,19 +2901,75 @@ fn native_chat_type(raw: Option<&Value>, channel_id: &str) -> Option<String> {
     }
 }
 
-fn native_session_id(user_id: &str, channel_id: &str, chat_type: Option<&str>) -> SessionId {
-    let direct = chat_type.is_some_and(|kind| {
+fn native_is_direct_chat(chat_type: Option<&str>) -> bool {
+    chat_type.is_some_and(|kind| {
         matches!(
             kind.trim().to_ascii_lowercase().as_str(),
             "dm" | "direct" | "private"
         )
-    });
-    let digest = if direct || channel_id.trim().is_empty() {
-        Sha256::digest(format!("slack:{user_id}").as_bytes())
-    } else {
-        Sha256::digest(format!("slack:{channel_id}:{user_id}").as_bytes())
+    })
+}
+
+/// Derive the conversation anchor that scopes history and approval grants.
+///
+/// Threaded replies use their root's `thread_ts`. Unthreaded direct messages
+/// keep the DM's single continuous conversation, while unthreaded shared-chat
+/// messages use their own event timestamp as a root anchor so independent
+/// top-level messages never share a transcript or approval scope.
+fn native_session_anchor(
+    event: &Map<String, Value>,
+    thread_ts: Option<&str>,
+    chat_type: Option<&str>,
+) -> Option<String> {
+    if let Some(thread_ts) = thread_ts {
+        return Some(thread_ts.to_owned());
+    }
+    if native_is_direct_chat(chat_type) {
+        return None;
+    }
+    native_optional_field(event, "ts", MAX_SLACK_CALLBACK_TYPE_BYTES)
+}
+
+/// Derive the session identifier for one Slack source conversation.
+///
+/// The versioned domain tag and length-prefixed fields make the tuple
+/// unambiguous: adjacent fields can never be recombined by embedding the
+/// delimiter in a value. Team, source, chat type, channel, user, and the
+/// conversation anchor all participate for direct and shared chats alike.
+fn native_session_id(
+    team_id: &str,
+    source: &str,
+    chat_type: Option<&str>,
+    channel_id: &str,
+    user_id: &str,
+    session_anchor: Option<&str>,
+) -> SessionId {
+    let mut canonical = String::from("slack-native-session-v2|");
+    for value in [
+        Some(team_id),
+        Some(source),
+        chat_type,
+        Some(channel_id),
+        Some(user_id),
+        session_anchor,
+    ] {
+        match value {
+            Some(value) => {
+                canonical.push_str(&value.len().to_string());
+                canonical.push(':');
+                canonical.push_str(value);
+            }
+            None => canonical.push_str("-1:"),
+        }
+        canonical.push('|');
+    }
+    let digest = Sha256::digest(canonical.as_bytes());
+    let encoded = hex::encode(digest);
+    let session_digest = match encoded.get(..32) {
+        Some(prefix) => prefix,
+        None => encoded.as_str(),
     };
-    SessionId(format!("webhook-{}", &hex::encode(digest)[..32]))
+    SessionId(format!("webhook-{session_digest}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2916,8 +2981,16 @@ fn native_turn(
     text: String,
     chat_type: Option<String>,
     thread_ts: Option<String>,
+    session_anchor: Option<&str>,
 ) -> SlackInboundTurn {
-    let session_id = native_session_id(&user_id, &channel_id, chat_type.as_deref());
+    let session_id = native_session_id(
+        &team_id,
+        envelope.envelope_type.as_str(),
+        chat_type.as_deref(),
+        &channel_id,
+        &user_id,
+        session_anchor,
+    );
     let approval_audience = chat_type
         .as_deref()
         .map_or_default(ApprovalAudience::for_chat_type)
@@ -3819,7 +3892,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
@@ -5305,6 +5378,264 @@ mod tests {
         .to_string()
     }
 
+    fn event_with_timestamps(ts: &str, thread_ts: Option<&str>) -> Map<String, Value> {
+        let mut event = Map::new();
+        event.insert("ts".to_owned(), Value::String(ts.to_owned()));
+        if let Some(thread_ts) = thread_ts {
+            event.insert("thread_ts".to_owned(), Value::String(thread_ts.to_owned()));
+        }
+        event
+    }
+
+    #[test]
+    fn session_ids_include_workspace_and_channel_for_direct_and_shared_chats() {
+        let source = SlackEnvelopeKind::EventsApi.as_str();
+        for (chat_type, channel_id, other_channel_id) in
+            [("private", "D1", "D2"), ("channel", "C1", "C2")]
+        {
+            let base = native_session_id(
+                "T1",
+                source,
+                Some(chat_type),
+                channel_id,
+                "U1",
+                Some("1700000000.000100"),
+            );
+            let other_workspace = native_session_id(
+                "T2",
+                source,
+                Some(chat_type),
+                channel_id,
+                "U1",
+                Some("1700000000.000100"),
+            );
+            let other_channel = native_session_id(
+                "T1",
+                source,
+                Some(chat_type),
+                other_channel_id,
+                "U1",
+                Some("1700000000.000100"),
+            );
+            assert_ne!(
+                base, other_workspace,
+                "{chat_type} sessions must include the team"
+            );
+            assert_ne!(
+                base, other_channel,
+                "{chat_type} sessions must include the channel"
+            );
+        }
+    }
+
+    #[test]
+    fn different_thread_roots_produce_different_sessions() {
+        let source = SlackEnvelopeKind::EventsApi.as_str();
+        let first_root = event_with_timestamps("1700000000.000100", None);
+        let second_root = event_with_timestamps("1700000000.000200", None);
+        let first_anchor = native_session_anchor(&first_root, None, Some("channel"));
+        let second_anchor = native_session_anchor(&second_root, None, Some("channel"));
+        assert_ne!(first_anchor, second_anchor);
+        assert_ne!(
+            native_session_id(
+                "T1",
+                source,
+                Some("channel"),
+                "C1",
+                "U1",
+                first_anchor.as_deref(),
+            ),
+            native_session_id(
+                "T1",
+                source,
+                Some("channel"),
+                "C1",
+                "U1",
+                second_anchor.as_deref(),
+            ),
+        );
+
+        let first_thread =
+            native_session_anchor(&first_root, Some("1700000000.000300"), Some("channel"));
+        let second_thread =
+            native_session_anchor(&first_root, Some("1700000000.000400"), Some("channel"));
+        assert_ne!(first_thread, second_thread);
+        assert_ne!(
+            native_session_id(
+                "T1",
+                source,
+                Some("channel"),
+                "C1",
+                "U1",
+                first_thread.as_deref(),
+            ),
+            native_session_id(
+                "T1",
+                source,
+                Some("channel"),
+                "C1",
+                "U1",
+                second_thread.as_deref(),
+            ),
+        );
+    }
+
+    #[test]
+    fn thread_replies_share_the_root_session() {
+        let source = SlackEnvelopeKind::EventsApi.as_str();
+        let root = event_with_timestamps("1700000000.000100", None);
+        let reply = event_with_timestamps("1700000000.000200", Some("1700000000.000100"));
+        let root_anchor = native_session_anchor(&root, None, Some("channel"));
+        let reply_anchor =
+            native_session_anchor(&reply, Some("1700000000.000100"), Some("channel"));
+        assert_eq!(root_anchor, reply_anchor);
+        assert_eq!(
+            native_session_id(
+                "T1",
+                source,
+                Some("channel"),
+                "C1",
+                "U1",
+                root_anchor.as_deref(),
+            ),
+            native_session_id(
+                "T1",
+                source,
+                Some("channel"),
+                "C1",
+                "U1",
+                reply_anchor.as_deref(),
+            ),
+        );
+    }
+
+    #[test]
+    fn direct_messages_without_threads_share_one_conversation() {
+        let source = SlackEnvelopeKind::EventsApi.as_str();
+        let first = event_with_timestamps("1700000000.000100", None);
+        let second = event_with_timestamps("1700000000.000200", None);
+        let first_anchor = native_session_anchor(&first, None, Some("private"));
+        let second_anchor = native_session_anchor(&second, None, Some("private"));
+        assert_eq!(first_anchor, None);
+        assert_eq!(second_anchor, None);
+        assert_eq!(
+            native_session_id(
+                "T1",
+                source,
+                Some("private"),
+                "D1",
+                "U1",
+                first_anchor.as_deref(),
+            ),
+            native_session_id(
+                "T1",
+                source,
+                Some("private"),
+                "D1",
+                "U1",
+                second_anchor.as_deref(),
+            ),
+        );
+    }
+
+    #[test]
+    fn slash_command_sessions_never_collide_with_event_sessions() {
+        let event = native_session_id(
+            "T1",
+            SlackEnvelopeKind::EventsApi.as_str(),
+            Some("channel"),
+            "C1",
+            "U1",
+            None,
+        );
+        let slash = native_session_id(
+            "T1",
+            SlackEnvelopeKind::SlashCommands.as_str(),
+            Some("channel"),
+            "C1",
+            "U1",
+            None,
+        );
+        assert_ne!(event, slash);
+    }
+
+    #[test]
+    fn session_field_encoding_resists_delimiter_smuggling() {
+        let source = SlackEnvelopeKind::EventsApi.as_str();
+        let team_then_channel = native_session_id("a:b", source, Some("channel"), "c", "U1", None);
+        let channel_then_user = native_session_id("a", source, Some("channel"), "b:c", "U1", None);
+        assert_ne!(team_then_channel, channel_then_user);
+
+        let channel_then_user = native_session_id("T1", source, Some("channel"), "a:b", "c", None);
+        let user_then_anchor = native_session_id("T1", source, Some("channel"), "a", "b:c", None);
+        assert_ne!(channel_then_user, user_then_anchor);
+
+        let user_then_anchor =
+            native_session_id("T1", source, Some("channel"), "C1", "a:b", Some("c"));
+        let anchor_remainder =
+            native_session_id("T1", source, Some("channel"), "C1", "a", Some("b:c"));
+        assert_ne!(user_then_anchor, anchor_remainder);
+    }
+
+    #[tokio::test]
+    async fn outbound_thread_ts_reply_routing_is_unchanged() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let body = read_loopback_http_body(&mut stream).await;
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                            Content-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            timeout(
+                Duration::from_secs(5),
+                stream.write_all(response.as_bytes()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            timeout(Duration::from_secs(5), stream.shutdown())
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_str::<Value>(&body).unwrap()
+        });
+
+        let envelope = SlackSocketEnvelope {
+            envelope_id: "event-thread-reply".to_owned(),
+            envelope_type: SlackEnvelopeKind::EventsApi,
+            accepts_response_payload: false,
+            retry_attempt: None,
+            payload: json!({}),
+        };
+        let turn = native_turn(
+            &envelope,
+            "T1".to_owned(),
+            "C1".to_owned(),
+            "U1".to_owned(),
+            "threaded reply".to_owned(),
+            Some("channel".to_owned()),
+            Some("1700000000.000100".to_owned()),
+            Some("1700000000.000200"),
+        );
+        loopback_delivery(address)
+            .post_chat_message(&turn, "threaded reply")
+            .await
+            .unwrap();
+        let payload = timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload["channel"], "C1");
+        assert_eq!(payload["text"], "threaded reply");
+        assert_eq!(
+            payload["thread_ts"], "1700000000.000100",
+            "delivery must keep the reply thread rather than the session anchor"
+        );
+    }
+
     async fn read_loopback_http_body(stream: &mut tokio::net::TcpStream) -> String {
         let mut request = Vec::new();
         loop {
@@ -5523,8 +5854,22 @@ mod tests {
 
         // Pin the precondition instead of relying on a 2s timeout: if these two
         // sessions ever share a stripe, B would queue behind stalled A1.
-        let session_a = native_session_id("U1", "C1", Some("channel"));
-        let session_b = native_session_id("U2", "C2", Some("channel"));
+        let session_a = native_session_id(
+            "T1",
+            SlackEnvelopeKind::EventsApi.as_str(),
+            Some("channel"),
+            "C1",
+            "U1",
+            Some("1700000000.000100"),
+        );
+        let session_b = native_session_id(
+            "T1",
+            SlackEnvelopeKind::EventsApi.as_str(),
+            Some("channel"),
+            "C2",
+            "U2",
+            Some("1700000000.000100"),
+        );
         assert_ne!(
             SlackTurnOrdering::stripe_index(&session_a),
             SlackTurnOrdering::stripe_index(&session_b),
@@ -5778,8 +6123,22 @@ mod tests {
 
         // Pin the precondition: the two concurrent sessions must map to
         // distinct ordering stripes, so turn B truly runs beside gated turn A.
-        let session_a = native_session_id("U1", "C1", Some("channel"));
-        let session_b = native_session_id("U2", "C2", Some("channel"));
+        let session_a = native_session_id(
+            "T1",
+            SlackEnvelopeKind::EventsApi.as_str(),
+            Some("channel"),
+            "C1",
+            "U1",
+            Some("1700000000.000100"),
+        );
+        let session_b = native_session_id(
+            "T1",
+            SlackEnvelopeKind::EventsApi.as_str(),
+            Some("channel"),
+            "C2",
+            "U2",
+            Some("1700000000.000100"),
+        );
         assert_ne!(
             SlackTurnOrdering::stripe_index(&session_a),
             SlackTurnOrdering::stripe_index(&session_b),
