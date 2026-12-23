@@ -1762,6 +1762,8 @@ impl ApprovalHandler for GatewayApprovalBroker {
 
 /// Maximum completed turn snapshots retained for reconnect replay.
 const MAX_COMPLETED_SESSION_TURNS: usize = 256;
+/// Maximum live subscriptions attached to one session-owned active turn.
+const MAX_LIVE_TURN_SUBSCRIBERS_PER_SESSION: usize = 8;
 /// Maximum bytes of one completed turn answer retained for reconnect replay.
 const MAX_SESSION_TURN_RESULT_BYTES: usize = 256 * 1024;
 
@@ -1962,28 +1964,39 @@ impl SessionTurnHub {
         }
     }
 
-    fn subscribe(&self, session_id: &str) -> Option<SessionTurnSubscription> {
+    fn subscribe(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionTurnSubscription>, (i64, String)> {
         let inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(active) = inner.active.get(session_id) {
-            return Some(SessionTurnSubscription {
+            if active.events.receiver_count() >= MAX_LIVE_TURN_SUBSCRIBERS_PER_SESSION {
+                return Err((
+                    -32029,
+                    "Too many live turn subscribers for this session".to_owned(),
+                ));
+            }
+            return Ok(Some(SessionTurnSubscription {
                 turn_id: active.turn_id.clone(),
                 mode: active.mode,
                 events: active.events.subscribe(),
                 completed: None,
-            });
+            }));
         }
-        let completed = inner.completed.get(session_id).cloned()?;
+        let Some(completed) = inner.completed.get(session_id).cloned() else {
+            return Ok(None);
+        };
         let (sender, receiver) = broadcast::channel(1);
         drop(sender);
-        Some(SessionTurnSubscription {
+        Ok(Some(SessionTurnSubscription {
             turn_id: completed.turn_id.clone(),
             mode: WsTurnMode::Native,
             events: receiver,
             completed: Some(completed),
-        })
+        }))
     }
 
     fn active_turn_id(&self, session_id: &str) -> Option<String> {
@@ -2330,15 +2343,7 @@ impl WsConnectionState {
 
     pub(crate) fn claim(&mut self, session_id: &SessionId) -> Result<bool, (i64, String)> {
         let key = session_id.as_str();
-        if self.owned_sessions.contains(key) {
-            return Ok(false);
-        }
-        if self.owned_sessions.len() >= MAX_OWNED_SESSIONS_PER_CONN {
-            return Err((
-                -32001,
-                "per-connection session ownership limit reached".to_owned(),
-            ));
-        }
+        let already_owned = self.owned_sessions.contains(key);
         let mut owners = match self.owners.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -2346,9 +2351,15 @@ impl WsConnectionState {
         if owners.get(key).is_some_and(|owner| *owner != self.conn_id) {
             return Err((-32001, WS_SESSION_OWNERSHIP_ERROR.to_owned()));
         }
+        if !already_owned && self.owned_sessions.len() >= MAX_OWNED_SESSIONS_PER_CONN {
+            return Err((
+                -32001,
+                "per-connection session ownership limit reached".to_owned(),
+            ));
+        }
         self.owned_sessions.insert(key.to_owned());
         owners.insert(key.to_owned(), self.conn_id);
-        Ok(true)
+        Ok(!already_owned)
     }
 
     fn release_claim(&mut self, session_id: &SessionId) {
@@ -4363,17 +4374,22 @@ pub(crate) async fn delete_session_with_cleanup(
         let _ = broker.clear_session(session_id.as_str());
     }
     state.session_turns.remove_session(session_id.as_str());
-    if let Ok(mut owners) = state.active_ws_session_owners.lock() {
-        owners.remove(session_id.as_str());
-    }
     let _ = state.controls.cancel(session_id);
     let agent = Arc::clone(&state.agent);
     let store = Arc::clone(&state.store);
     let session = session_id.clone();
-    run_blocking_storage(&state.storage_permits, move || {
+    let result = run_blocking_storage(&state.storage_permits, move || {
         agent.delete_session(store.as_ref(), &session)
     })
-    .await
+    .await;
+    if result.is_ok() {
+        let mut owners = match state.active_ws_session_owners.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        owners.remove(session_id.as_str());
+    }
+    result
 }
 
 async fn cancel_session_blocking(
@@ -5580,8 +5596,16 @@ fn openai_chat_response(
     model: &str,
     output: &TurnOutput,
     secrets: Option<&SecretScope>,
+    profile_secrets: Option<&SecretScope>,
 ) -> Response {
-    let value = openai_response_value(response_id, model, output);
+    let mut redacted_output = output.clone();
+    redacted_output.content = redact_with_secret_scopes(
+        output.content.clone(),
+        secrets,
+        profile_secrets,
+        |text, secrets| Redactor::redact_text(&text, secrets),
+    );
+    let value = openai_response_value(response_id, model, &redacted_output);
     match serde_json::from_value::<OpenAiChatResponse>(value) {
         Ok(response) => (StatusCode::OK, axum::Json(response)).into_response(),
         Err(_) => error_response_with_secrets(
@@ -5692,8 +5716,20 @@ async fn chat_completions(
         )
         .await
         {
-            Ok(output) => openai_chat_response(&response_id, &model, &output, state.secrets()),
-            Err(error) => hermes_error(&error, state.secrets()),
+            Ok(output) => {
+                let profile_secrets = state.agent.profile_secrets();
+                openai_chat_response(
+                    &response_id,
+                    &model,
+                    &output,
+                    state.secrets(),
+                    profile_secrets.as_deref(),
+                )
+            }
+            Err(error) => {
+                let profile_secrets = state.agent.profile_secrets();
+                hermes_error_with_secret_scopes(&error, state.secrets(), profile_secrets.as_deref())
+            }
         }
     }
 }
@@ -5779,6 +5815,7 @@ fn stream_chat(
     let turn_completed = Arc::new(AtomicBool::new(false));
     let controls = Arc::clone(&state.controls);
     let redaction_secrets = Arc::clone(&state.redaction_secrets);
+    let profile_secrets = state.agent.profile_secrets();
     let shutdown = state.shutdown.clone();
     let sse_capacity = state.sse_output_capacity;
     let send_timeout = state.stream_send_timeout;
@@ -5828,6 +5865,7 @@ fn stream_chat(
         send_timeout,
         cancel_target,
         redaction_secrets,
+        profile_secrets,
     ));
     let guard = SseStreamGuard {
         controls,
@@ -5933,15 +5971,21 @@ async fn forward_openai_events(
     send_timeout: Duration,
     cancel_target: Option<TurnCancelTarget>,
     redaction_secrets: Arc<SecretScope>,
+    profile_secrets: Option<Arc<SecretScope>>,
 ) {
     let mut reply_id = id;
     let mut reply_stream = crate::stream::ReplySegmentTracker::default();
+    let mut redactor =
+        StreamingDeltaRedactor::new(Some(redaction_secrets.as_ref()), profile_secrets.as_deref());
     while let Some(event) = tokio::select! {
         () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => None,
         event = events.recv() => event,
     } {
         match event {
             AgentEvent::TextDelta { delta } => {
+                let Some(delta) = redactor.push(&delta) else {
+                    continue;
+                };
                 let _ = reply_stream.record_delta(&delta);
                 let chunk = openai_chunk(&reply_id, &model, None, Some(&delta), None);
                 if !send_bounded(&output, chunk, &mut shutdown, send_timeout).await {
@@ -5950,6 +5994,14 @@ async fn forward_openai_events(
                 }
             }
             AgentEvent::ReplySegmentSealed { next_segment, .. } => {
+                if let Some(delta) = redactor.finish() {
+                    let _ = reply_stream.record_delta(&delta);
+                    let chunk = openai_chunk(&reply_id, &model, None, Some(&delta), None);
+                    if !send_bounded(&output, chunk, &mut shutdown, send_timeout).await {
+                        cancel_turn_target(cancel_target.as_ref());
+                        return;
+                    }
+                }
                 if let Some(sealed) = reply_stream.seal_before_follow_up(next_segment) {
                     let stop_chunk = openai_chunk(&reply_id, &model, None, None, Some("stop"));
                     if !send_bounded(&output, stop_chunk, &mut shutdown, send_timeout).await {
@@ -5972,15 +6024,24 @@ async fn forward_openai_events(
         cancel_turn_target(cancel_target.as_ref());
         return;
     }
+    if let Some(delta) = redactor.finish() {
+        let chunk = openai_chunk(&reply_id, &model, None, Some(&delta), None);
+        if !send_bounded(&output, chunk, &mut shutdown, send_timeout).await {
+            cancel_turn_target(cancel_target.as_ref());
+            return;
+        }
+    }
     let terminal = match tokio::select! {
         () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => None,
         outcome = result => outcome.ok(),
     } {
         Some(Ok(_)) => openai_chunk(&reply_id, &model, None, None, Some("stop")),
         Some(Err(error)) => {
-            let message = Redactor::redact_text(
-                &sanitize_hermes_error_message(&error),
+            let message = redact_with_secret_scopes(
+                sanitize_hermes_error_message(&error),
                 Some(redaction_secrets.as_ref()),
+                profile_secrets.as_deref(),
+                |text, secrets| Redactor::redact_text(&text, secrets),
             );
             json!({ "error": { "message": message, "type": "agent_error" } }).to_string()
         }
@@ -7273,6 +7334,8 @@ pub(crate) fn ensure_ws_request_ownership(
             | "turn.send"
             | "turn.steer"
             | "turn.cancel"
+            | "turn.subscribe"
+            | "session.turn.subscribe"
             | "prompt.submit"
             | "prompt.cancel"
             | "approval.respond"
@@ -7370,7 +7433,7 @@ async fn handle_ws_request(
         return Some(match required_ws_session(&params) {
             Ok(session_id) => match connection.claim(&session_id) {
                 Ok(_) => match state.session_turns.subscribe(session_id.as_str()) {
-                    Some(subscription) => {
+                    Ok(Some(subscription)) => {
                         let turn_id = subscription.turn_id.clone();
                         if let Some(completed) = subscription.completed.as_ref() {
                             ws_rpc_result(
@@ -7406,7 +7469,7 @@ async fn handle_ws_request(
                             )
                         }
                     }
-                    None => ws_rpc_result(
+                    Ok(None) => ws_rpc_result(
                         response_id,
                         json!({
                             "session_id": session_id,
@@ -7414,6 +7477,9 @@ async fn handle_ws_request(
                             "subscribed": false,
                         }),
                     ),
+                    Err((code, message)) => {
+                        ws_rpc_error(response_id, code, &message, None, state.secrets())
+                    }
                 },
                 Err((code, message)) => {
                     ws_rpc_error(response_id, code, &message, None, state.secrets())
@@ -8092,7 +8158,7 @@ async fn spawn_ws_turn(
         state
             .session_turns
             .begin(session_id.as_str(), &approval_context.turn_id, mode);
-        if let Some(subscription) = state.session_turns.subscribe(session_id.as_str()) {
+        if let Ok(Some(subscription)) = state.session_turns.subscribe(session_id.as_str()) {
             spawn_session_turn_subscriber(
                 state,
                 outgoing.clone(),
@@ -8125,6 +8191,10 @@ async fn spawn_ws_turn(
         let (events_tx, events_rx) = mpsc::channel::<AgentEvent>(TURN_EVENT_CHANNEL_CAPACITY);
         let cancel_target =
             generation.map(|gen_id| (Arc::clone(&state.controls), session_id.clone(), gen_id));
+        let redaction_scopes = WsRedactionScopes {
+            gateway: state.secrets().cloned(),
+            profile: state.agent.profile_secrets(),
+        };
         let forwarder = match mode {
             WsTurnMode::Native => spawn_ws_event_forwarder_inner(
                 events_rx,
@@ -8134,6 +8204,7 @@ async fn spawn_ws_turn(
                 state.shutdown.clone(),
                 state.stream_send_timeout,
                 cancel_target.clone(),
+                redaction_scopes,
             ),
             WsTurnMode::PromptSubmit => spawn_upstream_ws_event_forwarder(
                 events_rx,
@@ -8143,7 +8214,7 @@ async fn spawn_ws_turn(
                 state.shutdown.clone(),
                 state.stream_send_timeout,
                 cancel_target.clone(),
-                state.secrets().cloned(),
+                redaction_scopes,
             ),
         };
         let mut guard = WsTurnGuard {
@@ -8208,10 +8279,16 @@ async fn spawn_ws_turn(
         };
         guard.completed = true;
         let _ = forwarder.await;
+        let profile_secrets = state.agent.profile_secrets();
         if mode == WsTurnMode::PromptSubmit {
             let payload = match result {
                 Ok(output) => json!({
-                    "text": Redactor::redact_text(&output.content, state.secrets()),
+                    "text": redact_with_secret_scopes(
+                        output.content.clone(),
+                        state.secrets(),
+                        profile_secrets.as_deref(),
+                        |text, secrets| Redactor::redact_text(&text, secrets),
+                    ),
                     "usage": upstream_usage(output.usage),
                     "status": "complete"
                 }),
@@ -8221,9 +8298,11 @@ async fn spawn_ws_turn(
                 Err(error) => json!({
                     "text": "",
                     "status": "error",
-                    "error": Redactor::redact_text(
-                        &sanitize_hermes_error_message(&error),
-                        state.secrets()
+                    "error": redact_with_secret_scopes(
+                        sanitize_hermes_error_message(&error),
+                        state.secrets(),
+                        profile_secrets.as_deref(),
+                        |text, secrets| Redactor::redact_text(&text, secrets),
                     )
                 }),
             };
@@ -8243,17 +8322,24 @@ async fn spawn_ws_turn(
                 response_id,
                 json!({
                     "session_id": session_id,
-                    "response": output.content,
+                    "response": redact_with_secret_scopes(
+                        output.content.clone(),
+                        state.secrets(),
+                        profile_secrets.as_deref(),
+                        |text, secrets| Redactor::redact_text(&text, secrets),
+                    ),
                     "usage": output.usage
                 }),
             ),
-            Err(error) => ws_rpc_error(
-                response_id,
-                -32603,
-                &sanitize_hermes_error_message(&error),
-                None,
-                state.secrets(),
-            ),
+            Err(error) => {
+                let message = redact_with_secret_scopes(
+                    sanitize_hermes_error_message(&error),
+                    state.secrets(),
+                    profile_secrets.as_deref(),
+                    |text, secrets| Redactor::redact_text(&text, secrets),
+                );
+                ws_rpc_error(response_id, -32603, &message, None, None)
+            }
         };
         let _ = send_bounded(
             &outgoing,
@@ -8268,23 +8354,23 @@ async fn spawn_ws_turn(
 
 struct SessionTurnUpstreamFormatter {
     redactor: StreamingDeltaRedactor,
-    secrets: Option<SecretScope>,
 }
 
 impl SessionTurnUpstreamFormatter {
-    fn new(secrets: Option<SecretScope>) -> Self {
-        let redactor = StreamingDeltaRedactor::new(secrets.as_ref());
-        Self { redactor, secrets }
+    fn new(gateway: Option<&SecretScope>, profile: Option<&SecretScope>) -> Self {
+        Self {
+            redactor: StreamingDeltaRedactor::new(gateway, profile),
+        }
     }
 
     fn payload(&mut self, event: &AgentEvent) -> Option<(&'static str, Value)> {
         match event {
             AgentEvent::TextDelta { delta } => {
-                let text = self.redactor.push(delta, self.secrets.as_ref())?;
+                let text = self.redactor.push(delta)?;
                 Some(("message.delta", json!({ "text": text })))
             }
             AgentEvent::Status { message, .. } => {
-                let text = Redactor::redact_text(message, self.secrets.as_ref());
+                let text = self.redactor.redact_text(message);
                 if text.trim().is_empty() {
                     return None;
                 }
@@ -8299,7 +8385,7 @@ impl SessionTurnUpstreamFormatter {
 
     fn finish(&mut self) -> Option<(&'static str, Value)> {
         self.redactor
-            .finish(self.secrets.as_ref())
+            .finish()
             .map(|text| ("message.delta", json!({ "text": text })))
     }
 }
@@ -8397,6 +8483,150 @@ async fn send_subscriber_completed(
     .await;
 }
 
+struct SessionTurnSubscriber {
+    mode: WsTurnMode,
+    session_id: SessionId,
+    outgoing: SharedSender,
+    shutdown: Option<watch::Receiver<bool>>,
+    send_timeout: Duration,
+    upstream: SessionTurnUpstreamFormatter,
+    native: NativeAgentEventRedactor,
+    reply_stream: crate::stream::ReplySegmentTracker,
+    upstream_finished: bool,
+    saw_message_start: bool,
+}
+
+impl SessionTurnSubscriber {
+    async fn send_message_start(&mut self) -> bool {
+        send_upstream_ws_event(
+            &self.outgoing,
+            &self.session_id,
+            "message.start",
+            json!({}),
+            &mut self.shutdown,
+            self.send_timeout,
+        )
+        .await
+    }
+
+    async fn handle_event(
+        &mut self,
+        event: SessionTurnEvent,
+        turn_id: &str,
+        emit_native_completed: bool,
+    ) -> bool {
+        match event {
+            SessionTurnEvent::Agent(event) => {
+                if self.mode == WsTurnMode::Native {
+                    let payloads =
+                        ws_agent_event_payload(&event, &mut self.reply_stream, &mut self.native);
+                    if !send_native_ws_agent_payloads(
+                        &self.outgoing,
+                        &self.session_id,
+                        Some(turn_id),
+                        payloads,
+                        &mut self.shutdown,
+                        self.send_timeout,
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                } else if let Some((kind, payload)) = self.upstream.payload(&event)
+                    && !send_upstream_ws_event(
+                        &self.outgoing,
+                        &self.session_id,
+                        kind,
+                        payload,
+                        &mut self.shutdown,
+                        self.send_timeout,
+                    )
+                    .await
+                {
+                    return false;
+                }
+            }
+            SessionTurnEvent::Upstream { event, payload } => {
+                if event == "message.start" {
+                    if self.saw_message_start {
+                        return true;
+                    }
+                    self.saw_message_start = true;
+                }
+                if !send_upstream_ws_event(
+                    &self.outgoing,
+                    &self.session_id,
+                    event,
+                    payload,
+                    &mut self.shutdown,
+                    self.send_timeout,
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+            SessionTurnEvent::Completed(completed) => {
+                self.upstream_finished = true;
+                if self.mode == WsTurnMode::Native
+                    && !send_native_ws_agent_payloads(
+                        &self.outgoing,
+                        &self.session_id,
+                        Some(turn_id),
+                        self.native.finish(&mut self.reply_stream),
+                        &mut self.shutdown,
+                        self.send_timeout,
+                    )
+                    .await
+                {
+                    return false;
+                }
+                send_subscriber_completed(
+                    self.mode,
+                    emit_native_completed,
+                    &mut self.upstream,
+                    &self.outgoing,
+                    &self.session_id,
+                    &completed,
+                    &mut self.shutdown,
+                    self.send_timeout,
+                )
+                .await;
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn finish(&mut self, turn_id: &str) {
+        if self.mode == WsTurnMode::Native {
+            let _ = send_native_ws_agent_payloads(
+                &self.outgoing,
+                &self.session_id,
+                Some(turn_id),
+                self.native.finish(&mut self.reply_stream),
+                &mut self.shutdown,
+                self.send_timeout,
+            )
+            .await;
+        }
+        if !self.upstream_finished
+            && self.mode == WsTurnMode::PromptSubmit
+            && let Some((kind, payload)) = self.upstream.finish()
+        {
+            let _ = send_upstream_ws_event(
+                &self.outgoing,
+                &self.session_id,
+                kind,
+                payload,
+                &mut self.shutdown,
+                self.send_timeout,
+            )
+            .await;
+        }
+    }
+}
+
 fn spawn_session_turn_subscriber(
     state: &RuntimeState,
     outgoing: SharedSender,
@@ -8407,7 +8637,8 @@ fn spawn_session_turn_subscriber(
 ) {
     let mut shutdown = state.shutdown.clone();
     let send_timeout = state.stream_send_timeout;
-    let secrets = state.secrets().cloned();
+    let gateway_secrets = state.secrets().cloned();
+    let profile_secrets = state.agent.profile_secrets();
     tasks.spawn(async move {
         let SessionTurnSubscription {
             turn_id,
@@ -8415,7 +8646,10 @@ fn spawn_session_turn_subscriber(
             mut events,
             completed,
         } = subscription;
-        let mut upstream = SessionTurnUpstreamFormatter::new(secrets);
+        let mut upstream =
+            SessionTurnUpstreamFormatter::new(gateway_secrets.as_ref(), profile_secrets.as_deref());
+        let native =
+            NativeAgentEventRedactor::new(gateway_secrets.as_ref(), profile_secrets.as_deref());
         if let Some(completed) = completed {
             send_subscriber_completed(
                 mode,
@@ -8430,120 +8664,43 @@ fn spawn_session_turn_subscriber(
             .await;
             return;
         }
-        let mut reply_stream = crate::stream::ReplySegmentTracker::default();
-        let mut upstream_finished = false;
-        let mut saw_message_start = false;
+        let mut subscriber = SessionTurnSubscriber {
+            mode,
+            session_id,
+            outgoing,
+            shutdown,
+            send_timeout,
+            upstream,
+            native,
+            reply_stream: crate::stream::ReplySegmentTracker::default(),
+            upstream_finished: false,
+            saw_message_start: false,
+        };
         if emit_native_completed && mode == WsTurnMode::PromptSubmit {
-            saw_message_start = true;
-            if !send_upstream_ws_event(
-                &outgoing,
-                &session_id,
-                "message.start",
-                json!({}),
-                &mut shutdown,
-                send_timeout,
-            )
-            .await
-            {
+            subscriber.saw_message_start = true;
+            if !subscriber.send_message_start().await {
                 return;
             }
         }
         loop {
-            let event = tokio::select! {
-                () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => break,
-                event = events.recv() => event,
+            let event = {
+                let shutdown = &mut subscriber.shutdown;
+                tokio::select! {
+                    () = wait_for_optional_shutdown(shutdown), if shutdown.is_some() => break,
+                    event = events.recv() => event,
+                }
             };
             let Ok(event) = event else {
                 break;
             };
-            match event {
-                SessionTurnEvent::Agent(event) => {
-                    if mode == WsTurnMode::Native {
-                        let payload = ws_agent_event_payload(&event, &mut reply_stream);
-                        let notification = json!({
-                            "jsonrpc": "2.0",
-                            "method": "event",
-                            "params": {
-                                "session_id": session_id,
-                                "turn_id": turn_id,
-                                "event": payload
-                            }
-                        });
-                        if !send_bounded(
-                            &outgoing,
-                            ws_text(&notification),
-                            &mut shutdown,
-                            send_timeout,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    } else if let Some((kind, payload)) = upstream.payload(&event)
-                        && !send_upstream_ws_event(
-                            &outgoing,
-                            &session_id,
-                            kind,
-                            payload,
-                            &mut shutdown,
-                            send_timeout,
-                        )
-                        .await
-                    {
-                        break;
-                    }
-                }
-                SessionTurnEvent::Upstream { event, payload } => {
-                    if event == "message.start" {
-                        if saw_message_start {
-                            continue;
-                        }
-                        saw_message_start = true;
-                    }
-                    if !send_upstream_ws_event(
-                        &outgoing,
-                        &session_id,
-                        event,
-                        payload,
-                        &mut shutdown,
-                        send_timeout,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                }
-                SessionTurnEvent::Completed(completed) => {
-                    upstream_finished = true;
-                    send_subscriber_completed(
-                        mode,
-                        emit_native_completed,
-                        &mut upstream,
-                        &outgoing,
-                        &session_id,
-                        &completed,
-                        &mut shutdown,
-                        send_timeout,
-                    )
-                    .await;
-                    break;
-                }
+            if !subscriber
+                .handle_event(event, &turn_id, emit_native_completed)
+                .await
+            {
+                break;
             }
         }
-        if !upstream_finished
-            && mode == WsTurnMode::PromptSubmit
-            && let Some((kind, payload)) = upstream.finish()
-        {
-            let _ = send_upstream_ws_event(
-                &outgoing,
-                &session_id,
-                kind,
-                payload,
-                &mut shutdown,
-                send_timeout,
-            )
-            .await;
-        }
+        subscriber.finish(&turn_id).await;
     });
 }
 
@@ -8632,12 +8789,15 @@ fn spawn_detached_session_turn(
         guard.completed = true;
         drop(guard);
         let _ = publisher.await;
+        let profile_secrets = state.agent.profile_secrets();
         let completed = match &result {
             Ok(output) => SessionTurnCompleted {
                 turn_id: turn_id.clone(),
-                content: bounded_turn_result(&Redactor::redact_text(
-                    &output.content,
+                content: bounded_turn_result(&redact_with_secret_scopes(
+                    output.content.clone(),
                     state.secrets(),
+                    profile_secrets.as_deref(),
+                    |text, secrets| Redactor::redact_text(&text, secrets),
                 )),
                 usage: output.usage,
                 stop: TurnStopReason::Completed,
@@ -8658,9 +8818,11 @@ fn spawn_detached_session_turn(
                 content: String::new(),
                 usage: TokenUsage::default(),
                 stop: TurnStopReason::Failed {
-                    message: Redactor::redact_text(
-                        &sanitize_hermes_error_message(error),
+                    message: redact_with_secret_scopes(
+                        sanitize_hermes_error_message(error),
                         state.secrets(),
+                        profile_secrets.as_deref(),
+                        |text, secrets| Redactor::redact_text(&text, secrets),
                     ),
                 },
                 steer_evidence: state.controls.last_steer_evidence(&session_id),
@@ -8697,23 +8859,31 @@ async fn deliver_detached_turn_completion(
     completed: &SessionTurnCompleted,
     shutdown: &mut Option<watch::Receiver<bool>>,
 ) {
+    let profile_secrets = state.agent.profile_secrets();
     let response = match result {
         Ok(output) => ws_rpc_result(
             response_id.clone(),
             json!({
                 "session_id": session_id,
                 "turn_id": completed.turn_id,
-                "response": output.content,
+                "response": redact_with_secret_scopes(
+                    output.content.clone(),
+                    state.secrets(),
+                    profile_secrets.as_deref(),
+                    |text, secrets| Redactor::redact_text(&text, secrets),
+                ),
                 "usage": output.usage
             }),
         ),
-        Err(error) => ws_rpc_error(
-            response_id.clone(),
-            -32603,
-            &sanitize_hermes_error_message(error),
-            None,
-            state.secrets(),
-        ),
+        Err(error) => {
+            let message = redact_with_secret_scopes(
+                sanitize_hermes_error_message(error),
+                state.secrets(),
+                profile_secrets.as_deref(),
+                |text, secrets| Redactor::redact_text(&text, secrets),
+            );
+            ws_rpc_error(response_id.clone(), -32603, &message, None, None)
+        }
     };
     let _ = send_bounded(
         outgoing,
@@ -8757,6 +8927,38 @@ async fn send_upstream_ws_event(
     send_bounded(outgoing, ws_text(&notification), shutdown, send_timeout).await
 }
 
+async fn send_native_ws_agent_payloads(
+    outgoing: &SharedSender,
+    session_id: &SessionId,
+    turn_id: Option<&str>,
+    payloads: Vec<Value>,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+    send_timeout: Duration,
+) -> bool {
+    for payload in payloads {
+        let params = match turn_id {
+            Some(turn_id) => json!({
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "event": payload
+            }),
+            None => json!({
+                "session_id": session_id,
+                "event": payload
+            }),
+        };
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": params
+        });
+        if !send_bounded(outgoing, ws_text(&notification), shutdown, send_timeout).await {
+            return false;
+        }
+    }
+    true
+}
+
 const STREAMING_REDACTION_MIN_CARRY_BYTES: usize = 128;
 const STREAMING_REDACTION_MAX_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -8787,24 +8989,546 @@ fn clamp_split_outside_pem_blocks(pending: &str, split: usize) -> usize {
     split
 }
 
+const STREAMING_OVERFLOW_PARTIAL_CREDENTIAL_HOLD_BYTES: usize = 8192;
+
+const STREAMING_CREDENTIAL_LITERAL_HEADS: &[&str] = &[
+    "sk-",
+    "AIzaSy",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "xox",
+    "-----BEGIN",
+    "sk_live_",
+    "rk_live_",
+    "glpat-",
+    "npm_",
+    "hf_",
+    "eyJ",
+    "bearer",
+    "basic",
+    "authorization",
+];
+
+const STREAMING_ASSIGNMENT_KEYWORDS: &[&str] = &[
+    "aws_secret_access_key",
+    "private_key",
+    "private-key",
+    "access_key",
+    "access-key",
+    "api_key",
+    "api-key",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "credential",
+    "cookie",
+];
+
+fn is_streaming_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn starts_at_streaming_word_boundary(text: &str, start: usize) -> bool {
+    start == 0
+        || text
+            .as_bytes()
+            .get(start - 1)
+            .copied()
+            .is_some_and(|byte| !is_streaming_word_byte(byte))
+}
+
+fn starts_with_ignore_ascii_case(text: &str, start: usize, needle: &str) -> bool {
+    text.get(start..start.saturating_add(needle.len()))
+        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(needle))
+}
+
+fn skip_streaming_whitespace(text: &str, start: usize) -> usize {
+    let mut index = start;
+    while let Some(rest) = text.get(index..) {
+        let Some(character) = rest.chars().next() else {
+            break;
+        };
+        if !character.is_whitespace() {
+            break;
+        }
+        index += character.len_utf8();
+    }
+    index
+}
+
+fn streaming_char_before(text: &str, end: usize) -> Option<char> {
+    text.get(..end)?.chars().next_back()
+}
+
+fn skip_streaming_whitespace_backward(text: &str, end: usize) -> usize {
+    let mut index = end;
+    while let Some(character) = streaming_char_before(text, index) {
+        if !character.is_whitespace() {
+            break;
+        }
+        index -= character.len_utf8();
+    }
+    index
+}
+
+fn skip_streaming_non_whitespace_backward(text: &str, end: usize) -> usize {
+    let mut index = end;
+    while let Some(character) = streaming_char_before(text, index) {
+        if character.is_whitespace() {
+            break;
+        }
+        index -= character.len_utf8();
+    }
+    index
+}
+
+fn scan_streaming_token(text: &str, start: usize, allowed: impl Fn(u8) -> bool) -> usize {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while let Some(byte) = bytes.get(end).copied() {
+        if !allowed(byte) {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn streaming_pem_block_end(text: &str, start: usize) -> usize {
+    let Some(rest) = text.get(start..) else {
+        return start;
+    };
+    let Some(relative_end) = rest.find("-----END ") else {
+        return text.len();
+    };
+    let end_idx = start + relative_end;
+    text.get(end_idx + 9..)
+        .and_then(|after_end| after_end.find("-----"))
+        .map_or(text.len(), |relative_close| {
+            end_idx + 9 + relative_close + 5
+        })
+}
+
+fn streaming_assignment_value_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    if let Some(quote @ (b'"' | b'\'')) = bytes.get(start).copied() {
+        let mut index = start + 1;
+        while let Some(byte) = bytes.get(index).copied() {
+            if byte == b'\\' {
+                index += 1;
+                if bytes.get(index).is_some() {
+                    index += 1;
+                }
+            } else if byte == quote || byte == b'\n' || byte == b'\r' {
+                if byte == quote {
+                    index += 1;
+                }
+                break;
+            } else {
+                index += 1;
+            }
+        }
+        index
+    } else {
+        let mut index = start;
+        while let Some(rest) = text.get(index..) {
+            let Some(character) = rest.chars().next() else {
+                break;
+            };
+            if character.is_whitespace()
+                || matches!(character, '\'' | '"' | '&' | ',' | '}' | ']' | ';' | ')')
+            {
+                break;
+            }
+            index += character.len_utf8();
+        }
+        index
+    }
+}
+
+fn streaming_telegram_span_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if !bytes
+        .get(start)
+        .copied()
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    if start > 0
+        && bytes
+            .get(start - 1)
+            .copied()
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits_end = start;
+    while bytes
+        .get(digits_end)
+        .copied()
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        digits_end += 1;
+    }
+    let digit_count = digits_end - start;
+    if !(8..=12).contains(&digit_count) {
+        return None;
+    }
+    if !text
+        .get(digits_end..)
+        .is_some_and(|rest| rest.starts_with(":AA"))
+    {
+        return None;
+    }
+    Some(scan_streaming_token(text, digits_end + 3, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+    }))
+}
+
+fn builtin_credential_span_end(text: &str, start: usize) -> Option<usize> {
+    let rest = text.get(start..)?;
+    if rest.starts_with("eyJ") && starts_at_streaming_word_boundary(text, start) {
+        return Some(scan_streaming_token(text, start, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+        }));
+    }
+    if rest.starts_with("sk-") {
+        return Some(scan_streaming_token(text, start + 3, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+        }));
+    }
+    if rest.starts_with("AIzaSy") {
+        return Some(scan_streaming_token(text, start + 6, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+        }));
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        if rest.starts_with(prefix) {
+            return Some(scan_streaming_token(text, start + prefix.len(), |byte| {
+                byte.is_ascii_alphanumeric()
+            }));
+        }
+    }
+    if rest.starts_with("github_pat_") {
+        return Some(scan_streaming_token(text, start + 11, |byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_'
+        }));
+    }
+    if rest.starts_with("AKIA") {
+        return Some(scan_streaming_token(text, start + 4, |byte| {
+            byte.is_ascii_digit() || byte.is_ascii_uppercase()
+        }));
+    }
+    if rest.starts_with("xox") {
+        return Some(scan_streaming_token(text, start + 3, |byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'%' | b'+' | b'/' | b'=' | b'_' | b'-' | b'.')
+        }));
+    }
+    if rest.starts_with("-----BEGIN") {
+        return Some(streaming_pem_block_end(text, start));
+    }
+    if rest.starts_with("sk_live_") || rest.starts_with("rk_live_") {
+        return Some(scan_streaming_token(text, start + 8, |byte| {
+            byte.is_ascii_alphanumeric()
+        }));
+    }
+    if rest.starts_with("glpat-") {
+        return Some(scan_streaming_token(text, start + 6, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+        }));
+    }
+    if rest.starts_with("npm_") {
+        return Some(scan_streaming_token(text, start + 4, |byte| {
+            byte.is_ascii_alphanumeric()
+        }));
+    }
+    if rest.starts_with("hf_") {
+        return Some(scan_streaming_token(text, start + 3, |byte| {
+            byte.is_ascii_alphanumeric()
+        }));
+    }
+    if let Some(end) = streaming_telegram_span_end(text, start) {
+        return Some(end);
+    }
+    if starts_with_ignore_ascii_case(text, start, "bearer")
+        && starts_at_streaming_word_boundary(text, start)
+    {
+        let token_start = skip_streaming_whitespace(text, start + 6);
+        if token_start > start + 6 {
+            return Some(scan_streaming_token(text, token_start, |byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+            }));
+        }
+    }
+    if starts_with_ignore_ascii_case(text, start, "authorization")
+        && starts_at_streaming_word_boundary(text, start)
+    {
+        let mut index = skip_streaming_whitespace(text, start + 13);
+        if text.as_bytes().get(index).copied() == Some(b':') {
+            index = skip_streaming_whitespace(text, index + 1);
+            if starts_with_ignore_ascii_case(text, index, "basic") {
+                let token_start = skip_streaming_whitespace(text, index + 5);
+                if token_start > index + 5 {
+                    return Some(scan_streaming_token(text, token_start, |byte| {
+                        byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'+' | b'/' | b'=' | b'.' | b'_' | b'~' | b'-')
+                    }));
+                }
+            }
+        }
+    }
+    if starts_with_ignore_ascii_case(text, start, "basic")
+        && starts_at_streaming_word_boundary(text, start)
+    {
+        let token_start = skip_streaming_whitespace(text, start + 5);
+        if token_start > start + 5 {
+            return Some(scan_streaming_token(text, token_start, |byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'+' | b'/' | b'=' | b'.' | b'_' | b'~' | b'-')
+            }));
+        }
+    }
+    for keyword in STREAMING_ASSIGNMENT_KEYWORDS {
+        if !starts_with_ignore_ascii_case(text, start, keyword) {
+            continue;
+        }
+        let mut index = skip_streaming_whitespace(text, start + keyword.len());
+        if matches!(text.as_bytes().get(index).copied(), Some(b'\'' | b'"')) {
+            index = skip_streaming_whitespace(text, index + 1);
+        }
+        if !matches!(text.as_bytes().get(index).copied(), Some(b':' | b'=')) {
+            continue;
+        }
+        index = skip_streaming_whitespace(text, index + 1);
+        return Some(streaming_assignment_value_end(text, index));
+    }
+    None
+}
+
+fn streaming_digits_start(bytes: &[u8], end: usize) -> usize {
+    let mut start = end;
+    while start > 0
+        && bytes
+            .get(start - 1)
+            .copied()
+            .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        start -= 1;
+    }
+    start
+}
+
+fn partial_streaming_credential_head_start(pending: &str, split: usize) -> Option<usize> {
+    let max_len = STREAMING_CREDENTIAL_LITERAL_HEADS
+        .iter()
+        .chain(STREAMING_ASSIGNMENT_KEYWORDS.iter())
+        .map(|needle| needle.len())
+        .max()
+        .unwrap_or(0);
+    let lower = split.saturating_sub(max_len);
+    let mut best: Option<usize> = None;
+    for start in (lower..split).rev() {
+        if !pending.is_char_boundary(start) {
+            continue;
+        }
+        let available_end =
+            pending.floor_char_boundary(pending.len().min(start.saturating_add(max_len)));
+        let Some(available) = pending.get(start..available_end) else {
+            continue;
+        };
+        if available.is_empty() || !available.is_ascii() {
+            continue;
+        }
+        let available_bytes = available.as_bytes();
+        let matches = STREAMING_CREDENTIAL_LITERAL_HEADS
+            .iter()
+            .chain(STREAMING_ASSIGNMENT_KEYWORDS.iter())
+            .any(|needle| {
+                let needle_bytes = needle.as_bytes();
+                let compare_len = available_bytes.len().min(needle_bytes.len());
+                let Some(needle_prefix) = needle_bytes.get(..compare_len) else {
+                    return false;
+                };
+                let Some(available_prefix) = available_bytes.get(..compare_len) else {
+                    return false;
+                };
+                needle_prefix.eq_ignore_ascii_case(available_prefix)
+                    && split <= start.saturating_add(compare_len)
+            });
+        if matches {
+            best = Some(best.map_or(start, |current| current.min(start)));
+        }
+    }
+    best
+}
+
+fn partial_streaming_telegram_split_start(pending: &str, split: usize) -> Option<usize> {
+    let bytes = pending.as_bytes();
+    let head = pending.get(..split)?;
+    let separator = if head.ends_with(":A") {
+        2
+    } else {
+        usize::from(head.ends_with(':'))
+    };
+    if separator > 0 {
+        let digits_end = split - separator;
+        let digits_start = streaming_digits_start(bytes, digits_end);
+        if (8..=12).contains(&(digits_end - digits_start)) {
+            return Some(digits_start);
+        }
+    }
+    let starts_with_digit = bytes
+        .get(split.wrapping_sub(1))
+        .copied()
+        .is_some_and(|byte| byte.is_ascii_digit())
+        || bytes
+            .get(split)
+            .copied()
+            .is_some_and(|byte| byte.is_ascii_digit());
+    if !starts_with_digit {
+        return None;
+    }
+    let digits_start = streaming_digits_start(bytes, split);
+    if digits_start >= split {
+        return None;
+    }
+    let mut digits_end = split;
+    while bytes
+        .get(digits_end)
+        .copied()
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        digits_end += 1;
+    }
+    let digit_count = digits_end - digits_start;
+    if digit_count > 12 {
+        return None;
+    }
+    let rest = pending.get(digits_end..)?;
+    if rest.is_empty() {
+        return Some(digits_start);
+    }
+    if rest.starts_with(':') && digit_count >= 8 {
+        return Some(digits_start);
+    }
+    None
+}
+
+fn clamp_split_for_builtin_prefixes_once(pending: &str, split: usize) -> usize {
+    if split == 0 || split >= pending.len() {
+        return split;
+    }
+    let mut clamped = split;
+    for (start, _) in pending.char_indices() {
+        if start >= clamped {
+            break;
+        }
+        if let Some(end) = builtin_credential_span_end(pending, start)
+            && end >= clamped
+        {
+            clamped = start;
+            if clamped == 0 {
+                return 0;
+            }
+        }
+    }
+    if let Some(start) = partial_streaming_credential_head_start(pending, clamped) {
+        clamped = clamped.min(start);
+    }
+    if clamped > 0
+        && let Some(start) = partial_streaming_telegram_split_start(pending, clamped)
+    {
+        clamped = clamped.min(start);
+    }
+    clamped
+}
+
+fn clamp_split_for_builtin_prefixes(pending: &str, split: usize) -> usize {
+    let mut clamped = split;
+    for _ in 0..8 {
+        let next = clamp_split_for_builtin_prefixes_once(pending, clamped);
+        if next == clamped {
+            return clamped;
+        }
+        clamped = next;
+        if clamped == 0 {
+            return 0;
+        }
+    }
+    0
+}
+
+fn ordered_secret_scopes(
+    gateway: Option<&SecretScope>,
+    profile: Option<&SecretScope>,
+) -> Vec<SecretScope> {
+    let mut scopes = Vec::with_capacity(2);
+    if let Some(scope) = gateway {
+        scopes.push(scope.clone());
+    }
+    if let Some(scope) = profile {
+        scopes.push(scope.clone());
+    }
+    scopes
+}
+
+fn redact_text_with_ordered_scopes(text: &str, scopes: &[SecretScope]) -> String {
+    if scopes.is_empty() {
+        return Redactor::redact_text(text, None);
+    }
+    scopes.iter().fold(text.to_owned(), |text, scope| {
+        Redactor::redact_text(&text, Some(scope))
+    })
+}
+
+fn redact_json_with_ordered_scopes(value: Value, scopes: &[SecretScope]) -> Value {
+    if scopes.is_empty() {
+        return redact_json_value_with_secrets(value, None);
+    }
+    scopes.iter().fold(value, |value, scope| {
+        redact_json_value_with_secrets(value, Some(scope))
+    })
+}
+
 struct StreamingDeltaRedactor {
     pending: String,
     carry_bytes: usize,
+    scopes: Vec<SecretScope>,
+    failed_closed: bool,
 }
 
 impl StreamingDeltaRedactor {
-    fn new(secrets: Option<&SecretScope>) -> Self {
-        let longest_secret = secrets.map_or(0, SecretScope::max_secret_len);
+    fn new(gateway: Option<&SecretScope>, profile: Option<&SecretScope>) -> Self {
+        let scopes = ordered_secret_scopes(gateway, profile);
+        let longest_secret = scopes
+            .iter()
+            .map(SecretScope::max_secret_len)
+            .max()
+            .unwrap_or(0);
         Self {
             pending: String::new(),
             carry_bytes: longest_secret.clamp(
                 STREAMING_REDACTION_MIN_CARRY_BYTES,
                 STREAMING_REDACTION_MAX_BUFFER_BYTES,
             ),
+            scopes,
+            failed_closed: false,
         }
     }
 
-    fn push(&mut self, delta: &str, secrets: Option<&SecretScope>) -> Option<String> {
+    fn push(&mut self, delta: &str) -> Option<String> {
+        if self.failed_closed {
+            return None;
+        }
         self.pending.push_str(delta);
         if self.pending.len() <= self.carry_bytes {
             return None;
@@ -8815,40 +9539,19 @@ impl StreamingDeltaRedactor {
             .floor_char_boundary(self.pending.len() - self.carry_bytes);
         split = clamp_split_outside_pem_blocks(&self.pending, split);
 
-        while split > 0
-            && !matches!(
-                self.pending.as_bytes()[split - 1],
-                b'\n' | b'\r' | b'\t' | b' '
-            )
-        {
-            split -= 1;
-        }
+        split = skip_streaming_non_whitespace_backward(&self.pending, split);
 
         let mut lookback_steps = 0_usize;
         while split > 0 && lookback_steps < 3 {
-            let mut word_end = split;
-            while word_end > 0
-                && matches!(
-                    self.pending.as_bytes()[word_end - 1],
-                    b'\n' | b'\r' | b'\t' | b' '
-                )
-            {
-                word_end -= 1;
-            }
-            let mut word_start = word_end;
-            while word_start > 0
-                && !matches!(
-                    self.pending.as_bytes()[word_start - 1],
-                    b'\n' | b'\r' | b'\t' | b' '
-                )
-            {
-                word_start -= 1;
-            }
+            let word_end = skip_streaming_whitespace_backward(&self.pending, split);
+            let word_start = skip_streaming_non_whitespace_backward(&self.pending, word_end);
             if word_start == word_end {
                 break;
             }
 
-            let preceding_word = &self.pending[word_start..word_end];
+            let Some(preceding_word) = self.pending.get(word_start..word_end) else {
+                break;
+            };
             let separator = preceding_word == "=" || preceding_word == ":";
             let assignment_word = preceding_word.eq_ignore_ascii_case("bearer")
                 || preceding_word.eq_ignore_ascii_case("authorization:")
@@ -8861,24 +9564,8 @@ impl StreamingDeltaRedactor {
             let mut next_split = word_start;
             if separator {
                 // Keep a spaced assignment key with its separator and value.
-                let mut key_end = word_start;
-                while key_end > 0
-                    && matches!(
-                        self.pending.as_bytes()[key_end - 1],
-                        b'\n' | b'\r' | b'\t' | b' '
-                    )
-                {
-                    key_end -= 1;
-                }
-                let mut key_start = key_end;
-                while key_start > 0
-                    && !matches!(
-                        self.pending.as_bytes()[key_start - 1],
-                        b'\n' | b'\r' | b'\t' | b' '
-                    )
-                {
-                    key_start -= 1;
-                }
+                let key_end = skip_streaming_whitespace_backward(&self.pending, word_start);
+                let key_start = skip_streaming_non_whitespace_backward(&self.pending, key_end);
                 if key_start < key_end {
                     next_split = key_start;
                 }
@@ -8892,15 +9579,43 @@ impl StreamingDeltaRedactor {
         }
 
         split = clamp_split_outside_pem_blocks(&self.pending, split);
-        if let Some(scope) = secrets {
+        for scope in &self.scopes {
             split = scope.clamp_split_for_secrets(&self.pending, split);
             split = clamp_split_outside_pem_blocks(&self.pending, split);
         }
+        let mut forced_split = split;
+        split = clamp_split_for_builtin_prefixes(&self.pending, split);
+        split = clamp_split_outside_pem_blocks(&self.pending, split);
 
         if split == 0 && self.pending.len() > STREAMING_REDACTION_MAX_BUFFER_BYTES {
+            // Redact the full pending buffer before forced overflow slicing so
+            // secrets or PEM blocks crossing the forced split boundary are
+            // already replaced, then clamp the forced split against every scope.
+            self.pending = redact_text_with_ordered_scopes(&self.pending, &self.scopes);
+            if self.pending.len() <= self.carry_bytes {
+                return None;
+            }
             split = self
                 .pending
                 .floor_char_boundary(self.pending.len().saturating_sub(self.carry_bytes));
+            split = clamp_split_outside_pem_blocks(&self.pending, split);
+            for scope in &self.scopes {
+                split = scope.clamp_split_for_secrets(&self.pending, split);
+                split = clamp_split_outside_pem_blocks(&self.pending, split);
+            }
+            forced_split = split;
+            split = clamp_split_for_builtin_prefixes(&self.pending, split);
+            split = clamp_split_outside_pem_blocks(&self.pending, split);
+        }
+        if self.pending.len() > STREAMING_REDACTION_MAX_BUFFER_BYTES
+            && (split == 0
+                || forced_split.saturating_sub(split)
+                    > STREAMING_OVERFLOW_PARTIAL_CREDENTIAL_HOLD_BYTES
+                || self.pending.len().saturating_sub(split) > STREAMING_REDACTION_MAX_BUFFER_BYTES)
+        {
+            self.failed_closed = true;
+            self.pending.clear();
+            return Some("[REDACTED]".to_owned());
         }
         if split == 0 {
             return None;
@@ -8908,17 +9623,29 @@ impl StreamingDeltaRedactor {
 
         let tail = self.pending.split_off(split);
         let head = std::mem::replace(&mut self.pending, tail);
-        let redacted = Redactor::redact_text(&head, secrets);
+        let redacted = redact_text_with_ordered_scopes(&head, &self.scopes);
         (!redacted.is_empty()).then_some(redacted)
     }
 
-    fn finish(&mut self, secrets: Option<&SecretScope>) -> Option<String> {
+    fn finish(&mut self) -> Option<String> {
+        if self.failed_closed {
+            self.pending.clear();
+            return None;
+        }
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
             None
         } else {
-            Some(Redactor::redact_text(&pending, secrets))
+            Some(redact_text_with_ordered_scopes(&pending, &self.scopes))
         }
+    }
+
+    fn redact_text(&self, text: &str) -> String {
+        redact_text_with_ordered_scopes(text, &self.scopes)
+    }
+
+    fn redact_json(&self, value: Value) -> Value {
+        redact_json_with_ordered_scopes(value, &self.scopes)
     }
 }
 
@@ -8931,14 +9658,14 @@ mod streaming_delta_redactor_tests {
         chunks: impl IntoIterator<Item = &'a str>,
         secrets: Option<&SecretScope>,
     ) -> (Vec<String>, String) {
-        let mut redactor = StreamingDeltaRedactor::new(secrets);
+        let mut redactor = StreamingDeltaRedactor::new(secrets, None);
         let mut frames = Vec::new();
         for chunk in chunks {
-            if let Some(frame) = redactor.push(chunk, secrets) {
+            if let Some(frame) = redactor.push(chunk) {
                 frames.push(frame);
             }
         }
-        frames.extend(redactor.finish(secrets));
+        frames.extend(redactor.finish());
         let streamed = frames.concat();
         (frames, streamed)
     }
@@ -9007,10 +9734,10 @@ mod streaming_delta_redactor_tests {
             ];
             let full = chunks.concat();
 
-            let mut redactor = StreamingDeltaRedactor::new(None);
+            let mut redactor = StreamingDeltaRedactor::new(None, None);
             let mut frames = Vec::new();
             for chunk in &chunks {
-                frames.extend(redactor.push(chunk, None));
+                frames.extend(redactor.push(chunk));
             }
             let streamed = frames.concat();
 
@@ -9021,7 +9748,7 @@ mod streaming_delta_redactor_tests {
                 assert_fragments_absent(&frames, &streamed, &[&token[start..start + 8]]);
             }
 
-            frames.extend(redactor.finish(None));
+            frames.extend(redactor.finish());
             let joined = frames.concat();
 
             assert!(joined.contains("[REDACTED]"));
@@ -9096,7 +9823,7 @@ mod streaming_delta_redactor_tests {
         let mut scope = SecretScope::in_memory();
         scope.set("STREAMING_TEST_SECRET", secret.clone()).unwrap();
         assert_eq!(
-            StreamingDeltaRedactor::new(Some(&scope)).carry_bytes,
+            StreamingDeltaRedactor::new(Some(&scope), None).carry_bytes,
             scope.max_secret_len()
         );
         assert_eq!(scope.max_secret_len(), secret.len().div_ceil(3) * 4);
@@ -9134,13 +9861,13 @@ mod streaming_delta_redactor_tests {
     #[test]
     fn unbroken_input_flushes_at_the_buffer_limit() {
         let input = "x".repeat(STREAMING_REDACTION_MAX_BUFFER_BYTES + 8192);
-        let mut redactor = StreamingDeltaRedactor::new(None);
+        let mut redactor = StreamingDeltaRedactor::new(None, None);
         let mut frames = Vec::new();
         let mut maximum_pending = 0;
 
         for bytes in input.as_bytes().chunks(4096) {
             let chunk = std::str::from_utf8(bytes).unwrap();
-            if let Some(frame) = redactor.push(chunk, None) {
+            if let Some(frame) = redactor.push(chunk) {
                 frames.push(frame);
             }
             maximum_pending = maximum_pending.max(redactor.pending.len());
@@ -9149,9 +9876,148 @@ mod streaming_delta_redactor_tests {
 
         assert_ne!(frames.len(), 0);
         assert!(maximum_pending <= STREAMING_REDACTION_MAX_BUFFER_BYTES);
-        frames.extend(redactor.finish(None));
+        frames.extend(redactor.finish());
         assert!(frames.len() >= 2);
         assert_eq!(frames.concat(), input);
+    }
+
+    #[test]
+    fn overflow_flush_redacts_secrets_crossing_forced_split_boundary() {
+        let mut scope = SecretScope::in_memory();
+        let secret = "overflow-boundary-value-00001";
+        scope.set("OVERFLOW_TEST_SECRET", secret).unwrap();
+        let input = format!("{}{}{}", "x".repeat(65_400), secret, "x".repeat(120));
+        assert!(input.len() > STREAMING_REDACTION_MAX_BUFFER_BYTES);
+
+        let mut redactor = StreamingDeltaRedactor::new(Some(&scope), None);
+        let mut out = String::new();
+        if let Some(frame) = redactor.push(&input) {
+            out.push_str(&frame);
+        }
+        if let Some(tail) = redactor.finish() {
+            out.push_str(&tail);
+        }
+        assert!(!out.contains(secret), "secret leaked across overflow split");
+        assert!(out.contains("[REDACTED]"));
+
+        // Built-in pattern secret crossing the forced split under empty scopes.
+        let pattern_secret = "ghp_000000000000000000000000000000000001";
+        let pattern_input = format!(
+            "{}{}{}",
+            "x".repeat(65_400),
+            pattern_secret,
+            "x".repeat(120)
+        );
+        let mut bare = StreamingDeltaRedactor::new(None, None);
+        let mut bare_out = String::new();
+        if let Some(frame) = bare.push(&pattern_input) {
+            bare_out.push_str(&frame);
+        }
+        if let Some(tail) = bare.finish() {
+            bare_out.push_str(&tail);
+        }
+        assert!(!bare_out.contains(pattern_secret));
+        assert!(bare_out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn incomplete_jwt_across_overflow_split_is_never_emitted_raw() {
+        let header = format!("eyJ{}", "A".repeat(180));
+        let payload = format!("eyJ{}", "B".repeat(180));
+        let signature = format!(".{}", "C".repeat(180));
+        let full_jwt = format!("{header}.{payload}{signature}");
+        let first = format!("{}!{header}.{payload}", "x".repeat(65_400));
+        assert!(first.len() > STREAMING_REDACTION_MAX_BUFFER_BYTES);
+
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set(
+                "UNRELATED_STREAM_SECRET",
+                "registered-scope-value-0123456789",
+            )
+            .unwrap();
+
+        for secret in [None, Some(&scope)] {
+            let (frames, streamed) = run_stream([first.as_str(), signature.as_str()], secret);
+            let full = format!("{first}{signature}");
+            let expected = Redactor::redact_text(&full, secret);
+
+            assert!(streamed.contains("[REDACTED]"));
+            assert_eq!(streamed, expected);
+            assert_fragments_absent(
+                &frames,
+                &streamed,
+                &[header.as_str(), payload.as_str(), full_jwt.as_str()],
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_incomplete_builtin_credential_fails_closed() {
+        let oversized = "A".repeat(STREAMING_REDACTION_MAX_BUFFER_BYTES + 1024);
+        let secrets = [
+            format!("eyJ{oversized}"),
+            format!("sk-{oversized}"),
+            format!(
+                "{}\n{oversized}",
+                concat!("-----BEGIN ", "PRIVATE KEY-----")
+            ),
+        ];
+        for secret in secrets {
+            let (frames, streamed) = run_stream([secret.as_str()], None);
+            assert!(streamed.contains("[REDACTED]"));
+            assert!(!streamed.contains(&secret));
+            assert!(!streamed.contains("eyJ"));
+            assert!(!streamed.contains("sk-"));
+            assert!(!streamed.contains("BEGIN PRIVATE KEY"));
+            assert!(!streamed.contains(&oversized[..64]));
+            assert_fragments_absent(&frames, &streamed, &[&secret[..64]]);
+        }
+
+        let prefixed = format!("safe prefix eyJ{oversized}");
+        let (frames, streamed) = run_stream([prefixed.as_str()], None);
+        assert!(streamed.contains("[REDACTED]"));
+        assert!(!streamed.contains(&oversized[..64]));
+        assert_fragments_absent(&frames, &streamed, &[&prefixed[12..76]]);
+    }
+
+    #[test]
+    fn overflow_fail_closed_latches_and_discards_later_deltas() {
+        let oversized = "A".repeat(65 * 1024);
+        let cases = [
+            (
+                format!(
+                    "{}\n{oversized}",
+                    concat!("-----BEGIN ", "PRIVATE KEY-----")
+                ),
+                "\nMORE-KEY-BODY\n-----END PRIVATE KEY-----",
+                ["MORE-KEY-BODY", "-----END PRIVATE KEY-----"],
+            ),
+            (
+                format!("eyJ{oversized}"),
+                ".raw-signature-continuation",
+                ["raw-signature", ".raw-signature-continuation"],
+            ),
+        ];
+        for (first, continuation, fragments) in cases {
+            let mut redactor = StreamingDeltaRedactor::new(None, None);
+            let first_frame = redactor.push(&first);
+            assert_eq!(first_frame.as_deref(), Some("[REDACTED]"));
+            assert!(redactor.failed_closed);
+            assert_eq!(redactor.pending, "");
+
+            assert!(redactor.push(continuation).is_none());
+            assert_eq!(redactor.pending, "");
+            assert!(redactor.finish().is_none());
+            assert_eq!(redactor.pending, "");
+
+            let streamed = first_frame.unwrap_or_default();
+            assert_eq!(streamed, "[REDACTED]");
+            for fragment in fragments {
+                assert!(!streamed.contains(fragment));
+            }
+            assert!(!streamed.contains(&oversized[..64]));
+        }
     }
 
     #[test]
@@ -9221,6 +10087,47 @@ mod streaming_delta_redactor_tests {
     }
 
     #[test]
+    fn unicode_whitespace_separators_never_leak_split_credentials() {
+        let assignment_value = "unicode-value-1234567890-abcdefghijklmnop";
+        let bearer_token = "unicode-bearer-1234567890-abcdefghijklmnop";
+        let credentials = [
+            (
+                format!("token\u{00A0}=\u{00A0}{assignment_value}"),
+                assignment_value,
+            ),
+            (
+                format!("token\u{00A0} =\u{00A0}{assignment_value}"),
+                assignment_value,
+            ),
+            (format!("Bearer\u{00A0}{bearer_token}"), bearer_token),
+            (format!("Bearer\u{00A0} {bearer_token}"), bearer_token),
+        ];
+        let filler = format!("{}.", "x".repeat(STREAMING_REDACTION_MIN_CARRY_BYTES - 1));
+        assert_eq!(filler.len(), STREAMING_REDACTION_MIN_CARRY_BYTES);
+
+        for (key_and_value, value) in credentials {
+            let value_offset = key_and_value.find(value).unwrap();
+            let offset_within_value = value.len() / 2;
+            let suffix_len =
+                STREAMING_REDACTION_MIN_CARRY_BYTES + offset_within_value - value.len();
+            assert!(suffix_len > 0, "test credential must fit the carry window");
+            let chunk = format!("{key_and_value}{}", "z".repeat(suffix_len));
+            let full = format!("{filler}{chunk}");
+            let split = full.len() - STREAMING_REDACTION_MIN_CARRY_BYTES;
+            let value_start = filler.len() + value_offset;
+            assert!(split > value_start);
+            assert!(split < value_start + value.len());
+
+            let (frames, streamed) = run_stream([filler.as_str(), chunk.as_str()], None);
+            let expected = Redactor::redact_text(&full, None);
+
+            assert!(streamed.contains("[REDACTED]"));
+            assert_eq!(streamed, expected);
+            assert_fragments_absent(&frames, &streamed, &[value, &value[..16], &value[16..]]);
+        }
+    }
+
+    #[test]
     fn registered_secret_with_internal_whitespace_is_never_split() {
         let secret = format!("{}\n beta gamma\ndelta epsilon zeta", "a".repeat(31));
         assert!(secret.len() > 48);
@@ -9266,6 +10173,69 @@ mod streaming_delta_redactor_tests {
             ],
         );
     }
+
+    #[test]
+    fn ordered_gateway_and_profile_scopes_share_one_streaming_buffer() {
+        let gateway_secret = format!("gateway-{}", "xy".repeat(90));
+        let profile_secret = format!("profile-{}", "ab".repeat(110));
+        let gateway = {
+            let mut scope = SecretScope::in_memory();
+            scope
+                .set("GATEWAY_STREAM_SECRET", gateway_secret.as_str())
+                .unwrap();
+            scope
+        };
+        let profile = {
+            let mut scope = SecretScope::in_memory();
+            scope
+                .set("PROFILE_STREAM_SECRET", profile_secret.as_str())
+                .unwrap();
+            scope
+        };
+        let first = "ordinary text ".repeat(16);
+        let middle = " shared text ".repeat(16);
+        let last = " trailing text ".repeat(16);
+        let text = format!("{first}{gateway_secret}{middle}{profile_secret}{last}");
+        let gateway_split = gateway_secret.len() / 2;
+        let profile_split = profile_secret.len() / 2;
+        let chunks = [
+            first,
+            gateway_secret[..gateway_split].to_owned(),
+            format!("{}{}", &gateway_secret[gateway_split..], middle),
+            profile_secret[..profile_split].to_owned(),
+            format!("{}{}", &profile_secret[profile_split..], last),
+        ];
+
+        let mut redactor = StreamingDeltaRedactor::new(Some(&gateway), Some(&profile));
+        let expected_carry = gateway
+            .max_secret_len()
+            .max(profile.max_secret_len())
+            .clamp(
+                STREAMING_REDACTION_MIN_CARRY_BYTES,
+                STREAMING_REDACTION_MAX_BUFFER_BYTES,
+            );
+        assert_eq!(redactor.carry_bytes, expected_carry);
+
+        let mut frames = Vec::new();
+        for chunk in &chunks {
+            if let Some(frame) = redactor.push(chunk) {
+                frames.push(frame);
+            }
+        }
+        frames.extend(redactor.finish());
+        let streamed = frames.concat();
+        let expected = redact_text_with_ordered_scopes(&text, &[gateway, profile]);
+
+        assert_eq!(streamed, expected);
+        assert_eq!(streamed.matches("[REDACTED]").count(), 2);
+        assert!(!streamed.contains(&gateway_secret));
+        assert!(!streamed.contains(&profile_secret));
+    }
+}
+
+struct WsRedactionScopes {
+    gateway: Option<SecretScope>,
+    profile: Option<Arc<SecretScope>>,
 }
 
 fn spawn_upstream_ws_event_forwarder(
@@ -9276,11 +10246,14 @@ fn spawn_upstream_ws_event_forwarder(
     mut shutdown: Option<watch::Receiver<bool>>,
     send_timeout: Duration,
     cancel_target: Option<TurnCancelTarget>,
-    secrets: Option<SecretScope>,
+    redaction_scopes: WsRedactionScopes,
 ) -> tokio::task::JoinHandle<()> {
     let outgoing = outgoing.clone();
     tokio::spawn(async move {
-        let mut redactor = StreamingDeltaRedactor::new(secrets.as_ref());
+        let mut redactor = StreamingDeltaRedactor::new(
+            redaction_scopes.gateway.as_ref(),
+            redaction_scopes.profile.as_deref(),
+        );
         while let Some(event) = tokio::select! {
             () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => None,
             event = events.recv() => event,
@@ -9292,13 +10265,13 @@ fn spawn_upstream_ws_event_forwarder(
             }
             let payload = match event {
                 AgentEvent::TextDelta { delta } => {
-                    let Some(text) = redactor.push(&delta, secrets.as_ref()) else {
+                    let Some(text) = redactor.push(&delta) else {
                         continue;
                     };
                     json!({ "text": text })
                 }
                 AgentEvent::Status { message, .. } => {
-                    let text = Redactor::redact_text(&message, secrets.as_ref());
+                    let text = redactor.redact_text(&message);
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -9321,7 +10294,7 @@ fn spawn_upstream_ws_event_forwarder(
                 return;
             }
         }
-        if let Some(text) = redactor.finish(secrets.as_ref()) {
+        if let Some(text) = redactor.finish() {
             let _ = send_upstream_ws_event(
                 &outgoing,
                 &session_id,
@@ -9337,50 +10310,149 @@ fn spawn_upstream_ws_event_forwarder(
 
 #[cfg(test)]
 pub(crate) fn spawn_ws_event_forwarder(
-    events: mpsc::Receiver<AgentEvent>,
+    mut events: mpsc::Receiver<AgentEvent>,
     outgoing: &SharedSender,
     session_id: SessionId,
     approval_broker: Option<Arc<GatewayApprovalBroker>>,
 ) {
-    drop(spawn_ws_event_forwarder_inner(
-        events,
-        outgoing,
-        session_id,
-        approval_broker,
-        None,
-        STREAM_SEND_TIMEOUT,
-        None,
-    ));
+    // Production forwarding uses bounded streaming redactors. This test helper
+    // keeps the original eager first-frame behavior for latency assertions.
+    let outgoing = outgoing.clone();
+    tokio::spawn(async move {
+        let mut reply_stream = crate::stream::ReplySegmentTracker::default();
+        while let Some(event) = events.recv().await {
+            if let AgentEvent::ApprovalRequested { ref call_id, .. } = event
+                && let Some(broker) = approval_broker.as_ref()
+            {
+                broker.associate_call_id(session_id.as_str(), call_id.clone());
+            }
+            let payload = match event {
+                AgentEvent::TextDelta { delta } => {
+                    let delta = Redactor::redact_text(&delta, None);
+                    let streamed = reply_stream.record_delta(&delta);
+                    json!({
+                        "type": "text_delta",
+                        "delta": delta,
+                        "segment": streamed.segment,
+                        "offset": streamed.offset
+                    })
+                }
+                AgentEvent::ReplySegmentSealed { next_segment, .. } => reply_stream
+                    .seal_before_follow_up(next_segment)
+                    .map_or_else(
+                        || json!({ "type": "reply_segment_sealed", "next_segment": next_segment }),
+                        |sealed| {
+                            json!({
+                                "type": "reply_segment_sealed",
+                                "sealed_segment": sealed.sealed_segment,
+                                "next_segment": sealed.next_segment
+                            })
+                        },
+                    ),
+                other => redact_json_value_with_secrets(json!(other), None),
+            };
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": { "session_id": session_id, "event": payload }
+            });
+            if outgoing.send(ws_text(&notification)).await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
+struct NativeAgentEventRedactor {
+    text: StreamingDeltaRedactor,
+    reasoning: StreamingDeltaRedactor,
+}
+
+impl NativeAgentEventRedactor {
+    fn new(gateway: Option<&SecretScope>, profile: Option<&SecretScope>) -> Self {
+        Self {
+            text: StreamingDeltaRedactor::new(gateway, profile),
+            reasoning: StreamingDeltaRedactor::new(gateway, profile),
+        }
+    }
+
+    fn text_delta_payload(
+        reply_stream: &mut crate::stream::ReplySegmentTracker,
+        delta: &str,
+    ) -> Value {
+        let streamed = reply_stream.record_delta(delta);
+        json!({
+            "type": "text_delta",
+            "delta": delta,
+            "segment": streamed.segment,
+            "offset": streamed.offset
+        })
+    }
+
+    fn reasoning_delta_payload(delta: &str) -> Value {
+        json!({ "type": "reasoning_delta", "delta": delta })
+    }
+
+    fn payloads(
+        &mut self,
+        event: &AgentEvent,
+        reply_stream: &mut crate::stream::ReplySegmentTracker,
+    ) -> Vec<Value> {
+        match event {
+            AgentEvent::TextDelta { delta } => self
+                .text
+                .push(delta)
+                .map_or_default(|text| vec![Self::text_delta_payload(reply_stream, &text)]),
+            AgentEvent::ReasoningDelta { delta } => self
+                .reasoning
+                .push(delta)
+                .map_or_default(|text| vec![Self::reasoning_delta_payload(&text)]),
+            AgentEvent::ReplySegmentSealed { next_segment, .. } => {
+                let mut payloads = Vec::with_capacity(3);
+                if let Some(text) = self.text.finish() {
+                    payloads.push(Self::text_delta_payload(reply_stream, &text));
+                }
+                if let Some(text) = self.reasoning.finish() {
+                    payloads.push(Self::reasoning_delta_payload(&text));
+                }
+                payloads.push(
+                    reply_stream
+                        .seal_before_follow_up(*next_segment)
+                        .map_or_else(
+                            || self.text.redact_json(json!(event)),
+                            |sealed| {
+                                json!({
+                                    "type": "reply_segment_sealed",
+                                    "sealed_segment": sealed.sealed_segment,
+                                    "next_segment": sealed.next_segment
+                                })
+                            },
+                        ),
+                );
+                payloads
+            }
+            _ => vec![self.text.redact_json(json!(event))],
+        }
+    }
+
+    fn finish(&mut self, reply_stream: &mut crate::stream::ReplySegmentTracker) -> Vec<Value> {
+        let mut payloads = Vec::with_capacity(2);
+        if let Some(text) = self.reasoning.finish() {
+            payloads.push(Self::reasoning_delta_payload(&text));
+        }
+        if let Some(text) = self.text.finish() {
+            payloads.push(Self::text_delta_payload(reply_stream, &text));
+        }
+        payloads
+    }
 }
 
 fn ws_agent_event_payload(
     event: &AgentEvent,
     reply_stream: &mut crate::stream::ReplySegmentTracker,
-) -> Value {
-    match event {
-        AgentEvent::TextDelta { delta } => {
-            let streamed = reply_stream.record_delta(delta);
-            json!({
-                "type": "text_delta",
-                "delta": delta,
-                "segment": streamed.segment,
-                "offset": streamed.offset
-            })
-        }
-        AgentEvent::ReplySegmentSealed { next_segment, .. } => reply_stream
-            .seal_before_follow_up(*next_segment)
-            .map_or_else(
-                || json!(event),
-                |sealed| {
-                    json!({
-                        "type": "reply_segment_sealed",
-                        "sealed_segment": sealed.sealed_segment,
-                        "next_segment": sealed.next_segment
-                    })
-                },
-            ),
-        _ => json!(event),
-    }
+    redactor: &mut NativeAgentEventRedactor,
+) -> Vec<Value> {
+    redactor.payloads(event, reply_stream)
 }
 
 fn spawn_ws_event_forwarder_inner(
@@ -9391,10 +10463,15 @@ fn spawn_ws_event_forwarder_inner(
     mut shutdown: Option<watch::Receiver<bool>>,
     send_timeout: Duration,
     cancel_target: Option<TurnCancelTarget>,
+    redaction_scopes: WsRedactionScopes,
 ) -> tokio::task::JoinHandle<()> {
     let outgoing = outgoing.clone();
     tokio::spawn(async move {
         let mut reply_stream = crate::stream::ReplySegmentTracker::default();
+        let mut redactor = NativeAgentEventRedactor::new(
+            redaction_scopes.gateway.as_ref(),
+            redaction_scopes.profile.as_deref(),
+        );
         while let Some(event) = tokio::select! {
             () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => None,
             event = events.recv() => event,
@@ -9404,24 +10481,30 @@ fn spawn_ws_event_forwarder_inner(
             {
                 broker.associate_call_id(session_id.as_str(), call_id.clone());
             }
-            let event_payload = ws_agent_event_payload(&event, &mut reply_stream);
-            let notification = json!({
-                "jsonrpc": "2.0",
-                "method": "event",
-                "params": { "session_id": session_id, "event": event_payload }
-            });
-            if !send_bounded(
+            let payloads = ws_agent_event_payload(&event, &mut reply_stream, &mut redactor);
+            if !send_native_ws_agent_payloads(
                 &outgoing,
-                ws_text(&notification),
+                &session_id,
+                None,
+                payloads,
                 &mut shutdown,
                 send_timeout,
             )
             .await
             {
                 cancel_turn_target(cancel_target.as_ref());
-                break;
+                return;
             }
         }
+        let _ = send_native_ws_agent_payloads(
+            &outgoing,
+            &session_id,
+            None,
+            redactor.finish(&mut reply_stream),
+            &mut shutdown,
+            send_timeout,
+        )
+        .await;
     })
 }
 
@@ -11376,8 +12459,13 @@ async fn dispatch_webhook_message(
     drop(lease_heartbeat);
     match result {
         Ok(output) => {
-            let response = json!({ "response": output.content, "usage": output.usage });
             let profile_secrets = state.agent.profile_secrets();
+            let response = redact_with_secret_scopes(
+                json!({ "response": output.content, "usage": output.usage }),
+                state.secrets(),
+                profile_secrets.as_deref(),
+                redact_json_value_with_secrets,
+            );
             let reply_json = serialize_durable_webhook_reply(
                 &response,
                 state.secrets(),
@@ -13985,10 +15073,14 @@ mod turn_control_tests {
             None,
             Duration::from_millis(40),
             Some((Arc::clone(&controls), session, active.generation)),
+            WsRedactionScopes {
+                gateway: None,
+                profile: None,
+            },
         );
         events_tx
             .send(AgentEvent::TextDelta {
-                delta: "blocked".to_owned(),
+                delta: "blocked ".repeat(32),
             })
             .await
             .unwrap();
@@ -14015,6 +15107,10 @@ mod turn_control_tests {
             Some(shutdown_rx),
             Duration::from_secs(30),
             None,
+            WsRedactionScopes {
+                gateway: None,
+                profile: None,
+            },
         );
         events_tx
             .send(AgentEvent::TextDelta {
@@ -14046,10 +15142,11 @@ mod turn_control_tests {
             Duration::from_millis(40),
             Some((Arc::clone(&controls), sse_session, sse_active.generation)),
             Arc::new(SecretScope::in_memory()),
+            None,
         ));
         events_tx
             .send(AgentEvent::TextDelta {
-                delta: "blocked".to_owned(),
+                delta: "blocked ".repeat(32),
             })
             .await
             .unwrap();
@@ -15393,6 +16490,49 @@ mod security_hardening_tests {
         }
     }
 
+    struct ScriptedSecretAgent {
+        events: Vec<AgentEvent>,
+        answer: String,
+        profile_secrets: Arc<SecretScope>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for ScriptedSecretAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            if let Some(events) = events {
+                for event in &self.events {
+                    events.send(event.clone()).await.map_err(|_| {
+                        HermesError::Cancelled("scripted stream receiver closed".to_owned())
+                    })?;
+                }
+            }
+            Ok(TurnOutput {
+                content: self.answer.clone(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn streams_events(&self) -> bool {
+            !self.events.is_empty()
+        }
+
+        fn profile_secrets(&self) -> Option<Arc<SecretScope>> {
+            Some(Arc::clone(&self.profile_secrets))
+        }
+    }
+
+    fn test_secret_scope(key: &str, value: &str) -> SecretScope {
+        let mut scope = SecretScope::in_memory();
+        scope.set(key, value).unwrap();
+        scope
+    }
+
     struct GateAgent {
         started: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
@@ -15459,6 +16599,323 @@ mod security_hardening_tests {
             let _ = axum::serve(listener, router).await;
         });
         (addr, calls, server)
+    }
+
+    #[tokio::test]
+    async fn openai_non_streaming_response_redacts_gateway_and_profile_secrets() {
+        let gateway_secret = ["gateway-http-", "value-", "123456"].concat();
+        let profile_secret = ["profile-http-", "value-", "654321"].concat();
+        let profile_scope = test_secret_scope("PROFILE_HTTP_SECRET", &profile_secret);
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(ScriptedSecretAgent {
+                events: Vec::new(),
+                answer: format!("answer {gateway_secret} {profile_secret} complete"),
+                profile_secrets: Arc::new(profile_scope),
+            }),
+            test_pairing(),
+            TestRouterOptions {
+                webhook_secret: Some(Zeroizing::new(gateway_secret.clone())),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let (addr, server) = spawn_runtime_router(runtime).await;
+        let request = json!({
+            "model": "hermes",
+            "messages": [{ "role": "user", "content": "hello" }]
+        })
+        .to_string();
+        let (status, body) = raw_http_post(addr, "/v1/chat/completions", &request, &[]).await;
+        assert_eq!(status, 200, "{body}");
+        let response: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["object"], "chat.completion");
+        assert_eq!(
+            response["choices"][0]["message"]["content"],
+            "answer [REDACTED] [REDACTED] complete"
+        );
+        assert!(!body.contains(&gateway_secret), "{body}");
+        assert!(!body.contains(&profile_secret), "{body}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn openai_sse_redacts_gateway_and_profile_secrets_split_across_deltas() {
+        let gateway_secret = ["gateway-sse-", "value-", "123456"].concat();
+        let profile_secret = ["profile-sse-", "value-", "654321"].concat();
+        let gateway_scope = test_secret_scope("GATEWAY_SSE_SECRET", &gateway_secret);
+        let profile_scope = test_secret_scope("PROFILE_SSE_SECRET", &profile_secret);
+        let expected_scopes = vec![gateway_scope, profile_scope.clone()];
+        let prefix = "streaming prefix ".repeat(16);
+        let tail = " streaming suffix ".repeat(16);
+        let gateway_split = gateway_secret.len() / 2;
+        let profile_split = profile_secret.len() / 2;
+        let answer = format!("{prefix}{gateway_secret} {profile_secret}{tail}");
+        let events = vec![
+            AgentEvent::TextDelta { delta: prefix },
+            AgentEvent::TextDelta {
+                delta: gateway_secret[..gateway_split].to_owned(),
+            },
+            AgentEvent::TextDelta {
+                delta: format!(
+                    "{} {}",
+                    &gateway_secret[gateway_split..],
+                    &profile_secret[..profile_split]
+                ),
+            },
+            AgentEvent::TextDelta {
+                delta: format!("{}{}", &profile_secret[profile_split..], tail),
+            },
+        ];
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(ScriptedSecretAgent {
+                events,
+                answer: answer.clone(),
+                profile_secrets: Arc::new(profile_scope),
+            }),
+            test_pairing(),
+            TestRouterOptions {
+                webhook_secret: Some(Zeroizing::new(gateway_secret.clone())),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let (addr, server) = spawn_runtime_router(runtime).await;
+        let request = json!({
+            "model": "hermes",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hello" }]
+        })
+        .to_string();
+        let (status, body) = raw_http_post(addr, "/v1/chat/completions", &request, &[]).await;
+        assert_eq!(status, 200, "{body}");
+        let mut streamed = String::new();
+        let mut done = false;
+        for line in body.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                done = true;
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(data).unwrap();
+            if let Some(text) = chunk["choices"][0]["delta"]["content"].as_str() {
+                streamed.push_str(text);
+            }
+        }
+        assert!(done, "{body}");
+        let expected = redact_text_with_ordered_scopes(&answer, &expected_scopes);
+        assert_eq!(streamed, expected);
+        assert_eq!(streamed.matches("[REDACTED]").count(), 2);
+        assert!(!body.contains(&gateway_secret), "{body}");
+        assert!(!body.contains(&profile_secret), "{body}");
+        assert!(!streamed.contains(&gateway_secret[..gateway_split]));
+        assert!(!streamed.contains(&profile_secret[..profile_split]));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_webhook_http_response_redacts_gateway_and_profile_secrets() {
+        let gateway_secret = ["gateway-webhook-", "value-", "123456"].concat();
+        let profile_secret = ["profile-webhook-", "value-", "654321"].concat();
+        let profile_scope = test_secret_scope("PROFILE_WEBHOOK_SECRET", &profile_secret);
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(ScriptedSecretAgent {
+                events: Vec::new(),
+                answer: format!("hook {gateway_secret} {profile_secret} done"),
+                profile_secrets: Arc::new(profile_scope),
+            }),
+            test_pairing(),
+            TestRouterOptions {
+                webhook_secret: Some(Zeroizing::new(gateway_secret.clone())),
+                config: GatewayConfig {
+                    allow_from: vec!["webhook:alice".to_owned()],
+                    ..GatewayConfig::default()
+                },
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let store = Arc::clone(&runtime.store);
+        let (addr, server) = spawn_runtime_router(runtime).await;
+        let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+        let body = json!({
+            "sender_id": "alice",
+            "event_id": "live-redaction",
+            "text": "hello"
+        })
+        .to_string();
+        let headers = canonical_headers(
+            &gateway_secret,
+            "webhook",
+            &timestamp,
+            Some("live-redaction"),
+            &body,
+        );
+        let (status, body) = raw_http_post(addr, "/webhooks/webhook", &body, &headers).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains(&gateway_secret), "{body}");
+        assert!(!body.contains(&profile_secret), "{body}");
+        let response: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["outcome"], "accepted");
+        assert_eq!(response["response"], "hook [REDACTED] [REDACTED] done");
+
+        let (_, _, reply_json, _) = store
+            .load_webhook_event_reply("webhook", "live-redaction")
+            .unwrap()
+            .unwrap();
+        let reply_json = reply_json.unwrap();
+        assert!(!reply_json.contains(&gateway_secret), "{reply_json}");
+        assert!(!reply_json.contains(&profile_secret), "{reply_json}");
+        assert!(reply_json.contains("[REDACTED]"), "{reply_json}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_ws_stream_and_completed_replay_redact_gateway_and_profile_secrets() {
+        let gateway_secret = ["gateway-ws-", "value-", "123456"].concat();
+        let profile_secret = ["profile-ws-", "value-", "654321"].concat();
+        let gateway_scope = test_secret_scope("GATEWAY_WS_SECRET", &gateway_secret);
+        let profile_scope = test_secret_scope("PROFILE_WS_SECRET", &profile_secret);
+        let expected_scopes = vec![gateway_scope, profile_scope.clone()];
+        let prefix = "native stream prefix ".repeat(12);
+        let tail = " native stream tail marker";
+        let gateway_split = gateway_secret.len() / 2;
+        let profile_split = profile_secret.len() / 2;
+        let answer = format!("{prefix}{gateway_secret} {profile_secret}{tail}");
+        let reasoning = format!("{profile_secret} reasoning tail {}", "r".repeat(160));
+        let events = vec![
+            AgentEvent::Status {
+                level: "info".to_owned(),
+                message: format!("status {gateway_secret}"),
+            },
+            AgentEvent::TextDelta { delta: prefix },
+            AgentEvent::ReasoningDelta { delta: reasoning },
+            AgentEvent::TextDelta {
+                delta: gateway_secret[..gateway_split].to_owned(),
+            },
+            AgentEvent::TextDelta {
+                delta: format!(
+                    "{} {}",
+                    &gateway_secret[gateway_split..],
+                    &profile_secret[..profile_split]
+                ),
+            },
+            AgentEvent::TextDelta {
+                delta: format!("{}{}", &profile_secret[profile_split..], tail),
+            },
+        ];
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(ScriptedSecretAgent {
+                events,
+                answer: answer.clone(),
+                profile_secrets: Arc::new(profile_scope),
+            }),
+            test_pairing(),
+            TestRouterOptions {
+                webhook_secret: Some(Zeroizing::new(gateway_secret.clone())),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        seed_detached_session(&runtime.store, "native-redaction-session");
+        let (addr, server) = spawn_runtime_router(Arc::clone(&runtime)).await;
+        let (mut socket, head, mut pending) = ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "turn.send",
+            "params": {
+                "session_id": "native-redaction-session",
+                "prompt": "stream secrets"
+            }
+        })
+        .to_string();
+        ws_send_masked_text(&mut socket, &request).await;
+
+        let mut streamed = String::new();
+        let mut reasoning = String::new();
+        let mut saw_status = false;
+        let mut detached_response = None;
+        for _ in 0..200 {
+            let raw = ws_read_text(&mut socket, &mut pending).await.unwrap();
+            assert!(!raw.contains(&gateway_secret), "{raw}");
+            assert!(!raw.contains(&profile_secret), "{raw}");
+            let value: Value = serde_json::from_str(&raw).unwrap();
+            if value["method"] == "event" {
+                let event = &value["params"]["event"];
+                match event["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(delta) = event["delta"].as_str() {
+                            streamed.push_str(delta);
+                        }
+                    }
+                    Some("reasoning_delta") => {
+                        let delta = event["delta"].as_str().unwrap_or_default();
+                        assert!(!delta.contains(&profile_secret), "{delta}");
+                        reasoning.push_str(delta);
+                    }
+                    Some("status") => {
+                        let message = event["message"].as_str().unwrap_or_default();
+                        assert!(!message.contains(&gateway_secret), "{message}");
+                        assert!(message.contains("[REDACTED]"), "{message}");
+                        saw_status = true;
+                    }
+                    _ => {}
+                }
+            } else if value["id"] == json!(1) {
+                if let Some(error) = value.get("error") {
+                    panic!("turn.send failed: {error}");
+                }
+                detached_response = value["result"]["response"].as_str().map(str::to_owned);
+            }
+            if detached_response.is_some()
+                && streamed.contains("native stream tail marker")
+                && reasoning.contains("reasoning tail")
+                && saw_status
+            {
+                break;
+            }
+        }
+        assert!(!reasoning.contains(&profile_secret), "{reasoning}");
+        assert!(reasoning.contains("[REDACTED]"), "{reasoning}");
+        assert!(reasoning.contains("reasoning tail"), "{reasoning}");
+
+        let expected = redact_text_with_ordered_scopes(&answer, &expected_scopes);
+        let detached_response =
+            detached_response.unwrap_or_else(|| panic!("detached completion response missing"));
+        assert_eq!(detached_response, expected);
+        assert_eq!(streamed, expected);
+        assert_eq!(streamed.matches("[REDACTED]").count(), 2);
+        drop(socket);
+
+        let (mut replay, replay_head, mut replay_pending) =
+            ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(replay_head.starts_with("HTTP/1.1 101"), "{replay_head}");
+        let mut completed = None;
+        for id in 2_i64..200 {
+            let response = ws_rpc_call(
+                &mut replay,
+                &mut replay_pending,
+                id,
+                "turn.subscribe",
+                json!({ "session_id": "native-redaction-session" }),
+            )
+            .await;
+            if response["result"]["status"] == "completed" {
+                completed = Some(response);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let completed = completed.unwrap_or_else(|| panic!("completed replay response missing"));
+        assert_eq!(completed["result"]["response"], expected.as_str());
+        let serialized = completed.to_string();
+        assert!(!serialized.contains(&gateway_secret), "{serialized}");
+        assert!(!serialized.contains(&profile_secret), "{serialized}");
+        drop(replay);
+        server.abort();
     }
 
     #[tokio::test]
@@ -15644,7 +17101,8 @@ mod security_hardening_tests {
         .await
         .unwrap();
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(response["response"], format!("ok:{sentinel}"));
+        assert_eq!(response["response"], "ok:[REDACTED]");
+        assert!(!response.to_string().contains(&sentinel));
 
         let (_, _, reply_json, _) = runtime
             .store
@@ -17081,6 +18539,107 @@ mod security_hardening_tests {
 
         drop(connection);
         assert!(runtime.active_ws_session_owners.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_connection_cannot_reclaim_recreated_session() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let session = SessionId("reclaimed-session".to_owned());
+        seed_detached_session(&runtime.store, session.as_str());
+        let mut first = WsConnectionState::new(&runtime);
+        assert!(first.claim(&session).unwrap());
+        assert!(
+            delete_session_with_cleanup(&runtime, &session)
+                .await
+                .unwrap()
+        );
+        assert!(runtime.store.get_session(&session).unwrap().is_none());
+        seed_detached_session(&runtime.store, session.as_str());
+
+        let mut second = WsConnectionState::new(&runtime);
+        assert!(second.claim(&session).unwrap());
+        assert_eq!(
+            runtime
+                .active_ws_session_owners
+                .lock()
+                .unwrap()
+                .get(session.as_str()),
+            Some(&second.conn_id)
+        );
+        let error = first.claim(&session).unwrap_err();
+        assert_eq!(error.0, -32001);
+        assert_eq!(error.1.as_str(), WS_SESSION_OWNERSHIP_ERROR);
+        for (id, method) in [(1, "turn.subscribe"), (2, "session.turn.subscribe")] {
+            let response = ws_direct_write(
+                &runtime,
+                &mut first,
+                id,
+                method,
+                json!({ "session_id": session.as_str() }),
+            )
+            .await;
+            assert_eq!(response["error"]["code"], -32001, "{method}: {response}");
+            assert_eq!(
+                response["error"]["message"], WS_SESSION_OWNERSHIP_ERROR,
+                "{method}: {response}"
+            );
+        }
+        drop(second);
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn live_turn_subscription_capacity_fails_closed_and_drop_frees_capacity() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let session = SessionId("bounded-live-turn".to_owned());
+        let _events =
+            runtime
+                .session_turns
+                .begin(session.as_str(), "bounded-turn", WsTurnMode::Native);
+        let mut held = Vec::new();
+        for _ in 0..MAX_LIVE_TURN_SUBSCRIBERS_PER_SESSION {
+            held.push(
+                runtime
+                    .session_turns
+                    .subscribe(session.as_str())
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(held.len(), MAX_LIVE_TURN_SUBSCRIBERS_PER_SESSION);
+
+        let mut connection = WsConnectionState::new(&runtime);
+        let rejected = ws_direct_write(
+            &runtime,
+            &mut connection,
+            1,
+            "turn.subscribe",
+            json!({ "session_id": session.as_str() }),
+        )
+        .await;
+        assert_eq!(rejected["error"]["code"], -32029, "{rejected}");
+
+        held.pop();
+        let accepted = ws_direct_write(
+            &runtime,
+            &mut connection,
+            2,
+            "turn.subscribe",
+            json!({ "session_id": session.as_str() }),
+        )
+        .await;
+        assert_eq!(accepted["result"]["status"], "running", "{accepted}");
+        assert_eq!(accepted["result"]["subscribed"], true, "{accepted}");
     }
 
     #[test]
@@ -18769,6 +20328,51 @@ mod security_hardening_tests {
         assert_eq!(parked.await.unwrap().unwrap(), ApprovalChoice::ApproveOnce);
     }
 
+    struct ControlledDeleteAgent {
+        started: Option<Arc<tokio::sync::Notify>>,
+        release: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for ControlledDeleteAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: "delete test".to_owned(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn delete_session(
+            &self,
+            _store: &StateStore,
+            _session_id: &SessionId,
+        ) -> HermesResult<bool> {
+            if let Some(started) = self.started.as_ref() {
+                started.notify_one();
+            }
+            if let Some(release) = self.release.as_ref() {
+                let receiver = release
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = receiver.recv();
+            }
+            if self.fail {
+                Err(HermesError::Storage(
+                    "synthetic backend delete failure".to_owned(),
+                ))
+            } else {
+                Ok(true)
+            }
+        }
+    }
+
     struct DeleteRecordingAgent {
         store: Arc<StateStore>,
         deleted: Arc<AtomicBool>,
@@ -18847,6 +20451,85 @@ mod security_hardening_tests {
                 .is_none()
         );
         assert!(store.get_session(&session).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_or_inflight_backend_deletion_keeps_global_session_owner() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(ControlledDeleteAgent {
+                started: Some(Arc::clone(&started)),
+                release: Some(Arc::new(Mutex::new(release_rx))),
+                fail: false,
+            }),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let session = SessionId("delete-owner-pin".to_owned());
+        let mut connection = WsConnectionState::new(&runtime);
+        assert!(connection.claim(&session).unwrap());
+        let conn_id = connection.conn_id;
+        let deletion = {
+            let runtime = Arc::clone(&runtime);
+            let session = session.clone();
+            tokio::spawn(async move { delete_session_with_cleanup(&runtime, &session).await })
+        };
+        started.notified().await;
+        assert_eq!(
+            runtime
+                .active_ws_session_owners
+                .lock()
+                .unwrap()
+                .get(session.as_str()),
+            Some(&conn_id)
+        );
+        release_tx.send(()).unwrap();
+        assert!(deletion.await.unwrap().unwrap());
+        assert!(
+            !runtime
+                .active_ws_session_owners
+                .lock()
+                .unwrap()
+                .contains_key(session.as_str())
+        );
+        drop(connection);
+
+        let failing_runtime = build_runtime_for_test_with_options(
+            Arc::new(ControlledDeleteAgent {
+                started: None,
+                release: None,
+                fail: true,
+            }),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let failing_session = SessionId("delete-owner-error".to_owned());
+        let mut failing_connection = WsConnectionState::new(&failing_runtime);
+        assert!(failing_connection.claim(&failing_session).unwrap());
+        let failing_owner = failing_connection.conn_id;
+        let error = delete_session_with_cleanup(&failing_runtime, &failing_session)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Storage(_)));
+        assert_eq!(
+            failing_runtime
+                .active_ws_session_owners
+                .lock()
+                .unwrap()
+                .get(failing_session.as_str()),
+            Some(&failing_owner)
+        );
+        drop(failing_connection);
+        assert!(
+            failing_runtime
+                .active_ws_session_owners
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A local conversation of a hosted room (bot_room) or a cron job, rotated
