@@ -22,6 +22,7 @@ pub mod diagnostics;
 pub mod failure;
 pub mod fast_mode;
 pub mod llm_http_response;
+pub mod model_cache_fingerprint;
 pub mod openai;
 pub mod pool;
 pub mod prompt_caching;
@@ -54,6 +55,12 @@ pub use llm_http_response::{
     LLM_HTTP_RESPONSE_HOOK, LlmHttpResponseEvent, LlmHttpResponseObserver,
     LlmHttpResponseObserverGuard, dispatch_llm_http_response, register_llm_http_response_observer,
     safe_response_headers,
+};
+pub use model_cache_fingerprint::{
+    CachedModelList, CredentialFingerprintMaterial, DEFAULT_MODEL_LIST_CACHE_TTL,
+    MAX_CACHED_PROVIDERS, MAX_SETTINGS_BYTES, MAX_SETTINGS_DEPTH, MAX_SETTINGS_NODES,
+    ModelListCache, ModelListCacheFingerprint, ProviderMemoHook, SettingsKey, SettingsValue,
+    canonical_settings_digest,
 };
 pub use openai::OpenAiCompatibleProvider;
 pub use pool::{

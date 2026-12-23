@@ -22,13 +22,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hermes_core::{HermesError, HermesResult, reject_yaml_aliases};
 use hermes_security::ssrf::SsrfPolicy;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 use walkdir::WalkDir;
 use zeroize::Zeroizing;
 
 use crate::plugins::{MAX_PLUGIN_MANIFEST_BYTES, hosted_ctx_method_is_registration};
-use crate::support::{read_file_bounded, validate_slug};
+use crate::support::{read_file_bounded, read_optional_file_bounded, validate_slug};
 
 // ── Serving homes ──────────────────────────────────────────────────────────────────
 
@@ -3518,12 +3519,1808 @@ impl PluginHostServices {
     }
 }
 
+// ── Model facts, pricing and profile command prefixes ──────────────────────────────
+
+/// Every reasoning level the core accepts in configuration and routes.
+///
+/// The ordering follows the upstream SDK's weakest-to-strongest declaration. The
+/// parser is deliberately strict: only the canonical lowercase spelling is accepted,
+/// so a typo or a locale-dependent case fold can never select a different budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PluginReasoningEffort {
+    /// Disable reasoning.
+    #[serde(rename = "none")]
+    None,
+    /// Use the smallest supported reasoning budget.
+    #[serde(rename = "minimal")]
+    Minimal,
+    /// Use a low reasoning budget.
+    #[serde(rename = "low")]
+    Low,
+    /// Use a medium reasoning budget.
+    #[serde(rename = "medium")]
+    Medium,
+    /// Use a high reasoning budget.
+    #[serde(rename = "high")]
+    High,
+    /// Use the extra-high reasoning budget.
+    #[serde(rename = "xhigh")]
+    XHigh,
+    /// Use the provider's ultra reasoning mode.
+    #[serde(rename = "ultra")]
+    Ultra,
+    /// Keep reasoning enabled for the provider's persistent mode.
+    #[serde(rename = "persistent")]
+    Persistent,
+}
+
+impl PluginReasoningEffort {
+    /// Every accepted effort, weakest first.
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Ultra,
+        Self::Persistent,
+    ];
+
+    /// The canonical wire spelling of this effort.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
+        }
+    }
+
+    /// Parse an exact canonical effort spelling.
+    ///
+    /// Whitespace, non-ASCII text and non-canonical casing are refused rather than
+    /// normalized, keeping an explicit SDK setting unambiguous.
+    pub fn parse(value: &str) -> HermesResult<Self> {
+        match value {
+            "none" => Ok(Self::None),
+            "minimal" => Ok(Self::Minimal),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::XHigh),
+            "ultra" => Ok(Self::Ultra),
+            "persistent" => Ok(Self::Persistent),
+            _ => Err(HermesError::Validation(format!(
+                "unknown reasoning effort: {value}"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for PluginReasoningEffort {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PluginReasoningEffort {
+    type Err = HermesError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<&str> for PluginReasoningEffort {
+    type Error = HermesError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for PluginReasoningEffort {
+    type Error = HermesError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+/// Validate one non-negative, finite dollar amount.
+fn validate_usd_amount(value: f64, what: &str) -> HermesResult<()> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(HermesError::Validation(format!(
+            "{what} must be a finite, non-negative number of US dollars"
+        )));
+    }
+    Ok(())
+}
+
+/// Per-token-kind cost of one model call, in US dollars.
+///
+/// Every component is optional: a kind the call did not use stays `None`. Values
+/// are validated as finite, non-negative dollar amounts by [`Self::new`], the
+/// deserializer and every pricing helper. A direct struct literal is checked by
+/// [`Self::validate`] before any amount is summed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[allow(clippy::struct_field_names)] // the upstream SDK names every component with a `_usd` suffix
+pub struct UsageCostBreakdown {
+    /// Cost of uncached input tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_usd: Option<f64>,
+    /// Cost of output tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_usd: Option<f64>,
+    /// Cost of prompt-cache read tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd: Option<f64>,
+    /// Cost of prompt-cache write tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd: Option<f64>,
+    /// Cost attributed to reasoning tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_usd: Option<f64>,
+}
+
+impl UsageCostBreakdown {
+    /// Construct a validated breakdown.
+    pub fn new(
+        input_usd: Option<f64>,
+        output_usd: Option<f64>,
+        cache_read_usd: Option<f64>,
+        cache_write_usd: Option<f64>,
+        reasoning_usd: Option<f64>,
+    ) -> HermesResult<Self> {
+        let breakdown = Self {
+            input_usd,
+            output_usd,
+            cache_read_usd,
+            cache_write_usd,
+            reasoning_usd,
+        };
+        breakdown.validate()?;
+        Ok(breakdown)
+    }
+
+    /// Whether no token kind carries a cost.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.input_usd.is_none()
+            && self.output_usd.is_none()
+            && self.cache_read_usd.is_none()
+            && self.cache_write_usd.is_none()
+            && self.reasoning_usd.is_none()
+    }
+
+    /// Reject a non-finite, negative or overflowing breakdown.
+    pub fn validate(&self) -> HermesResult<()> {
+        for (what, value) in [
+            ("input cost", self.input_usd),
+            ("output cost", self.output_usd),
+            ("cache-read cost", self.cache_read_usd),
+            ("cache-write cost", self.cache_write_usd),
+            ("reasoning cost", self.reasoning_usd),
+        ] {
+            if let Some(value) = value {
+                validate_usd_amount(value, what)?;
+            }
+        }
+        self.checked_total().ok_or_else(|| {
+            HermesError::Validation(
+                "cost breakdown total must be a finite, non-negative number of US dollars"
+                    .to_owned(),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Add up the present components, failing closed if the sum overflows.
+    fn checked_total(&self) -> Option<f64> {
+        let mut total = 0.0;
+        for value in [
+            self.input_usd,
+            self.output_usd,
+            self.cache_read_usd,
+            self.cache_write_usd,
+            self.reasoning_usd,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            total += value;
+            if !total.is_finite() {
+                return None;
+            }
+        }
+        Some(total)
+    }
+
+    /// The validated sum of every present component.
+    ///
+    /// `None` means the breakdown is invalid or its sum overflowed; use
+    /// [`Self::validate`] to distinguish the cases without summing again.
+    #[must_use]
+    pub fn total_usd(&self) -> Option<f64> {
+        self.validate().ok()?;
+        self.checked_total()
+    }
+}
+
+impl<'de> Deserialize<'de> for UsageCostBreakdown {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        #[allow(clippy::struct_field_names)] // wire fields all end in `_usd`
+        struct Wire {
+            input_usd: Option<f64>,
+            output_usd: Option<f64>,
+            cache_read_usd: Option<f64>,
+            cache_write_usd: Option<f64>,
+            reasoning_usd: Option<f64>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        Self::new(
+            wire.input_usd,
+            wire.output_usd,
+            wire.cache_read_usd,
+            wire.cache_write_usd,
+            wire.reasoning_usd,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Token counts used to price one model call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_field_names)] // the upstream token-count buckets all end in `_tokens`
+pub struct UsageTokens {
+    /// Uncached prompt tokens.
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Completion tokens.
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Prompt-cache read tokens.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Prompt-cache write tokens.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// Reasoning tokens reported separately from output.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+}
+
+impl UsageTokens {
+    /// Construct token counts.
+    #[must_use]
+    pub const fn new(
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        reasoning_tokens: u64,
+    ) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+        }
+    }
+}
+
+impl From<hermes_core::TokenUsage> for UsageTokens {
+    fn from(usage: hermes_core::TokenUsage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+        }
+    }
+}
+
+/// Alias matching the SDK's token-usage terminology.
+pub type PluginTokenUsage = UsageTokens;
+
+/// Alias emphasizing that this type holds token counts, not rates.
+pub type TokenCounts = UsageTokens;
+
+/// Per-million-token rates in US dollars.
+///
+/// A missing rate means that token kind is unpriced for the route. If a call used
+/// that kind, [`UsageCost::from_tokens`] returns `None` rather than treating the
+/// missing price as zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[allow(clippy::struct_field_names)] // the upstream rate buckets all end in `_usd_per_million`
+pub struct UsageTokenRates {
+    /// Uncached input cost per million tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_usd_per_million: Option<f64>,
+    /// Output cost per million tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_usd_per_million: Option<f64>,
+    /// Prompt-cache read cost per million tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd_per_million: Option<f64>,
+    /// Prompt-cache write cost per million tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd_per_million: Option<f64>,
+    /// Reasoning cost per million tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_usd_per_million: Option<f64>,
+}
+
+impl UsageTokenRates {
+    /// Construct validated per-million-token rates.
+    pub fn new(
+        input_usd_per_million: Option<f64>,
+        output_usd_per_million: Option<f64>,
+        cache_read_usd_per_million: Option<f64>,
+        cache_write_usd_per_million: Option<f64>,
+        reasoning_usd_per_million: Option<f64>,
+    ) -> HermesResult<Self> {
+        let rates = Self {
+            input_usd_per_million,
+            output_usd_per_million,
+            cache_read_usd_per_million,
+            cache_write_usd_per_million,
+            reasoning_usd_per_million,
+        };
+        rates.validate()?;
+        Ok(rates)
+    }
+
+    /// Reject non-finite or negative rates.
+    pub fn validate(&self) -> HermesResult<()> {
+        for (what, value) in [
+            ("input rate", self.input_usd_per_million),
+            ("output rate", self.output_usd_per_million),
+            ("cache-read rate", self.cache_read_usd_per_million),
+            ("cache-write rate", self.cache_write_usd_per_million),
+            ("reasoning rate", self.reasoning_usd_per_million),
+        ] {
+            if let Some(value) = value {
+                validate_usd_amount(value, what)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for UsageTokenRates {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        #[allow(clippy::struct_field_names)] // wire fields all end in `_usd_per_million`
+        struct Wire {
+            input_usd_per_million: Option<f64>,
+            output_usd_per_million: Option<f64>,
+            cache_read_usd_per_million: Option<f64>,
+            cache_write_usd_per_million: Option<f64>,
+            reasoning_usd_per_million: Option<f64>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        Self::new(
+            wire.input_usd_per_million,
+            wire.output_usd_per_million,
+            wire.cache_read_usd_per_million,
+            wire.cache_write_usd_per_million,
+            wire.reasoning_usd_per_million,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Alias for [`UsageTokenRates`].
+pub type UsageRates = UsageTokenRates;
+
+/// Alias emphasizing that these are token rates rather than fixed call fees.
+pub type TokenRates = UsageTokenRates;
+
+/// Price of one model call in US dollars.
+///
+/// `total_usd` is validated as finite and non-negative. The optional breakdown
+/// names the token kinds that made up the total; when present it is validated
+/// independently and its finite sum may be used for display.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct UsageCost {
+    /// Total call cost in US dollars.
+    pub total_usd: f64,
+    /// Optional per-token-kind breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<UsageCostBreakdown>,
+}
+
+impl UsageCost {
+    /// Construct a validated call cost.
+    pub fn new(total_usd: f64, breakdown: Option<UsageCostBreakdown>) -> HermesResult<Self> {
+        let cost = Self {
+            total_usd,
+            breakdown,
+        };
+        cost.validate()?;
+        Ok(cost)
+    }
+
+    /// Reject a non-finite, negative or overflowing cost or breakdown.
+    pub fn validate(&self) -> HermesResult<()> {
+        validate_usd_amount(self.total_usd, "total cost")?;
+        if let Some(breakdown) = self.breakdown {
+            breakdown.validate()?;
+            breakdown.total_usd().ok_or_else(|| {
+                HermesError::Validation(
+                    "cost breakdown total must be a finite, non-negative number of US dollars"
+                        .to_owned(),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Price token counts with explicit per-million-token rates.
+    ///
+    /// Returns `None` when a used token kind has no rate, when a count/rate
+    /// calculation overflows, or when the rates themselves are invalid. This is
+    /// the fail-closed primitive used after a route has been matched to explicit
+    /// pricing; it never guesses another route's rate.
+    #[allow(clippy::cast_precision_loss)] // token counts above 2^53 are still bounded by the finite check below
+    #[must_use]
+    pub fn from_tokens(usage: &UsageTokens, rates: &UsageTokenRates) -> Option<Self> {
+        rates.validate().ok()?;
+        for (tokens, rate) in [
+            (usage.input_tokens, rates.input_usd_per_million),
+            (usage.output_tokens, rates.output_usd_per_million),
+            (usage.cache_read_tokens, rates.cache_read_usd_per_million),
+            (usage.cache_write_tokens, rates.cache_write_usd_per_million),
+            (usage.reasoning_tokens, rates.reasoning_usd_per_million),
+        ] {
+            if tokens > 0 && rate.is_none() {
+                return None;
+            }
+        }
+
+        let amount = |tokens: u64, rate: f64| {
+            let amount = tokens as f64 * rate / 1_000_000.0;
+            amount.is_finite().then_some(amount)
+        };
+        let input_usd = if usage.input_tokens == 0 {
+            None
+        } else {
+            Some(amount(usage.input_tokens, rates.input_usd_per_million?)?)
+        };
+        let output_usd = if usage.output_tokens == 0 {
+            None
+        } else {
+            Some(amount(usage.output_tokens, rates.output_usd_per_million?)?)
+        };
+        let cache_read_usd = if usage.cache_read_tokens == 0 {
+            None
+        } else {
+            Some(amount(
+                usage.cache_read_tokens,
+                rates.cache_read_usd_per_million?,
+            )?)
+        };
+        let cache_write_usd = if usage.cache_write_tokens == 0 {
+            None
+        } else {
+            Some(amount(
+                usage.cache_write_tokens,
+                rates.cache_write_usd_per_million?,
+            )?)
+        };
+        let reasoning_usd = if usage.reasoning_tokens == 0 {
+            None
+        } else {
+            Some(amount(
+                usage.reasoning_tokens,
+                rates.reasoning_usd_per_million?,
+            )?)
+        };
+        let breakdown = UsageCostBreakdown {
+            input_usd,
+            output_usd,
+            cache_read_usd,
+            cache_write_usd,
+            reasoning_usd,
+        };
+        let total_usd = breakdown.checked_total()?;
+        let breakdown = (!breakdown.is_empty()).then_some(breakdown);
+        Self::new(total_usd, breakdown).ok()
+    }
+
+    /// Alias for [`Self::from_tokens`].
+    #[must_use]
+    pub fn priced(usage: &UsageTokens, rates: &UsageTokenRates) -> Option<Self> {
+        Self::from_tokens(usage, rates)
+    }
+
+    /// Price a core token-usage record with explicit rates.
+    #[must_use]
+    pub fn from_token_usage(
+        usage: &hermes_core::TokenUsage,
+        rates: &UsageTokenRates,
+    ) -> Option<Self> {
+        Self::from_tokens(&UsageTokens::from(*usage), rates)
+    }
+}
+
+impl<'de> Deserialize<'de> for UsageCost {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            total_usd: f64,
+            #[serde(default)]
+            breakdown: Option<UsageCostBreakdown>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        Self::new(wire.total_usd, wire.breakdown).map_err(serde::de::Error::custom)
+    }
+}
+
+/// One explicitly named and priced model route.
+///
+/// A bare `custom` route must match both an entry and its exact configured
+/// endpoint; provider/model names alone never borrow pricing from an unrelated
+/// endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PricedModelRoute {
+    /// Provider name as the caller spells it.
+    pub provider: String,
+    /// Model identifier this entry prices.
+    pub model: String,
+    /// Exact endpoint this entry prices, when the route has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Per-million-token rates for this route.
+    pub rates: UsageTokenRates,
+}
+
+impl PricedModelRoute {
+    /// Construct a named route entry.
+    pub fn new(
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        base_url: Option<String>,
+        rates: UsageTokenRates,
+    ) -> HermesResult<Self> {
+        let provider = provider.into().trim().to_owned();
+        let model = model.into().trim().to_owned();
+        if provider.is_empty() || provider.chars().any(char::is_control) {
+            return Err(HermesError::Validation(
+                "a priced route needs a control-free provider name".to_owned(),
+            ));
+        }
+        if model.is_empty() || model.chars().any(char::is_control) {
+            return Err(HermesError::Validation(
+                "a priced route needs a control-free model name".to_owned(),
+            ));
+        }
+        let base_url = match base_url {
+            Some(url) => {
+                let url = url.trim().to_owned();
+                if url.is_empty() || url.chars().any(char::is_control) {
+                    return Err(HermesError::Validation(
+                        "a priced route endpoint must be non-empty and control-free".to_owned(),
+                    ));
+                }
+                Some(url)
+            }
+            None => None,
+        };
+        rates.validate()?;
+        Ok(Self {
+            provider,
+            model,
+            base_url,
+            rates,
+        })
+    }
+
+    fn matches(&self, provider: &str, model: &str, base_url: Option<&str>) -> bool {
+        self.provider.eq_ignore_ascii_case(provider.trim())
+            && self.model.eq_ignore_ascii_case(model.trim())
+            && normalized_pricing_url(self.base_url.as_deref()) == normalized_pricing_url(base_url)
+    }
+}
+
+/// Normalize an endpoint only for exact pricing-entry comparison.
+fn normalized_pricing_url(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.trim_end_matches('/').to_owned())
+}
+
+/// Explicitly priced routes a model service may use.
+///
+/// The book is allowlist-only. A lookup that does not find an exact provider,
+/// model and endpoint match is unpriced; it never falls back to a similarly named
+/// provider or to another endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelPricingBook {
+    entries: Vec<PricedModelRoute>,
+}
+
+impl ModelPricingBook {
+    /// Construct a book from explicit route entries.
+    #[must_use]
+    pub fn new(entries: Vec<PricedModelRoute>) -> Self {
+        Self { entries }
+    }
+
+    /// Add one explicit route entry.
+    pub fn add(&mut self, entry: PricedModelRoute) {
+        self.entries.push(entry);
+    }
+
+    /// Builder form of [`Self::add`].
+    #[must_use]
+    pub fn with_entry(mut self, entry: PricedModelRoute) -> Self {
+        self.add(entry);
+        self
+    }
+
+    /// The explicit route entries.
+    #[must_use]
+    pub fn entries(&self) -> &[PricedModelRoute] {
+        &self.entries
+    }
+
+    /// Whether the book contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The exact rates for `(provider, model, endpoint)`, if an entry matches.
+    #[must_use]
+    pub fn rates_for(
+        &self,
+        provider: &str,
+        model: &str,
+        base_url: Option<&str>,
+    ) -> Option<&UsageTokenRates> {
+        self.entries
+            .iter()
+            .find(|entry| entry.matches(provider, model, base_url))
+            .map(|entry| &entry.rates)
+    }
+
+    /// Price one call from an explicit exact route match.
+    ///
+    /// A bare custom route without an endpoint is always unpriced, even if a
+    /// matching entry exists: such a route could have been served anywhere.
+    /// Every spelling that canonicalizes to `custom` — `ollama`, `local`,
+    /// `vllm` — is refused the same way; only a distinct named provider or a
+    /// pinned endpoint can be priced.
+    #[must_use]
+    pub fn usage_cost(
+        &self,
+        provider: &str,
+        model: &str,
+        base_url: Option<&str>,
+        usage: &UsageTokens,
+    ) -> Option<UsageCost> {
+        let provider = provider.trim();
+        if provider.is_empty() {
+            return None;
+        }
+        if canonical_provider_id(provider) == "custom" && normalized_pricing_url(base_url).is_none()
+        {
+            return None;
+        }
+        let rates = self.rates_for(provider, model, base_url)?;
+        rates.validate().ok()?;
+        UsageCost::from_tokens(usage, rates)
+    }
+
+    /// Alias for [`Self::usage_cost`].
+    #[must_use]
+    pub fn priced_usage_cost(
+        &self,
+        provider: &str,
+        model: &str,
+        base_url: Option<&str>,
+        usage: &UsageTokens,
+    ) -> Option<UsageCost> {
+        self.usage_cost(provider, model, base_url, usage)
+    }
+}
+
+/// The serving profile's model/provider facts.
+///
+/// The structure owns only profile configuration and endpoint/region environment
+/// values. It never stores or reads an API key or other credential, and its debug
+/// output does not print configuration contents that could carry one.
+#[derive(Clone, PartialEq)]
+pub struct ModelFacts {
+    config: serde_yaml_ng::Value,
+    environment: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for ModelFacts {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelFacts")
+            .field(
+                "environment_keys",
+                &self.environment.keys().collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[allow(clippy::derivable_impls)] // spell the empty configuration as Null explicitly
+impl Default for ModelFacts {
+    fn default() -> Self {
+        Self {
+            config: serde_yaml_ng::Value::Null,
+            environment: BTreeMap::new(),
+        }
+    }
+}
+
+/// Longest configuration file accepted for model facts.
+const MAX_MODEL_FACTS_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Longest profile `.env` file inspected for endpoint/region values.
+const MAX_MODEL_FACTS_ENV_BYTES: usize = 1024 * 1024;
+
+/// Environment names that can affect endpoint or speed-tier resolution.
+const MODEL_FACTS_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "CUSTOM_BASE_URL",
+    "HERMES_CODEX_BASE_URL",
+    "HERMES_XAI_BASE_URL",
+    "OPENAI_BASE_URL",
+    "OPENROUTER_BASE_URL",
+    "XAI_BASE_URL",
+];
+
+/// Whether an environment name is an endpoint/region fact, never a credential.
+fn is_model_facts_env_key(name: &str) -> bool {
+    MODEL_FACTS_ENV_KEYS.contains(&name)
+}
+
+/// Trim and reject control-bearing environment values.
+fn model_facts_env_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+/// Read only endpoint/region values from a profile `.env` text.
+fn model_facts_env_from_text(text: &str) -> BTreeMap<String, String> {
+    let mut environment = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let name = name.strip_prefix("export ").unwrap_or(name).trim();
+        if !is_model_facts_env_key(name) {
+            continue;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|value| value.strip_suffix('\''))
+            })
+            .unwrap_or(value);
+        if let Some(value) = model_facts_env_value(value) {
+            environment.insert(name.to_owned(), value);
+        }
+    }
+    environment
+}
+
+impl ModelFacts {
+    /// Construct facts from an already parsed configuration document.
+    #[must_use]
+    pub fn new(config: serde_yaml_ng::Value) -> Self {
+        Self {
+            config,
+            environment: BTreeMap::new(),
+        }
+    }
+
+    /// Parse facts from profile `config.yaml` text.
+    pub fn from_yaml(config_yaml: &str) -> HermesResult<Self> {
+        reject_yaml_aliases(config_yaml)?;
+        let config: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(config_yaml).map_err(|error| {
+                HermesError::Config(format!("invalid model configuration: {error}"))
+            })?;
+        if !config.is_mapping() && !config.is_null() {
+            return Err(HermesError::Config(
+                "model configuration must be a mapping".to_owned(),
+            ));
+        }
+        Ok(Self::new(config))
+    }
+
+    /// Alias for [`Self::from_yaml`].
+    pub fn from_config_yaml(config_yaml: &str) -> HermesResult<Self> {
+        Self::from_yaml(config_yaml)
+    }
+
+    /// Read `config.yaml` and the endpoint/region values of `.env` from `home`.
+    ///
+    /// The `.env` reader copies only names that affect endpoint or region
+    /// resolution. Credential values, even when present in the file, are never
+    /// retained by the returned facts.
+    pub fn from_home(home: &Path) -> HermesResult<Self> {
+        let config = match read_optional_file_bounded(
+            &home.join("config.yaml"),
+            MAX_MODEL_FACTS_CONFIG_BYTES,
+            "model configuration",
+        )? {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    HermesError::Validation("model configuration must be valid UTF-8".to_owned())
+                })?;
+                Self::from_yaml(&text)?
+            }
+            None => Self::default(),
+        };
+        let environment = match read_optional_file_bounded(
+            &home.join(".env"),
+            MAX_MODEL_FACTS_ENV_BYTES,
+            "profile environment",
+        )? {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    HermesError::Validation("profile environment must be valid UTF-8".to_owned())
+                })?;
+                model_facts_env_from_text(&text)
+            }
+            None => BTreeMap::new(),
+        };
+        Ok(Self {
+            config: config.config,
+            environment,
+        })
+    }
+
+    /// Replace endpoint/region environment values, ignoring every other name.
+    #[must_use]
+    pub fn with_environment(mut self, environment: BTreeMap<String, String>) -> Self {
+        for (name, value) in environment {
+            if is_model_facts_env_key(&name)
+                && let Some(value) = model_facts_env_value(&value)
+            {
+                self.environment.insert(name, value);
+            }
+        }
+        self
+    }
+
+    /// Set one endpoint/region environment value, ignoring any other name.
+    #[must_use]
+    pub fn with_env(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        let name = name.as_ref();
+        if is_model_facts_env_key(name)
+            && let Some(value) = model_facts_env_value(value.as_ref())
+        {
+            self.environment.insert(name.to_owned(), value);
+        }
+        self
+    }
+
+    /// Read the allowed endpoint/region names from the process environment.
+    ///
+    /// This opt-in convenience is for a default-profile process. Served profiles
+    /// should use [`Self::from_home`] or pass their own environment explicitly.
+    #[must_use]
+    pub fn with_process_environment(mut self) -> Self {
+        for name in MODEL_FACTS_ENV_KEYS {
+            if let Ok(value) = std::env::var(*name)
+                && let Some(value) = model_facts_env_value(&value)
+            {
+                self.environment.insert((*name).to_owned(), value);
+            }
+        }
+        self
+    }
+
+    /// The endpoint/region environment facts retained for this profile.
+    #[must_use]
+    pub fn environment(&self) -> &BTreeMap<String, String> {
+        &self.environment
+    }
+
+    /// Normalize a provider id, preserving a runtime-named provider first.
+    ///
+    /// Both `providers:` keys/display names and legacy `custom_providers:`
+    /// names are checked, whether or not the entry declares an endpoint.
+    /// Only when no named provider matches does the canonical built-in
+    /// alias table run.
+    #[must_use]
+    pub fn normalize_provider(&self, name: &str) -> String {
+        let raw = name.trim().to_ascii_lowercase();
+        if raw.is_empty() || self.has_named_provider(&raw) {
+            return raw;
+        }
+        canonical_provider_id(&raw)
+    }
+
+    /// Resolve a speed tier against the endpoint the runtime would use.
+    ///
+    /// The lookup uses configuration and endpoint/region variables only; it never
+    /// reads an API key. Named endpoints are resolved before built-in defaults,
+    /// and an endpoint that does not offer the requested tier returns `None`.
+    /// Unknown words, and the session modes `auto` and `cold`, are refused.
+    pub fn service_tier(
+        &self,
+        provider: &str,
+        model: &str,
+        tier: &str,
+    ) -> HermesResult<Option<String>> {
+        let requested = parse_service_tier(tier)?;
+        if requested == ServiceTierChoice::Normal {
+            return Ok(Some("normal".to_owned()));
+        }
+        let mut route = self.effective_route(provider);
+        if route.provider.is_empty() {
+            return Ok(None);
+        }
+        if route.provider == "bedrock" && route.base_url.is_none() && is_bedrock_mantle_model(model)
+        {
+            let region = self.bedrock_region();
+            route.base_url = Some(format!("https://bedrock-mantle.{region}.api.aws/openai/v1"));
+        }
+        let endpoint = classify_model_endpoint(&route.provider, route.base_url.as_deref());
+        Ok(endpoint
+            .supports(requested, model)
+            .then(|| requested.wire().to_owned()))
+    }
+
+    /// The user-facing tier word (`priority` becomes `fast`).
+    pub fn service_tier_word(
+        &self,
+        provider: &str,
+        model: &str,
+        tier: &str,
+    ) -> HermesResult<Option<String>> {
+        Ok(self
+            .service_tier(provider, model, tier)?
+            .map(|wire| match wire.as_str() {
+                "priority" => "fast".to_owned(),
+                other => other.to_owned(),
+            }))
+    }
+
+    /// Resolve the named endpoint the runtime would use for `requested`.
+    ///
+    /// A name that matches an enabled entry without a `base_url` keeps
+    /// scanning, so a later entry or a legacy entry of the same name can
+    /// still supply the endpoint.
+    fn named_endpoint(&self, requested: &str) -> Option<String> {
+        let requested = normalized_endpoint_name(requested);
+        if requested.is_empty() || requested == "auto" {
+            return None;
+        }
+        if let Some(providers) = self
+            .config
+            .get("providers")
+            .and_then(serde_yaml_ng::Value::as_mapping)
+        {
+            for (key, entry) in providers {
+                let Some(key_name) = key.as_str() else {
+                    continue;
+                };
+                if !providers_entry_named(entry, key_name, &requested)
+                    || !provider_entry_enabled(entry)
+                {
+                    continue;
+                }
+                if let Some(base_url) = provider_entry_base_url(entry) {
+                    return Some(base_url);
+                }
+            }
+        }
+        if let Some(entries) = self
+            .config
+            .get("custom_providers")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+        {
+            for entry in entries {
+                if !legacy_provider_named(entry, &requested) || !provider_entry_enabled(entry) {
+                    continue;
+                }
+                if let Some(base_url) = entry
+                    .get("base_url")
+                    .and_then(serde_yaml_ng::Value::as_str)
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                {
+                    return Some(base_url.to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether an enabled provider entry is named `requested`, even when it
+    /// declares no endpoint.
+    ///
+    /// Both `providers:` keys/display names and legacy `custom_providers:`
+    /// names count, so a standalone `providers: { ollama: { models: [...] } }`
+    /// pins the name `ollama` instead of collapsing to the bare `custom`
+    /// alias.
+    fn has_named_provider(&self, requested: &str) -> bool {
+        let requested = normalized_endpoint_name(requested);
+        if requested.is_empty() || requested == "auto" {
+            return false;
+        }
+        if let Some(providers) = self
+            .config
+            .get("providers")
+            .and_then(serde_yaml_ng::Value::as_mapping)
+        {
+            for (key, entry) in providers {
+                let Some(key_name) = key.as_str() else {
+                    continue;
+                };
+                if providers_entry_named(entry, key_name, &requested)
+                    && provider_entry_enabled(entry)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(entries) = self
+            .config
+            .get("custom_providers")
+            .and_then(serde_yaml_ng::Value::as_sequence)
+        {
+            for entry in entries {
+                if legacy_provider_named(entry, &requested) && provider_entry_enabled(entry) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The provider named by the main model route, canonicalized.
+    fn main_model_provider(&self) -> Option<String> {
+        let model = self.config.get("model");
+        let mut provider = model.and_then(|section| yaml_string(section, "provider"));
+        if let Some(default) =
+            model.and_then(|section| section.get("default").or_else(|| section.get("model")))
+            && default.is_mapping()
+        {
+            provider = yaml_string(default, "provider").or(provider);
+        }
+        provider
+            .or_else(|| yaml_string(&self.config, "provider"))
+            .map(|provider| provider.trim().to_ascii_lowercase())
+            .filter(|provider| !provider.is_empty() && provider.as_str() != "auto")
+            .map(|provider| canonical_provider_id(&provider))
+    }
+
+    /// The main route's configured base URL, if one is present.
+    fn main_model_base_url(&self) -> Option<String> {
+        let model = self.config.get("model");
+        let mut base_url = model.and_then(|section| yaml_string(section, "base_url"));
+        if let Some(default) =
+            model.and_then(|section| section.get("default").or_else(|| section.get("model")))
+            && default.is_mapping()
+        {
+            base_url = base_url.or_else(|| yaml_string(default, "base_url"));
+        }
+        base_url
+            .or_else(|| yaml_string(&self.config, "base_url"))
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+    }
+
+    /// The effective route, with named endpoints first, then profile environment,
+    /// then a matching main-route base URL, then the built-in default.
+    ///
+    /// A named endpoint keeps the requested provider name; every other name
+    /// is canonicalized, so a bare custom alias without a URL resolves to
+    /// `custom` with no endpoint.
+    fn effective_route(&self, provider: &str) -> ResolvedModelRoute {
+        let requested = provider.trim().to_ascii_lowercase();
+        if requested.is_empty() {
+            return ResolvedModelRoute {
+                provider: String::new(),
+                base_url: None,
+            };
+        }
+        if let Some(base_url) = self.named_endpoint(&requested) {
+            return ResolvedModelRoute {
+                provider: requested,
+                base_url: Some(base_url),
+            };
+        }
+        let canonical = canonical_provider_id(&requested);
+        let mut base_url = provider_environment_url(&self.environment, &canonical);
+        if base_url.is_none()
+            && self
+                .main_model_provider()
+                .is_some_and(|main| provider_routes_match(&main, &canonical))
+        {
+            base_url = self.main_model_base_url();
+        }
+        ResolvedModelRoute {
+            provider: canonical,
+            base_url,
+        }
+    }
+
+    /// The Bedrock runtime region: `bedrock.region`, then AWS variables, then
+    /// the documented default.
+    fn bedrock_region(&self) -> String {
+        self.config
+            .get("bedrock")
+            .and_then(|section| yaml_string(section, "region"))
+            .or_else(|| self.environment.get("AWS_REGION").cloned())
+            .or_else(|| self.environment.get("AWS_DEFAULT_REGION").cloned())
+            .unwrap_or_else(|| "us-east-1".to_owned())
+    }
+}
+
+/// A route resolved without reading credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedModelRoute {
+    provider: String,
+    base_url: Option<String>,
+}
+
+/// Read a trimmed string setting from a YAML mapping.
+fn yaml_string(value: &serde_yaml_ng::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_yaml_ng::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Normalize a named endpoint identifier for matching.
+fn normalized_endpoint_name(value: &str) -> String {
+    value.trim().to_ascii_lowercase().replace(' ', "-")
+}
+
+/// Whether a configured endpoint key/display name matches the requested name.
+fn provider_name_matches(candidate: &str, requested: &str) -> bool {
+    let candidate = normalized_endpoint_name(candidate);
+    if candidate.is_empty() {
+        return false;
+    }
+    let requested_without_prefix = requested.strip_prefix("custom:").unwrap_or(requested);
+    candidate == requested
+        || candidate == requested_without_prefix
+        || format!("custom:{candidate}") == requested
+}
+
+/// Whether a `providers:` mapping entry carries the requested name.
+fn providers_entry_named(entry: &serde_yaml_ng::Value, key_name: &str, requested: &str) -> bool {
+    let display_name = entry
+        .get("name")
+        .and_then(serde_yaml_ng::Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(key_name);
+    provider_name_matches(display_name, requested) || provider_name_matches(key_name, requested)
+}
+
+/// Whether a legacy `custom_providers:` entry carries the requested name.
+fn legacy_provider_named(entry: &serde_yaml_ng::Value, requested: &str) -> bool {
+    let Some(name) = entry
+        .get("name")
+        .and_then(serde_yaml_ng::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return false;
+    };
+    let provider_key = entry
+        .get("provider_key")
+        .and_then(serde_yaml_ng::Value::as_str)
+        .unwrap_or_default();
+    provider_name_matches(name, requested) || provider_name_matches(provider_key, requested)
+}
+
+/// Whether a `providers:` entry is enabled. Only an explicit false-y value hides it.
+fn provider_entry_enabled(entry: &serde_yaml_ng::Value) -> bool {
+    match entry.get("enabled") {
+        Some(serde_yaml_ng::Value::Bool(enabled)) => *enabled,
+        Some(serde_yaml_ng::Value::String(flag)) => !matches!(
+            flag.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        ),
+        Some(serde_yaml_ng::Value::Number(number)) => number
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value.abs() > 0.0),
+        _ => true,
+    }
+}
+
+/// The first endpoint key a `providers:` entry declares.
+fn provider_entry_base_url(entry: &serde_yaml_ng::Value) -> Option<String> {
+    ["api", "url", "base_url"].into_iter().find_map(|key| {
+        entry
+            .get(key)
+            .and_then(serde_yaml_ng::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// Canonical built-in provider aliases. Named endpoints are handled before this.
+fn canonical_provider_id(provider: &str) -> String {
+    let normalized = provider.trim().to_ascii_lowercase();
+    let canonical = match normalized.as_str() {
+        "glm" | "z-ai" | "z.ai" | "zhipu" => "zai",
+        "google-vertex" | "vertex-ai" | "gcp-vertex" | "vertexai" => "vertex",
+        "kimi" | "moonshot" => "kimi-coding",
+        "kimi-cn" | "moonshot-cn" => "kimi-coding-cn",
+        "step" | "stepfun-coding-plan" => "stepfun",
+        "arcee-ai" | "arceeai" => "arcee",
+        "gmi-cloud" | "gmicloud" => "gmi",
+        "fireworks-ai" | "fw" => "fireworks",
+        "actual-computer" | "actualcomputer" | "aci" => "actual",
+        "nebius" | "nebius-tokenfactory" | "nebius-tf" | "token-factory" | "tokenfactory" => {
+            "nebius-token-factory"
+        }
+        "minimax-china" | "minimax_cn" => "minimax-cn",
+        "minimax-portal" | "minimax-global" | "minimax_oauth" => "minimax-oauth",
+        "claude" | "claude-code" => "anthropic",
+        "deep-seek" => "deepseek",
+        "opencode" | "zen" => "opencode-zen",
+        "go" | "opencode-go-sub" => "opencode-go",
+        "aigateway" | "vercel" | "vercel-ai-gateway" => "ai-gateway",
+        "kilo" | "kilo-code" | "kilo-gateway" => "kilocode",
+        "dashscope" | "aliyun" | "qwen" | "alibaba-cloud" => "alibaba",
+        "qwen-portal" => "qwen-oauth",
+        "hf" | "hugging-face" | "huggingface-hub" => "huggingface",
+        "novita-ai" | "novitaai" => "novita",
+        "mimo" | "xiaomi-mimo" => "xiaomi",
+        "tencent" | "tokenhub" | "tencent-cloud" | "tencentmaas" => "tencent-tokenhub",
+        "tokenplan" | "tencent-lkeap" => "tencent-tokenplan",
+        "aws" | "aws-bedrock" | "amazon-bedrock" | "amazon" => "bedrock",
+        "grok" | "x-ai" | "x.ai" => "xai",
+        "grok-oauth" | "xai-oauth" | "x-ai-oauth" | "xai-grok-oauth" => "xai-oauth",
+        "nim" | "nvidia-nim" | "build-nvidia" | "nemotron" => "nvidia",
+        "lmstudio" | "lm-studio" | "lm_studio" => "lmstudio",
+        "chatgpt" | "chatgpt-codex" => "openai-codex",
+        "ollama" | "local" | "vllm" => "custom",
+        "ollama_cloud" => "ollama-cloud",
+        _ => return normalized,
+    };
+    canonical.to_owned()
+}
+
+/// Resolve a provider's direct endpoint variable, when the profile set one.
+fn provider_environment_url(
+    environment: &BTreeMap<String, String>,
+    provider: &str,
+) -> Option<String> {
+    let keys: &[&str] = match provider {
+        "openai" | "openai-api" => &["OPENAI_BASE_URL"],
+        "openai-codex" => &["HERMES_CODEX_BASE_URL"],
+        "anthropic" => &["ANTHROPIC_BASE_URL"],
+        "xai" | "xai-oauth" => &["XAI_BASE_URL", "HERMES_XAI_BASE_URL"],
+        "custom" => &["CUSTOM_BASE_URL"],
+        "openrouter" => &["OPENROUTER_BASE_URL"],
+        _ => &[],
+    };
+    keys.iter().find_map(|key| {
+        environment
+            .get(*key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// Whether two canonical provider ids identify the same direct route.
+fn provider_routes_match(first: &str, second: &str) -> bool {
+    first == second
+        || matches!(
+            (first, second),
+            ("openai", "openai-api") | ("openai-api", "openai")
+        )
+}
+
+/// A requested speed tier after strict parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceTierChoice {
+    Normal,
+    Priority,
+    Ultrafast,
+    Flex,
+}
+
+impl ServiceTierChoice {
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Priority => "priority",
+            Self::Ultrafast => "ultrafast",
+            Self::Flex => "flex",
+        }
+    }
+}
+
+/// Parse a user/config speed tier without treating an unknown value as normal.
+fn parse_service_tier(tier: &str) -> HermesResult<ServiceTierChoice> {
+    let normalized = tier.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "normal" | "default" | "standard" | "off" | "none" => Ok(ServiceTierChoice::Normal),
+        "fast" | "priority" | "on" => Ok(ServiceTierChoice::Priority),
+        "ultrafast" | "ultra" => Ok(ServiceTierChoice::Ultrafast),
+        "flex" => Ok(ServiceTierChoice::Flex),
+        "auto" | "cold" => Err(HermesError::Validation(format!(
+            "service tier '{normalized}' is a session mode, not a speed tier"
+        ))),
+        _ => Err(HermesError::Validation(format!(
+            "unknown service tier: {normalized}"
+        ))),
+    }
+}
+
+/// The endpoint whose capabilities decide a speed tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelEndpointKind {
+    /// A first-party OpenAI host.
+    OpenAi { host: String },
+    /// The ChatGPT Codex host.
+    OpenAiCodex,
+    /// Anthropic's first-party Messages host.
+    Anthropic,
+    /// xAI's first-party host.
+    Xai,
+    /// Bedrock's OpenAI-compatible Mantle endpoint.
+    BedrockMantle { region: String, openai_v1: bool },
+    /// A proxy, Azure deployment or any endpoint with unknown capabilities.
+    Other,
+}
+
+impl ModelEndpointKind {
+    /// Whether this endpoint documents the requested model/tier pair.
+    fn supports(&self, tier: ServiceTierChoice, model: &str) -> bool {
+        match (self, tier) {
+            (Self::OpenAi { host }, ServiceTierChoice::Priority | ServiceTierChoice::Flex) => {
+                is_openai_fast_model(model) && openai_region_allows(host.as_str(), model)
+            }
+            (Self::OpenAiCodex, ServiceTierChoice::Priority | ServiceTierChoice::Flex) => {
+                is_openai_fast_model(model)
+            }
+            (Self::OpenAi { host }, ServiceTierChoice::Ultrafast) => {
+                is_openai_ultrafast_model(model) && openai_region_allows(host.as_str(), model)
+            }
+            (Self::OpenAiCodex, ServiceTierChoice::Ultrafast) => is_openai_ultrafast_model(model),
+            (Self::Anthropic, ServiceTierChoice::Priority) => is_anthropic_fast_model(model),
+            (Self::Xai, ServiceTierChoice::Priority) => is_xai_fast_model(model),
+            (
+                Self::BedrockMantle {
+                    region,
+                    openai_v1: true,
+                },
+                ServiceTierChoice::Ultrafast,
+            ) => {
+                region.as_str() == "us-east-1"
+                    && model.trim().eq_ignore_ascii_case("openai.gpt-6.1-sol")
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Classify the exact endpoint in use, defaulting only for URL-less built-ins.
+fn classify_model_endpoint(provider: &str, base_url: Option<&str>) -> ModelEndpointKind {
+    if let Some(base_url) = base_url {
+        let Some((host, path)) = normalized_https_origin(base_url) else {
+            return ModelEndpointKind::Other;
+        };
+        if is_official_openai_hostname(&host) {
+            return ModelEndpointKind::OpenAi { host };
+        }
+        if host == "chatgpt.com" {
+            return ModelEndpointKind::OpenAiCodex;
+        }
+        if host == "api.anthropic.com" {
+            return ModelEndpointKind::Anthropic;
+        }
+        if host == "api.x.ai" {
+            return ModelEndpointKind::Xai;
+        }
+        if let Some(region) = bedrock_mantle_region(&host)
+            && matches!(path.as_str(), "" | "/openai" | "/openai/v1")
+        {
+            return ModelEndpointKind::BedrockMantle {
+                region,
+                openai_v1: path == "/openai/v1",
+            };
+        }
+        return ModelEndpointKind::Other;
+    }
+    match provider {
+        "openai" | "openai-api" => ModelEndpointKind::OpenAi {
+            host: "api.openai.com".to_owned(),
+        },
+        "openai-codex" => ModelEndpointKind::OpenAiCodex,
+        "anthropic" => ModelEndpointKind::Anthropic,
+        "xai" => ModelEndpointKind::Xai,
+        _ => ModelEndpointKind::Other,
+    }
+}
+
+/// Parse an HTTPS URL into a normalized DNS host and trailing-slash-free path.
+fn normalized_https_origin(raw: &str) -> Option<(String, String)> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.port(), None | Some(443))
+    {
+        return None;
+    }
+    let Host::Domain(domain) = url.host()? else {
+        return None;
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    if !is_valid_dns_name(&host) {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/').to_ascii_lowercase();
+    Some((host, path))
+}
+
+/// Whether `host` is an RFC 1123 DNS name bounded to the transport limits.
+fn is_valid_dns_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+/// Whether a normalized host belongs to OpenAI's official API.
+fn is_official_openai_hostname(host: &str) -> bool {
+    host == "api.openai.com"
+        || host
+            .strip_suffix(".api.openai.com")
+            .is_some_and(|label| !label.is_empty())
+}
+
+/// Regional fast-tier availability on OpenAI's documented hosts.
+fn openai_region_allows(host: &str, model: &str) -> bool {
+    match host {
+        "eu.api.openai.com" => {
+            matches!(
+                openai_model_base(model).as_str(),
+                "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-luna"
+            )
+        }
+        _ => true,
+    }
+}
+
+/// The bare wire model id, without vendor, variant or context suffixes.
+fn openai_model_base(model: &str) -> String {
+    let raw = model.trim().to_ascii_lowercase();
+    let without_variant = raw.strip_suffix("-900k").unwrap_or(raw.as_str());
+    let without_vendor = without_variant
+        .split_once('/')
+        .map_or(without_variant, |(_, name)| name);
+    without_vendor
+        .split(':')
+        .next()
+        .unwrap_or(without_vendor)
+        .to_owned()
+}
+
+/// Whether an OpenAI model documents Priority/Flex processing.
+fn is_openai_fast_model(model: &str) -> bool {
+    let base = openai_model_base(model);
+    !base.is_empty()
+        && !base.contains("codex")
+        && ["gpt-", "o1", "o3", "o4"]
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
+}
+
+/// Whether an OpenAI model documents Ultrafast processing.
+fn is_openai_ultrafast_model(model: &str) -> bool {
+    matches!(
+        openai_model_base(model).as_str(),
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol"
+    )
+}
+
+/// Whether an Anthropic model documents the fast-mode `speed` parameter.
+fn is_anthropic_fast_model(model: &str) -> bool {
+    let base = openai_model_base(model);
+    base.starts_with("claude-opus-4.8") || base.starts_with("claude-opus-5")
+}
+
+/// Whether an xAI model belongs to the documented fast-mode family.
+fn is_xai_fast_model(model: &str) -> bool {
+    openai_model_base(model).starts_with("grok-4.6")
+}
+
+/// Bedrock OpenAI models served by Mantle's bare in-region id.
+const BEDROCK_MANTLE_MODELS: &[&str] = &[
+    "openai.gpt-6-astra",
+    "openai.gpt-6.1-sol",
+    "openai.gpt-6.1-terra",
+    "openai.gpt-6-sol",
+    "openai.gpt-6-luna",
+    "openai.gpt-5.5",
+    "openai.gpt-5.6-sol",
+    "openai.gpt-5.6-terra",
+    "openai.gpt-5.6-luna",
+    "openai.gpt-5.4",
+];
+
+/// Whether a Bedrock model id names a bare Mantle model rather than a geo profile.
+fn is_bedrock_mantle_model(model: &str) -> bool {
+    BEDROCK_MANTLE_MODELS
+        .iter()
+        .any(|known| model.trim().eq_ignore_ascii_case(known))
+}
+
+/// Extract the region from a Bedrock Mantle host.
+fn bedrock_mantle_region(host: &str) -> Option<String> {
+    let region = host
+        .strip_prefix("bedrock-mantle.")?
+        .strip_suffix(".api.aws")?;
+    if region.is_empty()
+        || !region
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return None;
+    }
+    Some(region.to_owned())
+}
+
+/// The profile-scoped services a model-provider package receives.
+///
+/// The service keeps provider facts and an explicit pricing allowlist together.
+/// Its command prefix is derived from the validated serving profile name and is
+/// safe to copy into shell instructions.
+#[derive(Clone, PartialEq)]
+pub struct ModelServices {
+    profile: String,
+    facts: ModelFacts,
+    pricing: ModelPricingBook,
+}
+
+impl fmt::Debug for ModelServices {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelServices")
+            .field("profile", &self.profile)
+            .field("facts", &self.facts)
+            .field("pricing", &self.pricing)
+            .finish()
+    }
+}
+
+impl Default for ModelServices {
+    fn default() -> Self {
+        Self {
+            profile: "default".to_owned(),
+            facts: ModelFacts::default(),
+            pricing: ModelPricingBook::default(),
+        }
+    }
+}
+
+impl ModelServices {
+    /// Bind services to a validated serving profile slug.
+    pub fn new(profile: impl Into<String>) -> HermesResult<Self> {
+        let profile = profile.into();
+        validate_profile_slug(&profile)?;
+        Ok(Self {
+            profile,
+            facts: ModelFacts::default(),
+            pricing: ModelPricingBook::default(),
+        })
+    }
+
+    /// Bind services to a validated profile slug and preloaded facts.
+    pub fn with_facts(profile: impl Into<String>, facts: ModelFacts) -> HermesResult<Self> {
+        let profile = profile.into();
+        validate_profile_slug(&profile)?;
+        Ok(Self {
+            profile,
+            facts,
+            pricing: ModelPricingBook::default(),
+        })
+    }
+
+    /// Bind services to a profile home, inferring a named profile from its path.
+    pub fn from_home(home: &Path) -> HermesResult<Self> {
+        let inferred = home
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| validate_profile_slug(name).is_ok())
+            .unwrap_or("default");
+        Self::with_facts(inferred, ModelFacts::from_home(home)?)
+    }
+
+    /// The validated serving profile slug.
+    #[must_use]
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// The profile's model facts.
+    #[must_use]
+    pub fn facts(&self) -> &ModelFacts {
+        &self.facts
+    }
+
+    /// Mutable access to the profile's model facts.
+    pub fn facts_mut(&mut self) -> &mut ModelFacts {
+        &mut self.facts
+    }
+
+    /// The explicit pricing allowlist.
+    #[must_use]
+    pub fn pricing(&self) -> &ModelPricingBook {
+        &self.pricing
+    }
+
+    /// Replace the pricing allowlist.
+    #[must_use]
+    pub fn with_pricing(mut self, pricing: ModelPricingBook) -> Self {
+        self.pricing = pricing;
+        self
+    }
+
+    /// Add one explicit pricing route.
+    pub fn add_pricing(&mut self, entry: PricedModelRoute) {
+        self.pricing.add(entry);
+    }
+
+    /// The command prefix for the serving profile.
+    ///
+    /// The default profile is `hermes`; another profile is
+    /// `hermes --profile <slug>`. The slug has already been validated by
+    /// [`Self::new`], and is validated again here so even a future constructor
+    /// cannot bypass the fail-closed check.
+    pub fn cli_prefix(&self) -> HermesResult<String> {
+        Self::profile_cli_prefix(&self.profile)
+    }
+
+    /// Build and validate a command prefix for an arbitrary profile slug.
+    pub fn profile_cli_prefix(profile: &str) -> HermesResult<String> {
+        validate_profile_slug(profile)?;
+        Ok(if profile == "default" {
+            "hermes".to_owned()
+        } else {
+            format!("hermes --profile {profile}")
+        })
+    }
+
+    /// Normalize a provider id in this profile.
+    #[must_use]
+    pub fn normalize_provider(&self, name: &str) -> String {
+        self.facts.normalize_provider(name)
+    }
+
+    /// Resolve a speed tier in this profile without reading credentials.
+    pub fn service_tier(
+        &self,
+        provider: &str,
+        model: &str,
+        tier: &str,
+    ) -> HermesResult<Option<String>> {
+        self.facts.service_tier(provider, model, tier)
+    }
+
+    /// Price one call from an exact explicit route match in this profile.
+    ///
+    /// The pricing book sees the effective route — the resolved provider id
+    /// and endpoint from the same profile facts — so a bare custom alias
+    /// without a URL is never priced. No matching entry means the call is
+    /// unpriced.
+    #[must_use]
+    pub fn priced_usage_cost(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: &UsageTokens,
+    ) -> Option<UsageCost> {
+        let route = self.facts.effective_route(provider);
+        self.pricing
+            .usage_cost(&route.provider, model, route.base_url.as_deref(), usage)
+    }
+
+    /// Alias for [`Self::priced_usage_cost`].
+    #[must_use]
+    pub fn usage_cost(
+        &self,
+        provider: &str,
+        model: &str,
+        usage: &UsageTokens,
+    ) -> Option<UsageCost> {
+        self.priced_usage_cost(provider, model, usage)
+    }
+
+    /// Price one call against an already resolved endpoint.
+    #[must_use]
+    pub fn priced_usage_cost_at(
+        &self,
+        provider: &str,
+        model: &str,
+        base_url: Option<&str>,
+        usage: &UsageTokens,
+    ) -> Option<UsageCost> {
+        self.pricing.usage_cost(provider, model, base_url, usage)
+    }
+}
+
+/// Validate a profile as a lowercase command-line slug.
+fn validate_profile_slug(profile: &str) -> HermesResult<()> {
+    if profile.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "profile name must not contain control characters".to_owned(),
+        ));
+    }
+    validate_slug(profile, "profile")
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::similar_names,
-    clippy::float_cmp
+    clippy::float_cmp,
+    clippy::too_many_lines
 )]
 mod tests {
     use std::fmt::Write as _;
@@ -6388,5 +8185,528 @@ mod tests {
                 .is_err()
         );
         assert!(registry.register("", "TTSProvider", "x").is_err());
+    }
+
+    // ── Model costs, model facts and profile command prefixes ─────────────────────
+
+    fn test_model_facts(yaml: &str) -> ModelFacts {
+        ModelFacts::from_yaml(yaml).unwrap()
+    }
+
+    #[test]
+    fn usage_cost_breakdown_rejects_non_finite_negative_and_unknown_values() {
+        let valid = UsageCostBreakdown::new(Some(0.25), Some(0.5), None, None, None).unwrap();
+        assert_eq!(valid.total_usd(), Some(0.75));
+
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01] {
+            assert!(
+                UsageCostBreakdown::new(Some(invalid), None, None, None, None).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                UsageTokenRates::new(Some(invalid), None, None, None, None).is_err(),
+                "{invalid}"
+            );
+        }
+
+        let direct = UsageCostBreakdown {
+            input_usd: Some(f64::NAN),
+            ..UsageCostBreakdown::default()
+        };
+        assert!(direct.validate().is_err());
+        assert!(UsageCost::new(-0.01, None).is_err());
+        assert!(UsageCost::new(f64::INFINITY, None).is_err());
+        assert!(serde_json::from_str::<UsageCostBreakdown>(r#"{"input_usd":-0.01}"#).is_err());
+        assert!(serde_json::from_str::<UsageCostBreakdown>(r#"{"unknown_usd":1.0}"#).is_err());
+        assert!(serde_json::from_str::<UsageCost>(r#"{"total_usd":-1.0}"#).is_err());
+    }
+
+    #[test]
+    fn usage_cost_prices_every_token_kind_and_refuses_a_missing_rate() {
+        let usage = UsageTokens::new(1_000_000, 500_000, 2_000_000, 250_000, 100_000);
+        let rates =
+            UsageTokenRates::new(Some(2.0), Some(4.0), Some(0.5), Some(3.0), Some(8.0)).unwrap();
+        let cost = UsageCost::from_tokens(&usage, &rates).unwrap();
+        let breakdown = cost.breakdown.unwrap();
+        assert_eq!(breakdown.input_usd, Some(2.0));
+        assert_eq!(breakdown.output_usd, Some(2.0));
+        assert_eq!(breakdown.cache_read_usd, Some(1.0));
+        assert_eq!(breakdown.cache_write_usd, Some(0.75));
+        assert_eq!(breakdown.reasoning_usd, Some(0.8));
+        assert!((cost.total_usd - 6.55).abs() < 1e-9);
+
+        let missing_output =
+            UsageTokenRates::new(Some(2.0), None, Some(0.5), Some(3.0), Some(8.0)).unwrap();
+        assert!(UsageCost::from_tokens(&usage, &missing_output).is_none());
+
+        let empty = UsageCost::from_tokens(&UsageTokens::default(), &rates).unwrap();
+        assert_eq!(empty.total_usd, 0.0);
+        assert!(empty.breakdown.is_none());
+    }
+
+    #[test]
+    fn pricing_book_never_prices_a_bare_custom_route() {
+        let openai = "https://api.openai.com/v1";
+        let proxy = "https://proxy.example.invalid/v1";
+        let rates = UsageTokenRates::new(Some(1.0), Some(2.0), None, None, None).unwrap();
+        let entry =
+            PricedModelRoute::new("lab", "gpt-6.2-astra", Some(openai.to_owned()), rates).unwrap();
+        let book = ModelPricingBook::new(vec![entry]);
+        let usage = UsageTokens::new(10, 20, 0, 0, 0);
+
+        assert!(
+            book.usage_cost("lab", "gpt-6.2-astra", Some(openai), &usage)
+                .is_some()
+        );
+        assert!(
+            book.usage_cost("lab", "gpt-6.2-astra", Some(proxy), &usage)
+                .is_none()
+        );
+        assert!(
+            book.usage_cost("lab", "another-model", Some(openai), &usage)
+                .is_none()
+        );
+        assert!(
+            book.usage_cost("custom", "gpt-6.2-astra", None, &usage)
+                .is_none()
+        );
+        assert!(
+            book.usage_cost("custom", "gpt-6.2-astra", Some(proxy), &usage)
+                .is_none()
+        );
+        assert!(
+            book.usage_cost("unrelated", "gpt-6.2-astra", Some(openai), &usage)
+                .is_none()
+        );
+
+        let facts =
+            test_model_facts("providers:\n  lab:\n    base_url: https://api.openai.com/v1\n");
+        let services = ModelServices::with_facts("work", facts)
+            .unwrap()
+            .with_pricing(book.clone());
+        assert!(
+            services
+                .priced_usage_cost("lab", "gpt-6.2-astra", &usage)
+                .is_some()
+        );
+        let bare = ModelServices::new("work").unwrap().with_pricing(book);
+        assert!(
+            bare.priced_usage_cost("custom", "gpt-6.2-astra", &usage)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pricing_book_fails_closed_for_url_less_custom_aliases() {
+        let rates = UsageTokenRates::new(Some(1.0), Some(2.0), None, None, None).unwrap();
+        let usage = UsageTokens::new(10, 20, 0, 0, 0);
+
+        let mut aliases = ModelPricingBook::default();
+        for provider in ["ollama", "local", "vllm"] {
+            aliases.add(PricedModelRoute::new(provider, "llama3", None, rates).unwrap());
+        }
+        for provider in ["ollama", "local", "vllm"] {
+            assert!(
+                aliases
+                    .usage_cost(provider, "llama3", None, &usage)
+                    .is_none()
+            );
+        }
+
+        // A pinned endpoint or a distinct provider name still prices.
+        let gateway = "http://gateway.example.invalid/v1";
+        let book = ModelPricingBook::new(vec![
+            PricedModelRoute::new("ollama", "llama3", Some(gateway.to_owned()), rates).unwrap(),
+            PricedModelRoute::new("lab", "llama3", None, rates).unwrap(),
+        ]);
+        assert!(
+            book.usage_cost("ollama", "llama3", Some(gateway), &usage)
+                .is_some()
+        );
+        assert!(book.usage_cost("lab", "llama3", None, &usage).is_some());
+
+        // The service layer resolves a bare alias to a URL-less custom route.
+        let services = ModelServices::new("work").unwrap().with_pricing(aliases);
+        for provider in ["ollama", "local", "vllm"] {
+            assert!(
+                services
+                    .priced_usage_cost(provider, "llama3", &usage)
+                    .is_none()
+            );
+        }
+        let mut custom_spelled = ModelPricingBook::default();
+        custom_spelled.add(PricedModelRoute::new("custom", "llama3", None, rates).unwrap());
+        let custom_services = ModelServices::new("work")
+            .unwrap()
+            .with_pricing(custom_spelled);
+        assert!(
+            custom_services
+                .priced_usage_cost("ollama", "llama3", &usage)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn url_less_named_custom_aliases_still_fail_closed_in_pricing() {
+        let rates = UsageTokenRates::new(Some(1.0), Some(2.0), None, None, None).unwrap();
+        let usage = UsageTokens::new(10, 20, 0, 0, 0);
+
+        // A named `ollama` without an endpoint stays unpriced, by any spelling.
+        let facts = test_model_facts("providers:\n  ollama:\n    models: [llama3]\n");
+        let services = ModelServices::with_facts("work", facts)
+            .unwrap()
+            .with_pricing(ModelPricingBook::new(vec![
+                PricedModelRoute::new("ollama", "llama3", None, rates).unwrap(),
+                PricedModelRoute::new("custom", "llama3", None, rates).unwrap(),
+            ]));
+        assert!(
+            services
+                .priced_usage_cost("ollama", "llama3", &usage)
+                .is_none()
+        );
+
+        // A real endpoint configured for the named alias prices again.
+        let home = "http://127.0.0.1:11434";
+        let facts = test_model_facts(
+            "providers:\n  ollama:\n    base_url: http://127.0.0.1:11434\n    models: [llama3]\n",
+        );
+        let services = ModelServices::with_facts("work", facts)
+            .unwrap()
+            .with_pricing(ModelPricingBook::new(vec![
+                PricedModelRoute::new("ollama", "llama3", Some(home.to_owned()), rates).unwrap(),
+            ]));
+        assert!(
+            services
+                .priced_usage_cost("ollama", "llama3", &usage)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn normalize_provider_preserves_named_providers_and_legacy_custom_entries() {
+        let facts = test_model_facts(
+            r"
+providers:
+  lab:
+    name: claude
+    base_url: https://lab.example.invalid/v1
+  openai:
+    base_url: https://proxy.example.invalid/v1
+  ollama:
+    models: [local-model]
+custom_providers:
+  - name: ollama
+    base_url: https://legacy-ollama.example.invalid/v1
+  - name: claude
+    base_url: https://lab-claude.example.invalid/v1
+",
+        );
+
+        assert_eq!(facts.normalize_provider(" Claude "), "claude");
+        assert_eq!(facts.normalize_provider("lab"), "lab");
+        assert_eq!(facts.normalize_provider("openai"), "openai");
+        assert_eq!(facts.normalize_provider("ollama"), "ollama");
+        assert_eq!(facts.normalize_provider("custom:ollama"), "custom:ollama");
+
+        let bare = ModelFacts::default();
+        assert_eq!(bare.normalize_provider("claude"), "anthropic");
+        assert_eq!(bare.normalize_provider("ollama"), "custom");
+        assert_eq!(bare.normalize_provider("chatgpt"), "openai-codex");
+        assert_eq!(bare.normalize_provider("grok"), "xai");
+        assert_eq!(bare.normalize_provider("custom:claude"), "custom:claude");
+        assert_eq!(bare.normalize_provider("  "), "");
+    }
+
+    #[test]
+    fn normalize_provider_preserves_url_less_named_providers() {
+        let ollama = test_model_facts("providers:\n  ollama:\n    models: [llama3]\n");
+        assert_eq!(ollama.normalize_provider("ollama"), "ollama");
+        assert_eq!(ollama.normalize_provider("OLLAMA"), "ollama");
+        assert_eq!(ollama.normalize_provider("local"), "custom");
+        assert_eq!(ollama.normalize_provider("claude"), "anthropic");
+
+        let claude = test_model_facts("providers:\n  claude:\n    models: [claude-opus-5]\n");
+        assert_eq!(claude.normalize_provider("claude"), "claude");
+        assert_eq!(claude.normalize_provider("Claude"), "claude");
+        assert_eq!(claude.normalize_provider("anthropic"), "anthropic");
+
+        // A URL-less legacy `custom_providers` entry pins its name too.
+        let legacy = test_model_facts("custom_providers:\n  - name: vllm\n");
+        assert_eq!(legacy.normalize_provider("vllm"), "vllm");
+
+        // A disabled entry does not pin anything.
+        let disabled =
+            test_model_facts("providers:\n  vllm:\n    enabled: false\n    models: [llama3]\n");
+        assert_eq!(disabled.normalize_provider("vllm"), "custom");
+    }
+
+    #[test]
+    fn service_tier_resolves_named_openai_and_bedrock_mantle_routes() {
+        let facts = test_model_facts(
+            r"
+providers:
+  myoai:
+    base_url: https://api.openai.com/v1
+  relay:
+    base_url: https://proxy.example.invalid/v1
+  anthropic:
+    base_url: https://lab.services.ai.azure.com/anthropic
+custom_providers:
+  - name: legacy
+    base_url: https://us.api.openai.com/v1
+  - name: claude
+    base_url: https://api.openai.com/v1
+bedrock:
+  region: us-east-1
+",
+        );
+
+        assert_eq!(
+            facts
+                .service_tier("myoai", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            Some("priority".to_owned())
+        );
+        assert_eq!(
+            facts
+                .service_tier("custom:myoai", "gpt-6.2-astra", "priority")
+                .unwrap(),
+            Some("priority".to_owned())
+        );
+        assert_eq!(
+            facts
+                .service_tier("legacy", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            Some("priority".to_owned())
+        );
+        assert_eq!(
+            facts
+                .service_tier("claude", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            Some("priority".to_owned())
+        );
+        assert_eq!(
+            facts
+                .service_tier("myoai", "gpt-6.2-astra", "flex")
+                .unwrap(),
+            Some("flex".to_owned())
+        );
+        assert_eq!(
+            facts
+                .service_tier("relay", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            facts
+                .service_tier("anthropic", "claude-opus-5", "fast")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            facts
+                .service_tier("bedrock", "openai.gpt-6.1-sol", "ultrafast")
+                .unwrap(),
+            Some("ultrafast".to_owned())
+        );
+        assert_eq!(
+            facts
+                .service_tier("bedrock", "openai.gpt-6.1-sol", "fast")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            facts
+                .service_tier("myoai", "gpt-6.2-astra", "normal")
+                .unwrap(),
+            Some("normal".to_owned())
+        );
+        assert!(
+            facts
+                .service_tier("myoai", "gpt-6.2-astra", "auto")
+                .is_err()
+        );
+        assert!(
+            facts
+                .service_tier("myoai", "gpt-6.2-astra", "turbo")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn service_tier_uses_profile_environment_and_rejects_proxy_or_azure_anthropic() {
+        let bare = ModelFacts::default();
+        assert_eq!(
+            bare.service_tier("openai", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            Some("priority".to_owned())
+        );
+        assert_eq!(
+            bare.service_tier("claude", "claude-opus-5", "fast")
+                .unwrap(),
+            Some("priority".to_owned())
+        );
+        assert_eq!(
+            bare.service_tier("chatgpt", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            Some("priority".to_owned())
+        );
+        assert_eq!(
+            bare.service_tier("openai", "gpt-6.2-astra", "ultrafast")
+                .unwrap(),
+            Some("ultrafast".to_owned())
+        );
+
+        let proxied = bare
+            .clone()
+            .with_env("OPENAI_BASE_URL", "https://proxy.example.invalid/v1")
+            .with_env(
+                "ANTHROPIC_BASE_URL",
+                "https://lab.services.ai.azure.com/anthropic",
+            );
+        assert_eq!(
+            proxied
+                .service_tier("openai", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            proxied
+                .service_tier("anthropic", "claude-opus-5", "fast")
+                .unwrap(),
+            None
+        );
+
+        let mantis = bare.with_env("AWS_REGION", "us-east-1");
+        assert_eq!(
+            mantis
+                .service_tier("bedrock", "openai.gpt-6.1-sol", "ultrafast")
+                .unwrap(),
+            Some("ultrafast".to_owned())
+        );
+
+        let custom_openai =
+            test_model_facts("model:\n  provider: custom\n  base_url: https://api.openai.com/v1\n");
+        assert_eq!(
+            custom_openai
+                .service_tier("custom", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            Some("priority".to_owned())
+        );
+        let custom_proxy = test_model_facts(
+            "model:\n  provider: custom\n  base_url: https://proxy.example.invalid/v1\n",
+        );
+        assert_eq!(
+            custom_proxy
+                .service_tier("custom", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            None
+        );
+
+        let azure_main = test_model_facts(
+            "model:\n  provider: anthropic\n  base_url: https://lab.services.ai.azure.com/anthropic\n",
+        );
+        assert_eq!(
+            azure_main
+                .service_tier("claude", "claude-opus-5", "fast")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn plugin_reasoning_effort_round_trips_every_level_strictly() {
+        for effort in PluginReasoningEffort::ALL {
+            assert_eq!(
+                PluginReasoningEffort::parse(effort.as_str()).unwrap(),
+                effort
+            );
+            assert_eq!(effort.to_string(), effort.as_str());
+            assert_eq!(
+                serde_json::to_string(&effort).unwrap(),
+                format!("\"{}\"", effort.as_str())
+            );
+            assert_eq!(
+                serde_json::from_str::<PluginReasoningEffort>(&format!("\"{}\"", effort.as_str()))
+                    .unwrap(),
+                effort
+            );
+        }
+        assert_eq!(PluginReasoningEffort::ALL.len(), 8);
+        for invalid in [
+            "", " none", "none ", "NONE", "xHigh", "max", "héllo", "ultra\n",
+        ] {
+            assert!(PluginReasoningEffort::parse(invalid).is_err(), "{invalid}");
+        }
+        assert!(serde_json::from_str::<PluginReasoningEffort>("\"max\"").is_err());
+    }
+
+    #[test]
+    fn model_services_cli_prefix_validates_profile_slugs() {
+        assert_eq!(
+            ModelServices::new("default").unwrap().cli_prefix().unwrap(),
+            "hermes"
+        );
+        assert_eq!(
+            ModelServices::new("work").unwrap().cli_prefix().unwrap(),
+            "hermes --profile work"
+        );
+        assert_eq!(
+            ModelServices::profile_cli_prefix("lab_2").unwrap(),
+            "hermes --profile lab_2"
+        );
+        for invalid in [
+            "",
+            " work",
+            "work ",
+            "bad name",
+            "bad;rm",
+            "bad\nname",
+            "-work",
+            "Work",
+            ".hidden",
+            "a/b",
+        ] {
+            assert!(ModelServices::new(invalid).is_err(), "{invalid:?}");
+            assert!(
+                ModelServices::profile_cli_prefix(invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_facts_from_home_reads_only_endpoint_and_region_values() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-6.2-astra\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".env"),
+            "OPENAI_BASE_URL=https://proxy.example.invalid/v1\nUNRELATED_SETTING=value\nAWS_REGION=us-east-1\n",
+        )
+        .unwrap();
+
+        let facts = ModelFacts::from_home(dir.path()).unwrap();
+        assert_eq!(
+            facts
+                .environment()
+                .get("OPENAI_BASE_URL")
+                .map(String::as_str),
+            Some("https://proxy.example.invalid/v1")
+        );
+        assert_eq!(
+            facts.environment().get("AWS_REGION").map(String::as_str),
+            Some("us-east-1")
+        );
+        assert!(!facts.environment().contains_key("UNRELATED_SETTING"));
+        assert_eq!(
+            facts
+                .service_tier("openai", "gpt-6.2-astra", "fast")
+                .unwrap(),
+            None
+        );
     }
 }

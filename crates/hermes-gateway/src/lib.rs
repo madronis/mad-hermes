@@ -19,6 +19,7 @@ pub mod guard;
 pub mod http_compression;
 pub mod media_upload;
 pub mod native_loops;
+pub mod plugin_platform_reconcile;
 pub mod protocol;
 pub mod public_status;
 pub(crate) mod responses_api;
@@ -42,9 +43,10 @@ pub use acp::*;
 pub use adapters::*;
 pub use change_notice::{
     ALWAYS_EXCLUDED_TREE_WORKER_SOURCES, ChangeNoticeLog, DELEGATE_CHILD_WORKER_SOURCES,
-    MAX_DELTA_SESSION_IDS, MAX_TRACKED_ROWS, ProfileSessionSig, ProfileSessionsChange,
-    SessionFingerprint, affects_project_tree, diff_profile_sessions, filter_session_listing,
-    has_lineage_transition, include_session_in_listing, is_tree_excluded_worker,
+    MAX_DELTA_SESSION_IDS, MAX_PROFILE_NAME_BYTES, MAX_TRACKED_PROFILES, MAX_TRACKED_ROWS,
+    ProfileSessionSig, ProfileSessionsChange, SessionFingerprint, affects_project_tree,
+    diff_profile_sessions, filter_session_listing, has_lineage_transition,
+    include_session_in_listing, is_tree_excluded_worker,
 };
 pub use compression_lock::{
     CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
@@ -58,8 +60,9 @@ pub use guard::*;
 pub use http_compression::{
     CACHE_CONTROL_NO_CACHE, CompressionRequest, CompressionResponse, ConditionalRevalidation,
     MAX_ACCEPT_ENCODING_BYTES, MIN_GZIP_BYTES, RepresentationHeaders, VARY_ACCEPT_ENCODING,
-    accepts_gzip, build_etag, content_digest, evaluate_revalidation, if_none_match_matches,
-    should_compress_response,
+    accepts_gzip, build_etag, content_digest, evaluate_revalidation,
+    evaluate_revalidation_for_response, if_match_matches, if_none_match_matches, merge_vary,
+    safe_cache_control, should_compress_response,
 };
 pub use media_upload::{
     DEFAULT_MEDIA_PREPARATION_PERMITS, DEFAULT_OUTBOUND_MEDIA_MAX_BYTES, MultipartBody,
@@ -73,6 +76,16 @@ pub use native_loops::{
     MAX_NATIVE_WEBHOOK_BODY_BYTES, NATIVE_INGRESS_QUEUE_CAPACITY, NATIVE_LOOP_TRANSPORT,
     NATIVE_WEBHOOK_PREFIX, NativeInboundTurn, NativeLoopConfig, NativeLoopPlatform,
     NativeLoopSupervisor, NativeSenderPolicy, NativeTurnHandler, SimplexLoopConfig,
+};
+pub use plugin_platform_reconcile::{
+    ActivationLiveStatus, BuildPrintInput, DashboardPluginServiceBinding, DashboardServiceRequest,
+    EnvApplication, MAX_BLOCKED_REASON_BYTES, MAX_DECLARED_ENV_KEYS, MAX_ENV_KEY_BYTES,
+    MAX_PLUGIN_PLATFORMS, PlatformBuildPrint, PlatformPlan, PlatformRegistration,
+    PlatformRegistrySnapshot, PluginEnvScope, PluginManifestDeclarations, PluginProfileScope,
+    ReconcileLedger, ReconcileReceipt, apply_plugin_scoped_env_changes,
+    compute_platform_build_print, owned_platforms, plan_platform_changes,
+    reconcile_plugin_platforms, record_platform_retired, record_start_failure,
+    record_start_success, sanitize_blocked_reason,
 };
 pub use protocol::*;
 pub use server::*;

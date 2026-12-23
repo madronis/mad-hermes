@@ -5,6 +5,7 @@ use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -80,6 +81,22 @@ const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(3);
 /// Polling cadence of the bounded, non-Tokio reap child wait.
 const DOCKER_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Environment variables forwarded to Docker cleanup child processes.
+const DOCKER_REAP_ENV_ALLOWLIST: [&str; 7] = [
+    "PATH",
+    "HOME",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "XDG_RUNTIME_DIR",
+];
+
+/// Maximum number of detached Docker cleanup threads that may coexist.
+const MAX_DETACHED_REAPS: usize = 32;
+
+static ACTIVE_DETACHED_REAPS: AtomicUsize = AtomicUsize::new(0);
+
 /// Docker-backed isolated terminal using a hardened, networkless container.
 ///
 /// The container rootfs stays read-only with no network, dropped
@@ -106,7 +123,8 @@ impl DockerTerminal {
     ///
     /// The workspace bind mount starts unset and the memory and PID ceilings
     /// start at [`DEFAULT_DOCKER_MEMORY_MB`] and [`DEFAULT_DOCKER_PIDS_LIMIT`].
-    /// The output bound is clamped to `1..=MAX_OUTPUT_BYTES`.
+    /// The timeout bound is clamped to `1..=MAX_TIMEOUT_SECS`; the output bound
+    /// is clamped to `1..=MAX_OUTPUT_BYTES`.
     pub fn with_limits(
         image: impl Into<String>,
         default_timeout_secs: u64,
@@ -114,7 +132,7 @@ impl DockerTerminal {
     ) -> Self {
         Self {
             image: image.into(),
-            default_timeout_secs,
+            default_timeout_secs: default_timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
             default_max_output_bytes: default_max_output_bytes.clamp(1, MAX_OUTPUT_BYTES),
             workspace_mount: None,
             memory_mb: DEFAULT_DOCKER_MEMORY_MB,
@@ -414,7 +432,8 @@ impl SshTerminal {
     ///
     /// Optional port, identity-file, and remote working-directory settings
     /// default to `None` and can be attached with the `with_*` builders. The
-    /// output bound is clamped to `1..=MAX_OUTPUT_BYTES`.
+    /// timeout bound is clamped to `1..=MAX_TIMEOUT_SECS`; the output bound is
+    /// clamped to `1..=MAX_OUTPUT_BYTES`.
     pub fn with_limits(
         target: impl Into<String>,
         default_timeout_secs: u64,
@@ -422,7 +441,7 @@ impl SshTerminal {
     ) -> Self {
         Self {
             target: target.into(),
-            default_timeout_secs,
+            default_timeout_secs: default_timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
             default_max_output_bytes: default_max_output_bytes.clamp(1, MAX_OUTPUT_BYTES),
             port: None,
             identity_file: None,
@@ -550,7 +569,8 @@ impl SshTerminal {
     ///
     /// Commands always run through POSIX `sh -c` with single-quote escaping,
     /// and empty or whitespace-only commands are rejected before any remote
-    /// shell can interpret them. Commands and working directories carrying
+    /// shell can interpret them. ASCII control characters other than newline
+    /// and tab are rejected. Commands and working directories carrying
     /// non-POSIX quote-breakout sequences (a backslash immediately preceding
     /// a single quote, or a trailing backslash) are rejected fail-closed so a
     /// `fish`-, `csh`-, or `tcsh`-style login shell on the remote host can
@@ -567,6 +587,16 @@ impl SshTerminal {
         if req.command.trim().is_empty() {
             return Err(TerminalErr::InvalidRequest(
                 "SSH command must not be empty".to_owned(),
+            ));
+        }
+        if req
+            .command
+            .chars()
+            .any(|character| character.is_ascii_control() && !matches!(character, '\n' | '\t'))
+        {
+            return Err(TerminalErr::InvalidRequest(
+                "SSH command must not contain ASCII control characters other than newline and tab"
+                    .to_owned(),
             ));
         }
         if contains_non_posix_quote_escape(&req.command) {
@@ -651,7 +681,8 @@ impl KubernetesTerminal {
 
     /// Create a Kubernetes backend with explicit timeout and output bounds.
     ///
-    /// The output bound is clamped to `1..=MAX_OUTPUT_BYTES`.
+    /// The timeout bound is clamped to `1..=MAX_TIMEOUT_SECS`; the output bound
+    /// is clamped to `1..=MAX_OUTPUT_BYTES`.
     pub fn with_limits(
         namespace: impl Into<String>,
         pod: impl Into<String>,
@@ -662,7 +693,7 @@ impl KubernetesTerminal {
             namespace: namespace.into(),
             pod: pod.into(),
             container: None,
-            default_timeout_secs,
+            default_timeout_secs: default_timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
             default_max_output_bytes: default_max_output_bytes.clamp(1, MAX_OUTPUT_BYTES),
             secrets: None,
         }
@@ -796,8 +827,9 @@ async fn run_remote_argv(
     });
     let max_output_bytes = req
         .max_output_bytes
-        .unwrap_or(default_max_output_bytes)
-        .min(default_max_output_bytes);
+        .map_or(default_max_output_bytes, |requested| {
+            requested.clamp(1, default_max_output_bytes)
+        });
     let env = BTreeMap::new();
     let secrets = RedactScopes::new(req.secrets.clone(), backend_secrets);
     run_argv_with_options(
@@ -885,10 +917,23 @@ impl DockerReapStep {
         self.argv.last().map_or("<unknown>", String::as_str)
     }
 
-    /// Build the shell-free cleanup command for this step.
+    /// Build the shell-free cleanup command with a minimal inherited environment.
     fn command(&self) -> Option<std::process::Command> {
+        self.command_with_environment(|key| std::env::var_os(key))
+    }
+
+    fn command_with_environment<F>(&self, environment: F) -> Option<std::process::Command>
+    where
+        F: Fn(&str) -> Option<std::ffi::OsString>,
+    {
         let (program, args) = self.argv.split_first()?;
         let mut command = std::process::Command::new(program);
+        command.env_clear();
+        for key in DOCKER_REAP_ENV_ALLOWLIST {
+            if let Some(value) = environment(key) {
+                command.env(key, value);
+            }
+        }
         command
             .args(args)
             .stdin(Stdio::null())
@@ -1018,17 +1063,47 @@ fn wait_child_bounded(child: &mut std::process::Child, timeout: Duration) {
     }
 }
 
+struct DetachedReapSlot;
+
+impl DetachedReapSlot {
+    fn reserve() -> Option<Self> {
+        ACTIVE_DETACHED_REAPS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                if active < MAX_DETACHED_REAPS {
+                    Some(active + 1)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
+        Some(Self)
+    }
+}
+
+impl Drop for DetachedReapSlot {
+    fn drop(&mut self) {
+        ACTIVE_DETACHED_REAPS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Synchronous fallback cleanup outside a Tokio runtime context.
 ///
 /// Runs both cleanup steps on a detached helper thread so dropping the guard
-/// never blocks the dropping thread. Each step gets its own dedicated budget
-/// from [`docker_reap_steps`], and [`wait_child_bounded`] kills and reaps a
-/// child that outlives that budget, so a hung `docker kill` can neither skip
-/// the forced removal nor leak the thread indefinitely.
+/// never blocks the dropping thread. At most [`MAX_DETACHED_REAPS`] helper
+/// threads coexist, and each releases its reservation on exit. Each step gets
+/// its own dedicated budget from [`docker_reap_steps`], and
+/// [`wait_child_bounded`] kills and reaps a child that outlives that budget, so
+/// a hung `docker kill` can neither skip the forced removal nor leak the thread
+/// indefinitely.
 fn reap_docker_container_detached(name: String) {
+    let Some(slot) = DetachedReapSlot::reserve() else {
+        tracing::debug!("detached Docker container reap limit reached");
+        return;
+    };
     let spawned = std::thread::Builder::new()
         .name("hermes-docker-reap".to_owned())
         .spawn(move || {
+            let _slot = slot;
             for step in docker_reap_steps(&name) {
                 let Some(mut command) = step.command() else {
                     continue;
@@ -1234,11 +1309,12 @@ const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 26] = [
 /// Host directories that are too broad to expose as a workspace even though
 /// their subdirectories stay eligible (for example `/tmp` scratch dirs and
 /// macOS `/private/var/folders/...` temporary directories).
-const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 9] = [
+const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 10] = [
     "/",
     "/home",
     "/tmp",
     "/var",
+    "/var/home",
     "/var/tmp",
     "/Users",
     "/private/tmp",
@@ -1246,18 +1322,23 @@ const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 9] = [
     "/private/var/tmp",
 ];
 
-/// Direct-user home roots whose children (`/home/<user>`, `/Users/<user>`) are
-/// entire user home directories and must never be mounted.
-const DOCKER_MOUNT_BLOCKED_HOME_ROOTS: [&str; 2] = ["/home", "/Users"];
+/// Direct-user home roots and their children (`/home/<user>`, `/Users/<user>`,
+/// and `/var/home/<user>`) must never be mounted.
+const DOCKER_MOUNT_BLOCKED_HOME_ROOTS: [&str; 3] = ["/home", "/Users", "/var/home"];
 
 /// Credential directory and file names rejected case-insensitively as any
 /// component of a mount source.
-const DOCKER_MOUNT_BLOCKED_COMPONENTS: [&str; 10] = [
+const DOCKER_MOUNT_BLOCKED_COMPONENTS: [&str; 15] = [
     ".ssh",
     ".gnupg",
     ".aws",
+    ".azure",
+    ".gcloud",
+    ".terraform.d",
+    ".pki",
     ".kube",
     ".docker",
+    ".config",
     ".codex",
     ".git-credentials",
     ".netrc",
@@ -1271,6 +1352,36 @@ fn contains_forbidden_mount_char(value: &str) -> bool {
     })
 }
 
+fn path_component_eq_insensitive(left: Component<'_>, right: Component<'_>) -> bool {
+    match (left, right) {
+        (Component::Normal(left), Component::Normal(right)) => left.eq_ignore_ascii_case(right),
+        (left, right) => left == right,
+    }
+}
+
+fn path_eq_insensitive(left: &Path, right: &Path) -> bool {
+    let mut left = left.components();
+    let mut right = right.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(left), Some(right)) if path_component_eq_insensitive(left, right) => {}
+            _ => return false,
+        }
+    }
+}
+
+fn path_starts_with_insensitive(path: &Path, prefix: &Path) -> bool {
+    let mut path = path.components();
+    for expected in prefix.components() {
+        match path.next() {
+            Some(actual) if path_component_eq_insensitive(actual, expected) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn check_docker_mount_blocklist(path: &Path) -> HermesResult<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     check_docker_mount_blocklist_with_home(path, home.as_deref())
@@ -1278,35 +1389,33 @@ fn check_docker_mount_blocklist(path: &Path) -> HermesResult<()> {
 
 fn check_docker_mount_blocklist_with_home(path: &Path, home: Option<&Path>) -> HermesResult<()> {
     for exact in DOCKER_MOUNT_BLOCKED_EXACT {
-        if path == Path::new(exact) {
+        if path_eq_insensitive(path, Path::new(exact)) {
             return Err(HermesError::Security(format!(
                 "docker workspace mount source {exact} is a sensitive host root and must not be mounted"
             )));
         }
     }
     for blocked in DOCKER_MOUNT_BLOCKED_ROOTS {
-        if path.starts_with(blocked) {
+        if path_starts_with_insensitive(path, Path::new(blocked)) {
             return Err(HermesError::Security(format!(
-                "docker workspace mount source {} is inside sensitive host path {blocked}",
-                path.display()
+                "docker workspace mount source is inside sensitive host path {blocked}"
             )));
         }
     }
     for root in DOCKER_MOUNT_BLOCKED_HOME_ROOTS {
-        if is_direct_child_of(path, Path::new(root)) {
+        if path_eq_insensitive(path, Path::new(root)) || is_direct_child_of(path, Path::new(root)) {
             return Err(HermesError::Security(format!(
-                "docker workspace mount source {} is an entire user home directory under {root} and must not be mounted",
-                path.display()
+                "docker workspace mount source is the user home root {root} or one of its direct children and must not be mounted"
             )));
         }
     }
     if let Some(home) = home
-        && is_same_host_path(path, home)
+        && (path_starts_with_insensitive(home, path) || is_same_host_path(path, home))
     {
-        return Err(HermesError::Security(format!(
-            "docker workspace mount source {} is the current user home directory and must not be mounted",
-            path.display()
-        )));
+        return Err(HermesError::Security(
+            "docker workspace mount source is the current user home directory or one of its ancestors and must not be mounted"
+                .to_owned(),
+        ));
     }
     for component in path.components() {
         if let Component::Normal(segment) = component
@@ -1315,48 +1424,71 @@ fn check_docker_mount_blocklist_with_home(path: &Path, home: Option<&Path>) -> H
                 .iter()
                 .any(|blocked| segment.eq_ignore_ascii_case(blocked))
         {
-            return Err(HermesError::Security(format!(
-                "docker workspace mount source {} must not expose credential path '{segment}'",
-                path.display()
-            )));
+            return Err(HermesError::Security(
+                "docker workspace mount source must not expose credential files or directories"
+                    .to_owned(),
+            ));
         }
     }
     Ok(())
 }
 
-/// Return whether `path` has `parent` as its exact parent directory.
+/// Return whether `path` has `parent` as its exact parent directory, comparing
+/// normal components with ASCII case folding.
 fn is_direct_child_of(path: &Path, parent: &Path) -> bool {
-    let mut path_components = path.components();
-    let mut parent_components = parent.components();
-    loop {
-        match (parent_components.next(), path_components.next()) {
-            (None, Some(Component::Normal(_))) => return path_components.next().is_none(),
-            (Some(expected), Some(actual)) if expected == actual => {}
-            _ => return false,
-        }
-    }
+    path_starts_with_insensitive(path, parent)
+        && path
+            .parent()
+            .is_some_and(|actual| path_eq_insensitive(actual, parent))
 }
 
 /// Return whether two host paths refer to the same location, comparing
 /// canonical forms when both paths exist.
 fn is_same_host_path(path: &Path, other: &Path) -> bool {
-    if path == other {
+    if path_eq_insensitive(path, other) {
         return true;
     }
     match (std::fs::canonicalize(path), std::fs::canonicalize(other)) {
-        (Ok(path), Ok(other)) => path == other,
+        (Ok(path), Ok(other)) => path_eq_insensitive(&path, &other),
         _ => false,
     }
+}
+
+#[cfg(unix)]
+fn validate_docker_mount_ancestors(canonical: &Path) -> HermesResult<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    for ancestor in canonical.ancestors() {
+        let metadata = std::fs::metadata(ancestor).map_err(|error| {
+            HermesError::Security(format!(
+                "docker workspace mount source ancestor permissions could not be inspected: {error}"
+            ))
+        })?;
+        if !metadata.is_dir() {
+            return Err(HermesError::Security(
+                "docker workspace mount source ancestors must remain directories".to_owned(),
+            ));
+        }
+        let mode = metadata.mode();
+        if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+            return Err(HermesError::Security(
+                "docker workspace mount source has a world-writable ancestor without the sticky bit"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn revalidate_configured_docker_mount(configured: &Path) -> HermesResult<PathBuf> {
     let canonical = validate_docker_mount_source(configured)?;
     if canonical != configured {
-        return Err(HermesError::Security(format!(
-            "docker workspace mount source {} changed target since configuration",
-            configured.display()
-        )));
+        return Err(HermesError::Security(
+            "docker workspace mount source changed target since configuration".to_owned(),
+        ));
     }
+    #[cfg(unix)]
+    validate_docker_mount_ancestors(&canonical)?;
     Ok(canonical)
 }
 
@@ -1369,9 +1501,10 @@ fn revalidate_configured_docker_mount(configured: &Path) -> HermesResult<PathBuf
 /// dereference a trailing-slash symlink; `symlink_metadata` must report an
 /// existing non-symlink directory; the canonicalized path must repeat those
 /// character rules and pass [`check_docker_mount_blocklist`], which also
-/// rejects entire user home directories (`/home/<user>`, `/Users/<user>`, and
-/// `$HOME`). The canonical path is returned on success so callers mount
-/// exactly what was checked.
+/// rejects user home roots (`/home`, `/Users`, and `/var/home`), entire user
+/// home directories (`/home/<user>`, `/Users/<user>`, `/var/home/<user>`, and
+/// `$HOME`) plus ancestors of `$HOME`. The canonical path is returned on
+/// success so callers mount exactly what was checked.
 fn validate_docker_mount_source(path: &Path) -> HermesResult<PathBuf> {
     let Some(raw) = path.to_str() else {
         return Err(HermesError::Validation(
@@ -1384,9 +1517,10 @@ fn validate_docker_mount_source(path: &Path) -> HermesResult<PathBuf> {
         ));
     }
     if contains_forbidden_mount_char(raw) {
-        return Err(HermesError::Security(format!(
-            "docker workspace mount source {raw:?} must not contain control characters, quotes, or the ',', ':', '=' mount-spec separators"
-        )));
+        return Err(HermesError::Security(
+            "docker workspace mount source must not contain control characters, quotes, or the ',', ':', '=' mount-spec separators"
+                .to_owned(),
+        ));
     }
     // Strip trailing `/` and `/.` so POSIX `lstat(2)` inspects the symlink
     // itself rather than dereferencing through the trailing separator.
@@ -1401,26 +1535,22 @@ fn validate_docker_mount_source(path: &Path) -> HermesResult<PathBuf> {
     };
     let metadata = std::fs::symlink_metadata(check_path).map_err(|error| {
         HermesError::Validation(format!(
-            "docker workspace mount source {} is not an accessible directory: {error}",
-            path.display()
+            "docker workspace mount source is not an accessible directory: {error}"
         ))
     })?;
     if metadata.is_symlink() {
-        return Err(HermesError::Security(format!(
-            "docker workspace mount source {} must not be a symlink",
-            path.display()
-        )));
+        return Err(HermesError::Security(
+            "docker workspace mount source must not be a symlink".to_owned(),
+        ));
     }
     if !metadata.is_dir() {
-        return Err(HermesError::Validation(format!(
-            "docker workspace mount source {} must be a directory",
-            path.display()
-        )));
+        return Err(HermesError::Validation(
+            "docker workspace mount source must be a directory".to_owned(),
+        ));
     }
     let canonical = std::fs::canonicalize(check_path).map_err(|error| {
         HermesError::Validation(format!(
-            "docker workspace mount source {} could not be canonicalized: {error}",
-            path.display()
+            "docker workspace mount source could not be canonicalized: {error}"
         ))
     })?;
     let Some(canonical_raw) = canonical.to_str() else {
@@ -1429,9 +1559,10 @@ fn validate_docker_mount_source(path: &Path) -> HermesResult<PathBuf> {
         ));
     };
     if contains_forbidden_mount_char(canonical_raw) {
-        return Err(HermesError::Security(format!(
-            "docker workspace mount source {canonical_raw:?} canonicalizes to a path with control characters, quotes, or mount-spec separators"
-        )));
+        return Err(HermesError::Security(
+            "docker workspace mount source canonicalizes to a path with control characters, quotes, or mount-spec separators"
+                .to_owned(),
+        ));
     }
     check_docker_mount_blocklist(&canonical)?;
     Ok(canonical)
@@ -1441,6 +1572,11 @@ pub(crate) fn validate_ssh_target(target: &str) -> Result<(), TerminalErr> {
     if target.is_empty() || target.len() > 255 {
         return Err(TerminalErr::InvalidRequest(
             "ssh target must contain between 1 and 255 bytes".to_owned(),
+        ));
+    }
+    if target.contains("://") || target.contains('/') {
+        return Err(TerminalErr::InvalidRequest(
+            "ssh target must be [user@]host, not a URI".to_owned(),
         ));
     }
     if target.starts_with('-') {
@@ -1583,9 +1719,9 @@ fn validate_kubernetes_namespace(namespace: &str) -> Result<(), TerminalErr> {
     if is_dns_label(namespace) {
         Ok(())
     } else {
-        Err(TerminalErr::InvalidRequest(format!(
-            "invalid Kubernetes namespace '{namespace}'"
-        )))
+        Err(TerminalErr::InvalidRequest(
+            "Kubernetes namespace must be an RFC 1123 DNS label".to_owned(),
+        ))
     }
 }
 
@@ -1598,9 +1734,9 @@ fn validate_kubernetes_pod(pod: &str) -> Result<(), TerminalErr> {
     if pod.split('.').all(is_dns_label) {
         Ok(())
     } else {
-        Err(TerminalErr::InvalidRequest(format!(
-            "invalid Kubernetes pod '{pod}'"
-        )))
+        Err(TerminalErr::InvalidRequest(
+            "Kubernetes pod name must contain only RFC 1123 DNS labels".to_owned(),
+        ))
     }
 }
 
@@ -1608,9 +1744,9 @@ fn validate_kubernetes_container(container: &str) -> Result<(), TerminalErr> {
     if is_dns_label(container) {
         Ok(())
     } else {
-        Err(TerminalErr::InvalidRequest(format!(
-            "invalid Kubernetes container '{container}'"
-        )))
+        Err(TerminalErr::InvalidRequest(
+            "Kubernetes container name must be an RFC 1123 DNS label".to_owned(),
+        ))
     }
 }
 
@@ -3155,5 +3291,216 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "bounded wait ran for {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn ssh_remote_command_rejects_ascii_controls_except_newline_and_tab() {
+        let terminal = SshTerminal::new("ops@example.com");
+        for command in [
+            "echo nul\0byte",
+            "echo carriage\rreturn",
+            "echo escape\x1b",
+            "echo delete\x7f",
+        ] {
+            assert!(
+                matches!(
+                    terminal.remote_command(&request(command)),
+                    Err(TerminalErr::InvalidRequest(_))
+                ),
+                "accepted command {command:?}"
+            );
+        }
+
+        let command = "printf first\nsecond\tend";
+        assert_eq!(
+            terminal.remote_command(&request(command)).unwrap(),
+            format!("sh -c '{command}'")
+        );
+    }
+
+    #[test]
+    fn docker_mount_blocklist_folds_ascii_case_and_covers_new_sensitive_paths() {
+        for blocked in [
+            "/Private/Etc",
+            "/private/ETC/ssh",
+            "/users/alice",
+            "/USERS/alice",
+            "/home",
+            "/Users",
+            "/var/home",
+            "/VAR/HOME",
+            "/var/home/.",
+            "/var/home/alice",
+            "/VAR/HOME/alice",
+            "/tmp/work/.azure",
+            "/tmp/work/.Gcloud",
+            "/tmp/work/.Terraform.D",
+            "/tmp/work/.PKI",
+            "/tmp/work/.Config",
+        ] {
+            assert!(
+                matches!(
+                    check_docker_mount_blocklist_with_home(Path::new(blocked), None),
+                    Err(HermesError::Security(_))
+                ),
+                "blocklist accepted {blocked:?}"
+            );
+        }
+
+        let home = Path::new("/data/users/alice");
+        for blocked in ["/data", "/data/users", "/DATA/USERS", "/data/users/alice"] {
+            assert!(
+                matches!(
+                    check_docker_mount_blocklist_with_home(Path::new(blocked), Some(home)),
+                    Err(HermesError::Security(_))
+                ),
+                "accepted HOME ancestor {blocked:?}"
+            );
+        }
+        assert!(
+            check_docker_mount_blocklist_with_home(
+                Path::new("/data/users/alice/projects/app"),
+                Some(home),
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_mount_revalidation_checks_world_writable_ancestor_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = tempdir().unwrap();
+        let project = workspace.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let terminal = DockerTerminal::new("alpine:3.20")
+            .with_workspace_mount(&project, true)
+            .unwrap();
+
+        let mut permissions = std::fs::metadata(&project).unwrap().permissions();
+        permissions.set_mode(0o777);
+        std::fs::set_permissions(&project, permissions.clone()).unwrap();
+        assert!(matches!(terminal.validate(), Err(HermesError::Security(_))));
+
+        permissions.set_mode(0o1777);
+        std::fs::set_permissions(&project, permissions).unwrap();
+        terminal.validate().unwrap();
+        assert!(terminal.build_argv(&request("pwd")).is_ok());
+    }
+
+    #[test]
+    fn terminal_with_limits_clamps_zero_timeout_and_output_to_one() {
+        let docker = DockerTerminal::with_limits("alpine:3.20", 0, 0);
+        assert_eq!(docker.default_timeout_secs, 1);
+        assert_eq!(docker.default_max_output_bytes, 1);
+
+        let ssh = SshTerminal::with_limits("ops@example.com", 0, 0);
+        assert_eq!(ssh.default_timeout_secs, 1);
+        assert_eq!(ssh.default_max_output_bytes, 1);
+
+        let kubernetes = KubernetesTerminal::with_limits("sandbox", "runner-1", 0, 0);
+        assert_eq!(kubernetes.default_timeout_secs, 1);
+        assert_eq!(kubernetes.default_max_output_bytes, 1);
+    }
+
+    #[tokio::test]
+    async fn run_remote_argv_clamps_zero_output_limit_to_one_byte() {
+        use crate::bounded::TRUNCATION_MARKER;
+
+        let mut req = request("");
+        req.max_output_bytes = Some(0);
+        let argv = vec!["sh".to_owned(), "-c".to_owned(), "printf ab".to_owned()];
+        let output = run_remote_argv(&argv, &req, 5, 64, "ssh", None)
+            .await
+            .unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert!(output.truncated);
+        assert_eq!(output.stdout.replace(TRUNCATION_MARKER, ""), "b");
+    }
+
+    #[test]
+    fn docker_reap_command_forwards_only_its_environment_allowlist() {
+        use std::ffi::{OsStr, OsString};
+
+        let ambient = BTreeMap::from([
+            ("PATH", OsString::from("/usr/bin:/bin")),
+            ("HOME", OsString::from("/tmp/reap-home")),
+            ("LD_PRELOAD", OsString::from("/tmp/injected.so")),
+            ("CUSTOM_REAP_SECRET", OsString::from("must-not-leak")),
+        ]);
+        let steps = docker_reap_steps("hermes-exec-00000000-0000-4000-8000-000000000000");
+        for step in &steps {
+            let command = step
+                .command_with_environment(|key| ambient.get(key).cloned())
+                .unwrap();
+            let forwarded = |key: &str| {
+                command
+                    .get_envs()
+                    .find(|(k, _)| *k == OsStr::new(key))
+                    .and_then(|(_, v)| v)
+            };
+            assert_eq!(forwarded("PATH"), Some(OsStr::new("/usr/bin:/bin")));
+            assert_eq!(forwarded("HOME"), Some(OsStr::new("/tmp/reap-home")));
+            assert!(forwarded("LD_PRELOAD").is_none());
+            assert!(forwarded("CUSTOM_REAP_SECRET").is_none());
+            assert_eq!(command.get_envs().count(), 2);
+        }
+    }
+
+    #[test]
+    fn ssh_target_rejects_uris_and_paths() {
+        for target in ["ssh://attacker@169.254.169.254:2222", "host/path"] {
+            let error = validate_ssh_target(target).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    TerminalErr::InvalidRequest(message)
+                        if message == "ssh target must be [user@]host, not a URI"
+                ),
+                "accepted SSH target {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detached_reap_slot_reservations_are_bounded_and_released() {
+        let initial = ACTIVE_DETACHED_REAPS.load(Ordering::Acquire);
+        assert!(initial < MAX_DETACHED_REAPS);
+        let mut reservations = Vec::with_capacity(MAX_DETACHED_REAPS - initial);
+        for _ in initial..MAX_DETACHED_REAPS {
+            reservations.push(DetachedReapSlot::reserve().unwrap());
+        }
+        assert_eq!(
+            ACTIVE_DETACHED_REAPS.load(Ordering::Acquire),
+            MAX_DETACHED_REAPS
+        );
+        assert!(DetachedReapSlot::reserve().is_none());
+
+        drop(reservations.pop().unwrap());
+        assert_eq!(
+            ACTIVE_DETACHED_REAPS.load(Ordering::Acquire),
+            MAX_DETACHED_REAPS - 1
+        );
+        reservations.push(DetachedReapSlot::reserve().unwrap());
+        drop(reservations);
+        assert_eq!(ACTIVE_DETACHED_REAPS.load(Ordering::Acquire), initial);
+    }
+
+    #[test]
+    fn validation_errors_do_not_echo_untrusted_inputs() {
+        let secret = "Secret-pre-redaction-value";
+        for error in [
+            validate_kubernetes_namespace(secret).unwrap_err(),
+            validate_kubernetes_pod(secret).unwrap_err(),
+            validate_kubernetes_container(secret).unwrap_err(),
+        ] {
+            assert!(!error.to_string().contains(secret));
+        }
+
+        let workspace = tempdir().unwrap();
+        let mount = workspace.path().join(secret);
+        let error = validate_docker_mount_source(&mount).unwrap_err();
+        assert!(!error.to_string().contains(secret));
     }
 }

@@ -107,7 +107,8 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     /// Whether the caller wants incremental stream chunks.
     pub stream: bool,
-    /// Optional reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, or `xhigh`).
+    /// Optional reasoning effort (`none`, `minimal`, `low`, `medium`, `high`,
+    /// `xhigh`, `ultra`, or `persistent`).
     /// Adapters trim, lowercase, and ignore unknown or non-ASCII values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -140,7 +141,7 @@ pub(crate) fn normalized_reasoning_effort(value: Option<&str>) -> Option<String>
     let normalized = effort.to_ascii_lowercase();
     matches!(
         normalized.as_str(),
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "ultra" | "persistent"
     )
     .then_some(normalized)
 }
@@ -758,6 +759,8 @@ mod tests {
             ("\tmedium\n", "medium"),
             ("HiGh", "high"),
             (" xhigh ", "xhigh"),
+            (" Ultra ", "ultra"),
+            ("PERSISTENT", "persistent"),
         ] {
             assert_eq!(
                 normalized_reasoning_effort(Some(raw)),

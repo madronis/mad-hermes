@@ -138,6 +138,53 @@ fn percent_decode_for_scrub(value: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&decoded).into_owned())
 }
 
+/// Return `value` with every valid `%XX` escape rewritten to one hex case, or
+/// `None` when no escape changes. Scrub needles covering a percent-encoded URL
+/// component are collected in both cases so a re-serialized diagnostic cannot
+/// evade a needle that only differs in `%2f` versus `%2F`.
+fn percent_hex_case_variant(value: &str, uppercase: bool) -> Option<String> {
+    if !value.contains('%') {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut variant = String::with_capacity(value.len());
+    let mut index = 0_usize;
+    let mut changed = false;
+    while index < bytes.len() {
+        if bytes.get(index) == Some(&b'%')
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).copied().and_then(hex_digit),
+                bytes.get(index + 2).copied().and_then(hex_digit),
+            )
+        {
+            let encode = |digit: u8| {
+                let ascii = if digit < 10 {
+                    b'0' + digit
+                } else {
+                    b'A' + (digit - 10)
+                };
+                if uppercase {
+                    char::from(ascii)
+                } else {
+                    char::from(ascii.to_ascii_lowercase())
+                }
+            };
+            variant.push('%');
+            variant.push(encode(high));
+            variant.push(encode(low));
+            index += 3;
+            changed = true;
+            continue;
+        }
+        let Some(character) = value.get(index..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        variant.push(character);
+        index += character.len_utf8();
+    }
+    changed.then_some(variant)
+}
+
 /// One collected scrub interval over the original diagnostic message.
 ///
 /// `replacement` is `Some` only for URL-form spans, which render the
@@ -192,8 +239,29 @@ impl UrlScrubNeedles {
 /// diagnostic instead of leaking the unscanned target. All URL-form needles
 /// collected by one `sanitize_url_message` call share the same replacement,
 /// so skipping a repeated needle can never drop a span with a different
-/// replacement.
+/// replacement. Every needle containing a valid percent escape is also scanned
+/// in its all-lowercase and all-uppercase hex forms, so re-serialized URLs
+/// cannot evade scrubbing on `%2f` versus `%2F` alone.
 fn collect_url_scrub_spans<'a>(
+    message: &str,
+    needle: &str,
+    replacement: Option<&'a str>,
+    spans: &mut Vec<UrlScrubSpan<'a>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    collect_url_scrub_spans_exact(message, needle, replacement, spans, needles);
+    for uppercase in [false, true] {
+        if let Some(variant) = percent_hex_case_variant(needle, uppercase)
+            && variant != needle
+        {
+            collect_url_scrub_spans_exact(message, &variant, replacement, spans, needles);
+        }
+    }
+}
+
+/// Collect spans for one exact scrub needle without expanding percent-escape
+/// case variants. Keeping this separate prevents variant expansion recursion.
+fn collect_url_scrub_spans_exact<'a>(
     message: &str,
     needle: &str,
     replacement: Option<&'a str>,
@@ -439,6 +507,158 @@ fn collect_userinfo_scrub_spans(
     }
 }
 
+/// Collect every credential-bearing fragment of a URL that could not be
+/// parsed, including delimited candidate tokens, userinfo before `@`, and
+/// query/fragment values after `?`/`#`.
+///
+/// A malformed authority can make `Url::parse` fail before structured URL
+/// component collection runs. Failing closed only on the exact raw string
+/// would still leak credentials echoed separately by the parser error, so this
+/// fallback deliberately over-collects short userinfo and all non-empty query
+/// or fragment values into the same capped, overlap-safe scrub pass.
+fn collect_malformed_url_scrub_spans<'a>(
+    message: &str,
+    raw_url: &str,
+    replacement: &'a str,
+    spans: &mut Vec<UrlScrubSpan<'a>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    collect_url_scrub_spans(message, raw_url, Some(replacement), spans, needles);
+    for token in raw_url.split(|character: char| {
+        character.is_whitespace()
+            || matches!(character, '@' | ':' | '/' | '?' | '#' | '&' | ';' | '=')
+    }) {
+        if token.is_empty() || matches!(token, "http" | "https" | "ws" | "wss") {
+            continue;
+        }
+        if token.chars().count() >= 4 || token.contains([':', '@', '=', '?']) {
+            collect_url_scrub_spans(message, token, None, spans, needles);
+            collect_malformed_decoded_value(message, token, 4, None, spans, needles);
+        }
+    }
+    collect_malformed_userinfo_scrub_spans(message, raw_url, spans, needles);
+    collect_malformed_query_and_fragment_scrub_spans(message, raw_url, spans, needles);
+}
+
+/// Collect one percent-decoded form of a malformed-URL component when it
+/// differs and still meets the requested minimum character length.
+fn collect_malformed_decoded_value<'a>(
+    message: &str,
+    value: &str,
+    min_chars: usize,
+    replacement: Option<&'a str>,
+    spans: &mut Vec<UrlScrubSpan<'a>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    if let Some(decoded) = percent_decode_for_scrub(value)
+        && decoded != value
+        && decoded.chars().count() >= min_chars
+    {
+        collect_url_scrub_spans(message, &decoded, replacement, spans, needles);
+    }
+}
+
+/// Collect the complete authority before the final `@` plus its username and
+/// password components. Credentials in a malformed URL are scrubbed at every
+/// non-empty length, with no prose-friendly minimum threshold.
+fn collect_malformed_userinfo_scrub_spans(
+    message: &str,
+    raw_url: &str,
+    spans: &mut Vec<UrlScrubSpan<'_>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    let before_query = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
+    let Some(at) = before_query.rfind('@') else {
+        return;
+    };
+    let Some(prefix) = before_query.get(..at) else {
+        return;
+    };
+    let authority = prefix.rsplit(['/', '\\']).next().unwrap_or(prefix);
+    if authority.is_empty() {
+        return;
+    }
+    collect_url_scrub_spans(message, authority, None, spans, needles);
+    let with_at = format!("{authority}@");
+    collect_url_scrub_spans(message, &with_at, None, spans, needles);
+    collect_malformed_decoded_value(message, authority, 1, None, spans, needles);
+
+    if let Some((username, password)) = authority.split_once(':') {
+        for credential in [username, password] {
+            if credential.is_empty() {
+                continue;
+            }
+            collect_url_scrub_spans(message, credential, None, spans, needles);
+            collect_malformed_decoded_value(message, credential, 1, None, spans, needles);
+        }
+    }
+}
+
+/// Collect the literal query, fragment, and every non-empty query or fragment
+/// value, splitting parameters on both `&` and `;`.
+fn collect_malformed_query_and_fragment_scrub_spans(
+    message: &str,
+    raw_url: &str,
+    spans: &mut Vec<UrlScrubSpan<'_>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    let (before_fragment, fragment) = match raw_url.split_once('#') {
+        Some((before_fragment, fragment)) => (before_fragment, Some(fragment)),
+        None => (raw_url, None),
+    };
+    if let Some(fragment) = fragment.filter(|value| !value.is_empty()) {
+        collect_url_scrub_spans(message, &format!("#{fragment}"), None, spans, needles);
+        collect_url_scrub_spans(message, fragment, None, spans, needles);
+        collect_malformed_query_values_scrub_spans(message, fragment, spans, needles);
+    }
+    if let Some((_, query)) = before_fragment
+        .split_once('?')
+        .filter(|(_, query)| !query.is_empty())
+    {
+        collect_url_scrub_spans(message, &format!("?{query}"), None, spans, needles);
+        collect_url_scrub_spans(message, query, None, spans, needles);
+        collect_malformed_query_values_scrub_spans(message, query, spans, needles);
+    }
+}
+
+/// Collect every non-empty value of a malformed query-like string. Values are
+/// always scrubbed because a parser-rejected URL cannot be proven free of
+/// credentials.
+fn collect_malformed_query_values_scrub_spans(
+    message: &str,
+    query: &str,
+    spans: &mut Vec<UrlScrubSpan<'_>>,
+    needles: &mut UrlScrubNeedles,
+) {
+    for parameter in query.split(['&', ';']) {
+        if parameter.is_empty() {
+            continue;
+        }
+        if parameter.chars().count() >= MIN_SCRUBBED_URL_VALUE_CHARS {
+            collect_url_scrub_spans(message, parameter, None, spans, needles);
+            if let Some(decoded) = percent_decode_query_for_scrub(parameter)
+                && decoded != parameter
+                && !decoded.is_empty()
+            {
+                collect_url_scrub_spans(message, &decoded, None, spans, needles);
+            }
+        }
+        let Some((_, value)) = parameter.split_once('=') else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        collect_url_scrub_spans(message, value, None, spans, needles);
+        if let Some(decoded) = percent_decode_query_for_scrub(value)
+            && decoded != value
+            && !decoded.is_empty()
+        {
+            collect_url_scrub_spans(message, &decoded, None, spans, needles);
+        }
+    }
+}
+
 /// Scrub a raw URL (credentials, path, query, and fragment) from a diagnostic
 /// string and pass the result through [`Redactor`].
 ///
@@ -449,7 +669,10 @@ fn collect_userinfo_scrub_spans(
 /// string cannot survive either. Query-parameter names count as sensitive
 /// in raw and percent-decoded form, so `?to%6ben=` scrubs like `?token=`,
 /// queries split on both `&` and `;`, and valueless query segments are
-/// scrubbed like values.
+/// scrubbed like values. If the URL cannot be parsed at all, delimiter-based
+/// candidate tokens, the complete userinfo before `@`, and every non-empty
+/// query or fragment value are scrubbed fail-closed instead of trusting the
+/// raw-string replacement alone.
 ///
 /// Every scrub target is matched against the original message once and the
 /// overlapping or adjacent spans merge into maximal intervals before a single
@@ -499,6 +722,9 @@ pub(crate) fn sanitize_url_message(message: &str, raw_url: &str) -> String {
             &mut spans,
             &mut needles,
         );
+    }
+    if parsed.is_none() {
+        collect_malformed_url_scrub_spans(message, trimmed, &replacement, &mut spans, &mut needles);
     }
     if let Some(url) = parsed.as_ref() {
         if url.as_str() != raw_url {
@@ -767,8 +993,26 @@ impl BrowserUrlPolicy {
                 HermesError::Protocol(format!("cannot parse built-in about:blank URL: {error}"))
             });
         }
-        let parsed = SsrfPolicy::validate_url(trimmed, self.allow_private)
+        let mut parsed = SsrfPolicy::validate_url(trimmed, self.allow_private)
             .map_err(|error| sanitize_url_error(error, trimmed))?;
+        let trailing_dot_host = match parsed.host() {
+            Some(Host::Domain(domain)) if domain.ends_with('.') => {
+                Some(domain.trim_end_matches('.').to_owned())
+            }
+            _ => None,
+        };
+        if let Some(stripped) = trailing_dot_host {
+            if stripped.is_empty() {
+                return Err(HermesError::Security(
+                    "browser URL host is empty after removing trailing dots".to_owned(),
+                ));
+            }
+            parsed.set_host(Some(stripped.as_str())).map_err(|error| {
+                HermesError::Security(format!(
+                    "browser URL host could not be canonicalized: {error}"
+                ))
+            })?;
+        }
         self.validate_domain(&parsed)?;
         Ok(parsed)
     }
@@ -790,6 +1034,8 @@ impl BrowserUrlPolicy {
                 .map_err(|error| sanitize_url_error(error, &raw_owned))
         })
         .await?;
+        self.validate_domain(&url)
+            .map_err(|error| sanitize_url_error(error, raw))?;
         ValidatedBrowserUrl::from_parts(url, addresses)
     }
 
@@ -926,16 +1172,12 @@ impl VaultPreviewRedactor {
         // deliberately reads both original scopes instead, so a persistent
         // value shadowed by a `<KEY>_FILE` mount in either scope still
         // participates and cannot leak an uncovered prefix.
-        let (mut merged, other) = if scope.allows_process_env_fallback() {
-            (scope.clone(), configured)
+        let (base, other) = if scope.allows_process_env_fallback() {
+            (scope, configured)
         } else {
-            (configured.clone(), scope)
+            (configured, scope)
         };
-        for key in other.keys() {
-            if let Some(value) = other.get(&key) {
-                retain_merged_secret(&mut merged, &key, value.as_str());
-            }
-        }
+        let merged = merge_redaction_scopes(base, other);
         let values = collect_secret_values_from_scopes(&[configured, scope], &env);
         let merged_spans = redact_overlapping_secret_values(input, &values);
         Redactor::redact_text(&merged_spans, Some(&merged))
@@ -999,15 +1241,54 @@ where
     }
 }
 
+/// Merge `other` into a clone of `base` for the final [`Redactor`] pass.
+///
+/// Effective keyed values are retained first, then every value exposed by
+/// [`SecretScope::redaction_values`] is retained as well. The latter includes
+/// persistent values shadowed by a `<KEY>_FILE` mount, which `get(key)` hides
+/// but [`SecretScope::redact`] still substitutes.
+fn merge_redaction_scopes(base: &SecretScope, other: &SecretScope) -> SecretScope {
+    let mut merged = base.clone();
+    for key in other.keys() {
+        if let Some(value) = other.get(&key) {
+            retain_merged_secret(&mut merged, &key, value.as_str());
+        }
+    }
+    for value in other.redaction_values() {
+        retain_merged_secret_value(&mut merged, value.as_str());
+    }
+    merged
+}
+
 /// Retain one non-base scope secret in the merged substitution scope.
 ///
 /// A key whose base-scope value differs keeps that base value and stores the
-/// other scope's value under a synthetic key, so both are redacted.
-/// Insertion cannot fail: keys come from `SecretScope::keys` and values from
-/// `SecretScope::get`, which already satisfy `SecretScope::set` validation.
+/// other scope's value under a synthetic key, so both are redacted. Identical
+/// values are never inserted twice, either under the requested key or under a
+/// second synthetic key.
 fn retain_merged_secret(merged: &mut SecretScope, key: &str, value: &str) {
-    if merged.get(key).is_none() {
-        merged.set(key, value).ok();
+    match merged.get(key) {
+        Some(existing) if existing.as_str() == value => return,
+        None => {
+            merged.set(key, value).ok();
+            return;
+        }
+        Some(_) => {}
+    }
+    retain_merged_secret_value(merged, value);
+}
+
+/// Retain a value that has no stable source key in the merged scope.
+///
+/// Values already present through any redaction entry are skipped, so a
+/// shadowed persistent value cannot generate a duplicate synthetic entry when
+/// its file-backed replacement is already present.
+fn retain_merged_secret_value(merged: &mut SecretScope, value: &str) {
+    if merged
+        .redaction_values()
+        .iter()
+        .any(|existing| existing.as_str() == value)
+    {
         return;
     }
     let mut index = 0_usize;
@@ -1152,18 +1433,14 @@ fn percent_encode_secret(value: &str, uppercase: bool) -> String {
     encoded
 }
 
-/// Append one secret value and its encoded variants to the overlap-safe
+/// Insert one secret value and its encoded variants into the overlap-safe
 /// substitution surface, skipping values shorter than the scope redaction
-/// threshold and variants already present.
-fn push_span_secret_value(values: &mut Vec<String>, value: &str) {
+/// threshold. The ordered set deduplicates variants in `O(log N)` per insert.
+fn push_span_secret_value(values: &mut BTreeSet<String>, value: &str) {
     if value.len() < MIN_SPAN_REDACTED_SECRET_BYTES {
         return;
     }
-    for variant in secret_redaction_variants(value) {
-        if !values.iter().any(|existing| existing == &variant) {
-            values.push(variant);
-        }
-    }
+    values.extend(secret_redaction_variants(value));
 }
 
 /// Collect every distinct secret value that [`SecretScope::redact`] would
@@ -1182,7 +1459,7 @@ fn collect_secret_values_from_scopes<F>(scopes: &[&SecretScope], env: F) -> Vec<
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut values: Vec<String> = Vec::new();
+    let mut values: BTreeSet<String> = BTreeSet::new();
     let mut fallback_process_env = false;
     for scope in scopes {
         for value in scope.redaction_values() {
@@ -1197,7 +1474,7 @@ where
             }
         }
     }
-    values
+    values.into_iter().collect()
 }
 
 /// Collect the secret surface of one scope.
@@ -1325,11 +1602,10 @@ fn is_screenshot_field(key: &str) -> bool {
 }
 
 /// Return `true` only when the entire value is strictly valid standard base64
-/// that decodes to pure PNG image bytes: either exactly the 8-byte PNG
-/// signature (`"iVBORw0KGgo="`) or one complete, well-formed PNG ending at its
-/// `IEND` chunk with no trailing bytes. Prefix matches never qualify, so
-/// appended text, secrets, or any other non-image payload is rejected and the
-/// value falls back to normal redaction.
+/// that decodes to one complete, well-formed PNG ending at its `IEND` chunk
+/// with no trailing bytes. A bare PNG signature, prefix matches, appended
+/// text, secrets, or any other non-image payload never qualify and fall back
+/// to normal redaction.
 fn is_valid_base64_png(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() < 12
@@ -1353,27 +1629,115 @@ fn is_valid_base64_png(value: &str) -> bool {
     {
         return false;
     }
-    if bytes == b"iVBORw0KGgo=" {
-        return true;
-    }
     let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(bytes) else {
         return false;
     };
     is_complete_png(&decoded)
 }
 
+/// Build the standard reflected IEEE CRC-32 lookup table
+/// (`0xEDB8_8320` polynomial) at compile time.
+#[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
+const fn build_png_crc32_table() -> [u32; 256] {
+    let mut table = [0_u32; 256];
+    let mut index = 0_usize;
+    while index < table.len() {
+        let mut crc = index as u32;
+        let mut bit = 0_u8;
+        while bit < 8 {
+            crc = if crc & 1 == 0 {
+                crc >> 1
+            } else {
+                (crc >> 1) ^ 0xEDB8_8320
+            };
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+}
+
+/// Precomputed CRC-32 lookup table shared by every PNG chunk validation.
+const PNG_CRC32_TABLE: [u32; 256] = build_png_crc32_table();
+
 /// Standard IEEE CRC-32 (reflected `0xEDB8_8320` polynomial) over the
 /// concatenation of `prefix` and `suffix`, as stored in PNG chunk trailers.
 fn png_crc32(prefix: &[u8], suffix: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
     for &byte in prefix.iter().chain(suffix) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let index = usize::try_from((crc ^ u32::from(byte)) & 0xFF).unwrap_or(0);
+        crc = (crc >> 8) ^ PNG_CRC32_TABLE.get(index).copied().unwrap_or(0);
     }
     !crc
+}
+
+/// Validate the 13-byte `IHDR` payload against the PNG specification.
+///
+/// Dimensions must be non-zero, at most 16,384 on either axis, and no more
+/// than 64 million pixels total. The color type and bit depth pair, compression
+/// method, filter method, and interlace method are all checked exactly.
+fn png_ihdr_is_valid(data: &[u8]) -> bool {
+    if data.len() != 13 {
+        return false;
+    }
+    let Some(width) = data
+        .get(0..4)
+        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+        .map(u32::from_be_bytes)
+    else {
+        return false;
+    };
+    let Some(height) = data
+        .get(4..8)
+        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+        .map(u32::from_be_bytes)
+    else {
+        return false;
+    };
+    if width == 0
+        || height == 0
+        || width > 16_384
+        || height > 16_384
+        || u64::from(width).saturating_mul(u64::from(height)) > 64_000_000
+    {
+        return false;
+    }
+    let (Some(&bit_depth), Some(&color_type), Some(&compression), Some(&filter), Some(&interlace)) = (
+        data.get(8),
+        data.get(9),
+        data.get(10),
+        data.get(11),
+        data.get(12),
+    ) else {
+        return false;
+    };
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    valid_depth && compression == 0 && filter == 0 && interlace <= 1
+}
+
+/// Validate the RFC 1950 zlib header at the start of the concatenated `IDAT`
+/// payload and require room for the header plus the four-byte Adler-32 trailer.
+fn png_idat_zlib_header_is_valid(idat: &[u8]) -> bool {
+    if idat.len() < 6 {
+        return false;
+    }
+    let (Some(&cmf), Some(&flg)) = (idat.first(), idat.get(1)) else {
+        return false;
+    };
+    let compression_method = cmf & 0x0F;
+    let window_bits = cmf >> 4;
+    let preset_dictionary = flg & 0x20;
+    let check = u16::from(cmf) * 256 + u16::from(flg);
+    compression_method == 8
+        && window_bits <= 7
+        && check.is_multiple_of(31)
+        && preset_dictionary == 0
 }
 
 /// Enforce the exact PNG-specification payload bound for one permitted chunk
@@ -1398,46 +1762,93 @@ fn png_chunk_length_is_valid(chunk_type: &[u8], chunk_length: usize) -> bool {
     }
 }
 
-/// Structural validation of a complete PNG image: the 8-byte signature, an
-/// initial 13-byte `IHDR` chunk, only rendering-critical or safe non-text
-/// ancillary chunk types, each permitted chunk at its exact PNG-specification
-/// payload bound, each singleton chunk type at most once, at least one
-/// `IDAT` chunk, a correct trailing CRC-32 over `chunk_type || chunk_data`
-/// for every chunk, and an exact end at a zero-length `IEND` with no
-/// trailing bytes.
+/// Structural validation of a complete PNG image: the 8-byte signature, a
+/// first 13-byte `IHDR` with valid dimensions and color/bit-depth fields, only
+/// rendering-critical or safe non-text ancillary chunk types, each permitted
+/// chunk at its exact PNG-specification payload bound, each singleton chunk
+/// type at most once, at least one non-empty `IDAT` with a valid RFC 1950 zlib
+/// header and room for its Adler-32 trailer, consecutive `IDAT` chunks, a
+/// correct trailing CRC-32 over `chunk_type || chunk_data` for every chunk,
+/// and an exact end at a zero-length `IEND` with no trailing bytes.
+/// One structurally parsed PNG chunk whose length and CRC-32 are valid.
+#[allow(clippy::struct_field_names)]
+struct PngChunk<'a> {
+    chunk_type: &'a [u8],
+    chunk_data: &'a [u8],
+    chunk_length: usize,
+    chunk_end: usize,
+}
+
+/// Parse one chunk at `offset` and validate its alphabetic type, bounded
+/// length, trailing bytes, and CRC-32 over `chunk_type || chunk_data`.
+fn parse_png_chunk(bytes: &[u8], offset: usize) -> Option<PngChunk<'_>> {
+    let header = bytes.get(offset..offset.checked_add(8)?)?;
+    let length_bytes = header.get(0..4)?;
+    let length_bytes = <[u8; 4]>::try_from(length_bytes).ok()?;
+    let chunk_length = usize::try_from(u32::from_be_bytes(length_bytes)).ok()?;
+    let chunk_type = header.get(4..8)?;
+    if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let data_end = offset.checked_add(8)?.checked_add(chunk_length)?;
+    let chunk_end = data_end.checked_add(4)?;
+    let stored_crc = bytes.get(data_end..chunk_end)?;
+    let stored_crc = <[u8; 4]>::try_from(stored_crc).ok()?;
+    let chunk_data = bytes.get(offset.checked_add(8)?..data_end)?;
+    if png_crc32(chunk_type, chunk_data) != u32::from_be_bytes(stored_crc) {
+        return None;
+    }
+    Some(PngChunk {
+        chunk_type,
+        chunk_data,
+        chunk_length,
+        chunk_end,
+    })
+}
+
+/// Validate the complete PNG chunk stream after the signature.
 fn is_complete_png(bytes: &[u8]) -> bool {
     if bytes.len() < 8 || !bytes.starts_with(PNG_SIGNATURE) {
         return false;
     }
+    let Some(expected_ihdr_type) = PNG_IHDR_LENGTH_AND_TYPE.get(4..8) else {
+        return false;
+    };
     let mut offset = 8_usize;
     let mut seen_ihdr = false;
     let mut seen_idat = false;
+    let mut seen_nonempty_idat = false;
     let mut seen_iend = false;
     let mut seen_singletons = BTreeSet::new();
+    let mut idat = Vec::new();
     while offset < bytes.len() {
         if seen_iend {
             return false;
         }
-        let Some(header) = bytes.get(offset..offset.saturating_add(8)) else {
+        let Some(chunk) = parse_png_chunk(bytes, offset) else {
             return false;
         };
-        let chunk_length =
-            u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let chunk_type = &header[4..8];
-        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+        let PngChunk {
+            chunk_type,
+            chunk_data,
+            chunk_length,
+            chunk_end,
+        } = chunk;
+        if !seen_ihdr && (chunk_type != expected_ihdr_type || chunk_length != 13) {
             return false;
         }
-        if !seen_ihdr && (chunk_type != &PNG_IHDR_LENGTH_AND_TYPE[4..8] || chunk_length != 13) {
+        if seen_idat && chunk_type != b"IDAT" && chunk_type != b"IEND" {
             return false;
         }
-        seen_ihdr = true;
         if !PNG_ALLOWED_CHUNK_TYPES
             .iter()
             .any(|allowed| allowed.as_slice() == chunk_type)
         {
             return false;
         }
-        let chunk_type_array: [u8; 4] = [header[4], header[5], header[6], header[7]];
+        let Ok(chunk_type_array) = <[u8; 4]>::try_from(chunk_type) else {
+            return false;
+        };
         if PNG_SINGLETON_CHUNK_TYPES
             .iter()
             .any(|singleton| singleton.as_slice() == chunk_type)
@@ -1448,43 +1859,31 @@ fn is_complete_png(bytes: &[u8]) -> bool {
         if !png_chunk_length_is_valid(chunk_type, chunk_length) {
             return false;
         }
-        let Some(data_end) = offset
-            .checked_add(8)
-            .and_then(|start| start.checked_add(chunk_length))
-        else {
-            return false;
-        };
-        let Some(chunk_end) = data_end.checked_add(4) else {
-            return false;
-        };
-        if chunk_end > bytes.len() {
+        if chunk_type == b"IHDR" && !png_ihdr_is_valid(chunk_data) {
             return false;
         }
-        let stored_crc: [u8; 4] = match bytes.get(data_end..chunk_end) {
-            Some(crc) => match <[u8; 4]>::try_from(crc) {
-                Ok(crc) => crc,
-                Err(_) => return false,
-            },
-            None => return false,
-        };
-        let Some(chunk_data) = bytes.get(offset + 8..data_end) else {
-            return false;
-        };
-        if png_crc32(chunk_type, chunk_data) != u32::from_be_bytes(stored_crc) {
-            return false;
+        if chunk_type == b"IHDR" {
+            seen_ihdr = true;
         }
         if chunk_type == b"IDAT" {
             seen_idat = true;
+            seen_nonempty_idat |= chunk_length > 0;
+            idat.extend_from_slice(chunk_data);
         }
         if chunk_type == b"IEND" {
-            if chunk_length != 0 || chunk_end != bytes.len() || !seen_idat {
+            if chunk_length != 0
+                || chunk_end != bytes.len()
+                || !seen_ihdr
+                || !seen_nonempty_idat
+                || !png_idat_zlib_header_is_valid(&idat)
+            {
                 return false;
             }
             seen_iend = true;
         }
         offset = chunk_end;
     }
-    seen_ihdr && seen_idat && seen_iend
+    seen_ihdr && seen_nonempty_idat && seen_iend
 }
 
 fn normalize_domain_rules<I, S>(domains: I) -> HermesResult<BTreeSet<String>>
@@ -1502,10 +1901,13 @@ where
         let candidate = raw.as_ref().trim().trim_end_matches('.');
         if candidate.is_empty()
             || candidate.len() > 253
-            || candidate.contains(['/', '@', ':', '?', '#', '*'])
+            || candidate.contains(['/', '\\', '@', ':', '?', '#', '*'])
+            || candidate
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
         {
             return Err(HermesError::Validation(format!(
-                "invalid browser domain rule '{}': expected a hostname without scheme, port, path, or wildcard",
+                "invalid browser domain rule '{}': expected a hostname without scheme, port, path, wildcard, whitespace, control, or backslash characters",
                 raw.as_ref()
             )));
         }
@@ -1515,6 +1917,16 @@ where
                 raw.as_ref()
             ))
         })?;
+        if parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.port().is_some()
+        {
+            return Err(HermesError::Validation(format!(
+                "invalid browser domain rule '{}': URL parsing introduced a path, query, fragment, or port",
+                raw.as_ref()
+            )));
+        }
         let Some(Host::Domain(domain)) = parsed.host() else {
             return Err(HermesError::Validation(format!(
                 "invalid browser domain rule '{}': only DNS hostnames are supported",
@@ -1553,6 +1965,14 @@ fn host_matches_rule(host: &str, rule: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    const TINY_PNG_IHDR: [u8; 13] = [
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00,
+    ];
+    const TINY_PNG_IDAT: &[u8] = &[
+        0x78, 0xDA, 0x63, 0x64, 0x60, 0x00, 0x00, 0x00, 0x06, 0x00, 0x02,
+    ];
+    const VALID_TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
     #[tokio::test]
     async fn browser_policy_refuses_dangerous_schemes_and_local_targets() {
@@ -1778,7 +2198,7 @@ mod tests {
         );
         assert_eq!(redacted["plain_field"], "[REDACTED]");
         assert!(!redacted["bad_data"].as_str().unwrap().contains("sk-secret"));
-        assert!(is_valid_base64_png("iVBORw0KGgo="));
+        assert!(!is_valid_base64_png("iVBORw0KGgo="));
         assert!(is_valid_base64_png(valid_png));
         assert!(!is_valid_base64_png(non_ihdr_png));
         assert!(!is_valid_base64_png("iVBORw0KGgoAAAAA"));
@@ -2347,6 +2767,155 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sanitize_url_message_scrubs_malformed_url_credentials() {
+        let password = ["pass", "123"].concat();
+        let token = ["tok", "_val"].concat();
+        let raw = format!("https://admin:{password}@192.168.1.999/?token={token}");
+        assert!(Url::parse(&raw).is_err(), "fixture must be malformed");
+        let message =
+            format!("cannot parse {raw}; admin echoed {password} and token value {token}");
+        let rendered = sanitize_url_message(&message, &raw);
+        assert!(!rendered.contains(&password), "{rendered}");
+        assert!(!rendered.contains(&token), "{rendered}");
+        assert!(!rendered.contains("admin"), "{rendered}");
+        assert!(!rendered.contains("192.168.1.999"), "{rendered}");
+        assert!(rendered.contains("[REDACTED"), "{rendered}");
+    }
+
+    #[test]
+    fn validate_url_canonicalizes_trailing_dot_domains() {
+        let policy = BrowserUrlPolicy::new_allow_private()
+            .with_domain_allowlist(["example.com"])
+            .unwrap();
+        let checked = policy
+            .validate_url("http://www.example.com./private?x=1")
+            .unwrap();
+        assert_eq!(checked.host_str(), Some("www.example.com"));
+        assert_eq!(checked.as_str(), "http://www.example.com/private?x=1");
+    }
+
+    #[test]
+    fn sanitize_url_message_scrubs_percent_hex_case_variants() {
+        assert_eq!(
+            percent_hex_case_variant("alpha%2fbeta", true).as_deref(),
+            Some("alpha%2Fbeta")
+        );
+        assert_eq!(
+            percent_hex_case_variant("alpha%2Fbeta", false).as_deref(),
+            Some("alpha%2fbeta")
+        );
+
+        let raw = "https://10.2.3.4:8443/alpha%2fbeta";
+        let message = format!("blocked {raw}; echoed alpha%2Fbeta");
+        let rendered = sanitize_url_message(&message, raw);
+        assert!(!rendered.contains("alpha%2fbeta"), "{rendered}");
+        assert!(!rendered.contains("alpha%2Fbeta"), "{rendered}");
+        assert!(rendered.contains("https://10.2.3.4:8443"), "{rendered}");
+    }
+
+    #[test]
+    fn merged_scope_retains_file_shadowed_values_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let persistent = ["tok-", "ab"].concat();
+        let mounted = ["file-", "value"].concat();
+        let mounted_path = directory.path().join("mounted-secret");
+        std::fs::write(&mounted_path, format!("{mounted}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::set_permissions(&mounted_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+
+        let mut shadowed = SecretScope::in_memory();
+        shadowed.set("OPENAI_API_KEY", persistent.as_str()).unwrap();
+        shadowed
+            .load_file_secrets_with(|key| {
+                (key == "OPENAI_API_KEY_FILE").then(|| mounted_path.as_os_str().to_owned())
+            })
+            .unwrap();
+        assert_eq!(
+            shadowed.get("OPENAI_API_KEY").unwrap().as_str(),
+            mounted.as_str()
+        );
+
+        let base = SecretScope::in_memory();
+        let mut merged = merge_redaction_scopes(&base, &shadowed);
+        let values = merged.redaction_values();
+        assert_eq!(values.len(), 2);
+        assert!(
+            values
+                .iter()
+                .any(|value| value.as_str() == persistent.as_str())
+        );
+        assert!(
+            values
+                .iter()
+                .any(|value| value.as_str() == mounted.as_str())
+        );
+        let synthetic_before = merged
+            .keys()
+            .iter()
+            .filter(|key| key.starts_with("__hermes_merged_secret_"))
+            .count();
+        assert_eq!(synthetic_before, 1);
+        retain_merged_secret(&mut merged, "OPENAI_API_KEY", mounted.as_str());
+        retain_merged_secret(&mut merged, "OPENAI_API_KEY", persistent.as_str());
+        let synthetic_after = merged
+            .keys()
+            .iter()
+            .filter(|key| key.starts_with("__hermes_merged_secret_"))
+            .count();
+        assert_eq!(synthetic_after, synthetic_before);
+
+        let redactor = VaultPreviewRedactor::with_secrets(Arc::new(shadowed));
+        let input = format!("{persistent} {mounted}");
+        let rendered = redactor.redact_with_scope(&input, &base);
+        assert!(!rendered.contains(&persistent), "{rendered}");
+        assert!(!rendered.contains(&mounted), "{rendered}");
+    }
+
+    #[test]
+    fn normalize_domain_rules_rejects_backslashes_whitespace_and_components() {
+        for invalid in [
+            r"example.com\evil",
+            "exa mple.com",
+            "exa\tmple.com",
+            "exa\nmple.com",
+            "example.com/path",
+            "example.com:443",
+            "example.com?x=1",
+            "example.com#frag",
+        ] {
+            assert!(
+                BrowserUrlPolicy::new()
+                    .with_domain_allowlist([invalid])
+                    .is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+        assert!(
+            BrowserUrlPolicy::new()
+                .with_domain_allowlist(["Example.COM."])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn span_secret_values_use_set_dedupe_and_crc32_known_vector() {
+        let secret = ["dedupe", "-value"].concat();
+        let mut values = BTreeSet::new();
+        push_span_secret_value(&mut values, &secret);
+        let distinct = values.len();
+        push_span_secret_value(&mut values, &secret);
+        assert_eq!(values.len(), distinct);
+        assert!(values.contains(secret.as_str()));
+        assert_eq!(PNG_CRC32_TABLE.len(), 256);
+        assert_eq!(png_crc32(b"123456789", &[]), 0xCBF4_3926);
+    }
+
     /// Append one PNG chunk with a valid CRC-32 trailer to `png`.
     fn push_png_chunk(png: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
         png.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
@@ -2355,13 +2924,122 @@ mod tests {
         png.extend_from_slice(&png_crc32(&chunk_type, data).to_be_bytes());
     }
 
-    /// Minimal padding-free PNG carrying valid chunk CRCs and one `IDAT`.
-    fn synthetic_png_with_idat() -> Vec<u8> {
+    /// Build a signature-prefixed PNG from one `IHDR` payload and one `IDAT`.
+    fn png_with_ihdr(ihdr: &[u8], idat: &[u8]) -> Vec<u8> {
         let mut png = PNG_SIGNATURE.to_vec();
-        push_png_chunk(&mut png, *b"IHDR", &[0_u8; 13]);
-        push_png_chunk(&mut png, *b"IDAT", b"abc");
+        push_png_chunk(&mut png, *b"IHDR", ihdr);
+        push_png_chunk(&mut png, *b"IDAT", idat);
         push_png_chunk(&mut png, *b"IEND", &[]);
         png
+    }
+
+    /// Minimal valid PNG carrying valid chunk CRCs and one non-empty `IDAT`.
+    fn synthetic_png_with_idat() -> Vec<u8> {
+        png_with_ihdr(&TINY_PNG_IHDR, TINY_PNG_IDAT)
+    }
+
+    #[test]
+    fn png_ihdr_rejects_invalid_dimensions_color_and_methods() {
+        let mut cases: Vec<(&str, [u8; 13])> = Vec::new();
+
+        let mut zero_width = TINY_PNG_IHDR;
+        zero_width[3] = 0;
+        cases.push(("zero width", zero_width));
+
+        let mut zero_height = TINY_PNG_IHDR;
+        zero_height[7] = 0;
+        cases.push(("zero height", zero_height));
+
+        let mut oversized_width = TINY_PNG_IHDR;
+        oversized_width[2] = 0x40;
+        oversized_width[3] = 0x01;
+        cases.push(("width above 16384", oversized_width));
+
+        let mut excessive_pixels = TINY_PNG_IHDR;
+        excessive_pixels[2] = 0x20;
+        excessive_pixels[3] = 0x00;
+        excessive_pixels[6] = 0x20;
+        excessive_pixels[7] = 0x00;
+        cases.push(("more than 64 million pixels", excessive_pixels));
+
+        let mut invalid_color_depth = TINY_PNG_IHDR;
+        invalid_color_depth[8] = 4;
+        invalid_color_depth[9] = 2;
+        cases.push(("invalid color/bit-depth pair", invalid_color_depth));
+
+        let mut invalid_color_type = TINY_PNG_IHDR;
+        invalid_color_type[9] = 5;
+        cases.push(("invalid color type", invalid_color_type));
+
+        let mut invalid_compression = TINY_PNG_IHDR;
+        invalid_compression[10] = 1;
+        cases.push(("invalid compression method", invalid_compression));
+
+        let mut invalid_filter = TINY_PNG_IHDR;
+        invalid_filter[11] = 1;
+        cases.push(("invalid filter method", invalid_filter));
+
+        let mut invalid_interlace = TINY_PNG_IHDR;
+        invalid_interlace[12] = 2;
+        cases.push(("invalid interlace method", invalid_interlace));
+
+        assert!(is_complete_png(&synthetic_png_with_idat()));
+        for (label, ihdr) in cases {
+            assert!(
+                !is_complete_png(&png_with_ihdr(&ihdr, TINY_PNG_IDAT)),
+                "{label} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn png_idat_requires_a_valid_zlib_header_and_six_bytes() {
+        assert!(png_idat_zlib_header_is_valid(TINY_PNG_IDAT));
+        for stream in [
+            Vec::<u8>::new(),
+            vec![0x78],
+            vec![0x78, 0xDA, 0x00, 0x00, 0x00],
+        ] {
+            assert!(!png_idat_zlib_header_is_valid(&stream));
+            assert!(!is_complete_png(&png_with_ihdr(&TINY_PNG_IHDR, &stream)));
+        }
+
+        for header in [
+            [0x77, 0x9C, 0x00, 0x00, 0x00, 0x00],
+            [0x88, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x78, 0x9D, 0x00, 0x00, 0x00, 0x00],
+            [0x78, 0x20, 0x00, 0x00, 0x00, 0x00],
+        ] {
+            assert!(!png_idat_zlib_header_is_valid(&header), "{header:?}");
+            assert!(!is_complete_png(&png_with_ihdr(&TINY_PNG_IHDR, &header)));
+        }
+
+        // An all-empty `IDAT` sequence never satisfies the non-empty rule.
+        assert!(!is_complete_png(&png_with_ihdr(&TINY_PNG_IHDR, &[])));
+    }
+
+    #[test]
+    fn png_chunk_ordering_rejects_missing_ihdr_and_interrupted_idat() {
+        let mut missing_first_ihdr = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut missing_first_ihdr, *b"gAMA", &[0_u8; 4]);
+        push_png_chunk(&mut missing_first_ihdr, *b"IHDR", &TINY_PNG_IHDR);
+        push_png_chunk(&mut missing_first_ihdr, *b"IDAT", TINY_PNG_IDAT);
+        push_png_chunk(&mut missing_first_ihdr, *b"IEND", &[]);
+        assert!(!is_complete_png(&missing_first_ihdr));
+
+        let mut interrupted_idat = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut interrupted_idat, *b"IHDR", &TINY_PNG_IHDR);
+        push_png_chunk(&mut interrupted_idat, *b"IDAT", TINY_PNG_IDAT);
+        push_png_chunk(&mut interrupted_idat, *b"gAMA", &[0_u8; 4]);
+        push_png_chunk(&mut interrupted_idat, *b"IDAT", TINY_PNG_IDAT);
+        push_png_chunk(&mut interrupted_idat, *b"IEND", &[]);
+        assert!(!is_complete_png(&interrupted_idat));
+
+        let mut iend_before_idat = PNG_SIGNATURE.to_vec();
+        push_png_chunk(&mut iend_before_idat, *b"IHDR", &TINY_PNG_IHDR);
+        push_png_chunk(&mut iend_before_idat, *b"IEND", &[]);
+        push_png_chunk(&mut iend_before_idat, *b"IDAT", TINY_PNG_IDAT);
+        assert!(!is_complete_png(&iend_before_idat));
     }
 
     /// Prove a forged PNG never keeps the image exemption: the value falls
@@ -2394,8 +3072,8 @@ mod tests {
     fn image_base64_exemption_requires_a_complete_png() {
         use base64::Engine as _;
 
-        let valid_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-        assert!(is_valid_base64_png("iVBORw0KGgo="));
+        let valid_png = VALID_TINY_PNG_BASE64;
+        assert!(!is_valid_base64_png("iVBORw0KGgo="));
         assert!(is_valid_base64_png(valid_png));
         assert!(!is_valid_base64_png(&valid_png[..64]));
         assert!(!is_valid_base64_png("iVBORw0KGgoAAAAA"));
@@ -2405,13 +3083,9 @@ mod tests {
         let appended = format!("{valid_png}c2VjcmV0c2VjcmV0c2VjcmV0");
         assert!(!is_valid_base64_png(&appended));
 
-        // Padding-free PNGs with trailing bytes exercise the structural check.
+        // A complete PNG with trailing bytes exercises the structural check.
         let synthetic = synthetic_png_with_idat();
         let encoded = base64::engine::general_purpose::STANDARD.encode(&synthetic);
-        assert!(
-            !encoded.contains('='),
-            "fixture must be padding free: {encoded}"
-        );
         assert!(is_valid_base64_png(&encoded));
         let mut trailing = synthetic.clone();
         trailing.extend_from_slice(b"xyz");
@@ -2447,9 +3121,9 @@ mod tests {
         // A `tEXt` chunk carrying a secret is rejected and falls back to
         // redaction.
         let mut stuffed = PNG_SIGNATURE.to_vec();
-        push_png_chunk(&mut stuffed, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut stuffed, *b"IHDR", &TINY_PNG_IHDR);
         push_png_chunk(&mut stuffed, *b"tEXt", b"Comment\0sk-stuffed-secret-value");
-        push_png_chunk(&mut stuffed, *b"IDAT", b"abc");
+        push_png_chunk(&mut stuffed, *b"IDAT", TINY_PNG_IDAT);
         push_png_chunk(&mut stuffed, *b"IEND", &[]);
         assert!(!is_complete_png(&stuffed));
         assert_forged_png_falls_back_to_redaction(&stuffed);
@@ -2458,9 +3132,9 @@ mod tests {
         // all rejected even with valid CRCs.
         for rejected_type in [b"zTXt", b"iTXt", b"eXIf", b"tIME", b"cUsT"] {
             let mut forged = PNG_SIGNATURE.to_vec();
-            push_png_chunk(&mut forged, *b"IHDR", &[0_u8; 13]);
+            push_png_chunk(&mut forged, *b"IHDR", &TINY_PNG_IHDR);
             push_png_chunk(&mut forged, *rejected_type, b"payload");
-            push_png_chunk(&mut forged, *b"IDAT", b"abc");
+            push_png_chunk(&mut forged, *b"IDAT", TINY_PNG_IDAT);
             push_png_chunk(&mut forged, *b"IEND", &[]);
             assert!(
                 !is_complete_png(&forged),
@@ -2480,7 +3154,7 @@ mod tests {
         // A PNG without any `IDAT` chunk is rejected and falls back to
         // redaction.
         let mut no_idat = PNG_SIGNATURE.to_vec();
-        push_png_chunk(&mut no_idat, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut no_idat, *b"IHDR", &TINY_PNG_IHDR);
         push_png_chunk(&mut no_idat, *b"PLTE", &[0_u8; 3]);
         push_png_chunk(&mut no_idat, *b"IEND", &[]);
         assert!(!is_complete_png(&no_idat));
@@ -2498,9 +3172,9 @@ mod tests {
         let mut gama_payload = gama_secret.as_bytes().to_vec();
         gama_payload.resize(64, b'X');
         let mut oversized_gama = PNG_SIGNATURE.to_vec();
-        push_png_chunk(&mut oversized_gama, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut oversized_gama, *b"IHDR", &TINY_PNG_IHDR);
         push_png_chunk(&mut oversized_gama, *b"gAMA", &gama_payload);
-        push_png_chunk(&mut oversized_gama, *b"IDAT", b"abc");
+        push_png_chunk(&mut oversized_gama, *b"IDAT", TINY_PNG_IDAT);
         push_png_chunk(&mut oversized_gama, *b"IEND", &[]);
         assert!(!is_complete_png(&oversized_gama));
         let encoded = base64::engine::general_purpose::STANDARD.encode(&oversized_gama);
@@ -2526,9 +3200,9 @@ mod tests {
         // An oversized `sRGB` (32 bytes) is likewise rejected and falls back
         // to normal redaction.
         let mut oversized_srgb = PNG_SIGNATURE.to_vec();
-        push_png_chunk(&mut oversized_srgb, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut oversized_srgb, *b"IHDR", &TINY_PNG_IHDR);
         push_png_chunk(&mut oversized_srgb, *b"sRGB", &[0_u8; 32]);
-        push_png_chunk(&mut oversized_srgb, *b"IDAT", b"abc");
+        push_png_chunk(&mut oversized_srgb, *b"IDAT", TINY_PNG_IDAT);
         push_png_chunk(&mut oversized_srgb, *b"IEND", &[]);
         assert!(!is_complete_png(&oversized_srgb));
         assert_forged_png_falls_back_to_redaction(&oversized_srgb);
@@ -2536,9 +3210,9 @@ mod tests {
         // A `PLTE` whose length is not a multiple of 3 is rejected and
         // falls back to normal redaction.
         let mut bad_plte = PNG_SIGNATURE.to_vec();
-        push_png_chunk(&mut bad_plte, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut bad_plte, *b"IHDR", &TINY_PNG_IHDR);
         push_png_chunk(&mut bad_plte, *b"PLTE", &[0_u8; 4]);
-        push_png_chunk(&mut bad_plte, *b"IDAT", b"abc");
+        push_png_chunk(&mut bad_plte, *b"IDAT", TINY_PNG_IDAT);
         push_png_chunk(&mut bad_plte, *b"IEND", &[]);
         assert!(!is_complete_png(&bad_plte));
         assert_forged_png_falls_back_to_redaction(&bad_plte);
@@ -2564,9 +3238,9 @@ mod tests {
             (b"PLTE", 771),
         ] {
             let mut forged = PNG_SIGNATURE.to_vec();
-            push_png_chunk(&mut forged, *b"IHDR", &[0_u8; 13]);
+            push_png_chunk(&mut forged, *b"IHDR", &TINY_PNG_IHDR);
             push_png_chunk(&mut forged, *chunk_type, &vec![0_u8; data]);
-            push_png_chunk(&mut forged, *b"IDAT", b"abc");
+            push_png_chunk(&mut forged, *b"IDAT", TINY_PNG_IDAT);
             push_png_chunk(&mut forged, *b"IEND", &[]);
             assert!(
                 !is_complete_png(&forged),
@@ -2584,7 +3258,7 @@ mod tests {
         // the maximal `PLTE` (768) and `tRNS` (256) — and repeated `IDAT`
         // chunks still keep the image exemption for real screenshots.
         let mut valid = PNG_SIGNATURE.to_vec();
-        push_png_chunk(&mut valid, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut valid, *b"IHDR", &TINY_PNG_IHDR);
         push_png_chunk(&mut valid, *b"gAMA", &[0_u8; 4]);
         push_png_chunk(&mut valid, *b"sRGB", &[0_u8; 1]);
         push_png_chunk(&mut valid, *b"cHRM", &[0_u8; 32]);
@@ -2593,8 +3267,9 @@ mod tests {
         push_png_chunk(&mut valid, *b"sBIT", &[0_u8; 4]);
         push_png_chunk(&mut valid, *b"PLTE", &[0_u8; 768]);
         push_png_chunk(&mut valid, *b"tRNS", &[0_u8; 256]);
-        push_png_chunk(&mut valid, *b"IDAT", b"abc");
-        push_png_chunk(&mut valid, *b"IDAT", b"def");
+        let (first_idat, second_idat) = TINY_PNG_IDAT.split_at(5);
+        push_png_chunk(&mut valid, *b"IDAT", first_idat);
+        push_png_chunk(&mut valid, *b"IDAT", second_idat);
         push_png_chunk(&mut valid, *b"IEND", &[]);
         assert!(is_complete_png(&valid));
         let encoded = base64::engine::general_purpose::STANDARD.encode(&valid);
@@ -2607,10 +3282,10 @@ mod tests {
         // bound, are rejected so an attacker cannot chain many tiny
         // permitted chunks to smuggle arbitrary text.
         let mut duplicate_gama = PNG_SIGNATURE.to_vec();
-        push_png_chunk(&mut duplicate_gama, *b"IHDR", &[0_u8; 13]);
+        push_png_chunk(&mut duplicate_gama, *b"IHDR", &TINY_PNG_IHDR);
         push_png_chunk(&mut duplicate_gama, *b"gAMA", &[0_u8; 4]);
         push_png_chunk(&mut duplicate_gama, *b"gAMA", &[0_u8; 4]);
-        push_png_chunk(&mut duplicate_gama, *b"IDAT", b"abc");
+        push_png_chunk(&mut duplicate_gama, *b"IDAT", TINY_PNG_IDAT);
         push_png_chunk(&mut duplicate_gama, *b"IEND", &[]);
         assert!(!is_complete_png(&duplicate_gama));
         assert_forged_png_falls_back_to_redaction(&duplicate_gama);
@@ -2630,10 +3305,10 @@ mod tests {
         ] {
             let data = vec![0_u8; length];
             let mut duplicate = PNG_SIGNATURE.to_vec();
-            push_png_chunk(&mut duplicate, *b"IHDR", &[0_u8; 13]);
+            push_png_chunk(&mut duplicate, *b"IHDR", &TINY_PNG_IHDR);
             push_png_chunk(&mut duplicate, *chunk_type, &data);
             push_png_chunk(&mut duplicate, *chunk_type, &data);
-            push_png_chunk(&mut duplicate, *b"IDAT", b"abc");
+            push_png_chunk(&mut duplicate, *b"IDAT", TINY_PNG_IDAT);
             push_png_chunk(&mut duplicate, *b"IEND", &[]);
             assert!(
                 !is_complete_png(&duplicate),

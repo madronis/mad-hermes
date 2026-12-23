@@ -12,7 +12,10 @@ pub mod importer;
 pub mod kanban;
 pub mod oauth;
 pub mod plugin_hooks;
+pub mod plugin_running_guard;
 pub mod plugin_sdk;
+pub mod plugin_sdk_config_services;
+pub mod plugin_sdk_delivery;
 pub mod plugins;
 pub mod secret_store;
 pub mod skills_hub;
@@ -42,14 +45,50 @@ pub use plugin_hooks::{
     PluginUnregisterReport, resolve_plugin_activation_order, resolve_plugin_load_order,
     validate_plugin_dependencies, validate_plugin_event_name,
 };
+pub use plugin_running_guard::{
+    GuardAction, GuardOutcome, GuardRequest, INSTALL_RECORDS_FILENAME, InstallRecordFile,
+    InstallRecordSource, MARKER_SUFFIX, MAX_EXPANSION_DEPTH, MAX_EXPANSION_ENTRIES,
+    MAX_EXPANSION_TARGETS, MAX_IDENTITY_NAME_BYTES, MAX_IDENTITY_NAMES, MAX_INSTALL_RECORD_BYTES,
+    MAX_INSTALL_RECORD_ENTRIES, MAX_MARKER_BYTES, MAX_MARKERS_PER_PROFILE, MAX_PROFILES_SCANNED,
+    MAX_REFUSAL_PROFILES, MAX_SYMLINK_DEPTH, MarkerIssueKind, MarkerScan, MarkerScanIssue,
+    PluginIdentitySet, PluginRunningElsewhereRefusal, PluginRunningGuard, ProfileRunningMarker,
+    RUN_ELSEWHERE_DIRNAME, RemovalCleanupPlan, RemovalTarget, catalog_name_from_raw_record,
+    catalog_name_from_record, collect_plugin_identities, expand_removal_targets, marker_folder,
+    plan_removal_cleanup, plugin_with_catalog_name, scan_profile_markers, scan_root_markers,
+};
 pub use plugin_sdk::{
     ActivationState, ActivationTicket, CallbackBinding, CallbackDeclaration, CompanionFinding,
-    CompanionOutcome, CompanionProviderRegistry, CtxResolution, FacadeFence, GrantKey,
-    OAuthClientSpec, OAuthGrantState, PluginActivationHost, PluginCliAction, PluginCliArgKind,
-    PluginCliArgSpec, PluginCliExit, PluginCliScalar, PluginHomeMoved, PluginHostServices,
-    PluginOAuthGrantRegistry, PluginRoute, PluginRouteTable, ProviderFamilyKey,
+    CompanionOutcome, CompanionProviderRegistry, CtxResolution, FacadeFence, GrantKey, ModelFacts,
+    ModelPricingBook, ModelServices, OAuthClientSpec, OAuthGrantState, PluginActivationHost,
+    PluginCliAction, PluginCliArgKind, PluginCliArgSpec, PluginCliExit, PluginCliScalar,
+    PluginHomeMoved, PluginHostServices, PluginOAuthGrantRegistry, PluginReasoningEffort,
+    PluginRoute, PluginRouteTable, PluginTokenUsage, PricedModelRoute, ProviderFamilyKey,
     ProviderFamilyRegistry, RouteResolution, SecretOwner, SecretOwnership, ServiceRequest,
-    ServiceResponse, ServingHomeSource,
+    ServiceResponse, ServingHomeSource, TokenCounts, TokenRates, UsageCost, UsageCostBreakdown,
+    UsageRates, UsageTokenRates, UsageTokens,
+};
+pub use plugin_sdk_config_services::{
+    BackendCallContext, BackendConfigReceipt, BackendFamily, BackendSelectionReceipt,
+    ExecutionPhase, HOST_SETTINGS_ALLOWLIST, HostSettingsPolicy, HostSettingsService,
+    InFlightAction, LegacyConfigKeyPolicy, PluginBackendsService, PluginEnvDeclaration,
+    PluginSecretsService, PluginSettingsService, RESERVED_HERMES_ENV_NAMES,
+    RESERVED_HERMES_ENV_PREFIXES, RESERVED_LEGACY_CONFIG_SECTIONS, RESERVED_PLUGINS_SUBKEYS,
+    RemoteConfigLock, SecretsDeleteReceipt, expand_config_value, is_denied_plugin_env_name,
+    is_reserved_config_section, is_reserved_plugins_subkey, is_secret_bearing_key, is_secret_key,
+    parse_legacy_config_key, parse_legacy_config_key_with_known_plugins,
+    parse_legacy_config_key_with_plugins, provider_section, validate_provider_url,
+};
+pub use plugin_sdk_delivery::{
+    BackoffDecision, CallbackGateGuard, CallbackGateKey, CallbackGateRegistry,
+    DEFAULT_PLUGIN_CALLBACK_TIMEOUT, DeliveryDisposition, DeliveryError, DeliveryFailure,
+    DeliveryResult, DeliveryWarning, HookAuthority, HookKind, MAX_ACTIVE_CALLBACK_GATES,
+    MAX_CALLBACK_GATE_ID_BYTES, MAX_DECODED_MODEL_BLOB_BYTES, MAX_DECODED_MODEL_BYTES,
+    MAX_PROJECTED_DEPTH, MAX_PROJECTED_VALUES, MiddlewareReplacementSchema, ModelRequestPayload,
+    OutputDisposition, OutputSurface, OutputWithholdPipeline, PLUGIN_TIMEOUT_BACKOFF,
+    PluginBackoffTracker, PluginCallbackTiming, PluginHostLimits, ProjectedEvent, ProjectionLimits,
+    ProjectionStats, SdkEventDelivery, SdkValue, WithheldNotice, apply_model_request_replacement,
+    project_model_request_for_plugin, project_sdk_event, project_sdk_event_with_stats,
+    validate_host_rebuild, validate_middleware_replacement,
 };
 pub use plugins::{
     DEFAULT_SWEEP_WAIT_TIMEOUT, DiscoveredPlugin, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,

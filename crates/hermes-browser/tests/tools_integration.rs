@@ -27,7 +27,8 @@ use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-const PNG_BASE64: &str = "iVBORw0KGgo=";
+const PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 #[derive(Debug, Clone)]
 struct RecordedCommand {
@@ -369,10 +370,14 @@ async fn browser_input_screenshot_dialog_and_close_actions_execute() {
     .await;
     assert_eq!(screenshot["mime_type"], "image/png");
     assert_eq!(screenshot["full_page"], true);
+    assert_eq!(screenshot["image_base64"], PNG_BASE64);
+    let expected = base64::engine::general_purpose::STANDARD
+        .decode(PNG_BASE64)
+        .unwrap();
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(screenshot["image_base64"].as_str().unwrap())
         .unwrap();
-    assert_eq!(decoded, b"\x89PNG\r\n\x1a\n");
+    assert_eq!(decoded, expected);
 
     let click = execute(
         &tool,
