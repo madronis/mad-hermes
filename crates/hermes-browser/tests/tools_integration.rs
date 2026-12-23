@@ -11,9 +11,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use hermes_browser::{
-    BrowserDesktopBackend, BrowserSessionManager, BrowserTool, BrowserUrlPolicy, CdpClient,
-    CdpConfig, CdpTransport, ComputerUseTool, DesktopBackend, MAX_DOM_SNAPSHOT_CHARS, MouseButton,
-    SessionConfig, VaultPreviewRedactor, Viewport,
+    AllowAllLease, BatchStep, BrowserDesktopBackend, BrowserSessionManager, BrowserTool,
+    BrowserUrlPolicy, CdpClient, CdpConfig, CdpTransport, ComputerUseTool, DesktopBackend,
+    MAX_DOM_SNAPSHOT_CHARS, MouseButton, SessionConfig, StepBatch, StepDispatcher, StepErrorKind,
+    StepVerdict, UNCERTAIN_OUTCOME_NOTE, VaultPreviewRedactor, Viewport, run_steps,
 };
 use hermes_core::{
     ApprovalConfig, ApprovalMode, HermesError, HermesHome, HermesResult, SecretScope, SessionId,
@@ -629,6 +630,104 @@ async fn computer_use_screenshots_and_annotations_redact_and_cleanup() {
             .unwrap()
             .contains("note.remove()")
     );
+}
+
+#[tokio::test]
+async fn computer_use_screenshot_dedup_requires_confirmed_model_delivery() {
+    let directory = TempDir::new().unwrap();
+    let ctx = context(directory.path());
+    let transport = Arc::new(MockTransport::default());
+    let tool = ComputerUseTool::browser(transport.clone(), Viewport::default());
+
+    // Capturing is not delivery: the result is pending until a runner confirms
+    // the image reached the model, so the next identical capture still carries
+    // the pixels.
+    let first = execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    assert_eq!(first["image_base64"], PNG_BASE64);
+    assert_eq!(first["screenshot_delivery_pending"], true);
+    assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+
+    let second = execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    assert_eq!(second["image_base64"], PNG_BASE64);
+    let ticket = second["screenshot_delivery_ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &ticket));
+    assert_eq!(tool.screenshot_ledger().tracked_sessions(), 1);
+
+    let omitted = execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    assert_eq!(omitted["screen_unchanged"], true);
+    assert_eq!(omitted.get("image_base64"), None);
+    assert_eq!(
+        transport
+            .commands()
+            .await
+            .iter()
+            .filter(|command| command.method == "Page.captureScreenshot")
+            .count(),
+        3,
+        "the omitted capture still reads the pixels before deciding"
+    );
+
+    // A request-level image strip dropped the frame the model was shown.
+    assert!(tool.forget_delivered_screenshots(ctx.session_id.as_str()));
+    let redelivered = execute(&tool, json!({"action": "screenshot"}), &ctx).await;
+    assert_eq!(redelivered["image_base64"], PNG_BASE64);
+}
+
+/// Dispatcher reporting one lost input reply after an answered step.
+struct LostReplyDispatcher {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl StepDispatcher for LostReplyDispatcher {
+    async fn dispatch(&self, _step: &BatchStep) -> Result<StepVerdict, StepErrorKind> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(if call == 0 {
+            StepVerdict::Verified
+        } else {
+            StepVerdict::Uncertain
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_lost_input_reply_stops_a_public_batch_and_asks_for_fresh_state() {
+    let batch = StepBatch::preflight(
+        &json!({
+            "action": "run_steps",
+            "steps": [
+                {"action": "type", "text": "first"},
+                {"action": "key", "key": "Enter"},
+                {"action": "left_click", "x": 1, "y": 2}
+            ]
+        }),
+        Viewport::default(),
+    )
+    .unwrap();
+    let dispatcher = LostReplyDispatcher {
+        calls: AtomicUsize::new(0),
+    };
+
+    let receipt = run_steps(&batch, &dispatcher, &AllowAllLease)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.completed, 1);
+    assert_eq!(receipt.failed_step, Some(2));
+    assert_eq!(receipt.verdict, Some(StepVerdict::Uncertain));
+    assert_eq!(receipt.error_kind, None);
+    assert_eq!(
+        dispatcher.calls.load(Ordering::SeqCst),
+        2,
+        "the third input of the batch is never dispatched"
+    );
+    let output = receipt.to_json();
+    assert_eq!(output["verdict"], "uncertain");
+    assert_eq!(output["next_step"], "fresh_state");
+    assert_eq!(output["note"], UNCERTAIN_OUTCOME_NOTE);
 }
 
 #[tokio::test]

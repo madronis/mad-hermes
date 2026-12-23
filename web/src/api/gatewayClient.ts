@@ -684,13 +684,18 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
         before_messages: asNumber(rec.before_messages),
         after_messages: asNumber(rec.after_messages),
       };
-    case "subagent_updated":
+    case "subagent_updated": {
+      const delegationId = asString(rec.delegation_id);
       return {
         type: "subagent_updated",
         child_id: asString(rec.child_id),
         label: asString(rec.label),
         state: asString(rec.state, "running"),
+        // A continued run of the same child reports a new run identity; the
+        // field is optional because the gateway need not send one.
+        ...(delegationId ? { delegation_id: delegationId } : {}),
       };
+    }
     case "turn_completed":
       return {
         type: "turn_completed",

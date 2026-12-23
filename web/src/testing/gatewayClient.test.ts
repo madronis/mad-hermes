@@ -520,6 +520,24 @@ describe("HermesGatewayClient", () => {
       },
     ]);
 
+    // A continued run carries its run identity; frames without one keep the
+    // compact shape the extra field would change.
+    expect(
+      normalizeAgentEvent({
+        type: "subagent_updated",
+        child_id: "child-9",
+        label: "verifier",
+        state: "running",
+        delegation_id: "run-2",
+      }),
+    ).toEqual({
+      type: "subagent_updated",
+      child_id: "child-9",
+      label: "verifier",
+      state: "running",
+      delegation_id: "run-2",
+    });
+
     expect(
       normalizeAgentEvent({
         type: "ApprovalRequested",

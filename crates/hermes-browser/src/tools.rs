@@ -14,9 +14,10 @@ use url::Url;
 
 use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
 use crate::run_steps::{
-    BatchStep, LeaseFence, MAX_BATCH_STEPS, SessionLeaseFence, StepBatch, StepDispatcher,
-    StepErrorKind, StepVerdict, run_steps as execute_steps,
+    BatchStep, LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepBatch,
+    StepDispatcher, StepErrorKind, StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps as execute_steps,
 };
+use crate::screenshot_dedup::{FrameKey, ScreenshotDelivery, ScreenshotLedger};
 use crate::{
     BrowserSessionManager, BrowserUrlPolicy, CdpConfig, CdpTransport, DEFAULT_MAX_PAYLOAD_BYTES,
     DialogState, MAX_DOM_SNAPSHOT_CHARS, VaultPreviewRedactor, Viewport,
@@ -35,6 +36,23 @@ const RAW_DOM_HEADROOM_BYTES: usize = 64 * 1024;
 const MAX_RAW_DOM_SNAPSHOT_BYTES: usize = MAX_DOM_SNAPSHOT_CHARS * 4 + 65_536;
 /// Largest base64 screenshot payload accepted into model-visible output.
 const MAX_SCREENSHOT_BASE64_BYTES: usize = DEFAULT_MAX_PAYLOAD_BYTES;
+/// Note returned when an unchanged frame's image is omitted.
+///
+/// It never promises that the earlier screenshot is still in the request:
+/// compaction, a resumed session or a text-only model can drop it, and the
+/// caller has to act on what this result carries.
+const SCREEN_UNCHANGED_NOTE: &str = "Screen unchanged since the previous capture: the pixels are \
+     identical for the same target in this session, so the image was omitted to save context. The \
+     earlier screenshot may no longer be in the request, so take another capture when you need the \
+     pixels, and treat this result's metadata as the current state.";
+
+/// Metadata field carrying the opaque ticket for an unconfirmed screenshot.
+pub const SCREENSHOT_DELIVERY_TICKET_FIELD: &str = "screenshot_delivery_ticket";
+/// Metadata flag marking a screenshot whose delivery is not confirmed yet.
+pub const SCREENSHOT_DELIVERY_PENDING_FIELD: &str = "screenshot_delivery_pending";
+
+/// Longest redacted failure detail carried by an uncertain input outcome.
+const MAX_UNCERTAIN_DETAIL_CHARS: usize = 512;
 
 /// Hard pre-redaction read cap, in bytes, for the raw DOM HTML behind one
 /// snapshot of at most `max_chars` characters.
@@ -675,6 +693,7 @@ impl BrowserTool {
             Some((ctx.session_id.as_str(), tab.as_str())),
             image_base64,
             full_page,
+            None,
             &self.redactor,
             ctx,
         )
@@ -956,6 +975,9 @@ pub trait DesktopBackend: Send + Sync {
     ///
     /// Defaults to [`StepVerdict::Ok`] so existing backends retain their
     /// behavior. Backends with independent effect checks may override this.
+    /// A backend whose input reply never arrived reports
+    /// [`StepVerdict::Uncertain`] rather than a failure: the input may have
+    /// taken effect, so the caller must read fresh state before acting again.
     fn take_last_verdict(&self) -> StepVerdict {
         StepVerdict::Ok
     }
@@ -966,6 +988,9 @@ pub trait DesktopBackend: Send + Sync {
 pub struct BrowserDesktopBackend {
     transport: Arc<dyn CdpTransport>,
     viewport: Option<Viewport>,
+    /// Whether the most recent input's reply was lost. Shared by clones so a
+    /// tool and its backend always drain the same outcome.
+    lost_input_reply: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl BrowserDesktopBackend {
@@ -979,6 +1004,7 @@ impl BrowserDesktopBackend {
         Self {
             transport,
             viewport: None,
+            lost_input_reply: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }
     }
 
@@ -993,6 +1019,7 @@ impl BrowserDesktopBackend {
         Self {
             transport,
             viewport: Some(viewport),
+            lost_input_reply: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }
     }
 
@@ -1009,6 +1036,22 @@ impl BrowserDesktopBackend {
             None => Ok(()),
         }
     }
+
+    /// Clear the previous input outcome before a new input can leave one.
+    fn begin_input(&self) {
+        self.lost_input_reply.store(0, Ordering::SeqCst);
+    }
+
+    /// Remember that an input command failed after it may have reached CDP.
+    ///
+    /// A timeout or transport failure cannot prove the input was not applied,
+    /// so the backend must surface uncertainty instead of the default `Ok`.
+    fn note_input_reply<T>(&self, result: HermesResult<T>) -> HermesResult<T> {
+        if result.is_err() {
+            self.lost_input_reply.store(1, Ordering::SeqCst);
+        }
+        result
+    }
 }
 
 impl std::fmt::Debug for BrowserDesktopBackend {
@@ -1022,16 +1065,19 @@ impl std::fmt::Debug for BrowserDesktopBackend {
 #[async_trait]
 impl DesktopBackend for BrowserDesktopBackend {
     async fn mouse_move(&self, x: f64, y: f64) -> HermesResult<()> {
+        self.begin_input();
         ensure_finite_coordinate(x, "x")?;
         ensure_finite_coordinate(y, "y")?;
         self.ensure_within_viewport(x, y)?;
-        self.transport
-            .command(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mouseMoved", "x": x, "y": y}),
-            )
-            .await?;
-        Ok(())
+        self.note_input_reply(
+            self.transport
+                .command(
+                    "Input.dispatchMouseEvent",
+                    json!({"type": "mouseMoved", "x": x, "y": y}),
+                )
+                .await,
+        )
+        .map(|_| ())
     }
 
     async fn click(
@@ -1041,6 +1087,7 @@ impl DesktopBackend for BrowserDesktopBackend {
         button: MouseButton,
         click_count: u8,
     ) -> HermesResult<()> {
+        self.begin_input();
         ensure_finite_coordinate(x, "x")?;
         ensure_finite_coordinate(y, "y")?;
         self.ensure_within_viewport(x, y)?;
@@ -1051,29 +1098,33 @@ impl DesktopBackend for BrowserDesktopBackend {
         }
         for count in 1..=click_count {
             for event_type in ["mousePressed", "mouseReleased"] {
-                self.transport
-                    .command(
-                        "Input.dispatchMouseEvent",
-                        json!({
-                            "type": event_type,
-                            "x": x,
-                            "y": y,
-                            "button": button.as_str(),
-                            "clickCount": count,
-                        }),
-                    )
-                    .await?;
+                self.note_input_reply(
+                    self.transport
+                        .command(
+                            "Input.dispatchMouseEvent",
+                            json!({
+                                "type": event_type,
+                                "x": x,
+                                "y": y,
+                                "button": button.as_str(),
+                                "clickCount": count,
+                            }),
+                        )
+                        .await,
+                )?;
             }
         }
         Ok(())
     }
 
     async fn type_text(&self, text: &str) -> HermesResult<()> {
+        self.begin_input();
         required_text_value(text, "text", MAX_DOM_SNAPSHOT_CHARS)?;
-        self.transport.type_text(text).await
+        self.note_input_reply(self.transport.type_text(text).await)
     }
 
     async fn key(&self, key: &str) -> HermesResult<()> {
+        self.begin_input();
         let key = KeyStroke::parse(key)?;
         let down_type = if key.text.is_some() {
             "keyDown"
@@ -1091,41 +1142,44 @@ impl DesktopBackend for BrowserDesktopBackend {
             down["text"] = Value::String(text.to_owned());
             down["unmodifiedText"] = Value::String(text.to_owned());
         }
-        self.transport
-            .command("Input.dispatchKeyEvent", down)
-            .await?;
-        self.transport
-            .command(
-                "Input.dispatchKeyEvent",
-                json!({
-                    "type": "keyUp",
-                    "key": key.key.as_str(),
-                    "code": key.code.as_str(),
-                    "windowsVirtualKeyCode": key.virtual_code,
-                    "nativeVirtualKeyCode": key.virtual_code,
-                }),
-            )
-            .await?;
+        self.note_input_reply(self.transport.command("Input.dispatchKeyEvent", down).await)?;
+        self.note_input_reply(
+            self.transport
+                .command(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": key.key.as_str(),
+                        "code": key.code.as_str(),
+                        "windowsVirtualKeyCode": key.virtual_code,
+                        "nativeVirtualKeyCode": key.virtual_code,
+                    }),
+                )
+                .await,
+        )?;
         Ok(())
     }
 
     async fn scroll(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> HermesResult<()> {
+        self.begin_input();
         ensure_finite_coordinate(x, "x")?;
         ensure_finite_coordinate(y, "y")?;
         self.ensure_within_viewport(x, y)?;
         validate_scroll_deltas(delta_x, delta_y)?;
-        self.transport
-            .command(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseWheel",
-                    "x": x,
-                    "y": y,
-                    "deltaX": delta_x,
-                    "deltaY": delta_y,
-                }),
-            )
-            .await?;
+        self.note_input_reply(
+            self.transport
+                .command(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseWheel",
+                        "x": x,
+                        "y": y,
+                        "deltaX": delta_x,
+                        "deltaY": delta_y,
+                    }),
+                )
+                .await,
+        )?;
         Ok(())
     }
 
@@ -1149,6 +1203,14 @@ impl DesktopBackend for BrowserDesktopBackend {
         match (screenshot, cleanup_result) {
             (Ok(image), Ok(())) => Ok(image),
             (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+    fn take_last_verdict(&self) -> StepVerdict {
+        if self.lost_input_reply.swap(0, Ordering::SeqCst) == 1 {
+            StepVerdict::Uncertain
+        } else {
+            StepVerdict::Ok
         }
     }
 }
@@ -1240,6 +1302,8 @@ pub struct ComputerUseTool {
     /// Serializes single input actions against whole batches so backend
     /// verdicts cannot be stolen across overlapping invocations.
     input_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Session-scoped record of the screenshots a model was actually shown.
+    screenshots: Arc<ScreenshotLedger>,
 }
 
 impl ComputerUseTool {
@@ -1259,6 +1323,7 @@ impl ComputerUseTool {
             lease_fence: Arc::clone(&session_lease) as Arc<dyn LeaseFence>,
             session_lease: Some(session_lease),
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
+            screenshots: Arc::new(ScreenshotLedger::new()),
         }
     }
 
@@ -1316,6 +1381,39 @@ impl ComputerUseTool {
         &self.backend
     }
 
+    /// Return the session-scoped screenshot delivery ledger.
+    ///
+    /// Each delivered screenshot carries a pending ticket in
+    /// [`SCREENSHOT_DELIVERY_TICKET_FIELD`]. The runner confirms that ticket
+    /// with [`Self::confirm_delivered_screenshot`] only after the image is in
+    /// the model request it actually sent. A caller that drops a confirmed
+    /// screenshot from a later request (an image-rejecting model, a
+    /// corrupt-image retry) must call [`Self::forget_delivered_screenshots`]
+    /// for that session so the next identical capture delivers it again.
+    #[must_use]
+    pub const fn screenshot_ledger(&self) -> &Arc<ScreenshotLedger> {
+        &self.screenshots
+    }
+
+    /// Confirm that a pending screenshot reached the model.
+    ///
+    /// `ticket` is the opaque value from
+    /// [`SCREENSHOT_DELIVERY_TICKET_FIELD`] on the screenshot result. Returns
+    /// whether the ticket was still pending for `session`; an unconfirmed
+    /// capture is deliberately never omitted by the next identical one.
+    pub fn confirm_delivered_screenshot(&self, session: &str, ticket: &str) -> bool {
+        self.screenshots.confirm(session, ticket)
+    }
+
+    /// Forget the frame this session was last shown.
+    ///
+    /// Returns whether a record or pending ticket was dropped. Used when a
+    /// request-level image strip removed the screenshot, and when a person
+    /// takes control.
+    pub fn forget_delivered_screenshots(&self, session: &str) -> bool {
+        self.screenshots.forget(session)
+    }
+
     fn check_lease(&self) -> HermesResult<()> {
         self.lease_fence
             .check()
@@ -1347,16 +1445,71 @@ impl ComputerUseTool {
         } else {
             None
         };
-        if input_action {
-            self.check_lease()?;
+        if input_action && let Err(error) = self.check_lease() {
+            // A person now holds the screen: whatever frame this session
+            // was shown before the takeover may no longer match it.
+            self.screenshots.forget(ctx.session_id.as_str());
+            return Err(error);
         }
         let result = self.execute_action_inner(action, args, ctx).await;
-        if input_action {
-            // Single actions never report backend verdicts; discard the verdict
-            // the input left behind so it cannot leak into a later batch.
-            let _ = self.backend.take_last_verdict();
+        if !input_action {
+            return result;
         }
-        result
+        // Drain the verdict the input left behind so it cannot leak into a
+        // later action or batch, then report a lost reply in this result.
+        let verdict = self.backend.take_last_verdict();
+        match result {
+            Ok(result) if verdict != StepVerdict::Uncertain => Ok(result),
+            Ok(result) => self.uncertain_input_result(result, None, ctx),
+            Err(error) if verdict == StepVerdict::Uncertain => {
+                // The call could not answer and cannot say whether the input
+                // landed. Reporting only the failure would invite the caller to
+                // repeat input that may already have taken effect, so the
+                // uncertain outcome wins and the redacted failure rides along.
+                let detail = redact_browser_error(&self.redactor, &ctx.secrets, error).to_string();
+                let payload = ToolResult {
+                    output: String::new(),
+                    is_error: true,
+                    metadata: json!({"action": action}),
+                };
+                self.uncertain_input_result(payload, Some(detail.as_str()), ctx)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Annotate one input whose reply was lost: it may have taken effect.
+    ///
+    /// The payload keeps what the action reported (coordinates, character
+    /// count) and gains the bounded fresh-state instruction, so a single action
+    /// carries the same outcome a batch step does instead of a bare success.
+    /// The whole object goes through the tool's redaction before it is
+    /// rendered, so a failure detail can never carry a secret out.
+    fn uncertain_input_result(
+        &self,
+        result: ToolResult,
+        detail: Option<&str>,
+        ctx: &ToolContext,
+    ) -> HermesResult<ToolResult> {
+        let mut metadata = result.metadata;
+        if let Value::Object(fields) = &mut metadata {
+            fields.insert("outcome".to_owned(), Value::String("unknown".to_owned()));
+            fields.insert(
+                "next_step".to_owned(),
+                Value::String("fresh_state".to_owned()),
+            );
+            fields.insert(
+                "note".to_owned(),
+                Value::String(UNCERTAIN_OUTCOME_NOTE.to_owned()),
+            );
+            if let Some(detail) = detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+                let bounded: String = detail.chars().take(MAX_UNCERTAIN_DETAIL_CHARS).collect();
+                fields.insert("detail".to_owned(), Value::String(bounded));
+            }
+        }
+        let mut annotated = self.redacted_output(metadata, ctx)?;
+        annotated.is_error = true;
+        Ok(annotated)
     }
 
     /// Dispatch one action without the lease check.
@@ -1490,7 +1643,52 @@ impl ComputerUseTool {
         ensure_fields(args, &["action", "full_page"])?;
         let full_page = optional_bool(args, "full_page")?.unwrap_or(false);
         let image = self.backend.screenshot(full_page).await?;
-        screenshot_output("screenshot", None, image, full_page, &self.redactor, ctx)
+        // Fail closed on an oversized payload before it is hashed or cloned
+        // into the output JSON.
+        ensure_bounded_screenshot(&image)?;
+        let target = if full_page { "page" } else { "viewport" };
+        match self
+            .screenshots
+            .observe(ctx.session_id.as_str(), FrameKey::new(&image, target))
+        {
+            ScreenshotDelivery::Omit { .. } => self.redacted_output(
+                json!({
+                    "action": "screenshot",
+                    "full_page": full_page,
+                    "screen_unchanged": true,
+                    "note": SCREEN_UNCHANGED_NOTE,
+                }),
+                ctx,
+            ),
+            ScreenshotDelivery::Deliver(ticket) => {
+                let ticket_id = if ticket.is_tracked() {
+                    Some(ticket.id().to_owned())
+                } else {
+                    None
+                };
+                match screenshot_output(
+                    "screenshot",
+                    None,
+                    image,
+                    full_page,
+                    ticket_id.as_deref(),
+                    &self.redactor,
+                    ctx,
+                ) {
+                    Ok(result) => {
+                        // The pixels are in the tool response, but they are not
+                        // confirmed as model-visible yet. The caller must use
+                        // `confirm_delivered_screenshot` after the image is in
+                        // the request it actually sends.
+                        Ok(result)
+                    }
+                    Err(error) => {
+                        ticket.abandon();
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 
     async fn annotate_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -1548,9 +1746,12 @@ impl StepDispatcher for ComputerUseStepDispatcher<'_> {
         {
             Ok(result) => result,
             Err(error) => {
-                // Drain any verdict the failed attempt left behind so it cannot
-                // leak into the next step.
-                let _ = self.tool.backend.take_last_verdict();
+                // The action failed, but an input whose reply was lost may
+                // already have landed. Surface that verdict instead of
+                // collapsing it into a retryable transport error.
+                if self.tool.backend.take_last_verdict() == StepVerdict::Uncertain {
+                    return Ok(StepVerdict::Uncertain);
+                }
                 return Err(step_error_kind(&error));
             }
         };
@@ -1578,17 +1779,48 @@ fn step_verdict(
     backend: &dyn DesktopBackend,
 ) -> Result<StepVerdict, StepErrorKind> {
     // Always drain so a verdict left by an earlier action cannot leak into a
-    // later step; a valid metadata verdict still takes precedence.
+    // later step.
     let backend_verdict = backend.take_last_verdict();
-    if result.is_error {
-        return Err(StepErrorKind::Backend);
-    }
-    Ok(result
+    let reported = result
         .metadata
         .get("verdict")
         .and_then(Value::as_str)
-        .and_then(parse_verdict)
-        .unwrap_or(backend_verdict))
+        .and_then(parse_verdict);
+    // An error result fails closed before any metadata can upgrade it. Only a
+    // genuine lost-reply signal may reconcile it as uncertain.
+    if result.is_error {
+        if backend_verdict == StepVerdict::Uncertain || result_has_lost_reply(&result.metadata) {
+            return Ok(StepVerdict::Uncertain);
+        }
+        return Err(StepErrorKind::Backend);
+    }
+    // An independently verified effect is the answer for a successful result
+    // even when the reply that carried it was late or retried.
+    if reported == Some(StepVerdict::Verified) {
+        return Ok(StepVerdict::Verified);
+    }
+    // A lost reply is checked before success is accepted: the input may have
+    // taken effect without an answer.
+    if backend_verdict == StepVerdict::Uncertain || result_has_lost_reply(&result.metadata) {
+        return Ok(StepVerdict::Uncertain);
+    }
+    Ok(reported.unwrap_or(backend_verdict))
+}
+
+/// Whether one action result reports an input reply that never arrived.
+///
+/// Device and driver transports name the lost reply in `code` (the wire field)
+/// and may also stamp `outcome: unknown`; either proves the input was sent
+/// without an answer, so it is never treated as a plain success or a refusal.
+fn result_has_lost_reply(metadata: &Value) -> bool {
+    if metadata.get("outcome").and_then(Value::as_str) == Some("unknown") {
+        return true;
+    }
+    metadata
+        .get("code")
+        .and_then(Value::as_str)
+        .and_then(LostReply::from_code)
+        .is_some()
 }
 
 fn parse_verdict(raw: &str) -> Option<StepVerdict> {
@@ -1596,6 +1828,7 @@ fn parse_verdict(raw: &str) -> Option<StepVerdict> {
         "ok" => Some(StepVerdict::Ok),
         "verified" => Some(StepVerdict::Verified),
         "suspected_noop" => Some(StepVerdict::SuspectedNoop),
+        "uncertain" => Some(StepVerdict::Uncertain),
         _ => None,
     }
 }
@@ -1774,23 +2007,33 @@ fn screenshot_output(
     tab: Option<(&str, &str)>,
     image_base64: String,
     full_page: bool,
+    delivery_ticket: Option<&str>,
     redactor: &VaultPreviewRedactor,
     ctx: &ToolContext,
 ) -> HermesResult<ToolResult> {
     ensure_bounded_screenshot(&image_base64)?;
     let (session_id, tab_name) = tab.unzip();
-    redacted_screenshot_output(
-        json!({
-            "action": action,
-            "session_id": session_id,
-            "tab": tab_name,
-            "mime_type": "image/png",
-            "image_base64": image_base64,
-            "full_page": full_page,
-        }),
-        redactor,
-        &ctx.secrets,
-    )
+    let mut value = json!({
+        "action": action,
+        "session_id": session_id,
+        "tab": tab_name,
+        "mime_type": "image/png",
+        "image_base64": image_base64,
+        "full_page": full_page,
+    });
+    if let Some(ticket) = delivery_ticket
+        && let Value::Object(fields) = &mut value
+    {
+        fields.insert(
+            SCREENSHOT_DELIVERY_PENDING_FIELD.to_owned(),
+            Value::Bool(true),
+        );
+        fields.insert(
+            SCREENSHOT_DELIVERY_TICKET_FIELD.to_owned(),
+            Value::String(ticket.to_owned()),
+        );
+    }
+    redacted_screenshot_output(value, redactor, &ctx.secrets)
 }
 
 struct BoundedJsonWriter {
@@ -2515,6 +2758,22 @@ mod tests {
         }
     }
 
+    /// CDP transport whose every command times out after it may have dispatched.
+    struct TimeoutTransport;
+
+    #[async_trait]
+    impl CdpTransport for TimeoutTransport {
+        async fn command(&self, _method: &str, _params: Value) -> HermesResult<Value> {
+            Err(HermesError::Timeout(
+                "input reply deadline elapsed".to_owned(),
+            ))
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
     /// CDP transport counting dispatched commands.
     #[derive(Default)]
     struct CountingTransport {
@@ -2732,6 +2991,141 @@ mod tests {
         }
     }
 
+    /// One complete 1x1 PNG payload used as a captured frame.
+    const PNG_FRAME_A: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4z8AAAAMBAQD3A0FDAAAAAElFTkSuQmCC";
+    /// A second, different complete 1x1 PNG payload.
+    const PNG_FRAME_B: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEDAQA2dBFAAAAAAElFTkSuQmCC";
+
+    /// Desktop backend with a replaceable screenshot and scripted input verdicts.
+    struct ScriptedBackend {
+        frame: std::sync::Mutex<String>,
+        verdicts: std::sync::Mutex<std::collections::VecDeque<StepVerdict>>,
+    }
+
+    impl ScriptedBackend {
+        fn new(frame: &str, verdicts: impl IntoIterator<Item = StepVerdict>) -> Self {
+            Self {
+                frame: std::sync::Mutex::new(frame.to_owned()),
+                verdicts: std::sync::Mutex::new(verdicts.into_iter().collect()),
+            }
+        }
+
+        fn set_frame(&self, frame: &str) {
+            let mut current = match self.frame.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *current = frame.to_owned();
+        }
+
+        fn current_frame(&self) -> String {
+            match self.frame.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DesktopBackend for ScriptedBackend {
+        async fn mouse_move(&self, _x: f64, _y: f64) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn click(
+            &self,
+            _x: f64,
+            _y: f64,
+            _button: MouseButton,
+            _click_count: u8,
+        ) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn type_text(&self, _text: &str) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn key(&self, _key: &str) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn scroll(&self, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn screenshot(&self, _full_page: bool) -> HermesResult<String> {
+            Ok(self.current_frame())
+        }
+
+        async fn annotate_preview(
+            &self,
+            _annotation: &str,
+            _full_page: bool,
+        ) -> HermesResult<String> {
+            Ok(self.current_frame())
+        }
+
+        fn take_last_verdict(&self) -> StepVerdict {
+            let mut verdicts = match self.verdicts.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            verdicts.pop_front().unwrap_or(StepVerdict::Ok)
+        }
+    }
+
+    /// Desktop backend whose input fails after the driver may have run it.
+    struct LostReplyThenFailure;
+
+    #[async_trait]
+    impl DesktopBackend for LostReplyThenFailure {
+        async fn mouse_move(&self, _x: f64, _y: f64) -> HermesResult<()> {
+            Err(HermesError::Provider(
+                "cua-driver transport failed for driver-secret-4321; reconnect also failed"
+                    .to_owned(),
+            ))
+        }
+
+        async fn click(
+            &self,
+            _x: f64,
+            _y: f64,
+            _button: MouseButton,
+            _click_count: u8,
+        ) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn type_text(&self, _text: &str) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn key(&self, _key: &str) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn scroll(&self, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn screenshot(&self, _full_page: bool) -> HermesResult<String> {
+            Ok(PNG_FRAME_A.to_owned())
+        }
+
+        async fn annotate_preview(
+            &self,
+            _annotation: &str,
+            _full_page: bool,
+        ) -> HermesResult<String> {
+            Ok(PNG_FRAME_A.to_owned())
+        }
+
+        fn take_last_verdict(&self) -> StepVerdict {
+            StepVerdict::Uncertain
+        }
+    }
+
     #[tokio::test]
     async fn browser_tool_errors_redact_scope_secrets_and_url_credentials() {
         let directory = TempDir::new().unwrap();
@@ -2909,6 +3303,355 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn computer_use_screenshot_dedup_counts_a_frame_seen_only_after_delivery() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(ScriptedBackend::new(PNG_FRAME_A, []));
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+
+        // The first capture hands the pixels back with a pending ticket. It is
+        // not recorded as seen until the runner confirms model delivery.
+        let first = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(first.metadata["image_base64"], PNG_FRAME_A);
+        assert_eq!(first.metadata[SCREENSHOT_DELIVERY_PENDING_FIELD], true);
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+        let first_ticket = first.metadata[SCREENSHOT_DELIVERY_TICKET_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // An unconfirmed capture must never suppress the next identical one.
+        let second = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(second.metadata["image_base64"], PNG_FRAME_A);
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+        let second_ticket = second.metadata[SCREENSHOT_DELIVERY_TICKET_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(first_ticket, second_ticket);
+        assert!(
+            !tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &first_ticket),
+            "the newer unconfirmed capture supersedes the older ticket"
+        );
+        assert!(tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &second_ticket));
+        assert!(!tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &second_ticket));
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 1);
+
+        // The next two identical captures omit the image and never promise the
+        // earlier screenshot is still in the request.
+        for _ in 0..2 {
+            let omitted = tool
+                .execute(json!({"action": "screenshot"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(omitted.metadata["screen_unchanged"], true);
+            assert_eq!(omitted.metadata.get("image_base64"), None);
+            assert_eq!(omitted.metadata["note"], SCREEN_UNCHANGED_NOTE);
+            assert_eq!(omitted.metadata.get(SCREENSHOT_DELIVERY_TICKET_FIELD), None);
+            let note = omitted.metadata["note"].as_str().unwrap();
+            assert!(!note.contains("still shows"), "{note}");
+            assert!(note.is_ascii(), "{note}");
+        }
+
+        // The omission cap re-delivers the pixels even though nothing changed.
+        let redelivered = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(redelivered.metadata["image_base64"], PNG_FRAME_A);
+        let redelivered_ticket = redelivered.metadata[SCREENSHOT_DELIVERY_TICKET_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &redelivered_ticket));
+
+        // A different target is its own frame.
+        let page = tool
+            .execute(json!({"action": "screenshot", "full_page": true}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(page.metadata["image_base64"], PNG_FRAME_A);
+        let page_ticket = page.metadata[SCREENSHOT_DELIVERY_TICKET_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &page_ticket));
+
+        // New pixels are delivered, and a request-level strip forgets the
+        // confirmed record so the same pixels come back after it.
+        backend.set_frame(PNG_FRAME_B);
+        let changed = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(changed.metadata["image_base64"], PNG_FRAME_B);
+        let changed_ticket = changed.metadata[SCREENSHOT_DELIVERY_TICKET_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &changed_ticket));
+        assert!(tool.forget_delivered_screenshots(ctx.session_id.as_str()));
+        assert!(!tool.forget_delivered_screenshots(ctx.session_id.as_str()));
+
+        // A pending ticket invalidated by a strip can never confirm later.
+        let after_strip = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(after_strip.metadata["image_base64"], PNG_FRAME_B);
+        let after_strip_ticket = after_strip.metadata[SCREENSHOT_DELIVERY_TICKET_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(tool.forget_delivered_screenshots(ctx.session_id.as_str()));
+        assert!(!tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &after_strip_ticket));
+        let after_strip_again = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(after_strip_again.metadata["image_base64"], PNG_FRAME_B);
+
+        // Another session never inherits this session's record.
+        let other = test_context(directory.path(), SecretScope::in_memory());
+        let other_frame = tool
+            .execute(json!({"action": "screenshot"}), &other)
+            .await
+            .unwrap();
+        assert!(other_frame.metadata.get("image_base64").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_lost_input_reply_is_reported_instead_of_a_plain_success() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let unclear = Arc::new(ScriptedBackend::new(PNG_FRAME_A, [StepVerdict::Uncertain]));
+        let tool = ComputerUseTool::new(
+            Arc::clone(&unclear) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+
+        let result = tool
+            .execute(json!({"action": "left_click", "x": 4, "y": 5}), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "an unclear outcome is not a success");
+        assert_eq!(result.metadata["action"], "left_click");
+        assert_eq!(result.metadata["x"], 4.0);
+        assert_eq!(result.metadata["outcome"], "unknown");
+        assert_eq!(result.metadata["next_step"], "fresh_state");
+        assert_eq!(result.metadata["note"], UNCERTAIN_OUTCOME_NOTE);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.output).unwrap(),
+            result.metadata,
+            "the rendered output matches the structured metadata"
+        );
+
+        // An answered input keeps its plain payload, and its verdict is drained
+        // so the next action cannot inherit it.
+        let answered = Arc::new(ScriptedBackend::new(
+            PNG_FRAME_A,
+            [StepVerdict::Uncertain, StepVerdict::Ok],
+        ));
+        let tool = ComputerUseTool::new(
+            Arc::clone(&answered) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        assert!(
+            tool.execute(json!({"action": "mouse_move", "x": 1, "y": 2}), &ctx)
+                .await
+                .unwrap()
+                .is_error
+        );
+        let plain = tool
+            .execute(json!({"action": "mouse_move", "x": 1, "y": 2}), &ctx)
+            .await
+            .unwrap();
+        assert!(!plain.is_error);
+        assert_eq!(plain.metadata.get("outcome"), None);
+        assert_eq!(plain.metadata.get("note"), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reconnect_never_hides_an_uncertain_input() {
+        let directory = TempDir::new().unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("DRIVER_TOKEN", "driver-secret-4321").unwrap();
+        let ctx = test_context(directory.path(), secrets);
+        let tool = ComputerUseTool::new(Arc::new(LostReplyThenFailure), Viewport::default());
+
+        let result = tool
+            .execute(json!({"action": "mouse_move", "x": 1, "y": 2}), &ctx)
+            .await
+            .unwrap();
+
+        // The input may have landed, so the failure never replaces the
+        // uncertain outcome with something the caller would retry.
+        assert!(result.is_error);
+        assert_eq!(result.metadata["action"], "mouse_move");
+        assert_eq!(result.metadata["outcome"], "unknown");
+        assert_eq!(result.metadata["next_step"], "fresh_state");
+        assert_eq!(result.metadata["note"], UNCERTAIN_OUTCOME_NOTE);
+        let detail = result.metadata["detail"].as_str().unwrap();
+        assert!(detail.contains("reconnect"), "{detail}");
+        // The detail rides through the tool's redaction like any other error.
+        assert!(!detail.contains("driver-secret-4321"), "{detail}");
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+        assert!(detail.chars().count() <= MAX_UNCERTAIN_DETAIL_CHARS);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.output).unwrap(),
+            result.metadata
+        );
+    }
+
+    #[tokio::test]
+    async fn production_batch_surfaces_a_lost_builtin_cdp_input_reply_as_uncertain() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = BrowserDesktopBackend::new(Arc::new(FailingTransport {
+            message: "CDP socket closed before the input reply arrived".to_owned(),
+        }));
+        let tool = ComputerUseTool::new(Arc::new(backend), Viewport::default());
+
+        let result = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [
+                        {"action": "left_click", "x": 4, "y": 5},
+                        {"action": "key", "key": "Enter"}
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        // The failed input may still have landed, so the production batch
+        // must stop with an uncertain verdict instead of a retryable CDP error.
+        assert!(result.is_error);
+        assert_eq!(result.metadata["completed"], 0);
+        assert_eq!(result.metadata["failed_step"], 1);
+        assert_eq!(result.metadata["verdict"], "uncertain");
+        assert_eq!(result.metadata["next_step"], "fresh_state");
+        assert_eq!(result.metadata["note"], UNCERTAIN_OUTCOME_NOTE);
+        assert_eq!(result.metadata.get("error_kind"), None);
+        assert_eq!(result.metadata["steps"][0]["verdict"], "uncertain");
+    }
+
+    /// Dispatcher returning the production verdict for a forged error result.
+    struct VerifiedErrorDispatcher<'a> {
+        backend: &'a ScriptedBackend,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl StepDispatcher for VerifiedErrorDispatcher<'_> {
+        async fn dispatch(&self, _step: &BatchStep) -> Result<StepVerdict, StepErrorKind> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let result = ToolResult {
+                output: String::new(),
+                is_error: true,
+                metadata: json!({"verdict": "verified"}),
+            };
+            step_verdict(&result, self.backend)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_result_claiming_verified_never_advances_a_batch() {
+        let backend = ScriptedBackend::new(PNG_FRAME_A, []);
+        let dispatcher = VerifiedErrorDispatcher {
+            backend: &backend,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let batch = StepBatch::preflight(
+            &json!({
+                "action": "run_steps",
+                "steps": [
+                    {"action": "key", "key": "Enter"},
+                    {"action": "key", "key": "Space"}
+                ]
+            }),
+            Viewport::default(),
+        )
+        .unwrap();
+
+        let receipt = execute_steps(&batch, &dispatcher, &crate::run_steps::AllowAllLease)
+            .await
+            .unwrap();
+
+        assert_eq!(receipt.completed, 0);
+        assert_eq!(receipt.failed_step, Some(1));
+        assert_eq!(receipt.verdict, None);
+        assert_eq!(receipt.error_kind, Some(StepErrorKind::Backend));
+        assert_eq!(receipt.steps.len(), 0);
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_lost_reply_code_in_a_step_result_is_never_a_backend_error() {
+        let backend = ScriptedBackend::new(PNG_FRAME_A, []);
+        let mut result = ToolResult {
+            output: String::new(),
+            is_error: true,
+            metadata: json!({"code": "transport_outcome_unknown"}),
+        };
+        assert_eq!(
+            step_verdict(&result, &backend).unwrap(),
+            StepVerdict::Uncertain
+        );
+
+        // The same outcome stamped as a plain field, and as a verdict name.
+        result.is_error = false;
+        result.metadata = json!({"outcome": "unknown"});
+        assert_eq!(
+            step_verdict(&result, &backend).unwrap(),
+            StepVerdict::Uncertain
+        );
+        result.metadata = json!({"verdict": "uncertain"});
+        assert_eq!(
+            step_verdict(&result, &backend).unwrap(),
+            StepVerdict::Uncertain
+        );
+
+        // An independently verified effect wins over a late lost-reply code
+        // only when the result itself is not an error.
+        result.is_error = false;
+        result.metadata = json!({"verdict": "verified", "code": "timeout_outcome_unknown"});
+        assert_eq!(
+            step_verdict(&result, &backend).unwrap(),
+            StepVerdict::Verified
+        );
+
+        // The same metadata on an error result must never upgrade it.
+        result.is_error = true;
+        result.metadata = json!({"verdict": "verified"});
+        assert_eq!(
+            step_verdict(&result, &backend).unwrap_err(),
+            StepErrorKind::Backend
+        );
+
+        // A failure without a lost reply is still a backend failure.
+        result.metadata = json!({"verdict": "ok"});
+        result.is_error = true;
+        assert_eq!(
+            step_verdict(&result, &backend).unwrap_err(),
+            StepErrorKind::Backend
+        );
+        assert_eq!(parse_verdict("mutable"), None);
+        assert_eq!(parse_verdict("uncertain"), Some(StepVerdict::Uncertain));
+    }
+
+    #[tokio::test]
     async fn browser_desktop_backend_enforces_viewport_upper_bounds() {
         let transport = Arc::new(CountingTransport::default());
         let backend = BrowserDesktopBackend::with_viewport(
@@ -2928,6 +3671,24 @@ mod tests {
         );
         assert!(backend.scroll(10.0, 60.0, 0.0, -120.0).await.is_err());
         assert_eq!(transport.commands.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn browser_desktop_backend_marks_a_timed_out_input_as_uncertain() {
+        let backend = BrowserDesktopBackend::new(Arc::new(TimeoutTransport));
+
+        let error = backend.type_text("hello").await.unwrap_err();
+        assert!(matches!(error, HermesError::Timeout(_)), "{error}");
+        assert_eq!(backend.take_last_verdict(), StepVerdict::Uncertain);
+        assert_eq!(
+            backend.take_last_verdict(),
+            StepVerdict::Ok,
+            "taking a verdict drains it"
+        );
+
+        // A validation failure happens before any input is sent.
+        assert!(backend.type_text("").await.is_err());
+        assert_eq!(backend.take_last_verdict(), StepVerdict::Ok);
     }
 
     #[test]

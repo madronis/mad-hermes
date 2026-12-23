@@ -242,7 +242,11 @@ export function ChatView({
         className="hermes-scroll flex-1 space-y-3 overflow-y-auto rounded-xl border border-line-subtle bg-surface p-4"
       >
         {loadingHistory ? (
-          <p className="text-sm text-content-muted">Loading session transcript…</p>
+          <p className="text-sm text-content-muted">
+            {visibleMessages.length > 0
+              ? "Resuming session… showing the transcript from the last time it was open."
+              : "Loading session transcript…"}
+          </p>
         ) : visibleMessages.length === 0 && !isTurnRunning && !streamText && !streamReasoning ? (
           <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 text-center">
             <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-accent-tint text-accent-text">

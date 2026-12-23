@@ -377,7 +377,13 @@ export type AgentEvent =
       preview: string;
     }
   | { type: "context_compressed"; before_messages: number; after_messages: number }
-  | { type: "subagent_updated"; child_id: string; label: string; state: string }
+  | {
+      type: "subagent_updated";
+      child_id: string;
+      label: string;
+      state: string;
+      delegation_id?: string;
+    }
   | { type: "turn_completed"; session_id: string; final_response: string; usage: TokenUsage }
   | { type: "status"; level: string; message: string }
   | {
@@ -418,4 +424,6 @@ export interface SubagentStatus {
   childId: string;
   label: string;
   state: string;
+  /** Run identity, when the gateway reports one: a continued run changes it. */
+  delegationId?: string;
 }

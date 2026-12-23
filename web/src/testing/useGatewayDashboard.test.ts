@@ -373,6 +373,21 @@ function deferred<T>(): {
   return { promise, resolve, reject };
 }
 
+function sessionMetadata(id: string): SessionMetadata {
+  return {
+    id,
+    title: id,
+    platform: "ws",
+    provider: "gateway",
+    model: "hermes",
+    cwd: "/",
+    usage: { input_tokens: 0, output_tokens: 0 },
+    message_count: 0,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+}
+
 describe("useGatewayDashboard session isolation and approvals", () => {
   it("ignores non-approval events for other sessions and prunes only that session's approvals", async () => {
     const fake = createFakeClient("connected");
@@ -1727,5 +1742,519 @@ describe("useGatewayDashboard malformed element hardening", () => {
     expect(result.current.tools).toEqual([]);
     expect(result.current.skills).toEqual({ skills: [], count: 0 });
     expect(result.current.toolsets).toEqual({ toolsets: [], count: 0, total_tools: 0 });
+  });
+
+  it("paints a session's last transcript while its history read is still out", async () => {
+    const fake = createFakeClient("connected");
+    const firstRead = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => firstRead.promise);
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    let firstOpen!: Promise<void>;
+    act(() => {
+      firstOpen = result.current.selectSession("sess-a");
+    });
+    await act(async () => {
+      firstRead.resolve([
+        { role: "user", content: "earlier turn", created_at: "2026-01-01T00:00:00Z" },
+      ]);
+      await firstOpen;
+    });
+    expect(result.current.loadingHistory).toBe(false);
+    expect(result.current.messages.map((m) => m.content)).toEqual(["earlier turn"]);
+
+    // Re-opening paints those messages before the slow read answers.
+    const reopen = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => reopen.promise);
+    let secondOpen!: Promise<void>;
+    act(() => {
+      secondOpen = result.current.selectSession("sess-a");
+    });
+    expect(result.current.loadingHistory).toBe(true);
+    expect(result.current.messages.map((m) => m.content)).toEqual(["earlier turn"]);
+
+    await act(async () => {
+      reopen.resolve([{ role: "user", content: "fresh tail", created_at: "2026-01-02T00:00:00Z" }]);
+      await secondOpen;
+    });
+    expect(result.current.loadingHistory).toBe(false);
+    expect(result.current.messages.map((m) => m.content)).toEqual(["fresh tail"]);
+  });
+
+  it("never leaves another session's transcript on screen while a read is out", async () => {
+    const fake = createFakeClient("connected");
+    fake.getSessionHistory.mockResolvedValueOnce([
+      { role: "user", content: "from A", created_at: "2026-01-01T00:00:00Z" },
+    ]);
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+    expect(result.current.messages.map((m) => m.content)).toEqual(["from A"]);
+
+    const slowRead = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => slowRead.promise);
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.selectSession("sess-b");
+    });
+    expect(result.current.loadingHistory).toBe(true);
+    expect(result.current.messages).toEqual([]);
+
+    await act(async () => {
+      slowRead.resolve([{ role: "user", content: "from B", created_at: "2026-01-03T00:00:00Z" }]);
+      await pending;
+    });
+    expect(result.current.messages.map((m) => m.content)).toEqual(["from B"]);
+  });
+
+  it("retires finished subagent rows and keeps a continued run of the same child", async () => {
+    const fake = createFakeClient("connected");
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+
+    const emitSubagent = (childId: string, state: string, delegationId: string): void => {
+      act(() => {
+        fake.emit({
+          sessionId: "sess-a",
+          event: {
+            type: "subagent_updated",
+            child_id: childId,
+            label: "Verifier",
+            state,
+            delegation_id: delegationId,
+          },
+        });
+      });
+    };
+
+    emitSubagent("child-1", "running", "run-1");
+    expect(result.current.subagents).toMatchObject([
+      { childId: "child-1", state: "running", delegationId: "run-1" },
+    ]);
+
+    emitSubagent("child-1", "completed", "run-1");
+    expect(result.current.subagents[0]?.state).toBe("completed");
+
+    // A late frame of the finished run never revives it.
+    emitSubagent("child-1", "running", "run-1");
+    expect(result.current.subagents[0]?.state).toBe("completed");
+
+    // A continued run reports a new identity and does appear.
+    emitSubagent("child-1", "running", "run-2");
+    expect(result.current.subagents[0]).toMatchObject({ state: "running", delegationId: "run-2" });
+
+    emitSubagent("child-2", "completed", "run-3");
+    expect(result.current.subagents.map((row) => row.childId)).toEqual(["child-1", "child-2"]);
+
+    // Starting the next turn prunes the rows the finished run left behind.
+    act(() => {
+      fake.emit({
+        sessionId: "sess-a",
+        event: { type: "turn_started", session_id: "sess-a", turn: 2 },
+      });
+    });
+    expect(result.current.subagents.map((row) => row.childId)).toEqual(["child-1"]);
+
+    // The pruned run stays retired: its late frame does not come back.
+    emitSubagent("child-2", "running", "run-3");
+    expect(result.current.subagents.map((row) => row.childId)).toEqual(["child-1"]);
+  });
+
+  it("never caches the previous transcript under a newly created session", async () => {
+    const fake = createFakeClient("connected");
+    fake.getSessionHistory.mockResolvedValueOnce([
+      { role: "user", content: "from A", created_at: "2026-01-01T00:00:00Z" },
+    ]);
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+    expect(result.current.messages.map((message) => message.content)).toEqual(["from A"]);
+
+    const createdRead = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => createdRead.promise);
+    let creating!: Promise<SessionMetadata | null>;
+    act(() => {
+      creating = result.current.createSession("hermes");
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.activeSessionId).toBe("sess-new");
+    expect(result.current.messages).toEqual([]);
+
+    // Re-opening the new id must not paint sess-a's cached transcript.
+    const reread = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => reread.promise);
+    let reopening!: Promise<void>;
+    act(() => {
+      reopening = result.current.selectSession("sess-new");
+    });
+    expect(result.current.messages).toEqual([]);
+
+    await act(async () => {
+      createdRead.resolve([]);
+      reread.resolve([]);
+      await Promise.all([creating, reopening]);
+    });
+  });
+
+  it("never caches the previous transcript under a forked session", async () => {
+    const fake = createFakeClient("connected");
+    fake.getSessionHistory.mockResolvedValueOnce([
+      { role: "user", content: "from A", created_at: "2026-01-01T00:00:00Z" },
+    ]);
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+    expect(result.current.messages.map((message) => message.content)).toEqual(["from A"]);
+
+    const forkRead = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => forkRead.promise);
+    let forking!: Promise<SessionMetadata | null>;
+    act(() => {
+      forking = result.current.forkSession("sess-a", { title: "Branch" });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.activeSessionId).toBe("sess-a-fork");
+    expect(result.current.messages).toEqual([]);
+
+    const reread = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => reread.promise);
+    let reopening!: Promise<void>;
+    act(() => {
+      reopening = result.current.selectSession("sess-a-fork");
+    });
+    expect(result.current.messages).toEqual([]);
+
+    await act(async () => {
+      forkRead.resolve([]);
+      reread.resolve([]);
+      await Promise.all([forking, reopening]);
+    });
+  });
+
+  it("clears cached transcripts on disconnect", async () => {
+    const fake = createFakeClient("connected");
+    fake.getSessionHistory.mockResolvedValueOnce([
+      { role: "user", content: "from A", created_at: "2026-01-01T00:00:00Z" },
+    ]);
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+    expect(result.current.messages.map((message) => message.content)).toEqual(["from A"]);
+
+    act(() => {
+      result.current.disconnectGateway();
+    });
+    expect(result.current.messages).toEqual([]);
+
+    const reread = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => reread.promise);
+    let reopening!: Promise<void>;
+    act(() => {
+      reopening = result.current.selectSession("sess-a");
+    });
+    expect(result.current.messages).toEqual([]);
+
+    await act(async () => {
+      reread.resolve([]);
+      await reopening;
+    });
+  });
+
+  it("drops an in-flight history read once the bearer token is cleared", async () => {
+    const fake = createFakeClient("connected");
+    const pendingHistory = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => pendingHistory.promise);
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    let selecting!: Promise<void>;
+    act(() => {
+      selecting = result.current.selectSession("sess-a");
+    });
+    expect(result.current.loadingHistory).toBe(true);
+
+    act(() => {
+      result.current.clearBearerToken();
+    });
+    expect(result.current.bearerToken).toBe("");
+    expect(result.current.activeSessionId).toBeNull();
+    expect(result.current.loadingHistory).toBe(false);
+    expect(result.current.messages).toEqual([]);
+
+    await act(async () => {
+      pendingHistory.resolve([
+        {
+          role: "user",
+          content: "stale before clearance",
+          created_at: "2026-01-01T00:00:00Z",
+        },
+      ]);
+      await selecting;
+    });
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.activeSessionId).toBeNull();
+
+    // The cleared cache stayed empty: re-opening paints nothing while the next
+    // history read is still out.
+    const reread = deferred<Message[]>();
+    fake.getSessionHistory.mockImplementationOnce(() => reread.promise);
+    let reopening!: Promise<void>;
+    act(() => {
+      reopening = result.current.selectSession("sess-a");
+    });
+    expect(result.current.loadingHistory).toBe(true);
+    expect(result.current.messages).toEqual([]);
+
+    await act(async () => {
+      reread.resolve([]);
+      await reopening;
+    });
+    expect(result.current.loadingHistory).toBe(false);
+    expect(result.current.messages).toEqual([]);
+  });
+});
+
+describe("useGatewayDashboard async epoch guards", () => {
+  it("drops an in-flight refreshSessions interrupted by clearBearerToken", async () => {
+    const fake = createFakeClient("connected");
+    fake.listSessions.mockResolvedValueOnce([sessionMetadata("sess-old")]);
+    fake.getSessionHistory.mockResolvedValueOnce([
+      { role: "user", content: "old history", created_at: "2026-01-01T00:00:00Z" },
+    ]);
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.refreshSessions();
+    });
+    expect(result.current.sessions.map((entry) => entry.id)).toEqual(["sess-old"]);
+    expect(result.current.activeSessionId).toBe("sess-old");
+    expect(result.current.messages.map((entry) => entry.content)).toEqual(["old history"]);
+
+    const staleList = deferred<SessionMetadata[]>();
+    fake.listSessions.mockReturnValueOnce(staleList.promise);
+    let refreshing!: Promise<void>;
+    act(() => {
+      refreshing = result.current.refreshSessions();
+    });
+    expect(fake.listSessions).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      result.current.clearBearerToken();
+    });
+    expect(result.current.activeSessionId).toBeNull();
+    expect(result.current.messages).toEqual([]);
+
+    await act(async () => {
+      staleList.resolve([sessionMetadata("sess-stale")]);
+      await refreshing;
+    });
+
+    // The stale list must not repaint sessions or select its first session.
+    expect(result.current.sessions.map((entry) => entry.id)).toEqual(["sess-old"]);
+    expect(result.current.activeSessionId).toBeNull();
+    expect(result.current.messages).toEqual([]);
+    // Nor may it start the follow-on history read for its first session.
+    expect(fake.getSessionHistory).toHaveBeenCalledTimes(1);
+    expect(result.current.loadingSessions).toBe(false);
+  });
+
+  it("drops an in-flight refreshSessions interrupted by updateConnectionSettings", async () => {
+    window.sessionStorage.clear();
+    const fake = createFakeClient("connected");
+    fake.listSessions.mockResolvedValueOnce([sessionMetadata("sess-old")]);
+    fake.getSessionHistory.mockResolvedValueOnce([
+      { role: "user", content: "old history", created_at: "2026-01-01T00:00:00Z" },
+    ]);
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    try {
+      await act(async () => {
+        await result.current.refreshSessions();
+      });
+      expect(result.current.sessions.map((entry) => entry.id)).toEqual(["sess-old"]);
+      expect(result.current.activeSessionId).toBe("sess-old");
+
+      const staleList = deferred<SessionMetadata[]>();
+      fake.listSessions.mockReturnValueOnce(staleList.promise);
+      let refreshing!: Promise<void>;
+      act(() => {
+        refreshing = result.current.refreshSessions();
+      });
+
+      await act(async () => {
+        await result.current.updateConnectionSettings(
+          "http://127.0.0.1:8787",
+          "tok-after-connection-reset",
+          true,
+        );
+      });
+      expect(result.current.bearerToken).toBe("tok-after-connection-reset");
+      expect(result.current.sessions).toEqual([]);
+      expect(result.current.activeSessionId).toBeNull();
+
+      await act(async () => {
+        staleList.resolve([sessionMetadata("sess-stale")]);
+        await refreshing;
+      });
+
+      expect(result.current.sessions).toEqual([]);
+      expect(result.current.activeSessionId).toBeNull();
+      expect(result.current.messages).toEqual([]);
+      expect(fake.getSessionHistory).toHaveBeenCalledTimes(1);
+    } finally {
+      window.sessionStorage.clear();
+    }
+  });
+
+  it("does not create a synthetic session when sendMessage's createSession is interrupted by clearBearerToken", async () => {
+    const fake = createFakeClient("connected");
+    const pendingCreate = deferred<SessionMetadata>();
+    fake.createSession.mockReturnValueOnce(pendingCreate.promise);
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    let sending!: Promise<void>;
+    act(() => {
+      sending = result.current.sendMessage("hello");
+    });
+    expect(fake.createSession).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current.clearBearerToken();
+    });
+
+    await act(async () => {
+      pendingCreate.resolve(sessionMetadata("sess-stale"));
+      await sending;
+    });
+
+    expect(result.current.activeSessionId).toBeNull();
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.sessions).toEqual([]);
+    expect(result.current.isTurnRunning).toBe(false);
+    expect(fake.sendTurn).not.toHaveBeenCalled();
+  });
+
+  it("does not create a synthetic session when sendMessage's createSession is interrupted by updateConnectionSettings", async () => {
+    window.sessionStorage.clear();
+    const fake = createFakeClient("connected");
+    const pendingCreate = deferred<SessionMetadata>();
+    fake.createSession.mockReturnValueOnce(pendingCreate.promise);
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    try {
+      let sending!: Promise<void>;
+      act(() => {
+        sending = result.current.sendMessage("hello");
+      });
+      expect(fake.createSession).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await result.current.updateConnectionSettings(
+          "http://127.0.0.1:8787",
+          "tok-after-connection-reset",
+          true,
+        );
+      });
+
+      await act(async () => {
+        pendingCreate.resolve(sessionMetadata("sess-stale"));
+        await sending;
+      });
+
+      expect(result.current.activeSessionId).toBeNull();
+      expect(result.current.messages).toEqual([]);
+      expect(result.current.sessions).toEqual([]);
+      expect(result.current.isTurnRunning).toBe(false);
+      expect(fake.sendTurn).not.toHaveBeenCalled();
+    } finally {
+      window.sessionStorage.clear();
+    }
+  });
+
+  it("does not reload sessions for a superseded WebSocket turn", async () => {
+    const fake = createFakeClient("connected");
+    const pendingTurn = deferred<TurnSendResult>();
+    fake.sendTurn.mockReturnValueOnce(pendingTurn.promise);
+
+    const { result } = renderHook(() =>
+      useGatewayDashboard({ client: fake.client, autoConnect: false }),
+    );
+
+    await act(async () => {
+      await result.current.selectSession("sess-a");
+    });
+    const listCallsBefore = fake.listSessions.mock.calls.length;
+
+    let sending!: Promise<void>;
+    act(() => {
+      sending = result.current.sendMessage("hello");
+    });
+    expect(fake.sendTurn).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.selectSession("sess-b");
+    });
+
+    await act(async () => {
+      pendingTurn.resolve({
+        session_id: "sess-a",
+        response: "stale reply for sess-a",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+      await sending;
+    });
+
+    expect(result.current.activeSessionId).toBe("sess-b");
+    expect(result.current.messages.map((entry) => entry.content)).not.toContain(
+      "stale reply for sess-a",
+    );
+    expect(fake.listSessions).toHaveBeenCalledTimes(listCallsBefore);
   });
 });

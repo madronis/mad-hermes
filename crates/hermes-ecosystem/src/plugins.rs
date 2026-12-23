@@ -699,9 +699,14 @@ fn stored_catalog_name(record: &PluginInstallRecord) -> Option<&str> {
 ///
 /// True when the checked-out commit is that pin, or when `pin` is an annotated tag object whose
 /// commit was checked out (`sha` records the peeled commit, `pin` the tag object the installer
-/// verified). Every identity must be a canonical 40-character hexadecimal object ID.
+/// verified). Every identity must be a canonical 40-character hexadecimal object ID, and a
+/// recorded `pin` that is neither empty nor canonical - a branch, tag name, or abbreviated
+/// commit - is mutable, so the install never satisfies the entry.
 #[must_use]
 pub fn at_catalog_pin(sha: &str, pin: &str, entry_pin: &str) -> bool {
+    if !pin.is_empty() && !is_commit_sha(pin) {
+        return false;
+    }
     is_commit_sha(entry_pin)
         && ((is_commit_sha(sha) && sha.eq_ignore_ascii_case(entry_pin))
             || (is_commit_sha(pin) && pin.eq_ignore_ascii_case(entry_pin)))
@@ -988,7 +993,8 @@ pub fn catalog_migration_block(
 ///
 /// False for an install that already satisfies the pin (including an annotated tag whose commit
 /// was checked out), for a block without an installed commit, and whenever either revision is not
-/// a commit.
+/// a commit. A stored block whose recorded `pin` is mutable never satisfies the entry, so the
+/// reviewed pin stays offered to it.
 #[must_use]
 pub fn catalog_update_available(block: &PluginCatalogBlock, entry: &PluginCatalogEntry) -> bool {
     is_commit_sha(&block.sha)

@@ -1,6 +1,6 @@
 //! Persistent JSON-backed Kanban board store and [`hermes_tools::Tool`] adapter.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::ErrorKind;
@@ -682,18 +682,18 @@ impl KanbanStore {
         let workspace_policy = PathPolicy::new(board_directory)?;
         let target = resolved_workspace_path(workspace_policy.root(), Path::new(workspace_path))?;
 
-        for other in &board.cards {
-            if other.id == card.id || other.column == KanbanColumn::Done {
-                continue;
-            }
-            let Some(other_workspace) = other.workspace_path.as_deref() else {
-                continue;
-            };
-            let live_workspace =
-                resolved_workspace_path(workspace_policy.root(), Path::new(other_workspace))?;
-            if live_workspace.starts_with(&target) || target.starts_with(&live_workspace) {
-                return Ok(WorkspaceCleanupOutcome::DeferredShared);
-            }
+        // Many cards can share one board-default directory. Resolving each
+        // distinct spelling once keeps the symlink probe per ancestor bounded
+        // instead of repeating it for every card in the scan.
+        let mut live_workspaces = LiveWorkspaceMemo::default();
+        if live_workspace_shares_target(
+            &mut live_workspaces,
+            workspace_policy.root(),
+            &board.cards,
+            &target,
+            card.id.as_str(),
+        )? {
+            return Ok(WorkspaceCleanupOutcome::DeferredShared);
         }
 
         match std::fs::symlink_metadata(&target) {
@@ -758,6 +758,66 @@ fn load_board_from_disk(path: &Path) -> HermesResult<KanbanBoard> {
     };
     validate_board(&board)?;
     Ok(board)
+}
+
+/// Distinct live workspace spellings resolved once per cleanup check.
+///
+/// A board's default directory can be shared by hundreds of cards, and each
+/// resolution probes every ancestor for a symlink. The table keeps the first
+/// [`MAX_MEMOIZED_LIVE_WORKSPACES`] successful resolutions for one scan and
+/// then resolves without memoizing: correctness never depends on the bound, so
+/// a board larger than the bound still checks every card.
+const MAX_MEMOIZED_LIVE_WORKSPACES: usize = 256;
+
+/// Bounded memo of live workspace resolutions for one cleanup check.
+#[derive(Debug, Default)]
+struct LiveWorkspaceMemo {
+    resolved: HashMap<String, PathBuf>,
+    #[cfg(test)]
+    resolutions: usize,
+}
+
+impl LiveWorkspaceMemo {
+    /// Resolve `raw` against the board root, reusing an earlier resolution of
+    /// the exact same spelling.
+    fn resolve(&mut self, allowed_root: &Path, raw: &str) -> HermesResult<PathBuf> {
+        if let Some(resolved) = self.resolved.get(raw) {
+            return Ok(resolved.clone());
+        }
+        let resolved = resolved_workspace_path(allowed_root, Path::new(raw))?;
+        #[cfg(test)]
+        {
+            self.resolutions += 1;
+        }
+        if self.resolved.len() < MAX_MEMOIZED_LIVE_WORKSPACES {
+            self.resolved.insert(raw.to_owned(), resolved.clone());
+        }
+        Ok(resolved)
+    }
+}
+
+/// Whether a live card other than `id` uses `target`, one of its descendants,
+/// or one of its ancestors.
+fn live_workspace_shares_target(
+    memo: &mut LiveWorkspaceMemo,
+    allowed_root: &Path,
+    cards: &[KanbanCard],
+    target: &Path,
+    id: &str,
+) -> HermesResult<bool> {
+    for other in cards {
+        if other.id == id || other.column == KanbanColumn::Done {
+            continue;
+        }
+        let Some(other_workspace) = other.workspace_path.as_deref() else {
+            continue;
+        };
+        let live_workspace = memo.resolve(allowed_root, other_workspace)?;
+        if live_workspace.starts_with(target) || target.starts_with(&live_workspace) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn resolved_workspace_path(allowed_root: &Path, path: &Path) -> HermesResult<PathBuf> {
@@ -2876,6 +2936,119 @@ mod tests {
         );
         assert!(!child.exists());
         assert!(parent.is_dir());
+    }
+
+    #[test]
+    fn duplicate_live_workspace_spellings_resolve_once_per_cleanup_check() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let shared = root.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let sibling = root.join("work-other");
+        std::fs::create_dir(&sibling).unwrap();
+
+        let mut cards: Vec<KanbanCard> = (0..8)
+            .map(|index| {
+                let mut card = fixture_card(index);
+                card.column = KanbanColumn::InProgress;
+                card.workspace_path = Some(shared.to_string_lossy().into_owned());
+                card
+            })
+            .collect();
+
+        // A target beside the shared directory is not shared with it, so every
+        // card is checked, but the repeated spelling resolves exactly once.
+        let mut memo = LiveWorkspaceMemo::default();
+        let target = root.join("archived");
+        assert!(
+            !live_workspace_shares_target(&mut memo, &root, &cards, &target, "someone-else")
+                .unwrap()
+        );
+        assert_eq!(memo.resolutions, 1);
+        assert_eq!(memo.resolved.len(), 1);
+
+        // A sibling that shares a name prefix is not a shared workspace: the
+        // comparison is component-wise, so both spellings are resolved once.
+        cards[0].workspace_path = Some(sibling.to_string_lossy().into_owned());
+        let mut memo = LiveWorkspaceMemo::default();
+        let prefix_target = root.join("work");
+        assert!(
+            !live_workspace_shares_target(&mut memo, &root, &cards, &prefix_target, "someone-else")
+                .unwrap()
+        );
+        assert_eq!(memo.resolutions, 2);
+
+        // A live card nested under the target defers the cleanup after that one
+        // resolution, so later cards are never touched.
+        let mut memo = LiveWorkspaceMemo::default();
+        let nested_target = root.join("work");
+        cards[0].workspace_path = Some(nested_target.join("build").to_string_lossy().into_owned());
+        assert!(
+            live_workspace_shares_target(&mut memo, &root, &cards, &nested_target, "someone-else")
+                .unwrap()
+        );
+        assert_eq!(memo.resolutions, 1);
+
+        // The card being cleaned up never counts as its own live user, and a
+        // done card never keeps a directory alive.
+        let mut memo = LiveWorkspaceMemo::default();
+        cards[0].workspace_path = Some(nested_target.to_string_lossy().into_owned());
+        assert!(
+            !live_workspace_shares_target(&mut memo, &root, &cards, &nested_target, &cards[0].id)
+                .unwrap(),
+            "the cleaned card is skipped and the rest are unrelated"
+        );
+        let mut memo = LiveWorkspaceMemo::default();
+        let mut done = fixture_card(99);
+        done.column = KanbanColumn::Done;
+        done.workspace_path = Some(nested_target.to_string_lossy().into_owned());
+        assert!(
+            !live_workspace_shares_target(
+                &mut memo,
+                &root,
+                &[done],
+                &nested_target,
+                "someone-else"
+            )
+            .unwrap()
+        );
+        assert_eq!(memo.resolutions, 0);
+        assert_eq!(memo.resolved.len(), 0);
+    }
+
+    #[test]
+    fn the_live_workspace_memo_stays_bounded_and_never_caches_an_error() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir(root.join("shared")).unwrap();
+
+        let mut memo = LiveWorkspaceMemo::default();
+        for index in 0..MAX_MEMOIZED_LIVE_WORKSPACES + 4 {
+            let raw = format!("shared/{index}");
+            assert!(memo.resolve(&root, &raw).is_ok(), "{raw}");
+        }
+        assert_eq!(memo.resolved.len(), MAX_MEMOIZED_LIVE_WORKSPACES);
+        assert_eq!(memo.resolutions, MAX_MEMOIZED_LIVE_WORKSPACES + 4);
+
+        // A cached spelling is reused; a spelling past the bound is resolved
+        // again rather than refused.
+        assert!(memo.resolve(&root, "shared/0").is_ok());
+        assert_eq!(memo.resolutions, MAX_MEMOIZED_LIVE_WORKSPACES + 4);
+        let evicted = memo
+            .resolve(
+                &root,
+                &format!("shared/{}", MAX_MEMOIZED_LIVE_WORKSPACES + 3),
+            )
+            .unwrap();
+        assert!(evicted.starts_with(&root), "{evicted:?}");
+        assert_eq!(memo.resolutions, MAX_MEMOIZED_LIVE_WORKSPACES + 5);
+
+        // A refused path fails closed and is never memoized.
+        assert!(memo.resolve(&root, "../escape").is_err());
+        assert!(memo.resolve(&root, "~/home").is_err());
+        assert_eq!(memo.resolutions, MAX_MEMOIZED_LIVE_WORKSPACES + 5);
+        assert!(!memo.resolved.contains_key("../escape"));
+        assert!(!memo.resolved.contains_key("~/home"));
     }
 
     #[test]

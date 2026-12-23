@@ -10,6 +10,7 @@ pub mod cdp;
 pub mod dialog;
 pub mod exec_harness;
 pub mod run_steps;
+pub mod screenshot_dedup;
 pub mod session;
 pub mod tools;
 pub mod url_policy;
@@ -25,13 +26,20 @@ pub use dialog::{
 };
 pub use run_steps::{
     AllowAllLease, BatchReceipt, BatchStep, BatchValidationError, BatchValidationErrorKind,
-    LeaseFence, MAX_BATCH_STEPS, SessionLeaseFence, StepAbort, StepAction, StepBatch,
-    StepDispatcher, StepErrorKind, StepReceipt, StepVerdict, run_steps,
+    LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepAbort, StepAction, StepBatch,
+    StepDispatcher, StepErrorKind, StepReceipt, StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps,
+};
+pub use screenshot_dedup::{
+    DeliveryTicket, FrameKey, MAX_CONSECUTIVE_OMISSIONS, MAX_TRACKED_SESSIONS, ScreenshotDelivery,
+    ScreenshotLedger,
 };
 pub use session::{
     BrowserSessionInfo, BrowserSessionManager, DialogState, SessionConfig, Viewport,
 };
-pub use tools::{BrowserDesktopBackend, BrowserTool, ComputerUseTool, DesktopBackend, MouseButton};
+pub use tools::{
+    BrowserDesktopBackend, BrowserTool, ComputerUseTool, DesktopBackend, MouseButton,
+    SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD,
+};
 pub use url_policy::{BrowserUrlPolicy, ValidatedBrowserUrl, VaultPreviewRedactor};
 
 /// Crate semantic version string.

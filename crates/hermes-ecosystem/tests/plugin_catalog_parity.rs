@@ -12,10 +12,13 @@
 //! pinned here against the real reviewed listing data:
 //!
 //! * the `rea` listing across its reviewed pin bump (the 7.1.0 commit moving to
-//!   the 7.2.0 commit, whose listing keeps the PTY and npx disclosure), and
+//!   the 7.2.0 commit, whose listing keeps the PTY and npx disclosure),
 //! * the listings whose disclosure text was reviewed for the 1222 batch,
 //!   including the deep monorepo subdirectory, an untiered listing, and a
-//!   41-byte name.
+//!   41-byte name, and
+//! * the newly reviewed listings and pin bumps: `strata` (a third nested
+//!   subdirectory), `opendockit` 0.4.5 and `loredocs` 0.1.37, each of which only
+//!   ever satisfies the contract at the exact reviewed commit.
 //!
 //! Ports the catalog-contract rules of the upstream listing validator
 //! (`scripts/validate_plugin_catalog.py`) and the runtime catalog model
@@ -122,6 +125,13 @@ const REVIEWED_LISTINGS: &[ReviewedListing] = &[
         tier: "community",
     },
     ReviewedListing {
+        name: "loredocs",
+        repo: "https://github.com/labyrinth-analytics/loredocs",
+        subdir: "integrations/hermes",
+        sha: "0654bc8e3804fd05218182b47ae00fb336d0bb1d",
+        tier: "community",
+    },
+    ReviewedListing {
         name: "model-explainer",
         repo: "https://github.com/tuancookiez-hub/hermes-model-explainer",
         subdir: "",
@@ -133,6 +143,13 @@ const REVIEWED_LISTINGS: &[ReviewedListing] = &[
         repo: "https://github.com/metamindedu/hermes-model-router",
         subdir: "",
         sha: "68b0d9147aa0fb2f507c45ddfdb0e9877d172100",
+        tier: "community",
+    },
+    ReviewedListing {
+        name: "opendockit",
+        repo: "https://github.com/hyeonsang010716/OpenDocKit",
+        subdir: "plugins/hermes-plugin",
+        sha: "5d946c6a7a5422ce320f9082e3fba13add3e9dd6",
         tier: "community",
     },
     ReviewedListing {
@@ -161,6 +178,13 @@ const REVIEWED_LISTINGS: &[ReviewedListing] = &[
         repo: "https://github.com/WonderInventions/roam-plugins",
         subdir: "hermes",
         sha: "2dde5f56d5c567a2dc5e4aad6ef3515dbeb1f431",
+        tier: "community",
+    },
+    ReviewedListing {
+        name: "strata",
+        repo: "https://github.com/oren198/Strata",
+        subdir: "integrations/hermes/plugin/strata",
+        sha: "af137759e3cd1af6fc5311c3ca6833e1386b5d39",
         tier: "community",
     },
     ReviewedListing {
@@ -652,5 +676,106 @@ fn catalog_migrations_reject_mutable_candidate_and_stored_pins() {
         let mut current = expected.clone();
         current.catalog = Some(stored);
         assert!(catalog_migration_block(&expected, &current, &block).is_none());
+    }
+}
+
+/// Catalog names added or repinned in the latest reviewed batch.
+const NEWEST_REVIEWED_LISTINGS: [&str; 3] = ["loredocs", "opendockit", "strata"];
+
+/// One reviewed listing by name.
+fn reviewed_listing(name: &str) -> &'static ReviewedListing {
+    REVIEWED_LISTINGS
+        .iter()
+        .find(|listing| listing.name == name)
+        .unwrap_or_else(|| panic!("{name} is a reviewed listing"))
+}
+
+#[test]
+fn the_newest_reviewed_listings_install_only_at_their_exact_commit() {
+    let entries: Vec<PluginCatalogEntry> = REVIEWED_LISTINGS.iter().map(listing_entry).collect();
+    let document = PluginCatalogDocument::new(entries);
+
+    for name in NEWEST_REVIEWED_LISTINGS {
+        let listing = reviewed_listing(name);
+        let entry = document
+            .entry(name)
+            .unwrap_or_else(|| panic!("{name} resolves by name"));
+        assert_eq!(entry.sha, listing.sha);
+        assert_eq!(entry.repo, listing.repo);
+        assert_eq!(entry.subdir, listing.subdir);
+        assert_eq!(entry.tier, "community");
+
+        // The recorded `repo#subdir` source of a nested listing claims it, so a
+        // deep monorepo subdirectory links to the install it made.
+        let source = listing_source(listing);
+        assert_eq!(
+            document
+                .same_source(source.as_str())
+                .map(|found| found.name.as_str()),
+            Some(name)
+        );
+
+        // Only the reviewed commit satisfies the entry, and an install off it
+        // is offered the reviewed pin.
+        let at_pin = catalog_block_for_install(entry, listing.sha, None)
+            .unwrap_or_else(|| panic!("{name} installs at its reviewed commit"));
+        assert_eq!(at_pin.pin, listing.sha);
+        assert_eq!(at_pin.sha, listing.sha);
+        assert!(!catalog_update_available(&at_pin, entry));
+
+        let off_pin = catalog_block_for_install(entry, REA_PIN_7_1, None)
+            .unwrap_or_else(|| panic!("{name} records an install at another commit"));
+        assert_eq!(off_pin.pin, "");
+        assert!(catalog_update_available(&off_pin, entry));
+    }
+}
+
+#[test]
+fn a_mutable_pin_never_resolves_a_newest_reviewed_listing() {
+    for name in NEWEST_REVIEWED_LISTINGS {
+        let listing = reviewed_listing(name);
+        let good_block = catalog_block_for_install(&listing_entry(listing), listing.sha, None)
+            .unwrap_or_else(|| panic!("{name} has a usable reviewed pin"));
+        let abbreviated = listing
+            .sha
+            .get(..7)
+            .unwrap_or_else(|| panic!("{name} pins a full commit"));
+
+        for mutable in ["main", "master", "HEAD", "0.3.0", "v0.3.0", abbreviated] {
+            let mut entry = listing_entry(listing);
+            entry.sha = mutable.to_owned();
+
+            // Any mutable spelling drops the entry from the document, so it
+            // resolves by neither name nor source.
+            let document = PluginCatalogDocument::new(vec![entry.clone()]);
+            assert!(document.entry(name).is_none(), "{name} at {mutable}");
+            assert!(
+                document.same_source(&listing_source(listing)).is_none(),
+                "{name} at {mutable}"
+            );
+
+            // No install satisfies a mutable pin, and the mutable pin cannot
+            // name a revision that does.
+            assert!(
+                catalog_block_for_install(&entry, listing.sha, None).is_none(),
+                "{name} at {mutable}"
+            );
+            assert!(
+                catalog_block_for_install(&entry, mutable, None).is_none(),
+                "{name} at {mutable}"
+            );
+            assert!(!at_catalog_pin(listing.sha, "", mutable), "{name}");
+            assert!(!at_catalog_pin(mutable, mutable, mutable), "{name}");
+            assert!(!catalog_update_available(&good_block, &entry), "{name}");
+
+            // The same holds for a stored block whose pin went mutable: it is
+            // not the reviewed pin, so the reviewed entry is offered again.
+            let mut mutable_block = good_block.clone();
+            mutable_block.pin = mutable.to_owned();
+            assert!(
+                catalog_update_available(&mutable_block, &listing_entry(listing)),
+                "{name} at {mutable}"
+            );
+        }
     }
 }

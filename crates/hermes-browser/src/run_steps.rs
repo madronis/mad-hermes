@@ -619,6 +619,50 @@ impl LeaseFence for AllowAllLease {
     }
 }
 
+/// Explanation carried by a [`StepVerdict::Uncertain`] verdict.
+pub const UNCERTAIN_OUTCOME_NOTE: &str = "The input's reply was lost, so it may have taken effect. \
+     Take fresh state before deciding whether to act again, and do not repeat the input while the \
+     outcome is unclear.";
+
+/// Why an input's reply never arrived, which leaves its effect unknown.
+///
+/// Both codes name a reply the caller never received. A lost reply is not a
+/// transport failure the caller may retry: the input it describes may already
+/// have landed, so the only safe next step is fresh state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LostReply {
+    /// The call exceeded its deadline; the input may still take effect.
+    Timeout,
+    /// The transport dropped the reply; the input may have been replayed or
+    /// delivered without an answer.
+    Transport,
+}
+
+impl LostReply {
+    /// Every code a lost input reply is reported under.
+    pub const CODES: [&str; 2] = ["timeout_outcome_unknown", "transport_outcome_unknown"];
+
+    /// Wire code naming this lost reply.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout_outcome_unknown",
+            Self::Transport => "transport_outcome_unknown",
+        }
+    }
+
+    /// Classify a bounded outcome code, or `None` when the reply was answered.
+    #[must_use]
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "timeout_outcome_unknown" => Some(Self::Timeout),
+            "transport_outcome_unknown" => Some(Self::Transport),
+            _ => None,
+        }
+    }
+}
+
 /// Outcome classification for one dispatched step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -629,11 +673,37 @@ pub enum StepVerdict {
     Verified,
     /// The input appears not to have changed the target and needs review.
     SuspectedNoop,
+    /// The input's reply was lost, so it may have taken effect even though the
+    /// transport reported success. Check fresh state before acting again.
+    Uncertain,
 }
 
 impl StepVerdict {
-    const fn is_escalating(self) -> bool {
-        matches!(self, Self::SuspectedNoop)
+    /// Whether this verdict stops the batch before the next input.
+    ///
+    /// An uncertain reply stops it because repeating input whose effect is
+    /// unknown is exactly the mistake the verdict exists to prevent.
+    #[must_use]
+    pub const fn stops_batch(self) -> bool {
+        matches!(self, Self::SuspectedNoop | Self::Uncertain)
+    }
+
+    /// The single next step this verdict asks the caller to take, if any.
+    #[must_use]
+    pub const fn next_step(self) -> Option<&'static str> {
+        match self {
+            Self::Uncertain => Some("fresh_state"),
+            Self::Ok | Self::Verified | Self::SuspectedNoop => None,
+        }
+    }
+
+    /// Bounded explanation carried alongside this verdict, if any.
+    #[must_use]
+    pub const fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Uncertain => Some(UNCERTAIN_OUTCOME_NOTE),
+            Self::Ok | Self::Verified | Self::SuspectedNoop => None,
+        }
     }
 }
 
@@ -678,22 +748,22 @@ pub struct StepReceipt {
 /// Compact aggregate receipt for a completed or early-stopped batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchReceipt {
-    /// Number of preceding steps with a non-escalating verdict.
+    /// Number of preceding steps with a non-stopping verdict.
     pub completed: usize,
     /// Total number of preflighted steps.
     pub total: usize,
-    /// Attempted step verdicts, including an escalating final verdict.
+    /// Attempted step verdicts, including a stopping final verdict.
     pub steps: Vec<StepReceipt>,
-    /// One-based position of the failed or escalating step.
+    /// One-based position of the failed or stopping step.
     pub failed_step: Option<usize>,
-    /// Escalating verdict which stopped the batch.
+    /// Verdict which stopped the batch.
     pub verdict: Option<StepVerdict>,
     /// Bounded error category for a dispatcher failure.
     pub error_kind: Option<StepErrorKind>,
 }
 
 impl BatchReceipt {
-    /// Whether every step completed without an error or escalating verdict.
+    /// Whether every step completed without an error or stopping verdict.
     #[must_use]
     pub const fn succeeded(&self) -> bool {
         self.failed_step.is_none()
@@ -713,6 +783,12 @@ impl BatchReceipt {
         }
         if let Some(verdict) = self.verdict {
             output.insert("verdict".to_owned(), serde_json::json!(verdict));
+            if let Some(next_step) = verdict.next_step() {
+                output.insert("next_step".to_owned(), Value::String(next_step.to_owned()));
+            }
+            if let Some(note) = verdict.note() {
+                output.insert("note".to_owned(), Value::String(note.to_owned()));
+            }
         }
         if let Some(error_kind) = self.error_kind {
             output.insert("error_kind".to_owned(), serde_json::json!(error_kind));
@@ -722,7 +798,7 @@ impl BatchReceipt {
 }
 
 /// Execute a preflighted batch in order, fencing every step and stopping at the
-/// first error or escalating verdict.
+/// first error or stopping verdict.
 ///
 /// [`StepAbort`] is returned directly so a control takeover cannot be collapsed
 /// into an ordinary step failure.
@@ -778,13 +854,13 @@ where
         );
         match tokio::time::timeout_at(step_deadline, dispatcher.dispatch(step)).await {
             Ok(Ok(verdict)) => {
-                let escalating = verdict.is_escalating();
+                let stopping = verdict.stops_batch();
                 receipts.push(StepReceipt {
                     step: failed_step,
                     action: step.action,
                     verdict,
                 });
-                if escalating {
+                if stopping {
                     return Ok(BatchReceipt {
                         completed,
                         total: batch.steps.len(),
@@ -807,13 +883,23 @@ where
                 });
             }
             Err(_) => {
+                // The dispatch was already polled when its deadline fired. An
+                // input may have been sent before the reply was lost, so the
+                // only safe verdict is uncertain: report it as a step outcome
+                // and stop the batch instead of inviting a retry.
+                let verdict = StepVerdict::Uncertain;
+                receipts.push(StepReceipt {
+                    step: failed_step,
+                    action: step.action,
+                    verdict,
+                });
                 return Ok(BatchReceipt {
                     completed,
                     total: batch.steps.len(),
                     steps: receipts,
                     failed_step: Some(failed_step),
-                    verdict: None,
-                    error_kind: Some(StepErrorKind::Timeout),
+                    verdict: Some(verdict),
+                    error_kind: None,
                 });
             }
         }
@@ -1256,6 +1342,65 @@ mod tests {
         assert_eq!(output["ok"], false);
         assert_eq!(output["completed"], 1);
         assert_eq!(output["verdict"], "suspected_noop");
+        assert_eq!(output.get("next_step"), None);
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_reply_stops_the_batch_although_the_step_succeeded() {
+        let batch = valid_batch(&json!([
+            {"action": "type", "text": "first"},
+            {"action": "key", "key": "Enter"},
+            {"action": "left_click", "x": 1, "y": 2}
+        ]));
+        let dispatcher = RecordingDispatcher::with_outcomes([
+            Ok(StepVerdict::Verified),
+            Ok(StepVerdict::Uncertain),
+            Ok(StepVerdict::Ok),
+        ]);
+
+        let receipt = run_steps(&batch, &dispatcher, &AllowAllLease)
+            .await
+            .unwrap();
+
+        assert_eq!(receipt.completed, 1);
+        assert_eq!(receipt.failed_step, Some(2));
+        assert_eq!(receipt.verdict, Some(StepVerdict::Uncertain));
+        assert_eq!(receipt.error_kind, None, "a lost reply is not a failure");
+        assert_eq!(receipt.steps.len(), 2);
+        assert_eq!(
+            dispatcher.actions(),
+            vec![StepAction::Type, StepAction::Key],
+            "the input whose effect is unknown is never followed by another"
+        );
+        let output = receipt.to_json();
+        assert_eq!(output["ok"], false);
+        assert_eq!(output["verdict"], "uncertain");
+        assert_eq!(output["next_step"], "fresh_state");
+        assert_eq!(output["note"], UNCERTAIN_OUTCOME_NOTE);
+    }
+
+    #[test]
+    fn lost_reply_codes_stop_a_batch_and_ask_for_fresh_state() {
+        for lost in [LostReply::Timeout, LostReply::Transport] {
+            assert_eq!(LostReply::from_code(lost.code()), Some(lost));
+            assert!(LostReply::CODES.contains(&lost.code()));
+        }
+        assert_eq!(LostReply::from_code(""), None);
+        assert_eq!(LostReply::from_code("ok"), None);
+        assert_eq!(LostReply::from_code("transport_outcome_unknown "), None);
+
+        assert!(StepVerdict::Uncertain.stops_batch());
+        assert!(StepVerdict::SuspectedNoop.stops_batch());
+        assert!(!StepVerdict::Ok.stops_batch());
+        assert!(!StepVerdict::Verified.stops_batch());
+        assert_eq!(StepVerdict::Uncertain.next_step(), Some("fresh_state"));
+        assert_eq!(StepVerdict::Uncertain.note(), Some(UNCERTAIN_OUTCOME_NOTE));
+        assert_eq!(StepVerdict::Ok.next_step(), None);
+        assert_eq!(StepVerdict::Verified.note(), None);
+        assert_eq!(
+            serde_json::to_value(StepVerdict::Uncertain).unwrap(),
+            json!("uncertain")
+        );
     }
 
     #[tokio::test]
@@ -1293,6 +1438,49 @@ mod tests {
         assert_eq!(result.metadata["verdict"], "suspected_noop");
         assert_eq!(result.metadata["steps"].as_array().unwrap().len(), 2);
         assert_eq!(backend.inputs(), vec!["type:first", "key:Enter"]);
+    }
+
+    #[tokio::test]
+    async fn backend_uncertain_reply_stops_a_production_batch_and_names_fresh_state() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let backend = Arc::new(RecordingBackend::with_verdicts([
+            // Stale verdict from an earlier action, drained before step 1.
+            StepVerdict::Uncertain,
+            StepVerdict::Verified,
+            StepVerdict::Uncertain,
+            StepVerdict::Ok,
+        ]));
+        let tool = tool(&backend);
+
+        let result = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [
+                        {"action": "type", "text": "first"},
+                        {"action": "key", "key": "Enter"},
+                        {"action": "left_click", "x": 1, "y": 2}
+                    ]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        assert!(result.is_error);
+        assert_eq!(result.metadata["completed"], 1);
+        assert_eq!(result.metadata["of"], 3);
+        assert_eq!(result.metadata["failed_step"], 2);
+        assert_eq!(result.metadata["verdict"], "uncertain");
+        assert_eq!(result.metadata["next_step"], "fresh_state");
+        assert_eq!(result.metadata["note"], UNCERTAIN_OUTCOME_NOTE);
+        assert_eq!(result.metadata["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            backend.inputs(),
+            vec!["type:first", "key:Enter"],
+            "no input follows one whose effect is unknown"
+        );
     }
 
     #[tokio::test]
@@ -1669,10 +1857,22 @@ mod tests {
 
         assert_eq!(receipt.completed, 0);
         assert_eq!(receipt.total, 2);
-        assert_eq!(receipt.steps, [] as [StepReceipt; 0]);
+        assert_eq!(
+            receipt.steps,
+            vec![StepReceipt {
+                step: 1,
+                action: StepAction::Key,
+                verdict: StepVerdict::Uncertain,
+            }]
+        );
         assert_eq!(receipt.failed_step, Some(1));
-        assert_eq!(receipt.verdict, None);
-        assert_eq!(receipt.error_kind, Some(StepErrorKind::Timeout));
+        assert_eq!(receipt.verdict, Some(StepVerdict::Uncertain));
+        assert_eq!(receipt.error_kind, None);
+        let output = receipt.to_json();
+        assert_eq!(output["verdict"], "uncertain");
+        assert_eq!(output["next_step"], "fresh_state");
+        assert_eq!(output["note"], UNCERTAIN_OUTCOME_NOTE);
+        assert_eq!(output.get("error_kind"), None);
         assert_eq!(dispatcher.attempts.load(Ordering::SeqCst), 1);
     }
 
@@ -1696,10 +1896,18 @@ mod tests {
 
         assert_eq!(receipt.completed, 0);
         assert_eq!(receipt.total, 2);
-        assert_eq!(receipt.steps, [] as [StepReceipt; 0]);
+        assert_eq!(
+            receipt.steps,
+            vec![StepReceipt {
+                step: 1,
+                action: StepAction::Key,
+                verdict: StepVerdict::Uncertain,
+            }]
+        );
         assert_eq!(receipt.failed_step, Some(1));
-        assert_eq!(receipt.verdict, None);
-        assert_eq!(receipt.error_kind, Some(StepErrorKind::Timeout));
+        assert_eq!(receipt.verdict, Some(StepVerdict::Uncertain));
+        assert_eq!(receipt.error_kind, None);
+        assert_eq!(receipt.to_json()["next_step"], "fresh_state");
         assert_eq!(dispatcher.attempts.load(Ordering::SeqCst), 1);
     }
 

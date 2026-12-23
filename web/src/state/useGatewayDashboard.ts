@@ -53,6 +53,13 @@ import type {
 } from "@/api/types";
 import { safeErrorMessage } from "@/lib/errorText";
 import { DEFAULT_MEMORY_PREVIEW, DEFAULT_TOOL_CATALOG } from "./offlineCatalog";
+import { SessionTranscriptCache } from "./sessionTranscriptCache";
+import {
+  applySubagentUpdate,
+  beginSubagentTurn,
+  EMPTY_SUBAGENT_ROLLUP,
+  type SubagentRollup,
+} from "./subagents";
 
 export type ChatTransportMode = "ws" | "sse" | "http";
 
@@ -234,7 +241,8 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
   const [streamText, setStreamText] = useState("");
   const [streamReasoning, setStreamReasoning] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolRun[]>([]);
-  const [subagents, setSubagents] = useState<SubagentStatus[]>([]);
+  const [subagentRollup, setSubagentRollup] = useState<SubagentRollup>(EMPTY_SUBAGENT_ROLLUP);
+  const subagents = subagentRollup.rows;
   const [statusBanner, setStatusBanner] = useState<{ level: string; message: string } | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [respondingApproval, setRespondingApproval] = useState(false);
@@ -266,6 +274,15 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
   const activeSessionRef = useRef<string | null>(activeSessionId);
   activeSessionRef.current = activeSessionId;
 
+  // Which session the painted `messages` actually belong to. The cache may only
+  // be written when this matches `activeSessionId`, so a late history response
+  // or a state transition cannot file one session's transcript under another.
+  const messagesSessionIdRef = useRef<string | null>(null);
+
+  // The transcript last painted for each session, so opening a chat paints its
+  // messages before the history read answers instead of blanking to a spinner.
+  const transcriptsRef = useRef(new SessionTranscriptCache());
+
   const streamReasoningRef = useRef(streamReasoning);
   streamReasoningRef.current = streamReasoning;
 
@@ -290,6 +307,15 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
   const pendingApprovalCount = pendingApprovals.length;
   const sessionActionPending = compactingSessionId !== null || undoingSessionId !== null;
 
+  // Keep the transcript last painted for the active session, so reopening it
+  // shows those messages while the history read is still out.
+  useEffect(() => {
+    if (activeSessionId === null || messagesSessionIdRef.current !== activeSessionId) {
+      return;
+    }
+    transcriptsRef.current.set(activeSessionId, messages);
+  }, [activeSessionId, messages]);
+
   const resetLiveAdminState = useCallback(() => {
     setManagedLocked(false);
     setManagedLockMessage(null);
@@ -306,6 +332,26 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     sessionActionPendingRef.current = false;
     setCompactingSessionId(null);
     setUndoingSessionId(null);
+  }, []);
+
+  // Drop every transcript and invalidate reads and turns that started before a
+  // credential or endpoint change. Bumping the sequence refs synchronously is
+  // what stops a late response from painting or re-caching the old transcript.
+  const resetSessionTranscript = useCallback(() => {
+    connectionEpochRef.current += 1;
+    sessionRequestSeqRef.current += 1;
+    turnRequestSeqRef.current += 1;
+    transcriptsRef.current.clear();
+    messagesSessionIdRef.current = null;
+    activeSessionRef.current = null;
+    setMessages([]);
+    setActiveSessionId(null);
+    setIsTurnRunning(false);
+    setLoadingHistory(false);
+    setStreamText("");
+    setStreamReasoning("");
+    setLiveTools([]);
+    setSubagentRollup(EMPTY_SUBAGENT_ROLLUP);
   }, []);
 
   const handleMutationError = useCallback((error: unknown, fallback: string) => {
@@ -333,30 +379,38 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     if (client?.connectionState !== "connected") {
       return;
     }
+    const epoch = connectionEpochRef.current;
     setLoadingSessions(true);
     try {
-      const list = asRecordArrayField<unknown>(
-        await client.listSessions({ limit: 50, offset: 0 }),
-        "sessions",
-      ).map(normalizeSessionMetadata);
+      const listed = await client.listSessions({ limit: 50, offset: 0 });
+      if (connectionEpochRef.current !== epoch) {
+        return;
+      }
+      const list = asRecordArrayField<unknown>(listed, "sessions").map(normalizeSessionMetadata);
       setSessions(list);
       if (!activeSessionRef.current && list[0]) {
         const firstId = list[0].id;
         sessionRequestSeqRef.current += 1;
         const requestSeq = sessionRequestSeqRef.current;
         setLoadingHistory(false);
+        messagesSessionIdRef.current = firstId;
+        setMessages([]);
         activeSessionRef.current = firstId;
         setActiveSessionId(firstId);
-        const history = asRecordArrayField<Message>(
-          await client.getSessionHistory(firstId),
-          "messages",
-          "history",
-        );
+        const listedHistory = await client.getSessionHistory(firstId);
+        if (connectionEpochRef.current !== epoch) {
+          return;
+        }
+        const history = asRecordArrayField<Message>(listedHistory, "messages", "history");
         if (sessionRequestSeqRef.current === requestSeq && activeSessionRef.current === firstId) {
+          messagesSessionIdRef.current = firstId;
           setMessages(history);
         }
       }
     } catch (error) {
+      if (connectionEpochRef.current !== epoch) {
+        return;
+      }
       setLastError(safeErrorMessage(error, "Failed to load sessions"));
     } finally {
       setLoadingSessions(false);
@@ -715,6 +769,8 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       switch (event.type) {
         case "turn_started":
           setIsTurnRunning(true);
+          // A new turn prunes the finished rows the previous one left behind.
+          setSubagentRollup(beginSubagentTurn);
           setStatusBanner({ level: "info", message: `Turn ${event.turn} started.` });
           break;
         case "text_delta":
@@ -752,17 +808,14 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           });
           break;
         case "subagent_updated":
-          setSubagents((prev) => {
-            const next: SubagentStatus = {
+          setSubagentRollup((prev) =>
+            applySubagentUpdate(prev, {
               childId: event.child_id,
               label: event.label,
               state: event.state,
-            };
-            const exists = prev.some((item) => item.childId === event.child_id);
-            return exists
-              ? prev.map((item) => (item.childId === event.child_id ? next : item))
-              : [...prev, next];
-          });
+              delegationId: event.delegation_id,
+            }),
+          );
           break;
         case "context_compressed":
           setStatusBanner({
@@ -777,12 +830,17 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           sessionRequestSeqRef.current += 1;
           turnRequestSeqRef.current += 1;
           activeSessionRef.current = event.session_id;
+          // Switch the transcript and its owner before the active session, so
+          // the cache effect cannot file the previous transcript under this id.
+          messagesSessionIdRef.current = event.session_id;
+          setMessages(transcriptsRef.current.get(event.session_id) ?? []);
           setActiveSessionId(event.session_id);
           setIsTurnRunning(false);
           setLoadingHistory(false);
           setStreamText("");
           setStreamReasoning("");
           setLiveTools([]);
+          setSubagentRollup(EMPTY_SUBAGENT_ROLLUP);
           setStatusBanner({ level: "info", message: `Switched to session “${event.title}”.` });
           break;
         case "turn_completed":
@@ -832,6 +890,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (next === "disconnected" || (prev === "connected" && next !== "connected")) {
         connectionEpochRef.current += 1;
         sessionRequestSeqRef.current += 1;
+        turnRequestSeqRef.current += 1;
         operationsRequestSeqRef.current += 1;
         memoryRequestSeqRef.current += 1;
         toolsetsSeqRef.current += 1;
@@ -839,6 +898,9 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         modelSwitchSeqRef.current += 1;
         modelsSeqRef.current += 1;
         sessionActionSeqRef.current += 1;
+        transcriptsRef.current.clear();
+        messagesSessionIdRef.current = null;
+        setMessages([]);
         resetLiveAdminState();
         setMemory(DEFAULT_MEMORY_PREVIEW);
         setUsingOfflineCatalog(true);
@@ -937,6 +999,9 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     sessionActionSeqRef.current += 1;
     abortControllerRef.current?.abort();
     clientRef.current?.disconnect();
+    transcriptsRef.current.clear();
+    messagesSessionIdRef.current = null;
+    setMessages([]);
     setIsTurnRunning(false);
     setLoadingHistory(false);
     setStreamText("");
@@ -983,7 +1048,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       const clearedForOriginChange =
         originChanged && trimmedToken.length > 0 && trimmedToken === previousToken;
       const effectiveToken = clearedForOriginChange ? "" : trimmedToken;
+      const connectionChanged = normalized !== previousUrl || effectiveToken !== previousToken;
 
+      if (connectionChanged) {
+        resetSessionTranscript();
+      }
       gatewayUrlRef.current = normalized;
       bearerTokenRef.current = effectiveToken;
       setGatewayUrl(normalized);
@@ -1001,26 +1070,34 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       }
       await connectGateway();
     },
-    [connectGateway],
+    [connectGateway, resetSessionTranscript],
   );
 
   const clearBearerToken = useCallback(() => {
     bearerTokenRef.current = "";
     setBearerToken("");
     clearSessionBearerToken();
+    resetSessionTranscript();
+    resetLiveAdminState();
     clientRef.current?.configure({ bearerToken: "" });
-  }, []);
+  }, [resetLiveAdminState, resetSessionTranscript]);
 
   const selectSession = useCallback(async (sessionId: string) => {
     sessionRequestSeqRef.current += 1;
     const requestSeq = sessionRequestSeqRef.current;
     turnRequestSeqRef.current += 1;
     activeSessionRef.current = sessionId;
+    // Paint what this session last showed while the history read is out, and
+    // never leave another session's transcript on screen or file it under the
+    // newly selected id.
+    messagesSessionIdRef.current = sessionId;
+    setMessages(transcriptsRef.current.get(sessionId) ?? []);
     setActiveSessionId(sessionId);
     setStreamText("");
     setStreamReasoning("");
     setLiveTools([]);
     setIsTurnRunning(false);
+    setSubagentRollup(EMPTY_SUBAGENT_ROLLUP);
     const client = clientRef.current;
     if (client?.connectionState !== "connected") {
       setLoadingHistory(false);
@@ -1036,6 +1113,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (sessionRequestSeqRef.current !== requestSeq || activeSessionRef.current !== sessionId) {
         return;
       }
+      messagesSessionIdRef.current = sessionId;
       setMessages(history);
       setLastError(null);
     } catch (error) {
@@ -1071,13 +1149,15 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         turnRequestSeqRef.current += 1;
         activeSessionRef.current = localSession.id;
         setSessions((prev) => [localSession, ...prev]);
+        transcriptsRef.current.forget(localSession.id);
+        messagesSessionIdRef.current = localSession.id;
+        setMessages([]);
         setActiveSessionId(localSession.id);
         setIsTurnRunning(false);
         setLoadingHistory(false);
         setStreamText("");
         setStreamReasoning("");
         setLiveTools([]);
-        setMessages([]);
         return localSession;
       }
 
@@ -1097,6 +1177,10 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         turnRequestSeqRef.current += 1;
         activeSessionRef.current = created.id;
         setSessions((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+        // Clear the old transcript and claim the new id before activating it.
+        transcriptsRef.current.forget(created.id);
+        messagesSessionIdRef.current = created.id;
+        setMessages([]);
         setActiveSessionId(created.id);
         setIsTurnRunning(false);
         setLoadingHistory(false);
@@ -1112,6 +1196,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           sessionRequestSeqRef.current === sessionSeq &&
           activeSessionRef.current === created.id
         ) {
+          messagesSessionIdRef.current = created.id;
           setMessages(history);
           setLastError(null);
         }
@@ -1226,6 +1311,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           activeSessionRef.current === sessionId &&
           sessionRequestSeqRef.current === refreshHistorySeq
         ) {
+          messagesSessionIdRef.current = sessionId;
           setMessages(asRecordArrayField<Message>(refreshedHistory, "messages", "history"));
         }
         return result;
@@ -1288,6 +1374,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setSessions((prev) => [forked, ...prev.filter((item) => item.id !== forked.id)]);
         turnRequestSeqRef.current += 1;
         activeSessionRef.current = forked.id;
+        // A new fork has no painted transcript of its own; clear the old one
+        // and claim the new id before activating it.
+        transcriptsRef.current.forget(forked.id);
+        messagesSessionIdRef.current = forked.id;
+        setMessages([]);
         setActiveSessionId(forked.id);
         setIsTurnRunning(false);
         setLoadingHistory(false);
@@ -1306,6 +1397,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         ) {
           return forked;
         }
+        messagesSessionIdRef.current = forked.id;
         setMessages(history);
         setLastError(null);
         return forked;
@@ -1334,12 +1426,15 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         }
         setSessions((prev) => prev.filter((item) => item.id !== sessionId));
         updatePendingApprovals((prev) => prev.filter((item) => item.sessionId !== sessionId));
+        // A deleted session has no transcript to show while a reopen is out.
+        transcriptsRef.current.forget(sessionId);
         if (activeSessionRef.current === sessionId) {
           sessionRequestSeqRef.current += 1;
           turnRequestSeqRef.current += 1;
           activeSessionRef.current = null;
-          setActiveSessionId(null);
+          messagesSessionIdRef.current = null;
           setMessages([]);
+          setActiveSessionId(null);
           setIsTurnRunning(false);
           setLoadingHistory(false);
           setStreamText("");
@@ -1733,6 +1828,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       if (!prompt || !client) {
         return;
       }
+      const epoch = connectionEpochRef.current;
 
       if (isTurnRunning) {
         if (prompt === "/stop" || prompt === "/cancel") {
@@ -1749,6 +1845,9 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
 
       if (!targetSessionId) {
         const created = await createSession(selectedModel);
+        if (connectionEpochRef.current !== epoch) {
+          return;
+        }
         targetSessionId = created?.id ?? `web-${Date.now()}`;
         if (activeSessionRef.current && activeSessionRef.current !== targetSessionId) {
           return;
@@ -1766,11 +1865,14 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         content: prompt,
         created_at: new Date().toISOString(),
       };
+      messagesSessionIdRef.current = targetSessionId;
       setMessages((prev) => [...prev, userMessage]);
       setStreamText("");
       setStreamReasoning("");
       setLiveTools([]);
-      setSubagents([]);
+      // A new turn prunes the finished rows the previous one left on display
+      // but keeps their run identities retired.
+      setSubagentRollup(beginSubagentTurn);
       setIsTurnRunning(true);
 
       let controller: AbortController | null = null;
@@ -1782,6 +1884,9 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
             );
           }
           const result = await client.sendTurn(targetSessionId, prompt);
+          if (connectionEpochRef.current !== epoch) {
+            return;
+          }
           if (isCurrentTurn()) {
             setIsTurnRunning(false);
             setMessages((prev) => {
@@ -1801,7 +1906,9 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
             setStreamText("");
             setStreamReasoning("");
           }
-          await refreshSessions();
+          if (isCurrentTurn() && connectionEpochRef.current === epoch) {
+            await refreshSessions();
+          }
           return;
         }
 
@@ -1824,6 +1931,9 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
             },
             { sessionId: targetSessionId, signal: controller.signal },
           );
+          if (connectionEpochRef.current !== epoch) {
+            return;
+          }
           if (isCurrentTurn()) {
             setMessages((prev) => [
               ...prev,
@@ -1840,6 +1950,9 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
             { model: selectedModel, messages: transcript, stream: false },
             { sessionId: targetSessionId, signal: controller.signal },
           );
+          if (connectionEpochRef.current !== epoch) {
+            return;
+          }
           const reply = response.choices[0]?.message.content ?? "";
           if (isCurrentTurn()) {
             setMessages((prev) => [
@@ -1853,7 +1966,11 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           }
         }
       } catch (error) {
-        if (isCurrentTurn() && !(error instanceof DOMException && error.name === "AbortError")) {
+        if (
+          connectionEpochRef.current === epoch &&
+          isCurrentTurn() &&
+          !(error instanceof DOMException && error.name === "AbortError")
+        ) {
           const message = safeErrorMessage(error, "Turn execution failed");
           setLastError(message);
           setStatusBanner({ level: "error", message });
