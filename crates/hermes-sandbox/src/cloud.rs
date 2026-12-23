@@ -16,15 +16,20 @@
 //!   inside an error body preview can never leak it through the returned
 //!   [`HermesError`] (health probes send no authentication headers, but their
 //!   errors are scoped to the configured credentials for URL/body redaction);
-//! - coalesces blocking DNS lookups per host, port, and SSRF posture so one
-//!   stalled host cannot occupy every global lookup permit;
+//! - coalesces blocking DNS lookups per host, port, and SSRF posture and
+//!   supervises every blocking resolver, so one stalled host holds at most
+//!   one permit and is abandoned at the lookup timeout instead of wedging
+//!   the shared pool;
 //! - bounds response bodies to [`MAX_CLOUD_BODY_BYTES`] with combined
 //!   head-and-tail output capture and secret redaction; and
 //! - tracks an explicit sandbox lifecycle through
 //!   [`CloudSandboxBackend::create_sandbox`] and
 //!   [`CloudSandboxBackend::destroy_sandbox`], failing closed to an
-//!   `Uncertain` state when a dispatched creation cannot be confirmed and
-//!   treating a deletion retry's `404 Not Found` as success.
+//!   `Uncertain` state when a dispatched creation cannot be confirmed,
+//!   treating a deletion retry's `404 Not Found` as success, and refusing
+//!   executions while a sandbox is creating, destroying, or uncertain
+//!   instead of silently routing them to a configured or missing sandbox
+//!   id.
 //!
 //! The default SSRF posture refuses loopback, private, and metadata
 //! destinations. `ModalTerminal::with_allow_loopback_for_tests` (and its
@@ -73,15 +78,40 @@ const REDACTED: &str = "[REDACTED]";
 /// Maximum concurrent blocking DNS lookups across cloud sandbox requests.
 const DNS_LOOKUP_CONCURRENCY: usize = 16;
 
-/// Timeout applied separately to acquiring a DNS lookup slot and awaiting DNS resolution.
+/// Timeout applied separately to acquiring a DNS lookup slot, awaiting DNS
+/// resolution, and supervising the blocking resolver once it stalls.
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum number of distinct hosts with an in-flight blocking DNS lookup.
 ///
 /// Concurrent callers for the same host, port, and SSRF posture share one
 /// lookup and one semaphore permit, so a single stalled host can never occupy
-/// more than one of the [`DNS_LOOKUP_CONCURRENCY`] global permits.
+/// more than one of the [`DNS_LOOKUP_CONCURRENCY`] global permits, and every
+/// stalled lookup is abandoned at the supervision timeout so the registry
+/// drains instead of wedging new hosts out.
 const MAX_INFLIGHT_DNS_HOSTS: usize = 16;
+
+/// Supervision deadline override, in milliseconds, for blocking DNS lookups.
+/// Zero keeps [`DNS_LOOKUP_TIMEOUT`]; tests shrink it so the abandonment
+/// path is exercised deterministically instead of after real seconds.
+#[cfg(test)]
+static TEST_DNS_SUPERVISION_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Deadline after which a stalled blocking DNS lookup is abandoned: its
+/// registry entry is evicted and its permit released, even though the OS
+/// lookup may still hang.
+fn dns_supervision_timeout() -> Duration {
+    #[cfg(test)]
+    let override_millis = TEST_DNS_SUPERVISION_TIMEOUT_MS.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    let override_millis = 0_u64;
+    if override_millis > 0 {
+        Duration::from_millis(override_millis)
+    } else {
+        DNS_LOOKUP_TIMEOUT
+    }
+}
 
 /// TCP/TLS connect timeout applied to pinned cloud sandbox HTTP clients.
 const CLOUD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -369,16 +399,49 @@ impl SandboxSlot {
 
     /// Clear an `Uncertain` state after out-of-band provider reconciliation.
     ///
-    /// Returns `true` when an uncertain state was cleared.
+    /// Returns `true` when an uncertain state was cleared. A poisoned state
+    /// lock is recovered instead of being reported as "nothing to clear",
+    /// because this is the operator-driven recovery path for a slot a
+    /// panicked lifecycle call left wedged in `Uncertain`.
     fn clear_uncertain(&self) -> bool {
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*state, SandboxState::Uncertain(_)) {
             *state = SandboxState::Idle;
+            self.state.clear_poison();
             true
         } else {
             false
+        }
+    }
+
+    /// Identifier of the sandbox an execution must target, refusing to
+    /// guess while the slot is transitioning or its creation outcome is
+    /// unknown.
+    ///
+    /// Returns `Ok(None)` only when the slot is `Idle` and `Ok(Some(id))`
+    /// when one sandbox is active. `Creating`, `Destroying`, and `Uncertain`
+    /// fail with `Conflict` so an execution can never silently fall back to
+    /// a configured or missing sandbox id mid-transition, and a poisoned
+    /// state lock fails the same way instead of reporting no sandbox.
+    fn execution_id(&self) -> HermesResult<Option<String>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| HermesError::Conflict("cloud sandbox state lock poisoned".to_owned()))?;
+        match &*state {
+            SandboxState::Idle => Ok(None),
+            SandboxState::Active(id) => Ok(Some(id.clone())),
+            SandboxState::Creating | SandboxState::Destroying => Err(HermesError::Conflict(
+                "a cloud sandbox is transitioning between lifecycle states; wait for the creation or destruction to finish before executing"
+                    .to_owned(),
+            )),
+            SandboxState::Uncertain(_) => Err(HermesError::Conflict(
+                "a previous sandbox creation outcome is uncertain; reconcile the provider and call clear_uncertain_state before executing"
+                    .to_owned(),
+            )),
         }
     }
 
@@ -519,12 +582,23 @@ impl ModalConfig {
     }
 
     /// Validate the config against the SSRF policy and path rules.
+    ///
+    /// When any credential field is set, the authentication headers and
+    /// credential scope are validated too, so a blank or partial key pair
+    /// surfaces at construction instead of wedging the first authenticated
+    /// request; a config with no credentials at all still constructs so
+    /// unauthenticated health probes keep working.
     fn validate(&self, allow_private: bool) -> HermesResult<()> {
         validate_base_url("modal", &self.api_base_url, allow_private)?;
         validate_path_segment("modal", "workspace", &self.workspace)?;
         validate_path_segment("modal", "app name", &self.app_name)?;
         validate_label("modal", "image", &self.image)?;
-        validate_timeout("modal", self.timeout_secs)
+        validate_timeout("modal", self.timeout_secs)?;
+        if self.token_id.is_some() || self.token_secret.is_some() || self.bearer_token.is_some() {
+            self.auth_headers()?;
+            self.credential_scope()?;
+        }
+        Ok(())
     }
 
     /// Build the authentication headers, refusing configurations without
@@ -552,17 +626,29 @@ impl ModalConfig {
         }
     }
 
-    /// In-memory redaction scope covering every configured credential.
+    /// In-memory redaction scope covering every credential the active
+    /// authentication mode can send, mirroring [`ModalConfig::auth_headers`]
+    /// precedence: a complete key pair excludes a leftover bearer token, so
+    /// an ignored token - blank or not - can never wedge the scope.
     ///
     /// Authenticated sandbox lifecycle requests redact their failures against
     /// this scope, so a provider echoing one of the credentials back inside
     /// an error body preview always returns `[REDACTED]`.
     fn credential_scope(&self) -> HermesResult<SecretScope> {
-        build_credential_scope(&[
-            ("MODAL_TOKEN_ID", self.token_id.as_deref()),
-            ("MODAL_TOKEN_SECRET", self.token_secret.as_deref()),
-            ("MODAL_BEARER_TOKEN", self.bearer_token.as_deref()),
-        ])
+        let credentials: &[(&'static str, Option<&str>)] =
+            if self.token_id.is_some() && self.token_secret.is_some() {
+                &[
+                    ("MODAL_TOKEN_ID", self.token_id.as_deref()),
+                    ("MODAL_TOKEN_SECRET", self.token_secret.as_deref()),
+                ]
+            } else {
+                &[
+                    ("MODAL_TOKEN_ID", self.token_id.as_deref()),
+                    ("MODAL_TOKEN_SECRET", self.token_secret.as_deref()),
+                    ("MODAL_BEARER_TOKEN", self.bearer_token.as_deref()),
+                ]
+            };
+        build_credential_scope(credentials)
     }
 }
 
@@ -686,7 +772,7 @@ impl CloudSandboxBackend for ModalTerminal {
             "env": req.env,
             "timeout_secs": timeout_secs,
         });
-        if let Some(sandbox_id) = self.sandbox.active_id()
+        if let Some(sandbox_id) = self.sandbox.execution_id()?
             && let Some(fields) = body.as_object_mut()
         {
             fields.insert("sandbox_id".to_owned(), json!(sandbox_id));
@@ -960,7 +1046,7 @@ impl CloudSandboxBackend for DaytonaTerminal {
             merge_secret_scopes(&self.config.credential_scope()?, req.secrets.as_deref())?;
         let target = self
             .sandbox
-            .active_id()
+            .execution_id()?
             .unwrap_or_else(|| self.config.sandbox_id.clone());
         validate_path_segment("daytona", "sandbox id", &target)?;
         let url = format!(
@@ -1269,7 +1355,7 @@ impl CloudSandboxBackend for VercelSandboxTerminal {
             "env": req.env,
             "timeout_secs": timeout_secs,
         });
-        if let Some(sandbox_id) = self.sandbox.active_id()
+        if let Some(sandbox_id) = self.sandbox.execution_id()?
             && let Some(fields) = body.as_object_mut()
         {
             fields.insert("sandbox_id".to_owned(), json!(sandbox_id));
@@ -1516,6 +1602,27 @@ fn merge_secret_scopes(
     Ok(merged)
 }
 
+/// Client statuses that deterministically prove the provider rejected a
+/// creation request without creating anything.
+///
+/// Ambiguous client failures - a request timeout (`408`), a conflict or rate
+/// limit (`409`, `429`), or a client-closed connection (`499`) - may have
+/// been rejected only after the sandbox was created, so like server errors
+/// and missing statuses they leave the slot `Uncertain`.
+fn creation_definitely_rejected(status: Option<StatusCode>) -> bool {
+    matches!(
+        status,
+        Some(
+            StatusCode::BAD_REQUEST
+                | StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::UNPROCESSABLE_ENTITY,
+        )
+    )
+}
+
 /// Create a sandbox server-side and commit it into the tracked slot.
 ///
 /// `credentials` holds every configured backend credential; the authenticated
@@ -1523,10 +1630,12 @@ fn merge_secret_scopes(
 /// credential back inside an error body preview cannot leak it.
 ///
 /// A creation request that is never dispatched, or that the provider
-/// definitely rejects with a client error, rolls the slot back to `Idle`. Once
-/// the request is dispatched, only a confirmed sandbox identifier commits the
-/// slot; timeouts, cancellations, server errors, and unusable success bodies
-/// leave it `Uncertain` so a retry cannot silently create a second sandbox.
+/// definitely rejects with an unambiguous client error, rolls the slot back
+/// to `Idle`. Once the request is dispatched, only a confirmed sandbox
+/// identifier commits the slot; timeouts, cancellations, server errors,
+/// ambiguous client errors such as `408`, `409`, or `429`, and unusable
+/// success bodies leave it `Uncertain` so a retry cannot silently create a
+/// second sandbox.
 async fn create_sandbox_on_cloud(
     backend: &str,
     slot: &SandboxSlot,
@@ -1560,10 +1669,7 @@ async fn create_sandbox_on_cloud(
         Err(failure) => {
             if failure.dispatched {
                 guard.mark_dispatched();
-                if failure
-                    .status
-                    .is_some_and(|status| status.is_client_error())
-                {
+                if creation_definitely_rejected(failure.status) {
                     guard.mark_definitely_rejected();
                 } else {
                     guard.mark_uncertain(UNCONFIRMED_CREATION_REASON);
@@ -1592,7 +1698,7 @@ async fn create_sandbox_on_cloud(
     };
     if let Err(error) = validate_path_segment(backend, "sandbox id", &parsed.sandbox_id) {
         guard.mark_uncertain("sandbox creation response carried an invalid sandbox id");
-        return Err(error);
+        return Err(redact_cloud_error(error, Some(credentials)));
     }
     guard.commit(parsed.sandbox_id.clone());
     Ok(parsed.sandbox_id)
@@ -1682,11 +1788,25 @@ fn validate_base_url_with_secrets(
 }
 
 /// Key shared by concurrent lookups for one host, port, and SSRF posture.
-#[derive(Clone, Eq, Hash, PartialEq)]
+///
+/// Host names resolve case-insensitively, so [`DnsLookupKey::new`]
+/// normalizes the host to ASCII lowercase and callers using different
+/// letter cases for one host join a single coalesced lookup.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DnsLookupKey {
     host: String,
     port: u16,
     allow_private: bool,
+}
+
+impl DnsLookupKey {
+    fn new(host: &str, port: u16, allow_private: bool) -> Self {
+        Self {
+            host: host.to_ascii_lowercase(),
+            port,
+            allow_private,
+        }
+    }
 }
 
 /// Outcome broadcast to every caller waiting on one blocking DNS lookup.
@@ -1730,10 +1850,12 @@ struct DnsLookupClaim {
     leader_sender: Option<watch::Sender<DnsLookupState>>,
 }
 
-/// Owns one in-flight lookup's registry entry and semaphore permit while the
-/// blocking resolver runs. Dropping it - on success, error, cancellation, or
-/// panic - publishes a terminal state when necessary, removes the registry
-/// entry, and releases the permit.
+/// Owns one in-flight lookup's registry entry and semaphore permit while a
+/// supervising task runs the blocking resolver. The supervisor publishes the
+/// outcome - including abandonment when the lookup stalls past
+/// [`dns_supervision_timeout`]; dropping the guard - on success, error,
+/// cancellation, or panic - publishes a terminal state when necessary,
+/// removes the registry entry, and releases the permit.
 struct DnsInflightGuard {
     key: DnsLookupKey,
     sender: watch::Sender<DnsLookupState>,
@@ -1850,19 +1972,29 @@ fn dns_failure_kind(error: &HermesError) -> DnsFailureKind {
 
 /// Resolve one hostname through the shared lookup for `key`.
 ///
-/// The first caller acquires one global DNS permit and one blocking resolver;
-/// every concurrent caller for the same key waits on the same watch channel
-/// and applies [`DNS_LOOKUP_TIMEOUT`] independently. A single stalled host can
-/// therefore hold at most one permit, and retries join the existing task
-/// instead of spawning more stuck blocking threads.
+/// The first caller acquires one global DNS permit and one blocking
+/// resolver; every concurrent caller for the same key waits on the same
+/// watch channel and applies [`DNS_LOOKUP_TIMEOUT`] independently, so a
+/// single stalled host can hold at most one permit and retries join the
+/// existing task instead of spawning more stuck blocking threads.
+///
+/// The blocking lookup runs under a detached supervisor: when it stalls
+/// past [`dns_supervision_timeout`], the supervisor publishes a timeout
+/// failure, drops the in-flight guard, and releases the permit, so the
+/// registry entry is evicted and the shared pool drains even though the
+/// abandoned OS lookup may never return. `lookup_url` must be an
+/// authority-only origin ([`origin_lookup_url`]), so no caller's path,
+/// query, or secret can ever enter a broadcast lookup failure.
 async fn resolve_domain_addrs(
     backend: &str,
     key: DnsLookupKey,
+    lookup_url: &str,
     raw_url: &str,
     allow_private: bool,
     secrets: Option<&SecretScope>,
 ) -> HermesResult<Vec<SocketAddr>> {
-    let claim = claim_inflight_dns(&key)?;
+    let claim =
+        claim_inflight_dns(&key).map_err(|error| sanitize_url_error(error, raw_url, secrets))?;
     let Some(sender) = claim.leader_sender else {
         return await_inflight_dns(backend, claim.receiver, raw_url, secrets).await;
     };
@@ -1881,26 +2013,41 @@ async fn resolve_domain_addrs(
             return Err(HermesError::Timeout(message));
         }
     };
+    guard.attach_permit(permit);
 
-    let owned_url = raw_url.to_owned();
-    let handle = tokio::task::spawn_blocking(move || {
-        guard.attach_permit(permit);
-        match lookup_dns_addrs(&owned_url, allow_private) {
-            Ok((_, addrs)) if !addrs.is_empty() => {
-                guard.publish(DnsLookupState::Resolved(addrs));
+    let blocking_url = lookup_url.to_owned();
+    let sanitize_url = lookup_url.to_owned();
+    let owned_backend = backend.to_owned();
+    tokio::spawn(async move {
+        let mut blocking =
+            tokio::task::spawn_blocking(move || lookup_dns_addrs(&blocking_url, allow_private));
+        match tokio::time::timeout(dns_supervision_timeout(), &mut blocking).await {
+            Ok(Ok(lookup)) => match lookup {
+                Ok((_, addrs)) if !addrs.is_empty() => {
+                    guard.publish(DnsLookupState::Resolved(addrs));
+                }
+                Ok(_) => {
+                    guard.publish_failure(
+                        DnsFailureKind::Security,
+                        "URL resolved to no addresses".to_owned(),
+                    );
+                }
+                Err(error) => {
+                    let kind = dns_failure_kind(&error);
+                    let message = sanitize_url_message(&error.to_string(), &sanitize_url, None);
+                    guard.publish_failure(kind, message);
+                }
+            },
+            Ok(Err(join_error)) => {
+                let message = format!("{owned_backend} DNS lookup task failed: {join_error}");
+                guard.publish_failure(DnsFailureKind::Tool, message);
             }
-            Ok(_) => guard.publish_failure(
-                DnsFailureKind::Security,
-                "URL resolved to no addresses".to_owned(),
-            ),
-            Err(error) => {
-                let kind = dns_failure_kind(&error);
-                let message = sanitize_url_message(&error.to_string(), &owned_url, None);
-                guard.publish_failure(kind, message);
+            Err(_) => {
+                let message = format!("{owned_backend} DNS lookup timed out");
+                guard.publish_failure(DnsFailureKind::Timeout, message);
             }
         }
     });
-    drop(handle);
     await_inflight_dns(backend, claim.receiver, raw_url, secrets).await
 }
 
@@ -1916,7 +2063,7 @@ fn lookup_dns_addrs(raw_url: &str, allow_private: bool) -> HermesResult<(Url, Ve
 }
 
 #[cfg(test)]
-type TestDnsHook = Arc<dyn Fn(u16) -> Option<HermesResult<Vec<SocketAddr>>> + Send + Sync>;
+type TestDnsHook = Arc<dyn Fn(&str, u16) -> Option<HermesResult<Vec<SocketAddr>>> + Send + Sync>;
 
 #[cfg(test)]
 static TEST_DNS_HOOKS: LazyLock<Mutex<HashMap<String, TestDnsHook>>> =
@@ -1965,7 +2112,7 @@ fn test_dns_lookup(
             "test DNS lookup URL has no usable port".to_owned(),
         )));
     };
-    let addrs = match hook(port) {
+    let addrs = match hook(raw_url, port) {
         Some(Ok(addrs)) => addrs,
         Some(Err(error)) => return Some(Err(error)),
         None => return None,
@@ -1992,15 +2139,33 @@ fn inflight_dns_count() -> usize {
         .map_or(0, |inflight| inflight.len())
 }
 
+/// Render the authority-only origin of `url` (`scheme://host[:port]/`),
+/// stripping any path, query, fragment, and embedded credentials.
+///
+/// Coalesced DNS lookups hand only this origin to the resolver, so no
+/// caller's path or query - and no secret carried in either - can ever
+/// surface inside a broadcast lookup failure.
+fn origin_lookup_url(url: &Url) -> String {
+    let mut origin = url.clone();
+    origin.set_path("/");
+    origin.set_query(None);
+    origin.set_fragment(None);
+    let _ = origin.set_username("");
+    let _ = origin.set_password(None);
+    origin.as_str().to_owned()
+}
+
 /// Resolve and validate `raw_url` off the async executor with bounded
 /// concurrency and timeouts.
 ///
 /// Combines [`SsrfPolicy::resolve_and_validate_url`] with a 16-permit global
-/// semaphore (held inside `spawn_blocking` for the duration of the lookup) and
-/// separate 10-second acquire and resolution timeouts. Domain lookups are
-/// coalesced per `(host, port, allow_private)` so one stalled host can hold at
-/// most one permit; literal IP URLs are validated in memory without touching
-/// the DNS semaphore.
+/// semaphore and separate 10-second acquire and resolution timeouts. Domain
+/// lookups are coalesced per `(host, port, allow_private)` - the host
+/// normalized to ASCII lowercase - so one stalled host can hold at most one
+/// permit, and each blocking lookup is supervised so an OS-level stall
+/// evicts its registry entry and releases its permit at the resolution
+/// timeout instead of wedging the shared pool. Literal IP URLs are
+/// validated in memory without touching the DNS semaphore.
 async fn resolve_url(
     backend: &str,
     raw_url: &str,
@@ -2022,12 +2187,10 @@ async fn resolve_url(
     let port = url.port_or_known_default().ok_or_else(|| {
         HermesError::Security(format!("{backend} URL has no usable default port"))
     })?;
-    let key = DnsLookupKey {
-        host: domain.to_ascii_lowercase(),
-        port,
-        allow_private,
-    };
-    let addrs = resolve_domain_addrs(backend, key, raw_url, allow_private, secrets).await?;
+    let key = DnsLookupKey::new(domain, port, allow_private);
+    let lookup_url = origin_lookup_url(&url);
+    let addrs =
+        resolve_domain_addrs(backend, key, &lookup_url, raw_url, allow_private, secrets).await?;
     Ok((url, addrs))
 }
 
@@ -3492,10 +3655,14 @@ mod tests {
             ModalTerminal::new(ModalConfig::new("https://api.modal.com", "ws", "app")).unwrap();
         assert!(bare.exec(exec_request("echo hi")).await.is_err());
 
+        // A partial key pair is refused at construction instead of wedging
+        // the first authenticated request.
         let mut partial = ModalConfig::new("https://api.modal.com", "ws", "app");
         partial.token_id = Some("only-id".to_owned());
-        let terminal = ModalTerminal::new(partial).unwrap();
-        assert!(terminal.exec(exec_request("echo hi")).await.is_err());
+        assert!(matches!(
+            ModalTerminal::new(partial),
+            Err(HermesError::Validation(_))
+        ));
 
         let daytona =
             DaytonaTerminal::new(DaytonaConfig::new("https://api.daytona.example", "sbx")).unwrap();
@@ -3824,26 +3991,30 @@ mod tests {
         let calls_hook = Arc::clone(&stalled_calls);
         install_test_dns_hook(
             "stalled.dns.test",
-            Arc::new(move |_port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
-                calls_hook.fetch_add(1, Ordering::SeqCst);
-                let (lock, condvar) = &*release_hook;
-                let mut released = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while !*released {
-                    released = condvar
-                        .wait(released)
+            Arc::new(
+                move |_raw_url: &str, _port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                    calls_hook.fetch_add(1, Ordering::SeqCst);
+                    let (lock, condvar) = &*release_hook;
+                    let mut released = lock
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-                Some(Ok(vec![SocketAddr::from(([1, 1, 1, 1], 443))]))
-            }),
+                    while !*released {
+                        released = condvar
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(Ok(vec![SocketAddr::from(([1, 1, 1, 1], 443))]))
+                },
+            ),
         )
         .unwrap();
         install_test_dns_hook(
             "healthy.dns.test",
-            Arc::new(|_port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
-                Some(Ok(vec![SocketAddr::from(([1, 1, 1, 1], 443))]))
-            }),
+            Arc::new(
+                |_raw_url: &str, _port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                    Some(Ok(vec![SocketAddr::from(([1, 1, 1, 1], 443))]))
+                },
+            ),
         )
         .unwrap();
 
@@ -3947,11 +4118,13 @@ mod tests {
 
         install_test_dns_hook(
             "create-failure.dns.test",
-            Arc::new(|_port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
-                Some(Err(HermesError::Security(
-                    "test resolver rejected host".to_owned(),
-                )))
-            }),
+            Arc::new(
+                |_raw_url: &str, _port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                    Some(Err(HermesError::Security(
+                        "test resolver rejected host".to_owned(),
+                    )))
+                },
+            ),
         )
         .unwrap();
         let error = create_sandbox_on_cloud(
@@ -4894,5 +5067,655 @@ mod tests {
         assert_eq!(clamp_cloud_output(Some(0), 128), 1);
         assert_eq!(clamp_cloud_output(Some(0), 0), 1);
         assert_eq!(clamp_cloud_output(None, 0), 1);
+    }
+
+    #[test]
+    fn dns_lookup_key_normalizes_host_letter_case() {
+        let key = DnsLookupKey::new("MiXeD.CaSe-Dns.Test", 443, false);
+        assert_eq!(key.host, "mixed.case-dns.test");
+        assert_eq!(
+            DnsLookupKey::new("ALREADY.lower", 8443, true),
+            DnsLookupKey::new("already.LOWER", 8443, true)
+        );
+    }
+
+    #[test]
+    fn origin_lookup_url_strips_everything_but_the_authority() {
+        let url =
+            Url::parse("https://user:pass@origin.example:8443/v1/run/ws/app?token=x#frag").unwrap();
+        assert_eq!(origin_lookup_url(&url), "https://origin.example:8443/");
+        let url = Url::parse("http://plain.example").unwrap();
+        assert_eq!(origin_lookup_url(&url), "http://plain.example/");
+        // The url crate already drops an explicit default port when parsing.
+        let url = Url::parse("https://default-port.example:443/v1/x").unwrap();
+        assert_eq!(origin_lookup_url(&url), "https://default-port.example/");
+    }
+
+    #[tokio::test]
+    async fn coalesced_dns_lookups_resolve_the_origin_only() {
+        let _dns_lock = TEST_DNS_LOCK.lock().await;
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_seen = Arc::clone(&seen);
+        install_test_dns_hook(
+            "origin-only.dns.test",
+            Arc::new(
+                move |raw_url: &str, _port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                    hook_seen.lock().unwrap().push(raw_url.to_owned());
+                    Some(Err(HermesError::Tool(format!("resolver saw {raw_url}"))))
+                },
+            ),
+        )
+        .unwrap();
+
+        let error = resolve_url(
+            "modal",
+            "https://origin-only.dns.test/v1/run/secret-workspace/secret-app",
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        // The blocking resolver only ever received the authority-only origin.
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["https://origin-only.dns.test/".to_owned()]
+        );
+        assert!(matches!(error, HermesError::Tool(_)), "{error}");
+        let rendered = error.to_string();
+        assert!(rendered.contains("origin-only.dns.test"), "{rendered}");
+        assert!(!rendered.contains("/v1/run/"), "{rendered}");
+        assert!(!rendered.contains("secret-workspace"), "{rendered}");
+        assert!(!rendered.contains("secret-app"), "{rendered}");
+
+        remove_test_dns_hook("origin-only.dns.test");
+    }
+
+    #[tokio::test]
+    async fn full_dns_registry_errors_are_sanitized() {
+        struct RegistryCleanup(Vec<DnsLookupKey>);
+        impl Drop for RegistryCleanup {
+            fn drop(&mut self) {
+                if let Ok(mut inflight) = INFLIGHT_DNS_LOOKUPS.lock() {
+                    for key in self.0.drain(..) {
+                        let _ = inflight.remove(&key);
+                    }
+                }
+            }
+        }
+
+        let _dns_lock = TEST_DNS_LOCK.lock().await;
+        let filler: Vec<DnsLookupKey> = (0..MAX_INFLIGHT_DNS_HOSTS)
+            .map(|index| DnsLookupKey::new(&format!("filler-{index}.dns.test"), 443, false))
+            .collect();
+        {
+            let mut inflight = INFLIGHT_DNS_LOOKUPS.lock().unwrap();
+            for key in &filler {
+                let (sender, _receiver) = watch::channel(DnsLookupState::Pending);
+                inflight.insert(key.clone(), sender);
+            }
+        }
+        let _cleanup = RegistryCleanup(filler);
+
+        // A sensitive hostname configured as a request secret must not leak
+        // through the registry-full refusal.
+        let mut secrets = SecretScope::in_memory();
+        secrets
+            .set("DNS_SECRET_HOST", "exclusive.dns.test")
+            .unwrap();
+        let error = resolve_url(
+            "modal",
+            "https://exclusive.dns.test/v1/health",
+            false,
+            Some(&secrets),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, HermesError::Tool(_)), "{error}");
+        let rendered = error.to_string();
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains("exclusive.dns.test"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn stalled_dns_lookup_is_abandoned_at_the_supervision_timeout() {
+        struct SupervisionTimeoutRestore;
+        impl Drop for SupervisionTimeoutRestore {
+            fn drop(&mut self) {
+                TEST_DNS_SUPERVISION_TIMEOUT_MS.store(0, Ordering::SeqCst);
+            }
+        }
+        struct ReleaseOnDrop {
+            release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (lock, condvar) = &*self.release;
+                if let Ok(mut released) = lock.lock() {
+                    *released = true;
+                }
+                condvar.notify_all();
+                remove_test_dns_hook("supervised-stall.dns.test");
+                remove_test_dns_hook("healthy-after-stall.dns.test");
+            }
+        }
+
+        let _dns_lock = TEST_DNS_LOCK.lock().await;
+        TEST_DNS_SUPERVISION_TIMEOUT_MS.store(150, Ordering::SeqCst);
+        let _restore_timeout = SupervisionTimeoutRestore;
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let stalled_calls = Arc::new(AtomicUsize::new(0));
+        let release_hook = Arc::clone(&release);
+        let calls_hook = Arc::clone(&stalled_calls);
+        install_test_dns_hook(
+            "supervised-stall.dns.test",
+            Arc::new(
+                move |_raw_url: &str, _port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                    calls_hook.fetch_add(1, Ordering::SeqCst);
+                    let (lock, condvar) = &*release_hook;
+                    let mut released = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*released {
+                        released = condvar
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(Ok(vec![SocketAddr::from(([1, 1, 1, 1], 443))]))
+                },
+            ),
+        )
+        .unwrap();
+        let _release_on_drop = ReleaseOnDrop {
+            release: Arc::clone(&release),
+        };
+
+        let permits_before = DNS_SEMAPHORE.available_permits();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolve_url(
+                "modal",
+                "https://supervised-stall.dns.test/v1/health",
+                false,
+                None,
+            ),
+        )
+        .await;
+        let error = match outcome {
+            Ok(Err(error)) => error,
+            Ok(Ok(resolved)) => panic!("stalled lookup unexpectedly resolved: {resolved:?}"),
+            Err(elapsed) => {
+                panic!("stalled lookup was not abandoned at the supervision timeout: {elapsed}")
+            }
+        };
+        assert!(matches!(error, HermesError::Timeout(_)), "{error}");
+
+        // The stalled lookup's registry entry is evicted and its permit
+        // released without the OS lookup ever returning.
+        let mut drained = false;
+        for _ in 0..500 {
+            if inflight_dns_count() == 0 && DNS_SEMAPHORE.available_permits() >= permits_before {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        assert!(
+            drained,
+            "abandoned lookup kept its registry entry or DNS permit"
+        );
+        let mut started = false;
+        for _ in 0..500 {
+            if stalled_calls.load(Ordering::SeqCst) >= 1 {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        assert!(started, "stalled resolver hook never ran");
+
+        // A retry claims a fresh lookup for the same host instead of
+        // joining the abandoned one forever, and is abandoned in turn.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolve_url(
+                "modal",
+                "https://supervised-stall.dns.test/v1/health",
+                false,
+                None,
+            ),
+        )
+        .await;
+        let Ok(Err(error)) = outcome else {
+            panic!("retry after abandonment unexpectedly completed");
+        };
+        assert!(matches!(error, HermesError::Timeout(_)), "{error}");
+        let mut reclaimed = false;
+        for _ in 0..500 {
+            if stalled_calls.load(Ordering::SeqCst) >= 2 {
+                reclaimed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        assert!(
+            reclaimed,
+            "retry joined the abandoned lookup instead of claiming a fresh one"
+        );
+
+        // A different host still resolves while the abandoned lookups hang.
+        install_test_dns_hook(
+            "healthy-after-stall.dns.test",
+            Arc::new(
+                |_raw_url: &str, _port: u16| -> Option<HermesResult<Vec<SocketAddr>>> {
+                    Some(Ok(vec![SocketAddr::from(([1, 1, 1, 1], 443))]))
+                },
+            ),
+        )
+        .unwrap();
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolve_url(
+                "modal",
+                "https://healthy-after-stall.dns.test/v1/health",
+                false,
+                None,
+            ),
+        )
+        .await;
+        let Ok(Ok(resolved)) = resolved else {
+            panic!("healthy host was wedged out by the abandoned lookups");
+        };
+        assert_eq!(resolved.1, vec![SocketAddr::from(([1, 1, 1, 1], 443))]);
+    }
+
+    #[test]
+    fn sandbox_slot_execution_id_refuses_transitions_and_uncertainty() {
+        let slot = SandboxSlot::default();
+        assert_eq!(slot.execution_id().unwrap(), None);
+
+        let guard = slot.reserve().unwrap();
+        let error = slot.execution_id().unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("transitioning")),
+            "{error}"
+        );
+        drop(guard);
+
+        let guard = slot.reserve().unwrap();
+        guard.commit("sb-exec-7".to_owned());
+        assert_eq!(slot.execution_id().unwrap(), Some("sb-exec-7".to_owned()));
+
+        let destroy_guard = slot.take_active().unwrap().unwrap();
+        let error = slot.execution_id().unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("transitioning")),
+            "{error}"
+        );
+        drop(destroy_guard);
+        assert_eq!(slot.execution_id().unwrap(), Some("sb-exec-7".to_owned()));
+        slot.take_active().unwrap().unwrap().finish();
+        assert_eq!(slot.execution_id().unwrap(), None);
+
+        let mut guard = slot.reserve().unwrap();
+        guard.mark_dispatched();
+        drop(guard);
+        let error = slot.execution_id().unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("uncertain")),
+            "{error}"
+        );
+        assert!(slot.clear_uncertain());
+        assert_eq!(slot.execution_id().unwrap(), None);
+    }
+
+    fn poison_slot_state_lock(slot: &SandboxSlot) {
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = slot.state.lock().unwrap();
+            panic!("intentionally poison sandbox state lock");
+        }));
+        assert!(poisoned.is_err());
+    }
+
+    #[test]
+    fn sandbox_slot_execution_id_fails_closed_on_poisoned_lock() {
+        let slot = SandboxSlot::default();
+        poison_slot_state_lock(&slot);
+        let error = slot.execution_id().unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("poisoned")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sandbox_slot_clear_uncertain_recovers_from_poisoned_lock() {
+        let slot = SandboxSlot::default();
+        {
+            let mut guard = slot.reserve().unwrap();
+            guard.mark_dispatched();
+            drop(guard);
+        }
+        poison_slot_state_lock(&slot);
+
+        // The operator recovery path still clears the wedged state instead
+        // of silently reporting nothing to clear.
+        assert!(slot.clear_uncertain());
+        assert_eq!(slot.execution_id().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_during_lifecycle_transitions_and_uncertainty() {
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let modal_endpoint = serve(
+            Router::new()
+                .route("/v1/run/{workspace}/{app}", post(modal_run))
+                .with_state(Arc::clone(&requests)),
+        )
+        .await;
+        let daytona_endpoint = serve(
+            Router::new()
+                .route("/v1/sandboxes/{id}/execute", post(daytona_execute))
+                .with_state(Arc::clone(&requests)),
+        )
+        .await;
+        let vercel_endpoint = serve(
+            Router::new()
+                .route("/v1/sandboxes/{project}/execute", post(vercel_execute))
+                .with_state(Arc::clone(&requests)),
+        )
+        .await;
+
+        let modal = modal_terminal(&modal_endpoint);
+        let daytona = DaytonaTerminal::with_allow_loopback_for_tests(
+            DaytonaConfig::new(daytona_endpoint, "sbx-demo").with_bearer_token("daytona-bearer-42"),
+            true,
+        )
+        .unwrap();
+        let vercel = VercelSandboxTerminal::with_allow_loopback_for_tests(
+            VercelSandboxConfig::new(vercel_endpoint, "proj-demo", "team-demo")
+                .with_bearer_token("vercel-bearer-77"),
+            true,
+        )
+        .unwrap();
+        let backends: [&dyn CloudSandboxBackend; 3] = [&modal, &daytona, &vercel];
+
+        let make_state = |kind: u8| match kind {
+            0 => SandboxState::Creating,
+            1 => SandboxState::Destroying,
+            _ => SandboxState::Uncertain("creation outcome unknown".to_owned()),
+        };
+        let cases = [
+            (0_u8, "transitioning"),
+            (1_u8, "transitioning"),
+            (2_u8, "uncertain"),
+        ];
+        for (kind, expected) in cases {
+            *modal.sandbox.state.lock().unwrap() = make_state(kind);
+            *daytona.sandbox.state.lock().unwrap() = make_state(kind);
+            *vercel.sandbox.state.lock().unwrap() = make_state(kind);
+            for backend in backends {
+                let error = backend
+                    .exec(exec_request("echo blocked"))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, HermesError::Conflict(message) if message.contains(expected)),
+                    "{error}"
+                );
+            }
+        }
+
+        // Nothing was dispatched while the slot was transitioning: no exec
+        // silently fell back to a configured or missing sandbox id.
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn creation_rejection_classification_covers_only_deterministic_statuses() {
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::METHOD_NOT_ALLOWED,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(creation_definitely_rejected(Some(status)), "{status}");
+        }
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::CONFLICT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::from_u16(499).unwrap(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(!creation_definitely_rejected(Some(status)), "{status}");
+        }
+        assert!(!creation_definitely_rejected(None));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_client_rejections_fail_closed_until_reconciled() {
+        for (status, label) in [
+            (StatusCode::REQUEST_TIMEOUT, "408"),
+            (StatusCode::CONFLICT, "409"),
+            (StatusCode::TOO_MANY_REQUESTS, "429"),
+        ] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let handler_attempts = Arc::clone(&attempts);
+            let app = Router::new().route(
+                "/v1/sandboxes",
+                post(move || {
+                    let attempts = Arc::clone(&handler_attempts);
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        (status, "busy").into_response()
+                    }
+                }),
+            );
+            let endpoint = serve(app).await;
+            let terminal = modal_terminal(&endpoint);
+
+            let error = terminal.create_sandbox().await.unwrap_err();
+            assert!(error.to_string().contains(label), "{label}: {error}");
+
+            // An ambiguous client error may still have created the sandbox,
+            // so the retry fails closed instead of dispatching again.
+            let error = terminal.create_sandbox().await.unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Conflict(message) if message.contains("uncertain")),
+                "{label}: {error}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 1, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deterministic_client_rejections_roll_back_to_idle() {
+        for (status, label) in [
+            (StatusCode::BAD_REQUEST, "400"),
+            (StatusCode::FORBIDDEN, "403"),
+        ] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let handler_attempts = Arc::clone(&attempts);
+            let app = Router::new().route(
+                "/v1/sandboxes",
+                post(move || {
+                    let attempts = Arc::clone(&handler_attempts);
+                    async move {
+                        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (status, "rejected").into_response()
+                        } else {
+                            Json(json!({"sandbox_id": "sb-after-rejection"})).into_response()
+                        }
+                    }
+                }),
+            );
+            let endpoint = serve(app).await;
+            let terminal = modal_terminal(&endpoint);
+
+            let error = terminal.create_sandbox().await.unwrap_err();
+            assert!(error.to_string().contains(label), "{label}: {error}");
+            assert_eq!(terminal.sandbox_id(), None, "{label}");
+
+            // A deterministic rejection created nothing, so the slot rolled
+            // back to Idle and the retry dispatches again.
+            let created = terminal.create_sandbox().await.unwrap();
+            assert_eq!(created, "sb-after-rejection", "{label}");
+            assert_eq!(attempts.load(Ordering::SeqCst), 2, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_creation_sandbox_id_failure_is_redacted() {
+        // The provider echoes the configured bearer credential back inside
+        // an invalid sandbox id.
+        async fn echoing_create(
+            State(state): State<SharedRequests>,
+            request: Request,
+        ) -> Json<Value> {
+            record(&state, request).await;
+            Json(json!({"sandbox_id": "../v1/admin?token=modal-create-echo-77"}))
+        }
+
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/sandboxes", post(echoing_create))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+        let terminal = ModalTerminal::with_allow_loopback_for_tests(
+            ModalConfig::new(endpoint, "ws-demo", "app-demo")
+                .with_bearer_token("modal-create-echo-77"),
+            true,
+        )
+        .unwrap();
+
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        let rendered = error.to_string();
+        assert!(!rendered.contains("modal-create-echo-77"), "{rendered}");
+        assert!(rendered.contains("sandbox id"), "{rendered}");
+
+        // A 2xx response with an unusable identifier may still have created
+        // a provider-side sandbox, so the retry fails closed.
+        let error = terminal.create_sandbox().await.unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Conflict(message) if message.contains("uncertain")),
+            "{error}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn modal_config_validates_credentials_at_construction() {
+        for config in [
+            ModalConfig::new("https://api.modal.com", "ws", "app")
+                .with_modal_keys(" \t ", "secret"),
+            ModalConfig::new("https://api.modal.com", "ws", "app").with_modal_keys("id", " \t "),
+            ModalConfig::new("https://api.modal.com", "ws", "app").with_bearer_token(" \t "),
+        ] {
+            assert!(
+                matches!(
+                    ModalTerminal::new(config.clone()),
+                    Err(HermesError::Validation(_))
+                ),
+                "blank credentials accepted: {config:?}"
+            );
+        }
+
+        let mut id_only = ModalConfig::new("https://api.modal.com", "ws", "app");
+        id_only.token_id = Some("only-id".to_owned());
+        assert!(matches!(
+            ModalTerminal::new(id_only),
+            Err(HermesError::Validation(_))
+        ));
+        let mut secret_only = ModalConfig::new("https://api.modal.com", "ws", "app");
+        secret_only.token_secret = Some("only-secret".to_owned());
+        assert!(matches!(
+            ModalTerminal::new(secret_only),
+            Err(HermesError::Validation(_))
+        ));
+
+        // No credentials at all still constructs so unauthenticated health
+        // probes keep working.
+        assert!(ModalTerminal::new(ModalConfig::new("https://api.modal.com", "ws", "app")).is_ok());
+    }
+
+    #[test]
+    fn modal_credential_scope_follows_auth_header_precedence() {
+        let mut config = ModalConfig::new("https://api.modal.com", "ws", "app")
+            .with_modal_keys("modal-id-123", "modal-secret-456");
+        // A leftover bearer token is ignored by auth_headers and must not
+        // wedge the scope, even when blank.
+        config.bearer_token = Some(" ".to_owned());
+
+        let headers = config.auth_headers().unwrap();
+        assert_eq!(
+            headers
+                .get("modal-key-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("modal-id-123")
+        );
+        assert!(headers.get(AUTHORIZATION).is_none());
+
+        let scope = config.credential_scope().unwrap();
+        assert_eq!(
+            scope.get("MODAL_TOKEN_ID").unwrap().as_str(),
+            "modal-id-123"
+        );
+        assert_eq!(
+            scope.get("MODAL_TOKEN_SECRET").unwrap().as_str(),
+            "modal-secret-456"
+        );
+        assert!(scope.get("MODAL_BEARER_TOKEN").is_none());
+
+        // A complete pair also excludes a non-blank leftover token.
+        config.bearer_token = Some("modal-bearer-789".to_owned());
+        let scope = config.credential_scope().unwrap();
+        assert_eq!(
+            scope.get("MODAL_TOKEN_ID").unwrap().as_str(),
+            "modal-id-123"
+        );
+        assert!(scope.get("MODAL_BEARER_TOKEN").is_none());
+
+        // A bearer-only config keeps the bearer in the scope.
+        let bearer = ModalConfig::new("https://api.modal.com", "ws", "app")
+            .with_bearer_token("modal-bearer-789");
+        let scope = bearer.credential_scope().unwrap();
+        assert_eq!(
+            scope.get("MODAL_BEARER_TOKEN").unwrap().as_str(),
+            "modal-bearer-789"
+        );
+        assert!(scope.get("MODAL_TOKEN_ID").is_none());
+    }
+
+    #[tokio::test]
+    async fn modal_pair_with_leftover_bearer_token_executes() {
+        let requests: SharedRequests = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/v1/run/{workspace}/{app}", post(modal_run))
+            .with_state(Arc::clone(&requests));
+        let endpoint = serve(app).await;
+
+        let mut config = ModalConfig::new(endpoint, "ws-demo", "app-demo")
+            .with_modal_keys("modal-id-123", "modal-secret-456");
+        // A blank leftover bearer token used to wedge execution at the
+        // credential scope even though the key pair takes precedence.
+        config.bearer_token = Some(" ".to_owned());
+        let terminal = ModalTerminal::with_allow_loopback_for_tests(config, true).unwrap();
+
+        let output = terminal.exec(exec_request("echo hi")).await.unwrap();
+        assert_eq!(output.stdout, "modal-out");
+
+        let recorded = requests.lock().unwrap();
+        let run = recorded
+            .iter()
+            .find(|entry| entry.path.starts_with("/v1/run/"))
+            .unwrap();
+        assert_eq!(run.header("modal-key-id"), Some("modal-id-123"));
+        assert_eq!(run.header("modal-key-secret"), Some("modal-secret-456"));
+        assert_eq!(run.header("authorization"), None);
     }
 }
