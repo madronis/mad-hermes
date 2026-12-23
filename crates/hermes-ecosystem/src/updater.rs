@@ -555,12 +555,8 @@ fn validate_release_base(releases_base: &str) -> HermesResult<()> {
             "the releases base URL must not be empty".to_owned(),
         ));
     }
-    let parsed = Url::parse(base).map_err(|error| {
-        HermesError::Validation(format!(
-            "invalid releases base URL '{}': {error}",
-            safe_excerpt(base)
-        ))
-    })?;
+    let parsed = Url::parse(base)
+        .map_err(|error| HermesError::Validation(format!("invalid releases base URL: {error}")))?;
     enforce_https_download(base, true)?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(HermesError::Security(
@@ -2410,6 +2406,16 @@ mod tests {
             "https://releases.example.invalid",
         );
         assert!(bad_tag.is_err());
+    }
+
+    #[test]
+    fn malformed_release_base_error_does_not_leak_embedded_credentials() {
+        let malformed = "https://alice:hunter2_secret@example.com:99999/releases";
+        let error = validate_release_base(malformed).unwrap_err();
+        let rendered = format!("{error} {error:?}");
+        assert!(matches!(&error, HermesError::Validation(_)), "{error:?}");
+        assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(!rendered.contains("hunter2_secret"), "{rendered}");
     }
 
     #[test]

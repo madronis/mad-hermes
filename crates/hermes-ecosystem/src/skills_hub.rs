@@ -77,6 +77,15 @@ const MAX_AUDIT_REGEX_SIZE_BYTES: usize = 2 * 1024 * 1024;
 /// Current lockfile schema version.
 pub const SKILL_LOCK_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum allowed size of `skills.lock.json` (2 MiB).
+pub const MAX_SKILL_LOCK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum allowed byte length of a skill version in an index or install entry.
+const MAX_SKILL_VERSION_BYTES: usize = 128;
+
+/// Maximum allowed byte length of a skill or companion download URL.
+const MAX_SKILL_DOWNLOAD_URL_BYTES: usize = 8 * 1024;
+
 /// Canonical filename for a skill definition inside its installed directory.
 const SKILL_FILENAME: &str = "SKILL.md";
 
@@ -236,7 +245,7 @@ impl SkillLockFile {
     /// Load an existing `skills.lock.json`, or return an empty lockfile if it does not exist.
     pub fn load(path: &Path) -> HermesResult<Self> {
         let Some(bytes) =
-            read_optional_file_bounded(path, DEFAULT_MAX_INDEX_BYTES, "skills lockfile")?
+            read_optional_file_bounded(path, MAX_SKILL_LOCK_BYTES, "skills lockfile")?
         else {
             return Ok(Self::default());
         };
@@ -248,6 +257,11 @@ impl SkillLockFile {
     /// Persist this lockfile atomically with `0600` permissions.
     pub fn save_atomic(&self, path: &Path) -> HermesResult<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() > MAX_SKILL_LOCK_BYTES {
+            return Err(HermesError::Security(format!(
+                "skills lockfile exceeds the maximum size of {MAX_SKILL_LOCK_BYTES} bytes"
+            )));
+        }
         atomic_write_private(path, &bytes)
     }
 
@@ -1150,8 +1164,32 @@ fn index_entries(source: SkillHubSource, payload: IndexPayload) -> Vec<SkillHubE
     entries
 }
 
+fn validate_skill_entry_field_bounds(entry: &SkillHubEntry) -> HermesResult<()> {
+    if entry.version.len() > MAX_SKILL_VERSION_BYTES {
+        return Err(HermesError::Security(format!(
+            "skill version exceeds the maximum length of {MAX_SKILL_VERSION_BYTES} bytes"
+        )));
+    }
+    if entry.download_url.len() > MAX_SKILL_DOWNLOAD_URL_BYTES {
+        return Err(HermesError::Security(format!(
+            "skill download URL exceeds the maximum length of {MAX_SKILL_DOWNLOAD_URL_BYTES} bytes"
+        )));
+    }
+    if entry
+        .extra_files
+        .iter()
+        .any(|file| file.download_url.len() > MAX_SKILL_DOWNLOAD_URL_BYTES)
+    {
+        return Err(HermesError::Security(format!(
+            "companion skill download URL exceeds the maximum length of {MAX_SKILL_DOWNLOAD_URL_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_index_entries(entries: &[SkillHubEntry]) -> HermesResult<()> {
     for entry in entries {
+        validate_skill_entry_field_bounds(entry)?;
         validate_slug(&entry.name, "skill").map_err(|error| {
             HermesError::Security(format!(
                 "skills hub index contains an invalid skill name: {error}"
@@ -1936,6 +1974,7 @@ impl SkillsHubClient {
         target_skills_dir: &Path,
         lock_path: &Path,
     ) -> HermesResult<InstalledSkill> {
+        validate_skill_entry_field_bounds(entry)?;
         if entry.source == SkillHubSource::Official
             && entry
                 .download_url
@@ -3221,9 +3260,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        MAX_EXTRA_FILES, MAX_SCAN_FILES, MAX_TOTAL_BUNDLE_BYTES, SKILLS_INDEX_TTL_SECS,
-        SkillHubEntry, SkillHubFile, SkillHubSource, SkillLockFile, SkillSecurityScanner,
-        SkillsHubClient,
+        MAX_EXTRA_FILES, MAX_SCAN_FILES, MAX_SKILL_DOWNLOAD_URL_BYTES, MAX_SKILL_LOCK_BYTES,
+        MAX_SKILL_VERSION_BYTES, MAX_TOTAL_BUNDLE_BYTES, SKILLS_INDEX_TTL_SECS, SkillHubEntry,
+        SkillHubFile, SkillHubSource, SkillLockFile, SkillSecurityScanner, SkillsHubClient,
     };
 
     const CLEAN_SKILL: &str = "# Clean skill\n";
@@ -4858,6 +4897,114 @@ mod tests {
 
     fn write_lock_value(path: &Path, value: &Value) {
         std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn lockfile_load_and_save_reject_oversized_payloads_without_replacing_prior() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("skills.lock.json");
+        let mut lock: SkillLockFile = serde_json::from_value(lock_value()).unwrap();
+        lock.save_atomic(&path).unwrap();
+        let prior_bytes = std::fs::read(&path).unwrap();
+
+        lock.skills.get_mut("test-skill").unwrap().download_url = "u".repeat(MAX_SKILL_LOCK_BYTES);
+        let error = lock.save_atomic(&path).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("maximum size")),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), prior_bytes);
+        assert_eq!(
+            SkillLockFile::load(&path)
+                .unwrap()
+                .get("test-skill")
+                .unwrap()
+                .version,
+            "1.0.0"
+        );
+
+        let oversized_path = dir.path().join("oversized.lock.json");
+        std::fs::write(&oversized_path, vec![b' '; MAX_SKILL_LOCK_BYTES + 1]).unwrap();
+        let error = SkillLockFile::load(&oversized_path).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("exceeds limit")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn index_validation_rejects_oversized_skill_fields() {
+        let mut entry = unused_entry(Vec::new());
+
+        entry.version = "v".repeat(MAX_SKILL_VERSION_BYTES + 1);
+        let error = super::validate_index_entries(std::slice::from_ref(&entry)).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("version")),
+            "{error:?}"
+        );
+        entry.version = "v".repeat(MAX_SKILL_VERSION_BYTES);
+        assert!(super::validate_index_entries(std::slice::from_ref(&entry)).is_ok());
+
+        entry.version = "1.0.0".to_owned();
+        entry.download_url = "h".repeat(MAX_SKILL_DOWNLOAD_URL_BYTES + 1);
+        let error = super::validate_index_entries(std::slice::from_ref(&entry)).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("download URL")),
+            "{error:?}"
+        );
+        entry.download_url = "h".repeat(MAX_SKILL_DOWNLOAD_URL_BYTES);
+        assert!(super::validate_index_entries(std::slice::from_ref(&entry)).is_ok());
+
+        entry.download_url = format!("{UNUSED_URL}/SKILL.md");
+        entry.extra_files = vec![SkillHubFile {
+            relative_path: "notes.txt".to_owned(),
+            download_url: "h".repeat(MAX_SKILL_DOWNLOAD_URL_BYTES + 1),
+            sha256: entry.sha256.clone(),
+        }];
+        let error = super::validate_index_entries(std::slice::from_ref(&entry)).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message)
+                if message.contains("companion") && message.contains("download URL")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_rejects_oversized_skill_fields_before_network_or_disk() {
+        let dir = tempdir().unwrap();
+        let skills_dir = dir.path().join("skills");
+        let lock_path = dir.path().join("skills.lock.json");
+        let client = SkillsHubClient::new();
+        let valid = unused_entry(Vec::new());
+
+        let mut oversized_version = valid.clone();
+        oversized_version.version = "v".repeat(MAX_SKILL_VERSION_BYTES + 1);
+        let mut oversized_url = valid.clone();
+        oversized_url.download_url = "h".repeat(MAX_SKILL_DOWNLOAD_URL_BYTES + 1);
+        let mut oversized_companion = valid;
+        let companion_sha = oversized_companion.sha256.clone();
+        oversized_companion.extra_files = vec![SkillHubFile {
+            relative_path: "notes.txt".to_owned(),
+            download_url: "h".repeat(MAX_SKILL_DOWNLOAD_URL_BYTES + 1),
+            sha256: companion_sha,
+        }];
+
+        for (entry, expected) in [
+            (oversized_version, "version"),
+            (oversized_url, "download URL"),
+            (oversized_companion, "companion"),
+        ] {
+            let error = client
+                .install(&entry, &skills_dir, &lock_path)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(message) if message.contains(expected)),
+                "{error:?}"
+            );
+        }
+        assert!(!skills_dir.exists());
+        assert!(!lock_path.exists());
     }
 
     #[cfg(unix)]

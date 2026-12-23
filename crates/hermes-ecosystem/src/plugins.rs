@@ -49,6 +49,9 @@ pub const MAX_PLUGIN_LOCK_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum directory nesting depth allowed inside a plugin bundle.
 const MAX_PLUGIN_WALK_DEPTH: usize = 16;
 
+/// Maximum byte length of one normalized relative path inside a plugin bundle.
+const MAX_BUNDLE_RELATIVE_PATH_BYTES: usize = 1024;
+
 /// Maximum number of regular files allowed inside a plugin bundle.
 const MAX_PLUGIN_FILES: usize = 256;
 
@@ -1960,6 +1963,11 @@ impl PluginLockFile {
     /// Persist this lockfile atomically with owner-only `0600` permissions.
     pub fn save_atomic(&self, path: &Path) -> HermesResult<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() > MAX_PLUGIN_LOCK_BYTES {
+            return Err(HermesError::Security(format!(
+                "plugin lockfile exceeds the maximum size of {MAX_PLUGIN_LOCK_BYTES} bytes"
+            )));
+        }
         atomic_write_private(path, &bytes)
     }
 }
@@ -2448,6 +2456,11 @@ fn relative_bundle_path(path: &Path, kind: &str) -> HermesResult<String> {
         )));
     }
     let normalized = segments.join("/");
+    if normalized.len() > MAX_BUNDLE_RELATIVE_PATH_BYTES {
+        return Err(HermesError::Security(format!(
+            "{kind} path exceeds the maximum length of {MAX_BUNDLE_RELATIVE_PATH_BYTES} bytes"
+        )));
+    }
     validate_safe_relative_path(&normalized, kind)?;
     Ok(normalized)
 }
@@ -3776,14 +3789,14 @@ mod tests {
     use super::{
         DEFAULT_SWEEP_WAIT_TIMEOUT, HERMES_SAFE_MODE_ENV, HostedPluginLoadPhase,
         HostedPluginLocaleCall, LLM_HTTP_RESPONSE_HOOK, LocaleLanguageMetadata,
-        MAX_PLUGIN_CATALOG_NAME_BYTES, MAX_PLUGIN_ENTRIES, MAX_PLUGIN_FILES,
-        MAX_PLUGIN_LOCALE_ENTRIES, MAX_PLUGIN_LOCALE_FILE_BYTES, MAX_PLUGIN_WALK_DEPTH,
-        MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_HOOK_POLICIES, PLUGIN_LOCK_MUTEX_FILENAME,
-        PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_MANIFEST_JSON, PLUGIN_MANIFEST_YAML,
-        PLUGIN_STAGING_PREFIX, PluginCapability, PluginCatalogBlock, PluginCatalogClaims,
-        PluginCatalogDocument, PluginCatalogEntry, PluginCatalogLinkMode, PluginCatalogRead,
-        PluginGuard, PluginHookIsolation, PluginInstallRecord, PluginLocaleCatalog,
-        PluginLocaleRegistry, PluginLockFile, PluginManager, PluginManifest,
+        MAX_BUNDLE_RELATIVE_PATH_BYTES, MAX_PLUGIN_CATALOG_NAME_BYTES, MAX_PLUGIN_ENTRIES,
+        MAX_PLUGIN_FILES, MAX_PLUGIN_LOCALE_ENTRIES, MAX_PLUGIN_LOCALE_FILE_BYTES,
+        MAX_PLUGIN_LOCK_BYTES, MAX_PLUGIN_WALK_DEPTH, MAX_SWEEP_WAIT_TIMEOUT, PLUGIN_HOOK_POLICIES,
+        PLUGIN_LOCK_MUTEX_FILENAME, PLUGIN_LOCK_SCHEMA_VERSION, PLUGIN_MANIFEST_JSON,
+        PLUGIN_MANIFEST_YAML, PLUGIN_STAGING_PREFIX, PluginCapability, PluginCatalogBlock,
+        PluginCatalogClaims, PluginCatalogDocument, PluginCatalogEntry, PluginCatalogLinkMode,
+        PluginCatalogRead, PluginGuard, PluginHookIsolation, PluginInstallRecord,
+        PluginLocaleCatalog, PluginLocaleRegistry, PluginLockFile, PluginManager, PluginManifest,
         PluginRegistrationCategory, PluginSweepCoordinator, at_catalog_pin,
         audit_plugin_hook_isolation, catalog_block_for_install, catalog_migration_block,
         catalog_update_available, copy_directory_confined_with_limits,
@@ -4081,6 +4094,53 @@ mod tests {
             })
             .collect();
         assert!(staging_leftovers.is_empty(), "{staging_leftovers:?}");
+    }
+
+    #[test]
+    fn lockfile_save_rejects_oversized_payload_and_keeps_prior_file_readable() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        write_valid_plugin(&source, "demo", "1.0.0", b"payload");
+        let manager = PluginManager::new(dir.path().join("plugins"), PluginGuard::strict_default());
+        manager.install(&source).unwrap();
+
+        let path = manager.lock_path();
+        let prior_bytes = std::fs::read(&path).unwrap();
+        let mut oversized = PluginLockFile::load(&path).unwrap();
+        oversized.plugins.get_mut("demo").unwrap().sha256 = "a".repeat(MAX_PLUGIN_LOCK_BYTES);
+
+        let error = oversized.save_atomic(&path).unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("maximum size")),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), prior_bytes);
+        assert_eq!(
+            PluginLockFile::load(&path).unwrap().plugins["demo"].version,
+            "1.0.0"
+        );
+    }
+
+    #[test]
+    fn plugin_bundle_paths_are_capped_after_normalization() {
+        let mut segments = vec!["a".repeat(127); 8];
+        segments[0].push('b');
+        let at_limit = segments.join("/");
+        assert_eq!(at_limit.len(), MAX_BUNDLE_RELATIVE_PATH_BYTES);
+        assert_eq!(
+            super::relative_bundle_path(Path::new(&at_limit), "plugin bundle file").unwrap(),
+            at_limit
+        );
+
+        segments[1].push('b');
+        let too_long = segments.join("/");
+        assert_eq!(too_long.len(), MAX_BUNDLE_RELATIVE_PATH_BYTES + 1);
+        let error =
+            super::relative_bundle_path(Path::new(&too_long), "plugin bundle file").unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("maximum length")),
+            "{error:?}"
+        );
     }
 
     #[cfg(unix)]
