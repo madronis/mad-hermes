@@ -251,14 +251,15 @@ jq -e '
         .security_hardening_commits, .supply_chain_gates
     ] | all(nonnegative_integer))
     and (.benchmark | keys_unsorted == [
-        "measured_commit", "os", "arch", "cpu_count", "runs", "warmup",
-        "rust_binary_bytes", "rust_startup_median_ms", "rust_startup_min_ms",
-        "rust_startup_max_ms", "rust_peak_rss_kib",
+        "measured_commit", "upstream_measured_sha", "os", "arch", "cpu_count",
+        "runs", "warmup", "rust_binary_bytes", "rust_startup_median_ms",
+        "rust_startup_min_ms", "rust_startup_max_ms", "rust_peak_rss_kib",
         "upstream_startup_median_ms", "upstream_startup_min_ms",
         "upstream_startup_max_ms", "upstream_peak_rss_kib",
         "rust_redact_100_median_ms", "upstream_redact_100_median_ms"
     ])
     and (.benchmark.measured_commit | forty_hex)
+    and (.benchmark.upstream_measured_sha | forty_hex)
     and (.benchmark.os | type == "string" and length > 0)
     and (.benchmark.arch | type == "string" and length > 0)
     and ([
@@ -303,8 +304,8 @@ done
 [ "$upstream_code_lines" -le "$upstream_tracked_lines" ] \
     || die "upstream_code_lines exceeds upstream_tracked_lines"
 
-for field in measured_commit os arch cpu_count runs warmup rust_binary_bytes \
-    rust_startup_median_ms rust_startup_min_ms rust_startup_max_ms \
+for field in measured_commit upstream_measured_sha os arch cpu_count runs warmup \
+    rust_binary_bytes rust_startup_median_ms rust_startup_min_ms rust_startup_max_ms \
     rust_peak_rss_kib upstream_startup_median_ms upstream_startup_min_ms \
     upstream_startup_max_ms upstream_peak_rss_kib rust_redact_100_median_ms \
     upstream_redact_100_median_ms; do
@@ -315,9 +316,11 @@ for field in cpu_count runs warmup rust_binary_bytes rust_peak_rss_kib upstream_
     require_digits "benchmark $field" "${!field}"
 done
 require_json_string benchmark_measured_commit "$measured_commit"
+require_json_string benchmark_upstream_sha "$upstream_measured_sha"
 require_json_string benchmark_os "$os"
 require_json_string benchmark_arch "$arch"
 benchmark_measured_commit_short="${measured_commit:0:12}"
+benchmark_upstream_sha_short="${upstream_measured_sha:0:12}"
 [ "$rust_binary_bytes" -gt 0 ] && [ "$rust_peak_rss_kib" -gt 0 ] \
     && [ "$upstream_peak_rss_kib" -gt 0 ] \
     || die "benchmark binary size and RSS values must be positive"
@@ -774,6 +777,7 @@ mkdir -p "$STAGE/docs/generated" "$STAGE/docs/assets"
     printf '  "runtime_py_reduction_pct": %s,\n' "$runtime_py_reduction_pct"
     printf '  "benchmark": {\n'
     printf '    "measured_commit": "%s",\n' "$measured_commit"
+    printf '    "upstream_measured_sha": "%s",\n' "$upstream_measured_sha"
     printf '    "os": "%s",\n' "$os"
     printf '    "arch": "%s",\n' "$arch"
     printf '    "cpu_count": %s,\n' "$cpu_count"
@@ -829,13 +833,15 @@ mkdir -p "$STAGE/docs/generated" "$STAGE/docs/assets"
         runtime_py_reduction_pct; do
         printf '%s\t%s\n' "$field" "${!field}"
     done
-    for field in measured_commit os arch cpu_count runs warmup rust_binary_bytes \
-        rust_startup_median_ms rust_startup_min_ms rust_startup_max_ms rust_peak_rss_kib \
-        upstream_startup_median_ms upstream_startup_min_ms upstream_startup_max_ms \
-        upstream_peak_rss_kib rust_redact_100_median_ms upstream_redact_100_median_ms; do
+    for field in measured_commit upstream_measured_sha os arch cpu_count runs warmup \
+        rust_binary_bytes rust_startup_median_ms rust_startup_min_ms rust_startup_max_ms \
+        rust_peak_rss_kib upstream_startup_median_ms upstream_startup_min_ms \
+        upstream_startup_max_ms upstream_peak_rss_kib rust_redact_100_median_ms \
+        upstream_redact_100_median_ms; do
         printf '%s\t%s\n' "$field" "${!field}"
     done
     printf 'benchmark_measured_commit_short\t%s\n' "$benchmark_measured_commit_short"
+    printf 'benchmark_upstream_sha_short\t%s\n' "$benchmark_upstream_sha_short"
     for field in upstream_tracked_lines_human rust_tracked_lines_human \
         net_lines_removed_human upstream_code_lines_human rust_code_lines_human \
         net_code_lines_removed_human upstream_tracked_files_human rust_tracked_files_human \
@@ -866,11 +872,12 @@ with open(sys.argv[1], encoding="utf-8") as handle:
 
 required = {
     "upstream_repo", "upstream_sha_short", "benchmark_measured_commit_short",
-    "os", "arch", "runs", "warmup", "upstream_tracked_lines",
+    "benchmark_upstream_sha_short", "os", "arch", "runs", "warmup", "upstream_tracked_lines",
     "rust_tracked_lines", "net_lines_removed", "lines_reduction_pct",
     "upstream_code_lines", "rust_code_lines", "net_code_lines_removed",
     "code_lines_reduction_pct", "upstream_tracked_files", "rust_tracked_files",
-    "files_reduction_pct", "upstream_runtime_py_files", "python_runtime_core_count",
+    "files_removed", "files_reduction_pct", "upstream_runtime_py_files",
+    "python_runtime_core_count", "runtime_py_files_removed",
     "upstream_startup_median_ms", "rust_startup_median_ms", "startup_speedup_x",
     "upstream_redact_100_median_ms", "rust_redact_100_median_ms", "redact_speedup_x",
     "upstream_peak_rss_kib", "rust_peak_rss_kib", "rss_reduction_pct",
@@ -922,113 +929,294 @@ def signed_pct(value):
     return f"{-number(value):.1f}%"
 
 
-out = []
-add = out.append
-add('<?xml version="1.0" encoding="UTF-8"?>')
-add('<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="620" viewBox="0 0 1120 620" role="img" aria-labelledby="title desc">')
-add('  <title id="title">Mad Hermes (Rust) vs. Upstream Hermes Agent - Verified Metrics</title>')
-add('  <desc id="desc">Three grouped bar panels compare codebase size, same-host execution measurements, and security hardening. Deep purple represents Mad Hermes; cobalt blue represents the pinned upstream project. n/m means not measured.</desc>')
-add('  <rect x="0.5" y="0.5" width="1119" height="619" rx="18" fill="#0F172A" stroke="#334155"/>')
-add('  <style>text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif} .title{fill:#F8FAFC;font-size:22px;font-weight:700} .subtitle{fill:#CBD5E1;font-size:11.5px} .panel-title{fill:#F8FAFC;font-size:14px;font-weight:700} .panel-rule{fill:#94A3B8;font-size:11px;font-weight:600} .metric{fill:#F8FAFC;font-size:11.5px;font-weight:600} .value{font-size:10.5px;font-weight:600} .upstream-value{fill:#60A5FA} .rust-value{fill:#C4B5FD} .pill{fill:#F8FAFC;font-size:10.5px;font-weight:700} .footer{fill:#CBD5E1;font-size:10px}</style>')
-add('  <text class="title" x="24" y="34">Mad Hermes (Rust) vs. Upstream Hermes Agent - Verified Metrics</text>')
-subtitle = (
-    f"Pinned upstream {values['upstream_repo']}@{values['upstream_sha_short']} · "
-    f"Same-host {esc(values['os'])} {esc(values['arch'])} ({values['runs']} runs) · "
-    "Auto-generated by scripts/gen-stats.sh"
-)
-add(f'  <text class="subtitle" x="24" y="59">{subtitle}</text>')
-add('  <rect x="24" y="73" width="14" height="14" rx="3" fill="#5B21B6" stroke="#4C1D95"/>')
-add('  <text class="subtitle" x="44" y="84">Mad Hermes (Madronis Rust)</text>')
-add('  <rect x="322" y="73" width="14" height="14" rx="3" fill="#0000F2"/>')
-add('  <text class="subtitle" x="342" y="84">Upstream (NousResearch)</text>')
-add('  <rect x="600" y="72" width="496" height="18" rx="9" fill="#172554" stroke="#7C3AED"/>')
-add(f"  <text class=\"subtitle\" x=\"605\" y=\"84\">Release binary measured at {esc(values['benchmark_measured_commit_short'])} · {values['runs']} runs / {values['warmup']} warmups</text>")
+def raw(value):
+    return "n/m" if value is None else str(value)
 
 
-def panel(x, title, rule):
-    add(f'  <rect x="{x}" y="103" width="340" height="477" rx="12" fill="#111C31" stroke="#334155"/>')
-    add(f'  <text class="panel-title" x="{x + 16}" y="128">{esc(title)}</text>')
-    add(f'  <text class="panel-rule" x="{x + 16}" y="146">{esc(rule)}</text>')
+def metric_data(data_metric, unit, direction, label, upstream_value, upstream_label,
+                rust_value, rust_label, pill, caption, rust_scale=None, upstream_data=None):
+    upstream_display = "n/m (not measured)" if upstream_value is None else upstream_label
+    aria = (
+        f"{label}. Mad Hermes (Rust): {rust_label}. Upstream: {upstream_display}. "
+        f"Verified delta: {pill}. {caption}."
+    )
+    return {
+        "data_metric": data_metric,
+        "unit": unit,
+        "direction": direction,
+        "label": label,
+        "upstream_value": upstream_value,
+        "upstream_label": upstream_label,
+        "upstream_data": upstream_data,
+        "rust_value": rust_value,
+        "rust_label": rust_label,
+        "pill": pill,
+        "caption": caption,
+        "rust_scale": rust_scale,
+        "aria": aria,
+    }
 
 
-def metric(x, base, label, upstream_value, upstream_label, rust_value, rust_label, pill, rust_scale=None):
-    add(f'  <text class="metric" x="{x + 16}" y="{base}">{esc(label)}</text>')
-    candidates = [value for value in (upstream_value, rust_value) if value is not None]
-    maximum = max(candidates + [rust_scale or 0, 1])
-    rows = [
-        (upstream_value, upstream_label, "#0000F2", "upstream-value", None),
-        (rust_value, rust_label, "#5B21B6", "rust-value", "#4C1D95"),
-    ]
-    for index, (numeric, text, color, css_class, stroke) in enumerate(rows):
-        y = base + 9 + index * 21
-        add(f'  <rect x="{x + 16}" y="{y}" width="190" height="12" rx="3" fill="#1E293B"/>')
-        if numeric is not None:
-            width = 190 * numeric / maximum
-            stroke_attribute = f' stroke="{stroke}"' if stroke else ""
-            add(f'  <rect x="{x + 16}" y="{y}" width="{width:.3f}" height="12" rx="3" fill="{color}"{stroke_attribute}/>')
-        else:
-            text = "n/m"
-        add(f'  <text class="value {css_class}" x="{x + 322}" y="{y + 10}" text-anchor="end">{esc(text)}</text>')
-    pill_width = min(304, max(82, len(pill) * 6 + 16))
-    add(f'  <rect x="{x + 16}" y="{base + 51}" width="{pill_width}" height="20" rx="10" fill="#1E293B" stroke="#475569"/>')
-    add(f'  <text class="pill" x="{x + 24}" y="{base + 65}">{esc(pill)}</text>')
+def kpi_data(data_metric, unit, direction, mad, upstream, headline, label, evidence,
+             rust_scale=None):
+    return {
+        "data_metric": data_metric,
+        "unit": unit,
+        "direction": direction,
+        "mad": mad,
+        "upstream": upstream,
+        "headline": headline,
+        "label": label,
+        "evidence": evidence,
+        "rust_scale": rust_scale,
+        "aria": f"{label}: {headline}. {evidence}.",
+    }
 
 
-panels = [(24, "Codebase Lightening", "Lower = Leaner"),
-          (390, "Execution Speed & Footprint", "Lower = Faster / Leaner"),
-          (756, "Security Hardening & Verification", "Higher = Stronger")]
-for x, title, rule in panels:
-    panel(x, title, rule)
-
-x = 24
-metric(x, 165, "Tracked text lines", integer("upstream_tracked_lines"),
-       compact(integer("upstream_tracked_lines")), integer("rust_tracked_lines"),
-       compact(integer("rust_tracked_lines")),
-       f"{compact(-integer('net_lines_removed'))} / {signed_pct('lines_reduction_pct')}")
-metric(x, 252, "Source code lines", integer("upstream_code_lines"),
-       compact(integer("upstream_code_lines")), integer("rust_code_lines"),
-       compact(integer("rust_code_lines")),
-       f"{compact(-integer('net_code_lines_removed'))} / {signed_pct('code_lines_reduction_pct')}")
-metric(x, 339, "Tracked files", integer("upstream_tracked_files"),
-       commas(integer("upstream_tracked_files")), integer("rust_tracked_files"),
-       commas(integer("rust_tracked_files")), signed_pct("files_reduction_pct"))
 upstream_py = integer("upstream_runtime_py_files")
 rust_py = integer("python_runtime_core_count")
 py_reduction = 100 * (upstream_py - rust_py) / upstream_py
-metric(x, 426, "Runtime .py files", upstream_py, commas(upstream_py), rust_py,
-       commas(rust_py), f"{-py_reduction:.0f}%")
-
-x = 390
-metric(x, 165, "Cold CLI startup --version", number("upstream_startup_median_ms"),
-       f"{number('upstream_startup_median_ms'):.2f} ms", number("rust_startup_median_ms"),
-       f"{number('rust_startup_median_ms'):.2f} ms", f"{number('startup_speedup_x'):.1f}× faster")
-metric(x, 252, "Secret redaction (100 strings)", number("upstream_redact_100_median_ms"),
-       f"{number('upstream_redact_100_median_ms'):.2f} ms", number("rust_redact_100_median_ms"),
-       f"{number('rust_redact_100_median_ms'):.2f} ms", f"{number('redact_speedup_x'):.1f}× faster")
-metric(x, 339, "Peak process RSS", number("upstream_peak_rss_kib"),
-       mib_from_kib(number("upstream_peak_rss_kib")), number("rust_peak_rss_kib"),
-       mib_from_kib(number("rust_peak_rss_kib")), f"{signed_pct('rss_reduction_pct')} RAM")
-metric(x, 426, "Tracked source size", integer("upstream_tracked_bytes"),
-       mib_from_bytes(integer("upstream_tracked_bytes")), integer("rust_tracked_bytes"),
-       mib_from_bytes(integer("rust_tracked_bytes")), signed_pct("repo_size_reduction_pct"))
-
-x = 756
 safe_pct = 100 * integer("forbid_unsafe_crates") / integer("crate_count")
 upstream_forbid = integer("upstream_forbid_unsafe_crates")
-metric(x, 165, "#![forbid(unsafe_code)] crates", upstream_forbid,
-       commas(upstream_forbid), integer("forbid_unsafe_crates"),
-       f"{integer('forbid_unsafe_crates')} / {integer('crate_count')}", f"{safe_pct:.0f}% safe Rust")
-metric(x, 252, "Security-hardening commits added", 0, "0 baseline",
-       integer("security_hardening_commits"), commas(integer("security_hardening_commits")),
-       f"+{integer('security_hardening_commits')} fixes")
-metric(x, 339, "Security-focused automated tests", None, "n/m",
-       integer("security_tests_count"),
-       f"{commas(integer('security_tests_count'))} / {commas(integer('tests_listed'))}",
-       f"{commas(integer('golden_cases'))} golden cases", rust_scale=integer("tests_listed"))
-metric(x, 426, "Fail-closed CI security gates", None, "n/m", integer("supply_chain_gates"),
-       str(integer("supply_chain_gates")), f"{integer('supply_chain_gates')} gates")
+rust_ms = number("rust_startup_median_ms")
+upstream_ms = number("upstream_startup_median_ms")
+rust_red = number("rust_redact_100_median_ms")
+upstream_red = number("upstream_redact_100_median_ms")
+rust_rss = integer("rust_peak_rss_kib")
+upstream_rss = integer("upstream_peak_rss_kib")
+rust_code = integer("rust_code_lines")
+upstream_code = integer("upstream_code_lines")
+forbid = integer("forbid_unsafe_crates")
+crates = integer("crate_count")
+sec_commits = integer("security_hardening_commits")
+gates = integer("supply_chain_gates")
 
-add(f"  <text class=\"footer\" x=\"24\" y=\"604\">n/m = not measured · CI: {esc(values['supply_chain_gate_names'])} · Per-row scales; raw inputs and methodology: docs/BENCHMARKS.md.</text>")
+startup_pill = f"{number('startup_speedup_x'):.1f}× faster"
+redact_pill = f"{number('redact_speedup_x'):.1f}× faster"
+rss_pill = f"{signed_pct('rss_reduction_pct')} RAM"
+code_pill = signed_pct("code_lines_reduction_pct")
+safe_pill = f"{safe_pct:.0f}% safe Rust"
+
+kpis = [
+    kpi_data("kpi-cold-cli-startup", "ms", "lower-better", rust_ms, upstream_ms,
+             startup_pill, "Cold CLI startup", f"{rust_ms:.2f} ms vs {upstream_ms:.2f} ms"),
+    kpi_data("kpi-secret-redaction-100", "ms", "lower-better", rust_red, upstream_red,
+             redact_pill, "Secret redaction (100)", f"{rust_red:.2f} ms vs {upstream_red:.2f} ms"),
+    kpi_data("kpi-peak-process-rss", "kib", "lower-better", rust_rss, upstream_rss,
+             rss_pill, "Peak process RSS",
+             f"{mib_from_kib(rust_rss)} vs {mib_from_kib(upstream_rss)}"),
+    kpi_data("kpi-source-code-lines", "lines", "lower-better", rust_code, upstream_code,
+             code_pill + " LOC", f"Source code · {commas(rust_py)} .py",
+             f"{compact(rust_code)} vs {compact(upstream_code)} lines"),
+    kpi_data("kpi-forbid-unsafe-code", "crates", "higher-better", forbid, upstream_forbid,
+             f"{forbid}/{crates} safe", "Zero unsafe Rust",
+             f"+{sec_commits} fixes · {gates} CI gates", rust_scale=forbid),
+]
+
+codebase = [
+    metric_data("tracked-text-lines", "lines", "lower-better", "Tracked text lines",
+                integer("upstream_tracked_lines"), compact(integer("upstream_tracked_lines")),
+                integer("rust_tracked_lines"), compact(integer("rust_tracked_lines")),
+                signed_pct("lines_reduction_pct"),
+                f"{compact(-integer('net_lines_removed'))} lines removed"),
+    metric_data("source-code-lines", "lines", "lower-better", "Source code lines",
+                upstream_code, compact(upstream_code), rust_code, compact(rust_code), code_pill,
+                f"{compact(-integer('net_code_lines_removed'))} lines removed"),
+    metric_data("tracked-files", "files", "lower-better", "Tracked files",
+                integer("upstream_tracked_files"), commas(integer("upstream_tracked_files")),
+                integer("rust_tracked_files"), commas(integer("rust_tracked_files")),
+                signed_pct("files_reduction_pct"),
+                f"-{commas(integer('files_removed'))} files removed"),
+    metric_data("runtime-py-files", "files", "lower-better", "Runtime .py files",
+                upstream_py, commas(upstream_py), rust_py, commas(rust_py), f"{-py_reduction:.0f}%",
+                f"{commas(integer('runtime_py_files_removed'))} runtime Python files eliminated"),
+]
+execution = [
+    metric_data("cold-cli-startup", "ms", "lower-better", "Cold CLI startup (--version)",
+                upstream_ms, f"{upstream_ms:.2f} ms", rust_ms, f"{rust_ms:.2f} ms", startup_pill,
+                f"Same-host median, {values['runs']} runs"),
+    metric_data("secret-redaction-100", "ms", "lower-better", "Secret redaction (100)",
+                upstream_red, f"{upstream_red:.2f} ms", rust_red, f"{rust_red:.2f} ms", redact_pill,
+                "Direct function latency median"),
+    metric_data("peak-process-rss", "kib", "lower-better", "Peak process RSS",
+                upstream_rss, mib_from_kib(upstream_rss), rust_rss, mib_from_kib(rust_rss), rss_pill,
+                "Per-child isolated wait4 max RSS"),
+    metric_data("tracked-source-size", "bytes", "lower-better", "Tracked source size",
+                integer("upstream_tracked_bytes"), mib_from_bytes(integer("upstream_tracked_bytes")),
+                integer("rust_tracked_bytes"), mib_from_bytes(integer("rust_tracked_bytes")),
+                signed_pct("repo_size_reduction_pct"),
+                f"-{mib_from_bytes(integer('upstream_tracked_bytes') - integer('rust_tracked_bytes'))} repository footprint"),
+]
+security = [
+    metric_data("forbid-unsafe-code", "crates", "higher-better", "#![forbid(unsafe_code)]",
+                upstream_forbid, commas(upstream_forbid), forbid, f"{forbid} / {crates}", safe_pill,
+                f"All {commas(crates)} workspace crates"),
+    metric_data("hardening-commits-added", "commits", "higher-better", "Hardening commits added",
+                0, "0 baseline", sec_commits, commas(sec_commits), f"+{sec_commits} fixes",
+                "Added on top of upstream baseline", upstream_data="baseline"),
+    metric_data("security-automated-tests", "tests", "higher-better", "Security automated tests",
+                None, "n/m", integer("security_tests_count"),
+                f"{commas(integer('security_tests_count'))} / {commas(integer('tests_listed'))}",
+                f"{commas(integer('golden_cases'))} golden",
+                f"{commas(integer('security_tests_count'))} security / {commas(integer('tests_listed'))} total Rust tests",
+                rust_scale=integer("tests_listed")),
+    metric_data("ci-security-gates", "gates", "higher-better", "CI security gates",
+                None, "n/m", gates, str(gates), f"{gates} gates",
+                "Fail-closed supply-chain & static checks"),
+]
+
+out = []
+add = out.append
+add('<?xml version="1.0" encoding="UTF-8"?>')
+add('<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">')
+add('  <title id="title">Mad Hermes (Rust) vs. Upstream Hermes Agent - Verified Comparison</title>')
+description = (
+    f"Verified comparison of Mad Hermes (Madronis Rust) against {esc(values['upstream_repo'])}. "
+    f"Tree metrics compare HEAD against pinned upstream {esc(values['upstream_repo'])}@{esc(values['upstream_sha_short'])}. "
+    f"Same-host execution measurements compare release binary {esc(values['benchmark_measured_commit_short'])} "
+    f"against upstream {esc(values['benchmark_upstream_sha_short'])} "
+    f"({esc(values['os'])} {esc(values['arch'])}, {values['runs']} runs / {values['warmup']} warmups). "
+    f"Codebase lightening (lower is better): tracked text lines {compact(integer('rust_tracked_lines'))} vs {compact(integer('upstream_tracked_lines'))} "
+    f"({signed_pct('lines_reduction_pct')}); source code lines {compact(rust_code)} vs {compact(upstream_code)} ({code_pill}); "
+    f"tracked files {commas(integer('rust_tracked_files'))} vs {commas(integer('upstream_tracked_files'))} ({signed_pct('files_reduction_pct')}); "
+    f"runtime .py files {commas(rust_py)} vs {commas(upstream_py)} ({-py_reduction:.0f}%). "
+    f"Execution speed and footprint (lower is better): cold CLI startup {rust_ms:.2f} ms vs {upstream_ms:.2f} ms "
+    f"({number('startup_speedup_x'):.1f}x faster); 100-string secret redaction {rust_red:.2f} ms vs {upstream_red:.2f} ms "
+    f"({number('redact_speedup_x'):.1f}x faster); peak process RSS {mib_from_kib(rust_rss)} vs {mib_from_kib(upstream_rss)} "
+    f"({signed_pct('rss_reduction_pct')}); tracked source size {mib_from_bytes(integer('rust_tracked_bytes'))} vs "
+    f"{mib_from_bytes(integer('upstream_tracked_bytes'))} ({signed_pct('repo_size_reduction_pct')}). "
+    f"Security hardening and verification (higher is better): forbid(unsafe_code) crates {forbid}/{crates} vs {upstream_forbid} "
+    f"({safe_pct:.0f}% safe Rust); security-hardening commits +{sec_commits} vs 0 baseline; security-focused tests "
+    f"{commas(integer('security_tests_count'))}/{commas(integer('tests_listed'))} with {commas(integer('golden_cases'))} golden cases "
+    f"(upstream n/m); fail-closed CI security gates {gates} ({esc(values['supply_chain_gate_names'])}, upstream n/m). "
+    "n/m means not measured and is never inferred as zero."
+)
+add(f'  <desc id="desc">{description}</desc>')
+add('  <defs>')
+add('    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#090D1A"/><stop offset="52%" stop-color="#0F172A"/><stop offset="100%" stop-color="#13162D"/></linearGradient>')
+add('    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#7C3AED"/><stop offset="50%" stop-color="#A855F7"/><stop offset="100%" stop-color="#34D399"/></linearGradient>')
+add('    <linearGradient id="kpiGrad" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#161E38"/><stop offset="100%" stop-color="#10172C"/></linearGradient>')
+add('    <linearGradient id="panelGrad" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#121A30"/><stop offset="100%" stop-color="#0D1426"/></linearGradient>')
+add('    <linearGradient id="rustBar" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#7C3AED"/><stop offset="52%" stop-color="#A855F7"/><stop offset="100%" stop-color="#C084FC"/></linearGradient>')
+add('    <linearGradient id="upBar" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748B"/></linearGradient>')
+add('  </defs>')
+add('  <style>text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif} .title{fill:#F8FAFC;font-size:22px;font-weight:700} .subtitle{fill:#94A3B8;font-size:11.5px} .badge{fill:#6EE7B7;font-size:10.5px;font-weight:700} .legend-rust{fill:#E9D5FF;font-size:11.5px;font-weight:700} .legend{fill:#94A3B8;font-size:11.5px} .legend-win{fill:#6EE7B7;font-size:11.5px} .legend-note{fill:#94A3B8;font-size:10.5px} .kpi-headline{font-size:19px;font-weight:700} .kpi-label{fill:#F1F5F9;font-size:11px;font-weight:700} .kpi-evidence{fill:#94A3B8;font-size:10px} .panel-title{fill:#F8FAFC;font-size:14px;font-weight:700} .direction{fill:#CBD5E1;font-size:9.5px;font-weight:700} .metric-label{fill:#F1F5F9;font-size:11.5px;font-weight:700} .pill{fill:#6EE7B7;font-size:10px;font-weight:700} .rust-label{fill:#C4B5FD;font-size:10px;font-weight:700} .upstream-label{fill:#94A3B8;font-size:10px} .rust-value{fill:#EDE9FE;font-size:11px;font-weight:700} .rust-zero{fill:#6EE7B7} .upstream-value{fill:#94A3B8;font-size:10.5px} .unknown-value{fill:#94A3B8;font-size:10.5px;font-style:italic} .caption{fill:#94A3B8;font-size:9.5px} .footer{fill:#94A3B8;font-size:10px}</style>')
+add('  <rect x="0.5" y="0.5" width="1199" height="759" rx="20" fill="url(#bgGrad)" stroke="#2A3654"/>')
+add('  <rect x="24" y="1" width="1152" height="3" rx="1.5" fill="url(#accentLine)" fill-opacity="0.9"/>')
+add('  <text class="title" x="28" y="42">Mad Hermes (Rust) vs. Upstream Hermes Agent</text>')
+subtitle = (
+    f"Tree metrics vs {esc(values['upstream_repo'])}@{esc(values['upstream_sha_short'])} · "
+    f"Execution capture {esc(values['benchmark_measured_commit_short'])} vs {esc(values['benchmark_upstream_sha_short'])} "
+    f"({esc(values['os'])} {esc(values['arch'])}, {values['runs']} runs)"
+)
+add(f'  <text class="subtitle" x="28" y="64">{subtitle}</text>')
+add('  <rect x="882" y="24" width="290" height="28" rx="14" fill="#064E3B" fill-opacity="0.55" stroke="#10B981" stroke-opacity="0.7"/>')
+add(f"  <text class=\"badge\" x=\"1027\" y=\"42\" text-anchor=\"middle\">Capture {esc(values['benchmark_measured_commit_short'])} vs {esc(values['benchmark_upstream_sha_short'])}</text>")
+add('  <rect x="28" y="80" width="18" height="8" rx="4" fill="url(#rustBar)"/>')
+add('  <text class="legend-rust" x="52" y="88">Mad Hermes (Madronis Rust)</text>')
+add('  <rect x="252" y="80" width="18" height="8" rx="4" fill="url(#upBar)"/>')
+add('  <text class="legend" x="276" y="88">Upstream (NousResearch Python)</text>')
+add('  <rect x="500" y="79" width="18" height="10" rx="5" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>')
+add('  <text class="legend-win" x="524" y="88">Verified Mad Hermes gain</text>')
+add('  <text class="legend-note" x="1172" y="88" text-anchor="end">Per-row linear scales · n/m = not measured</text>')
+
+
+def kpi_strip():
+    label = "Verified executive summary. " + " ".join(item["aria"] for item in kpis)
+    add(f'  <g id="kpi-strip" data-kind="kpi-strip" role="region" data-metric="executive-summary" data-direction="mixed" data-mad-hermes="{esc(";".join(raw(item["mad"]) for item in kpis))}" data-upstream="{esc(";".join(raw(item["upstream"]) for item in kpis))}" data-delta="{esc(";".join(item["headline"] for item in kpis))}" aria-label="{esc(label)}">')
+    for index, item in enumerate(kpis):
+        kx = 28 + index * 231
+        ky = 104
+        accent = "#34D399" if index < 4 else "#A855F7"
+        headline_color = "#6EE7B7" if index < 4 else "#DDD6FE"
+        scale_attribute = ""
+        if item["rust_scale"] is not None:
+            scale_attribute = f' data-rust-scale="{raw(item["rust_scale"])}"'
+        add(f'    <g id="{item["data_metric"]}" data-kind="kpi" role="group" data-metric="{item["data_metric"]}" data-unit="{item["unit"]}" data-direction="{item["direction"]}" data-mad-hermes="{esc(raw(item["mad"]))}" data-upstream="{esc(raw(item["upstream"]))}" data-delta="{esc(item["headline"])}"{scale_attribute} aria-label="{esc(item["aria"])}">')
+        add(f'      <rect x="{kx}" y="{ky}" width="220" height="76" rx="14" fill="url(#kpiGrad)" stroke="#263350"/>')
+        add(f'      <rect x="{kx + 12}" y="{ky + 14}" width="4" height="48" rx="2" fill="{accent}"/>')
+        add(f'      <text class="kpi-headline" x="{kx + 26}" y="{ky + 34}" fill="{headline_color}">{esc(item["headline"])}</text>')
+        add(f'      <text class="kpi-label" x="{kx + 26}" y="{ky + 52}">{esc(item["label"])}</text>')
+        add(f'      <text class="kpi-evidence" x="{kx + 26}" y="{ky + 67}">{esc(item["evidence"])}</text>')
+        add('    </g>')
+    add('  </g>')
+
+
+def track(track_x, y, unknown=False):
+    if unknown:
+        add(f'      <rect class="bar-track" x="{track_x}" y="{y}" width="212" height="14" rx="7" fill="#141C31" stroke="#334155" stroke-dasharray="4 3"/>')
+    else:
+        add(f'      <rect class="bar-track" x="{track_x}" y="{y}" width="212" height="14" rx="7" fill="#1A243D"/>')
+    for fraction in (0.25, 0.5, 0.75):
+        tick_x = track_x + 212 * fraction
+        add(f'      <line x1="{tick_x:g}" y1="{y + 1}" x2="{tick_x:g}" y2="{y + 13}" stroke="#253354" stroke-width="1"/>')
+
+
+def metric(x, base, item):
+    scale_attribute = ""
+    if item["rust_scale"] is not None:
+        scale_attribute = f' data-rust-scale="{raw(item["rust_scale"])}"'
+    upstream_data = item["upstream_data"]
+    if upstream_data is None:
+        upstream_data = raw(item["upstream_value"])
+    add(f'    <g id="metric-{item["data_metric"]}" data-kind="metric" role="group" data-metric="{item["data_metric"]}" data-unit="{item["unit"]}" data-direction="{item["direction"]}" data-mad-hermes="{esc(raw(item["rust_value"]))}" data-upstream="{esc(upstream_data)}" data-delta="{esc(item["pill"])}"{scale_attribute} aria-label="{esc(item["aria"])}">')
+    pill_width = max(66, int(len(item["pill"]) * 6.4) + 18)
+    pill_x = x + 356 - pill_width
+    add(f'      <text class="metric-label" x="{x + 16}" y="{base + 14}">{esc(item["label"])}</text>')
+    add(f'      <rect class="advantage-pill" x="{pill_x}" y="{base}" width="{pill_width}" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>')
+    add(f'      <text class="pill" x="{pill_x + pill_width / 2:g}" y="{base + 14}" text-anchor="middle">{esc(item["pill"])}</text>')
+    candidates = [value for value in (item["upstream_value"], item["rust_value"]) if value is not None]
+    maximum = max(candidates + [item["rust_scale"] or 0, 1])
+    track_x = x + 54
+    value_x = x + 356
+    rust_width = 212 * item["rust_value"] / maximum
+    add(f'      <text class="rust-label" x="{x + 16}" y="{base + 42}">Rust</text>')
+    track(track_x, base + 31)
+    if item["rust_value"] > 0:
+        add(f'      <rect class="rust-bar" data-value="{raw(item["rust_value"])}" x="{track_x}" y="{base + 31}" width="{rust_width:.3f}" height="14" rx="7" fill="url(#rustBar)"/>')
+    else:
+        add(f'      <circle cx="{track_x + 7}" cy="{base + 38}" r="4.5" fill="#34D399"/>')
+    zero_class = " rust-zero" if item["rust_value"] == 0 and item["direction"] == "lower-better" else ""
+    add(f'      <text class="rust-value{zero_class}" x="{value_x}" y="{base + 42}" text-anchor="end">{esc(item["rust_label"])}</text>')
+    add(f'      <text class="upstream-label" x="{x + 16}" y="{base + 64}">Upst</text>')
+    if item["upstream_value"] is not None:
+        upstream_width = 212 * item["upstream_value"] / maximum
+        track(track_x, base + 53)
+        add(f'      <rect class="upstream-bar" data-value="{raw(item["upstream_value"])}" x="{track_x}" y="{base + 53}" width="{upstream_width:.3f}" height="14" rx="7" fill="url(#upBar)"/>')
+        add(f'      <text class="upstream-value" x="{value_x}" y="{base + 64}" text-anchor="end">{esc(item["upstream_label"])}</text>')
+    else:
+        track(track_x, base + 53, unknown=True)
+        add(f'      <text class="unknown-value" x="{value_x}" y="{base + 64}" text-anchor="end">n/m</text>')
+    add(f'      <text class="caption" x="{x + 16}" y="{base + 84}">{esc(item["caption"])}</text>')
+    add('    </g>')
+
+
+def panel(x, title, rule, data_metric, direction, rows):
+    label = f"{title}. {rule}. " + " ".join(item["aria"] for item in rows)
+    upstream_values = ";".join(
+        item["upstream_data"] if item["upstream_data"] is not None else raw(item["upstream_value"])
+        for item in rows
+    )
+    add(f'  <g id="panel-{data_metric}" data-kind="panel" role="region" data-metric="{data_metric}" data-direction="{direction}" data-mad-hermes="{esc(";".join(raw(item["rust_value"]) for item in rows))}" data-upstream="{esc(upstream_values)}" data-delta="{esc(";".join(item["pill"] for item in rows))}" aria-label="{esc(label)}">')
+    add(f'    <rect x="{x}" y="198" width="372" height="520" rx="16" fill="url(#panelGrad)" stroke="#263350"/>')
+    add(f'    <text class="panel-title" x="{x + 16}" y="226">{esc(title)}</text>')
+    direction_width = max(96, int(len(rule) * 5.5) + 20)
+    add(f'    <rect x="{x + 356 - direction_width}" y="211" width="{direction_width}" height="20" rx="10" fill="#1E293B" stroke="#3B4D70"/>')
+    add(f'    <text class="direction" x="{x + 356 - direction_width / 2:g}" y="225" text-anchor="middle">{esc(rule)}</text>')
+    add(f'    <line x1="{x + 16}" y1="244" x2="{x + 356}" y2="244" stroke="#1E293B"/>')
+    for index, (base, item) in enumerate(zip((256, 370, 484, 598), rows)):
+        if index:
+            add(f'    <line x1="{x + 16}" y1="{base - 6}" x2="{x + 356}" y2="{base - 6}" stroke="#1E293B" stroke-opacity="0.7"/>')
+        metric(x, base, item)
+    add('  </g>')
+
+
+kpi_strip()
+panel(28, "Codebase Lightening", "Lower is leaner", "codebase-lightening", "lower-better", codebase)
+panel(414, "Execution Speed & Footprint", "Lower is faster", "execution-speed-footprint", "lower-better", execution)
+panel(800, "Security & Verification", "Higher is stronger", "security-verification", "higher-better", security)
+add(f"  <text class=\"footer\" x=\"28\" y=\"744\">n/m = not measured · CI: {esc(values['supply_chain_gate_names'])}</text>")
+add('  <text class="footer" x="1172" y="744" text-anchor="end">Per-row linear scales · Methodology &amp; raw data: docs/BENCHMARKS.md</text>')
 add('</svg>')
 with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as handle:
     handle.write("\n".join(out) + "\n")
