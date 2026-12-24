@@ -911,6 +911,13 @@ pub(crate) enum PluginsCommand {
         /// Source plugin directory containing `plugin.json` or `plugin.yaml`.
         path: PathBuf,
     },
+    /// Update an already-installed plugin from a local directory after manifest, name, and SHA-256 verification.
+    Update {
+        /// Installed plugin slug.
+        name: String,
+        /// Source plugin directory containing `plugin.json` or `plugin.yaml`.
+        path: PathBuf,
+    },
     /// Re-verify an installed plugin against its manifest and lockfile digest.
     Verify {
         /// Installed plugin slug.

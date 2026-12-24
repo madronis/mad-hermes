@@ -120,6 +120,7 @@
       "install",
       "list",
       "uninstall",
+      "update",
       "verify"
     ],
     "hermes profile": [
@@ -442,6 +443,10 @@
     [
       "plugins",
       "uninstall"
+    ],
+    [
+      "plugins",
+      "update"
     ],
     [
       "plugins",
@@ -5826,7 +5831,7 @@
         "plugins",
         "update"
       ],
-      "classification": "omitted"
+      "classification": "present"
     },
     {
       "name": "upstream_plugins_validate",

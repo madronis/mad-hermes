@@ -905,12 +905,13 @@
         "hermes_cli/plugins_updates.py"
       ],
       "rust_crate": "hermes-ecosystem",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Plugin install_update consent, disabled-state preservation, and renamed-manifest refusal are implemented and tested in hermes-ecosystem; the CLI exposes no update subcommand yet.",
+      "entrypoint": "hermes plugins update <name> <path>",
+      "disposition": "verified_binary",
+      "reason": "hermes plugins update <name> <path> is wired to PluginManager::install_update in the live CLI with manifest, name, and SHA-256 verification; same-capability updates preserve the enabled state and installation timestamp, escalated capabilities leave the plugin disabled until explicit re-consent, and uninstalled or renamed-plugin updates fail closed without mutating state, with live CLI E2E coverage in hermes::tests::cli_tests alongside unit tests in hermes-ecosystem::plugins.",
       "golden_fixtures": [],
       "test_targets": [
-        "hermes-ecosystem::plugins::tests"
+        "hermes-ecosystem::plugins::tests",
+        "hermes::tests::cli_tests"
       ]
     },
     {

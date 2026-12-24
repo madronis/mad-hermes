@@ -44,6 +44,23 @@ mod cli_tests {
         serde_json::from_str(output).unwrap()
     }
 
+    fn write_plugin_dir(dir: &Path, name: &str, version: &str, body: &[u8], capabilities: &[&str]) {
+        std::fs::write(dir.join("index.js"), body).unwrap();
+        let manifest = serde_json::json!({
+            "name": name,
+            "version": version,
+            "description": "Demo capability-guarded plugin",
+            "entry": "index.js",
+            "sha256": hermes_security::Redactor::sha256_hex(body),
+            "capabilities": capabilities
+        });
+        std::fs::write(
+            dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
     fn seed_session(home: &Path, id: &str, title: &str, body: &str) {
         let store = StateStore::open(&home.join("state.db")).unwrap();
         let now = OffsetDateTime::now_utc();
@@ -554,6 +571,7 @@ mod cli_tests {
             vec!["hermes", "auth", "status"],
             vec!["hermes", "auth", "logout", "github"],
             vec!["hermes", "plugins", "list"],
+            vec!["hermes", "plugins", "update", "demo", "/host/demo"],
             vec!["hermes", "plugins", "verify", "demo"],
             vec!["hermes", "plugins", "enable", "demo"],
             vec!["hermes", "plugins", "disable", "demo"],
@@ -1283,6 +1301,246 @@ mod cli_tests {
         assert_eq!(uninstalled["result"], "uninstalled");
         let empty = decoded(&invoke(&home, &["plugins", "list"]).await);
         assert_eq!(empty["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn plugins_update_preserves_consent_state_and_reports_both_formats() {
+        let home = tempdir().unwrap();
+        let v1_dir = tempdir().unwrap();
+        write_plugin_dir(
+            v1_dir.path(),
+            "demo-plugin",
+            "1.0.0",
+            b"console.log('v1');\n",
+            &["tools"],
+        );
+        let installed = decoded(
+            &invoke(
+                &home,
+                &["plugins", "install", v1_dir.path().to_str().unwrap()],
+            )
+            .await,
+        );
+        assert_eq!(installed["plugin"]["enabled"], true);
+        let installed_at = installed["plugin"]["installed_at"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // A same-capability update of an enabled plugin keeps it enabled and
+        // preserves the original installation timestamp.
+        let v2_dir = tempdir().unwrap();
+        write_plugin_dir(
+            v2_dir.path(),
+            "demo-plugin",
+            "2.0.0",
+            b"console.log('v2');\n",
+            &["tools"],
+        );
+        let updated = decoded(
+            &invoke(
+                &home,
+                &[
+                    "plugins",
+                    "update",
+                    "demo-plugin",
+                    v2_dir.path().to_str().unwrap(),
+                ],
+            )
+            .await,
+        );
+        assert_eq!(updated["updated"], true);
+        assert_eq!(updated["plugin"]["name"], "demo-plugin");
+        assert_eq!(updated["plugin"]["version"], "2.0.0");
+        assert_eq!(updated["plugin"]["enabled"], true);
+        assert_eq!(
+            updated["plugin"]["installed_at"].as_str(),
+            Some(installed_at.as_str())
+        );
+
+        let human = invoke_human(
+            &home,
+            &[
+                "plugins",
+                "update",
+                "demo-plugin",
+                v2_dir.path().to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert!(
+            human.contains("Updated plugin demo-plugin v2.0.0."),
+            "{human}"
+        );
+
+        // An update that adds capabilities leaves the plugin disabled until the
+        // user re-consents through the explicit enable path.
+        let v3_dir = tempdir().unwrap();
+        write_plugin_dir(
+            v3_dir.path(),
+            "demo-plugin",
+            "3.0.0",
+            b"console.log('v3');\n",
+            &["tools", "hooks"],
+        );
+        let escalated = decoded(
+            &invoke(
+                &home,
+                &[
+                    "plugins",
+                    "update",
+                    "demo-plugin",
+                    v3_dir.path().to_str().unwrap(),
+                ],
+            )
+            .await,
+        );
+        assert_eq!(escalated["updated"], true);
+        assert_eq!(escalated["plugin"]["version"], "3.0.0");
+        assert_eq!(escalated["plugin"]["enabled"], false);
+
+        let escalated_human = invoke_human(
+            &home,
+            &[
+                "plugins",
+                "update",
+                "demo-plugin",
+                v3_dir.path().to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert!(
+            escalated_human.contains(
+                "Updated plugin demo-plugin v3.0.0 (left disabled; run `hermes plugins enable demo-plugin` to turn it on)."
+            ),
+            "{escalated_human}"
+        );
+
+        // A plugin the user explicitly disabled stays disabled across an update
+        // with unchanged capabilities.
+        let enabled = decoded(&invoke(&home, &["plugins", "enable", "demo-plugin"]).await);
+        assert_eq!(enabled["plugin"]["enabled"], true);
+        let disabled = decoded(&invoke(&home, &["plugins", "disable", "demo-plugin"]).await);
+        assert_eq!(disabled["plugin"]["enabled"], false);
+
+        let v4_dir = tempdir().unwrap();
+        write_plugin_dir(
+            v4_dir.path(),
+            "demo-plugin",
+            "4.0.0",
+            b"console.log('v4');\n",
+            &["tools", "hooks"],
+        );
+        let still_disabled = decoded(
+            &invoke(
+                &home,
+                &[
+                    "plugins",
+                    "update",
+                    "demo-plugin",
+                    v4_dir.path().to_str().unwrap(),
+                ],
+            )
+            .await,
+        );
+        assert_eq!(still_disabled["updated"], true);
+        assert_eq!(still_disabled["plugin"]["version"], "4.0.0");
+        assert_eq!(still_disabled["plugin"]["enabled"], false);
+
+        let verified = decoded(&invoke(&home, &["plugins", "verify", "demo-plugin"]).await);
+        assert_eq!(verified["verified"], true);
+        assert_eq!(verified["plugin"]["version"], "4.0.0");
+    }
+
+    #[tokio::test]
+    async fn plugins_update_fails_closed_without_mutating_installed_state() {
+        let home = tempdir().unwrap();
+        let v1_dir = tempdir().unwrap();
+        write_plugin_dir(
+            v1_dir.path(),
+            "demo-plugin",
+            "1.0.0",
+            b"console.log('v1');\n",
+            &["tools"],
+        );
+        let installed = decoded(
+            &invoke(
+                &home,
+                &["plugins", "install", v1_dir.path().to_str().unwrap()],
+            )
+            .await,
+        );
+        assert_eq!(installed["plugin"]["version"], "1.0.0");
+
+        let missing_dir = tempdir().unwrap();
+        write_plugin_dir(
+            missing_dir.path(),
+            "missing-plugin",
+            "2.0.0",
+            b"console.log('v2');\n",
+            &["tools"],
+        );
+
+        // Updating a slug that is not installed fails closed.
+        let missing = invoke_result(
+            &home,
+            &[
+                "plugins",
+                "update",
+                "missing-plugin",
+                missing_dir.path().to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &missing,
+                hermes_core::HermesError::NotFound(message)
+                    if message.contains("plugin 'missing-plugin' is not installed")
+            ),
+            "unexpected error: {missing}"
+        );
+
+        // A staged manifest that renames the plugin fails closed before any
+        // live plugin directory is touched.
+        let renamed_dir = tempdir().unwrap();
+        write_plugin_dir(
+            renamed_dir.path(),
+            "other-plugin",
+            "2.0.0",
+            b"console.log('v2');\n",
+            &["tools"],
+        );
+        let renamed = invoke_result(
+            &home,
+            &[
+                "plugins",
+                "update",
+                "demo-plugin",
+                renamed_dir.path().to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &renamed,
+                hermes_core::HermesError::Validation(message)
+                    if message.contains("plugin update expected manifest name 'demo-plugin', found 'other-plugin'")
+            ),
+            "unexpected error: {renamed}"
+        );
+
+        // Neither refusal mutated the installed plugin.
+        let listed = decoded(&invoke(&home, &["plugins", "list"]).await);
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["plugins"][0]["name"], "demo-plugin");
+        assert_eq!(listed["plugins"][0]["version"], "1.0.0");
+        assert_eq!(listed["plugins"][0]["enabled"], true);
+        let verified = decoded(&invoke(&home, &["plugins", "verify", "demo-plugin"]).await);
+        assert_eq!(verified["verified"], true);
+        assert_eq!(verified["plugin"]["version"], "1.0.0");
     }
 
     #[cfg(unix)]

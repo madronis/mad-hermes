@@ -535,6 +535,28 @@ pub(crate) fn run_plugins(
                 ))
             }
         }
+        PluginsCommand::Update { name, path } => {
+            let updated = manager.install_update(name, path)?;
+            if printer.json {
+                printer.value(&json!({
+                    "updated": true,
+                    "plugin": updated,
+                }))
+            } else if updated.enabled {
+                printer.line(&format!(
+                    "Updated plugin {} v{}.",
+                    audit_one_line(&updated.name),
+                    audit_one_line(&updated.version)
+                ))
+            } else {
+                printer.line(&format!(
+                    "Updated plugin {} v{} (left disabled; run `hermes plugins enable {}` to turn it on).",
+                    audit_one_line(&updated.name),
+                    audit_one_line(&updated.version),
+                    audit_one_line(&updated.name)
+                ))
+            }
+        }
         PluginsCommand::Verify { name } => {
             let manifest = manager.verify(name)?;
             if printer.json {
