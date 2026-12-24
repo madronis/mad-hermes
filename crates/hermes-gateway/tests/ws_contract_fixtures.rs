@@ -16,7 +16,7 @@ use hermes_core::{GatewayConfig, HermesConfig, HermesHome, Message as ChatMessag
 use hermes_cron::{CronScheduler, MissedRunPolicy};
 use hermes_gateway::{
     GatewayState, PROTOCOL_VERSION, SessionTurnCoordinator, TurnControls,
-    build_router_strict_session_create,
+    build_router_strict_session_create, build_router_with_home,
 };
 use hermes_security::PairingGate;
 use hermes_storage::StateStore;
@@ -44,6 +44,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::new_with_strict_session_create(true).await
+    }
+
+    async fn new_lenient() -> Self {
+        Self::new_with_strict_session_create(false).await
+    }
+
+    async fn new_with_strict_session_create(strict_session_create: bool) -> Self {
         let directory = tempdir().unwrap();
         let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
         home.ensure_layout().unwrap();
@@ -119,7 +127,11 @@ impl Fixture {
                 ..GatewayConfig::default()
             },
         });
-        let router = build_router_strict_session_create(state, Some(home.root().to_path_buf()));
+        let router = if strict_session_create {
+            build_router_strict_session_create(state, Some(home.root().to_path_buf()))
+        } else {
+            build_router_with_home(state, Some(home.root().to_path_buf()))
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -183,7 +195,7 @@ impl WsClient {
         client
     }
 
-    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+    async fn rpc_response(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({
@@ -213,11 +225,23 @@ impl WsClient {
                     response.get("protocol").and_then(Value::as_str),
                     Some(PROTOCOL_VERSION)
                 );
-                assert!(response.get("result").is_some(), "{response}");
-                assert!(response.get("error").is_none(), "{response}");
                 return response;
             }
         }
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let response = self.rpc_response(method, params).await;
+        assert!(response.get("result").is_some(), "{response}");
+        assert!(response.get("error").is_none(), "{response}");
+        response
+    }
+
+    async fn rpc_error(&mut self, method: &str, params: Value) -> Value {
+        let response = self.rpc_response(method, params).await;
+        assert!(response.get("result").is_none(), "{response}");
+        assert!(response.get("error").is_some(), "{response}");
+        response
     }
 
     /// Read event frames until one of `event_type` arrives.
@@ -240,6 +264,37 @@ impl WsClient {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_and_lenient_session_create_router_contract() {
+    let strict = Fixture::new().await;
+    let mut strict_client = WsClient::connect(strict.address).await;
+    for params in [
+        json!({"unexpected_param": true}),
+        json!({"session_id": "bad id!"}),
+    ] {
+        let response = strict_client.rpc_error("session.create", params).await;
+        assert_eq!(response["error"]["code"], json!(-32602));
+    }
+    let created = strict_client
+        .rpc(
+            "session.create",
+            json!({"session_id": "strict-contract-session"}),
+        )
+        .await;
+    assert_eq!(created["result"]["id"], json!("strict-contract-session"));
+
+    let lenient = Fixture::new_lenient().await;
+    let mut lenient_client = WsClient::connect(lenient.address).await;
+    let created = lenient_client
+        .rpc(
+            "session.create",
+            json!({"unexpected_param": true, "session_id": "bad id!"}),
+        )
+        .await;
+    assert!(created["result"]["id"].is_string(), "{created}");
+    assert_ne!(created["result"]["id"], json!("bad id!"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

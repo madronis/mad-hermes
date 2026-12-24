@@ -25,8 +25,8 @@ use hermes_ecosystem::import_python_sessions;
 use hermes_gateway::telegram_media::DEFAULT_TELEGRAM_MEDIA_CACHE_BYTES;
 use hermes_gateway::{
     A2ARuntimeConfig, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GatewayApprovalBroker,
-    GatewayNativeTurnHandler, GatewayState, HermesMediaVoiceTranscriber, NativeLoopConfig,
-    NativeLoopSupervisor, NativeSenderPolicy, OutboundMediaGuard, PlatformOutbox,
+    GatewayNativeTurnHandler, GatewayServeOptions, GatewayState, HermesMediaVoiceTranscriber,
+    NativeLoopConfig, NativeLoopSupervisor, NativeSenderPolicy, OutboundMediaGuard, PlatformOutbox,
     PlatformOutboxCronSink, SessionTurnCoordinator, SlackActionHandler, SlackApprovalActionHandler,
     SlackClickerAllowlist, SlackSocketDispatcher, SlackSocketRunner, TelegramAdapter,
     TelegramMediaCache, TelegramPoller, TelegramPollerConfig, TurnControls,
@@ -3634,6 +3634,7 @@ async fn run_gateway(
             bind,
             port,
             web_dist_dir,
+            strict_session_create,
         } => {
             let explicit = web_dist_dir
                 .as_deref()
@@ -3644,7 +3645,15 @@ async fn run_gateway(
                 let candidate = resolve_web_dist_dir(None);
                 candidate.join("index.html").is_file().then_some(candidate)
             };
-            serve_gateway(cli, bind.as_deref(), *port, resolved, printer).await
+            serve_gateway(
+                cli,
+                bind.as_deref(),
+                *port,
+                resolved,
+                *strict_session_create,
+                printer,
+            )
+            .await
         }
     }
 }
@@ -4163,6 +4172,7 @@ pub(crate) async fn serve_gateway(
     bind: Option<&str>,
     port: Option<u16>,
     web_dist_dir: Option<PathBuf>,
+    strict_session_create: bool,
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
     // A gateway or dashboard server started from inside a marked worker
@@ -4171,9 +4181,17 @@ pub(crate) async fn serve_gateway(
     // start here, before cron workers and platform pollers exist).
     hermes_terminal::worker_limits::worker_oom_score_policy().reset_service_score();
     let environment = Environment::load(cli)?;
-    serve_gateway_loaded(cli, bind, port, web_dist_dir, &environment, printer)
-        .await
-        .map_err(|err| redact_cli_error(err, &environment.secrets))
+    serve_gateway_loaded(
+        cli,
+        bind,
+        port,
+        web_dist_dir,
+        strict_session_create,
+        &environment,
+        printer,
+    )
+    .await
+    .map_err(|err| redact_cli_error(err, &environment.secrets))
 }
 
 fn resolve_gateway_listen_config(
@@ -4210,6 +4228,7 @@ async fn serve_gateway_loaded(
     bind: Option<&str>,
     port: Option<u16>,
     web_dist_dir: Option<PathBuf>,
+    strict_session_create: bool,
     environment: &Environment,
     printer: &mut Printer<'_>,
 ) -> HermesResult<()> {
@@ -4333,7 +4352,9 @@ async fn serve_gateway_loaded(
         &effective_config.mcp_servers,
     )?;
     let hermes_home = Some(environment.home.root().to_path_buf());
-    let server_task = spawn_gateway_server(state, hermes_home, shutdown_rx, a2a, native_loops);
+    let serve_options = gateway_serve_options(strict_session_create, a2a);
+    let server_task =
+        spawn_gateway_server(state, hermes_home, shutdown_rx, serve_options, native_loops);
     run_gateway_supervised(
         server_task,
         cron_task,
@@ -4368,37 +4389,41 @@ fn build_gateway_native_loops(
     Ok(Some(NativeLoopSupervisor::new(config, handler, senders)))
 }
 
+/// Build the production gateway serve options from CLI and profile settings.
+pub(crate) fn gateway_serve_options(
+    strict_session_create: bool,
+    a2a: Option<A2ARuntimeConfig>,
+) -> GatewayServeOptions {
+    GatewayServeOptions {
+        strict_session_create,
+        a2a,
+    }
+}
+
 /// Spawn the shared HTTP/WebSocket/Webhook server, attaching the optional A2A
 /// runtime and supervised native platform loops.
 fn spawn_gateway_server(
     state: Arc<GatewayState>,
     hermes_home: Option<PathBuf>,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    a2a: Option<A2ARuntimeConfig>,
+    options: GatewayServeOptions,
     native_loops: Option<NativeLoopSupervisor>,
 ) -> GatewayTaskHandle {
     if let Some(native_loops) = native_loops {
-        return tokio::spawn(hermes_gateway::serve_with_native_loops(
+        return tokio::spawn(hermes_gateway::serve_with_native_loops_and_options(
             state,
             hermes_home,
             shutdown,
-            a2a,
+            options,
             native_loops,
         ));
     }
-    match a2a {
-        Some(a2a) => tokio::spawn(hermes_gateway::serve_with_home_and_a2a(
-            state,
-            hermes_home,
-            shutdown,
-            a2a,
-        )),
-        None => tokio::spawn(hermes_gateway::serve_with_home(
-            state,
-            hermes_home,
-            shutdown,
-        )),
-    }
+    tokio::spawn(hermes_gateway::serve_with_options(
+        state,
+        hermes_home,
+        shutdown,
+        options,
+    ))
 }
 
 /// Platform labels the cron pump may route through the live outbox, including

@@ -1157,12 +1157,14 @@
         "tui_gateway/contracts/sessions.py"
       ],
       "rust_crate": "hermes-gateway",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Opt-in strict session.create constructors and cols/gui alias validation are implemented and tested in hermes-gateway, but the production serve path keeps the lenient default.",
+      "entrypoint": "hermes gateway serve --strict-session-create",
+      "disposition": "verified_binary",
+      "reason": "The production gateway serve path accepts --strict-session-create and passes the selection into the live router, where invalid session.create params return JSON-RPC -32602 while the default remains lenient.",
       "golden_fixtures": [],
       "test_targets": [
-        "hermes-gateway::server::tests"
+        "crates/hermes-gateway/tests/ws_contract_fixtures.rs",
+        "hermes-gateway::server::hs16_35_tests",
+        "hermes::tests::cli_tests"
       ]
     },
     {

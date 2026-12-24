@@ -747,6 +747,9 @@ pub(crate) enum GatewayCommand {
         /// Optional built React 19 dashboard directory to serve as SPA fallback.
         #[arg(long, env = "HERMES_WEB_DIST_DIR", value_name = "DIR")]
         web_dist_dir: Option<PathBuf>,
+        /// Reject unknown or invalid `session.create` params with JSON-RPC `-32602`.
+        #[arg(long, action = ArgAction::SetTrue)]
+        strict_session_create: bool,
     },
     /// Query the configured gateway's `/healthz` endpoint.
     Health,

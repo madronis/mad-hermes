@@ -12,8 +12,8 @@ mod cli_tests {
     use time::OffsetDateTime;
 
     use crate::{
-        Cli, Command, CronCommand, ImportSourceArg, McpCommand, SkillsCommand, SkillsHubCommand,
-        UpdateCommand, app, commands,
+        Cli, Command, CronCommand, GatewayCommand, ImportSourceArg, McpCommand, SkillsCommand,
+        SkillsHubCommand, UpdateCommand, app, commands,
     };
 
     async fn invoke_result(home: &TempDir, args: &[&str]) -> hermes_core::HermesResult<String> {
@@ -618,6 +618,34 @@ mod cli_tests {
         }
         let cli = Cli::try_parse_from(["hermes", "-p", "hello"]).unwrap();
         assert_eq!(cli.prompt.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn gateway_strict_session_create_flag_threads_into_serve_options() {
+        let default_cli = Cli::try_parse_from(["hermes", "gateway", "serve"]).unwrap();
+        let Some(Command::Gateway(GatewayCommand::Serve {
+            strict_session_create,
+            ..
+        })) = default_cli.command
+        else {
+            panic!("expected gateway serve command");
+        };
+        assert!(!strict_session_create);
+        let default_options = commands::gateway_serve_options(strict_session_create, None);
+        assert!(!default_options.strict_session_create);
+
+        let strict_cli =
+            Cli::try_parse_from(["hermes", "gateway", "serve", "--strict-session-create"]).unwrap();
+        let Some(Command::Gateway(GatewayCommand::Serve {
+            strict_session_create,
+            ..
+        })) = strict_cli.command
+        else {
+            panic!("expected gateway serve command");
+        };
+        assert!(strict_session_create);
+        let strict_options = commands::gateway_serve_options(strict_session_create, None);
+        assert!(strict_options.strict_session_create);
     }
 
     #[test]

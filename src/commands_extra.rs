@@ -2235,7 +2235,7 @@ pub(crate) async fn run_web(
                     resolved.join("index.html").display()
                 )));
             }
-            serve_gateway(cli, bind.as_deref(), *port, Some(resolved), printer).await
+            serve_gateway(cli, bind.as_deref(), *port, Some(resolved), false, printer).await
         }
     }
 }

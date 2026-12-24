@@ -14611,6 +14611,24 @@ pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> 
     error_response_with_secrets(status, message, None)
 }
 
+/// Options shared by production gateway serve entrypoints.
+#[derive(Clone, Debug, Default)]
+pub struct GatewayServeOptions {
+    /// Reject invalid `session.create` parameters with JSON-RPC `-32602`.
+    pub strict_session_create: bool,
+    /// Optional Agent-to-Agent runtime mounted alongside the gateway routes.
+    pub a2a: Option<crate::a2a::A2ARuntimeConfig>,
+}
+
+impl GatewayServeOptions {
+    /// Return these options with `session.create` strictness selected.
+    #[must_use]
+    pub fn with_strict_session_create(mut self, strict_session_create: bool) -> Self {
+        self.strict_session_create = strict_session_create;
+        self
+    }
+}
+
 /// Listen on the configured gateway address until `shutdown` becomes true.
 ///
 /// Binding a non-loopback address without a bearer token fails closed unless
@@ -14635,7 +14653,33 @@ pub async fn serve_with_home(
     hermes_home: Option<PathBuf>,
     shutdown: watch::Receiver<bool>,
 ) -> HermesResult<()> {
-    serve_with_session_mode(state, hermes_home, shutdown, false, None, None).await
+    serve_with_options(state, hermes_home, shutdown, GatewayServeOptions::default()).await
+}
+
+/// Bind and serve the gateway with an explicit [`GatewayServeOptions`] set.
+///
+/// This is the production entrypoint for selecting strict `session.create`
+/// validation and an optional A2A runtime without changing the defaults of
+/// the older serve wrappers.
+pub async fn serve_with_options(
+    state: Arc<GatewayState>,
+    hermes_home: Option<PathBuf>,
+    shutdown: watch::Receiver<bool>,
+    options: GatewayServeOptions,
+) -> HermesResult<()> {
+    let GatewayServeOptions {
+        strict_session_create,
+        a2a,
+    } = options;
+    serve_with_session_mode(
+        state,
+        hermes_home,
+        shutdown,
+        strict_session_create,
+        a2a,
+        None,
+    )
+    .await
 }
 
 /// Bind and serve the gateway with the opt-in A2A adapter mounted alongside
@@ -14646,7 +14690,16 @@ pub async fn serve_with_home_and_a2a(
     shutdown: watch::Receiver<bool>,
     a2a: crate::a2a::A2ARuntimeConfig,
 ) -> HermesResult<()> {
-    serve_with_session_mode(state, hermes_home, shutdown, false, Some(a2a), None).await
+    serve_with_options(
+        state,
+        hermes_home,
+        shutdown,
+        GatewayServeOptions {
+            a2a: Some(a2a),
+            ..GatewayServeOptions::default()
+        },
+    )
+    .await
 }
 
 /// Bind and serve the HTTP and WebSocket gateway with strict `session.create`
@@ -14658,7 +14711,13 @@ pub async fn serve_strict_session_create(
     hermes_home: Option<PathBuf>,
     shutdown: watch::Receiver<bool>,
 ) -> HermesResult<()> {
-    serve_with_session_mode(state, hermes_home, shutdown, true, None, None).await
+    serve_with_options(
+        state,
+        hermes_home,
+        shutdown,
+        GatewayServeOptions::default().with_strict_session_create(true),
+    )
+    .await
 }
 
 const NATIVE_LOOP_SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
@@ -14683,9 +14742,35 @@ pub async fn serve_with_native_loops(
     a2a: Option<crate::a2a::A2ARuntimeConfig>,
     native: crate::native_loops::NativeLoopSupervisor,
 ) -> HermesResult<()> {
+    serve_with_native_loops_and_options(
+        state,
+        hermes_home,
+        shutdown,
+        GatewayServeOptions {
+            a2a,
+            ..GatewayServeOptions::default()
+        },
+        native,
+    )
+    .await
+}
+
+/// Bind and serve the gateway with supervised native platform loops and an
+/// explicit [`GatewayServeOptions`] set.
+pub async fn serve_with_native_loops_and_options(
+    state: Arc<GatewayState>,
+    hermes_home: Option<PathBuf>,
+    shutdown: watch::Receiver<bool>,
+    options: GatewayServeOptions,
+    native: crate::native_loops::NativeLoopSupervisor,
+) -> HermesResult<()> {
     if native.is_empty() {
-        return serve_with_session_mode(state, hermes_home, shutdown, false, a2a, None).await;
+        return serve_with_options(state, hermes_home, shutdown, options).await;
     }
+    let GatewayServeOptions {
+        strict_session_create,
+        a2a,
+    } = options;
     let replay_home = hermes_home.clone().or_else(|| {
         state
             .agent
@@ -14703,7 +14788,7 @@ pub async fn serve_with_native_loops(
         state,
         hermes_home,
         stop_receiver,
-        false,
+        strict_session_create,
         a2a,
         Some(mount),
     ));
