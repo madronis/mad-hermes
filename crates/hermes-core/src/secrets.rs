@@ -731,10 +731,28 @@ impl SecretScope {
     /// secrets, search API keys) are redacted as well, since the fallback could
     /// resolve them for callers.
     pub fn redact(&self, text: &str) -> String {
-        self.redact_with_env(text, |key| std::env::var(key).ok())
+        redact_spans(text, &self.redaction_spans(text))
     }
 
+    /// Return the byte spans of every known secret value and encoded variant in `text`.
+    ///
+    /// Spans are sorted by their start and end offsets and are valid UTF-8 boundaries
+    /// in the original input. Overlapping spans are retained so callers can combine
+    /// them with matches from other detectors before rendering replacements.
+    #[must_use]
+    pub fn redaction_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        self.redaction_spans_with_env(text, |key| std::env::var(key).ok())
+    }
+
+    #[cfg(test)]
     fn redact_with_env<F>(&self, text: &str, env: F) -> String
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        redact_spans(text, &self.redaction_spans_with_env(text, env))
+    }
+
+    fn redaction_spans_with_env<F>(&self, text: &str, env: F) -> Vec<(usize, usize)>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -754,32 +772,21 @@ impl SecretScope {
         }
         values.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         values.dedup();
-        redact_secret_value_spans(text, &values)
+        secret_redaction_spans(text, &values)
     }
 }
 
-/// Replace the union of all occurrences of `values` in `text` with one
-/// `[REDACTED]` placeholder per maximally covered interval.
+/// Collect every occurrence of `values` against the original input.
 ///
-/// Every match span of every value is collected on the original input -
-/// overlapping and adjacent occurrences of one value coalesce into maximal
-/// match clusters during the scan itself - then all spans are sorted and
-/// merged left to right, and each merged interval is emitted as a single
-/// `[REDACTED]`. Sequential per-value `replace` passes would let partially
-/// overlapping secrets leak the uncovered remainder of one value after
-/// another was substituted, and could match a short secret inside an
-/// already-inserted placeholder; scanning only the original input and
-/// emitting the output once makes both impossible.
-fn redact_secret_value_spans(text: &str, values: &[String]) -> String {
+/// Overlapping occurrences coalesce into clusters during scanning, bounding the
+/// collected spans by the number of separated match clusters rather than by the
+/// number of byte offsets. The returned spans are sorted by start and end.
+fn secret_redaction_spans(text: &str, values: &[String]) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for value in values {
         if value.is_empty() {
             continue;
         }
-        // Match cluster currently being coalesced for this value: every
-        // overlapping or adjacent occurrence extends it instead of pushing a
-        // separate span, bounding the collected spans by the number of
-        // separated match clusters rather than by the number of byte offsets.
         let mut cluster: Option<(usize, usize)> = None;
         let mut cursor = 0_usize;
         while let Some(found) = text
@@ -801,10 +808,8 @@ fn redact_secret_value_spans(text: &str, values: &[String]) -> String {
                     cluster = Some((start, end));
                 }
             }
-            // Advance one character past the match start so a value that
-            // overlaps itself contributes every overlapping span; every
-            // match start is a UTF-8 boundary, and advancing by the length
-            // of the character there keeps the cursor on one too.
+            // Advance one character so self-overlapping values contribute every
+            // match while the cursor remains on a UTF-8 boundary.
             let advance = text[start..].chars().next().map_or(1, char::len_utf8);
             cursor = start.saturating_add(advance);
         }
@@ -812,14 +817,19 @@ fn redact_secret_value_spans(text: &str, values: &[String]) -> String {
             spans.push(span);
         }
     }
+    spans.sort_unstable();
+    spans
+}
+
+/// Replace the union of sorted secret spans with maximal redacted intervals.
+fn redact_spans(text: &str, spans: &[(usize, usize)]) -> String {
     if spans.is_empty() {
         return text.to_owned();
     }
-    spans.sort_unstable();
     let mut rendered = String::with_capacity(text.len());
     let mut cursor = 0_usize;
     let mut pending: Option<(usize, usize)> = None;
-    for &(start, end) in &spans {
+    for &(start, end) in spans {
         match pending {
             Some((pending_start, pending_end)) if start < pending_end => {
                 pending = Some((pending_start, pending_end.max(end)));
@@ -2082,6 +2092,21 @@ mod tests {
             "{values:?}"
         );
         assert_eq!(scope.redact("token_ABCDEF_123456"), "[REDACTED]");
+    }
+
+    #[test]
+    fn redaction_spans_expose_original_input_byte_offsets() {
+        let mut scope = super::SecretScope::in_memory();
+        scope.set("TEST_SECRET", "abcdef!tail").unwrap();
+        let input = "prefix abcdef!tail suffix";
+        let spans = scope.redaction_spans(input);
+        assert_eq!(spans, vec![(7, 18)]);
+        assert!(
+            spans
+                .iter()
+                .all(|&(start, end)| input.get(start..end).is_some())
+        );
+        assert_eq!(scope.redact(input), "prefix [REDACTED] suffix");
     }
 
     #[test]

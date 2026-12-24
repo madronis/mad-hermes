@@ -1,11 +1,10 @@
 //! Secret redaction for model-visible text, log scrubbing, and digest helpers.
 //!
-//! [`Redactor`] layers two defenses: known secret *values* held in a profile-scoped
-//! [`hermes_core::SecretScope`] are substituted first, then a table of well-known
-//! credential *shapes* (OpenAI and Google keys, GitHub tokens, AWS access keys,
-//! Slack tokens, bearer and Basic headers, PEM and PGP private key blocks, and
-//! generic `password =`-style assignments) is applied so leaked material never
-//! reaches transcripts or logs.
+//! [`Redactor`] collects bearer and Basic authorization tokens, known secret
+//! *values* held in a profile-scoped [`hermes_core::SecretScope`], and well-known
+//! credential *shapes* against the original input, then replaces their merged spans.
+//! Generic `password =`-style assignments are bounded separately so leaked material
+//! never reaches transcripts or logs.
 
 use std::io::Write;
 use std::sync::LazyLock;
@@ -45,6 +44,9 @@ const VALUE_PATTERN_SPECS: &[&str] = &[
     r"xox[a-eprs]-[A-Za-z0-9-]{10,}",
     // PEM and PGP private key blocks (RSA / EC / DSA / OPENSSH / ENCRYPTED / PGP).
     r"-----BEGIN[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----",
+    // Incomplete blocks accept armor headers and one blank separator, then stop
+    // before the next blank line after the body has started.
+    r"-----BEGIN[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----[^\r\n]*(?:(?:\r\n|\n|\r)[A-Za-z0-9-]+: [^\r\n]*)*(?:(?:(?:\r\n|\n|\r)[ \t]*(?:\r\n|\n|\r)[A-Za-z0-9+/=]+|(?:\r\n|\n|\r)[A-Za-z0-9+/=]+)(?:(?:\r\n|\n|\r)[A-Za-z0-9+/=]+)*)?",
     // Stripe live secret and restricted API keys.
     r"\b[sr]k_live_[A-Za-z0-9]{20,}\b",
     // Telegram bot tokens.
@@ -60,10 +62,35 @@ const VALUE_PATTERN_SPECS: &[&str] = &[
 ];
 
 /// Bearer authorization headers; keeps the scheme, redacts the token.
-const BEARER_SPEC: &str = r"(?i)(\bbearer\s+)[a-z0-9._~+/=-]{16,}";
+const BEARER_SPEC: &str = r"(?i)(\bbearer\s+)([a-z0-9._~+/=-]{16,})";
 
-/// HTTP Basic authorization headers; keeps the header and scheme, redacts the token.
-const BASIC_AUTH_SPEC: &str = r"(?i)(\bauthorization\s*:\s*basic\s+)[A-Za-z0-9+/=._~-]{4,}";
+/// Explicit Authorization bearer headers; keeps the header and scheme, redacts the token.
+///
+/// The header name may be quoted (JSON keys such as `"Authorization"`) and may
+/// carry an underscore or hyphen prefix (`X_Authorization`,
+/// `Proxy-Authorization`), the scheme may be followed by an opening quote, and
+/// the token consumes any non-whitespace, non-delimiter characters so
+/// punctuation (`!`, `:`) and non-ASCII material never leave a surviving suffix.
+/// `&` ends the token so query-style pairs (`Bearer abcd&tenant=visible`)
+/// keep their `&tenant=visible` tail, and the length floor is one character so
+/// an explicit header never survives with a very short token intact.
+const AUTH_BEARER_SPEC: &str = r#"(?i)((?:^|[^A-Za-z0-9])authorization\s*['"]?\s*[:=]\s*['"]?\s*bearer\s+['"]?)([^\s'",;&{}\[\]()<>]+)"#;
+
+/// HTTP Basic authorization headers; keeps the header and scheme, redacts the credential.
+///
+/// Mirrors [`AUTH_BEARER_SPEC`]: quoted JSON keys and credentials, underscore-
+/// or hyphen-prefixed header names, `=`-separated forms, and any
+/// non-whitespace, non-delimiter credential characters, with `&` excluded so
+/// query-style pairs survive behind the redacted credential.
+const BASIC_AUTH_SPEC: &str = r#"(?i)((?:^|[^A-Za-z0-9])authorization\s*['"]?\s*[:=]\s*['"]?\s*basic\s+['"]?)([^\s'",;&{}\[\]()<>]+)"#;
+
+/// Bearer scheme tokens in standalone values; group 1 is the token itself.
+///
+/// Applied only when a scoped secret already overlaps the token, extending the
+/// redaction to the full credential so gateway JSON values such as
+/// `"Bearer mysecret_tail"` leave no surviving suffix. `&` ends the token so
+/// query-style pairs keep their visible tail.
+const SCOPE_BEARER_SPEC: &str = r#"(?i)\bbearer\s+['"]?([^\s'",;&{}\[\]()<>]+)"#;
 
 /// Assignment keys accepted by the redaction grammar. This is the single source
 /// of truth used to build both the grammar and its fast prefilter.
@@ -71,16 +98,28 @@ const ASSIGNMENT_KEYWORDS: &[&str] = &[
     "aws_secret_access_key",
     "private_key",
     "private-key",
+    "secret_key",
+    "secret-key",
+    "encryption_key",
+    "encryption-key",
+    "signing_key",
+    "signing-key",
+    "master_key",
+    "master-key",
     "access_key",
     "access-key",
     "api_key",
     "api-key",
+    "auth_key",
+    "auth-key",
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "credential",
     "cookie",
+    "pw",
 ];
 
 /// Broader necessary substrings for secret-bearing assignment grammars. Ordinary
@@ -123,32 +162,287 @@ static VALUE_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .collect()
 });
 
+fn assignment_prefix_spec() -> String {
+    format!(
+        r#"(?i)({})(\s*['"]?\s*[:=]\s*)"#,
+        ASSIGNMENT_KEYWORDS.join("|")
+    )
+}
+
 /// Compiled generic assignment pattern, derived from [`ASSIGNMENT_KEYWORDS`].
 ///
 /// Matches shell/YAML-style (`password: hunter2`, `api_key = "value"`) and
-/// JSON-quoted forms (`{"password": "secret123"}`). Quoted values may contain
-/// spaces and escaped quote characters, and an escaped character never crosses a
-/// `\r`/`\n` boundary; unquoted values stop at structural delimiters so trailing
-/// separators are preserved. Unquoted values are only redacted when they span at
-/// least six characters, so short non-secret words (`TOKEN=short`, `token=none`,
-/// `password=true`) survive, or when they contain a literal `[REDACTED]` placeholder
-/// so a value already replaced by a shape pattern collapses completely and leaves no
-/// suffix behind, even a short one. Captures preserve the key and separator while
-/// replacing the complete value.
+/// JSON-quoted forms (`{"password": "secret123"}`). Quoted values and escaped
+/// characters never cross a `\r`/`\n` boundary. Unquoted values stop at structural
+/// delimiters so trailing separators are preserved. Unquoted values are only redacted
+/// when they span at least six characters, so short non-secret words (`TOKEN=short`,
+/// `token=none`, `password=true`) survive, or when they contain a literal `[REDACTED]`
+/// placeholder so an already-redacted value leaves no suffix behind.
 static ASSIGNMENT_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     let spec = format!(
-        r#"(?i)({})(\s*['"]?\s*[:=]\s*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?|'(?:\\[^\r\n]|[^'\\\r\n])*\\?'?|(?:[^\s'",&,}}\];)]*\[REDACTED\][^\s'",&,}}\];)]*|[^\s'",&,}}\];)]{{6,}}))"#,
-        ASSIGNMENT_KEYWORDS.join("|")
+        r#"{}(?:"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?|'(?:\\[^\r\n]|[^'\\\r\n])*\\?'?|(?:[^\s'",&,}}\];)]*\[REDACTED\][^\s'",&,}}\];)]*|[^\s'",&,}}\];)]{{6,}}))"#,
+        assignment_prefix_spec()
     );
     Regex::new(&spec).ok()
 });
 
+/// Assignment prefixes used by the bounded multiline value scanner.
+static ASSIGNMENT_PREFIX_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(&assignment_prefix_spec()).ok());
+
 /// Compiled bearer-header pattern.
 static BEARER_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(BEARER_SPEC).ok());
+
+/// Compiled explicit Authorization bearer-header pattern.
+static AUTH_BEARER_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(AUTH_BEARER_SPEC).ok());
 
 /// Compiled HTTP Basic-header pattern.
 static BASIC_AUTH_PATTERN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(BASIC_AUTH_SPEC).ok());
+
+/// Compiled standalone bearer-scheme token pattern.
+static SCOPE_BEARER_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(SCOPE_BEARER_SPEC).ok());
+
+fn line_end(input: &str, start: usize) -> usize {
+    input
+        .as_bytes()
+        .get(start..)
+        .and_then(|rest| rest.iter().position(|byte| matches!(byte, b'\r' | b'\n')))
+        .map_or(input.len(), |offset| start + offset)
+}
+
+fn next_line_start(input: &str, end: usize) -> usize {
+    let mut next = end.saturating_add(1);
+    if input.as_bytes().get(end) == Some(&b'\r') && input.as_bytes().get(next) == Some(&b'\n') {
+        next = next.saturating_add(1);
+    }
+    next
+}
+
+fn character_len(input: &str, start: usize) -> usize {
+    input
+        .get(start..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(1, char::len_utf8)
+}
+
+fn unterminated_triple_end(input: &str, opener_len: usize) -> usize {
+    // Inline content on the opening line (`"""SUPERSECRET`) already belongs to
+    // the value, so the next blank line terminates it exactly like a full
+    // leading content line would.
+    let opening_line_end = line_end(input, 0);
+    let mut seen_content_line = !input
+        .get(opener_len..opening_line_end)
+        .is_none_or(|rest| rest.trim().is_empty());
+    let mut start = 0_usize;
+    let mut previous_end = 0_usize;
+    while start < input.len() {
+        let end = line_end(input, start);
+        if start > 0 {
+            if input
+                .get(start..end)
+                .is_some_and(|line| line.trim().is_empty())
+            {
+                // A blank line only terminates the value once real content has
+                // followed the opening line; a leading blank line (as in
+                // `"""` followed by an empty line) belongs to the value.
+                if seen_content_line {
+                    return previous_end;
+                }
+            } else {
+                seen_content_line = true;
+            }
+        }
+        if end == input.len() {
+            return input.len();
+        }
+        previous_end = end;
+        start = next_line_start(input, end);
+    }
+    input.len()
+}
+
+fn triple_quoted_end(input: &str, delimiter: &str) -> usize {
+    let mut cursor = delimiter.len();
+    while cursor < input.len() {
+        if input
+            .get(cursor..)
+            .is_some_and(|rest| rest.starts_with(delimiter))
+        {
+            return cursor + delimiter.len();
+        }
+        if input.as_bytes().get(cursor) == Some(&b'\\') {
+            cursor = cursor.saturating_add(1);
+        }
+        cursor = cursor.saturating_add(character_len(input, cursor));
+    }
+    unterminated_triple_end(input, delimiter.len())
+}
+
+/// Lowercase source-declaration keywords (Rust, JavaScript, Java, Lua) that
+/// mark a post-newline line as program text rather than secret material.
+const SOURCE_DECLARATION_KEYWORDS: &[&str] = &[
+    "let", "const", "var", "static", "pub", "final", "export", "local",
+];
+
+/// Count occurrences of `quote` that a backslash does not escape.
+fn unescaped_quote_count(line: &str, quote: u8) -> usize {
+    let mut count = 0_usize;
+    let mut cursor = 0_usize;
+    while cursor < line.len() {
+        match line.as_bytes().get(cursor) {
+            Some(&b'\\') => {
+                cursor = cursor.saturating_add(1);
+                if cursor < line.len() {
+                    cursor = cursor.saturating_add(character_len(line, cursor));
+                }
+            }
+            Some(&byte) if byte == quote => {
+                count += 1;
+                cursor = cursor.saturating_add(1);
+            }
+            Some(_) => cursor = cursor.saturating_add(character_len(line, cursor)),
+            None => break,
+        }
+    }
+    count
+}
+
+/// Whether `line` is a complete source-code declaration (`let tenant = "x";`).
+///
+/// The line must end with `;` and contain `=`, start with a lowercase
+/// declaration keyword followed by ASCII whitespace, and carry an even number
+/// of unescaped `quote` occurrences. The keyword and quote-balance requirements
+/// keep secret material that merely looks statement-shaped
+/// (`abc=SUPERSECRET";`, `let key=SUPERSECRET";`) out of this predicate so
+/// [`newline_quoted_end`] still scans to the dangling closing quote and
+/// redacts the value.
+fn complete_source_statement(line: &str, quote: u8) -> bool {
+    let trimmed = line.trim();
+    trimmed.ends_with(';')
+        && trimmed.contains('=')
+        && SOURCE_DECLARATION_KEYWORDS.iter().any(|keyword| {
+            trimmed.starts_with(keyword)
+                && trimmed
+                    .as_bytes()
+                    .get(keyword.len())
+                    .is_some_and(u8::is_ascii_whitespace)
+        })
+        && unescaped_quote_count(trimmed, quote).is_multiple_of(2)
+}
+
+fn newline_quoted_end(input: &str) -> Option<usize> {
+    let quote = match input.as_bytes().first() {
+        Some(b'"') => b'"',
+        Some(b'\'') => b'\'',
+        _ => return None,
+    };
+    let after_quote = input.get(1..)?;
+    let newline_len = if after_quote.starts_with("\r\n") {
+        2
+    } else if after_quote.starts_with('\r') || after_quote.starts_with('\n') {
+        1
+    } else {
+        return None;
+    };
+    let content_start = 1 + newline_len;
+    let end = line_end(input, content_start);
+    // A complete source statement (`let tenant = "visible";`) after the newline
+    // is program text following an unterminated value, not the value itself;
+    // bailing out before the quote scan keeps the line's quoted literals from
+    // being mistaken for the value's closing quote.
+    if input
+        .get(content_start..end)
+        .is_some_and(|line| complete_source_statement(line, quote))
+    {
+        return None;
+    }
+    let mut cursor = content_start;
+    while cursor < end {
+        match input.as_bytes().get(cursor) {
+            Some(&b'\\') => {
+                cursor = cursor.saturating_add(1);
+                if cursor < end {
+                    cursor = cursor.saturating_add(character_len(input, cursor));
+                }
+            }
+            Some(&byte) if byte == quote => return Some(cursor.saturating_add(1)),
+            Some(_) => cursor = cursor.saturating_add(character_len(input, cursor)),
+            None => break,
+        }
+    }
+    Some(end)
+}
+
+fn multiline_assignment_end(input: &str) -> Option<usize> {
+    for delimiter in ["\"\"\"", "'''"] {
+        if input.starts_with(delimiter) {
+            return Some(triple_quoted_end(input, delimiter));
+        }
+    }
+    newline_quoted_end(input)
+}
+
+fn assignment_replacement(separator: &str, value: &str) -> String {
+    if separator.contains(':') && value.starts_with('"') && value.ends_with('"') {
+        format!("\"{REDACTED}\"")
+    } else {
+        REDACTED.to_owned()
+    }
+}
+
+fn redact_multiline_assignments(input: &str) -> String {
+    let Some(pattern) = ASSIGNMENT_PREFIX_PATTERN.as_ref() else {
+        return input.to_owned();
+    };
+    let mut replacements = Vec::new();
+    let mut covered_until = 0_usize;
+    for captures in pattern.captures_iter(input) {
+        let Some(prefix) = captures.get(0) else {
+            continue;
+        };
+        if prefix.start() < covered_until {
+            continue;
+        }
+        let Some(value) = input.get(prefix.end()..) else {
+            continue;
+        };
+        let Some(value_end) = multiline_assignment_end(value) else {
+            continue;
+        };
+        let Some(separator) = captures.get(2).map(|found| found.as_str()) else {
+            continue;
+        };
+        let Some(matched_value) = value.get(..value_end) else {
+            continue;
+        };
+        replacements.push((
+            prefix.end(),
+            prefix.end() + value_end,
+            assignment_replacement(separator, matched_value),
+        ));
+        covered_until = prefix.end() + value_end;
+    }
+    if replacements.is_empty() {
+        return input.to_owned();
+    }
+
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0_usize;
+    for (start, end, replacement) in replacements {
+        if let Some(kept) = input.get(cursor..start) {
+            output.push_str(kept);
+        }
+        output.push_str(&replacement);
+        cursor = end;
+    }
+    if let Some(tail) = input.get(cursor..) {
+        output.push_str(tail);
+    }
+    output
+}
 
 /// Secret redaction and digest utilities.
 ///
@@ -160,31 +454,30 @@ pub struct Redactor;
 impl Redactor {
     /// Redact every secret found in `input`.
     ///
-    /// Secret values held in `secrets` (see [`SecretScope::redact`]) are substituted
-    /// first, longest match first, followed by the built-in credential-shape patterns
-    /// and finally generic credential-key assignments.
+    /// Structured credential spans are collected against the original input and
+    /// replaced as a union before generic credential-key assignments are applied.
     pub fn redact_text(input: &str, secrets: Option<&SecretScope>) -> String {
         let mut output = Redactor::redact_structured(input, secrets);
-        if (input.contains('=') || input.contains(':'))
-            && may_have_assignment_key(&output)
-            && let Some(pattern) = ASSIGNMENT_PATTERN.as_ref()
-        {
-            output = pattern
-                .replace_all(&output, |captures: &regex::Captures<'_>| {
-                    let value_start = captures[1].len() + captures[2].len();
-                    let value = &captures[0][value_start..];
-                    if value == REDACTED {
-                        captures[0].to_owned()
-                    } else if captures[2].contains(':')
-                        && value.starts_with('"')
-                        && value.ends_with('"')
-                    {
-                        format!("{}{}\"{REDACTED}\"", &captures[1], &captures[2])
-                    } else {
-                        format!("{}{}{REDACTED}", &captures[1], &captures[2])
-                    }
-                })
-                .into_owned();
+        if (input.contains('=') || input.contains(':')) && may_have_assignment_key(&output) {
+            output = redact_multiline_assignments(&output);
+            if let Some(pattern) = ASSIGNMENT_PATTERN.as_ref() {
+                output = pattern
+                    .replace_all(&output, |captures: &regex::Captures<'_>| {
+                        let value_start = captures[1].len() + captures[2].len();
+                        let value = &captures[0][value_start..];
+                        if value == REDACTED {
+                            captures[0].to_owned()
+                        } else {
+                            format!(
+                                "{}{}{}",
+                                &captures[1],
+                                &captures[2],
+                                assignment_replacement(&captures[2], value)
+                            )
+                        }
+                    })
+                    .into_owned();
+            }
         }
         output
     }
@@ -205,24 +498,94 @@ impl Redactor {
         Self::redact_file_content(input, None)
     }
 
-    /// Apply configured values, structured credential shapes, and auth headers.
+    /// Replace the union of auth, configured-value, and credential-shape matches.
     fn redact_structured(input: &str, secrets: Option<&SecretScope>) -> String {
-        let mut output = match secrets {
-            Some(scope) => scope.redact(input),
-            None => input.to_owned(),
-        };
+        let scope_spans = secrets.map_or_else(Vec::new, |scope| scope.redaction_spans(input));
+        // `redaction_spans` yields spans sorted by (start, end); coalescing them
+        // into disjoint intervals up front lets the scope-bearer overlap check
+        // below advance one monotonic cursor instead of rescanning every span
+        // for each bearer token.
+        let mut merged_scope: Vec<(usize, usize)> = Vec::with_capacity(scope_spans.len());
+        for &(start, end) in &scope_spans {
+            match merged_scope.last_mut() {
+                Some((_, previous_end)) if start <= *previous_end => {
+                    *previous_end = (*previous_end).max(end);
+                }
+                _ => merged_scope.push((start, end)),
+            }
+        }
+        let mut spans = Vec::new();
+        spans.extend(merged_scope.iter().copied());
         for pattern in VALUE_PATTERNS.iter() {
-            output = pattern.replace_all(&output, REDACTED).into_owned();
+            spans.extend(
+                pattern
+                    .find_iter(input)
+                    .map(|found| (found.start(), found.end())),
+            );
         }
-        if let Some(pattern) = BEARER_PATTERN.as_ref() {
-            output = pattern
-                .replace_all(&output, format!("${{1}}{REDACTED}"))
-                .into_owned();
+        for pattern in [
+            BEARER_PATTERN.as_ref(),
+            AUTH_BEARER_PATTERN.as_ref(),
+            BASIC_AUTH_PATTERN.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for captures in pattern.captures_iter(input) {
+                if let Some(token) = captures.get(2) {
+                    spans.push((token.start(), token.end()));
+                }
+            }
         }
-        if let Some(pattern) = BASIC_AUTH_PATTERN.as_ref() {
-            output = pattern
-                .replace_all(&output, format!("${{1}}{REDACTED}"))
-                .into_owned();
+        // A bearer token that a scoped secret only partially covers (the scope
+        // holds `mysecret`, the text says `Bearer mysecret_tail`) is redacted in
+        // full, so no credential suffix survives behind the scoped prefix. The
+        // merged scope intervals and the bearer matches both arrive sorted, so
+        // one monotonic cursor decides every overlap in strict O(B + S) time.
+        if !merged_scope.is_empty()
+            && let Some(pattern) = SCOPE_BEARER_PATTERN.as_ref()
+        {
+            let mut scope_idx = 0_usize;
+            for captures in pattern.captures_iter(input) {
+                let Some(token) = captures.get(1) else {
+                    continue;
+                };
+                let (tok_start, tok_end) = (token.start(), token.end());
+                while scope_idx < merged_scope.len() && merged_scope[scope_idx].1 <= tok_start {
+                    scope_idx += 1;
+                }
+                if merged_scope
+                    .get(scope_idx)
+                    .is_some_and(|&(s_start, _)| s_start < tok_end)
+                {
+                    spans.push((tok_start, tok_end));
+                }
+            }
+        }
+
+        spans.retain(|&(start, end)| start < end && input.get(start..end).is_some());
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some((_, previous_end)) if start <= *previous_end => {
+                    *previous_end = (*previous_end).max(end);
+                }
+                _ => merged.push((start, end)),
+            }
+        }
+
+        let mut output = String::with_capacity(input.len());
+        let mut cursor = 0_usize;
+        for (start, end) in merged {
+            if let Some(kept) = input.get(cursor..start) {
+                output.push_str(kept);
+            }
+            output.push_str(REDACTED);
+            cursor = end;
+        }
+        if let Some(tail) = input.get(cursor..) {
+            output.push_str(tail);
         }
         output
     }
@@ -283,7 +646,8 @@ impl Sha256Writer {
         self.written
     }
 
-    /// Whether a write was refused because it would exceed the limit.
+    /// Whether a write was refused because it would exceed the limit. Once set,
+    /// every subsequent write is refused without changing the digest.
     #[must_use]
     pub fn exceeded(&self) -> bool {
         self.exceeded
@@ -298,6 +662,12 @@ impl Sha256Writer {
 
 impl Write for Sha256Writer {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if self.exceeded {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("digest input exceeds the {}-byte limit", self.limit),
+            ));
+        }
         match self.written.checked_add(buffer.len()) {
             Some(next) if next <= self.limit => {
                 self.hasher.update(buffer);
@@ -328,8 +698,11 @@ mod tests {
     fn redaction_patterns_all_compile() {
         assert_eq!(VALUE_PATTERNS.len(), VALUE_PATTERN_SPECS.len());
         assert!(BEARER_PATTERN.is_some());
+        assert!(AUTH_BEARER_PATTERN.is_some());
         assert!(BASIC_AUTH_PATTERN.is_some());
+        assert!(SCOPE_BEARER_PATTERN.is_some());
         assert!(ASSIGNMENT_PATTERN.is_some());
+        assert!(ASSIGNMENT_PREFIX_PATTERN.is_some());
     }
 
     #[test]
@@ -594,15 +967,90 @@ mod tests {
     }
 
     #[test]
-    fn pgp_private_key_blocks_are_redacted() {
-        let pgp = format!(
-            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n{}\n-----END PGP PRIVATE KEY BLOCK-----",
-            "QUJD".repeat(8)
+    fn explicit_authorization_bearer_headers_redact_short_tokens() {
+        let input = "Authorization: Bearer mysecret_tail";
+        let expected = "Authorization: Bearer [REDACTED]";
+        let mut scope = SecretScope::in_memory();
+        assert!(scope.set("TEST_SECRET", "mysecret").is_ok());
+
+        for secrets in [Some(&scope), None] {
+            assert_eq!(Redactor::redact_text(input, secrets), expected);
+            assert_eq!(Redactor::redact_file_content(input, secrets), expected);
+        }
+        assert_eq!(
+            Redactor::redact_text("Authorization=Bearer abcd", None),
+            "Authorization=Bearer [REDACTED]"
         );
+
+        let prose = "bearer shortword";
+        assert_eq!(Redactor::redact_text(prose, None), prose);
+    }
+
+    #[test]
+    fn pgp_private_key_blocks_are_redacted() {
+        let begin = concat!("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----");
+        let end = concat!("-----END ", "PGP PRIVATE KEY BLOCK-----");
+        let pgp = format!("{begin}\n{}\n{end}", "QUJD".repeat(8));
         let input = format!("before {pgp} after");
         assert_eq!(
             Redactor::redact_text(&input, None),
             "before [REDACTED] after"
+        );
+    }
+
+    #[test]
+    fn complete_private_key_blocks_may_contain_blank_lines() {
+        let pem = [
+            concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+            "",
+            "YXNkZmdoams=",
+            concat!("-----END ", "RSA PRIVATE KEY-----"),
+        ]
+        .join("\n");
+        let input = format!("before\n{pem}\nafter");
+        let expected = "before\n[REDACTED]\nafter";
+        assert_eq!(Redactor::redact_text(&input, None), expected);
+        assert_eq!(Redactor::redact_file_content(&input, None), expected);
+    }
+
+    #[test]
+    fn structured_redaction_merges_scoped_and_credential_shape_spans() {
+        let cases = [
+            (
+                "Authorization: Bearer mysecret_trailing1234567890",
+                "mysecret",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (
+                "Authorization: Bearer abcdefghijklmnop!tail",
+                "abcdefghijklmnop!tail",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (
+                "Authorization: Basic abcdef!tail",
+                "abcdef!tail",
+                "Authorization: Basic [REDACTED]",
+            ),
+            ("sk-AAAAAA0123456789abcdef", "sk-AAAAAA", "[REDACTED]"),
+        ];
+
+        for (input, secret, expected) in cases {
+            let mut scope = SecretScope::in_memory();
+            scope.set("TEST_SECRET", secret).unwrap();
+            assert_eq!(Redactor::redact_text(input, Some(&scope)), expected);
+            assert_eq!(Redactor::redact_file_content(input, Some(&scope)), expected);
+        }
+    }
+
+    #[test]
+    fn structured_redaction_merges_adjacent_spans() {
+        let mut scope = SecretScope::in_memory();
+        scope.set("FIRST_SECRET", "abcdef").unwrap();
+        scope.set("SECOND_SECRET", "ghijkl").unwrap();
+        assert_eq!(
+            Redactor::redact_file_content("abcdefghijkl", Some(&scope)),
+            "[REDACTED]"
         );
     }
 
@@ -771,9 +1219,11 @@ mod tests {
     fn file_content_redaction_preserves_source_code() {
         let source = concat!(
             "struct Credentials {\n",
+            "    pw: String,\n",
             "    password: String,\n",
             "    token: Option<String>,\n",
             "    secret: Option<String>,\n",
+            "    encryption_key: Option<String>,\n",
             "}\n",
             "let api_key = foo;\n",
         );
@@ -846,5 +1296,198 @@ mod tests {
         assert!(split.write_all(b"e").is_err());
         assert!(split.exceeded());
         assert_eq!(split.written(), 4);
+    }
+
+    #[test]
+    fn triple_quoted_assignment_values_are_redacted_across_lines() {
+        let cases = [
+            (
+                "password = \"\"\"super_secret_password\"\"\"",
+                "password = [REDACTED]",
+            ),
+            (
+                "password: '''super_secret_password'''",
+                "password: [REDACTED]",
+            ),
+            (
+                "password = \"\"\"first_secret_line\nsecond_secret_line\"\"\"\nnext=ok",
+                "password = [REDACTED]\nnext=ok",
+            ),
+            (
+                "token='''first_secret_line\nsecond_secret_line'''\nnext=ok",
+                "token=[REDACTED]\nnext=ok",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn newline_prefixed_quoted_assignment_values_are_redacted_completely() {
+        let cases = [
+            (
+                "password = \"\nsuper_secret_password\"",
+                "password = [REDACTED]",
+            ),
+            (
+                "password = \"\rsuper_secret_password\"",
+                "password = [REDACTED]",
+            ),
+            (
+                "password = \"\r\nsuper_secret_password\"",
+                "password = [REDACTED]",
+            ),
+            ("token = '\nsuper_secret_password'", "token = [REDACTED]"),
+            (
+                "{\"password\": \"\nsuper_secret_password\"}",
+                "{\"password\": \"[REDACTED]\"}",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn unterminated_newline_quoted_values_do_not_consume_following_lines() {
+        let input = "password = \"\nlet tenant = visible;\nlet token = 42;";
+        let expected = "password = [REDACTED]\nlet tenant = visible;\nlet token = 42;";
+        assert_eq!(Redactor::redact_text(input, None), expected);
+    }
+
+    #[test]
+    fn additional_credential_assignment_keywords_are_redacted() {
+        for key in [
+            "secret_key",
+            "secret-key",
+            "encryption_key",
+            "encryption-key",
+            "signing_key",
+            "signing-key",
+            "master_key",
+            "master-key",
+            "passphrase",
+            "auth_key",
+            "auth-key",
+            "pw",
+        ] {
+            let input = format!("{key} = \"synthetic_{key}_value\"");
+            let expected = format!("{key} = [REDACTED]");
+            assert_eq!(Redactor::redact_text(&input, None), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn truncated_private_key_blocks_stop_at_blank_lines() {
+        let begin = concat!("-----BEGIN ", "RSA PRIVATE KEY-----");
+        let input = format!(
+            "before\n{begin}\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\nYXNkZmdoams=\n\nafter\n"
+        );
+        let expected = "before\n[REDACTED]\n\nafter\n";
+        assert_eq!(Redactor::redact_text(&input, None), expected);
+        assert_eq!(Redactor::redact_file_content(&input, None), expected);
+    }
+
+    #[test]
+    fn truncated_pgp_private_key_blocks_cover_blank_separators() {
+        let begin = concat!("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----");
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+        for input in [format!("{begin}\n{body}"), format!("{begin}\n\n{body}")] {
+            assert_eq!(Redactor::redact_text(&input, None), "[REDACTED]");
+            assert_eq!(Redactor::redact_file_content(&input, None), "[REDACTED]");
+        }
+    }
+
+    #[test]
+    fn truncated_pgp_private_key_blocks_accept_armor_headers() {
+        let begin = concat!("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----");
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+        let input = format!("{begin}\nVersion: synthetic\n\n{body}\n\nafter");
+        let expected = "[REDACTED]\n\nafter";
+        assert_eq!(Redactor::redact_text(&input, None), expected);
+        assert_eq!(Redactor::redact_file_content(&input, None), expected);
+    }
+
+    #[test]
+    fn escaped_triple_delimiters_do_not_expose_value_suffixes() {
+        let cases = [
+            (
+                r#"password = """alpha\"""bravo""""#,
+                "password = [REDACTED]",
+            ),
+            (r"password = '''alpha\'''bravo'''", "password = [REDACTED]"),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn empty_and_crlf_triple_quoted_values_are_redacted() {
+        let cases = [
+            ("password = \"\"\"\"\"\"", "password = [REDACTED]"),
+            (
+                "password = \"\"\"first_secret\r\nsecond_secret\"\"\"\r\nnext=ok",
+                "password = [REDACTED]\r\nnext=ok",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn unterminated_triple_quotes_fail_closed_at_blank_lines_or_eof() {
+        let cases = [
+            ("password = \"\"\"\nSUPERSECRET", "password = [REDACTED]"),
+            (
+                "password = \"\"\"\nSUPERSECRET\n\nnext=ok",
+                "password = [REDACTED]\n\nnext=ok",
+            ),
+            (
+                "password = '''\r\nSUPERSECRET\r\n\r\nnext=ok",
+                "password = [REDACTED]\r\n\r\nnext=ok",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn unterminated_newline_quotes_redact_the_secret_value_line() {
+        let cases = [
+            ("password = \"\nUNKNOWN_SECRET", "password = [REDACTED]"),
+            (
+                "password = \"\r\nUNKNOWN_SECRET\r\nnext=ok",
+                "password = [REDACTED]\r\nnext=ok",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn sha256_writer_rejects_smaller_writes_after_exceeding_its_limit() {
+        use std::io::Write as _;
+
+        let mut writer = Sha256Writer::new(4);
+        writer.write_all(b"abc").unwrap();
+        assert!(writer.write_all(b"de").is_err());
+        assert!(writer.exceeded());
+        assert!(writer.write_all(b"d").is_err());
+        assert!(writer.exceeded());
+        let error = writer.write(&[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(writer.written(), 3);
+        assert_eq!(writer.finish(), Redactor::sha256_hex(b"abc"));
     }
 }
