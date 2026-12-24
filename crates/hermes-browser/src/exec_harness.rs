@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::future::Future;
@@ -1169,12 +1170,15 @@ fn prune_grants(inner: &mut GrantStoreInner, now: Instant) {
 /// without its closed identity being recorded, and issuance or waiter
 /// reservation reserved that tombstone slot by failing closed once closed
 /// identities, grants, and pending waiters reach the tombstone bound, so a
-/// reserved close can never displace another entry's tombstone. A close for an
-/// identity with no outstanding grant or pending waiter - a revocation of a
-/// request that was never issued through this store - is capacity-checked
-/// after pruning genuinely expired tombstones and fails closed once the bound
-/// is reached, so it can never evict an unexpired consumed or revoked
-/// tombstone and reopen that call identity's replay window.
+/// reserved close can never displace another entry's tombstone. A close for
+/// an identity with no outstanding grant or pending waiter - a revocation of
+/// a request that was never issued through this store - prunes first, so a
+/// tombstone whose retention lapsed without an intervening prune is removed
+/// and re-recorded fresh and the close still blocks re-issue for a full grant
+/// TTL instead of expiring in the past. It is capacity-checked after that
+/// pruning and fails closed once the bound is reached, so it can never evict
+/// an unexpired consumed or revoked tombstone and reopen that call identity's
+/// replay window.
 fn record_closed(
     inner: &mut GrantStoreInner,
     request: &ExecApprovalRequest,
@@ -1195,26 +1199,30 @@ fn record_closed(
     // A waiting `wait_and_consume` call reserved this tombstone before its
     // grant was issued; converting the reservation is always within capacity.
     reserved |= inner.pending.remove(&identity);
-    if !reserved && !inner.closed.contains_key(&identity) {
-        prune_grants(inner, now);
-        if reserved_tombstone_slots(inner) >= MAX_CLOSED_TOMBSTONES {
-            return Err(HermesError::Conflict(format!(
-                "closed execution approval tombstone limit of {MAX_CLOSED_TOMBSTONES} has been reached"
-            )));
-        }
-        // A revocation for an identity that was never issued only needs to
-        // survive one grant TTL, not the full consumed-grant replay window.
-        // Expire forward so a fresh-boot monotonic clock can always represent
-        // the deadline.
-        let expires_at = now.checked_add(inner.ttl).unwrap_or(now);
-        inner.closed.insert(identity.clone(), expires_at);
-    } else if reserved {
+    if reserved {
         let expires_at = now.checked_add(CLOSED_TOMBSTONE_RETENTION).unwrap_or(now);
         inner
             .closed
             .entry(identity.clone())
             .and_modify(|existing| *existing = (*existing).max(expires_at))
             .or_insert(expires_at);
+    } else {
+        prune_grants(inner, now);
+        if !inner.closed.contains_key(&identity) {
+            if reserved_tombstone_slots(inner) >= MAX_CLOSED_TOMBSTONES {
+                return Err(HermesError::Conflict(format!(
+                    "closed execution approval tombstone limit of {MAX_CLOSED_TOMBSTONES} has been reached"
+                )));
+            }
+            // A revocation for an identity that was never issued only needs to
+            // survive one grant TTL, not the full consumed-grant replay window.
+            // Expire forward so a fresh-boot monotonic clock can always represent
+            // the deadline. Pruning first also refreshes a tombstone whose
+            // retention already lapsed without an intervening prune, so the
+            // close never leaves the identity closed only in the past.
+            let expires_at = now.checked_add(inner.ttl).unwrap_or(now);
+            inner.closed.insert(identity.clone(), expires_at);
+        }
     }
     evict_closed_overflow(inner, &identity, now);
     Ok(())
@@ -1999,7 +2007,11 @@ fn kill_exec_process_group(_group_id: u32) {}
 /// process group. On the unreaped-exit path the group is killed (which
 /// disarms the guard) before the reap. When `waitid(WNOWAIT)` is blocked or
 /// the SIGCHLD stream closes, a Linux `/proc/<pid>/stat` zombie probe still
-/// detects the unreaped exit so the group is killed before the reap.
+/// detects the unreaped exit so the group is killed before the reap. When
+/// neither probe observed the exit, the group is never signaled after the
+/// reap: the reaped leader no longer pins the process-group ID, so signaling
+/// it then could hit an unrelated recycled group, and that invariant takes
+/// precedence over last-resort cleanup of surviving members.
 #[cfg(all(
     unix,
     not(any(
@@ -2046,14 +2058,12 @@ async fn wait_and_cleanup_group(
     // cancellation may drop this future while the child is still alive, and
     // teardown must still be able to kill its whole process group. Disarm
     // immediately after the leader is reaped, before any later signal can
-    // target a recycled process-group ID.
+    // target a recycled process-group ID. A platform where neither
+    // `waitid(WNOWAIT)` nor the zombie probe observed the exit gets no
+    // last-resort group kill here: once `child.wait()` reaps the leader its
+    // process-group ID is recyclable, and never signaling a reaped group
+    // takes precedence over cleaning up surviving members.
     let status = child.wait().await;
-    if status.is_ok() {
-        // Last-resort cleanup for a platform where neither `waitid(WNOWAIT)`
-        // nor the Linux zombie probe was available: the leader has exited, so
-        // signal any surviving group members before disarming the guard.
-        process_group.kill_group();
-    }
     process_group.disarm();
     status
 }
@@ -2404,14 +2414,24 @@ fn finish_redacted_script_output(
     output
 }
 
-/// Apply [`Redactor::redact_incomplete_pem_blocks`] to a valid UTF-8 stream.
+/// Apply [`Redactor::redact_incomplete_pem_blocks`] to one captured stream.
 ///
-/// Invalid UTF-8 (a cut that split a multi-byte character) is returned
-/// unchanged: the pass never re-encodes a stream it cannot decode.
+/// A valid UTF-8 stream the pass leaves unchanged is returned byte-for-byte,
+/// so the common no-op path never re-encodes or reallocates. A stream the
+/// capture left non-UTF-8 is decoded with `String::from_utf8_lossy` first, so
+/// an unclosed PEM block can never dodge the final pass behind an invalid
+/// byte, and the redacted lossy text is re-encoded for the caller.
 fn redact_incomplete_pem_bytes(bytes: Vec<u8>) -> Vec<u8> {
-    match String::from_utf8(bytes) {
-        Ok(text) => Redactor::redact_incomplete_pem_blocks(&text).into_bytes(),
-        Err(error) => error.into_bytes(),
+    match String::from_utf8_lossy(&bytes) {
+        Cow::Borrowed(text) => {
+            let redacted = Redactor::redact_incomplete_pem_blocks(text);
+            if redacted == text {
+                bytes
+            } else {
+                redacted.into_bytes()
+            }
+        }
+        Cow::Owned(text) => Redactor::redact_incomplete_pem_blocks(&text).into_bytes(),
     }
 }
 
@@ -2434,7 +2454,11 @@ fn finish_script_output(output: ScriptOutput, invocation: &ScriptInvocation) -> 
 /// [`ScriptOutput::bounded`]: when standard output exceeds the cap, standard
 /// error is discarded; otherwise it receives the remaining budget. Every cut
 /// is passed through [`safe_redacted_cut`], and the result is marked truncated
-/// whenever capture, redaction, or either cut omitted bytes.
+/// whenever capture, redaction, or either cut omitted bytes. Each stream is
+/// decoded independently with `String::from_utf8_lossy` after its incomplete
+/// UTF-8 tail is trimmed, so one undecodable stream can no longer push both
+/// streams onto the raw byte fallback of [`ScriptOutput::bounded`] and past
+/// every secret-aware cut; valid UTF-8 stays a zero-copy borrow.
 fn bounded_redacted_script_output(
     mut output: ScriptOutput,
     max_output_bytes: usize,
@@ -2446,11 +2470,9 @@ fn bounded_redacted_script_output(
     let original_stderr_len = output.stderr.len();
     let original_len = original_stdout_len.saturating_add(original_stderr_len);
 
-    let Ok(stdout_text) = std::str::from_utf8(&output.stdout) else {
-        return output.bounded(max_output_bytes);
-    };
+    let stdout_text = String::from_utf8_lossy(trim_incomplete_utf8_tail(&output.stdout));
     let stdout_cut = safe_redacted_cut(
-        stdout_text,
+        &stdout_text,
         original_stdout_len.min(max_output_bytes),
         secret_values,
         capture_truncated,
@@ -2467,11 +2489,9 @@ fn bounded_redacted_script_output(
         Vec::new()
     } else {
         let remaining = max_output_bytes.saturating_sub(original_stdout_len);
-        let Ok(stderr_text) = std::str::from_utf8(&output.stderr) else {
-            return output.bounded(max_output_bytes);
-        };
+        let stderr_text = String::from_utf8_lossy(trim_incomplete_utf8_tail(&output.stderr));
         let stderr_cut = safe_redacted_cut(
-            stderr_text,
+            &stderr_text,
             original_stderr_len.min(remaining),
             secret_values,
             capture_truncated,
@@ -2497,9 +2517,13 @@ fn bounded_redacted_script_output(
 ///
 /// A cut inside the retained text is moved left off complete secret
 /// occurrences, trailing incomplete secret prefixes, and straddling
-/// credential/PEM markers. A cut at the end of the retained text is also
-/// moved left when capture itself was truncated, because that end is then an
-/// arbitrary byte boundary inside a possibly longer secret or credential.
+/// credential/PEM markers. The two interior clamps re-run until the cut is
+/// stable, mirroring [`clamp_truncated_redacted_tail`]: a credential marker
+/// can pull the cut left into a prefix of an earlier secret, and that prefix
+/// must be stripped by the next pass instead of leaking. A cut at the end of
+/// the retained text is also moved left when capture itself was truncated,
+/// because that end is then an arbitrary byte boundary inside a possibly
+/// longer secret or credential.
 fn safe_redacted_cut(
     input: &str,
     desired_cut: usize,
@@ -2508,8 +2532,15 @@ fn safe_redacted_cut(
 ) -> usize {
     let desired = input.floor_char_boundary(desired_cut.min(input.len()));
     if desired < input.len() {
-        let cut = clamp_split_for_secret_values(input, desired, secret_values);
-        strip_trailing_incomplete_credential(input, cut)
+        let mut cut = desired;
+        loop {
+            let previous = cut;
+            cut = clamp_split_for_secret_values(input, cut, secret_values);
+            cut = strip_trailing_incomplete_credential(input, cut);
+            if cut == previous || cut == 0 {
+                return cut;
+            }
+        }
     } else if capture_truncated {
         clamp_truncated_redacted_tail(input, secret_values)
     } else {
@@ -4039,6 +4070,34 @@ mod tests {
     }
 
     #[test]
+    fn credential_strip_pulled_into_a_secret_prefix_clamps_back_to_its_start() {
+        let marker = ["sk", "-"].concat();
+        let secret = ["z", marker.as_str(), "SAMPLEVALUE"].concat();
+        let prefix = "neutral-fill";
+        let input = [prefix, secret.as_str(), "qq"].concat();
+        // One byte past the secret end: the prefix clamps have nothing to
+        // move at this cut yet.
+        let split = prefix.len() + secret.len() + 1;
+        assert_eq!(
+            clamp_split_for_secret_values(input.as_str(), split, std::slice::from_ref(&secret)),
+            split
+        );
+        // The credential strip pulls the cut left to the marker inside the
+        // secret, one byte past the secret's start.
+        assert_eq!(
+            strip_trailing_incomplete_credential(input.as_str(), split),
+            prefix.len() + 1
+        );
+        // A single pass would stop inside the secret and leak its first
+        // byte; the fixpoint loop must keep clamping to the secret's start
+        // so zero prefix bytes of the secret survive the cut.
+        assert_eq!(
+            safe_redacted_cut(input.as_str(), split, std::slice::from_ref(&secret), false),
+            prefix.len()
+        );
+    }
+
+    #[test]
     fn redacted_output_at_the_exact_cap_is_not_truncated() {
         let invocation = exec_redaction_invocation(SecretScope::in_memory());
         let payload = vec![b'x'; MAX_EXEC_OUTPUT_BYTES];
@@ -4095,6 +4154,52 @@ mod tests {
         assert_eq!(output.stdout, filler);
         assert_eq!(output.stderr, Vec::<u8>::new());
         assert!(!String::from_utf8_lossy(&output.stdout).contains("placeholder-body"));
+    }
+
+    #[test]
+    fn non_utf8_stderr_cannot_bypass_the_stdout_safe_cut() {
+        let secret = "u".repeat(48);
+        let secret_values = [secret];
+        let filler = vec![b'#'; 64];
+        // A redacted stream whose capture stopped mid-secret keeps a trailing
+        // prefix of the secret, exactly as the longer-than-lookahead pipeline
+        // leaves it; only the trailing-prefix clamp can remove it.
+        let partial_secret_bytes = 28;
+        let mut stdout = filler.clone();
+        stdout.extend_from_slice(&secret_values[0].as_bytes()[..partial_secret_bytes]);
+        let stderr = b"err\xFF".to_vec();
+        let raw_output_bytes = stdout.len() + stderr.len();
+        let output = ScriptOutput::completed(Some(0), stdout, stderr);
+
+        let bounded = bounded_redacted_script_output(
+            output,
+            MAX_EXEC_OUTPUT_BYTES,
+            &secret_values,
+            true,
+            raw_output_bytes,
+        );
+
+        assert!(bounded.truncated);
+        assert_eq!(bounded.stdout, filler);
+        // The undecodable error stream is decoded and cut like any other
+        // stream instead of pushing both streams past every secret-aware cut.
+        assert_eq!(bounded.stderr, b"err".to_vec());
+    }
+
+    #[test]
+    fn non_utf8_stdout_cannot_bypass_the_incomplete_pem_pass() {
+        let mut stdout = Vec::new();
+        stdout.extend_from_slice(b"prefix ");
+        stdout.extend_from_slice(b"-----BEGIN ");
+        stdout.extend_from_slice(b"PRIVATE KEY-----\n");
+        stdout.extend_from_slice(b"syntheticbody\n");
+        stdout.push(0xFF);
+
+        let redacted = redact_incomplete_pem_bytes(stdout);
+
+        let mut expected = b"prefix [REDACTED]\n".to_vec();
+        expected.extend_from_slice(String::from_utf8_lossy(&[0xFF]).as_bytes());
+        assert_eq!(redacted, expected);
     }
 
     #[test]
@@ -4214,6 +4319,36 @@ mod tests {
             .unwrap();
         prune_grants(&mut inner, after_ttl);
         assert!(!inner.closed.contains_key(&identity));
+    }
+
+    #[test]
+    fn record_closed_re_records_a_lapsed_tombstone_for_a_fresh_ttl() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ExecGrantStore::default();
+        let revoked = request(directory.path(), "lapsed-tombstone-refresh");
+        let identity = call_identity_key(&revoked);
+        let now = Instant::now();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            // A tombstone whose retention already lapsed, with no intervening
+            // store operation having pruned it away yet.
+            inner.closed.insert(
+                identity.clone(),
+                now.checked_sub(Duration::from_millis(1)).unwrap(),
+            );
+        }
+        {
+            let mut inner = store.inner.lock().unwrap();
+            record_closed(&mut inner, &revoked, now).unwrap();
+            assert_eq!(
+                inner.closed.get(&identity).copied(),
+                now.checked_add(DEFAULT_GRANT_TTL)
+            );
+        }
+        // The refreshed tombstone keeps refusing a re-issue inside the new
+        // grant TTL window instead of expiring in the past.
+        let error = store.issue(revoked).unwrap_err();
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
     }
 
     #[test]
