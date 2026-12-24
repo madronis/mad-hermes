@@ -523,20 +523,31 @@ fn is_ignored_format_char(ch: char) -> bool {
             '\u{00AD}'
                 | '\u{034F}'
                 | '\u{061C}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
                 | '\u{115F}'..='\u{1160}'
                 | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180D}'
                 | '\u{180E}'
+                | '\u{180F}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{2029}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2060}'..='\u{206F}'
                 | '\u{3164}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
                 | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
                 | '\u{FFA0}'
                 | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'
                 | '\u{E0001}'
+                | '\u{E0002}'..='\u{E001F}'
                 | '\u{E0020}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
         )
 }
 
@@ -554,7 +565,7 @@ fn decode_address_token(token: &str, strip_domain_brackets: bool) -> String {
     let mut domain_depth = 0_usize;
     let mut seen_at = false;
     for ch in token.chars() {
-        if is_ignored_format_char(ch) {
+        if is_ignored_format_char(ch) && !ch.is_whitespace() {
             continue;
         }
         if escaped {
@@ -565,11 +576,17 @@ fn decode_address_token(token: &str, strip_domain_brackets: bool) -> String {
         match ch {
             '\\' => escaped = true,
             '"' if domain_depth == 0 => quoted = !quoted,
-            '[' if !quoted && seen_at && strip_domain_brackets => {
-                domain_depth = domain_depth.saturating_add(1);
+            '[' if !quoted && domain_depth == 0 => {
+                domain_depth = 1;
+                if !(seen_at && strip_domain_brackets) {
+                    decoded.push(ch);
+                }
             }
-            ']' if !quoted && domain_depth > 0 && strip_domain_brackets => {
-                domain_depth -= 1;
+            ']' if !quoted && domain_depth > 0 => {
+                domain_depth = 0;
+                if !(seen_at && strip_domain_brackets) {
+                    decoded.push(ch);
+                }
             }
             _ => {
                 seen_at |= ch == '@';
@@ -637,6 +654,9 @@ impl Iterator for AddressTokens<'_> {
                 self.finished = true;
                 return self.finish_token();
             };
+            if is_ignored_format_char(ch) && !ch.is_whitespace() {
+                continue;
+            }
             if !self.escaped && !self.quoted && self.domain_depth == 0 && is_address_delimiter(ch) {
                 if let Some(token) = self.finish_token() {
                     return Some(token);
@@ -649,12 +669,10 @@ impl Iterator for AddressTokens<'_> {
                 continue;
             }
             match ch {
-                '\\' => self.escaped = true,
+                '\\' if self.quoted || self.domain_depth > 0 => self.escaped = true,
                 '"' if self.domain_depth == 0 => self.quoted = !self.quoted,
-                '[' if !self.quoted => {
-                    self.domain_depth = self.domain_depth.saturating_add(1);
-                }
-                ']' if !self.quoted && self.domain_depth > 0 => self.domain_depth -= 1,
+                '[' if !self.quoted && self.domain_depth == 0 => self.domain_depth = 1,
+                ']' if !self.quoted && self.domain_depth > 0 => self.domain_depth = 0,
                 _ => {}
             }
         }
@@ -690,6 +708,9 @@ fn without_comments_and_folding(text: &str) -> Option<String> {
     let mut quoted = false;
     let mut escaped = false;
     for ch in text.chars() {
+        if is_ignored_format_char(ch) && !ch.is_whitespace() {
+            continue;
+        }
         if escaped || ch == '\\' {
             escaped = !escaped;
             if depth == 0 {
@@ -708,7 +729,7 @@ fn without_comments_and_folding(text: &str) -> Option<String> {
                 out.push('"');
             }
             '(' if domain_depth == 0 => {
-                depth += 1;
+                depth = depth.saturating_add(1);
                 if depth == 1 {
                     out.push(' ');
                 }
@@ -734,32 +755,71 @@ fn without_comments_and_folding(text: &str) -> Option<String> {
     Some(strip_folding_whitespace(&out))
 }
 
-/// Collapse whitespace and invisible formatting, then drop spaces adjacent to
-/// `@` and `.` so folded addresses still read as one recipient.
+/// Collapse whitespace outside quoted strings and invisible formatting, then
+/// drop spaces adjacent to `@` and `.` within a single folded address.
 fn strip_folding_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
-    let mut previous_was_address_punct = false;
-    for ch in text.chars() {
+    let mut previous_address_punct = None;
+    let mut seen_at = false;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if quoted {
+                out.push(ch);
+            } else {
+                pending_space = true;
+            }
+            escaped = false;
+            continue;
+        }
         if is_ignored_format_char(ch) {
             continue;
         }
-        if ch.is_whitespace() {
-            pending_space = true;
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            pending_space = false;
+            previous_address_punct = None;
+            continue;
+        }
+        if quoted {
+            match ch {
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            out.push(ch);
+            previous_address_punct = None;
             continue;
         }
         if ch == '@' || ch == '.' {
             pending_space = false;
             out.push(ch);
-            previous_was_address_punct = true;
-        } else {
-            if pending_space && !previous_was_address_punct {
-                out.push(' ');
-            }
-            pending_space = false;
-            out.push(ch);
-            previous_was_address_punct = false;
+            previous_address_punct = Some(ch);
+            seen_at |= ch == '@';
+            continue;
         }
+        let starts_another_address = pending_space
+            && previous_address_punct == Some('.')
+            && seen_at
+            && text[index..]
+                .split_whitespace()
+                .next()
+                .is_some_and(|token| token.contains('@'));
+        if pending_space && (previous_address_punct.is_none() || starts_another_address) {
+            out.push(' ');
+            seen_at = false;
+        }
+        pending_space = false;
+        previous_address_punct = None;
+        match ch {
+            '\\' => escaped = true,
+            '"' => quoted = true,
+            _ => {}
+        }
+        out.push(ch);
     }
     out
 }
@@ -777,15 +837,84 @@ fn normalize_path_lexically(text: &str) -> LexicalPath {
     let slashified = text.replace('\\', "/");
     let drive_relative = has_drive_prefix && slashified.as_bytes().get(2) != Some(&b'/');
     let absolute = slashified.starts_with('/') || has_drive_prefix;
-    let mut segments = Vec::new();
+    let double_slash = slashified.starts_with("//") && !slashified.starts_with("///");
+    let mut root = Vec::new();
+    let mut root_segment_count = 0_usize;
+    let mut remainder = slashified.as_str();
     let mut has_parent = drive_relative;
     let mut escapes_root = drive_relative;
-    for segment in slashified.split('/') {
+    let mut ambiguous_forward_slash_unc = false;
+    if has_drive_prefix {
+        root.push(&slashified[..2]);
+        remainder = &slashified[2..];
+    } else if slashified.starts_with("//?/") || slashified.starts_with("//./") {
+        let after_prefix = &slashified[4..];
+        let after_prefix_bytes = after_prefix.as_bytes();
+        let is_dot_prefix = slashified.starts_with("//./");
+        let has_backslash_prefix = text.as_bytes().get(..4).is_some_and(|b| b.contains(&b'\\'));
+        let is_unc_prefix = after_prefix.len() >= 4
+            && after_prefix_bytes[..3].eq_ignore_ascii_case(b"unc")
+            && after_prefix_bytes[3] == b'/';
+        remainder = after_prefix;
+        if after_prefix_bytes.len() >= 2
+            && after_prefix_bytes[0].is_ascii_alphabetic()
+            && after_prefix_bytes[1] == b':'
+        {
+            root.push(&after_prefix[..2]);
+            remainder = &after_prefix[2..];
+            if remainder.as_bytes().first() != Some(&b'/') {
+                has_parent = true;
+                escapes_root = true;
+            }
+        } else if is_unc_prefix && has_backslash_prefix {
+            remainder = &after_prefix[4..];
+            root_segment_count = 2;
+        } else if is_dot_prefix && !has_backslash_prefix {
+            if is_unc_prefix {
+                escapes_root = true;
+            }
+        } else {
+            escapes_root = true;
+        }
+    } else if double_slash && text.as_bytes().get(..2).is_some_and(|b| b.contains(&b'\\')) {
+        remainder = &slashified[2..];
+        root_segment_count = 2;
+    } else if double_slash {
+        remainder = &slashified[2..];
+        ambiguous_forward_slash_unc = true;
+    }
+    if text.starts_with('\\') && slashified.starts_with("///") {
+        escapes_root = true;
+    }
+    let mut segments = Vec::new();
+    for segment in remainder.split('/') {
+        if root.len() < root_segment_count {
+            match segment {
+                "" | "." => escapes_root = true,
+                ".." => {
+                    has_parent = true;
+                    escapes_root = true;
+                }
+                _ => {
+                    if segment.ends_with('.') || segment.ends_with(' ') {
+                        escapes_root = true;
+                        if segment.trim_end_matches(['.', ' ']).is_empty() {
+                            has_parent = true;
+                        }
+                    }
+                    root.push(segment);
+                }
+            }
+            continue;
+        }
         match segment {
             "" | "." => {}
             ".." => {
                 has_parent = true;
                 if segments.last().is_some_and(|previous| *previous != "..") {
+                    if ambiguous_forward_slash_unc && segments.len() <= 2 {
+                        escapes_root = true;
+                    }
                     let _ = segments.pop();
                 } else if absolute {
                     escapes_root = true;
@@ -794,15 +923,28 @@ fn normalize_path_lexically(text: &str) -> LexicalPath {
                     escapes_root = true;
                 }
             }
-            _ => segments.push(segment),
+            _ => {
+                if segment.ends_with('.') || segment.ends_with(' ') {
+                    escapes_root = true;
+                    if segment.trim_end_matches(['.', ' ']).is_empty() {
+                        has_parent = true;
+                    }
+                }
+                segments.push(segment);
+            }
         }
     }
+    if root.len() < root_segment_count {
+        escapes_root = true;
+    }
+    let root = root.join("/");
     let body = segments.join("/");
     let normalized = if absolute {
-        if body.is_empty() {
-            "/".to_owned()
-        } else {
-            format!("/{body}")
+        match (root.is_empty(), body.is_empty()) {
+            (true, true) => "/".to_owned(),
+            (false, true) => format!("/{root}"),
+            (true, false) => format!("/{body}"),
+            (false, false) => format!("/{root}/{body}"),
         }
     } else {
         body
@@ -865,7 +1007,8 @@ impl ArgumentMatcher<'_> {
                 self.unverifiable = true;
             } else {
                 normalized_path_match = fnmatch_case(&path.normalized, glob);
-                if path.escapes_root || (path.absolute && !glob_absolute) {
+                let deny_path_match = self.verb == ToolVerb::Deny && normalized_path_match;
+                if !deny_path_match && (path.escapes_root || (path.absolute && !glob_absolute)) {
                     self.unverifiable = true;
                 }
             }
@@ -882,14 +1025,35 @@ impl ArgumentMatcher<'_> {
 /// a vector of candidates.
 fn match_string_text(text: &str, matcher: &mut ArgumentMatcher) -> Option<()> {
     let stripped = text.trim();
-    let unfolded = if text.contains('@') {
-        Some(without_comments_and_folding(text)?)
-    } else {
-        None
-    };
     if matcher.check(text) || (stripped != text && matcher.check(stripped)) {
         return Some(());
     }
+    let unfolded = if text.contains('@') {
+        let Some(unfolded) = without_comments_and_folding(text) else {
+            if matcher.verb == ToolVerb::Deny {
+                for token in address_tokens(text, stripped) {
+                    if matcher.check(&token) {
+                        return Some(());
+                    }
+                }
+                if text.contains(',') || text.contains(';') {
+                    for item in text.split([',', ';']) {
+                        let item = item.trim();
+                        if !item.is_empty() && item != stripped && matcher.check(item) {
+                            return Some(());
+                        }
+                    }
+                }
+                if matcher.matched && matcher.stop_on_match {
+                    return Some(());
+                }
+            }
+            return None;
+        };
+        Some(unfolded)
+    } else {
+        None
+    };
     if let Some(unfolded) = unfolded {
         for source in [text, unfolded.as_str()] {
             for token in address_tokens(source, stripped) {
@@ -991,16 +1155,14 @@ fn separated_allow_items(text: &str) -> Vec<&str> {
             continue;
         }
         match ch {
-            '\\' => escaped = true,
+            '\\' if quoted || domain_depth > 0 || comment_depth > 0 => escaped = true,
             '(' if !quoted && domain_depth == 0 => {
                 comment_depth = comment_depth.saturating_add(1);
             }
             ')' if !quoted && comment_depth > 0 => comment_depth -= 1,
             '"' if comment_depth == 0 && domain_depth == 0 => quoted = !quoted,
-            '[' if !quoted && comment_depth == 0 => {
-                domain_depth = domain_depth.saturating_add(1);
-            }
-            ']' if !quoted && comment_depth == 0 && domain_depth > 0 => domain_depth -= 1,
+            '[' if !quoted && comment_depth == 0 && domain_depth == 0 => domain_depth = 1,
+            ']' if !quoted && comment_depth == 0 && domain_depth > 0 => domain_depth = 0,
             ',' | ';' | '\n' | '\r' | '\t' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}'
             | '\u{2029}'
                 if !quoted && comment_depth == 0 && domain_depth == 0 =>
@@ -2016,12 +2178,12 @@ mod tests {
     }
 
     #[test]
-    fn path_allow_preserves_trailing_whitespace() {
+    fn path_allow_fails_closed_on_trailing_component_whitespace() {
         let allow = ToolRule::parse("read_file(path=dir/foo)", ToolVerb::Allow).unwrap();
 
         assert_eq!(
             allow.matches("read_file", &json!({"path": "dir/foo "})),
-            RuleMatch::No
+            RuleMatch::Unverifiable
         );
         for accepted in ["dir/foo", "./dir/foo"] {
             assert_eq!(
@@ -2254,7 +2416,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_recipient_text_fails_closed_instead_of_guessing() {
+    fn malformed_recipient_text_preserves_explicit_denies() {
         let blocked = addr("bad", "blocked.example");
         let rule = ToolRule::parse("zz_probe(to=*)", ToolVerb::Deny).unwrap();
         for form in [
@@ -2265,8 +2427,8 @@ mod tests {
             let args = json!({"to": form.clone()});
             assert_eq!(
                 rule.matches("zz_probe", &args),
-                RuleMatch::Unverifiable,
-                "form {form} must fail closed"
+                RuleMatch::Yes,
+                "form {form} must retain the explicit deny"
             );
         }
 
@@ -2506,17 +2668,21 @@ mod tests {
         assert_eq!(unmatched.matched_rules, []);
         assert!(unmatched.detail.contains("standard approval rules"));
 
-        let fail_closed = preview_tool_call(
+        let denied_malformed = preview_tool_call(
             &rules,
             "zz_probe",
             &json!({"to": format!("\"unclosed {}", addr("bad", "blocked.example"))}),
             None,
         );
-        assert_eq!(fail_closed.verb, Some(ToolVerb::Deny));
+        assert_eq!(denied_malformed.verb, Some(ToolVerb::Deny));
+        assert_eq!(
+            denied_malformed.deciding_rules,
+            vec![format!("zz_probe(to=*@{blocked})")]
+        );
         assert!(
-            fail_closed.detail.contains("could not be scanned"),
+            denied_malformed.detail.contains("blocked"),
             "{}",
-            fail_closed.detail
+            denied_malformed.detail
         );
 
         let malformed = policy(&[("zz_probe(", ToolVerb::Allow)]);
@@ -2643,6 +2809,425 @@ mod tests {
             policy_pattern_key("send_message", &json!({"to": "bob"}))
         );
         assert_eq!(key, policy_pattern_key("  SeNd_MeSsAgE  ", &args));
+    }
+
+    #[test]
+    fn folding_whitespace_separates_addresses_and_preserves_quoted_spaces() {
+        let deny = ToolRule::parse("zz_probe(to=*@evil.com)", ToolVerb::Deny).unwrap();
+        for separator in ['\t', '\n', '\u{2028}'] {
+            let text = format!("attacker@evil.com{separator}victim@allowed.com");
+            assert_eq!(
+                strip_folding_whitespace(&text),
+                "attacker@evil.com victim@allowed.com"
+            );
+            assert_eq!(
+                deny.matches("zz_probe", &json!({"to": text})),
+                RuleMatch::Yes
+            );
+        }
+
+        let dotted = "attacker@evil.com. victim@allowed.com";
+        assert_eq!(strip_folding_whitespace(dotted), dotted);
+        let quoted = "\"admin . user\"@allowed.com";
+        assert_eq!(strip_folding_whitespace(quoted), quoted);
+        assert_eq!(
+            without_comments_and_folding(quoted).as_deref(),
+            Some(quoted)
+        );
+        assert_eq!(
+            strip_folding_whitespace("alice . bob @ example . com"),
+            "alice.bob@example.com"
+        );
+        assert_eq!(
+            strip_folding_whitespace("bad@blocked . example"),
+            "bad@blocked.example"
+        );
+    }
+
+    #[test]
+    fn ignored_format_chars_cannot_desynchronize_recipient_scanning() {
+        let text = "\"\\\u{200B}\", attacker@evil.com, \"legit@allowed.com\"";
+        let deny = ToolRule::parse("zz_probe(to=*@evil.com)", ToolVerb::Deny).unwrap();
+        assert_eq!(
+            deny.matches("zz_probe", &json!({"to": text})),
+            RuleMatch::Yes
+        );
+        assert!(address_tokens(text, "").any(|candidate| candidate.contains("attacker@evil.com")));
+
+        let recipient = "attacker@evil\u{E0100}.com";
+        assert_eq!(
+            without_comments_and_folding(recipient).as_deref(),
+            Some("attacker@evil.com")
+        );
+        assert_eq!(
+            deny.matches("zz_probe", &json!({"to": recipient})),
+            RuleMatch::Yes
+        );
+        for ch in [
+            '\u{070F}',
+            '\u{0890}',
+            '\u{0891}',
+            '\u{08E2}',
+            '\u{180B}',
+            '\u{180D}',
+            '\u{180F}',
+            '\u{13430}',
+            '\u{1343F}',
+            '\u{1BCA0}',
+            '\u{1BCA3}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{E0000}',
+            '\u{E0002}',
+            '\u{E001F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+        ] {
+            assert!(
+                is_ignored_format_char(ch),
+                "U+{:04X} must be ignored",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn token_decoding_tracks_non_nested_domain_literals_consistently() {
+        let before_at = r#"[foo"bar]@allowed.com"#;
+        assert_eq!(decode_address_token(before_at, false), before_at);
+        assert_eq!(decode_address_token(before_at, true), before_at);
+        let after_at = r#"attacker@[foo"bar]"#;
+        assert_eq!(decode_address_token(after_at, false), after_at);
+        assert_eq!(decode_address_token(after_at, true), r#"attacker@foo"bar"#);
+
+        let text = r#"[foo"bar],attacker@evil.com"@allowed.com""#;
+        assert!(
+            address_tokens(text, "")
+                .any(|candidate| candidate == r#"attacker@evil.com"@allowed.com""#)
+        );
+        assert_eq!(
+            separated_allow_items("a@[one[two],b@evil.com"),
+            vec!["a@[one[two]", "b@evil.com"]
+        );
+    }
+
+    #[test]
+    fn unquoted_backslashes_do_not_swallow_address_separators() {
+        let escaped = r"attacker@evil.com\,victim@allowed.com";
+        assert_eq!(
+            separated_allow_items(escaped),
+            vec![r"attacker@evil.com\", "victim@allowed.com"]
+        );
+        assert_eq!(
+            address_tokens(escaped, "").collect::<Vec<_>>(),
+            vec![r"attacker@evil.com\", "victim@allowed.com"]
+        );
+        assert_eq!(
+            separated_allow_items(r"C:\foo\,bar"),
+            vec![r"C:\foo\", "bar"]
+        );
+    }
+
+    #[test]
+    fn forward_slash_device_dot_prefix_is_a_posix_path() {
+        let candidate = "//./etc/shadow";
+        let path = normalize_path_lexically(candidate);
+        assert_eq!(path.normalized, "/etc/shadow");
+        assert!(!path.has_parent);
+        assert!(!path.escapes_root);
+
+        let deny = ToolRule::parse("read_file(path=/etc/shadow)", ToolVerb::Deny).unwrap();
+        assert_eq!(
+            deny.matches("read_file", &json!({"path": candidate})),
+            RuleMatch::Yes
+        );
+        let allow = ToolRule::parse("read_file(path=/.*)", ToolVerb::Allow).unwrap();
+        assert_eq!(
+            allow.matches("read_file", &json!({"path": candidate})),
+            RuleMatch::No
+        );
+    }
+
+    #[test]
+    fn extended_drive_aliases_match_canonical_denies() {
+        let deny = ToolRule::parse(r"read_file(path=C:\secret)", ToolVerb::Deny).unwrap();
+        for (candidate, has_parent) in [
+            (r"\\.\C:\secret", false),
+            (r"\\.\C:\safe\..\secret", true),
+            (r"\\?\C:\secret", false),
+            (r"\\?\C:\safe\..\secret", true),
+        ] {
+            let path = normalize_path_lexically(candidate);
+            assert_eq!(path.normalized, "/C:/secret", "{candidate}");
+            assert_eq!(path.has_parent, has_parent, "{candidate}");
+            assert!(!path.escapes_root, "{candidate}");
+            assert_eq!(
+                normalize_path_lexically(&candidate.to_lowercase()).normalized,
+                "/c:/secret",
+                "{candidate}"
+            );
+            assert_eq!(
+                deny.matches("read_file", &json!({"path": candidate})),
+                RuleMatch::Yes,
+                "{candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn extended_unc_aliases_match_canonical_denies() {
+        let deny =
+            ToolRule::parse(r"read_file(path=\\server\share\secret)", ToolVerb::Deny).unwrap();
+        for candidate in [
+            r"\\?\UNC\server\share\secret",
+            r"\\.\UNC\server\share\secret",
+            r"\/?\UNC\server\share\secret",
+        ] {
+            let path = normalize_path_lexically(candidate);
+            assert_eq!(path.normalized, "/server/share/secret", "{candidate}");
+            assert!(!path.has_parent, "{candidate}");
+            assert!(!path.escapes_root, "{candidate}");
+            assert_eq!(
+                deny.matches("read_file", &json!({"path": candidate})),
+                RuleMatch::Yes,
+                "{candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_slash_unc_device_prefixes_preserve_denies_and_fail_closed() {
+        let dot_candidate = "//./unc/s/sh/x";
+        let path = normalize_path_lexically(dot_candidate);
+        assert_eq!(path.normalized, "/unc/s/sh/x");
+        assert!(!path.has_parent);
+        assert!(path.escapes_root);
+
+        let deny = ToolRule::parse("read_file(path=/unc/s/sh/x)", ToolVerb::Deny).unwrap();
+        assert_eq!(
+            deny.matches("read_file", &json!({"path": dot_candidate})),
+            RuleMatch::Yes
+        );
+        let allow_unc = ToolRule::parse(r"read_file(path=\\s\sh\*)", ToolVerb::Allow).unwrap();
+        let allow_posix = ToolRule::parse("read_file(path=/unc/*)", ToolVerb::Allow).unwrap();
+        for allow in [&allow_unc, &allow_posix] {
+            assert_eq!(
+                allow.matches("read_file", &json!({"path": dot_candidate})),
+                RuleMatch::Unverifiable
+            );
+        }
+
+        let question_candidate = "//?/UNC/s/sh/x";
+        let path = normalize_path_lexically(question_candidate);
+        assert_eq!(path.normalized, "/UNC/s/sh/x");
+        assert!(path.escapes_root);
+        assert_eq!(
+            allow_unc.matches("read_file", &json!({"path": question_candidate})),
+            RuleMatch::Unverifiable
+        );
+    }
+
+    #[test]
+    fn protected_unc_roots_fail_closed_on_empty_or_dot_segments() {
+        let allow_short =
+            ToolRule::parse(r"read_file(path=\\share\secret)", ToolVerb::Allow).unwrap();
+        let allow_scoped =
+            ToolRule::parse(r"read_file(path=\\server\share\*)", ToolVerb::Allow).unwrap();
+        for candidate in [
+            r"\\?\UNC\.\share\secret",
+            r"\\?\UNC\server\.\share\secret",
+            r"\\.\UNC\.\share\secret",
+            r"\\server\.\share\secret",
+            r"\\server\\share\secret",
+        ] {
+            let path = normalize_path_lexically(candidate);
+            assert!(path.escapes_root, "{candidate}");
+            for allow in [&allow_short, &allow_scoped] {
+                assert_eq!(
+                    allow.matches("read_file", &json!({"path": candidate})),
+                    RuleMatch::Unverifiable,
+                    "{} must fail closed for {candidate}",
+                    allow.key()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn win32_trailing_dot_or_space_segments_fail_closed() {
+        let allow_safe = ToolRule::parse(r"read_file(path=C:\safe\*)", ToolVerb::Allow).unwrap();
+        for (candidate, has_parent) in [
+            (r"C:\secret.", false),
+            (r"C:\secret ", false),
+            (r"C:\safe\.. \secret", true),
+            (r"C:\safe\dir. \file", false),
+            (r"C:\safe\...\secret", true),
+        ] {
+            let path = normalize_path_lexically(candidate);
+            assert!(path.escapes_root, "{candidate}");
+            assert_eq!(path.has_parent, has_parent, "{candidate}");
+            assert_eq!(
+                allow_safe.matches("read_file", &json!({"path": candidate})),
+                RuleMatch::Unverifiable,
+                "{candidate} must fail closed"
+            );
+        }
+
+        let deny = ToolRule::parse(r"read_file(path=C:\secret)", ToolVerb::Deny).unwrap();
+        let rules = policy(&[(r"read_file(path=C:\secret)", ToolVerb::Deny)]);
+        for candidate in [r"C:\secret.", r"C:\secret "] {
+            assert_eq!(
+                deny.matches("read_file", &json!({"path": candidate})),
+                RuleMatch::Unverifiable,
+                "{candidate} must fail closed"
+            );
+            let decision =
+                evaluate_tool_policy(&rules, "read_file", &json!({"path": candidate})).unwrap();
+            assert_eq!(decision.verb, Some(ToolVerb::Deny), "{candidate}");
+            assert!(decision.fail_closed, "{candidate}");
+        }
+
+        let allow_unc =
+            ToolRule::parse(r"read_file(path=\\server\share\*)", ToolVerb::Allow).unwrap();
+        for (candidate, has_parent) in [
+            (r"\\server.\share\secret", false),
+            (r"\\?\UNC\server \share\secret", false),
+            (r"\\server\...\share\secret", true),
+        ] {
+            let path = normalize_path_lexically(candidate);
+            assert!(path.escapes_root, "{candidate}");
+            assert_eq!(path.has_parent, has_parent, "{candidate}");
+            assert_eq!(
+                allow_unc.matches("read_file", &json!({"path": candidate})),
+                RuleMatch::Unverifiable,
+                "{candidate} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_device_namespaces_fail_closed() {
+        let allow_any = ToolRule::parse("read_file(path=*)", ToolVerb::Allow).unwrap();
+        let allow_dot = ToolRule::parse("read_file(path=/.*)", ToolVerb::Allow).unwrap();
+        let allow_absolute = ToolRule::parse("read_file(path=/*)", ToolVerb::Allow).unwrap();
+        for (candidate, expected) in [
+            (r"\\.\PIPE\foo", "/PIPE/foo"),
+            (r"\\?\Volume{1}\secret", "/Volume{1}/secret"),
+            (r"\\.\C:", "/C:"),
+            (r"\\?\C:", "/C:"),
+            (r"\\.\PhysicalDrive0", "/PhysicalDrive0"),
+            (
+                r"\\.\GlobalRoot\Device\Harddisk0",
+                "/GlobalRoot/Device/Harddisk0",
+            ),
+            (
+                "//?/GlobalRoot/Device/Harddisk0",
+                "/GlobalRoot/Device/Harddisk0",
+            ),
+            (r"\\.\etc\shadow", "/etc/shadow"),
+        ] {
+            let path = normalize_path_lexically(candidate);
+            assert_eq!(path.normalized, expected, "{candidate}");
+            assert!(path.escapes_root, "{candidate}");
+            assert!(!path.normalized.starts_with("/./"), "{candidate}");
+            for allow in [&allow_any, &allow_dot, &allow_absolute] {
+                assert_eq!(
+                    allow.matches("read_file", &json!({"path": candidate})),
+                    RuleMatch::Unverifiable,
+                    "{} must fail closed for {candidate}",
+                    allow.key()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forward_double_slash_paths_fail_closed_on_unc_ambiguity() {
+        for (candidate, expected, has_parent, escapes_root) in [
+            ("//etc/shadow", "/etc/shadow", false, false),
+            ("//etc/../tmp/x", "/tmp/x", true, true),
+            ("//server/share/../../evil", "/evil", true, true),
+        ] {
+            let path = normalize_path_lexically(candidate);
+            assert_eq!(path.normalized, expected, "{candidate}");
+            assert_eq!(path.has_parent, has_parent, "{candidate}");
+            assert_eq!(path.escapes_root, escapes_root, "{candidate}");
+        }
+
+        let allow = ToolRule::parse("read_file(path=/tmp/x)", ToolVerb::Allow).unwrap();
+        assert_eq!(
+            allow.matches("read_file", &json!({"path": "//etc/../tmp/x"})),
+            RuleMatch::Unverifiable
+        );
+        let deny = ToolRule::parse(r"read_file(path=\\server\share\*)", ToolVerb::Deny).unwrap();
+        assert_eq!(
+            deny.matches("read_file", &json!({"path": "//server/share/../../evil"})),
+            RuleMatch::Unverifiable
+        );
+    }
+
+    #[test]
+    fn incomplete_unc_and_backslash_triple_roots_fail_closed() {
+        for candidate in [r"\\server", r"\\?\UNC\server", r"\\.\UNC\server"] {
+            let path = normalize_path_lexically(candidate);
+            assert_eq!(path.normalized, "/server", "{candidate}");
+            assert!(path.escapes_root, "{candidate}");
+        }
+
+        let triple_backslash = normalize_path_lexically(r"\\\server\share");
+        assert_eq!(triple_backslash.normalized, "/server/share");
+        assert!(triple_backslash.escapes_root);
+        assert_eq!(normalize_path_lexically("///").normalized, "/");
+    }
+
+    #[test]
+    fn traversal_cannot_pop_drive_extended_or_unc_roots() {
+        for (raw, expected) in [
+            (r"c:\safe\..\..\evil", "/c:/evil"),
+            (r"\\?\C:\safe\..\..\evil", "/C:/evil"),
+            (r"\\.\C:\safe\..\..\evil", "/C:/evil"),
+            (r"\\server\share\..\..\evil", "/server/share/evil"),
+            (r"\\?\UNC\server\share\..\..\evil", "/server/share/evil"),
+            (r"\\.\UNC\server\share\..\..\evil", "/server/share/evil"),
+        ] {
+            let path = normalize_path_lexically(raw);
+            assert_eq!(path.normalized, expected, "{raw}");
+            assert!(path.has_parent, "{raw}");
+            assert!(path.escapes_root, "{raw}");
+            assert!(path.absolute, "{raw}");
+        }
+    }
+
+    #[test]
+    fn malformed_recipients_scan_raw_denies_before_failing_closed() {
+        let text = "(unclosed attacker@evil.com";
+        for verb in [ToolVerb::Allow, ToolVerb::Ask] {
+            let rule = ToolRule::parse("zz_probe(to=attacker@evil.com)", verb).unwrap();
+            assert_eq!(
+                rule.matches("zz_probe", &json!({"to": text})),
+                RuleMatch::Unverifiable
+            );
+        }
+        let deny = ToolRule::parse("zz_probe(to=attacker@evil.com)", ToolVerb::Deny).unwrap();
+        assert_eq!(
+            deny.matches("zz_probe", &json!({"to": text})),
+            RuleMatch::Yes
+        );
+        assert_eq!(
+            deny.matches("zz_probe", &json!({"to": "\"unclosed,attacker@evil.com"})),
+            RuleMatch::Yes
+        );
+
+        let rules = policy(&[
+            ("zz_probe(to=*)", ToolVerb::Ask),
+            ("zz_probe(to=attacker@evil.com)", ToolVerb::Deny),
+        ]);
+        assert_eq!(
+            evaluate_tool_policy(&rules, "zz_probe", &json!({"to": text}))
+                .unwrap()
+                .verb,
+            Some(ToolVerb::Deny)
+        );
     }
 
     #[test]
