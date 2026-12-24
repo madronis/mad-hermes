@@ -17,7 +17,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::iter::Peekable;
 use std::path::{Component, Path, PathBuf};
+use std::str::Chars;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hermes_core::{HermesError, HermesResult, reject_yaml_aliases};
@@ -1517,106 +1519,542 @@ pub const MAX_PLUGIN_MANIFEST_LINES: usize = 8_192;
 /// recursion.
 pub const MAX_MANIFEST_YAML_DEPTH: usize = 32;
 
+/// Iterator over YAML 1.2 line breaks: `\r\n`, `\n`, and lone `\r`.
+///
+/// `str::lines` splits only on `\n` and `\r\n`, but YAML 1.2 (like `libyaml`)
+/// treats every carriage return as a line break too. Splitting on lone `\r`
+/// keeps a comment on one logical line from hiding the rest of the payload
+/// from the depth scan and the line limit.
+struct YamlLines<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for YamlLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rest = self.rest;
+        if rest.is_empty() {
+            return None;
+        }
+        let Some(index) = rest.find(['\r', '\n']) else {
+            self.rest = "";
+            return Some(rest);
+        };
+        // `\r\n` is one line break, never a break plus a blank line.
+        let break_len = if rest[index..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+        self.rest = &rest[index + break_len..];
+        Some(&rest[..index])
+    }
+}
+
+/// The logical lines of a YAML document: `\r\n`, `\n`, and lone `\r` all end
+/// a line, matching YAML 1.2 and `libyaml`.
+fn yaml_lines(text: &str) -> YamlLines<'_> {
+    YamlLines { rest: text }
+}
+
 /// Whether `text` nests deeper than `limit` anywhere: flow brackets (`[`/`{`
-/// outside quotes and comments) are counted across the whole document, compact
-/// block-sequence `- ` chains on one line each add one level, and block
-/// indentation is tracked with a monotonic indent stack - one level per
-/// strictly deeper leading-space indent, never `indent / 2`. A document may
-/// still parse into a value deeper than `limit` (sequences at their parent
-/// key's indent, say), so [`probe_manifest_in_place`] re-checks the parsed
-/// value recursively.
+/// outside quotes and comments) are counted across each document, compact
+/// block-sequence `- ` (or `-\t`) chains on one line each add one level, and
+/// block indentation is tracked with a monotonic indent stack - one level per
+/// strictly deeper leading-space indent, never `indent / 2`. Quoted scalars
+/// swallow line breaks, so the quote state, the escape flag, and the block
+/// depth a scalar opened at carry across lines: a line that begins inside a
+/// quote stays scalar content until the quote actually closes, and only then
+/// are its remaining characters counted. A quoted scalar only opens at a
+/// value, key, or item start - never right after plain scalar characters, so
+/// an apostrophe inside a plain scalar stays content. A plain scalar swallows
+/// line breaks too: it continues on every non-blank line more indented than
+/// the block that owns it (on any line at all for a document-root scalar, and
+/// never past a YAML 1.2 document marker), and while it runs a quote can only
+/// open after the line's own `:` mapping separator ends the scalar - so the
+/// leading `'` or `"` of a continuation line is plain content, never an
+/// opening quote. A line ending in a block scalar header (`|` or `>` where a
+/// node starts, with optional chomping and explicit indentation indicators)
+/// opens a block scalar nested under the column of its owning key or item:
+/// every following line indented at least as far as the first content line -
+/// or past the parent column before any content is seen - is literal content,
+/// scanned for neither quotes nor brackets, and any less-indented line ends
+/// the scalar. A YAML 1.2 document marker (`---` or `...` at column 0) resets
+/// the flow and block depth of the document it ends. A document may still
+/// parse into a value deeper than `limit` (sequences at their parent key's
+/// indent, say), so [`probe_manifest_in_place`] re-checks the parsed value
+/// recursively.
 fn yaml_exceeds_depth(text: &str, limit: usize) -> bool {
-    let mut flow = 0_usize;
+    let mut scan = YamlDepthScan::default();
     // Block indentation levels seen so far; the root sits at indent 0.
     let mut indents: Vec<usize> = vec![0];
-    for line in text.lines() {
-        let body = line.trim_start_matches([' ', '\t']);
-        let indent = line.len() - body.len();
-        // Compact block-sequence markers (`- `, or a bare `-`) each nest one
-        // level deeper on this line.
-        let mut markers = 0_usize;
-        let mut rest = body;
-        while rest == "-" || rest.starts_with("- ") {
-            markers += 1;
-            rest = rest
-                .strip_prefix("- ")
-                .unwrap_or("")
-                .trim_start_matches(' ');
-        }
-        // Blank and comment-only lines never touch the indent stack.
-        if rest.is_empty() || rest.starts_with('#') {
+    // Whether any block structure - a mapping indicator or a sequence
+    // marker - has appeared since the current document started. Until one
+    // does, a line ending on a plain token is a document-root scalar, which
+    // every following line continues.
+    let mut structured = false;
+    for line in yaml_lines(text) {
+        if scan.block_scalar_line(line) {
             continue;
         }
-        // Pop levels shallower than or equal to this line's indent, then push a
-        // strictly deeper indent as one new nesting level.
-        while indents.len() > 1 && indents.last().is_some_and(|top| *top >= indent) {
-            indents.pop();
-        }
-        if indents.last().is_none_or(|top| *top < indent) {
-            indents.push(indent);
-        }
-        let base = (indents.len() - 1).saturating_add(markers);
-        if base > limit {
-            return true;
-        }
-        let mut seen_content = false;
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut escaped = false;
-        let mut previous = '\0';
-        for ch in rest.chars() {
-            if in_single {
-                in_single = ch != '\'';
-                if !in_single {
-                    previous = '\'';
-                }
-                continue;
-            }
-            if in_double {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_double = false;
-                    previous = '"';
-                }
-                continue;
-            }
-            match ch {
-                ' ' | '\t' if !seen_content => {}
-                '#' if previous.is_whitespace() || previous == '\0' => break,
-                '\'' => {
-                    in_single = true;
-                    seen_content = true;
-                }
-                '"' => {
-                    in_double = true;
-                    seen_content = true;
-                }
-                '[' | '{' => {
-                    flow += 1;
-                    seen_content = true;
-                    if flow + base > limit {
-                        return true;
+        // Per-line geometry: the post-strip remainder `rest` with the column
+        // it starts at (`offset`), the compact sequence marker count with the
+        // innermost dash column, and the parent indent a plain scalar
+        // starting on the line belongs to.
+        let mut rest = line;
+        let mut markers = 0_usize;
+        let mut last_dash = 0_usize;
+        let mut parent = 0_usize;
+        let mut continuation = false;
+        // A line that begins inside a quoted scalar is scalar content all
+        // the way to column 0: the indent stack, compact sequence markers,
+        // and `#` comments stay inert until the quote actually closes, and
+        // the depth is the one the scalar opened at (`base` unchanged).
+        if !scan.in_single && !scan.in_double {
+            if let Some(tail) = document_marker_tail(line) {
+                // A YAML 1.2 document marker at column 0 ends the current
+                // document: flow, block depth, and open scalar state start
+                // over, and the rest of the marker line is still
+                // depth-checked.
+                scan.flow = 0;
+                indents = vec![0];
+                scan.plain_scalar = None;
+                structured = false;
+                (rest, markers, last_dash) = strip_sequence_markers(tail, line.len() - tail.len());
+            } else {
+                let body = line.trim_start_matches([' ', '\t']);
+                let indent = line.len() - body.len();
+                // An open plain scalar continues on a non-blank, non-comment
+                // line more indented than its owner - on any line at all when
+                // it owns the document root. Its content is still scanned
+                // for flow, but a quote can only open after the line's own
+                // `:` mapping separator ends the scalar, never at its start.
+                if !body.is_empty()
+                    && !body.starts_with('#')
+                    && scan
+                        .plain_scalar
+                        .is_some_and(|owner| owner.continues(indent))
+                {
+                    continuation = true;
+                    rest = body;
+                } else {
+                    (rest, markers, last_dash) = strip_sequence_markers(body, indent);
+                    // Blank and comment-only lines never touch the indent
+                    // stack; a bare `-` marker line still counts its level.
+                    if markers == 0 && (rest.is_empty() || rest.starts_with('#')) {
+                        continue;
+                    }
+                    // Pop levels shallower than or equal to this line's indent,
+                    // then push a strictly deeper indent as one new nesting level.
+                    while indents.len() > 1 && indents.last().is_some_and(|top| *top >= indent) {
+                        indents.pop();
+                    }
+                    // The block a plain scalar starting on this line belongs
+                    // to: the deepest level above the line's own indent.
+                    parent = indents.last().copied().unwrap_or(0);
+                    if indents.last().is_none_or(|top| *top < indent) {
+                        indents.push(indent);
                     }
                 }
-                ']' | '}' => {
-                    flow = flow.saturating_sub(1);
-                    seen_content = true;
-                }
-                _ => seen_content = true,
             }
-            previous = ch;
+            // A marker line just reset the indent stack to the root, so both
+            // branches share this formula for the active block depth.
+            scan.base = (indents.len() - 1).saturating_add(markers);
+            if scan.base > limit {
+                return true;
+            }
+        }
+        // Every branch leaves `rest` as a suffix of `line`, so this is the
+        // column the scanned content starts at whatever shape the line took.
+        let offset = line.len() - rest.len();
+        if scan.scan_line(rest, limit, !continuation) {
+            return true;
+        }
+        if !scan.in_single && !scan.in_double {
+            if let Some(header) = block_scalar_header(rest) {
+                // The line ends with a block scalar header: the column its
+                // owning content (mapping key or sequence item) starts at is
+                // the parent indent, and an explicit indentation indicator
+                // digit counts from there. A bare sequence-item header (`- |`
+                // with no mapping key before the indicator) is owned by the
+                // dash itself, so its canonical content sits one column past
+                // the dash - not past the indicator.
+                let owner_column = if markers > 0 && rest.starts_with(['|', '>']) {
+                    last_dash
+                } else {
+                    offset
+                };
+                scan.block_scalar = Some(BlockScalarMode {
+                    parent: owner_column,
+                    content_indent: header
+                        .explicit_indent
+                        .map(|digit| owner_column.saturating_add(digit)),
+                });
+                scan.plain_scalar = None;
+            } else if scan.ends_plain {
+                // The line ended on an open plain scalar: remember the block
+                // that owns it - its key's column for a mapping value, the
+                // innermost dash column for a sequence item, the parent
+                // indent for a bare line, or the document root while no
+                // structure has appeared yet. A continuation line keeps the
+                // owner of the scalar it continued.
+                if !continuation {
+                    scan.plain_scalar = Some(if scan.saw_mapping_indicator {
+                        PlainScalarOwner::Block(offset)
+                    } else if markers > 0 {
+                        PlainScalarOwner::Block(last_dash)
+                    } else if !structured {
+                        PlainScalarOwner::Root
+                    } else {
+                        PlainScalarOwner::Block(parent)
+                    });
+                }
+            } else {
+                scan.plain_scalar = None;
+            }
+            structured |= markers > 0 || scan.saw_mapping_indicator;
+        } else {
+            // The line ends inside a quoted scalar: the quote carries the
+            // newline, so no plain scalar is open.
+            scan.plain_scalar = None;
         }
     }
     false
 }
 
+/// The block a multi-line plain scalar belongs to. A document-root scalar
+/// (libyaml keeps its block indent at -1) continues on any line, while a
+/// scalar owned by a block at some column continues only on strictly deeper
+/// lines.
+#[derive(Clone, Copy)]
+enum PlainScalarOwner {
+    /// The scalar is the whole document so far: any non-blank, non-marker
+    /// line continues it.
+    Root,
+    /// The scalar belongs to the block starting at `usize` (a mapping key,
+    /// a sequence dash, or a bare line's parent): only lines indented past
+    /// that column continue it.
+    Block(usize),
+}
+
+impl PlainScalarOwner {
+    /// Whether a line indented `indent` continues a plain scalar owned by
+    /// `self`.
+    fn continues(self, indent: usize) -> bool {
+        match self {
+            Self::Root => true,
+            Self::Block(owner) => indent > owner,
+        }
+    }
+}
+
+/// Open block scalar state: `parent` is the column the scalar's owning
+/// content (the mapping key or sequence item the header follows) starts at,
+/// and `content_indent` is the explicit or auto-detected indentation of the
+/// content itself. A line indented past `parent` before any content is seen,
+/// or at least as far as `content_indent` once it is, is literal content; any
+/// less-indented line ends the scalar.
+#[derive(Clone, Copy)]
+struct BlockScalarMode {
+    parent: usize,
+    content_indent: Option<usize>,
+}
+
+/// Per-line scan state of [`yaml_exceeds_depth`]. A quoted scalar swallows
+/// line breaks, so its open-quote flags, its escape flag, the flow depth, and
+/// the block depth (`base`) it opened at survive the newline; a block scalar
+/// keeps every more-indented line as literal content instead of scanning it;
+/// a plain scalar keeps its owning block across the newline so a continuation
+/// line's leading quote stays plain content.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Default)]
+struct YamlDepthScan {
+    in_single: bool,
+    in_double: bool,
+    escaped: bool,
+    flow: usize,
+    base: usize,
+    block_scalar: Option<BlockScalarMode>,
+    plain_scalar: Option<PlainScalarOwner>,
+    /// Set by [`Self::scan_line`]: the line ended on an open plain token,
+    /// outside quotes and flow.
+    ends_plain: bool,
+    /// Set by [`Self::scan_line`]: the line contained a `:` or `?` mapping
+    /// indicator.
+    saw_mapping_indicator: bool,
+}
+
+impl YamlDepthScan {
+    /// Consume `line` as open block scalar content: blank lines stay, and a
+    /// non-blank line is literal content while it is indented at least as far
+    /// as the scalar's detected content indent - or, before any content has
+    /// been seen, deeper than the parent block that owns the scalar. Anything
+    /// else - a column-0 document marker included - ends the scalar so that
+    /// line is scanned normally.
+    fn block_scalar_line(&mut self, line: &str) -> bool {
+        let Some(mode) = self.block_scalar else {
+            return false;
+        };
+        let body = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - body.len();
+        if body.is_empty() {
+            return true;
+        }
+        if document_marker_tail(line).is_some() {
+            self.block_scalar = None;
+            return false;
+        }
+        let min_indent = mode
+            .content_indent
+            .unwrap_or_else(|| mode.parent.saturating_add(1));
+        if indent >= min_indent {
+            if mode.content_indent.is_none() {
+                self.block_scalar = Some(BlockScalarMode {
+                    content_indent: Some(indent),
+                    ..mode
+                });
+            }
+            return true;
+        }
+        self.block_scalar = None;
+        false
+    }
+
+    /// Scan one line's content for flow brackets past `limit`. A quoted
+    /// scalar only opens where YAML 1.2 allows one to start - at content
+    /// start, or after a mapping separator, a flow boundary, a sequence
+    /// marker, or a tag - never right after plain scalar characters, so an
+    /// apostrophe inside a plain scalar (`it's`) stays plain content. A
+    /// plain-scalar continuation line is content all the way to its own `:`
+    /// separator, so `allow_quote_start` is false for it.
+    fn scan_line(&mut self, rest: &str, limit: usize, allow_quote_start: bool) -> bool {
+        let mut previous = '\0';
+        // A line beginning inside a quote - or inside a plain scalar
+        // continuation - is scalar content until the quote closes, so a new
+        // scalar cannot start there either.
+        let mut can_start_quote = allow_quote_start && !self.in_single && !self.in_double;
+        let mut plain_token = false;
+        self.ends_plain = false;
+        self.saw_mapping_indicator = false;
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if self.in_single {
+                if self.step_single_quote(ch, &mut chars) {
+                    previous = '\'';
+                    can_start_quote = false;
+                }
+                continue;
+            }
+            if self.in_double {
+                if self.step_double_quote(ch) {
+                    previous = '"';
+                    can_start_quote = false;
+                }
+                continue;
+            }
+            let ends_token = chars.peek().is_none_or(|next| matches!(next, ' ' | '\t'));
+            match ch {
+                ' ' | '\t' => {}
+                '#' if previous.is_whitespace() || previous == '\0' => break,
+                '\'' | '"' if can_start_quote => {
+                    if ch == '\'' {
+                        self.in_single = true;
+                    } else {
+                        self.in_double = true;
+                    }
+                    can_start_quote = false;
+                }
+                '!' if can_start_quote => {
+                    // A tag's characters are consumed whole: quotes and
+                    // brackets inside the tag belong to it, and a scalar may
+                    // only start after the whitespace that ends the tag.
+                    while chars.peek().is_some_and(|next| !matches!(next, ' ' | '\t')) {
+                        let _ = chars.next();
+                    }
+                }
+                '[' | '{' => {
+                    self.flow += 1;
+                    can_start_quote = true;
+                    plain_token = false;
+                    if self.flow + self.base > limit {
+                        return true;
+                    }
+                }
+                ']' | '}' => {
+                    self.flow = self.flow.saturating_sub(1);
+                    can_start_quote = false;
+                    plain_token = false;
+                }
+                ',' if self.flow > 0 => {
+                    can_start_quote = true;
+                    plain_token = false;
+                }
+                ':' if ends_token || (self.flow > 0 && !plain_token) => {
+                    can_start_quote = true;
+                    plain_token = false;
+                    self.saw_mapping_indicator = true;
+                }
+                '?' if can_start_quote && (self.flow > 0 || ends_token) => {
+                    plain_token = false;
+                    self.saw_mapping_indicator = true;
+                }
+                '-' if can_start_quote && self.flow == 0 && ends_token => {
+                    plain_token = false;
+                }
+                _ => {
+                    can_start_quote = false;
+                    plain_token = true;
+                }
+            }
+            previous = ch;
+        }
+        // The line ended on an open plain scalar token only outside quotes
+        // and flow; a quote or a flow collection carries the newline instead.
+        self.ends_plain = plain_token && self.flow == 0 && !self.in_single && !self.in_double;
+        // A trailing `\` at the end of a line escapes the line break itself
+        // in a double-quoted scalar (YAML 1.2), so the escape flag never
+        // carries into the first character of the next line.
+        self.escaped = false;
+        false
+    }
+
+    /// Step one character of an open single-quoted scalar; returns whether
+    /// the quote closed on this character.
+    fn step_single_quote(&mut self, ch: char, chars: &mut Peekable<Chars<'_>>) -> bool {
+        if ch != '\'' {
+            return false;
+        }
+        if chars.peek() == Some(&'\'') {
+            // A doubled single quote is an escaped quote, not a closing one:
+            // the scalar continues.
+            let _ = chars.next();
+            return false;
+        }
+        self.in_single = false;
+        true
+    }
+
+    /// Step one character of an open double-quoted scalar; returns whether
+    /// the quote closed on this character.
+    fn step_double_quote(&mut self, ch: char) -> bool {
+        if self.escaped {
+            self.escaped = false;
+        } else if ch == '\\' {
+            self.escaped = true;
+        } else if ch == '"' {
+            self.in_double = false;
+            return true;
+        }
+        false
+    }
+}
+
+/// Returns the remainder of `line` after a YAML 1.2 document marker (`---`
+/// or `...`) at column 0 - and only when the marker is followed by the end
+/// of the line, a space, or a tab - else `None`.
+fn document_marker_tail(line: &str) -> Option<&str> {
+    let tail = line
+        .strip_prefix("---")
+        .or_else(|| line.strip_prefix("..."))?;
+    if tail.is_empty() || tail.starts_with(' ') || tail.starts_with('\t') {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+/// Cuts `rest` at the first `#` that starts a YAML comment: one preceded by
+/// whitespace, or sitting at the very start of the content.
+fn strip_trailing_yaml_comment(rest: &str) -> &str {
+    let mut previous = '\0';
+    for (index, ch) in rest.char_indices() {
+        if ch == '#' && (previous == '\0' || previous.is_whitespace()) {
+            return &rest[..index];
+        }
+        previous = ch;
+    }
+    rest
+}
+
+/// A parsed YAML 1.2 block scalar header: the `|` or `>` indicator with its
+/// optional explicit indentation indicator digit (`1`-`9`).
+#[derive(Clone, Copy)]
+struct BlockScalarHeader {
+    explicit_indent: Option<usize>,
+}
+
+/// Parses a YAML 1.2 block scalar header at the end of `rest`: a `|` or `>`
+/// indicator with at most one chomping (`+`/`-`) and one indentation (`1`-`9`)
+/// indicator in either order, and nothing after it but trailing whitespace or
+/// a trailing comment. The indicator must sit where a node starts - at the
+/// content start, or directly after a `:` or `?` mapping separator followed by
+/// whitespace - so a trailing `|` inside plain scalar text (`x |`) is plain
+/// content, never a header.
+fn block_scalar_header(rest: &str) -> Option<BlockScalarHeader> {
+    let content = strip_trailing_yaml_comment(rest).trim_end();
+    let chars: Vec<char> = content.chars().collect();
+    // At most one chomping and one indentation indicator may follow the
+    // header character, in either order (`|-`, `|2`, `|-2`, `|2-`).
+    let mut index = chars.len();
+    let (mut signs, mut digits) = (0_usize, 0_usize);
+    let mut explicit_indent = None;
+    while index > 0 && signs + digits < 2 {
+        match chars[index - 1] {
+            '+' | '-' if signs == 0 => signs += 1,
+            digit @ '1'..='9' if digits == 0 => {
+                digits += 1;
+                explicit_indent = digit.to_digit(10).and_then(|d| usize::try_from(d).ok());
+            }
+            _ => break,
+        }
+        index -= 1;
+    }
+    if index == 0 || !matches!(chars[index - 1], '|' | '>') {
+        return None;
+    }
+    // Everything between the indicator and the previous token may only be
+    // whitespace after a `:` or `?` mapping separator (a separator directly
+    // against the indicator, like `key:|`, is plain text), or nothing at all
+    // when the indicator opens the node itself.
+    let indicator = index - 1;
+    let mut prefix = indicator;
+    while prefix > 0 && matches!(chars[prefix - 1], ' ' | '\t') {
+        prefix -= 1;
+    }
+    if prefix == 0 || (prefix < indicator && matches!(chars[prefix - 1], ':' | '?')) {
+        return Some(BlockScalarHeader { explicit_indent });
+    }
+    None
+}
+
+/// Strips leading spaces and tabs, then compact block-sequence markers
+/// (`- `, `-\t`, or a bare `-`) from `rest`, returning the remainder, the
+/// marker count - each marker nests one level deeper on its line - and the
+/// column of the innermost marker, with `base` the column `rest` starts at.
+fn strip_sequence_markers(mut rest: &str, base: usize) -> (&str, usize, usize) {
+    let start_len = rest.len();
+    let mut markers = 0_usize;
+    let mut last_dash = 0_usize;
+    rest = rest.trim_start_matches([' ', '\t']);
+    while rest == "-" || rest.starts_with("- ") || rest.starts_with("-\t") {
+        markers += 1;
+        last_dash = base + start_len - rest.len();
+        rest = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("-\t"))
+            .unwrap_or("")
+            .trim_start_matches([' ', '\t']);
+    }
+    (rest, markers, last_dash)
+}
+
 /// Whether `value` nests deeper than `limit`: the exact post-parse check that
 /// backs the per-line heuristic of [`yaml_exceeds_depth`]. Depth counts nested
 /// containers - a sequence or mapping at the limit's last level is fine, one
-/// more nested container is not.
+/// more nested container is not - and a tagged value counts as one nesting
+/// level of its own, so arbitrarily nested tags (`!a !b !c ...`) are bounded
+/// exactly like tagged containers.
 fn yaml_value_exceeds_depth(value: &serde_yaml_ng::Value, limit: usize) -> bool {
     match value {
         serde_yaml_ng::Value::Sequence(items) => {
@@ -1631,6 +2069,9 @@ fn yaml_value_exceeds_depth(value: &serde_yaml_ng::Value, limit: usize) -> bool 
                     yaml_value_exceeds_depth(key, limit.saturating_sub(1))
                         || yaml_value_exceeds_depth(item, limit.saturating_sub(1))
                 })
+        }
+        serde_yaml_ng::Value::Tagged(tagged) => {
+            limit == 0 || yaml_value_exceeds_depth(&tagged.value, limit.saturating_sub(1))
         }
         _ => false,
     }
@@ -1648,7 +2089,7 @@ pub fn probe_manifest_in_place(path: &Path) -> HermesResult<serde_yaml_ng::Value
         HermesError::Serialization(format!("plugin manifest '{}' is not UTF-8", path.display()))
     })?;
     reject_yaml_aliases(text)?;
-    if text.lines().count() > MAX_PLUGIN_MANIFEST_LINES {
+    if yaml_lines(text).count() > MAX_PLUGIN_MANIFEST_LINES {
         return Err(HermesError::Security(format!(
             "plugin manifest '{}' exceeds the line limit of {MAX_PLUGIN_MANIFEST_LINES}",
             path.display()
@@ -8479,6 +8920,14 @@ mod tests {
         boundary.push_str("leaf\n");
         assert!(yaml_exceeds_depth(&boundary, MAX_MANIFEST_YAML_DEPTH));
 
+        // Tab-separated markers nest exactly like `- ` ones.
+        let mut tabbed = String::new();
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            tabbed.push_str("-\t");
+        }
+        tabbed.push_str("leaf\n");
+        assert!(yaml_exceeds_depth(&tabbed, MAX_MANIFEST_YAML_DEPTH));
+
         // 35 one-space-indented mapping levels: the monotonic indent stack
         // counts one level per strictly deeper indent, not indent / 2.
         let mut indented = String::new();
@@ -8534,6 +8983,439 @@ mod tests {
         let ok_file = dir.path().join("ok-indent.yaml");
         fs::write(&ok_file, ok_text).unwrap();
         assert!(probe_manifest_in_place(&ok_file).is_ok());
+    }
+
+    #[test]
+    fn manifest_probe_rejects_multiline_quote_and_marker_depth_attacks() {
+        let dir = tempdir().unwrap();
+        // A double-quoted scalar closing on its second line used to reset the
+        // quote state per line, so the closing quote read as opening one and
+        // the deep flow after it was skipped.
+        let mut attack = String::from("[\"line1\n  line2\", ");
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            attack.push('[');
+        }
+        attack.push('1');
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            attack.push(']');
+        }
+        attack.push_str("]\n");
+        assert!(yaml_exceeds_depth(&attack, MAX_MANIFEST_YAML_DEPTH));
+        let attack_file = dir.path().join("attack-double.yaml");
+        fs::write(&attack_file, &attack).unwrap();
+        let refusal = probe_manifest_in_place(&attack_file).unwrap_err();
+        assert!(refusal.to_string().contains("nesting depth"));
+
+        // A trailing backslash escapes the line break in a double-quoted
+        // scalar, so the escape flag must not carry into the next line's
+        // closing quote.
+        let mut escaped_attack = String::from("key: \"line1\\\n\": ");
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            escaped_attack.push('[');
+        }
+        escaped_attack.push('1');
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            escaped_attack.push(']');
+        }
+        escaped_attack.push('\n');
+        assert!(yaml_exceeds_depth(&escaped_attack, MAX_MANIFEST_YAML_DEPTH));
+
+        // A single-quoted scalar with a doubled-quote escape closing on its
+        // second line, deep flow after the close.
+        let mut single = String::from("['line1\n  it''s line2', ");
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            single.push('[');
+        }
+        single.push('1');
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            single.push(']');
+        }
+        single.push_str("]\n");
+        assert!(yaml_exceeds_depth(&single, MAX_MANIFEST_YAML_DEPTH));
+        let single_file = dir.path().join("attack-single.yaml");
+        fs::write(&single_file, &single).unwrap();
+        assert!(probe_manifest_in_place(&single_file).is_err());
+
+        // Brackets inside a multi-line quoted scalar are content, not flow:
+        // more than 40 bracket characters across the quoted lines must stay
+        // accepted.
+        let mut benign = String::from("name: greptile\ndescription: \"uses ");
+        for _ in 0..41 {
+            benign.push('[');
+        }
+        benign.push_str(" brackets inside\n  and ");
+        for _ in 0..41 {
+            benign.push('{');
+        }
+        benign.push_str(" more here\"\nversion: 1.2.3\n");
+        assert!(!yaml_exceeds_depth(&benign, MAX_MANIFEST_YAML_DEPTH));
+        let benign_file = dir.path().join("benign-quoted.yaml");
+        fs::write(&benign_file, &benign).unwrap();
+        assert!(probe_manifest_in_place(&benign_file).is_ok());
+
+        // A document marker line carries flow of its own: the rest of the
+        // marker line is still depth-checked.
+        let mut marker = String::from("--- ");
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            marker.push('[');
+        }
+        marker.push('1');
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            marker.push(']');
+        }
+        marker.push('\n');
+        assert!(yaml_exceeds_depth(&marker, MAX_MANIFEST_YAML_DEPTH));
+        let marker_file = dir.path().join("attack-marker.yaml");
+        fs::write(&marker_file, &marker).unwrap();
+        assert!(probe_manifest_in_place(&marker_file).is_err());
+    }
+
+    #[test]
+    fn yaml_depth_resets_on_document_markers() {
+        // A second document's marker line resets flow and block depth, so
+        // deep flow after the marker is still refused.
+        let mut second = String::from("name: greptile\n--- ");
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            second.push('[');
+        }
+        second.push('1');
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            second.push(']');
+        }
+        second.push('\n');
+        assert!(yaml_exceeds_depth(&second, MAX_MANIFEST_YAML_DEPTH));
+
+        // Compact sequence markers after a marker line nest like anywhere
+        // else.
+        let mut nested = String::from("--- ");
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            nested.push_str("- ");
+        }
+        nested.push_str("leaf\n");
+        assert!(yaml_exceeds_depth(&nested, MAX_MANIFEST_YAML_DEPTH));
+
+        // A well-formed multi-document manifest stays within the limit.
+        assert!(!yaml_exceeds_depth(
+            "a: [1]\n---\nb: [2]\n",
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+    }
+
+    #[test]
+    fn yaml_depth_opens_quotes_only_at_scalar_starts() {
+        // An apostrophe inside a plain scalar is plain content, not an
+        // opening quote: the deep flow on the next line must not get to hide
+        // inside a phantom quoted scalar.
+        let mut attack = String::from("description: it's fine\nattack: ");
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            attack.push('[');
+        }
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            attack.push(']');
+        }
+        attack.push('\n');
+        assert!(yaml_exceeds_depth(&attack, MAX_MANIFEST_YAML_DEPTH));
+
+        // A quote at a real value start still opens, so brackets inside a
+        // genuinely quoted scalar stay scalar content.
+        let mut quoted = String::from("description: \"uses ");
+        for _ in 0..41 {
+            quoted.push('[');
+        }
+        quoted.push_str(" brackets here\"\nversion: 1.2.3\n");
+        assert!(!yaml_exceeds_depth(&quoted, MAX_MANIFEST_YAML_DEPTH));
+    }
+
+    #[test]
+    fn manifest_probe_skips_block_scalar_content() {
+        let dir = tempdir().unwrap();
+        // A quote inside block scalar content is literal text: it must not
+        // latch the quote state open and swallow the deep flow after the
+        // scalar ends.
+        let mut attack = String::from("description: |\n  \"unclosed\nattack: ");
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            attack.push('[');
+        }
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            attack.push(']');
+        }
+        attack.push('\n');
+        assert!(yaml_exceeds_depth(&attack, MAX_MANIFEST_YAML_DEPTH));
+        let attack_file = dir.path().join("attack-block-quote.yaml");
+        fs::write(&attack_file, &attack).unwrap();
+        let refusal = probe_manifest_in_place(&attack_file).unwrap_err();
+        assert!(refusal.to_string().contains("nesting depth"));
+
+        // Brackets inside block scalar content are literal text, not flow
+        // nesting: a valid manifest passes both the heuristic and the probe.
+        let mut benign = String::from("description: |\n  ");
+        for _ in 0..40 {
+            benign.push('[');
+        }
+        for _ in 0..40 {
+            benign.push(']');
+        }
+        benign.push_str("\nversion: 1\n");
+        assert!(!yaml_exceeds_depth(&benign, MAX_MANIFEST_YAML_DEPTH));
+        let benign_file = dir.path().join("benign-block-brackets.yaml");
+        fs::write(&benign_file, &benign).unwrap();
+        assert!(probe_manifest_in_place(&benign_file).is_ok());
+
+        // Chomping and indentation indicators are part of the header.
+        let mut chomped = String::from("description: |-\n  ");
+        for _ in 0..40 {
+            chomped.push('{');
+        }
+        for _ in 0..40 {
+            chomped.push('}');
+        }
+        chomped.push_str("\nversion: 1\n");
+        assert!(!yaml_exceeds_depth(&chomped, MAX_MANIFEST_YAML_DEPTH));
+        let chomped_file = dir.path().join("benign-block-chomped.yaml");
+        fs::write(&chomped_file, &chomped).unwrap();
+        assert!(probe_manifest_in_place(&chomped_file).is_ok());
+    }
+
+    #[test]
+    fn yaml_depth_treats_plain_scalar_continuation_leads_as_content() {
+        let dir = tempdir().unwrap();
+        // A prefix plus one flow bracket pair per depth level past the limit.
+        let brackets = |prefix: &str| -> String {
+            let mut text = String::from(prefix);
+            for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+                text.push('[');
+            }
+            text.push('1');
+            for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+                text.push(']');
+            }
+            text.push('\n');
+            text
+        };
+        // A plain scalar continues on lines more indented than the key that
+        // owns it, so the continuation line's leading quote is plain content:
+        // it must not open a phantom quoted scalar that swallows the deep flow
+        // on the sibling key that ends the continuation.
+        for quote in ["'", "\""] {
+            let attack = brackets(&format!(
+                "description: harmless\n  {quote}unterminated\nattack: "
+            ));
+            assert!(yaml_exceeds_depth(&attack, MAX_MANIFEST_YAML_DEPTH));
+        }
+        let single = brackets("description: harmless\n  'unterminated\nattack: ");
+        let attack_file = dir.path().join("attack-plain-continuation.yaml");
+        fs::write(&attack_file, &single).unwrap();
+        let refusal = probe_manifest_in_place(&attack_file).unwrap_err();
+        assert!(refusal.to_string().contains("nesting depth"));
+
+        // A sequence item's plain value continues the same way: the leading
+        // quote of its continuation is content, and the next item is scanned.
+        assert!(yaml_exceeds_depth(
+            &brackets("- harmless\n  'more'\n- deep: "),
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+
+        // A document-root plain scalar continues on every line, whatever the
+        // indent, so its continuation's quote stays content too.
+        assert!(yaml_exceeds_depth(
+            &brackets("harmless\n'x\nattack: "),
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+
+        // Benign multi-line plain scalars - quotes and balanced brackets in
+        // their content included - stay within the limit.
+        assert!(!yaml_exceeds_depth(
+            "description: uses\n  'quotes' and [balanced] brackets\nversion: 1.2.3\n",
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+    }
+
+    #[test]
+    fn yaml_depth_bounds_block_scalars_by_their_owning_column() {
+        let dir = tempdir().unwrap();
+        let brackets = |prefix: &str| -> String {
+            let mut text = String::from(prefix);
+            for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+                text.push('[');
+            }
+            text.push('1');
+            for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+                text.push(']');
+            }
+            text.push('\n');
+            text
+        };
+        // A sequence item's block scalar nests under the item's mapping key
+        // column, not the header line's column 0: a sibling key at that same
+        // column ends the scalar and its deep flow is scanned.
+        let item_attack = brackets("- description: |\n  attack: ");
+        assert!(yaml_exceeds_depth(&item_attack, MAX_MANIFEST_YAML_DEPTH));
+        let item_file = dir.path().join("attack-item-block.yaml");
+        fs::write(&item_file, &item_attack).unwrap();
+        let refusal = probe_manifest_in_place(&item_file).unwrap_err();
+        assert!(refusal.to_string().contains("nesting depth"));
+
+        // A bare item block scalar (`- |`) ends the same way once its content
+        // has set the content indent: the less-indented sibling is scanned.
+        assert!(yaml_exceeds_depth(
+            &brackets("- |\n    harmless\n  attack: "),
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+
+        // A trailing `|` after plain scalar text is plain content, not a
+        // block scalar header: no block mode opens, so the sibling key under
+        // the owning key's column is scanned.
+        assert!(yaml_exceeds_depth(
+            &brackets("- description: x |\n  attack: "),
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+
+        // Explicit indentation and chomping indicators set the content indent
+        // from the owning column; a sibling below it ends the scalar.
+        for header in ["|2", ">2-", "|+2"] {
+            let attack = brackets(&format!(
+                "- description: {header}\n      harmless\n  attack: "
+            ));
+            assert!(yaml_exceeds_depth(&attack, MAX_MANIFEST_YAML_DEPTH));
+        }
+
+        // Once content is seen, its own indent bounds the scalar: a
+        // less-indented sibling key ends it even though it sits deeper than
+        // the parent key that opened the scalar.
+        assert!(yaml_exceeds_depth(
+            &brackets("description: |\n        deep\n  attack: "),
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+
+        // Benign sequence-item block scalars still swallow their bracketed
+        // content, explicit indicators included, and a plain `x |` value
+        // keeps its deeper lines as plain continuation content.
+        let mut benign = String::from("- description: |\n    ");
+        for _ in 0..40 {
+            benign.push('[');
+        }
+        for _ in 0..40 {
+            benign.push(']');
+        }
+        benign.push_str("\n- name: greptile\n");
+        assert!(!yaml_exceeds_depth(&benign, MAX_MANIFEST_YAML_DEPTH));
+        for header in ["|2", ">2-", "|+2"] {
+            let chomped = format!("- description: {header}\n      harmless text\n- name: g\n");
+            assert!(!yaml_exceeds_depth(&chomped, MAX_MANIFEST_YAML_DEPTH));
+        }
+        assert!(!yaml_exceeds_depth(
+            "- description: x |\n      still plain content\n- name: greptile\n",
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+    }
+
+    #[test]
+    fn yaml_depth_and_line_limit_split_on_lone_carriage_returns() {
+        // `str::lines` sees this as one line, so the `#c` comment would hide
+        // the deep flow after the lone `\r` - a line break under YAML 1.2.
+        let mut attack = String::from("a: 1 #c\rattack: ");
+        for _ in 0..40 {
+            attack.push('[');
+        }
+        attack.push('\n');
+        assert!(yaml_exceeds_depth(&attack, MAX_MANIFEST_YAML_DEPTH));
+        let dir = tempdir().unwrap();
+        let attack_file = dir.path().join("attack-lone-cr.yaml");
+        fs::write(&attack_file, &attack).unwrap();
+        let refusal = probe_manifest_in_place(&attack_file).unwrap_err();
+        assert!(refusal.to_string().contains("nesting depth"));
+
+        // Every YAML line break ends one logical line, and `\r\n` counts once.
+        assert_eq!(
+            yaml_lines("a\r\nb\nc\rd").collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+
+        // A CR-only file repeats one logical line per lone `\r`: the line
+        // limit must not see a single giant line.
+        let count_attack = "a: 1\r".repeat(MAX_PLUGIN_MANIFEST_LINES + 1);
+        assert_eq!(
+            yaml_lines(&count_attack).count(),
+            MAX_PLUGIN_MANIFEST_LINES + 1
+        );
+        let count_file = dir.path().join("attack-lone-cr-lines.yaml");
+        fs::write(&count_file, &count_attack).unwrap();
+        let refusal = probe_manifest_in_place(&count_file).unwrap_err();
+        assert!(refusal.to_string().contains("line limit"));
+    }
+
+    #[test]
+    fn yaml_depth_bounds_bare_sequence_block_scalars_by_dash_column() {
+        let dir = tempdir().unwrap();
+        // A bare item block scalar is owned by the dash, so canonical content
+        // indented to the indicator column stays literal content: its
+        // brackets must not be counted, explicit indicators included.
+        for (header, name) in [("|", "literal"), ("|2", "indent"), ("|-", "strip")] {
+            let mut benign = format!("- {header}\n  ");
+            for _ in 0..40 {
+                benign.push('[');
+            }
+            benign.push('\n');
+            assert!(!yaml_exceeds_depth(&benign, MAX_MANIFEST_YAML_DEPTH));
+            let benign_file = dir.path().join(format!("benign-bare-item-{name}.yaml"));
+            fs::write(&benign_file, &benign).unwrap();
+            assert!(probe_manifest_in_place(&benign_file).is_ok());
+        }
+
+        // A sibling item at the dash column still ends the scalar, so its
+        // deep flow is scanned and refused.
+        let mut attack = String::from("- |\n  ok\n- attack: ");
+        for _ in 0..40 {
+            attack.push('[');
+        }
+        attack.push('\n');
+        assert!(yaml_exceeds_depth(&attack, MAX_MANIFEST_YAML_DEPTH));
+        let attack_file = dir.path().join("attack-bare-item-block.yaml");
+        fs::write(&attack_file, &attack).unwrap();
+        let refusal = probe_manifest_in_place(&attack_file).unwrap_err();
+        assert!(refusal.to_string().contains("nesting depth"));
+    }
+
+    #[test]
+    fn yaml_depth_counts_nested_bare_dash_lines() {
+        // Each indented bare `-` line nests one level; a marker-only line
+        // must not slip past the indent stack the way a blank line does.
+        let mut nested = String::new();
+        for level in 0..35 {
+            nested.push_str(&" ".repeat(2 * level));
+            nested.push_str("-\n");
+        }
+        assert!(yaml_exceeds_depth(&nested, MAX_MANIFEST_YAML_DEPTH));
+
+        // Shallow bare-dash lines stay within the limit.
+        assert!(!yaml_exceeds_depth(
+            "-\n  -\n    leaf\n",
+            MAX_MANIFEST_YAML_DEPTH
+        ));
+    }
+
+    #[test]
+    fn yaml_value_exceeds_depth_bounds_tagged_nesting() {
+        // A tag costs one nesting level, so tagged containers and chains of
+        // nested tags are bounded instead of falling through to `false`.
+        let mut text = String::new();
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            text.push_str("!t [");
+        }
+        text.push('1');
+        for _ in 0..=MAX_MANIFEST_YAML_DEPTH {
+            text.push(']');
+        }
+        let deep: Value = serde_yaml_ng::from_str(&text).unwrap();
+        assert!(yaml_value_exceeds_depth(&deep, MAX_MANIFEST_YAML_DEPTH));
+
+        let shallow: Value = serde_yaml_ng::from_str("!t [1]").unwrap();
+        assert!(!yaml_value_exceeds_depth(&shallow, MAX_MANIFEST_YAML_DEPTH));
+        let tagged_scalar: Value = serde_yaml_ng::from_str("!t greptile").unwrap();
+        assert!(!yaml_value_exceeds_depth(
+            &tagged_scalar,
+            MAX_MANIFEST_YAML_DEPTH
+        ));
     }
 
     #[test]
