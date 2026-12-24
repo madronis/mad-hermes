@@ -80,6 +80,19 @@ const DANGEROUS_ENV_KEYS: &[&str] = &[
     "TMP",
     "TEMP",
     "TZDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "PSMODULEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "TERMCAP",
+    "GNUPGHOME",
+    "KRB5CCNAME",
 ];
 
 /// Dangerous environment-key prefixes, expressed in ASCII uppercase.
@@ -108,6 +121,7 @@ const DANGEROUS_ENV_PREFIXES: &[&str] = &[
     "OPENSSL_",
     "DOCKER_",
     "SSH_",
+    "KRB5_",
     "AWS_",
     "GCP_",
     "AZURE_",
@@ -190,6 +204,67 @@ mod tests {
             assert!(
                 super::is_dangerous_env_key(key),
                 "environment key was accepted: {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_subsystem_and_kerberos_environment_keys_are_rejected() {
+        for key in [
+            "COMSPEC",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "WINDIR",
+            "PSMODULEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "USERPROFILE",
+            "TERMINFO",
+            "TERMINFO_DIRS",
+            "TERMCAP",
+            "GNUPGHOME",
+            "KRB5CCNAME",
+        ] {
+            assert!(
+                super::is_dangerous_env_key(key),
+                "environment key was accepted: {key}"
+            );
+            let lowercase = key.to_ascii_lowercase();
+            assert!(
+                super::is_dangerous_env_key(&lowercase),
+                "environment key was accepted: {lowercase}"
+            );
+        }
+
+        for key in [
+            "KRB5_CONFIG",
+            "krb5_ktname",
+            "KrB5_ClIeNt_KtNaMe",
+            "kRb5_cCnAmE",
+        ] {
+            assert!(
+                super::is_dangerous_env_key(key),
+                "environment key was accepted: {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn benign_environment_keys_remain_allowed() {
+        for key in [
+            "LANG",
+            "LC_ALL",
+            "TERM",
+            "COLORTERM",
+            "NO_COLOR",
+            "KRB5",
+            "KRB5SAFE",
+            "PATHEXTENSION",
+            "COMSPECIFIC",
+        ] {
+            assert!(
+                !super::is_dangerous_env_key(key),
+                "benign environment key was rejected: {key}"
             );
         }
     }
