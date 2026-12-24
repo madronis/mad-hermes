@@ -9,7 +9,8 @@
 #
 # Usage:
 #   scripts/update-comparison-baseline.sh [UPSTREAM_REF]
-#       [--bench-json PATH] [--redact-json PATH] [--warmup N]
+#       [--bench-json PATH] [--benchmark-upstream-sha SHA]
+#       [--redact-json PATH] [--warmup N]
 #
 # UPSTREAM_REF defaults to SYNC_STATE.toml commit_sha. The ref must already
 # exist in this repository's object database; this script never fetches it.
@@ -24,6 +25,7 @@ UPSTREAM_REF=""
 BENCH_JSON=""
 REDACT_JSON=""
 WARMUP=""
+BENCHMARK_UPSTREAM_SHA=""
 
 die() {
     printf '%s: error: %s\n' "$PROGRAM" "$*" >&2
@@ -34,11 +36,14 @@ usage() {
     local status="${1:-2}"
     cat >&2 <<USAGE
 usage: scripts/${PROGRAM} [UPSTREAM_REF] [--bench-json PATH]
+                          [--benchmark-upstream-sha SHA]
                           [--redact-json PATH] [--warmup N]
 
   UPSTREAM_REF       local upstream commit (default: SYNC_STATE.toml commit_sha)
   --bench-json PATH  anonymized benchmarks/bench_hermes.sh --output-json result
                      with one comparison labelled upstream-python
+  --benchmark-upstream-sha SHA
+                     upstream commit measured by --bench-json (default: UPSTREAM_REF)
   --redact-json PATH JSON object with schema_version 1 and positive numeric keys
                      rust_redact_100_median_ms/upstream_redact_100_median_ms
   --warmup N         recorded warm-up count when replacing --bench-json data
@@ -52,6 +57,11 @@ while [ "$#" -gt 0 ]; do
         --bench-json)
             [ "$#" -ge 2 ] || die "--bench-json requires a path"
             BENCH_JSON="$2"
+            shift 2
+            ;;
+        --benchmark-upstream-sha)
+            [ "$#" -ge 2 ] || die "--benchmark-upstream-sha requires a SHA"
+            BENCHMARK_UPSTREAM_SHA="$2"
             shift 2
             ;;
         --redact-json)
@@ -94,6 +104,11 @@ if [ -n "$WARMUP" ]; then
         ''|*[!0-9]*) die "--warmup must be a non-negative integer" ;;
     esac
 fi
+if [ -n "$BENCHMARK_UPSTREAM_SHA" ]; then
+    [ -n "$BENCH_JSON" ] || die "--benchmark-upstream-sha requires --bench-json"
+    [[ "$BENCHMARK_UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]] \
+        || die "--benchmark-upstream-sha must be a lowercase 40-hex SHA"
+fi
 
 SYNC_REPO="$(sed -n 's/^upstream_repo = "\([^"]*\)"$/\1/p' SYNC_STATE.toml)"
 SYNC_SHA="$(sed -n 's/^commit_sha = "\([^"]*\)"$/\1/p' SYNC_STATE.toml)"
@@ -123,14 +138,18 @@ cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
 python3 - "$RESOLVED_SHA" "$SYNC_REPO" "$BASELINE" "$BENCH_JSON" \
-    "$REDACT_JSON" "$WARMUP" "$WORK/upstream-baseline.json" <<'PY_BASELINE'
+    "$REDACT_JSON" "$WARMUP" "$BENCHMARK_UPSTREAM_SHA" \
+    "$WORK/upstream-baseline.json" <<'PY_BASELINE'
 import json
 import math
 import re
 import subprocess
 import sys
 
-resolved_sha, sync_repo, baseline_path, bench_path, redact_path, warmup, output_path = sys.argv[1:]
+(
+    resolved_sha, sync_repo, baseline_path, bench_path, redact_path, warmup,
+    benchmark_upstream_sha, output_path,
+) = sys.argv[1:]
 
 
 def fail(message):
@@ -316,6 +335,7 @@ if bench_path:
         fail("the existing warmup must be non-negative or --warmup must be supplied")
     benchmark.update(
         measured_commit=commit,
+        upstream_measured_sha=benchmark_upstream_sha or resolved_sha,
         os=environment["os"],
         arch=environment["arch"],
         cpu_count=environment["cpu_count"],
@@ -358,10 +378,11 @@ expected_root = {
     "security_hardening_commits", "supply_chain_gates", "benchmark",
 }
 expected_benchmark = {
-    "measured_commit", "os", "arch", "cpu_count", "runs", "warmup",
-    "rust_binary_bytes", "rust_startup_median_ms", "rust_startup_min_ms",
-    "rust_startup_max_ms", "rust_peak_rss_kib", "upstream_startup_median_ms",
-    "upstream_startup_min_ms", "upstream_startup_max_ms", "upstream_peak_rss_kib",
+    "measured_commit", "upstream_measured_sha", "os", "arch", "cpu_count",
+    "runs", "warmup", "rust_binary_bytes", "rust_startup_median_ms",
+    "rust_startup_min_ms", "rust_startup_max_ms", "rust_peak_rss_kib",
+    "upstream_startup_median_ms", "upstream_startup_min_ms",
+    "upstream_startup_max_ms", "upstream_peak_rss_kib",
     "rust_redact_100_median_ms", "upstream_redact_100_median_ms",
 }
 if set(baseline) != expected_root or set(benchmark) != expected_benchmark:
@@ -388,7 +409,7 @@ for key in ("cpu_count", "runs", "rust_binary_bytes", "rust_peak_rss_kib", "upst
     if benchmark[key] < 1:
         fail(f"the resulting benchmark.{key} must be positive")
 for key in expected_benchmark - {
-    "measured_commit", "os", "arch", "cpu_count", "runs", "warmup",
+    "measured_commit", "upstream_measured_sha", "os", "arch", "cpu_count", "runs", "warmup",
     "rust_binary_bytes", "rust_peak_rss_kib", "upstream_peak_rss_kib",
 }:
     if not is_number(benchmark[key]):
@@ -396,10 +417,9 @@ for key in expected_benchmark - {
 for key in ("os", "arch"):
     if not isinstance(benchmark[key], str) or not re.fullmatch(r"[A-Za-z0-9._:/+-]+", benchmark[key]):
         fail(f"the resulting benchmark.{key} must be a plain anonymous string")
-if not isinstance(benchmark["measured_commit"], str) or not re.fullmatch(
-    r"[0-9a-f]{40}", benchmark["measured_commit"]
-):
-    fail("the resulting benchmark commit is invalid")
+for key in ("measured_commit", "upstream_measured_sha"):
+    if not isinstance(benchmark[key], str) or not re.fullmatch(r"[0-9a-f]{40}", benchmark[key]):
+        fail(f"the resulting benchmark.{key} is invalid")
 for prefix in ("rust", "upstream"):
     if not (
         benchmark[f"{prefix}_startup_min_ms"]
@@ -415,10 +435,11 @@ ordered_root = [
     "security_hardening_commits", "supply_chain_gates", "benchmark",
 ]
 ordered_benchmark = [
-    "measured_commit", "os", "arch", "cpu_count", "runs", "warmup",
-    "rust_binary_bytes", "rust_startup_median_ms", "rust_startup_min_ms",
-    "rust_startup_max_ms", "rust_peak_rss_kib", "upstream_startup_median_ms",
-    "upstream_startup_min_ms", "upstream_startup_max_ms", "upstream_peak_rss_kib",
+    "measured_commit", "upstream_measured_sha", "os", "arch", "cpu_count",
+    "runs", "warmup", "rust_binary_bytes", "rust_startup_median_ms",
+    "rust_startup_min_ms", "rust_startup_max_ms", "rust_peak_rss_kib",
+    "upstream_startup_median_ms", "upstream_startup_min_ms",
+    "upstream_startup_max_ms", "upstream_peak_rss_kib",
     "rust_redact_100_median_ms", "upstream_redact_100_median_ms",
 ]
 output = {key: baseline[key] for key in ordered_root}

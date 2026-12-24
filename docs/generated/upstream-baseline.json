@@ -12,6 +12,7 @@
   "supply_chain_gates": 8,
   "benchmark": {
     "measured_commit": "54b5ea7527bed56410827fe38658eaedfe9b57bf",
+    "upstream_measured_sha": "c7b0f5bd2c06178706a360ee02aff4529cac7555",
     "os": "Linux",
     "arch": "x86_64",
     "cpu_count": 24,
