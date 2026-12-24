@@ -2484,6 +2484,45 @@ mod tests {
     }
 
     #[test]
+    fn workspace_directly_inside_hermes_home_stays_writable_but_stores_stay_blocked() {
+        // A workspace folder placed directly inside a Hermes home must keep
+        // ordinary writes allowed, while the home root itself, its credential
+        // store, and links into that store stay refused.
+        let fixture = Fixture::new();
+        let hermes_home = &fixture.active;
+        let index = hermes_home.join("workspace/site/index.html");
+        write_file(&index);
+        assert_eq!(
+            fixture.policy.check_write_path(&index),
+            Ok(canonical(&index))
+        );
+
+        assert_denied(
+            &fixture.policy.check_write_path(hermes_home),
+            OutboundPathDenial::BroadRoot,
+        );
+
+        let credentials = hermes_home.join("auth.json");
+        write_file(&credentials);
+        assert_denied(
+            &fixture.policy.check_write_path(&credentials),
+            OutboundPathDenial::HermesCredentialStore,
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let link = hermes_home.join("workspace/link");
+            symlink(&credentials, &link).unwrap();
+            assert_denied(
+                &fixture.policy.check_write_path(&link),
+                OutboundPathDenial::HermesCredentialStore,
+            );
+        }
+    }
+
+    #[test]
     fn nt_unc_device_and_drive_relative_paths_are_rejected() {
         let fixture = Fixture::new();
         for invalid in [

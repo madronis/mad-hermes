@@ -465,6 +465,7 @@ fn parse_extra_args(args: &[String]) -> ExtraArgs {
             extra.mounts_known = false;
             extra.network_known = false;
             extra.network = None;
+            break;
         } else if flag.starts_with('-') && !is_known_boolean_flag(flag) {
             // An unrecognized flag may grant reach or take a value the scanner
             // cannot see, so stop trusting the remaining arguments for
@@ -473,6 +474,7 @@ fn parse_extra_args(args: &[String]) -> ExtraArgs {
             extra.mounts_known = false;
             extra.network_known = false;
             extra.network = None;
+            break;
         }
         index += 1;
     }
@@ -1672,6 +1674,27 @@ mod tests {
             let notes = facts.notes.join(" ");
             assert!(notes.contains("cannot be listed"), "args: {args:?}");
             assert!(notes.contains("egress policy"), "args: {args:?}");
+        }
+    }
+
+    #[test]
+    fn fail_closed_invalidation_survives_a_trailing_network_none() {
+        // An unrecognized long flag, an unrecognized short cluster, and a
+        // combined short mount each invalidate the boundary fail-closed, and
+        // a later `--network=none` token must not turn the network back into
+        // a reportable `Off` policy.
+        for args in [
+            &["--unknown-opt", "--network=none"][..],
+            &["-de", "--network=none"][..],
+            &["-itv", "--network=none"][..],
+        ] {
+            let config = config_with_args(args, false);
+            let extra = parse_extra_args(&config.docker_extra_args);
+            assert!(!extra.mounts_known, "args: {args:?}");
+            assert!(!extra.network_known, "args: {args:?}");
+            assert_eq!(extra.network, None, "args: {args:?}");
+            let facts = derive_boundary_facts("docker", Some(&config), false, None);
+            assert_eq!(facts.network, NetworkPolicy::Unknown, "args: {args:?}");
         }
     }
 
