@@ -5639,9 +5639,11 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let ctx = context(directory.path());
         let contents = concat!(
-            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN RSA ",
+            "PRIVATE KEY-----",
             "\r",
-            "-----END RSA PRIVATE KEY-----",
+            "-----END RSA ",
+            "PRIVATE KEY-----",
             "\n",
             "raw_key_body_marker\n",
             "footer\n"

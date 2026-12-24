@@ -178,6 +178,34 @@ fn install_refusal_matches_repositories_urls_metadata_and_every_spelling() {
 }
 
 #[test]
+fn repository_identifiers_normalize_percent_scp_and_mirrors() {
+    let list = RevocationList::from_entries(vec![entry("evil/pack")]);
+    for identifier in [
+        "evil/./pack",
+        "evil/%70ack",
+        "git@github.com:evil/pack.git",
+        "https://media.githubusercontent.com/media/evil/pack/refs/heads/main/SKILL.md",
+        "https://objects.githubusercontent.com/evil/pack/archive.tar.gz",
+        "https://gist.github.com/evil/pack",
+    ] {
+        let repositories = source_repos(identifier, "", None);
+        assert!(
+            repositories.contains("evil/pack"),
+            "{identifier} -> {repositories:?}"
+        );
+        assert!(
+            list.refuse_install(identifier, "", None, "").is_err(),
+            "{identifier} must be refused"
+        );
+    }
+
+    let decoded = source_repos("evil/%72evoked", "", None);
+    assert!(decoded.contains("evil/revoked"), "{decoded:?}");
+    let dotted = source_repos("evil/./revoked", "", None);
+    assert!(dotted.contains("evil/revoked"), "{dotted:?}");
+}
+
+#[test]
 fn both_the_requested_and_the_canonical_identifier_are_checked() {
     let list = RevocationList::from_entries(vec![entry("evil/pack")]);
     let candidates = [
@@ -349,6 +377,68 @@ fn saving_a_feed_deduplicates_rows_and_writes_a_compact_copy() {
         read_feed_file(&saved_feed_path(home.path())),
         expected_entries
     );
+}
+
+#[test]
+fn saving_a_feed_collapses_duplicate_identities_and_prefers_an_action() {
+    let home = tempdir().unwrap();
+    let identity = "sha256:0123456789abcdef";
+    save_feed(
+        home.path(),
+        json!([{
+            "repo": "evil/pack",
+            "hash": identity,
+            "reason": "saved reason",
+            "date": "2026-12-01",
+            "action": ""
+        }]),
+    );
+
+    let document = serde_json::to_vec(&json!({
+        "revoked": [
+            {
+                "repo": "evil/pack",
+                "hash": identity,
+                "reason": "first reason",
+                "date": "2026-12-02",
+                "action": ""
+            },
+            {
+                "repo": "evil/pack",
+                "hash": identity,
+                "reason": REASON,
+                "date": "2026-12-23",
+                "action": ACTION
+            },
+            {
+                "repo": "evil/pack",
+                "hash": identity,
+                "reason": "late reason",
+                "date": "2026-12-24",
+                "action": "late action"
+            },
+            {
+                "repo": "other/pack",
+                "reason": "other reason",
+                "date": "2026-12-20",
+                "action": ""
+            },
+            {
+                "repo": "bad repo"
+            }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(save_feed_bytes(home.path(), &document).unwrap(), 2);
+
+    let saved = read_feed_file(&saved_feed_path(home.path()));
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].repo, "evil/pack");
+    assert_eq!(saved[0].hash, identity);
+    assert_eq!(saved[0].reason, REASON);
+    assert_eq!(saved[0].date, "2026-12-23");
+    assert_eq!(saved[0].action, ACTION);
+    assert_eq!(saved[1].repo, "other/pack");
 }
 
 /// A payload whose compact saved form exceeds the cap is refused without

@@ -25,6 +25,7 @@
 //!   files when no record names it ([`InstalledRevocations`]).
 
 use std::cell::RefCell;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Read, Write};
@@ -533,10 +534,12 @@ pub fn read_feed_file(path: &Path) -> Vec<Revocation> {
 /// The saved copy is the compact serialization of the distinct entries, and it
 /// is written only when that form stays within [`MAX_REVOKED_FEED_BYTES`]: a
 /// payload whose saved form would be oversized is refused before the existing
-/// copy is touched. Duplicate rows are collapsed, so a feed repeating a row
-/// cannot inflate the saved copy. A damaged row is merged with the entries the
-/// saved copy already holds, so a damaged row can never drop a known entry.
-/// Malformed input is refused before anything is written.
+/// copy is touched. Duplicate rows sharing one `(repo, hash)` identity are
+/// collapsed at their first publication position, preferring a non-empty
+/// `action`, so a feed repeating metadata variants cannot inflate the saved
+/// copy. A damaged row is merged with the entries the saved copy already holds,
+/// so a damaged row can never drop a known entry. Malformed input is refused
+/// before anything is written.
 ///
 /// # Errors
 ///
@@ -552,20 +555,31 @@ pub fn save_feed_bytes(home: &Path, bytes: &[u8]) -> HermesResult<usize> {
             entries.push(entry);
         }
     }
-    // Keep the first row of each distinct entry, in publication order, so the
-    // saved copy never repeats a row the feed listed several times.
-    let mut seen: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
-    entries.retain(|entry| {
-        seen.insert((
-            entry.reason.clone(),
-            entry.date.clone(),
-            entry.repo.clone(),
-            entry.hash.clone(),
-            entry.action.clone(),
-        ))
-    });
-    let count = entries.len();
-    let document = serde_json::json!({ "revoked": entries });
+    // Keep the first publication position of each `(repo, hash)` identity so
+    // repeated metadata variants cannot inflate the saved feed. When duplicate
+    // rows disagree, the first non-empty action wins.
+    let mut positions: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut distinct: Vec<Revocation> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let identity = (entry.repo.clone(), entry.hash.clone());
+        match positions.entry(identity) {
+            Entry::Occupied(position) => {
+                let index = *position.get();
+                if let Some(existing) = distinct.get_mut(index)
+                    && existing.action.is_empty()
+                    && !entry.action.is_empty()
+                {
+                    *existing = entry;
+                }
+            }
+            Entry::Vacant(position) => {
+                position.insert(distinct.len());
+                distinct.push(entry);
+            }
+        }
+    }
+    let count = distinct.len();
+    let document = serde_json::json!({ "revoked": distinct });
     let payload = serde_json::to_vec(&document)?;
     if payload.len() > MAX_REVOKED_FEED_BYTES {
         return Err(HermesError::Validation(format!(
@@ -601,8 +615,10 @@ pub fn feed_is_fresh(path: &Path, max_age: Duration) -> bool {
 ///
 /// Empty for a registry skill (ClawHub, LobeHub) that names none. Every
 /// client spelling of the skills.sh prefix is stripped, and a bare
-/// `owner/repo/skill`, a GitHub download/API/jsDelivr address and an
-/// `<owner>.github.io` site all name their repository.
+/// `owner/repo/skill` (percent-decoded with `.` and `..` segments normalized),
+/// an SCP-style `git@github.com:owner/repo.git`, a GitHub download/API/jsDelivr
+/// address, GitHub gist/object/media mirrors and an `<owner>.github.io` site all
+/// name their repository.
 #[must_use]
 pub fn source_repos(
     identifier: &str,
@@ -645,17 +661,15 @@ pub fn source_repos(
     }
     let mut found = BTreeSet::new();
     for text in texts {
-        let repos = if text.contains("://") {
+        let repos = if let Some(url) = scp_git_url(&text) {
+            url_repos(&url)
+        } else if text.contains("://") {
             url_repos(&text)
         } else {
-            let parts: Vec<&str> = text
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .take(2)
-                .collect();
+            let parts = normalized_path_segments(&text);
             let mut named = BTreeSet::new();
-            if parts.len() == 2 {
-                named.insert(parts.join("/"));
+            if let [owner, repo, ..] = parts.as_slice() {
+                named.insert(format!("{owner}/{repo}"));
             }
             named
         };
@@ -796,6 +810,22 @@ fn valid_hash(hash: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn scp_git_url(raw: &str) -> Option<String> {
+    let (authority, path) = raw.strip_prefix("git@")?.split_once(':')?;
+    if authority.is_empty()
+        || path.is_empty()
+        || authority
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '@' | '\\'))
+        || path
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return None;
+    }
+    Some(format!("ssh://git@{authority}/{path}"))
+}
+
 fn url_repos(raw: &str) -> BTreeSet<String> {
     let Ok(parsed) = Url::parse(raw) else {
         return BTreeSet::new();
@@ -818,12 +848,25 @@ fn url_repos(raw: &str) -> BTreeSet<String> {
         return named;
     }
     let required = match host.as_str() {
-        "github.com" | "raw.githubusercontent.com" | "codeload.github.com" | "skills.sh" => "",
+        "github.com"
+        | "raw.githubusercontent.com"
+        | "codeload.github.com"
+        | "skills.sh"
+        | "gist.github.com"
+        | "objects.githubusercontent.com"
+        | "media.githubusercontent.com" => "",
         "api.github.com" => "repos",
         "cdn.jsdelivr.net" => "gh",
         _ => return BTreeSet::new(),
     };
     let mut path = segments;
+    if host == "media.githubusercontent.com"
+        && path
+            .first()
+            .is_some_and(|segment| segment.as_str() == "media")
+    {
+        path.remove(0);
+    }
     if !required.is_empty() {
         if path.first().map(String::as_str) != Some(required) {
             return BTreeSet::new();

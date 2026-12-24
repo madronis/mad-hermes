@@ -5,9 +5,11 @@
 //! are generation-fenced so stale handles cannot delete a newer command.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{IsTerminal, Read as _};
+use std::io::IsTerminal;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(unix, test))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use hermes_core::{HermesError, HermesResult};
@@ -150,12 +152,14 @@ pub fn read_bounded_input(
 #[derive(Debug, Default)]
 struct RestorationState {
     controllers: BTreeMap<u64, Arc<dyn TerminalModeController>>,
+    #[cfg(any(unix, test))]
     ending: bool,
 }
 
 /// Every raw read registered by one host process.
 #[derive(Debug)]
 pub struct TerminalRestorationRegistry {
+    #[cfg(any(unix, test))]
     next_id: AtomicU64,
     state: Mutex<RestorationState>,
 }
@@ -163,14 +167,17 @@ pub struct TerminalRestorationRegistry {
 impl TerminalRestorationRegistry {
     const fn new() -> Self {
         Self {
+            #[cfg(any(unix, test))]
             next_id: AtomicU64::new(1),
             state: Mutex::new(RestorationState {
                 controllers: BTreeMap::new(),
+                #[cfg(any(unix, test))]
                 ending: false,
             }),
         }
     }
 
+    #[cfg(any(unix, test))]
     fn register(
         self: &Arc<Self>,
         controller: Arc<dyn TerminalModeController>,
@@ -201,7 +208,10 @@ impl TerminalRestorationRegistry {
             let mut state = self.state.lock().map_err(|_| {
                 HermesError::Protocol("the terminal restoration registry is poisoned".to_owned())
             })?;
-            state.ending = true;
+            #[cfg(any(unix, test))]
+            {
+                state.ending = true;
+            }
             let controllers = state.controllers.values().cloned().collect::<Vec<_>>();
             state.controllers.clear();
             controllers
@@ -220,10 +230,18 @@ impl TerminalRestorationRegistry {
 
     /// Begin a fresh invocation without revoking any old controller's closed mark.
     pub fn begin(&self) -> HermesResult<()> {
+        #[cfg(any(unix, test))]
         let mut state = self.state.lock().map_err(|_| {
             HermesError::Protocol("the terminal restoration registry is poisoned".to_owned())
         })?;
-        state.ending = false;
+        #[cfg(not(any(unix, test)))]
+        let _state = self.state.lock().map_err(|_| {
+            HermesError::Protocol("the terminal restoration registry is poisoned".to_owned())
+        })?;
+        #[cfg(any(unix, test))]
+        {
+            state.ending = false;
+        }
         Ok(())
     }
 }
@@ -238,11 +256,13 @@ pub fn terminal_restorations() -> Arc<TerminalRestorationRegistry> {
 
 trait TerminalModeController: Send + Sync + fmt::Debug {
     fn restore(&self) -> HermesResult<()>;
+    #[cfg(any(unix, test))]
     fn is_restored(&self) -> bool;
 }
 
 use std::fmt;
 
+#[cfg(any(unix, test))]
 struct RawReadGuard {
     id: u64,
     registry: Arc<TerminalRestorationRegistry>,
@@ -250,6 +270,7 @@ struct RawReadGuard {
     active: bool,
 }
 
+#[cfg(any(unix, test))]
 impl RawReadGuard {
     fn release(&mut self) {
         if !self.active {
@@ -263,18 +284,21 @@ impl RawReadGuard {
     }
 }
 
+#[cfg(any(unix, test))]
 impl Drop for RawReadGuard {
     fn drop(&mut self) {
         self.release();
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct SttyModeController {
     saved: String,
     restored: AtomicBool,
 }
 
+#[cfg(unix)]
 impl SttyModeController {
     fn enable() -> HermesResult<Arc<Self>> {
         let saved = run_stty(&["-g"], true)?;
@@ -290,6 +314,7 @@ impl SttyModeController {
     }
 }
 
+#[cfg(unix)]
 impl TerminalModeController for SttyModeController {
     fn restore(&self) -> HermesResult<()> {
         if self.restored.swap(true, Ordering::AcqRel) {
@@ -304,40 +329,145 @@ impl TerminalModeController for SttyModeController {
     }
 }
 
+#[cfg(unix)]
 fn run_stty(arguments: &[&str], capture: bool) -> HermesResult<String> {
-    #[cfg(not(unix))]
-    {
-        let _ = (arguments, capture);
-        return Err(HermesError::Security(
-            "raw POSIX terminal input is unsupported on this platform".to_owned(),
+    let output = Command::new("stty")
+        .args(arguments)
+        .stdin(Stdio::inherit())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| HermesError::Tool("the terminal mode tool is unavailable".to_owned()))?;
+    if !output.status.success() {
+        return Err(HermesError::Tool(
+            "the caller's terminal modes could not be changed".to_owned(),
         ));
     }
-    #[cfg(unix)]
-    {
-        let output = Command::new("stty")
-            .args(arguments)
-            .stdin(Stdio::inherit())
-            .stdout(if capture {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|_| HermesError::Tool("the terminal mode tool is unavailable".to_owned()))?;
-        if !output.status.success() {
-            return Err(HermesError::Tool(
-                "the caller's terminal modes could not be changed".to_owned(),
-            ));
+    let saved = String::from_utf8(output.stdout)
+        .map_err(|_| HermesError::Protocol("terminal modes are not text".to_owned()))?;
+    if capture && saved.trim().is_empty() {
+        return Err(HermesError::Protocol(
+            "terminal modes could not be read".to_owned(),
+        ));
+    }
+    Ok(saved.trim().to_owned())
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawReadiness {
+    Ready,
+    Idle,
+}
+
+#[cfg(any(unix, test))]
+fn read_raw_stream(
+    reader: &mut dyn std::io::Read,
+    max_bytes: usize,
+    mut restored: impl FnMut() -> bool,
+    mut readiness: impl FnMut() -> HermesResult<RawReadiness>,
+) -> HermesResult<String> {
+    let mut result = Vec::new();
+    let mut over_limit = false;
+    let mut buffer = [0_u8; 4096];
+    loop {
+        if restored() {
+            return Ok(String::new());
         }
-        let saved = String::from_utf8(output.stdout)
-            .map_err(|_| HermesError::Protocol("terminal modes are not text".to_owned()))?;
-        if capture && saved.trim().is_empty() {
-            return Err(HermesError::Protocol(
-                "terminal modes could not be read".to_owned(),
-            ));
+        match readiness()? {
+            RawReadiness::Ready => {}
+            RawReadiness::Idle => continue,
         }
-        Ok(saved.trim().to_owned())
+        let read = match reader.read(&mut buffer) {
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(HermesError::Tool(
+                    "raw terminal input ended with an error".to_owned(),
+                ));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        let mut finished = false;
+        for byte in buffer.get(..read).unwrap_or_default() {
+            if *byte == 0x04 {
+                finished = true;
+                break;
+            }
+            if !over_limit {
+                let byte = if *byte == b'\r' { b'\n' } else { *byte };
+                result.push(byte);
+                if result.len() > max_bytes {
+                    result.truncate(max_bytes.saturating_add(1));
+                    over_limit = true;
+                }
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+    if over_limit {
+        return Err(HermesError::Validation(format!(
+            "input is longer than {max_bytes} bytes"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&result).into_owned())
+}
+
+#[cfg(unix)]
+fn classify_poll_events(
+    events: rustix::event::PollFlags,
+    fionread_fallback: impl FnOnce() -> HermesResult<RawReadiness>,
+) -> HermesResult<RawReadiness> {
+    use rustix::event::PollFlags;
+
+    if events.intersects(PollFlags::IN | PollFlags::HUP) {
+        Ok(RawReadiness::Ready)
+    } else if events.contains(PollFlags::ERR) {
+        Err(HermesError::Tool(
+            "raw terminal input ended with an error".to_owned(),
+        ))
+    } else if events.contains(PollFlags::NVAL) {
+        fionread_fallback()
+    } else {
+        Ok(RawReadiness::Idle)
+    }
+}
+
+#[cfg(unix)]
+fn stdin_readiness() -> HermesResult<RawReadiness> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let stdin = std::io::stdin();
+    let mut descriptor = PollFd::new(&stdin, PollFlags::IN);
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
+    match poll(std::slice::from_mut(&mut descriptor), Some(&timeout)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => Ok(RawReadiness::Idle),
+        Ok(_) => classify_poll_events(descriptor.revents(), || {
+            match rustix::io::ioctl_fionread(&stdin) {
+                Ok(bytes) if bytes > 0 => Ok(RawReadiness::Ready),
+                Ok(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    Ok(RawReadiness::Idle)
+                }
+                Err(_) => Err(HermesError::Tool(
+                    "raw terminal input ended with an error".to_owned(),
+                )),
+            }
+        }),
+        Err(_) => Err(HermesError::Tool(
+            "raw terminal input could not wait for input".to_owned(),
+        )),
     }
 }
 
@@ -347,49 +477,27 @@ pub struct NativeCallerTerminal;
 
 impl NativeCallerTerminal {
     fn read_raw(max_bytes: usize) -> HermesResult<String> {
-        let controller = SttyModeController::enable()?;
-        let guard = terminal_restorations().register(controller.clone())?;
-        let mut result = Vec::new();
-        let mut over_limit = false;
-        let mut buffer = [0_u8; 4096];
-        let mut stdin = std::io::stdin().lock();
-        loop {
-            if controller.is_restored() {
-                return Ok(String::new());
-            }
-            let read = stdin.read(&mut buffer).map_err(|_| {
-                HermesError::Tool("raw terminal input ended with an error".to_owned())
-            })?;
-            if read == 0 {
-                std::thread::yield_now();
-                continue;
-            }
-            let mut finished = false;
-            for byte in buffer.get(..read).unwrap_or_default() {
-                if *byte == 0x04 {
-                    finished = true;
-                    break;
-                }
-                if !over_limit {
-                    let byte = if *byte == b'\r' { b'\n' } else { *byte };
-                    result.push(byte);
-                    if result.len() > max_bytes {
-                        result.truncate(max_bytes.saturating_add(1));
-                        over_limit = true;
-                    }
-                }
-            }
-            if finished {
-                break;
-            }
+        #[cfg(not(unix))]
+        {
+            let _ = max_bytes;
+            Err(HermesError::Security(
+                "raw POSIX terminal input is unsupported on this platform".to_owned(),
+            ))
         }
-        drop(guard);
-        if over_limit {
-            return Err(HermesError::Validation(format!(
-                "input is longer than {max_bytes} bytes"
-            )));
+        #[cfg(unix)]
+        {
+            let controller = SttyModeController::enable()?;
+            let guard = terminal_restorations().register(controller.clone())?;
+            let mut stdin = std::io::stdin().lock();
+            let answer = read_raw_stream(
+                &mut stdin,
+                max_bytes,
+                || controller.is_restored(),
+                stdin_readiness,
+            );
+            drop(guard);
+            answer
         }
-        Ok(String::from_utf8_lossy(&result).into_owned())
     }
 }
 
@@ -894,6 +1002,200 @@ mod tests {
                 .unwrap(),
             ""
         );
+    }
+
+    #[test]
+    fn raw_input_ends_on_clean_eof_without_another_read() {
+        struct EofReader {
+            reads: usize,
+        }
+
+        impl std::io::Read for EofReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert_eq!(self.reads, 0, "EOF must not be read twice");
+                self.reads = 1;
+                Ok(0)
+            }
+        }
+
+        let mut reader = EofReader { reads: 0 };
+        let waits = std::cell::Cell::new(0_u32);
+        let answer = read_raw_stream(
+            &mut reader,
+            16,
+            || false,
+            || {
+                assert_eq!(waits.get(), 0, "the read loop must not spin after EOF");
+                waits.set(1);
+                Ok(RawReadiness::Ready)
+            },
+        )
+        .unwrap();
+        assert_eq!(answer, "");
+        assert_eq!(reader.reads, 1, "EOF is terminal, not a retry condition");
+        assert_eq!(waits.get(), 1, "the loop does not spin after EOF");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_input_drains_hup_trailing_bytes_before_eof() {
+        use rustix::event::PollFlags;
+
+        let mut reader = Cursor::new(b"tail");
+        let waits = std::cell::Cell::new(0_u32);
+        let answer = read_raw_stream(
+            &mut reader,
+            16,
+            || false,
+            || {
+                let wait = waits.get();
+                assert!(wait < 2, "EOF must stop the readiness loop");
+                waits.set(wait + 1);
+                classify_poll_events(PollFlags::HUP, || panic!("HUP must not use fallback"))
+            },
+        )
+        .unwrap();
+        assert_eq!(answer, "tail");
+        assert_eq!(waits.get(), 2);
+    }
+
+    #[test]
+    fn raw_input_waits_after_idle_and_stops_at_end_of_transmission() {
+        let mut reader = Cursor::new(b"ready\x04ignored");
+        let waits = std::cell::Cell::new(0_u32);
+        let answer = read_raw_stream(
+            &mut reader,
+            16,
+            || false,
+            || {
+                let wait = waits.get();
+                waits.set(wait + 1);
+                match wait {
+                    0 => Ok(RawReadiness::Idle),
+                    1 => Ok(RawReadiness::Ready),
+                    _ => panic!("end of transmission must stop the readiness loop"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(answer, "ready");
+        assert_eq!(waits.get(), 2);
+    }
+
+    #[test]
+    fn raw_input_retries_interrupted_reads_and_rechecks_restoration() {
+        struct InterruptedReader {
+            reads: usize,
+        }
+
+        impl std::io::Read for InterruptedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                match self.reads {
+                    1 => Err(IoError::new(std::io::ErrorKind::Interrupted, "retry")),
+                    2 => {
+                        buffer[..3].copy_from_slice(b"ok\x04");
+                        Ok(3)
+                    }
+                    _ => panic!("end of transmission must stop reads"),
+                }
+            }
+        }
+
+        let restorations = std::cell::Cell::new(0_u32);
+        let mut reader = InterruptedReader { reads: 0 };
+        let answer = read_raw_stream(
+            &mut reader,
+            16,
+            || {
+                restorations.set(restorations.get() + 1);
+                false
+            },
+            || Ok(RawReadiness::Ready),
+        )
+        .unwrap();
+        assert_eq!(answer, "ok");
+        assert_eq!(reader.reads, 2);
+        assert_eq!(restorations.get(), 2);
+    }
+
+    #[test]
+    fn raw_input_returns_empty_when_terminal_is_restored() {
+        let answer = read_raw_stream(
+            &mut Cursor::new(b"ignored"),
+            16,
+            || true,
+            || panic!("restoration must bypass readiness"),
+        )
+        .unwrap();
+        assert_eq!(answer, "");
+    }
+
+    #[test]
+    fn raw_input_propagates_readiness_errors() {
+        let error = read_raw_stream(
+            &mut Cursor::new(b"ignored"),
+            16,
+            || false,
+            || Err(HermesError::Tool("readiness failed".to_owned())),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            HermesError::Tool(message) if message == "readiness failed"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_events_preserve_buffered_input_and_report_errors() {
+        use rustix::event::PollFlags;
+
+        for events in [
+            PollFlags::IN,
+            PollFlags::HUP,
+            PollFlags::IN | PollFlags::ERR,
+            PollFlags::HUP | PollFlags::ERR,
+        ] {
+            assert_eq!(
+                classify_poll_events(events, || panic!("fallback must not run")).unwrap(),
+                RawReadiness::Ready
+            );
+        }
+        for events in [PollFlags::ERR, PollFlags::ERR | PollFlags::NVAL] {
+            let error =
+                classify_poll_events(events, || panic!("fallback must not run")).unwrap_err();
+            assert!(matches!(
+                error,
+                HermesError::Tool(message)
+                    if message == "raw terminal input ended with an error"
+            ));
+        }
+        assert_eq!(
+            classify_poll_events(PollFlags::empty(), || panic!("fallback must not run")).unwrap(),
+            RawReadiness::Idle
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_descriptors_use_the_fionread_fallback() {
+        use rustix::event::PollFlags;
+
+        for expected in [RawReadiness::Ready, RawReadiness::Idle] {
+            assert_eq!(
+                classify_poll_events(PollFlags::NVAL, || Ok(expected)).unwrap(),
+                expected
+            );
+        }
+        let error = classify_poll_events(PollFlags::NVAL, || {
+            Err(HermesError::Tool("fionread failed".to_owned()))
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            HermesError::Tool(message) if message == "fionread failed"
+        ));
     }
 
     #[test]

@@ -32,6 +32,12 @@ const IPV4_BLOCKS: &[(Ipv4Addr, u8, &str)] = &[
     (Ipv4Addr::new(192, 168, 0, 0), 16, "IPv4 private"),
     (Ipv4Addr::new(100, 64, 0, 0), 10, "IPv4 carrier-grade NAT"),
     (Ipv4Addr::new(169, 254, 0, 0), 16, "IPv4 link-local"),
+    (
+        Ipv4Addr::new(192, 0, 0, 0),
+        24,
+        "IPv4 IETF protocol assignments",
+    ),
+    (Ipv4Addr::new(192, 88, 99, 0), 24, "IPv4 6to4 relay"),
     (Ipv4Addr::UNSPECIFIED, 8, "IPv4 unspecified"),
     (Ipv4Addr::BROADCAST, 32, "IPv4 broadcast"),
     (Ipv4Addr::new(224, 0, 0, 0), 4, "IPv4 multicast"),
@@ -114,14 +120,22 @@ const IPV6_BLOCKS: &[(Ipv6Addr, u8, &str)] = &[
     ),
 ];
 
-/// Hostnames and hostname suffixes that are refused even before DNS resolution.
-const BLOCKED_HOST_SUFFIXES: &[&str] = &[
+/// Exact hostnames that are refused even before DNS resolution.
+const BLOCKED_HOSTNAMES: &[&str] = &[
     "localhost",
+    "metadata.goog",
+    "metadata.google.internal",
+    "instance-data",
+    "169.254.169.254",
+];
+
+/// Domain suffixes that are refused even before DNS resolution.
+const BLOCKED_HOST_SUFFIXES: &[&str] = &[
     ".localhost",
     ".local",
     ".internal",
-    "metadata.google.internal",
-    "169.254.169.254",
+    ".metadata.goog",
+    ".metadata.google.internal",
 ];
 
 /// SSRF guard for outbound `http`/`https` requests.
@@ -186,10 +200,19 @@ impl SsrfPolicy {
                     .strip_suffix('.')
                     .unwrap_or(domain)
                     .to_ascii_lowercase();
-                BLOCKED_HOST_SUFFIXES
+                let blocked = BLOCKED_HOSTNAMES
                     .iter()
-                    .find(|suffix| lowercase == **suffix || lowercase.ends_with(&**suffix))
-                    .map(|suffix| format!("hostname '{domain}' matches blocked suffix '{suffix}'"))
+                    .copied()
+                    .find(|hostname| lowercase == *hostname)
+                    .or_else(|| {
+                        BLOCKED_HOST_SUFFIXES
+                            .iter()
+                            .copied()
+                            .find(|suffix| lowercase.ends_with(*suffix))
+                    });
+                blocked.map(|hostname| {
+                    format!("hostname '{domain}' matches blocked entry '{hostname}'")
+                })
             }
         };
         match rejection {
@@ -524,5 +547,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!js_err.contains("alert"), "{js_err}");
+    }
+
+    #[test]
+    fn metadata_and_special_use_destinations_are_blocked_exactly() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        for address in [Ipv4Addr::new(192, 0, 0, 192), Ipv4Addr::new(192, 88, 99, 1)] {
+            assert!(
+                SsrfPolicy::validate_ip(IpAddr::V4(address)).is_err(),
+                "{address}"
+            );
+        }
+        for url in [
+            "http://localhost/",
+            "http://foo.localhost/",
+            "http://metadata.goog/",
+            "http://foo.metadata.goog/",
+            "http://instance-data/",
+            "http://192.0.0.192/",
+        ] {
+            assert!(SsrfPolicy::validate_url(url, false).is_err(), "{url}");
+        }
+        assert!(SsrfPolicy::validate_url("http://notlocalhost.example/", false).is_ok());
     }
 }

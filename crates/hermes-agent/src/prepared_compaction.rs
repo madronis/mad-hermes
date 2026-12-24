@@ -204,14 +204,13 @@ impl PendingPass {
         }
     }
 
-    fn finish(&self) {
+    fn try_finish_locked(&self) -> bool {
         let mut state = lock(&self.state);
-        if state.finished {
-            return;
+        if state.cancelled || state.finished {
+            return false;
         }
         state.finished = true;
-        drop(state);
-        self.done.notify_waiters();
+        true
     }
 
     /// Remaining foreground wait budget measured from pass creation.
@@ -366,7 +365,13 @@ impl PreparedCompaction {
     ) -> Option<Arc<PendingPass>> {
         let window = PreparedWindow::plan(messages, session_id)?;
         let mut state = lock(&self.state);
-        if state.needs_provider_context || state.entry.is_some() || state.pending.is_some() {
+        if state.needs_provider_context
+            || state.entry.is_some()
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.is_finished())
+        {
             return None;
         }
         let pending = Arc::new(PendingPass::new(window, wait_timeout));
@@ -378,19 +383,21 @@ impl PreparedCompaction {
     pub fn finish_pass(&self, pending: &Arc<PendingPass>, outcome: CompressionOutcome) {
         let window = pending.window.clone();
         let mut state = lock(&self.state);
+        let won = pending.try_finish_locked();
         let is_current = state
             .pending
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, pending));
-        let cancelled = pending.is_cancelled();
         if is_current {
             state.pending = None;
-            if outcome.compressed && !cancelled {
+            if outcome.compressed && won {
                 state.entry = Some(PreparedSummary { window, outcome });
             }
         }
         drop(state);
-        pending.finish();
+        if won {
+            pending.done.notify_waiters();
+        }
     }
 
     fn cancel_pass(&self, pending: &Arc<PendingPass>) {
@@ -988,6 +995,44 @@ mod tests {
         assert_eq!(adopted.messages.last(), current.last());
         assert!(adopted.messages.len() < current.len());
         assert!(prepared.take(&current, &session_id).is_none());
+    }
+
+    #[test]
+    fn direct_cancellation_does_not_block_a_subsequent_pass() {
+        let session_id = session("direct-cancel");
+        let snapshot = messages(12);
+        let prepared = PreparedCompaction::new();
+        let cancelled = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("pending");
+        cancelled.cancel();
+
+        let next = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("direct cancellation must release admission");
+        assert!(cancelled.is_cancelled());
+        assert!(!next.is_finished());
+        assert!(prepared.is_pass_running(&next));
+        prepared.discard();
+        assert!(prepared.is_idle());
+    }
+
+    #[test]
+    fn cancelled_pass_cannot_publish_a_summary() {
+        let session_id = session("cancelled-publish");
+        let snapshot = messages(12);
+        let prepared = PreparedCompaction::new();
+        let pending = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("pending");
+        pending.cancel();
+
+        prepared.finish_pass(&pending, compressed_outcome(&snapshot));
+
+        assert!(pending.is_finished());
+        assert!(pending.is_cancelled());
+        assert!(prepared.take(&snapshot, &session_id).is_none());
+        assert!(prepared.is_idle());
     }
 
     #[tokio::test]

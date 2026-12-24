@@ -2,22 +2,35 @@
 #
 # Policy:
 #   - the full upstream default rule set applies;
-#   - the single allowlist below covers only exact, verified synthetic
-#     placeholder literals that are deliberately part of the golden parity
-#     fixtures under tests/parity/ (they are not secrets and must stay
-#     non-realistic);
-#   - no broad ignores: no path patterns, no disabled rules, no wildcard
-#     regexes. Extend the allowlist only with exact literals verified
-#     against the fixtures, and keep scripts/check-fixture-anonymization.sh
-#     green so fixtures stay free of real personal data and credentials.
+#   - the first allowlist covers only exact, verified synthetic placeholder
+#     literals that are deliberately part of the golden parity fixtures under
+#     tests/parity/ (they are not secrets and must stay non-realistic);
+#   - the second allowlist is an AND-scoped exception for one historical
+#     synthetic private-key fixture in commit
+#     cc8fa90ebd3a90ec4bda26a49671f8280829f336; it matches only that file,
+#     that commit, and the literal raw_key_body_marker fixture body;
+#   - no broad ignores: no standalone path patterns, no disabled rules, no
+#     wildcard regexes. Extend the allowlists only with exact literals
+#     verified against the fixtures, and keep
+#     scripts/check-fixture-anonymization.sh green so fixtures stay free of
+#     real personal data and credentials.
 
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Exact synthetic credential-shaped placeholders in golden parity fixtures (tests/parity/*.json)"
 regexes = [
     '^ghp_sample$',
     '^sk-sample$',
     '^sk-abcdefghijklmnop$',
+]
+
+[[allowlists]]
+description = "Synthetic embedded-CR private-key fixture from embedded_cr_cannot_self_close_a_private_key_block in the historical fs_tools unit test only"
+condition = "AND"
+commits = ["cc8fa90ebd3a90ec4bda26a49671f8280829f336"]
+paths = ['^crates/hermes-tools/src/fs_tools\.rs$']
+regexes = [
+    '(?s)^-----BEGIN RSA PRIVATE KEY-----",\s+"\\r",\s+"-----END RSA PRIVATE KEY-----",\s+"\\n",\s+"raw_key_body_marker\\n",',
 ]
