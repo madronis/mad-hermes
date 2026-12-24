@@ -1422,10 +1422,13 @@ async fn monitor_process(
         "background process completed"
     );
 
+    // Completion events outlive the spawning request and its own scope, so the
+    // command is redacted with the request's scopes exactly like the log
+    // preview and snapshot fields above.
     let event = ProcessCompletionEvent {
         id: context.id.clone(),
         session_id: context.session_id.clone(),
-        command: context.command.clone(),
+        command: context.secrets.redact(&context.command),
         state,
         duration_ms,
         output_tail,
@@ -1517,6 +1520,7 @@ async fn wait_for_terminal_state(
                 let reaped = child.id().is_none()
                     || reap_child(
                         child,
+                        &context.control,
                         &context.id,
                         &context.secrets,
                         context.reap_grace,
@@ -1531,6 +1535,7 @@ async fn wait_for_terminal_state(
                 child,
                 &context.id,
                 context.pgid,
+                &context.control,
                 &context.secrets,
                 context.reap_grace,
                 force_initial_reap_timeout,
@@ -1543,6 +1548,7 @@ async fn wait_for_terminal_state(
                 child,
                 &context.id,
                 context.pgid,
+                &context.control,
                 &context.secrets,
                 context.reap_grace,
                 force_initial_reap_timeout,
@@ -1582,6 +1588,7 @@ async fn terminate_child(
     child: &mut Child,
     process_id: &str,
     pgid: Option<u32>,
+    control: &KillControl,
     secrets: &RedactScopes,
     reap_grace: Duration,
     force_initial_reap_timeout: bool,
@@ -1599,6 +1606,7 @@ async fn terminate_child(
     child.id().is_none()
         || reap_child(
             child,
+            control,
             process_id,
             secrets,
             reap_grace,
@@ -1607,8 +1615,14 @@ async fn terminate_child(
         .await
 }
 
+/// Wait for a signalled background child to exit within `reap_grace`.
+///
+/// The control is marked reaped the moment the exit is observed, so a
+/// concurrent `signal_group` cannot signal a recycled process group between
+/// the reap and `monitor_process`'s own cleanup.
 async fn reap_child(
     child: &mut Child,
+    control: &KillControl,
     process_id: &str,
     secrets: &RedactScopes,
     reap_grace: Duration,
@@ -1622,7 +1636,10 @@ async fn reap_child(
         return false;
     }
     match tokio::time::timeout(reap_grace, child.wait()).await {
-        Ok(Ok(_)) => true,
+        Ok(Ok(_)) => {
+            control.mark_reaped();
+            true
+        }
         Ok(Err(error)) => {
             tracing::debug!(
                 process_id = %process_id,
@@ -1701,9 +1718,13 @@ struct DeferredReap {
 ///
 /// `monitor_process` hands the still-unreaped child over instead of dropping
 /// it, so per-session and global capacity is only freed once the operating
-/// system confirms the exit. The loop re-signals the process group every
-/// `REAP_RESIGNAL_INTERVAL`; a wait error releases the charge only when it
-/// proves the child is gone.
+/// system confirms the exit. The loop re-signals the process group and the
+/// direct child every `REAP_RESIGNAL_INTERVAL`, so survivors without a
+/// matching process group (Windows or mismatched PGIDs) are still re-signalled;
+/// a wait error releases the charge only when it proves the child is gone.
+/// The control is marked reaped the moment a wait observes the exit, so a
+/// concurrent `signal_group` cannot signal a recycled process group before
+/// this task's cleanup runs.
 ///
 /// `scripted_wait_errors` is empty in production; unit tests use it to model
 /// transient registration failures without synthesizing a [`Child`].
@@ -1731,10 +1752,14 @@ async fn reap_unreaped_child(
         };
         let Some(resolved) = resolved else {
             kill_optional_process_group(live_child_process_group(&child, pgid));
+            let _ = child.start_kill();
             continue;
         };
         match resolved {
-            Ok(_) => break,
+            Ok(_) => {
+                control.mark_reaped();
+                break;
+            }
             Err(error) => {
                 let redacted_error = redacted_error_text(&secrets, &error);
                 if deferred_wait_confirms_child_gone(&mut child, &error) {
@@ -3630,6 +3655,43 @@ mod tests {
         );
     }
 
+    /// The control must be marked reaped by `reap_child` itself the moment
+    /// the exit is observed: leaving the stored process group in place until
+    /// `monitor_process` cleans up lets a concurrent `signal_group` hit a
+    /// recycled process group.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_child_marks_the_control_reaped_as_soon_as_the_exit_is_observed() {
+        use super::reap_child;
+        use crate::local::RedactScopes;
+
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("0.2")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let control = test_kill_control(child.id());
+
+        let reaped = reap_child(
+            &mut child,
+            &control,
+            "immediate-reap-job",
+            &RedactScopes::default(),
+            Duration::from_secs(5),
+            false,
+        )
+        .await;
+
+        assert!(
+            reaped,
+            "the quick-exit child was not reaped within the grace period"
+        );
+        assert!(
+            control.pgid.lock().unwrap().is_none(),
+            "the kill control still carried a process group after the reap"
+        );
+    }
+
     #[cfg(unix)]
     fn register_running_snapshot(
         registry: &BackgroundProcessRegistry,
@@ -3925,6 +3987,82 @@ mod tests {
         assert!(
             !registry.controls.lock().unwrap().contains_key(id),
             "the kill control outlived the deferred reap"
+        );
+    }
+
+    /// A completion event outlives the spawning request, so its `command`
+    /// field must be redacted with the request's scopes on both the legacy
+    /// and the session broadcast before it leaves the monitor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_process_redacts_the_command_in_completion_events() {
+        use std::process::Stdio;
+
+        use hermes_core::SecretScope;
+
+        use super::monitor_process;
+        use crate::local::RedactScopes;
+
+        let directory = tempdir().unwrap();
+        let registry = BackgroundProcessRegistry::new(directory.path().to_path_buf());
+        let session_id = "completion-redaction-session";
+        let id = "completion-redaction-job";
+        let secret = ["completion", "placeholder", "value"].join("-");
+        let mut scope = SecretScope::in_memory();
+        scope.set("COMPLETION_SECRET", &secret).unwrap();
+        let secrets = RedactScopes::new(Some(Arc::new(scope)), None);
+
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("0.2")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let control = test_kill_control(pgid);
+        registry
+            .controls
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), Arc::clone(&control));
+        register_running_snapshot(&registry, id, session_id, directory.path());
+
+        let mut global_events = registry.subscribe();
+        let mut session_events = registry.subscribe_for_session(session_id);
+        let mut context =
+            monitor_context_for_test(&registry, &secrets, id, session_id, pgid, &control, false);
+        context.command =
+            format!("curl -H 'Authorization: Bearer {secret}' https://api.example.invalid/items");
+        monitor_process(child, stdout, stderr, context).await;
+
+        let global_event = global_events.try_recv().unwrap();
+        let session_event = session_events.try_recv().unwrap();
+        for event in [&global_event, &session_event] {
+            assert_eq!(event.id, id);
+            assert!(
+                !event.command.contains(&secret),
+                "the completion event leaked the raw command secret: {}",
+                event.command
+            );
+            assert!(
+                event.command.contains("[REDACTED]"),
+                "the completion event command was not redacted: {}",
+                event.command
+            );
+            assert!(
+                event.command.contains("curl"),
+                "the completion event lost the command text: {}",
+                event.command
+            );
+        }
+        assert_eq!(
+            global_event.command, session_event.command,
+            "the session broadcast diverged from the legacy broadcast"
         );
     }
 

@@ -494,8 +494,19 @@ pub async fn run_verify_phase(
 
 /// Reject symbolic-link and non-directory working directories and return the
 /// canonical path used for process creation.
+///
+/// The path is normalized through `components()` first: POSIX resolves a
+/// trailing `/` or `/.` through the final symlink, so `symlink_metadata` on
+/// the raw path would inspect the link's target and skip the rejection below.
+/// A path that normalizes to nothing is rejected outright.
 fn canonical_verify_cwd(cwd: &Path) -> Result<PathBuf, VerifyError> {
-    let metadata = std::fs::symlink_metadata(cwd).map_err(|error| {
+    let normalized = cwd.components().as_path();
+    if normalized.as_os_str().is_empty() {
+        return Err(VerifyError::WorkingDirectory(
+            "working directory is empty".to_owned(),
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(normalized).map_err(|error| {
         VerifyError::WorkingDirectory(format!("working directory is unavailable: {error}"))
     })?;
     if metadata.file_type().is_symlink() {
@@ -508,7 +519,7 @@ fn canonical_verify_cwd(cwd: &Path) -> Result<PathBuf, VerifyError> {
             "working directory must be a directory".to_owned(),
         ));
     }
-    std::fs::canonicalize(cwd).map_err(|error| {
+    std::fs::canonicalize(normalized).map_err(|error| {
         VerifyError::WorkingDirectory(format!(
             "working directory cannot be canonicalized: {error}"
         ))
@@ -1937,6 +1948,49 @@ mod tests {
                 "unsafe working directory {cwd:?} must be rejected before spawn"
             );
         }
+    }
+
+    /// POSIX resolves a trailing `/` or `/.` through the final symlink, so the
+    /// normalization must strip those suffixes before the final-component
+    /// `symlink_metadata` check while keeping real directories valid.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_verify_cwd_rejects_symlink_paths_with_trailing_separators() {
+        let directory = tempdir().expect("temp directory");
+        let target = directory.path().join("target");
+        std::fs::create_dir(&target).expect("create target directory");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("create directory symlink");
+        let link_with_slash = PathBuf::from(format!("{}/", link.display()));
+        let link_with_slash_dot = PathBuf::from(format!("{}/.", link.display()));
+
+        for cwd in [&link_with_slash, &link_with_slash_dot] {
+            let error = canonical_verify_cwd(cwd)
+                .expect_err("a symlink with a trailing separator must be rejected");
+            assert!(
+                matches!(error, VerifyError::WorkingDirectory(_)),
+                "unexpected rejection for {cwd:?}: {error}"
+            );
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "unexpected rejection reason: {error}"
+            );
+        }
+
+        let target_with_slash = PathBuf::from(format!("{}/", target.display()));
+        let canonical = canonical_verify_cwd(&target_with_slash)
+            .expect("a real directory with a trailing separator stays valid");
+        assert_eq!(
+            canonical,
+            std::fs::canonicalize(&target).expect("canonicalize the target directory")
+        );
+
+        let empty =
+            canonical_verify_cwd(Path::new("")).expect_err("an empty path must be rejected");
+        assert!(
+            matches!(empty, VerifyError::WorkingDirectory(_)),
+            "unexpected rejection for an empty path: {empty}"
+        );
     }
 
     #[cfg(unix)]
