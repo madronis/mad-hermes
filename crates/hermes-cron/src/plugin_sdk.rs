@@ -640,14 +640,21 @@ mod tests {
         const PROFILE: &str = "naming-lock-reclamation";
 
         for index in 0..256 {
-            {
-                let lock = naming_lock(PROFILE, "plugin", &format!("job-{index}")).unwrap();
-                let _guard = lock.lock().unwrap();
-            }
-            let locks = NAMING_LOCKS.lock().unwrap();
-            let retained = locks.keys().filter(|key| key.0.as_str() == PROFILE).count();
+            let lock = naming_lock(PROFILE, "plugin", &format!("job-{index}")).unwrap();
+            let _guard = lock.lock().unwrap();
+            let retained = {
+                let locks = NAMING_LOCKS.lock().unwrap();
+                locks.keys().filter(|key| key.0.as_str() == PROFILE).count()
+            };
             assert_eq!(retained, 1);
         }
+
+        let _final_lock = naming_lock(PROFILE, "plugin", "job-final").unwrap();
+        let retained = {
+            let locks = NAMING_LOCKS.lock().unwrap();
+            locks.keys().filter(|key| key.0.as_str() == PROFILE).count()
+        };
+        assert_eq!(retained, 1);
 
         let mut locks = NAMING_LOCKS.lock().unwrap();
         locks.retain(|key, _| key.0.as_str() != PROFILE);
