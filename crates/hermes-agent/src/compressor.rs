@@ -11,6 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hermes_core::paths::split_trusted_os_prefix;
+use hermes_core::timestamps::strip_leading_timestamp_prefixes;
+use hermes_core::user_provenance::{UserRowInput, classify_user_row_provenance};
 use hermes_core::{
     CompressionConfig, HermesError, HermesResult, INTERRUPTED_STREAM_DISPLAY_KIND, Message, Role,
     SecretScope, ToolCall, truncate_head_tail,
@@ -2010,7 +2012,7 @@ impl ContextCompressor {
         let user_positions: Vec<usize> = messages
             .iter()
             .enumerate()
-            .filter_map(|(index, message)| is_model_context_user(message).then_some(index))
+            .filter_map(|(index, message)| is_human_user_turn(message).then_some(index))
             .collect();
         let keep = keep_recent_turns.max(1);
         let candidate = if user_positions.len() > keep {
@@ -2240,15 +2242,13 @@ pub(crate) fn transcript_tokens(messages: &[Message]) -> usize {
 fn initial_user_preserved_index(messages: &[Message], start: usize) -> Option<usize> {
     messages
         .iter()
-        .position(is_model_context_user)
+        .position(is_human_user_turn)
         .filter(|index| {
             *index < start
                 && messages
                     .get(start)
                     .is_some_and(|message| message.role == Role::Assistant)
-                && !messages[*index + 1..start]
-                    .iter()
-                    .any(is_model_context_user)
+                && !messages[*index + 1..start].iter().any(is_human_user_turn)
         })
 }
 
@@ -2258,6 +2258,39 @@ fn initial_user_preserved_index(messages: &[Message], start: usize) -> Option<us
 /// model, so compaction neither summarizes them nor anchors a summary on them.
 fn is_model_context_user(message: &Message) -> bool {
     message.role == Role::User && !is_refused_ask_row(message)
+}
+
+/// Whether `message` carries genuine human input for task anchoring.
+///
+/// Runtime scaffolding, producer notices, delegation results, summaries, and
+/// refused asks are excluded. An explicit user presentation or a validated
+/// merged human constituent keeps the row human.
+fn is_human_user_turn(message: &Message) -> bool {
+    if !is_model_context_user(message) {
+        return false;
+    }
+    let input = user_row_input(message);
+    let verdict = classify_user_row_provenance(&input, true);
+    if verdict.is_synthetic {
+        return false;
+    }
+    let human_text = strip_leading_timestamp_prefixes(verdict.human_text.trim_start());
+    !human_text.trim().is_empty()
+}
+
+/// Build a provenance view with any leading summary envelope unwrapped.
+///
+/// A prior compaction row may carry preserved context after its summary
+/// block. Evaluating that remainder prevents an envelope from hiding a
+/// producer notice or a human follow-up.
+fn user_row_input(message: &Message) -> UserRowInput<'_> {
+    let mut input = UserRowInput::from_message(message);
+    if !matched_compressed_context_spans(&message.content).is_empty() {
+        let unwrapped = remove_compressed_context_blocks(&message.content);
+        input.is_context_summary = unwrapped.trim().is_empty();
+        input.content = unwrapped;
+    }
+    input
 }
 
 /// Estimate the compacted range, excluding the permanently preserved index-0
@@ -2446,8 +2479,18 @@ fn summarization_messages(
         {
             continue;
         }
+        let user_content = (message.role == Role::User).then(|| user_entry_content(message));
+        if user_content
+            .as_ref()
+            .is_some_and(|content| content.trim().is_empty())
+        {
+            continue;
+        }
         if prior_in_range == Some(index) {
-            let remainder = strip_summary_envelopes(&message.content).trim();
+            let remainder = user_content
+                .as_deref()
+                .unwrap_or(message.content.as_str())
+                .trim();
             if !remainder.is_empty() {
                 selected.push(message);
             }
@@ -2495,8 +2538,14 @@ fn build_transcript_chunks(
     if let Some(previous) = previous.map(str::trim).filter(|body| !body.is_empty()) {
         let transcript = previous_summary_transcript(previous);
         if !transcript.is_empty() {
-            let entry =
-                render_transcript_entry_content(Role::User, &transcript, &[], &[], None, secrets);
+            let entry = render_transcript_entry_content(
+                role_label(Role::User),
+                &transcript,
+                &[],
+                &[],
+                None,
+                secrets,
+            );
             push_rendered_transcript_entry(&mut chunks, &entry);
         }
     }
@@ -2722,7 +2771,7 @@ pub fn extract_child_brief_with_secrets(
     messages: &[Message],
     secrets: Option<&SecretScope>,
 ) -> Option<String> {
-    let initial = messages.iter().position(is_model_context_user)?;
+    let initial = messages.iter().position(is_human_user_turn)?;
     if let Some(brief) = messages
         .get(initial)
         .and_then(|message| find_child_brief(&message.content))
@@ -2731,7 +2780,7 @@ pub fn extract_child_brief_with_secrets(
     }
     let final_turn = messages
         .iter()
-        .rposition(is_model_context_user)
+        .rposition(is_human_user_turn)
         .filter(|final_turn| *final_turn != initial)
         // Only a brief retained verbatim as the transcript's closing user
         // message is trusted; a latest user turn followed by assistant or
@@ -2823,6 +2872,37 @@ fn matched_compressed_context_spans(text: &str) -> Vec<(usize, usize)> {
         }
     }
     spans
+}
+
+/// Strip summary envelopes and any remaining compressed-context blocks.
+///
+/// Leading child-brief and compressed-context envelopes are removed first, so
+/// a pre-pinned brief is never embedded again inside the new summary body.
+/// Summary bodies are carried separately as bounded previous-summary context,
+/// so an entry must never recursively embed an older envelope. Text outside
+/// the envelopes, including background and delegation results, is retained.
+fn user_entry_content(message: &Message) -> Cow<'_, str> {
+    remove_compressed_context_blocks(strip_summary_envelopes(&message.content).trim())
+}
+
+/// Remove every well-formed compressed-context block from `text`.
+fn remove_compressed_context_blocks(text: &str) -> Cow<'_, str> {
+    let spans = matched_compressed_context_spans(text);
+    if spans.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut stripped = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    for (start, end) in spans {
+        if let Some(chunk) = text.get(cursor..start) {
+            stripped.push_str(chunk);
+        }
+        cursor = end;
+    }
+    if let Some(chunk) = text.get(cursor..) {
+        stripped.push_str(chunk);
+    }
+    Cow::Owned(stripped.trim().to_owned())
 }
 
 /// Find the first well-formed, non-empty child brief using a linear scan.
@@ -3211,20 +3291,42 @@ fn render_transcript_entry_indexed(
     identity: &SummaryToolIdentity,
     secrets: Option<&SecretScope>,
 ) -> String {
-    let content = if message.role == Role::User {
-        let stripped = strip_summary_envelopes(&message.content);
-        if stripped.len() == message.content.len() {
-            message.content.as_str()
-        } else {
-            stripped.trim()
+    let is_user = message.role == Role::User;
+    let verdict = is_user.then(|| {
+        let input = user_row_input(message);
+        classify_user_row_provenance(&input, true)
+    });
+    let user_content = if is_user {
+        user_entry_content(message)
+    } else {
+        Cow::Borrowed("")
+    };
+    let label = match verdict.as_ref() {
+        Some(verdict) if verdict.is_synthetic => "internal context",
+        Some(_) => "user",
+        None => role_label(message.role),
+    };
+    let content = if is_user {
+        if user_content.trim().is_empty() {
+            return String::new();
         }
+        // A validated merged layout projects only the human constituents, so a
+        // runtime notice merged in front of a human ask never becomes summary
+        // content. An image-only row keeps the stored content because it
+        // carries no projected human text to render.
+        let projected = verdict.as_ref().filter(|verdict| {
+            !verdict.is_synthetic
+                && verdict.has_merged_human
+                && (message.images.is_empty() || !verdict.human_text.trim().is_empty())
+        });
+        projected.map_or(user_content.as_ref(), |verdict| verdict.human_text.as_str())
     } else {
         message.content.as_str()
     };
     let result_label = (message.role == Role::Tool)
         .then(|| render_tool_result_label(message, position, identity, secrets));
     render_transcript_entry_content(
-        message.role,
+        label,
         content,
         &message.tool_calls,
         identity.call_numbers(position).unwrap_or(&[]),
@@ -3268,9 +3370,9 @@ fn render_tool_result_label(
     }
 }
 
-/// Render one role and bounded content body as a transcript entry.
+/// Render one labeled and bounded content body as a transcript entry.
 fn render_transcript_entry_content(
-    role: Role,
+    label: &str,
     content: &str,
     calls: &[ToolCall],
     call_numbers: &[Option<usize>],
@@ -3295,7 +3397,7 @@ fn render_transcript_entry_content(
     }
     let body = normalize_transcript_controls(&body);
     let mut entry = String::new();
-    entry.push_str(role_label(role));
+    entry.push_str(label);
     entry.push_str(": ");
     let mut lines = body.split('\n');
     if let Some(first) = lines.next() {
@@ -7587,7 +7689,7 @@ mod tests {
             "session".to_owned(),
             raw,
         )]);
-        assert!(bundle.is_empty());
+        assert_eq!(bundle.len(), 0);
         assert_eq!(bundle.diagnostics().len(), 1);
         assert!(bundle.diagnostics()[0].contains("unreadable"));
     }
@@ -7721,7 +7823,7 @@ mod tests {
                 serde_json::json!({"loop": "cleared loop", "status": " cleared "}).to_string(),
             ),
         ]);
-        assert!(bundle.is_empty());
+        assert_eq!(bundle.len(), 0);
         assert_eq!(bundle.diagnostics().len(), 0);
     }
 
@@ -8863,5 +8965,210 @@ mod tests {
         assert_eq!(report.pruned_count, 1);
         assert_eq!(report.archived_paths, Vec::<std::path::PathBuf>::new());
         assert!(!archive_dir.exists());
+    }
+
+    #[test]
+    fn timestamped_runtime_notice_is_not_initial_human_prompt() {
+        let notice = "[IMPORTANT: Background process proc_1 exited with code 0]";
+        let filler = "F".repeat(2_000);
+        for prefix in [
+            "[Sat 2026-12-05 01:26:54 CST] ",
+            "[Sat 2026-12-05 01:26:54 Pacific Daylight Time] ",
+            "[2026-12-05T01:26:54+02:00] ",
+        ] {
+            let mut messages = vec![
+                Message::system("SYS"),
+                Message::user(format!("{prefix}{notice}")),
+            ];
+            messages.extend((0..4).map(|_| Message::assistant(filler.clone(), None, Vec::new())));
+            let start = ContextCompressor::recent_start(&messages, 1)
+                .unwrap_or_else(|| panic!("expected compactable history for {prefix:?}"));
+            assert_eq!(
+                initial_user_preserved_index(&messages, start),
+                None,
+                "{prefix:?}"
+            );
+            let outcome = test_compressor().compress_deterministic(&messages, 1);
+            assert!(outcome.compressed, "{}", outcome.note);
+            let preserved = strip_summary_envelopes(&outcome.messages[1].content).trim();
+            assert_eq!(
+                preserved, "",
+                "{prefix:?} preserved the notice: {}",
+                outcome.messages[1].content
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_user_presentation_keeps_timestamped_prompt_anchored() {
+        let notice = "[IMPORTANT: Background process proc_1 exited with code 0]";
+        let content = format!("[Sat 2026-12-05 01:26:54 Pacific Daylight Time] {notice}");
+        let mut message = Message::user(content.clone());
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            hermes_core::PRESENTATION_KEY.to_owned(),
+            serde_json::json!(hermes_core::USER_PRESENTATION),
+        );
+        message.display_metadata = Some(metadata);
+        let filler = "F".repeat(2_000);
+        let mut messages = vec![Message::system("SYS"), message];
+        messages.extend((0..4).map(|_| Message::assistant(filler.clone(), None, Vec::new())));
+        let start = ContextCompressor::recent_start(&messages, 1)
+            .unwrap_or_else(|| panic!("expected compactable history"));
+        assert_eq!(initial_user_preserved_index(&messages, start), Some(1));
+        let outcome = test_compressor().compress_deterministic(&messages, 1);
+        assert!(outcome.compressed, "{}", outcome.note);
+        let preserved = strip_summary_envelopes(&outcome.messages[1].content).trim();
+        assert_eq!(preserved, content.as_str());
+    }
+
+    #[test]
+    fn deterministic_fallback_retains_context_without_nested_summaries() {
+        let prior_body = "PRIOR_SUMMARY_BODY_SENTINEL";
+        let filler = "F".repeat(2_000);
+        for marker in [
+            "[IMPORTANT: Background process proc_7 exited with code 0]",
+            "[ASYNC DELEGATION COMPLETED] child finished",
+        ] {
+            let prior = format!(
+                "{COMPRESSED_CONTEXT_OPEN}\n{prior_body}\n{COMPRESSED_CONTEXT_CLOSE}\n\n{marker}"
+            );
+            let mut messages = vec![Message::system("SYS"), Message::user(prior)];
+            messages.extend((0..5).map(|_| Message::assistant(filler.clone(), None, Vec::new())));
+            let outcome = test_compressor().compress_deterministic(&messages, 1);
+            assert!(outcome.compressed, "{marker}: {}", outcome.note);
+            let content = &outcome.messages[1].content;
+            assert!(content.contains(prior_body), "{marker}: {content}");
+            assert!(
+                content.contains("proc_7") || content.contains("child finished"),
+                "{marker}: {content}"
+            );
+            assert_eq!(
+                content.matches(COMPRESSED_CONTEXT_OPEN).count(),
+                1,
+                "{marker}: {content}"
+            );
+            assert_eq!(
+                content.matches(COMPRESSED_CONTEXT_CLOSE).count(),
+                1,
+                "{marker}: {content}"
+            );
+            assert_eq!(
+                strip_summary_envelopes(content).trim(),
+                "",
+                "{marker}: {content}"
+            );
+        }
+    }
+
+    /// Build a user message carrying one persisted merged-turn layout key.
+    fn merged_user_message(content: &str, key: &str, value: serde_json::Value) -> Message {
+        let mut message = Message::user(content.to_owned());
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(key.to_owned(), value);
+        message.display_metadata = Some(metadata);
+        message
+    }
+
+    /// Build the two supported merged layouts for one notice plus human ask.
+    fn merged_layouts(notice: &str, ask: &str) -> [(&'static str, serde_json::Value); 2] {
+        [
+            (
+                hermes_core::MERGED_TURN_SPANS,
+                serde_json::json!([
+                    [null, notice.chars().count()],
+                    ["uid-user", ask.chars().count()],
+                ]),
+            ),
+            (hermes_core::MERGED_TURN_PREFIX, serde_json::json!(notice)),
+        ]
+    }
+
+    #[test]
+    fn merged_notice_metadata_anchors_initial_human_turn() {
+        let notice = "[IMPORTANT: Background process proc_1 exited with code 0]";
+        let ask = "Please apply the schema patch now";
+        let content = format!("{notice}\n\n{ask}");
+        let filler = "F".repeat(2_000);
+        for (key, value) in merged_layouts(notice, ask) {
+            let message = merged_user_message(&content, key, value);
+            let mut messages = vec![Message::system("SYS"), message];
+            messages.extend((0..4).map(|_| Message::assistant(filler.clone(), None, Vec::new())));
+            let start = ContextCompressor::recent_start(&messages, 1)
+                .unwrap_or_else(|| panic!("expected compactable history for {key}"));
+            assert_eq!(start, 4, "{key}");
+            assert_eq!(
+                initial_user_preserved_index(&messages, start),
+                Some(1),
+                "{key}"
+            );
+            assert!(is_human_user_turn(&messages[1]), "{key}");
+            let outcome = test_compressor().compress_deterministic(&messages, 1);
+            assert!(outcome.compressed, "{key}: {}", outcome.note);
+            let preserved_content = &outcome.messages[1].content;
+            let preserved = strip_summary_envelopes(preserved_content).trim();
+            assert_eq!(preserved, content.as_str(), "{key}");
+            assert!(is_human_user_turn(&outcome.messages[1]), "{key}");
+            // The fallback summary appended after the retained turn carries only
+            // the projected human constituent, never the runtime notice.
+            assert!(
+                preserved_content.contains(COMPRESSED_CONTEXT_OPEN),
+                "{key}: {preserved_content}"
+            );
+            let summary_block = preserved_content
+                .split_once(COMPRESSED_CONTEXT_OPEN)
+                .map_or("", |(_, summary)| summary);
+            assert!(summary_block.contains(ask), "{key}: {summary_block}");
+            assert!(
+                !summary_block.contains("Background process"),
+                "{key}: {summary_block}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_notice_metadata_renders_only_projected_human_text_in_summary() {
+        let notice = "[IMPORTANT: Background process proc_9 exited with code 1] build failed";
+        let ask = "Please apply the schema patch now";
+        let content = format!("{notice}\n\n{ask}");
+        let filler = "F".repeat(15_000);
+        for (key, value) in merged_layouts(notice, ask) {
+            let merged = merged_user_message(&content, key, value);
+            let entry = render_transcript_entry(&merged, None);
+            assert_eq!(entry, format!("user: {ask}\n"), "{key}");
+            let messages = vec![
+                Message::system("SYS"),
+                Message::user("EARLY_HUMAN_FACT"),
+                merged,
+                Message::assistant(filler.clone(), None, Vec::new()),
+                Message::user("latest request"),
+                Message::assistant("latest reply", None, Vec::new()),
+            ];
+            let start = ContextCompressor::recent_start(&messages, 1)
+                .unwrap_or_else(|| panic!("expected compactable history for {key}"));
+            assert_eq!(start, 4, "{key}");
+            assert_eq!(
+                initial_user_preserved_index(&messages, start),
+                None,
+                "{key}"
+            );
+            let outcome = test_compressor().compress_deterministic(&messages, 1);
+            assert!(outcome.compressed, "{key}: {}", outcome.note);
+            let rendered: String = outcome
+                .messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect();
+            assert!(rendered.contains(ask), "{key}: {rendered}");
+            assert!(
+                !rendered.contains("Background process"),
+                "{key}: {rendered}"
+            );
+            assert!(!rendered.contains("build failed"), "{key}: {rendered}");
+            assert!(
+                rendered.contains(COMPRESSED_CONTEXT_OPEN),
+                "{key}: {rendered}"
+            );
+        }
     }
 }

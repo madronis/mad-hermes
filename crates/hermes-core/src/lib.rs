@@ -20,8 +20,10 @@ pub mod safe_continuation;
 pub mod secrets;
 mod subagent_schema;
 pub mod systemd_env;
+pub mod timestamps;
 pub mod tool_outcomes;
 pub mod types;
+pub mod user_provenance;
 pub mod voice_transcripts;
 pub mod xai_retirement;
 pub mod yaml;
@@ -44,8 +46,10 @@ pub use context::{
 };
 pub use display_kinds::{
     HIDDEN_DISPLAY_KINDS, HIDDEN_MARKER_DISPLAY_KIND, INTERNAL_NOTIFICATION_DISPLAY_KIND,
-    INTERRUPTED_STREAM_DISPLAY_KIND, MACHINERY_DISPLAY_KINDS, PRODUCER_NOTICE_DISPLAY_KINDS,
-    is_hidden_display_kind, is_machinery_display_kind,
+    INTERRUPTED_STREAM_DISPLAY_KIND, MACHINERY_DISPLAY_KINDS, NOTICE_PRESENTATION,
+    NOTICE_PRODUCERS, PRESENTATION_KEY, PRODUCER_NOTICE_DISPLAY_KINDS, USER_PRESENTATION,
+    declare_user_presentation, identity_producer, is_hidden_display_kind,
+    is_machinery_display_kind, is_notice_producer, notice_presentation_value,
 };
 pub use effect_fence::{
     EffectFence, FenceKind, FenceStatus, FencedOperation, MAX_EFFECT_FENCE_OPS,
@@ -108,6 +112,7 @@ pub use systemd_env::{
     MAX_SYSTEMD_ENV_BYTES, MAX_SYSTEMD_ENV_ENTRIES, apply_systemd_unset_environment,
     parse_systemd_manager_environment,
 };
+pub use timestamps::strip_leading_timestamp_prefixes;
 pub use tool_outcomes::{
     is_interrupted_tool_result, is_unfinished_message_result, is_unfinished_tool_result,
 };
@@ -115,6 +120,13 @@ pub use types::{
     AgentEvent, ApprovalAudience, ApprovalChoice, ImageInput, MAX_IMAGE_BASE64_BYTES,
     MAX_IMAGE_BYTES, MAX_VIDEO_BASE64_BYTES, MAX_VIDEO_BYTES, Message, Role, STEER_DISPLAY_KIND,
     SessionId, SessionMetadata, ThemeName, TokenUsage, ToolCall, VideoInput, submission_metadata,
+};
+pub use user_provenance::{
+    EXTRA_RUNTIME_USER_PREFIXES, HOOK_WAKE_PREFIX, MAX_ITERATIONS_SUMMARY_REQUEST,
+    MERGED_TURN_PREFIX, MERGED_TURN_SPANS, TODO_INJECTION_HEADER, UserProvenanceTag, UserRowInput,
+    UserRowProvenance, can_fold_user_sources, classify_user_row_provenance,
+    extract_human_user_text, is_delegation_text, is_runtime_user_text, is_task_context_text,
+    merged_text_constituents, project_human_constituents, row_provenance_tag,
 };
 pub use voice_transcripts::{
     MAX_VOICE_ENVELOPES, MAX_VOICE_LINES, MAX_VOICE_METADATA_BYTES, MAX_VOICE_METADATA_DEPTH,
