@@ -13,7 +13,9 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use hermes_core::{HermesError, HermesResult, open_regular_nofollow};
+#[cfg(not(unix))]
+use hermes_core::open_regular_nofollow;
+use hermes_core::{HermesError, HermesResult};
 use hermes_security::PathPolicy;
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
@@ -75,6 +77,10 @@ pub fn restart_wait_open(draining: bool, running: bool, drain_reason: Option<&st
 }
 
 /// True when `path` is one of the read routes allowed during a restart wait.
+///
+/// A session identifier must be a plain path segment: dot segments (`.` or
+/// `..`), percent-encoding, backslashes, query or fragment delimiters, and
+/// whitespace or control bytes are refused before the tail is matched.
 pub fn restart_wait_read_path_allowed(path: &str) -> bool {
     if matches!(
         path,
@@ -94,7 +100,14 @@ pub fn restart_wait_read_path_allowed(path: &str) -> bool {
         Some((session_id, tail)) => (session_id, Some(tail)),
         None => (rest, None),
     };
-    if session_id.is_empty() {
+    if session_id.is_empty()
+        || matches!(session_id, "." | "..")
+        || session_id.bytes().any(|byte| {
+            matches!(byte, b'%' | b'\\' | b'?' | b'#')
+                || byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+        })
+    {
         return false;
     }
     match tail {
@@ -270,8 +283,39 @@ fn write_marker_atomic(home: &Path, bytes: &[u8]) -> HermesResult<()> {
 
 /// Remove the drain marker without following a symlink or blocking on a FIFO.
 ///
+/// The home directory is pinned with a no-follow descriptor and the marker is
+/// unlinked relative to that descriptor, so a concurrent swap of `home`
+/// cannot redirect the removal. Returns `true` when a regular marker file
+/// existed and was removed, `false` when it was already absent (idempotent)
+/// or when the entry is not a regular file (a directory, symlink, or FIFO
+/// entry is left untouched). A symlinked home is refused with
+/// [`HermesError::Security`].
+#[cfg(unix)]
+pub fn cancel_drain_request(home: &Path) -> HermesResult<bool> {
+    match PathPolicy::open_existing_dir_nofollow(home) {
+        Ok(dir_fd) => match PathPolicy::unlink_regular_in_dir(&dir_fd, DRAIN_REQUEST_FILENAME) {
+            Ok(removed) => Ok(removed),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(false),
+            Err(error) => Err(error.into()),
+        },
+        Err(HermesError::Validation(_)) => Ok(false),
+        Err(HermesError::Io(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove the drain marker without following a symlink or blocking on a FIFO.
+///
 /// Returns `true` when a marker entry existed and was removed, `false` when it
-/// was already absent (idempotent).
+/// was already absent (idempotent) or when the entry is a directory.
+#[cfg(not(unix))]
 pub fn cancel_drain_request(home: &Path) -> HermesResult<bool> {
     match std::fs::symlink_metadata(home) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -366,6 +410,28 @@ fn read_marker_text(home: &Path) -> Option<String> {
     }
 }
 
+/// Read the marker through a no-follow pinned descriptor of `home`, bounded
+/// by [`MAX_DRAIN_MARKER_BYTES`].
+#[cfg(unix)]
+fn read_bounded_marker(home: &Path) -> Option<Vec<u8>> {
+    let dir_fd = PathPolicy::open_existing_dir_nofollow(home).ok()?;
+    let file = PathPolicy::open_regular_read_in_dir(&dir_fd, DRAIN_REQUEST_FILENAME)
+        .ok()
+        .flatten()?;
+    let max_bytes = u64::try_from(MAX_DRAIN_MARKER_BYTES).unwrap_or(u64::MAX);
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut bytes = Vec::new();
+    if limited.read_to_end(&mut bytes).is_err() || bytes.len() > MAX_DRAIN_MARKER_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Read the marker by absolute path, bounded by [`MAX_DRAIN_MARKER_BYTES`].
+#[cfg(not(unix))]
 fn read_bounded_marker(home: &Path) -> Option<Vec<u8>> {
     match std::fs::symlink_metadata(home) {
         Ok(meta) if meta.file_type().is_symlink() => return None,
@@ -552,9 +618,12 @@ fn month_from_number(number: u8) -> Option<Month> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
+    use tempfile::tempdir;
 
     #[test]
     fn suppress_notification_uses_python_truthiness() {
@@ -617,5 +686,113 @@ mod tests {
         for allowed in ["ping", "session.interrupt", "approval.respond"] {
             assert!(!ws_method_refused_in_live_drain(true, allowed, false));
         }
+    }
+
+    #[test]
+    fn restart_wait_read_path_allowed_rejects_malformed_session_ids() {
+        for path in [
+            "/api/sessions/.",
+            "/api/sessions/..",
+            "/api/sessions/../status",
+            "/api/sessions/..%2f..%2fadmin",
+            "/api/sessions/a%2fb/messages",
+            "/api/sessions/a\\b",
+            "/api/sessions/abc?x=1",
+            "/api/sessions/abc#frag",
+            "/api/sessions/a b",
+            "/api/sessions/abc\n",
+        ] {
+            assert!(!restart_wait_read_path_allowed(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn restart_wait_read_path_allowed_accepts_valid_session_ids() {
+        for path in [
+            "/api/sessions/sess-123_abc/messages",
+            "/api/sessions/sess-123/messages/42",
+            "/api/sessions/sess-123",
+            "/api/sessions/sess-123/messages",
+            "/api/sessions/sess-123/messages/around",
+            "/api/sessions/sess-123/timeline",
+        ] {
+            assert!(restart_wait_read_path_allowed(path), "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_drain_request_refuses_a_symlinked_home() {
+        let directory = tempdir().unwrap();
+        let real_home = directory.path().join("real-home");
+        std::fs::create_dir(&real_home).unwrap();
+        write_drain_request(&real_home, "dashboard", false).unwrap();
+        let linked_home = directory.path().join("linked-home");
+        std::os::unix::fs::symlink(&real_home, &linked_home).unwrap();
+
+        assert!(read_drain_request(&linked_home).is_none());
+        assert!(read_drain_request(&real_home).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_drain_request_refuses_a_symlinked_home() {
+        let directory = tempdir().unwrap();
+        let real_home = directory.path().join("real-home");
+        std::fs::create_dir(&real_home).unwrap();
+        write_drain_request(&real_home, "dashboard", false).unwrap();
+        let linked_home = directory.path().join("linked-home");
+        std::os::unix::fs::symlink(&real_home, &linked_home).unwrap();
+
+        let refusal = cancel_drain_request(&linked_home).unwrap_err();
+
+        assert!(matches!(refusal, HermesError::Security(_)), "{refusal}");
+        assert!(drain_request_path(&real_home).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_marker_reads_and_cancels_cleanly() {
+        let home = tempdir().unwrap();
+        assert!(read_drain_request(home.path()).is_none());
+        write_drain_request(home.path(), "dashboard", false).unwrap();
+
+        let marker = read_drain_request(home.path()).unwrap();
+        assert_eq!(marker["action"], json!("drain"));
+
+        assert!(cancel_drain_request(home.path()).unwrap());
+        assert!(!drain_request_path(home.path()).exists());
+        assert!(!cancel_drain_request(home.path()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_marker_entry_is_refused_and_its_target_survives() {
+        let home = tempdir().unwrap();
+        let target = home.path().join("marker-target.json");
+        std::fs::write(&target, br#"{"action":"drain"}"#).unwrap();
+        std::os::unix::fs::symlink(&target, drain_request_path(home.path())).unwrap();
+
+        assert!(read_drain_request(home.path()).is_none());
+        assert!(!cancel_drain_request(home.path()).unwrap());
+
+        assert!(target.is_file());
+        assert_eq!(std::fs::read(&target).unwrap(), br#"{"action":"drain"}"#);
+        assert!(
+            std::fs::symlink_metadata(drain_request_path(home.path()))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_home_reads_and_cancels_as_absent() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("absent-home");
+
+        assert!(read_drain_request(&home).is_none());
+        assert!(!cancel_drain_request(&home).unwrap());
     }
 }
