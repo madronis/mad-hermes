@@ -1080,8 +1080,13 @@ fn build_prepared_upload(
         }));
     }
     let raw_name = canonical_path.file_name().and_then(std::ffi::OsStr::to_str);
-    let (kind, mime_type) = classify_telegram_media_with_filename(&bytes, raw_name)?;
     let filename = sanitize_upload_filename(raw_name);
+    if has_active_script_extension(Some(filename.as_str())) {
+        return Err(HermesError::Security(
+            "outbound media attachment has an active script or markup filename".to_owned(),
+        ));
+    }
+    let (kind, mime_type) = classify_telegram_media_with_filename(&bytes, raw_name)?;
     Ok(PreparedOutboundUpload {
         canonical_path,
         filename,
@@ -1122,7 +1127,7 @@ pub fn classify_telegram_media(bytes: &[u8]) -> HermesResult<(TelegramMediaKind,
     classify_telegram_media_with_filename(bytes, None)
 }
 
-/// Classify verified bytes, refusing active filename extensions before sniffing.
+/// Classify verified bytes, refusing active raw or sanitized filename extensions before sniffing.
 pub fn classify_telegram_media_with_filename(
     bytes: &[u8],
     file_name: Option<&str>,
@@ -1132,7 +1137,10 @@ pub fn classify_telegram_media_with_filename(
             "outbound media attachment must not be empty".to_owned(),
         ));
     }
-    if has_active_script_extension(file_name) {
+    let sanitized_file_name = sanitize_upload_filename(file_name);
+    if has_active_script_extension(file_name)
+        || has_active_script_extension(Some(sanitized_file_name.as_str()))
+    {
         return Err(HermesError::Security(
             "outbound media attachment has an active script or markup filename".to_owned(),
         ));
@@ -1300,14 +1308,15 @@ fn is_inert_rust_generic_argument(
     preceded_by_identifier && bytes.get(after_name) == Some(&b'>')
 }
 
-/// Exact WHATWG HTML5 tag-attribute states for the most recent start tag.
+/// HTML5 states used while scanning text, comments, and the most recent start tag.
 ///
-/// The states mirror the tokenizer states that parse a start tag before any
-/// element is created, so quoted `>` never closes a tag and unquoted values
-/// treat `=`, `"`, and `'` as ordinary bytes.
+/// Quoted `>` never closes a start tag, unquoted values treat `=`, `"`, and `'`
+/// as ordinary bytes, comments close only at an HTML5 comment terminator or
+/// abrupt empty-comment close, and bogus comments close at the first `>`
+/// regardless of quotes.
 #[derive(Debug, Clone, Copy, Default)]
 enum HtmlTagState {
-    /// Not inside any open HTML start tag.
+    /// Not inside markup.
     #[default]
     Outside,
     /// Reading the tag name after `<`.
@@ -1326,9 +1335,23 @@ enum HtmlTagState {
     AttrValueSingleQuoted,
     /// Inside an unquoted attribute value.
     AttrValueUnquoted,
+    /// At the first byte immediately after the `<!--` delimiter.
+    CommentStart,
+    /// After one `-` immediately following the `<!--` delimiter.
+    CommentStartDash,
+    /// Inside a comment after `<!--`.
+    Comment,
+    /// After one `-` inside a comment.
+    CommentDash,
+    /// After two consecutive `-` bytes inside a comment.
+    CommentDashDash,
+    /// After `--!` inside a comment.
+    CommentDashDashBang,
+    /// Inside a declaration or processing instruction that ends at the first `>`.
+    BogusComment,
 }
 
-/// Tag-attribute state for the most recent HTML start tag.
+/// HTML markup state for the most recent start tag or comment.
 #[derive(Debug, Default)]
 struct HtmlTagScanState {
     state: HtmlTagState,
@@ -1344,7 +1367,14 @@ impl HtmlTagScanState {
         match self.state {
             HtmlTagState::Outside => {
                 if byte == b'<' && starts_tag {
-                    self.state = HtmlTagState::TagName;
+                    let bogus_comment = bytes
+                        .get(cursor.saturating_add(1))
+                        .is_some_and(|next| matches!(*next, b'!' | b'?'));
+                    self.state = if bogus_comment {
+                        HtmlTagState::BogusComment
+                    } else {
+                        HtmlTagState::TagName
+                    };
                     self.generic_handler = false;
                 }
             }
@@ -1416,8 +1446,71 @@ impl HtmlTagScanState {
                     self.state = HtmlTagState::BeforeAttrName;
                 }
             }
+            HtmlTagState::CommentStart
+            | HtmlTagState::CommentStartDash
+            | HtmlTagState::Comment
+            | HtmlTagState::CommentDash
+            | HtmlTagState::CommentDashDash
+            | HtmlTagState::CommentDashDashBang => self.advance_comment(byte),
+            HtmlTagState::BogusComment => {
+                if byte == b'>' {
+                    self.close_comment();
+                }
+            }
         }
         false
+    }
+
+    /// Advance a normal comment without interpreting quotes as tag state.
+    fn advance_comment(&mut self, byte: u8) {
+        match self.state {
+            HtmlTagState::CommentStart => match byte {
+                b'>' => self.close_comment(),
+                b'-' => self.state = HtmlTagState::CommentStartDash,
+                _ => self.state = HtmlTagState::Comment,
+            },
+            HtmlTagState::CommentStartDash => match byte {
+                b'>' => self.close_comment(),
+                b'-' => self.state = HtmlTagState::CommentDashDash,
+                _ => self.state = HtmlTagState::Comment,
+            },
+            HtmlTagState::Comment => {
+                if byte == b'-' {
+                    self.state = HtmlTagState::CommentDash;
+                }
+            }
+            HtmlTagState::CommentDash => {
+                self.state = if byte == b'-' {
+                    HtmlTagState::CommentDashDash
+                } else {
+                    HtmlTagState::Comment
+                };
+            }
+            HtmlTagState::CommentDashDash => match byte {
+                b'>' => self.close_comment(),
+                b'!' => self.state = HtmlTagState::CommentDashDashBang,
+                b'-' => {}
+                _ => self.state = HtmlTagState::Comment,
+            },
+            HtmlTagState::CommentDashDashBang => match byte {
+                b'>' => self.close_comment(),
+                b'-' => self.state = HtmlTagState::CommentDash,
+                _ => self.state = HtmlTagState::Comment,
+            },
+            _ => {}
+        }
+    }
+
+    /// Enter a normal comment immediately after its `<!--` delimiter.
+    fn start_comment(&mut self) {
+        self.state = HtmlTagState::CommentStart;
+        self.generic_handler = false;
+    }
+
+    /// Return to text after a normal or bogus comment.
+    fn close_comment(&mut self) {
+        self.state = HtmlTagState::Outside;
+        self.generic_handler = false;
     }
 
     /// Close the tag and report whether a generic handler was recorded for it.
@@ -1444,29 +1537,39 @@ fn is_html_attribute_whitespace(byte: u8) -> bool {
 /// The scan follows the WHATWG HTML5 tag-attribute states, so a `>` inside a
 /// quoted value never ends the tag, `=` and quotes inside an unquoted value are
 /// ordinary bytes, and a quote after an unquoted value does not open a new
-/// quoted value. A generic `on...=` handler is rejected only when it begins an
-/// attribute name in an open tag that later closes with `>`; a start tag
-/// discarded at end of input never creates an element. Known browser handlers
-/// stay rejected even in quoted or unclosed input.
+/// quoted value. Normal comments end only at `-->`, `--!>`, or an abrupt
+/// HTML5 empty-comment close (`<!-->`, `<!--->`), while bogus comments end at
+/// the first `>`, with quotes inert in both. A generic `on...=`
+/// handler is rejected only when it begins an attribute name in an open tag
+/// that later closes with `>`; a start tag discarded at end of input never
+/// creates an element. Known browser handlers stay rejected even in quoted or
+/// unclosed input.
 fn contains_html_event_handler(bytes: &[u8]) -> bool {
     let mut tag = HtmlTagScanState::default();
-    for cursor in 0..bytes.len() {
-        let Some(byte) = bytes.get(cursor).copied() else {
+    let mut cursor = 0_usize;
+    while let Some(byte) = bytes.get(cursor).copied() {
+        if matches!(tag.state, HtmlTagState::Outside)
+            && bytes
+                .get(cursor..cursor.saturating_add(4))
+                .is_some_and(|delimiter| delimiter == b"<!--".as_slice())
+        {
+            tag.start_comment();
+            cursor = cursor.saturating_add(4);
             continue;
-        };
+        }
         let starts_tag = byte == b'<' && starts_html_tag(bytes, cursor.saturating_add(1));
         if tag.advance(bytes, cursor, starts_tag) {
             return true;
         }
-        let Some(name) = event_handler_name_at(bytes, cursor) else {
-            continue;
-        };
-        let previous = cursor.checked_sub(1).and_then(|index| bytes.get(index));
-        let known_boundary =
-            previous.is_none_or(|previous| !previous.is_ascii_alphanumeric() && *previous != b'_');
-        if is_known_event_handler_name(name) && known_boundary {
-            return true;
+        if let Some(name) = event_handler_name_at(bytes, cursor) {
+            let previous = cursor.checked_sub(1).and_then(|index| bytes.get(index));
+            let known_boundary = previous
+                .is_none_or(|previous| !previous.is_ascii_alphanumeric() && *previous != b'_');
+            if is_known_event_handler_name(name) && known_boundary {
+                return true;
+            }
         }
+        cursor = cursor.saturating_add(1);
     }
     false
 }
@@ -1506,7 +1609,7 @@ fn event_handler_name_at(bytes: &[u8], start: usize) -> Option<&[u8]> {
     bytes.get(start..name_end)
 }
 
-/// Whether the byte after `<` starts an HTML tag rather than a comparison.
+/// Whether the byte after `<` starts HTML markup rather than a comparison.
 fn starts_html_tag(bytes: &[u8], cursor: usize) -> bool {
     bytes
         .get(cursor)
@@ -2073,6 +2176,72 @@ mod tests {
     }
 
     #[test]
+    fn classify_rejects_active_extensions_exposed_by_sanitization() {
+        let truncated = format!("{}.html.txt", "a".repeat(123));
+        let sanitized_truncated = format!("{}.html", "a".repeat(123));
+        for (file_name, sanitized) in [
+            ("evil.ht\"ml", "evil.html"),
+            ("evil.ht\\ml", "evil.html"),
+            ("evil.s\x01vg", "evil.svg"),
+            (truncated.as_str(), sanitized_truncated.as_str()),
+            ("evil.html.", "evil.html"),
+            ("evil.html ", "evil.html"),
+        ] {
+            assert_eq!(sanitize_upload_filename(Some(file_name)), sanitized);
+            assert!(
+                classify_telegram_media_with_filename(b"synthetic plain text", Some(file_name))
+                    .is_err(),
+                "{file_name:?}"
+            );
+        }
+        assert_eq!(
+            classify_telegram_media_with_filename(b"synthetic plain text", Some("note.txt"))
+                .unwrap(),
+            (TelegramMediaKind::Document, "text/plain")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_rejects_active_extensions_exposed_by_sanitization() {
+        let (_directory, policy, secrets, workspace) = fixture();
+        let scanner =
+            OutboundUploadScanner::with_max_bytes(&policy, Some(&secrets), 4_096).unwrap();
+        let truncated = format!("{}.html.txt", "a".repeat(123));
+        for file_name in [
+            "evil.ht\"ml",
+            "evil.ht\\ml",
+            "evil.s\x01vg",
+            truncated.as_str(),
+            "evil.html.",
+            "evil.html ",
+            "report.html",
+        ] {
+            let path = workspace.join(file_name);
+            let bytes = b"synthetic plain text".to_vec();
+            std::fs::write(&path, &bytes).unwrap();
+            let digest = hex::encode(Sha256::digest(&bytes));
+            assert!(
+                build_prepared_upload(&scanner, None, path.clone(), bytes, digest,).is_err(),
+                "{file_name:?}"
+            );
+            assert!(
+                prepare_telegram_outbound_upload(&path, &policy, &secrets, 4_096).is_err(),
+                "{file_name:?}"
+            );
+        }
+
+        let path = workspace.join("note.txt");
+        let bytes = b"synthetic plain text".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let upload = build_prepared_upload(&scanner, None, path.clone(), bytes, digest).unwrap();
+        assert_eq!(upload.filename(), "note.txt");
+        let upload = prepare_telegram_outbound_upload(&path, &policy, &secrets, 4_096).unwrap();
+        assert_eq!(upload.filename(), "note.txt");
+    }
+
+    #[test]
     fn classify_rejects_generic_event_handlers_and_encoded_schemes() {
         for payload in [
             b"<details open ontoggle=alert(1)>".as_slice(),
@@ -2163,6 +2332,89 @@ mod tests {
             assert_eq!(
                 classify_telegram_media(payload).unwrap(),
                 (TelegramMediaKind::Document, "text/plain"),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_handlers_after_comments_and_bogus_comments() {
+        for payload in [
+            b"<!-- x=\" --> <div onbeforetoggle=alert(1)>".as_slice(),
+            b"<!-- x=' --!> <div onscrollend=alert(1)>",
+            b"<? x=\" > <div onbeforetoggle=alert(1)>",
+            b"<!foo=\" > <div oncontentvisibilityautostatechange=alert(1)>",
+        ] {
+            assert!(
+                contains_html_event_handler(payload),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+
+        for payload in [
+            b"<!-- x=\" --> <x onfrobnicate=alert(1)>".as_slice(),
+            b"<!-- x=' --!> <x onscrollsnapchange=alert(1)>",
+            b"<? x=\" > <x onfrobnicate=alert(1)>",
+            b"<!foo x=\" > <x onscrollsnapchange=alert(1)>",
+        ] {
+            assert!(
+                contains_html_event_handler(payload),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+
+        let harmless_comment = b"<!-- todo --> hello world";
+        assert!(!contains_html_event_handler(harmless_comment));
+        assert!(classify_telegram_media(harmless_comment).is_err());
+        for payload in [
+            b"<? processor \" > hello world".as_slice(),
+            b"<!foo=\" > hello world",
+        ] {
+            assert!(!contains_html_event_handler(payload));
+            assert_eq!(
+                classify_telegram_media(payload).unwrap(),
+                (TelegramMediaKind::Document, "text/plain")
+            );
+        }
+    }
+
+    #[test]
+    fn classify_rejects_handlers_after_abrupt_comment_closes() {
+        for payload in [
+            b"<!--> <div oncontentvisibilityautostatechange=alert(1)>".as_slice(),
+            b"<!---> <x onscrollsnapchange=alert(1)>",
+            b"<!----> <x onscrollsnapchange=alert(1)>",
+        ] {
+            assert!(
+                contains_html_event_handler(payload),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+            assert!(
+                classify_telegram_media(payload).is_err(),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+
+        let still_open = b"<!-- - > <x onscrollsnapchange=alert(1)> -->";
+        assert!(!contains_html_event_handler(still_open));
+        for payload in [b"<!--".as_slice(), b"<!---", b"<!-->", b"<!--->"] {
+            assert!(
+                !contains_html_event_handler(payload),
                 "{}",
                 String::from_utf8_lossy(payload)
             );
