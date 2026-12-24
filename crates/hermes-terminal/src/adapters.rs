@@ -577,7 +577,11 @@ impl SshTerminal {
     /// non-POSIX quote-breakout sequences (a backslash immediately preceding
     /// a single quote, or a trailing backslash) are rejected fail-closed so a
     /// `fish`-, `csh`-, or `tcsh`-style login shell on the remote host can
-    /// never re-open the quotes POSIX escaping just closed.
+    /// never re-open the quotes POSIX escaping just closed. Pinned host
+    /// working directory descriptors (`cwd_fd`) are likewise rejected: the
+    /// remote shell cannot honor a host-side descriptor, and silently
+    /// dropping it could leave execution pinned to an unexpected remote
+    /// directory instead.
     ///
     /// Orphaned remote compute loops are contained by the transport: the
     /// local `ssh` client runs in a dedicated process group that is killed at
@@ -610,6 +614,12 @@ impl SshTerminal {
         if req.command.ends_with('\\') {
             return Err(TerminalErr::InvalidRequest(
                 "SSH command must not end with a backslash".to_owned(),
+            ));
+        }
+        if req.cwd_fd.is_some() {
+            return Err(TerminalErr::InvalidRequest(
+                "pinned host working directory descriptors (cwd_fd) are not supported by the ssh terminal backend"
+                    .to_owned(),
             ));
         }
         let effective_cwd = match req.cwd.as_deref() {
@@ -952,11 +962,19 @@ impl DockerReapStep {
 /// is reaped without first receiving an explicit termination request. Each
 /// step carries its own dedicated budget, so a `docker kill` that burns all of
 /// [`DOCKER_KILL_TIMEOUT`] still leaves [`DOCKER_RM_TIMEOUT`] for removal.
+/// Both steps pass the container name after a `--` end-of-options separator so
+/// it can never be reinterpreted as a flag, should the name validation ever
+/// loosen.
 fn docker_reap_steps(name: &str) -> [DockerReapStep; 2] {
     [
         DockerReapStep {
             action: "kill",
-            argv: vec!["docker".to_owned(), "kill".to_owned(), name.to_owned()],
+            argv: vec![
+                "docker".to_owned(),
+                "kill".to_owned(),
+                "--".to_owned(),
+                name.to_owned(),
+            ],
             budget: DOCKER_KILL_TIMEOUT,
         },
         DockerReapStep {
@@ -965,6 +983,7 @@ fn docker_reap_steps(name: &str) -> [DockerReapStep; 2] {
                 "docker".to_owned(),
                 "rm".to_owned(),
                 "-f".to_owned(),
+                "--".to_owned(),
                 name.to_owned(),
             ],
             budget: DOCKER_RM_TIMEOUT,
@@ -1323,8 +1342,12 @@ const DOCKER_MOUNT_BLOCKED_ROOTS: [&str; 37] = [
 
 /// Host directories that are too broad to expose as a workspace even though
 /// their subdirectories stay eligible (for example `/tmp` scratch dirs and
-/// macOS `/private/var/folders/...` temporary directories).
-const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 10] = [
+/// macOS `/private/var/folders/...` temporary directories). The macOS
+/// `/private` alias root sits here as well: mounting it wholesale would expose
+/// `/private/etc`, `/private/var/root`, `/private/var/db`, `/private/var/run`,
+/// and `/private/tmp` through the exact-match gap the subdirectory blocklists
+/// leave open.
+const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 11] = [
     "/",
     "/home",
     "/tmp",
@@ -1332,6 +1355,7 @@ const DOCKER_MOUNT_BLOCKED_EXACT: [&str; 10] = [
     "/var/home",
     "/var/tmp",
     "/Users",
+    "/private",
     "/private/tmp",
     "/private/var",
     "/private/var/tmp",
@@ -1424,13 +1448,22 @@ fn check_docker_mount_blocklist_with_home(path: &Path, home: Option<&Path>) -> H
             )));
         }
     }
-    if let Some(home) = home
-        && (path_starts_with_insensitive(home, path) || is_same_host_path(path, home))
-    {
-        return Err(HermesError::Security(
-            "docker workspace mount source is the current user home directory or one of its ancestors and must not be mounted"
-                .to_owned(),
-        ));
+    if let Some(home) = home {
+        // A symlinked or otherwise non-canonical `$HOME` (for example
+        // `/var/root` on macOS, or an alias under the real home root) would
+        // otherwise hide the real home directory from the ancestor check, so
+        // both the raw and the canonicalized forms are tested.
+        let canonical_home = std::fs::canonicalize(home).ok();
+        let blocks_home_ancestor = path_starts_with_insensitive(home, path)
+            || canonical_home
+                .as_deref()
+                .is_some_and(|canon| path_starts_with_insensitive(canon, path));
+        if blocks_home_ancestor || is_same_host_path(path, home) {
+            return Err(HermesError::Security(
+                "docker workspace mount source is the current user home directory or one of its ancestors and must not be mounted"
+                    .to_owned(),
+            ));
+        }
     }
     for component in path.components() {
         if let Component::Normal(segment) = component
@@ -2480,6 +2513,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn docker_mount_blocklist_rejects_ancestors_of_a_symlinked_home() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempdir().unwrap();
+        let users = scratch.path().join("real_root").join("users");
+        let alice = users.join("alice");
+        std::fs::create_dir_all(&alice).unwrap();
+        let link_home = scratch.path().join("link_home");
+        symlink(&alice, &link_home).unwrap();
+        let canonical_users = std::fs::canonicalize(&users).unwrap();
+
+        // A non-canonical `$HOME` must not hide the real home directory from
+        // the ancestor check: the canonicalized home still lives under
+        // `real_root/users`, so mounting that ancestor is refused.
+        let refused = check_docker_mount_blocklist_with_home(&canonical_users, Some(&link_home));
+        assert!(
+            matches!(refused, Err(HermesError::Security(_))),
+            "accepted an ancestor of the canonical home directory"
+        );
+
+        // Directories outside the home tree stay eligible under the same
+        // symlinked `$HOME`.
+        let unrelated = scratch.path().join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        let canonical_unrelated = std::fs::canonicalize(&unrelated).unwrap();
+        assert!(
+            check_docker_mount_blocklist_with_home(&canonical_unrelated, Some(&link_home)).is_ok(),
+            "rejected an unrelated directory under a symlinked home"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn docker_workspace_mount_refuses_codex_home_auth_and_allows_project_files() {
         let workspace = tempdir().unwrap();
         let home = workspace.path().join("home");
@@ -2988,6 +3054,36 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_fails_closed_on_pinned_host_cwd_fd() {
+        use std::os::fd::OwnedFd;
+
+        use crate::types::PinnedCwd;
+
+        let directory = tempdir().unwrap();
+        let descriptor = OwnedFd::from(std::fs::File::open(directory.path()).unwrap());
+        let terminal = SshTerminal::new("runner.example.invalid");
+
+        // A pinned host working directory descriptor is meaningless over the
+        // transport, so it must be refused even when no remote cwd is set:
+        // dropping it silently could pin execution to an unexpected host
+        // directory instead.
+        let mut req = request("pwd");
+        req.cwd = None;
+        req.cwd_fd = Some(PinnedCwd::from_fd(descriptor));
+        assert!(
+            matches!(terminal.build_argv(&req), Err(HermesError::Validation(_))),
+            "ssh build_argv accepted a pinned host cwd_fd"
+        );
+
+        let error = terminal.execute(&req).await.unwrap_err();
+        assert!(
+            matches!(error, HermesError::Validation(_)),
+            "ssh execute accepted a pinned host cwd_fd: {error}"
+        );
+    }
+
     #[test]
     fn ssh_rejects_non_posix_quote_breakouts_in_command_and_cwd() {
         let terminal = SshTerminal::new("ops@example.com");
@@ -3066,6 +3162,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn docker_mount_blocklist_rejects_bare_private_root() {
+        // Mounting `/private` wholesale would expose `/private/etc`,
+        // `/private/var/root`, `/private/var/db`, `/private/var/run`, and
+        // `/private/tmp`, so the bare alias root is rejected exactly while
+        // its subdirectories stay eligible.
+        assert!(
+            matches!(
+                check_docker_mount_blocklist_with_home(Path::new("/private"), None),
+                Err(HermesError::Security(_))
+            ),
+            "blocklist accepted the bare /private alias root"
+        );
+        for allowed in [
+            "/private/var/folders/ab/ws",
+            "/private/tmp/ws",
+            "/srv/app/ws",
+        ] {
+            assert!(
+                check_docker_mount_blocklist_with_home(Path::new(allowed), None).is_ok(),
+                "blocklist rejected {allowed:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn run_remote_argv_merges_backend_and_request_secret_scopes() {
         let backend_secret = "B2x-backend-scope-secret-551";
@@ -3122,8 +3243,8 @@ mod tests {
         assert_eq!(
             rendered,
             vec![
-                vec!["docker", "kill", name.as_str()],
-                vec!["docker", "rm", "-f", name.as_str()],
+                vec!["docker", "kill", "--", name.as_str()],
+                vec!["docker", "rm", "-f", "--", name.as_str()],
             ]
         );
         assert_eq!(
