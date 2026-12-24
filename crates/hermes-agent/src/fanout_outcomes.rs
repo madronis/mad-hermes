@@ -24,6 +24,21 @@ use crate::dispatch_receipts::ReceiptOwner;
 const MAX_FANOUT_RECORD_BYTES: u64 = 1024 * 1024;
 const MAX_FANOUT_RECORD_FILES: usize = 2_048;
 const MAX_STORED_CARDS: usize = 1_024;
+
+/// Maximum ongoing (unsettled) cards one owner may hold.
+///
+/// Ongoing cards cannot be evicted, so without a per-owner bound one owner
+/// could fill the global store with unsettled calls and make every accept by
+/// another owner fail. Settled cards stay evictable and are not counted.
+const MAX_CARDS_PER_OWNER: usize = 64;
+
+/// Fixed number of lock buckets in the card directory.
+///
+/// Lock files are named by bucket, so the directory can never accumulate more
+/// than this many `.lock` inodes however many distinct call IDs are accepted,
+/// settled, or evicted.
+const CARD_LOCK_BUCKETS: u64 = 64;
+
 const MAX_PARENT_ID_BYTES: usize = 512;
 const MAX_STORED_GOAL_CHARS: usize = 1_024;
 const SCHEMA_VERSION: u16 = 1;
@@ -93,6 +108,8 @@ pub struct RecoveredFanoutEntry {
     pub not_started: bool,
 }
 
+const STORE_LOCK_KEY: &str = "fanout-card-store";
+
 /// Durable fan-out cards, optionally persisted below one profile home.
 #[derive(Debug, Default)]
 pub struct FanoutDispatchCards {
@@ -130,15 +147,17 @@ impl FanoutDispatchCards {
         let key = fanout_key(owner, call_id);
         let record = StoredFanoutCall::accepted(owner, call_id, parent_session_id, task_identities);
         let mut records = self.records_lock();
-        if records.contains_key(&key) {
-            return Err(HermesError::Conflict(
-                "fan-out call ID has already been accepted".to_owned(),
-            ));
-        }
         if let Some(home) = self.home.as_deref() {
             let directory = fanout_cards_dir(home);
             ensure_card_directory(&directory)?;
-            let _lock = acquire_card_lock(&directory, &key)?;
+            let _store_lock = acquire_card_lock(&directory, STORE_LOCK_KEY)?;
+            self.refresh_records(&mut records)?;
+            if records.contains_key(&key) {
+                return Err(HermesError::Conflict(
+                    "fan-out call ID has already been accepted".to_owned(),
+                ));
+            }
+            enforce_owner_ongoing_quota(&records, owner)?;
             if read_card(home, &key)?.is_some() {
                 return Err(HermesError::Conflict(
                     "fan-out call ID has already been accepted".to_owned(),
@@ -147,9 +166,16 @@ impl FanoutDispatchCards {
             make_card_room(Some(home), &mut records)?;
             enforce_card_directory_bound(&directory)?;
             write_card(home, &key, &record, true)?;
-        } else {
-            make_memory_card_room(&mut records)?;
+            let _ = records.insert(key, record);
+            return Ok(());
         }
+        if records.contains_key(&key) {
+            return Err(HermesError::Conflict(
+                "fan-out call ID has already been accepted".to_owned(),
+            ));
+        }
+        enforce_owner_ongoing_quota(&records, owner)?;
+        make_memory_card_room(&mut records)?;
         let _ = records.insert(key, record);
         Ok(())
     }
@@ -161,16 +187,23 @@ impl FanoutDispatchCards {
         call_id: &str,
         outcome: &FanoutTaskOutcome,
     ) -> HermesResult<bool> {
+        validate_card_id(call_id)?;
         let key = fanout_key(owner, call_id);
         let mut records = self.records_lock();
-        if let Some(home) = self.home.as_deref() {
+        let _store_lock = if let Some(home) = self.home.as_deref() {
             let directory = fanout_cards_dir(home);
             ensure_card_directory(&directory)?;
-            let _lock = acquire_card_lock(&directory, &key)?;
-            if let Some(record) = read_card(home, &key)? {
-                let _ = records.insert(key.clone(), record);
+            if read_card(home, &key)?.is_none() {
+                return Err(HermesError::NotFound(format!(
+                    "fan-out call {call_id} was not accepted"
+                )));
             }
-        }
+            let store_lock = acquire_card_lock(&directory, STORE_LOCK_KEY)?;
+            self.refresh_records(&mut records)?;
+            Some(store_lock)
+        } else {
+            None
+        };
         let Some(record) = records.get_mut(&key) else {
             return Err(HermesError::NotFound(format!(
                 "fan-out call {call_id} was not accepted"
@@ -269,6 +302,43 @@ impl FanoutDispatchCards {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Replace the cache with the current persisted cards.
+    ///
+    /// Every persisted accept and settle reconciles again while holding the
+    /// shared store lock, so quota and capacity decisions include writes and
+    /// settlements from other processes. Pruning keeps at most
+    /// [`MAX_STORED_CARDS`] files, making disk authoritative for both eviction
+    /// and the corresponding in-memory keys.
+    fn refresh_records(
+        &self,
+        records: &mut BTreeMap<String, StoredFanoutCall>,
+    ) -> HermesResult<()> {
+        let Some(home) = self.home.as_deref() else {
+            return Ok(());
+        };
+        records.clear();
+        let directory = fanout_cards_dir(home);
+        ensure_card_directory(&directory)?;
+        let (paths, truncated) =
+            bounded_card_paths(&directory, MAX_STORED_CARDS.saturating_add(1))?;
+        if truncated || paths.len() > MAX_STORED_CARDS {
+            return Err(HermesError::Validation(
+                "fan-out card directory cannot be pruned to its card bound".to_owned(),
+            ));
+        }
+        for path in paths {
+            let Some(key) = path.file_stem().and_then(|value| value.to_str()) else {
+                return Err(HermesError::Validation(
+                    "fan-out card filename is not valid UTF-8".to_owned(),
+                ));
+            };
+            if let Some(record) = read_card(home, key)? {
+                let _ = records.insert(key.to_owned(), record);
+            }
+        }
+        Ok(())
     }
 
     fn snapshot_records(&self) -> HermesResult<BTreeMap<String, StoredFanoutCall>> {
@@ -384,15 +454,43 @@ fn validate_acceptance(
     Ok(())
 }
 
+/// Validate a call ID exactly as supplied, rejecting untrimmed padding.
+///
+/// The card key and the stored `call_id` must name the same string. Accepting a
+/// padded ID after validating its trimmed form would store one value while
+/// later lookups use another, so a padded ID is rejected rather than normalized.
 fn validate_card_id(call_id: &str) -> HermesResult<()> {
-    let call_id = call_id.trim();
     if call_id.is_empty()
         || call_id.len() > MAX_FANOUT_IDENTIFIER_BYTES
+        || call_id.trim() != call_id
         || call_id.chars().any(char::is_control)
     {
         return Err(HermesError::Validation(
-            "fan-out call ID is empty, oversized, or contains controls".to_owned(),
+            "fan-out call ID is empty, oversized, whitespace-padded, or contains controls"
+                .to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Reject a new card when one owner already holds its ongoing-card quota.
+///
+/// Ongoing cards cannot be evicted, so without this bound one owner could fill
+/// the global store with unsettled calls and starve every other owner. Settled
+/// cards remain evictable and are deliberately not counted.
+fn enforce_owner_ongoing_quota(
+    records: &BTreeMap<String, StoredFanoutCall>,
+    owner: &ReceiptOwner,
+) -> HermesResult<()> {
+    let owner = owner_digest(owner);
+    let ongoing = records
+        .values()
+        .filter(|record| record.owner == owner && !record.running.is_empty())
+        .count();
+    if ongoing >= MAX_CARDS_PER_OWNER {
+        return Err(HermesError::Validation(format!(
+            "fan-out owner has reached its {MAX_CARDS_PER_OWNER}-card ongoing quota"
+        )));
     }
     Ok(())
 }
@@ -581,8 +679,14 @@ fn ensure_card_directory(directory: &Path) -> HermesResult<()> {
     Ok(())
 }
 
+/// Acquire the fixed bucket lock covering `key`.
+///
+/// A per-key lock file would leave one inode behind for every accepted,
+/// settled, or merely probed call ID. Hashing into a fixed bucket pool bounds
+/// the directory at [`CARD_LOCK_BUCKETS`] lock files regardless of call count.
 fn acquire_card_lock(directory: &Path, key: &str) -> HermesResult<fs::File> {
-    let path = directory.join(format!(".{key}.lock"));
+    let bucket = card_lock_bucket(key);
+    let path = directory.join(format!(".bucket_{bucket:02x}.lock"));
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -602,6 +706,15 @@ fn acquire_card_lock(directory: &Path, key: &str) -> HermesResult<fs::File> {
         ));
     }
     Ok(file)
+}
+
+/// Deterministic FNV-1a bucket for one scheduler-generated card key.
+fn card_lock_bucket(key: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in key.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash % CARD_LOCK_BUCKETS
 }
 
 fn path_names_opened_file(path: &Path, file: &fs::File) -> HermesResult<bool> {
@@ -627,10 +740,10 @@ fn make_card_room(
     home: Option<&Path>,
     records: &mut BTreeMap<String, StoredFanoutCall>,
 ) -> HermesResult<()> {
-    if records.len() < MAX_STORED_CARDS {
-        return Ok(());
+    while records.len() >= MAX_STORED_CARDS {
+        evict_oldest_card(home, records)?;
     }
-    evict_oldest_card(home, records)
+    Ok(())
 }
 
 fn make_memory_card_room(records: &mut BTreeMap<String, StoredFanoutCall>) -> HermesResult<()> {

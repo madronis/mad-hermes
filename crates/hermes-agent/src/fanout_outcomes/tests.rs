@@ -201,6 +201,139 @@ fn json_card_count(directory: &Path) -> usize {
         .count()
 }
 
+fn lock_file_count(directory: &Path) -> usize {
+    fs::read_dir(directory)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().and_then(|value| value.to_str()) == Some("lock"))
+        .count()
+}
+
+#[test]
+fn nonexistent_settlements_leave_the_lock_pool_bounded() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let owner = ReceiptOwner::new("owner");
+    let cards = FanoutDispatchCards::with_home(home);
+    let outcome = completed(&identity(0, "alpha"), "never stored");
+    for index in 0..200 {
+        let call_id = format!("missing-{index}");
+        assert!(
+            matches!(
+                cards.settle(&owner, &call_id, &outcome),
+                Err(HermesError::NotFound(_))
+            ),
+            "settling an unaccepted call must fail without creating a card"
+        );
+    }
+    let directory = fanout_cards_dir(home);
+    let bucket_limit = usize::try_from(CARD_LOCK_BUCKETS).unwrap();
+    assert_eq!(
+        lock_file_count(&directory),
+        0,
+        "nonexistent settlements must return before acquiring a lock"
+    );
+
+    // Exercise the pool directly so the bound is proven for used locks, not
+    // only for the early-existence rejection path.
+    for index in 0..200 {
+        let _lock = acquire_card_lock(&directory, &format!("bucket-key-{index}")).unwrap();
+    }
+    let locks = lock_file_count(&directory);
+    assert!(locks > 0, "the bucket pool must be used");
+    assert!(locks <= bucket_limit, "the lock pool created {locks} files");
+}
+
+#[test]
+fn one_owner_cannot_exhaust_the_store_with_ongoing_cards() {
+    let cards = FanoutDispatchCards::new();
+    let attacker = ReceiptOwner::new("attacker");
+    let victim = ReceiptOwner::new("victim");
+    let tasks = vec![identity(0, "shared")];
+    for index in 0..MAX_CARDS_PER_OWNER {
+        cards
+            .accept(
+                &attacker,
+                &format!("attacker-{index}"),
+                "attacker-segment",
+                &tasks,
+            )
+            .unwrap();
+    }
+    assert!(
+        cards
+            .accept(&attacker, "attacker-over-quota", "attacker-segment", &tasks)
+            .is_err(),
+        "an owner must not exceed its ongoing-card quota"
+    );
+    cards
+        .accept(&victim, "victim-card", "victim-segment", &tasks)
+        .unwrap();
+    assert_eq!(cards.len(), MAX_CARDS_PER_OWNER + 1);
+}
+
+#[test]
+fn persisted_stores_share_quota_and_observe_external_settlements() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let owner = ReceiptOwner::new("owner");
+    let first = FanoutDispatchCards::with_home(home);
+    let second = FanoutDispatchCards::with_home(home);
+    let tasks = vec![identity(0, "shared")];
+    for index in 0..MAX_CARDS_PER_OWNER {
+        let cards = if index % 2 == 0 { &first } else { &second };
+        cards
+            .accept(&owner, &format!("shared-{index}"), "segment-a", &tasks)
+            .unwrap();
+    }
+    for cards in [&first, &second] {
+        assert!(matches!(
+            cards.accept(&owner, "over-quota", "segment-a", &tasks),
+            Err(HermesError::Validation(_))
+        ));
+    }
+    assert!(
+        second
+            .settle(&owner, "shared-1", &completed(&tasks[0], "done"))
+            .unwrap()
+    );
+    first
+        .accept(&owner, "after-release", "segment-a", &tasks)
+        .unwrap();
+    assert_eq!(first.len(), MAX_CARDS_PER_OWNER + 1);
+    assert!(
+        read_card(home, &fanout_key(&owner, "after-release"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn whitespace_padded_oversized_call_ids_are_rejected() {
+    let cards = FanoutDispatchCards::new();
+    let owner = ReceiptOwner::new("owner");
+    let tasks = vec![identity(0, "alpha")];
+    let body = "a".repeat(MAX_FANOUT_IDENTIFIER_BYTES - 1);
+    let padded = format!("{body}  ");
+    assert!(padded.len() > MAX_FANOUT_IDENTIFIER_BYTES);
+    let error = cards
+        .accept(&owner, &padded, "segment-a", &tasks)
+        .unwrap_err();
+    assert!(matches!(error, HermesError::Validation(_)));
+    assert!(cards.is_empty());
+    assert!(
+        cards
+            .accept(&owner, " padded-id ", "segment-a", &tasks)
+            .is_err(),
+        "any untrimmed call ID must be rejected consistently"
+    );
+    assert!(cards.is_empty());
+    assert!(matches!(
+        cards.settle(&owner, &padded, &completed(&tasks[0], "never stored")),
+        Err(HermesError::Validation(_))
+    ));
+}
+
 #[test]
 fn memory_eviction_unlinks_the_evicted_card_file() {
     let temp = tempfile::tempdir().unwrap();
@@ -301,6 +434,64 @@ fn accept_prunes_oldest_on_disk_cards_after_a_restart() {
     assert_eq!(snapshot.len(), MAX_STORED_CARDS);
     assert!(snapshot.contains_key(&fanout_key(&owner, "call-new")));
     assert!(!snapshot.contains_key(&fanout_key(&owner, "call-0")));
+}
+
+#[test]
+fn oversized_restart_hydration_keeps_memory_and_disk_in_sync() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let directory = fanout_cards_dir(home);
+    ensure_card_directory(&directory).unwrap();
+    let owner = ReceiptOwner::for_session("segment-a", Some("lineage-root"));
+    let tasks = vec![identity(0, "alpha")];
+    for index in 0..=MAX_STORED_CARDS {
+        let record = stored_call(&format!("call-{index}"), index as u64, BTreeSet::new());
+        fs::write(
+            card_path(home, &fanout_key(&owner, &format!("call-{index}"))),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(json_card_count(&directory), MAX_STORED_CARDS + 1);
+
+    let restarted = FanoutDispatchCards::with_home(home);
+    {
+        let mut records = restarted.records_lock();
+        restarted.refresh_records(&mut records).unwrap();
+    }
+    let assert_synchronized = |cards: &FanoutDispatchCards| {
+        let memory_keys: BTreeSet<String> = cards.records_lock().keys().cloned().collect();
+        let disk_keys: BTreeSet<String> = fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.path().extension().and_then(|value| value.to_str()) == Some("json")
+            })
+            .map(|entry| {
+                entry
+                    .path()
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(cards.len(), MAX_STORED_CARDS);
+        assert_eq!(json_card_count(&directory), MAX_STORED_CARDS);
+        assert_eq!(memory_keys, disk_keys);
+    };
+    assert_synchronized(&restarted);
+    assert!(!card_path(home, &fanout_key(&owner, "call-0")).exists());
+    assert!(card_path(home, &fanout_key(&owner, "call-1")).exists());
+
+    restarted
+        .accept(&owner, "call-new", "segment-a", &tasks)
+        .unwrap();
+    assert_synchronized(&restarted);
+    assert!(!card_path(home, &fanout_key(&owner, "call-1")).exists());
+    assert!(card_path(home, &fanout_key(&owner, "call-2")).exists());
+    assert!(card_path(home, &fanout_key(&owner, "call-new")).exists());
 }
 
 #[test]

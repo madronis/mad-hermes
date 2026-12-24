@@ -24,6 +24,20 @@ use hermes_security::Redactor;
 /// ordinary identifiers, hashes, and short inline examples readable.
 pub const MIN_BASE64_RUN: usize = 1024;
 
+/// Maximum media-type bytes inspected between `data:` and `;base64,`.
+///
+/// RFC 2397 media types and parameters are short in practice. Capping the
+/// separator search at a fixed window keeps a string such as
+/// `"data:".repeat(200_000)` linear: every occurrence scans at most this many
+/// bytes instead of rescanning the whole remaining input.
+const MAX_DATA_URL_HEAD_LEN: usize = 256;
+
+/// RFC 2397 marker that separates a media type from a base64 payload.
+const DATA_URL_BASE64_SEPARATOR: &[u8] = b";base64,";
+
+/// Secret-redaction marker accepted inside an unquoted parameter value.
+const REDACTED_PARAMETER_SEGMENT: &[u8] = b"[REDACTED]";
+
 /// Maximum structured-dump depth accepted before redaction fails closed.
 const MAX_REDACTION_DEPTH: usize = 64;
 
@@ -166,6 +180,23 @@ fn omit_payload_value(value: &mut serde_json::Value, depth: usize) {
 /// treated as media here and its raw runs stay with the caller's
 /// media-context handling.
 fn omit_data_url_payload(text: &str) -> Option<String> {
+    rewrite_data_url_payloads(text, scan_data_url_payload, push_plain_segment)
+}
+
+/// Replace only complete, syntactically valid base64 data URL payloads.
+///
+/// Other text remains byte-for-byte intact for the subsequent secret pass.
+fn omit_complete_data_url_payloads(text: &str) -> Option<String> {
+    rewrite_data_url_payloads(text, complete_data_url_payload_scan, push_unchanged_segment)
+}
+
+type DataUrlPayloadScanner = fn(&str, usize) -> (Option<(usize, usize)>, usize);
+
+fn rewrite_data_url_payloads(
+    text: &str,
+    payload_scan: DataUrlPayloadScanner,
+    push_plain: fn(&mut String, &str),
+) -> Option<String> {
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0_usize;
     let mut rewritten = false;
@@ -175,11 +206,13 @@ fn omit_data_url_payload(text: &str) -> Option<String> {
             .chars()
             .next_back()
             .is_none_or(|character| !character.is_ascii_alphanumeric());
-        if let Some((payload_start, payload_end)) = boundary
-            .then(|| data_url_payload_bounds(text, start))
-            .flatten()
-        {
-            push_plain_segment(&mut output, &text[cursor..payload_start]);
+        let (payload_bounds, scanned_end) = if boundary {
+            payload_scan(text, start)
+        } else {
+            (None, start)
+        };
+        if let Some((payload_start, payload_end)) = payload_bounds {
+            push_plain(&mut output, &text[cursor..payload_start]);
             let omitted = format!(
                 "[{} base64 characters omitted]",
                 payload_end.saturating_sub(payload_start)
@@ -188,19 +221,35 @@ fn omit_data_url_payload(text: &str) -> Option<String> {
             rewritten = true;
             cursor = payload_end;
         } else {
-            let next = start.saturating_add(5);
-            push_plain_segment(&mut output, &text[cursor..next]);
+            // A base64 payload cannot contain another `data:` prefix. Keep a
+            // short overlap and skip the rejected run instead of searching it again.
+            let next = scanned_end.saturating_sub(4).max(start.saturating_add(5));
+            push_plain(&mut output, &text[cursor..next]);
             cursor = next;
         }
     }
-    push_plain_segment(&mut output, &text[cursor..]);
+    push_plain(&mut output, &text[cursor..]);
     rewritten.then_some(output)
 }
 
+fn scan_data_url_payload(text: &str, start: usize) -> (Option<(usize, usize)>, usize) {
+    (data_url_payload_bounds(text, start), start)
+}
+
 /// Return the payload byte range of the complete data URL opening at `start`.
+///
+/// Only a bounded, character-valid RFC 2397 header is accepted. Prose that
+/// merely contains `data:` and `;base64,` with invalid whitespace, controls,
+/// parameter quoting, or a nested `data:` prefix is not a data URL and is left
+/// to secret redaction and ordinary base64 handling.
 fn data_url_payload_bounds(text: &str, start: usize) -> Option<(usize, usize)> {
-    let data = text.get(start..)?;
-    let (head, payload) = data.split_once(";base64,")?;
+    let after_prefix = text.get(start..)?.strip_prefix("data:")?;
+    let bytes = after_prefix.as_bytes();
+    let separator = find_data_url_separator(bytes)?;
+    if !is_data_url_media_type(bytes.get(..separator)?) {
+        return None;
+    }
+    let payload = after_prefix.get(separator.saturating_add(DATA_URL_BASE64_SEPARATOR.len())..)?;
     let payload_len = payload
         .bytes()
         .take_while(|byte| is_base64_byte(*byte) || *byte == b'=')
@@ -208,8 +257,196 @@ fn data_url_payload_bounds(text: &str, start: usize) -> Option<(usize, usize)> {
     if payload_len == 0 {
         return None;
     }
-    let payload_start = start.saturating_add(head.len()).saturating_add(8);
+    let payload_start = start
+        .saturating_add("data:".len())
+        .saturating_add(separator)
+        .saturating_add(DATA_URL_BASE64_SEPARATOR.len());
     Some((payload_start, payload_start.saturating_add(payload_len)))
+}
+
+/// Accept only a complete padded or naturally aligned base64 payload ending
+/// at whitespace or the end of its string, and report the end of the scanned run.
+fn complete_data_url_payload_scan(text: &str, start: usize) -> (Option<(usize, usize)>, usize) {
+    let Some((payload_start, payload_end)) = data_url_payload_bounds(text, start) else {
+        return (None, start);
+    };
+    let Some(payload) = text.get(payload_start..payload_end).map(str::as_bytes) else {
+        return (None, payload_end);
+    };
+    let padding = payload
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'=')
+        .count();
+    let valid = !payload.is_empty()
+        && payload.len() % 4 == 0
+        && padding <= 2
+        && payload[..payload.len().saturating_sub(padding)]
+            .iter()
+            .all(|byte| is_base64_byte(*byte))
+        && payload[payload.len().saturating_sub(padding)..]
+            .iter()
+            .all(|byte| *byte == b'=');
+    let terminated = text
+        .get(payload_end..)
+        .and_then(|remainder| remainder.chars().next())
+        .is_none_or(char::is_whitespace);
+    (
+        (valid && terminated).then_some((payload_start, payload_end)),
+        payload_end,
+    )
+}
+
+/// Find `;base64,` outside quoted parameter values in the bounded header.
+fn find_data_url_separator(bytes: &[u8]) -> Option<usize> {
+    let window_end = bytes
+        .len()
+        .min(MAX_DATA_URL_HEAD_LEN.saturating_add(DATA_URL_BASE64_SEPARATOR.len()));
+    let mut quoted = false;
+    let mut cursor = 0_usize;
+    while cursor < window_end {
+        if !quoted && bytes.get(cursor..)?.starts_with(DATA_URL_BASE64_SEPARATOR) {
+            return Some(cursor);
+        }
+        match bytes[cursor] {
+            b'"' => quoted = !quoted,
+            b'\\' if quoted => cursor = cursor.saturating_add(1),
+            _ => {}
+        }
+        cursor = cursor.saturating_add(1);
+    }
+    None
+}
+
+/// Whether `media` is a bounded RFC 2397 media type with MIME parameters.
+///
+/// Media types and unquoted parameter values use MIME token syntax, except
+/// that an unquoted value may also contain the literal redaction marker.
+/// Quoted values may contain printable ASCII, with `\"` and `\\` escapes.
+/// Raw controls, unbalanced quotes, malformed parameters, and nested `data:`
+/// prefixes are rejected so prose cannot be mistaken for a data URL.
+fn is_data_url_media_type(media: &[u8]) -> bool {
+    if media.len() > MAX_DATA_URL_HEAD_LEN
+        || media
+            .windows("data:".len())
+            .any(|window| window.eq_ignore_ascii_case(b"data:"))
+        || media
+            .iter()
+            .any(|byte| !byte.is_ascii() || byte.is_ascii_control())
+    {
+        return false;
+    }
+    let media_type_end = media
+        .iter()
+        .position(|byte| *byte == b';')
+        .unwrap_or(media.len());
+    if !media_type_end_is_valid(media, media_type_end) {
+        return false;
+    }
+    let mut cursor = media_type_end;
+    while cursor < media.len() {
+        cursor = cursor.saturating_add(1);
+        let name_start = cursor;
+        while media
+            .get(cursor)
+            .copied()
+            .is_some_and(is_data_url_token_byte)
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if cursor == name_start || media.get(cursor) != Some(&b'=') {
+            return false;
+        }
+        cursor = cursor.saturating_add(1);
+        if media.get(cursor) == Some(&b'"') {
+            cursor = cursor.saturating_add(1);
+            let mut closed = false;
+            while let Some(byte) = media.get(cursor).copied() {
+                match byte {
+                    b'"' => {
+                        cursor = cursor.saturating_add(1);
+                        closed = true;
+                        break;
+                    }
+                    b'\\' => {
+                        if !matches!(
+                            media.get(cursor.saturating_add(1)).copied(),
+                            Some(b'"' | b'\\')
+                        ) {
+                            return false;
+                        }
+                        cursor = cursor.saturating_add(2);
+                    }
+                    _ => cursor = cursor.saturating_add(1),
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else {
+            let value_start = cursor;
+            while let Some(byte) = media.get(cursor).copied() {
+                if is_data_url_token_byte(byte) {
+                    cursor = cursor.saturating_add(1);
+                } else if media
+                    .get(cursor..)
+                    .is_some_and(|rest| rest.starts_with(REDACTED_PARAMETER_SEGMENT))
+                {
+                    cursor = cursor.saturating_add(REDACTED_PARAMETER_SEGMENT.len());
+                } else {
+                    break;
+                }
+            }
+            if cursor == value_start {
+                return false;
+            }
+        }
+        if cursor < media.len() && media[cursor] != b';' {
+            return false;
+        }
+    }
+    true
+}
+
+fn media_type_end_is_valid(media: &[u8], end: usize) -> bool {
+    let media_type = &media[..end];
+    if media_type.is_empty() {
+        return true;
+    }
+    let Some(slash) = media_type.iter().position(|byte| *byte == b'/') else {
+        return false;
+    };
+    slash > 0
+        && slash.saturating_add(1) < media_type.len()
+        && media_type[..slash]
+            .iter()
+            .copied()
+            .all(is_data_url_token_byte)
+        && media_type[slash.saturating_add(1)..]
+            .iter()
+            .copied()
+            .all(is_data_url_token_byte)
+}
+
+const fn is_data_url_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// Append one non-data-URL segment, omitting long base64 runs inside it.
@@ -219,6 +456,10 @@ fn push_plain_segment(output: &mut String, segment: &str) {
     } else {
         output.push_str(segment);
     }
+}
+
+fn push_unchanged_segment(output: &mut String, segment: &str) {
+    output.push_str(segment);
 }
 
 /// Replace base64 runs in one string, returning `None` when nothing changed.
@@ -294,15 +535,47 @@ fn redaction_bound_stub() -> serde_json::Value {
 /// A dump over either bound returns a validation error, and the media-only
 /// projection is equally bounded, so no caller can serialize an unbounded or
 /// unredacted document.
+///
+/// Complete base64 data URL payloads are omitted before the single secret
+/// pass, which also strips any credential contained wholly inside them. Invalid
+/// payload text and valid media heads remain intact for that pass, so ordinary
+/// credentials cannot be split before redaction. Generic media omission runs
+/// last, and emitted `[REDACTED]` markers are never redacted a second time.
 pub fn redact_structured_with_secrets(
     payload: &serde_json::Value,
     secrets: Option<&SecretScope>,
 ) -> HermesResult<serde_json::Value> {
     let mut nodes = 0_usize;
     check_bounds(payload, 0, &mut nodes)?;
-    let mut redacted = omit_base64(payload);
+    let mut redacted = payload.clone();
+    omit_complete_data_url_strings(&mut redacted, 0);
     redact_strings(&mut redacted, 0, secrets);
+    omit_base64_in_place(&mut redacted);
     Ok(redacted)
+}
+
+fn omit_complete_data_url_strings(value: &mut serde_json::Value, depth: usize) {
+    if depth > MAX_REDACTION_DEPTH {
+        return;
+    }
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some(omitted) = omit_complete_data_url_payloads(text) {
+                *text = omitted;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                omit_complete_data_url_strings(item, depth.saturating_add(1));
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                omit_complete_data_url_strings(item, depth.saturating_add(1));
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
 }
 
 fn check_bounds(value: &serde_json::Value, depth: usize, nodes: &mut usize) -> HermesResult<()> {
@@ -449,6 +722,180 @@ mod tests {
                 .unwrap_or_default()
                 .contains("data:")
         );
+    }
+
+    #[test]
+    fn repeated_data_url_prefixes_are_scanned_in_bounded_linear_time() {
+        let text = "data:".repeat(50_000);
+        let started = std::time::Instant::now();
+        assert!(omit_data_url_payload(&text).is_none());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "50_000 data: prefixes took {elapsed:?}; the header search must stay bounded"
+        );
+    }
+
+    #[test]
+    fn incomplete_data_url_payloads_are_scanned_in_linear_time() {
+        let text = format!("data:image/png;base64,{}!", "A".repeat(1_020)).repeat(2_000);
+        let payload = json!({"note": text});
+        let started = std::time::Instant::now();
+        let redacted = redact_structured_with_secrets(&payload, None).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "2_000 incomplete data URLs took {elapsed:?}; payload scans must stay linear"
+        );
+        assert!(
+            omit_complete_data_url_payloads(payload["note"].as_str().unwrap()).is_none(),
+            "an exclamation-terminated run must not be treated as a complete data URL"
+        );
+        assert_eq!(
+            redacted["note"],
+            json!("data:image/png;base64,[1020 base64 characters omitted]!".repeat(2_000))
+        );
+    }
+
+    #[test]
+    fn only_rfc_2397_media_heads_are_treated_as_data_urls() {
+        assert_eq!(data_url_payload_bounds("data: notes ;base64,AAAA", 0), None);
+        assert_eq!(
+            data_url_payload_bounds("data:data:image/png;base64,AAAA", 0),
+            None
+        );
+        assert_eq!(
+            data_url_payload_bounds("data:image/png;name=\"x\";base64,AAAA", 0),
+            Some((31, 35))
+        );
+        assert!(
+            data_url_payload_bounds(
+                r#"data:image/png;name="a b";note="quote:\" slash:\\";base64,AAAA"#,
+                0,
+            )
+            .is_some()
+        );
+        for invalid in [
+            "data:image/png;name=x y;base64,AAAA",
+            "data:image/png name=\"x\";base64,AAAA",
+            "data:image/png;name=\"x\" trailing;base64,AAAA",
+            "data:image/png;\"name\"=\"x\";base64,AAAA",
+            "data:image/png;name=\"data:x\";base64,AAAA",
+            "data:image/png;name=\"line\n\";base64,AAAA",
+            r#"data:image/png;name="bad\q";base64,AAAA"#,
+            r#"data:image/png;name="unterminated;base64,AAAA"#,
+        ] {
+            assert_eq!(
+                data_url_payload_bounds(invalid, 0),
+                None,
+                "invalid media head was accepted: {invalid}"
+            );
+        }
+        assert_eq!(
+            data_url_payload_bounds("data:image/png\n;base64,AAAA", 0),
+            None
+        );
+        assert_eq!(
+            data_url_payload_bounds("data:image/png;base64,AAAA", 0),
+            Some((22, 26))
+        );
+        assert!(data_url_payload_bounds("data:text/plain;charset=utf-8;base64,AAAA", 0).is_some());
+        let parameters = ";x".repeat(MAX_DATA_URL_HEAD_LEN);
+        let oversized_head = format!("data:image/png{parameters};base64,AAAA");
+        assert_eq!(data_url_payload_bounds(&oversized_head, 0), None);
+    }
+
+    #[test]
+    fn credential_shaped_text_inside_a_complete_data_url_is_fully_omitted() {
+        let media = "QUJDAKIA1234567890ABCDEFREVMQUlO";
+        let payload = json!({"note": format!("data:image/png;base64,{media}")});
+        let redacted = redact_structured_with_secrets(&payload, None).unwrap();
+        assert_eq!(
+            redacted["note"],
+            json!("data:image/png;base64,[32 base64 characters omitted]")
+        );
+        let rendered = redacted.to_string();
+        assert!(!rendered.contains("AKIA1234567890ABCDEF"));
+        assert!(!rendered.contains("REVMQUlO"));
+        assert!(!rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn quoted_data_url_parameters_survive_redaction_and_omit_the_payload() {
+        let payload = json!({"note": r#"data:image/png;name="x";base64,AAAA"#});
+        let redacted = redact_structured_with_secrets(&payload, None).unwrap();
+        assert_eq!(
+            redacted["note"],
+            json!(r#"data:image/png;name="x";base64,[4 base64 characters omitted]"#)
+        );
+
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("media_name", "sensitive-value").unwrap();
+        let payload = json!({"note": r#"data:image/png;name="sensitive-value";base64,AAAA"#});
+        let redacted = redact_structured_with_secrets(&payload, Some(&secrets)).unwrap();
+        assert_eq!(
+            redacted["note"],
+            json!(r#"data:image/png;name="[REDACTED]";base64,[4 base64 characters omitted]"#)
+        );
+    }
+
+    #[test]
+    fn unquoted_redacted_data_url_parameters_still_omit_the_payload() {
+        let mut scope = SecretScope::in_memory();
+        scope.set("media_name", "sensitive-value").unwrap();
+        let redacted = redact_structured_with_secrets(
+            &json!({"note": "data:image/png;name=sensitive-value;base64,AAAA!"}),
+            Some(&scope),
+        )
+        .unwrap();
+        assert_eq!(
+            redacted,
+            json!({"note": "data:image/png;name=[REDACTED];base64,[4 base64 characters omitted]!"})
+        );
+    }
+
+    #[test]
+    fn a_scoped_redacted_value_does_not_double_redact_its_marker() {
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("marker_text", "REDACTED").unwrap();
+        let payload = json!({"note": "prefix REDACTED suffix"});
+        let redacted = redact_structured_with_secrets(&payload, Some(&secrets)).unwrap();
+        assert_eq!(redacted["note"], json!("prefix [REDACTED] suffix"));
+        assert!(!redacted.to_string().contains("[[REDACTED]]"));
+    }
+
+    #[test]
+    fn prose_and_data_url_prefixed_secrets_never_leak_after_redaction() {
+        let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz";
+        let scoped = "scopedsecret1234567890abcdef";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("scoped_token", scoped).unwrap();
+        let cases = [
+            (secret, format!("data: notes ;base64,{secret}")),
+            (secret, format!("data:image/png;base64,{secret}")),
+            (scoped, format!("data: notes ;base64,{scoped}")),
+        ];
+        for (needle, text) in cases {
+            let payload = json!({"content": text});
+            let redacted = redact_structured_with_secrets(&payload, Some(&secrets)).unwrap();
+            let rendered = redacted.to_string();
+            assert!(!rendered.contains(needle), "secret leaked: {rendered}");
+            assert!(rendered.contains("[REDACTED]"), "not redacted: {rendered}");
+        }
+    }
+
+    #[test]
+    fn valid_data_url_payloads_are_still_omitted_after_secret_redaction() {
+        let media = "A".repeat(4_096);
+        let payload = json!({
+            "note": format!("data:image/png;base64,{media}"),
+        });
+        let redacted = redact_structured_with_secrets(&payload, None).unwrap();
+        assert_eq!(
+            redacted["note"],
+            json!("data:image/png;base64,[4096 base64 characters omitted]")
+        );
+        assert!(!redacted.to_string().contains(&media));
     }
 
     #[test]
