@@ -656,7 +656,7 @@ impl Redactor {
 
     /// Shrink every surviving unclosed private-key PEM block to `[REDACTED]`.
     ///
-    /// Applies only [`INCOMPLETE_PEM_PATTERN`], without re-running the
+    /// Applies only `INCOMPLETE_PEM_PATTERN`, without re-running the
     /// expansion heuristics of [`Redactor::redact_text`], for streaming
     /// callers that retained an incomplete block themselves and now finalize
     /// it. Every replacement is strictly shorter than the block it replaces,
