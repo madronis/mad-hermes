@@ -92,6 +92,36 @@ pub struct WriteOutcome {
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x0000_0400;
 
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` attribute bit as reported by
+/// [`std::os::windows::fs::MetadataExt::file_attributes`]: entries carrying
+/// it (junctions and mount points among them) must be refused like symbolic
+/// links by path-name-based fallback operations.
+#[cfg(any(windows, test))]
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Whether Windows file attributes mark the entry as a reparse point.
+#[cfg(any(windows, test))]
+fn windows_reparse_bits(attributes: u32) -> bool {
+    attributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Whether metadata describes a symbolic link or another Windows reparse
+/// point (a junction or mount point among them) that path-name-based
+/// fallback operations must not traverse, open, or replace.
+#[cfg(any(not(unix), test))]
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        meta.file_type().is_symlink() || windows_reparse_bits(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Stable operating-system identity of an open file, used to detect a
 /// concurrent replacement of the entry the caller already opened.
 ///
@@ -1602,9 +1632,9 @@ impl PathPolicy {
             validate_raw_path(path, true, "write target")?;
             let resolved = self.check_write(path)?;
             let meta = std::fs::symlink_metadata(&resolved)?;
-            if meta.file_type().is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(SecurityViolation::PathEscape(format!(
-                    "write target '{}' is a symlink",
+                    "write target '{}' is a symbolic link or reparse point",
                     resolved.display()
                 ))
                 .into());
@@ -1617,6 +1647,12 @@ impl PathPolicy {
                 .into());
             }
             let file = File::open(&resolved)?;
+            // Pin the operating-system identity of the opened handle so the
+            // entry the update replaces is proven to still be the file that
+            // was read when the identity is compared immediately before the
+            // replacing rename. Platforms without a stable identity fail
+            // closed rather than skipping the verification.
+            let expected = Some(file_identity(&file)?);
             let original = read_update_contents(&file, &resolved, max_bytes)?;
             // Windows may refuse to replace a file that is still open.
             drop(file);
@@ -1628,7 +1664,11 @@ impl PathPolicy {
                     resolved.display()
                 )));
             }
-            atomic_write_fallback(&resolved, &updated, false)?;
+            // Replacing an existing file goes through the verified
+            // fallback: the parent chain and every path component are
+            // re-verified around the write, and the pinned identity is
+            // compared immediately before the replacing rename.
+            self.atomic_write_verified_fallback(&resolved, &updated, false, expected)?;
             Ok((resolved, bytes_written))
         }
     }
@@ -1706,77 +1746,142 @@ impl PathPolicy {
         }
         #[cfg(not(unix))]
         {
-            validate_raw_path(path, false, "read target")?;
-            let start = self.check_read(path)?;
-            let start_meta = std::fs::symlink_metadata(&start)?;
-            if start_meta.file_type().is_symlink() {
-                return Err(SecurityViolation::PathEscape(format!(
-                    "read target '{}' is a symlink",
-                    start.display()
-                ))
-                .into());
-            }
-            if start_meta.is_file() {
-                let rel = start.strip_prefix(&self.root).unwrap_or(start.as_path());
-                let file = File::open(&start)?;
-                if file.metadata()?.is_file() {
-                    let _ = visit(rel, file)?;
+            self.walk_files_read_fallback(path, &mut skip_dir, &mut visit)
+        }
+    }
+
+    /// Visit regular files under `path` on platforms without descriptor-
+    /// relative traversal.
+    ///
+    /// Every directory and file entry is inspected with `symlink_metadata`
+    /// immediately before it is read or opened. Entries whose metadata cannot
+    /// be read are skipped fail-closed, and symbolic links and other reparse
+    /// points are never traversed or opened.
+    #[cfg(not(unix))]
+    fn walk_files_read_fallback<S, V>(
+        &self,
+        path: &Path,
+        skip_dir: &mut S,
+        visit: &mut V,
+    ) -> HermesResult<PathBuf>
+    where
+        S: FnMut(&OsStr) -> bool,
+        V: FnMut(&Path, File) -> HermesResult<ControlFlow<()>>,
+    {
+        validate_raw_path(path, false, "read target")?;
+        let start = self.check_read(path)?;
+        let start_meta = std::fs::symlink_metadata(&start)?;
+        if is_link_or_reparse(&start_meta) {
+            return Err(SecurityViolation::PathEscape(format!(
+                "read target '{}' is a symbolic link or reparse point",
+                start.display()
+            ))
+            .into());
+        }
+        if start_meta.is_file() {
+            let rel = start.strip_prefix(&self.root).unwrap_or(start.as_path());
+            // Re-verify the entry itself immediately before the handle is
+            // opened, so a link swapped in front of the open is not followed.
+            match std::fs::symlink_metadata(&start) {
+                Ok(meta) if is_link_or_reparse(&meta) => {
+                    return Err(SecurityViolation::PathEscape(format!(
+                        "read target '{}' is a symbolic link or reparse point",
+                        start.display()
+                    ))
+                    .into());
                 }
-                return Ok(start);
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
             }
-            if !start_meta.is_dir() {
-                return Err(SecurityViolation::PathEscape(format!(
-                    "read target '{}' is not a regular file or directory",
-                    start.display()
-                ))
-                .into());
+            let file = File::open(&start)?;
+            if file.metadata()?.is_file() {
+                let _ = visit(rel, file)?;
             }
-            let mut total_entries = 0_usize;
-            let mut stack: Vec<(PathBuf, usize)> = vec![(start.clone(), 0)];
-            while let Some((dir, depth)) = stack.pop() {
-                let read_dir = match std::fs::read_dir(&dir) {
-                    Ok(rd) => rd,
-                    Err(error) => {
-                        tracing::warn!(path = %dir.display(), %error, "skipping unreadable search entry");
-                        continue;
-                    }
+            return Ok(start);
+        }
+        if !start_meta.is_dir() {
+            return Err(SecurityViolation::PathEscape(format!(
+                "read target '{}' is not a regular file or directory",
+                start.display()
+            ))
+            .into());
+        }
+        let mut total_entries = 0_usize;
+        let mut stack: Vec<(PathBuf, usize)> = vec![(start.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            // Re-verify the directory itself immediately before it is read,
+            // so a link swapped in front of the read is not traversed. A
+            // directory whose metadata cannot be read is skipped fail-closed.
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if is_link_or_reparse(&meta) || !meta.is_dir() => {
+                    tracing::warn!(
+                        path = %dir.display(),
+                        "skipping linked or non-directory search entry"
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        path = %dir.display(),
+                        %error,
+                        "skipping search entry with unreadable metadata"
+                    );
+                    continue;
+                }
+            }
+            let read_dir = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(error) => {
+                    tracing::warn!(path = %dir.display(), %error, "skipping unreadable search entry");
+                    continue;
+                }
+            };
+            let entries = collect_walk_directory_entries(
+                read_dir,
+                &dir,
+                &mut total_entries,
+                MAX_WALK_DIR_ENTRIES,
+                MAX_WALK_TOTAL_ENTRIES,
+            )?;
+            for entry in entries.into_iter().rev() {
+                let name = entry.file_name();
+                let child = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                    continue;
                 };
-                let entries = collect_walk_directory_entries(
-                    read_dir,
-                    &dir,
-                    &mut total_entries,
-                    MAX_WALK_DIR_ENTRIES,
-                    MAX_WALK_TOTAL_ENTRIES,
-                )?;
-                for entry in entries.into_iter().rev() {
-                    let name = entry.file_name();
-                    let child = entry.path();
-                    let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                if is_link_or_reparse(&meta) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if !skip_dir(&name) && depth + 1 < MAX_WALK_DEPTH {
+                        stack.push((child, depth + 1));
+                    }
+                } else if meta.is_file() {
+                    // Re-verify the entry itself immediately before the
+                    // handle is opened, so a link swapped in front of the
+                    // open is not followed.
+                    match std::fs::symlink_metadata(&child) {
+                        Ok(recheck) if is_link_or_reparse(&recheck) || !recheck.is_file() => {
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(_) => continue,
+                    }
+                    let Ok(file) = File::open(&child) else {
                         continue;
                     };
-                    if meta.file_type().is_symlink() {
+                    if !file.metadata().is_ok_and(|m| m.is_file()) {
                         continue;
                     }
-                    if meta.is_dir() {
-                        if !skip_dir(&name) && depth + 1 < MAX_WALK_DEPTH {
-                            stack.push((child, depth + 1));
-                        }
-                    } else if meta.is_file() {
-                        let Ok(file) = File::open(&child) else {
-                            continue;
-                        };
-                        if !file.metadata().is_ok_and(|m| m.is_file()) {
-                            continue;
-                        }
-                        let rel = child.strip_prefix(&self.root).unwrap_or(child.as_path());
-                        if visit(rel, file)?.is_break() {
-                            return Ok(start);
-                        }
+                    let rel = child.strip_prefix(&self.root).unwrap_or(child.as_path());
+                    if visit(rel, file)?.is_break() {
+                        return Ok(start);
                     }
                 }
             }
-            Ok(start)
         }
+        Ok(start)
     }
 
     #[cfg(unix)]
@@ -3300,12 +3405,13 @@ fn next_temp_file_name() -> String {
 /// Re-check a replace target immediately before the replacing rename on
 /// platforms without descriptor-anchored rename.
 ///
-/// Refuses symbolic links and non-regular entries, and requires the
-/// operating-system identity of a freshly opened handle for the target to
-/// match the pinned existing file when one was opened. Returns whether the
-/// target is absent, meaning the rename creates it; a pinned target that
-/// vanished in the window is refused with the same conflict the Unix
-/// implementation reports for a concurrently removed target.
+/// Refuses symbolic links, Windows reparse points, and non-regular entries.
+///
+/// Requires the operating-system identity of a freshly opened handle for the
+/// target to match the pinned existing file when one was opened. Returns
+/// whether the target is absent, meaning the rename creates it; a pinned
+/// target that vanished in the window is refused with the same conflict the
+/// Unix implementation reports for a concurrently removed target.
 #[cfg(any(not(unix), test))]
 fn verify_rename_target_fallback(
     resolved: &Path,
@@ -3313,9 +3419,9 @@ fn verify_rename_target_fallback(
 ) -> HermesResult<bool> {
     match std::fs::symlink_metadata(resolved) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(SecurityViolation::PathEscape(format!(
-                    "write target '{}' is a symlink",
+                    "write target '{}' is a symbolic link or reparse point",
                     resolved.display()
                 ))
                 .into());
@@ -3351,6 +3457,17 @@ fn verify_rename_target_fallback(
     }
 }
 
+/// Atomically write `bytes` to `path` through an exclusive sibling temporary
+/// file on platforms without descriptor-anchored rename.
+///
+/// The parent chain is walked and created one component at a time: every
+/// existing or newly created ancestor is inspected with `symlink_metadata`
+/// and refused when it is a symbolic link or reparse point, so neither a
+/// bulk directory creation nor the temporary file write can traverse a
+/// swapped link. The target itself is refused while it is a link or
+/// reparse point, and the entry is re-verified immediately before the
+/// replacing rename; the window between that re-check and the rename
+/// itself cannot be closed without descriptor-anchored rename.
 #[cfg(not(unix))]
 fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> HermesResult<()> {
     use std::fs::OpenOptions;
@@ -3358,8 +3475,77 @@ fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> 
     let parent = path.parent().ok_or_else(|| {
         SecurityViolation::PathEscape(format!("write target '{}' has no parent", path.display()))
     })?;
-    if create_parents {
-        std::fs::create_dir_all(parent)?;
+    let mut ancestor = PathBuf::new();
+    for component in parent.components() {
+        ancestor.push(component);
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(SecurityViolation::PathEscape(format!(
+                        "write path '{}' traverses a symbolic link or reparse point",
+                        ancestor.display()
+                    ))
+                    .into());
+                }
+                if !meta.is_dir() {
+                    return Err(SecurityViolation::PathEscape(format!(
+                        "write path '{}' traverses a non-directory",
+                        ancestor.display()
+                    ))
+                    .into());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !create_parents {
+                    return Err(err.into());
+                }
+                match std::fs::create_dir(&ancestor) {
+                    Ok(()) => {}
+                    // A concurrent creator may have won the race; whatever
+                    // now exists is re-verified immediately below.
+                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => return Err(create_err.into()),
+                }
+                let meta = std::fs::symlink_metadata(&ancestor)?;
+                if is_link_or_reparse(&meta) {
+                    return Err(SecurityViolation::PathEscape(format!(
+                        "write path '{}' traverses a symbolic link or reparse point",
+                        ancestor.display()
+                    ))
+                    .into());
+                }
+                if !meta.is_dir() {
+                    return Err(SecurityViolation::PathEscape(format!(
+                        "write path '{}' traverses a non-directory",
+                        ancestor.display()
+                    ))
+                    .into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    // Refuse a symbolic link or reparse point sitting at the target itself
+    // before any temporary file is written.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(SecurityViolation::PathEscape(format!(
+                    "write target '{}' is a symbolic link or reparse point",
+                    path.display()
+                ))
+                .into());
+            }
+            if !meta.is_file() {
+                return Err(SecurityViolation::PathEscape(format!(
+                    "write target '{}' is not a regular file",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
     let mut temp_path = None;
     let mut temp_file = None;
@@ -3386,16 +3572,21 @@ fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> 
         )
         .into());
     };
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> HermesResult<()> {
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temporary, path)
+        // Re-verify the entry the rename will replace immediately before
+        // the rename, refusing symbolic links and non-regular entries that
+        // appeared while the temporary file was written.
+        verify_rename_target_fallback(path, None)?;
+        std::fs::rename(&temporary, path)?;
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    result.map_err(Into::into)
+    result
 }
 
 #[cfg(test)]
@@ -4480,6 +4671,42 @@ mod tests {
         let created = verify_rename_target_fallback(&missing, None)
             .unwrap_or_else(|error| panic!("missing unpinned target refused: {error}"));
         assert!(created, "an unpinned write may create its target");
+    }
+
+    #[test]
+    fn windows_reparse_bits_detects_the_reparse_point_attribute_bit() {
+        // Plain attribute combinations a normal file or directory carries.
+        assert!(!windows_reparse_bits(0));
+        assert!(
+            !windows_reparse_bits(0x0000_0001),
+            "read-only files are not reparse points"
+        );
+        assert!(
+            !windows_reparse_bits(0x0000_0010),
+            "plain directories are not reparse points"
+        );
+        assert!(
+            !windows_reparse_bits(0x0000_0020),
+            "archived files are not reparse points"
+        );
+        assert!(
+            !windows_reparse_bits(0x0000_03FF),
+            "no attribute below the reparse-point bit may match"
+        );
+        // The reparse-point bit itself, alone and combined with other
+        // attributes (junctions keep the directory bit, symlinks add more).
+        assert!(
+            windows_reparse_bits(0x0400),
+            "the bare reparse-point bit must match"
+        );
+        assert!(
+            windows_reparse_bits(0x0000_0410),
+            "a directory reparse point (junction) must match"
+        );
+        assert!(
+            windows_reparse_bits(0xA000_0400),
+            "a mounted-folder or symlink attribute set must match"
+        );
     }
 
     #[cfg(unix)]

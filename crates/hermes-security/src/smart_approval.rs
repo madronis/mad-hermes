@@ -810,60 +810,67 @@ impl SubstitutionEnds {
             return substitutions;
         }
 
+        // Match each `${` opener with the `}` that closes it after every
+        // nested `${...}` pair, instead of the nearest `}` regardless of
+        // nesting. Scanning backwards with a stack of pending `}` positions
+        // yields the nesting-aware match in one linear pass.
         let bytes = text.as_bytes();
-        let mut next_brace = None;
+        let mut close_braces: Vec<usize> = Vec::new();
         for index in (base..end).rev() {
             match bytes[index] {
-                b'}' => next_brace = Some(index),
+                b'}' => close_braces.push(index),
                 b'$' if index.saturating_add(1) < end
                     && bytes.get(index.saturating_add(1)) == Some(&b'{') =>
                 {
-                    substitutions.set(index, next_brace.map(|close| close.saturating_add(1)));
+                    substitutions.set(
+                        index,
+                        close_braces.pop().map(|close| close.saturating_add(1)),
+                    );
                 }
                 _ => {}
             }
         }
 
+        substitutions.match_dollar_parens(text, base, end);
+        substitutions
+    }
+
+    fn match_dollar_parens(&mut self, text: &str, base: usize, end: usize) {
         let mut frames = Vec::new();
-        let mut index = base;
         let mut quote = None;
-        let mut word_start = true;
-        while index < end {
-            let Some(character) = text.get(index..end).and_then(|tail| tail.chars().next()) else {
+        let mut state = ScanState {
+            index: base,
+            word_start: true,
+            command_position: true,
+        };
+        while state.index < end {
+            let Some(character) = text
+                .get(state.index..end)
+                .and_then(|tail| tail.chars().next())
+            else {
                 break;
             };
-            let character_end = index.saturating_add(character.len_utf8());
-            if quote != Some('\'')
-                && character == '\\'
-                && character_end < end
-                && let Some(escaped) = text
-                    .get(character_end..end)
-                    .and_then(|tail| tail.chars().next())
-            {
-                index = character_end.saturating_add(escaped.len_utf8());
-                if escaped != '\n' {
-                    word_start = false;
-                }
+            let character_end = state.index.saturating_add(character.len_utf8());
+            if handle_quote_or_escape(
+                text,
+                end,
+                character,
+                character_end,
+                &mut state,
+                &mut quote,
+                &mut frames,
+            ) {
                 continue;
             }
-            if quote == Some(character) || (quote.is_none() && matches!(character, '\'' | '"')) {
-                quote = if quote.is_some() {
-                    None
-                } else {
-                    Some(character)
-                };
-                word_start = false;
-                index = character_end;
-                continue;
-            }
-            if quote.is_none() && character == '#' && word_start {
-                index = text
+            if quote.is_none() && character == '#' && state.word_start {
+                state.index = text
                     .get(character_end..end)
                     .and_then(|tail| tail.find('\n'))
                     .map_or(end, |offset| {
                         character_end.saturating_add(offset).saturating_add(1)
                     });
-                word_start = true;
+                state.word_start = true;
+                state.command_position = true;
                 continue;
             }
             if quote != Some('\'')
@@ -872,30 +879,88 @@ impl SubstitutionEnds {
                     .get(character_end..end)
                     .is_some_and(|tail| tail.starts_with('('))
             {
+                mark_case_pattern_content(&mut frames);
                 frames.push(Frame::DollarParen {
-                    start: index,
+                    start: state.index,
                     outer_quote: quote,
                 });
                 quote = None;
-                index = character_end.saturating_add(1);
-                word_start = true;
+                state.index = character_end.saturating_add(1);
+                state.word_start = true;
+                state.command_position = true;
                 continue;
             }
             if quote.is_none()
-                && character == ')'
-                && let Some(Frame::DollarParen { start, outer_quote }) = frames.pop()
+                && handle_case_token(text, end, character, character_end, &mut state, &mut frames)
             {
-                substitutions.set(start, Some(character_end));
-                quote = outer_quote;
+                continue;
             }
-            word_start = quote.is_none()
-                && matches!(
-                    character,
-                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
-                );
-            index = character_end;
+            if quote.is_none()
+                && state.command_position
+                && top_case(&frames).is_none_or(|case| case.state == CaseState::InBody)
+            {
+                if let Some(length) = shell_prefix_keyword_len(text, state.index, end) {
+                    state.index = state.index.saturating_add(length);
+                    state.word_start = false;
+                    state.command_position = true;
+                    continue;
+                }
+                if state.word_start
+                    && character == '{'
+                    && shell_keyword_at(text, state.index, end, "{")
+                {
+                    state.index = character_end;
+                    state.word_start = true;
+                    state.command_position = true;
+                    continue;
+                }
+            }
+            if quote.is_none() && character == '(' {
+                frames.push(Frame::Subshell);
+                state.index = character_end;
+                state.word_start = true;
+                state.command_position = true;
+                continue;
+            }
+            if quote.is_none() && character == ')' {
+                match frames.last().copied() {
+                    Some(Frame::DollarParen { start, outer_quote }) => {
+                        self.set(start, Some(character_end));
+                        quote = outer_quote;
+                        frames.pop();
+                    }
+                    Some(Frame::Subshell) => {
+                        frames.pop();
+                    }
+                    _ => {}
+                }
+                state.index = character_end;
+                state.word_start = true;
+                state.command_position = false;
+                continue;
+            }
+            if quote.is_none() {
+                match character {
+                    ' ' | '\t' => state.word_start = true,
+                    '\n' | ';' | '&' | '|' => {
+                        state.word_start = true;
+                        state.command_position = true;
+                    }
+                    '<' | '>' => {
+                        state.word_start = true;
+                        state.command_position = false;
+                    }
+                    _ => {
+                        state.word_start = false;
+                        state.command_position = false;
+                        mark_case_pattern_content(&mut frames);
+                    }
+                }
+            } else {
+                state.word_start = false;
+            }
+            state.index = character_end;
         }
-        substitutions
     }
 
     fn get(&self, position: usize) -> Option<usize> {
@@ -913,11 +978,344 @@ impl SubstitutionEnds {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 enum Frame {
     DollarParen {
         start: usize,
         outer_quote: Option<char>,
     },
+    Subshell,
+    Case(CaseFrame),
+}
+
+/// Progress through one `case` construct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseState {
+    /// The `case` keyword was seen and the matching `in` is still pending.
+    ExpectingIn,
+    /// A pattern list is being scanned before its `)` terminator.
+    InPattern { paren_depth: usize },
+    /// A branch body is being scanned before `;;`, `;&`, or `;;&`.
+    InBody,
+}
+
+/// One open `case` construct and its progress through the shell grammar.
+#[derive(Debug, Clone, Copy)]
+struct CaseFrame {
+    state: CaseState,
+    /// Whether the current pattern branch has not consumed a pattern word.
+    branch_start: bool,
+}
+
+/// Mutable byte and word position shared with the case-token handler.
+struct ScanState {
+    index: usize,
+    word_start: bool,
+    command_position: bool,
+}
+
+/// Whether `keyword` starts at `index` and is delimited there, so it reads as
+/// a standalone shell word rather than the prefix of a longer one.
+fn shell_keyword_at(text: &str, index: usize, end: usize, keyword: &str) -> bool {
+    let Some(tail) = text.get(index..end) else {
+        return false;
+    };
+    if !tail.starts_with(keyword) {
+        return false;
+    }
+    text.get(index.saturating_add(keyword.len())..end)
+        .and_then(|after| after.chars().next())
+        .is_none_or(|delimiter| {
+            matches!(
+                delimiter,
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+            )
+        })
+}
+
+/// Return the innermost frame when it is an open `case` construct.
+fn top_case(frames: &[Frame]) -> Option<CaseFrame> {
+    frames.last().and_then(|frame| match *frame {
+        Frame::Case(case) => Some(case),
+        Frame::DollarParen { .. } | Frame::Subshell => None,
+    })
+}
+
+/// Return the innermost frame when it is a mutable open `case` construct.
+fn top_case_mut(frames: &mut [Frame]) -> Option<&mut CaseFrame> {
+    frames.last_mut().and_then(|frame| match frame {
+        Frame::Case(case) => Some(case),
+        Frame::DollarParen { .. } | Frame::Subshell => None,
+    })
+}
+
+/// Mark that the current pattern branch has consumed a pattern word.
+fn mark_case_pattern_content(frames: &mut [Frame]) {
+    if let Some(Frame::Case(case)) = frames.last_mut()
+        && matches!(case.state, CaseState::InPattern { .. })
+    {
+        case.branch_start = false;
+    }
+}
+
+/// Consume one escape or quote delimiter when `character` is one, updating
+/// quote state and word position. Returns whether the character was handled.
+fn handle_quote_or_escape(
+    text: &str,
+    end: usize,
+    character: char,
+    character_end: usize,
+    state: &mut ScanState,
+    quote: &mut Option<char>,
+    frames: &mut [Frame],
+) -> bool {
+    if *quote != Some('\'')
+        && character == '\\'
+        && character_end < end
+        && let Some(escaped) = text
+            .get(character_end..end)
+            .and_then(|tail| tail.chars().next())
+    {
+        state.index = character_end.saturating_add(escaped.len_utf8());
+        if escaped != '\n' {
+            state.word_start = false;
+            state.command_position = false;
+            mark_case_pattern_content(frames);
+        }
+        return true;
+    }
+    if *quote == Some(character) || (quote.is_none() && matches!(character, '\'' | '"')) {
+        let opening = quote.is_none();
+        *quote = if quote.is_some() {
+            None
+        } else {
+            Some(character)
+        };
+        state.word_start = false;
+        state.command_position = false;
+        if opening {
+            mark_case_pattern_content(frames);
+        }
+        state.index = character_end;
+        return true;
+    }
+    false
+}
+
+/// Return the length of a branch terminator (`;;`, `;&`, or `;;&`) at `index`.
+fn case_terminator_len(text: &str, index: usize, end: usize) -> Option<usize> {
+    let tail = text.get(index..end)?;
+    if tail.starts_with(";;&") {
+        Some(3)
+    } else if tail.starts_with(";;") || tail.starts_with(";&") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn shell_whitespace_end(text: &str, mut index: usize, end: usize) -> usize {
+    while let Some(character) = text.get(index..end).and_then(|tail| tail.chars().next()) {
+        if !matches!(character, ' ' | '\t' | '\n') {
+            break;
+        }
+        index = index.saturating_add(character.len_utf8());
+    }
+    index
+}
+
+/// Return the length of `time` and any valid options before its command.
+fn time_prefix_len(text: &str, start: usize, end: usize) -> usize {
+    let mut consumed_end = start.saturating_add("time".len());
+    loop {
+        let option_start = shell_whitespace_end(text, consumed_end, end);
+        if option_start == consumed_end {
+            break;
+        }
+        let last = if shell_keyword_at(text, option_start, end, "-p") {
+            false
+        } else if shell_keyword_at(text, option_start, end, "--") {
+            true
+        } else {
+            break;
+        };
+        consumed_end = option_start.saturating_add(2);
+        if last {
+            break;
+        }
+    }
+    consumed_end.saturating_sub(start)
+}
+
+/// Return the length of `coproc` and its optional name before a compound command.
+fn coproc_prefix_len(text: &str, start: usize, end: usize) -> usize {
+    let coproc_len = "coproc".len();
+    let coproc_end = start.saturating_add(coproc_len);
+    let name_start = shell_whitespace_end(text, coproc_end, end);
+    if name_start == coproc_end {
+        return coproc_len;
+    }
+    let Some(name_end) = text.get(name_start..end).and_then(|tail| {
+        tail.char_indices().find_map(|(offset, character)| {
+            matches!(character, ' ' | '\t' | '\n').then_some(name_start.saturating_add(offset))
+        })
+    }) else {
+        return coproc_len;
+    };
+    let name = text.get(name_start..name_end).unwrap_or_default();
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|character| character == '_' || character.is_ascii_alphabetic())
+        || !name
+            .chars()
+            .all(|character| character == '_' || character.is_ascii_alphanumeric())
+        || name.contains('=')
+        || ["case", "if", "for", "while", "until", "select", "{", "("].contains(&name)
+    {
+        return coproc_len;
+    }
+    if shell_whitespace_end(text, name_end, end) >= end {
+        return coproc_len;
+    }
+    name_end.saturating_sub(start)
+}
+
+/// Return the length of a reserved command prefix that keeps the next word in
+/// command position, including supported options and an optional coproc name.
+fn shell_prefix_keyword_len(text: &str, index: usize, end: usize) -> Option<usize> {
+    if shell_keyword_at(text, index, end, "time") {
+        return Some(time_prefix_len(text, index, end));
+    }
+    if shell_keyword_at(text, index, end, "coproc") {
+        return Some(coproc_prefix_len(text, index, end));
+    }
+    for keyword in ["if", "then", "elif", "else", "while", "until", "do", "!"] {
+        if shell_keyword_at(text, index, end, keyword) {
+            return Some(keyword.len());
+        }
+    }
+    None
+}
+
+/// Consume one unquoted character that is significant to an open `case`
+/// construct, or start a new construct when `case` appears in command
+/// position.
+///
+/// A `|` inside an `InPattern` frame is alternation, so `esac` right after it
+/// is a pattern word rather than the closing keyword. `esac` only closes a
+/// frame in command position: inside a body, or at the start of a pattern
+/// branch before any alternation.
+fn handle_case_token(
+    text: &str,
+    end: usize,
+    character: char,
+    character_end: usize,
+    state: &mut ScanState,
+    frames: &mut Vec<Frame>,
+) -> bool {
+    let open_case = top_case(frames);
+    if let Some(case) = open_case {
+        match case.state {
+            CaseState::ExpectingIn => {
+                if state.word_start && shell_keyword_at(text, state.index, end, "in") {
+                    if let Some(case_frame) = top_case_mut(frames) {
+                        case_frame.state = CaseState::InPattern { paren_depth: 0 };
+                        case_frame.branch_start = true;
+                    }
+                    state.index = state.index.saturating_add(2);
+                    state.word_start = false;
+                    state.command_position = false;
+                    return true;
+                }
+            }
+            CaseState::InPattern { paren_depth } => {
+                if character == '|' {
+                    if let Some(case_frame) = top_case_mut(frames) {
+                        case_frame.branch_start = false;
+                    }
+                    state.index = character_end;
+                    state.word_start = true;
+                    state.command_position = false;
+                    return true;
+                }
+                if character == ')' {
+                    if let Some(case_frame) = top_case_mut(frames) {
+                        case_frame.state = if paren_depth == 0 {
+                            CaseState::InBody
+                        } else {
+                            CaseState::InPattern {
+                                paren_depth: paren_depth.saturating_sub(1),
+                            }
+                        };
+                        case_frame.branch_start = false;
+                    }
+                    state.index = character_end;
+                    state.word_start = paren_depth == 0;
+                    state.command_position = paren_depth == 0;
+                    return true;
+                }
+                if character == '(' {
+                    if let Some(case_frame) = top_case_mut(frames) {
+                        // Only a leading `(` is the optional pattern wrapper.
+                        // Extglob and nested pattern parentheses pair locally.
+                        if paren_depth > 0 || !case.branch_start {
+                            case_frame.state = CaseState::InPattern {
+                                paren_depth: paren_depth.saturating_add(1),
+                            };
+                        }
+                        case_frame.branch_start = false;
+                    }
+                    state.index = character_end;
+                    state.word_start = true;
+                    state.command_position = false;
+                    return true;
+                }
+                if case.branch_start && shell_keyword_at(text, state.index, end, "esac") {
+                    frames.pop();
+                    state.index = state.index.saturating_add(4);
+                    state.word_start = false;
+                    state.command_position = false;
+                    return true;
+                }
+            }
+            CaseState::InBody => {
+                if character == ';'
+                    && let Some(length) = case_terminator_len(text, state.index, end)
+                {
+                    if let Some(case_frame) = top_case_mut(frames) {
+                        case_frame.state = CaseState::InPattern { paren_depth: 0 };
+                        case_frame.branch_start = true;
+                    }
+                    state.index = state.index.saturating_add(length);
+                    state.word_start = true;
+                    state.command_position = false;
+                    return true;
+                }
+                if state.command_position && shell_keyword_at(text, state.index, end, "esac") {
+                    frames.pop();
+                    state.index = state.index.saturating_add(4);
+                    state.word_start = false;
+                    state.command_position = false;
+                    return true;
+                }
+            }
+        }
+    }
+    if state.command_position
+        && open_case.is_none_or(|case| case.state == CaseState::InBody)
+        && shell_keyword_at(text, state.index, end, "case")
+    {
+        frames.push(Frame::Case(CaseFrame {
+            state: CaseState::ExpectingIn,
+            branch_start: false,
+        }));
+        state.index = state.index.saturating_add(4);
+        state.word_start = false;
+        state.command_position = false;
+        return true;
+    }
+    false
 }
 
 struct ShellScanner<'a> {
@@ -1024,7 +1422,9 @@ impl<'a> ShellScanner<'a> {
         }
         let tail = self.text.get(index.saturating_add(1)..self.end)?;
         let paren = tail.starts_with('(');
-        let brace = self.brace && self.quote.is_none() && tail.starts_with('{');
+        // A `${...}` parameter expansion is live inside double quotes too,
+        // so inner quotes cannot toggle the scanner's quote state.
+        let brace = self.brace && matches!(self.quote, None | Some('"')) && tail.starts_with('{');
         if paren {
             return self.dollar_paren_end(index);
         }
@@ -2023,6 +2423,122 @@ mod tests {
             next_comment(nested_quotes, 0),
             nested_quotes.rfind(" # tail")
         );
+    }
+
+    #[test]
+    fn nested_substitutions_do_not_desync_quote_tracking() {
+        // An unquoted `)` that closes a nested subshell must not close the
+        // surrounding `$(...)` early and expose the quoted `#` as a comment.
+        let subshell = "echo \"$( (echo hi); echo \" # \"; id )\"";
+        assert_eq!(next_comment(subshell, 0), None);
+        assert_eq!(comment_spans(subshell), Vec::<(usize, usize)>::new());
+        assert_eq!(strip_line_comment(subshell), subshell);
+        assert_eq!(strip_shell_comments(subshell), subshell);
+
+        // A `${...}` expansion is live inside double quotes, so its inner
+        // quotes must not toggle the scanner out of the outer quote.
+        let brace = "echo \"${foo:-\" # \"}\"";
+        assert_eq!(next_comment(brace, 0), None);
+        assert_eq!(comment_spans(brace), Vec::<(usize, usize)>::new());
+        assert_eq!(strip_line_comment(brace), brace);
+        assert_eq!(strip_shell_comments(brace), brace);
+
+        // Nested `${...}` pairs close at their matching brace, keeping the
+        // outer expansion's inner quotes from exposing a false comment.
+        let nested_brace = "echo \"${a:-${b}\" # \"}\"";
+        assert_eq!(next_comment(nested_brace, 0), None);
+        assert_eq!(comment_spans(nested_brace), Vec::<(usize, usize)>::new());
+        assert_eq!(strip_line_comment(nested_brace), nested_brace);
+
+        // `case` pattern terminators inside a substitution stay balanced.
+        let case_pattern = "echo \"$(case $x in a) echo \" # \";; esac)\"";
+        assert_eq!(next_comment(case_pattern, 0), None);
+        assert_eq!(comment_spans(case_pattern), Vec::<(usize, usize)>::new());
+        assert_eq!(strip_line_comment(case_pattern), case_pattern);
+
+        // Arithmetic nesting keeps its closing parens paired as well.
+        let arithmetic = "echo \"$(( (1 + 2) * 3 ))\" # tail";
+        assert_eq!(next_comment(arithmetic, 0), arithmetic.rfind(" # tail"));
+        let subshell_follow = "echo \"$( (echo hi) )\" # tail";
+        assert_eq!(
+            next_comment(subshell_follow, 0),
+            subshell_follow.rfind(" # tail")
+        );
+    }
+
+    #[test]
+    fn case_pattern_alternation_does_not_close_the_case_frame() {
+        // `|esac)` is pattern alternation followed by the pattern terminator:
+        // the `esac` must not pop the case frame and end the substitution
+        // early, which would expose the quoted `#` as a comment.
+        let command = "echo \"$(case $x in a|esac) printf \" # \";; esac)\"; id";
+        assert_eq!(next_comment(command, 0), None);
+        assert_eq!(comment_spans(command), Vec::<(usize, usize)>::new());
+        assert_eq!(strip_line_comment(command), command);
+        assert_eq!(strip_shell_comments(command), command);
+    }
+
+    #[test]
+    fn command_prefixes_before_case_keep_dollar_parens_balanced() {
+        let time_case = "echo \"$(time case $x in a) printf \" # \";; esac)\"; id";
+        let time_option_case = "echo \"$(time -p case $x in a) printf \" # \";; esac)\"; id";
+        let time_delimiter_case = "echo \"$(time -- case $x in a) printf \" # \";; esac)\"; id";
+        let coproc_case = "echo \"$(coproc case $x in a) printf \" # \";; esac)\"; id";
+        let coproc_named_case = "echo \"$(coproc FOO case $x in a) printf \" # \";; esac)\"; id";
+        for command in [
+            time_case,
+            time_option_case,
+            time_delimiter_case,
+            coproc_case,
+            coproc_named_case,
+        ] {
+            assert_eq!(next_comment(command, 0), None);
+            assert_eq!(comment_spans(command), Vec::<(usize, usize)>::new());
+            assert_eq!(strip_line_comment(command), command);
+            assert_eq!(strip_shell_comments(command), command);
+        }
+    }
+
+    #[test]
+    fn extglob_parentheses_do_not_end_case_patterns() {
+        for operator in ['@', '?', '*', '+', '!'] {
+            let command =
+                format!("echo \"$(case $x in {operator}(a)|esac) printf \" # \";; esac)\"; id");
+            assert_eq!(next_comment(&command, 0), None, "{command}");
+            assert_eq!(
+                comment_spans(&command),
+                Vec::<(usize, usize)>::new(),
+                "{command}"
+            );
+            assert_eq!(strip_line_comment(&command), command, "{command}");
+            assert_eq!(strip_shell_comments(&command), command, "{command}");
+        }
+
+        let multiline = "echo \"$(case $x in\n!(a)|esac) printf \" # \";; esac)\"; id";
+        assert_eq!(next_comment(multiline, 0), None);
+        assert_eq!(comment_spans(multiline), Vec::<(usize, usize)>::new());
+        assert_eq!(strip_line_comment(multiline), multiline);
+        assert_eq!(strip_shell_comments(multiline), multiline);
+    }
+
+    #[test]
+    fn case_after_argument_or_assignment_is_not_a_case_keyword() {
+        // `case` after a command argument is a plain word, not a keyword:
+        // treating it as a case opener would leave `$(...)` unclosed and
+        // expose the quoted `#` as a comment.
+        let argument = "echo \"$(printf case; printf \" # \")\"; id";
+        assert_eq!(next_comment(argument, 0), None);
+        assert_eq!(comment_spans(argument), Vec::<(usize, usize)>::new());
+        assert_eq!(strip_line_comment(argument), argument);
+        assert_eq!(strip_shell_comments(argument), argument);
+
+        // Likewise, `X=1 case ...` is a simple command in POSIX/Bash, not a
+        // `case` block: `a)` closes `$(...)`, `printf "` closes the outer
+        // quote, and `#` really starts a comment, while `strip_shell_comments`
+        // conservatively keeps `$(` commands intact.
+        let assignment = "echo \"$(X=1 case $x in a) printf \" # \";; esac)\"; id";
+        assert_eq!(next_comment(assignment, 0), Some(34));
+        assert_eq!(strip_shell_comments(assignment), assignment);
     }
 
     #[test]
