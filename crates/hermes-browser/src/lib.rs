@@ -9,6 +9,7 @@
 pub mod cdp;
 pub mod dialog;
 pub mod exec_harness;
+pub mod real_profile;
 pub mod run_steps;
 pub mod screenshot_dedup;
 pub mod session;
@@ -23,6 +24,15 @@ pub use cdp::{
 pub use dialog::{
     BrowserDialogTool, DialogQueue, DialogRegistry, MAX_DIALOG_ID_BYTES, MAX_DIALOG_TEXT_BYTES,
     MAX_PENDING_DIALOGS, PendingDialog, validate_dialog_id,
+};
+pub use real_profile::{
+    ActiveOwnerRecord, ActiveProfileRegistry, BrowserCandidate, CleanupDisposition,
+    PreservedProfileCopy, ProfileCopyStore, RealProfileCandidates, RealProfileChoice,
+    RealProfileConsent, RealProfileIdentity, RealProfileInfo, SnapshotCleanupReport,
+    cleanup_real_profile_snapshots, cleanup_stale_real_profile_snapshots, clear_active_profile,
+    confirm_real_profile_consent, discover_real_profile_candidates, load_real_profile_choice,
+    load_real_profile_settings, publish_active_profile, resolve_real_profile_identity,
+    running_real_profile, served_profile_choice,
 };
 pub use run_steps::{
     AllowAllLease, BatchReceipt, BatchStep, BatchValidationError, BatchValidationErrorKind,

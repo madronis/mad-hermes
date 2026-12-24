@@ -439,6 +439,7 @@ pub const HOST_SETTINGS_ALLOWLIST: &[&str] = &[
     "browser.headed",
     "browser.inactivity_timeout",
     "browser.real_profile_autoclose",
+    "browser.real_profile_browser",
     "browser.real_profile_pin",
     "browser.use_real_profile",
     "browser.user_data_dir",

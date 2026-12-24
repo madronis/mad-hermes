@@ -1,5 +1,5 @@
 {
-  "upstream_sha": "d1cde52d3c10b38d0adb2d58ac1810fb9435ee42",
+  "upstream_sha": "b59bd9698df511c56707810ed642afb89256bd11",
   "upstream_paths": [
     "hermes_cli/config.py",
     "hermes_cli/config_defaults.py"
@@ -285,6 +285,7 @@
     "browser.headed",
     "browser.inactivity_timeout",
     "browser.real_profile_autoclose",
+    "browser.real_profile_browser",
     "browser.real_profile_pin",
     "browser.use_real_profile",
     "browser.user_data_dir",
@@ -1518,6 +1519,7 @@
       "headed": false,
       "inactivity_timeout": 120,
       "real_profile_autoclose": false,
+      "real_profile_browser": "",
       "real_profile_pin": "",
       "use_real_profile": false,
       "user_data_dir": ""
@@ -2682,6 +2684,9 @@
         "auxiliary.vision.base_url": null,
         "gateway.port": 8787,
         "security.require_https_downloads": false,
+        "browser.real_profile_browser": "",
+        "browser.real_profile_pin": "",
+        "browser.use_real_profile": false,
         "agent.max_turns": null,
         "_config_version": 60,
         "providers": {},

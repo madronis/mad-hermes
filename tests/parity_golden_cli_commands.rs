@@ -10,7 +10,7 @@ use std::process::Command as ProcessCommand;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const UPSTREAM_SHA: &str = "5ed9f859d02d6cf711a23576700905dc7d913ae4";
+const UPSTREAM_SHA: &str = "b59bd9698df511c56707810ed642afb89256bd11";
 const FIXTURE_FAMILY: &str = "cli_commands_contract";
 const FIXTURE_DERIVATION: &str =
     "Derived from upstream command-line parser parent and subcommand hierarchy.";
@@ -172,7 +172,7 @@ fn cli_commands_contract_matches_every_golden_case_twice() -> Result<(), Box<dyn
         upstream_paths.len(),
         "upstream command paths must be unique"
     );
-    assert_eq!(fixture.upstream_command_paths.len(), 543);
+    assert_eq!(fixture.upstream_command_paths.len(), 544);
 
     let local_children = child_sets(&local_paths);
     let upstream_children = child_sets(&upstream_paths);

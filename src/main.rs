@@ -138,6 +138,9 @@ pub(crate) enum Command {
     /// Inspect the native tool registry.
     #[command(subcommand)]
     Tools(ToolsCommand),
+    /// Inspect browsers and profiles available for real-profile browsing.
+    #[command(subcommand)]
+    Browser(BrowserCommand),
     /// Read and atomically mutate profile configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -370,6 +373,13 @@ pub(crate) enum ModelCommand {
 pub(crate) enum ToolsCommand {
     /// List registered native tools and their toolsets.
     List,
+}
+
+/// Real-profile browser inspection commands.
+#[derive(Debug, Subcommand)]
+pub(crate) enum BrowserCommand {
+    /// List browsers and source profiles a real-profile launch could accept.
+    Profiles,
 }
 
 /// Configuration commands.

@@ -764,7 +764,7 @@
       "rust_crate": "hermes",
       "entrypoint": "hermes CLI parser; HermesConfig::load upstream key registry",
       "disposition": "verified_binary",
-      "reason": "The 1,197-path upstream configuration key registry and the local clap command hierarchy are exercised by the production binary and deterministic golden fixtures.",
+      "reason": "The 1,198-path upstream configuration key registry and 544 upstream / 122 local CLI paths are exercised by the production binary and deterministic golden fixtures, within the checked-in 1,982-case parity contract set.",
       "golden_fixtures": [
         "cli_commands_contract.json",
         "config_keys_contract.json"

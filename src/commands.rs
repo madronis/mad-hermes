@@ -58,9 +58,9 @@ use crate::output::{
     redacted_config_value,
 };
 use crate::{
-    BackupCommand, ChatArguments, CheckpointsCommand, Cli, Command, ConfigCommand, CronCommand,
-    GatewayCommand, ImportCommand, ImportSessionsArguments, McpAddArguments, McpCommand,
-    MemoryCommand, MigrateCommand, ModelCommand, PairingCommand, ProfileCommand,
+    BackupCommand, BrowserCommand, ChatArguments, CheckpointsCommand, Cli, Command, ConfigCommand,
+    CronCommand, GatewayCommand, ImportCommand, ImportSessionsArguments, McpAddArguments,
+    McpCommand, MemoryCommand, MigrateCommand, ModelCommand, PairingCommand, ProfileCommand,
     SessionExportFormat, SessionsCommand, SkillsCommand, ThemeCommand, ToolsCommand,
     commands_extra, doctor,
 };
@@ -127,6 +127,7 @@ pub(crate) async fn execute(cli: &Cli, output: &mut dyn Write) -> HermesResult<(
         Some(Command::Chat(arguments)) => run_chat(cli, Some(arguments), &mut printer).await,
         Some(Command::Model(command)) => run_model(cli, command, &mut printer),
         Some(Command::Tools(command)) => run_tools(cli, command, &mut printer),
+        Some(Command::Browser(command)) => run_browser(cli, command, &mut printer),
         Some(Command::Config(command)) => run_config(cli, command, &mut printer),
         Some(Command::Profile(command)) => run_profile(cli, command, &mut printer),
         Some(Command::Pairing(command)) => run_pairing(cli, command, &mut printer),
@@ -515,6 +516,74 @@ fn run_tools(cli: &Cli, command: &ToolsCommand, printer: &mut Printer<'_>) -> He
                     terminal_backends.join(", ")
                 ))
             }
+        }
+    }
+}
+
+fn run_browser(cli: &Cli, command: &BrowserCommand, printer: &mut Printer<'_>) -> HermesResult<()> {
+    match command {
+        BrowserCommand::Profiles => {
+            let home = resolve_home(cli)?;
+            let settings =
+                hermes_browser::real_profile::load_real_profile_settings(&home.config_file())?;
+            let info = hermes_browser::real_profile::discover_real_profile_candidates(&settings)?;
+            if printer.json {
+                return printer.value(&info);
+            }
+            for browser in &info.browsers {
+                let tags = [
+                    ("system default", browser.is_system_default),
+                    (
+                        "active",
+                        info.resolved_browser.as_deref() == Some(browser.key.as_str()),
+                    ),
+                    ("not installed", !browser.installed),
+                    ("no access", browser.access_denied),
+                    (
+                        "never launched",
+                        browser.installed && !browser.has_profile && !browser.access_denied,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(label, enabled)| enabled.then_some(label))
+                .collect::<Vec<_>>();
+                let suffix = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" - {}", tags.join(", "))
+                };
+                printer.line(&format!("{} ({}){suffix}", browser.key, browser.label))?;
+                for profile in &browser.profiles {
+                    let marks = [
+                        ("last used", profile.last_used),
+                        (
+                            "in use",
+                            info.resolved_browser.as_deref() == Some(browser.key.as_str())
+                                && info.resolved_profile.as_deref()
+                                    == Some(profile.directory.as_str()),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, enabled)| enabled.then_some(label))
+                    .collect::<Vec<_>>();
+                    let suffix = if marks.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", marks.join(", "))
+                    };
+                    printer.line(&format!(
+                        "    {:<12} {}{suffix}",
+                        profile.directory, profile.name
+                    ))?;
+                }
+            }
+            printer.line(
+                "Set browser.real_profile_browser to a key above and browser.real_profile_pin to a profile directory.",
+            )?;
+            if let Some(error) = &info.error {
+                printer.line(&format!("! {error}"))?;
+            }
+            Ok(())
         }
     }
 }

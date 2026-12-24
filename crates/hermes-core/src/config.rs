@@ -93,6 +93,111 @@ impl AgentSection {
     }
 }
 
+/// Stable Chromium browser identifiers accepted for real-profile browsing.
+pub const REAL_PROFILE_BROWSER_KEYS: &[&str] =
+    &["chrome", "chromium", "brave", "brave-origin", "edge"];
+
+/// Normalize an optional `browser.real_profile_browser` value.
+///
+/// Blank values follow the operating system default. Every nonblank value must
+/// name one stable browser identifier; there is deliberately no fallback from
+/// an unknown identifier to another browser or an absolute path.
+pub fn normalize_real_profile_browser(raw: &str) -> HermesResult<Option<String>> {
+    if raw.chars().any(char::is_control) {
+        return Err(HermesError::Config(
+            "browser.real_profile_browser must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > 32 {
+        return Err(HermesError::Config(
+            "browser.real_profile_browser must be a supported browser identifier".to_owned(),
+        ));
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if REAL_PROFILE_BROWSER_KEYS.contains(&normalized.as_str()) {
+        Ok(Some(normalized))
+    } else {
+        Err(HermesError::Config(format!(
+            "browser.real_profile_browser must be blank or one of: {}",
+            REAL_PROFILE_BROWSER_KEYS.join(", ")
+        )))
+    }
+}
+
+/// Normalize an optional Chromium source-profile directory name.
+///
+/// Only names Chromium itself creates are accepted. Separators, traversal,
+/// absolute paths, control characters, and lookalike names fail closed rather
+/// than selecting another profile.
+pub fn normalize_real_profile_pin(raw: &str) -> HermesResult<Option<String>> {
+    if raw.chars().any(char::is_control) {
+        return Err(HermesError::Config(
+            "browser.real_profile_pin must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let numbered = trimmed.strip_prefix("Profile ").is_some_and(|number| {
+        !number.is_empty() && number.len() <= 9 && number.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if raw.len() > 128
+        || trimmed.contains(['/', '\\'])
+        || matches!(trimmed, "." | "..")
+        || (trimmed != "Default" && !numbered)
+    {
+        return Err(HermesError::Config(
+            "browser.real_profile_pin must be blank, 'Default', or a numbered profile directory such as 'Profile 2'"
+                .to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Real-profile browser selection and consent settings.
+///
+/// Other upstream `browser.*` settings remain in [`BrowserConfig::upstream`]
+/// so consuming these fields does not discard unrelated configuration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserConfig {
+    /// Whether the agent may browse with copies of the user's signed-in profile.
+    pub use_real_profile: bool,
+    /// Whether approved recovery may close the source browser on locked platforms.
+    pub real_profile_autoclose: bool,
+    /// Stable browser identifier, or blank to follow the operating system default.
+    pub real_profile_browser: String,
+    /// Chromium source-profile directory, or blank to follow the last-used profile.
+    pub real_profile_pin: String,
+    /// Remaining upstream browser settings retained without typed semantics.
+    #[serde(flatten)]
+    pub upstream: BTreeMap<String, serde_json::Value>,
+}
+
+impl BrowserConfig {
+    /// Validate both identity selectors without substituting defaults for bad input.
+    pub fn validate(&self) -> HermesResult<()> {
+        normalize_real_profile_browser(&self.real_profile_browser)?;
+        normalize_real_profile_pin(&self.real_profile_pin)?;
+        Ok(())
+    }
+
+    /// Normalized explicit browser identifier, or `None` for the system default.
+    pub fn normalized_browser(&self) -> HermesResult<Option<String>> {
+        normalize_real_profile_browser(&self.real_profile_browser)
+    }
+
+    /// Normalized explicit source profile, or `None` for the last-used profile.
+    pub fn normalized_pin(&self) -> HermesResult<Option<String>> {
+        normalize_real_profile_pin(&self.real_profile_pin)
+    }
+}
+
 /// Root Hermes configuration loaded from `HERMES_CONFIG_PATH` or `<HERMES_HOME>/config.yaml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HermesConfig {
@@ -128,6 +233,8 @@ pub struct HermesConfig {
     pub approval: ApprovalConfig,
     /// Transport and download security settings.
     pub security: SecurityConfig,
+    /// Real-profile browser identity selection and consent settings.
+    pub browser: BrowserConfig,
     /// Terminal execution backend settings.
     pub terminal: TerminalConfig,
     /// Context compression settings.
@@ -266,6 +373,7 @@ struct HermesConfigSeed {
     #[serde(alias = "approvals")]
     approval: Option<ApprovalConfig>,
     security: Option<SecurityConfig>,
+    browser: Option<BrowserConfig>,
     terminal: Option<TerminalConfig>,
     compression: Option<CompressionConfig>,
     memory: Option<MemoryConfig>,
@@ -289,6 +397,7 @@ const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "approvals",
     "auxiliary",
     "base_url",
+    "browser",
     "compression",
     "context_file_max_chars",
     "cron",
@@ -524,6 +633,7 @@ impl Default for HermesConfig {
             cron: CronConfig::default(),
             approval: ApprovalConfig::default(),
             security: SecurityConfig::default(),
+            browser: BrowserConfig::default(),
             terminal: TerminalConfig::default(),
             compression: CompressionConfig::default(),
             memory: MemoryConfig::default(),
@@ -572,6 +682,7 @@ impl Serialize for HermesConfig {
         mapping.serialize_entry("cron", &self.cron)?;
         mapping.serialize_entry("approval", &self.approval)?;
         mapping.serialize_entry("security", &self.security)?;
+        mapping.serialize_entry("browser", &self.browser)?;
         mapping.serialize_entry("terminal", &self.terminal)?;
         mapping.serialize_entry("compression", &self.compression)?;
         mapping.serialize_entry("memory", &self.memory)?;
@@ -2487,6 +2598,7 @@ impl HermesConfig {
             cron,
             approval,
             security,
+            browser,
             terminal,
             compression,
             memory,
@@ -2542,6 +2654,7 @@ impl HermesConfig {
             cron: cron.unwrap_or(defaults.cron),
             approval: approval.unwrap_or(defaults.approval),
             security: security.unwrap_or(defaults.security),
+            browser: browser.unwrap_or(defaults.browser),
             terminal: terminal.unwrap_or(defaults.terminal),
             compression: compression.unwrap_or(defaults.compression),
             memory: memory.unwrap_or(defaults.memory),
@@ -2576,6 +2689,7 @@ impl HermesConfig {
         self.validate_upstream_shadowing()?;
         reject_auxiliary_control_collisions(&self.auxiliary, &self.auxiliary_controls)?;
         self.security.normalized_allowed_private_provider_hosts()?;
+        self.browser.validate()?;
         if self.max_iterations == 0 || self.max_iterations > 2000 {
             return Err(HermesError::Config(
                 "max_iterations must be within 1..=2000".to_owned(),
@@ -4410,5 +4524,63 @@ mod tests {
             Vec::<String>::new()
         );
         Ok(())
+    }
+
+    #[test]
+    fn browser_real_profile_fields_validate_and_round_trip() -> HermesResult<()> {
+        let mut config: HermesConfig = serde_yaml_ng::from_str(
+            "browser:\n  use_real_profile: true\n  real_profile_browser: Brave\n  real_profile_pin: Profile 2\n  cdp_url: http://127.0.0.1:9222\n",
+        )?;
+        assert_eq!(
+            config.browser.normalized_browser()?,
+            Some("brave".to_owned())
+        );
+        assert_eq!(
+            config.browser.normalized_pin()?,
+            Some("Profile 2".to_owned())
+        );
+        assert!(config.browser.use_real_profile);
+        assert_eq!(
+            config
+                .browser
+                .upstream
+                .get("cdp_url")
+                .and_then(serde_json::Value::as_str),
+            Some("http://127.0.0.1:9222")
+        );
+        config.set_dot_path("browser.real_profile_browser", "chrome")?;
+        config.set_dot_path("browser.real_profile_pin", "Default")?;
+        let encoded = serde_yaml_ng::to_string(&config)?;
+        let decoded: HermesConfig = serde_yaml_ng::from_str(&encoded)?;
+        assert_eq!(decoded, config);
+        assert_eq!(
+            ignored_top_level_keys("browser:\n  use_real_profile: false\n")?,
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_real_profile_fields_reject_paths_controls_and_unknown_browsers() {
+        for invalid in [
+            "../Default",
+            "Default/../Profile 2",
+            r"Profile 2\..",
+            "Profile 2\n3",
+            "/Default",
+            "Other",
+            ".",
+            "..",
+            "Profile ",
+        ] {
+            let mut config = HermesConfig::default();
+            config.browser.real_profile_pin = invalid.to_owned();
+            assert!(config.validate().is_err(), "pin {invalid:?} must fail");
+        }
+        for invalid in ["../chrome", "chrome\n", "/usr/bin/chrome", "unknown"] {
+            let mut config = HermesConfig::default();
+            config.browser.real_profile_browser = invalid.to_owned();
+            assert!(config.validate().is_err(), "browser {invalid:?} must fail");
+        }
     }
 }

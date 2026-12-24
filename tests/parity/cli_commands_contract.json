@@ -1,5 +1,5 @@
 {
-  "upstream_sha": "5ed9f859d02d6cf711a23576700905dc7d913ae4",
+  "upstream_sha": "b59bd9698df511c56707810ed642afb89256bd11",
   "upstream_paths": [
     "hermes_cli/main.py",
     "hermes_cli/_parser.py",
@@ -19,6 +19,7 @@
       "acp",
       "auth",
       "backup",
+      "browser",
       "chat",
       "checkpoints",
       "config",
@@ -57,6 +58,9 @@
     "hermes backup": [
       "create",
       "verify"
+    ],
+    "hermes browser": [
+      "profiles"
     ],
     "hermes checkpoints": [
       "list",
@@ -219,6 +223,13 @@
     [
       "backup",
       "verify"
+    ],
+    [
+      "browser"
+    ],
+    [
+      "browser",
+      "profiles"
     ],
     [
       "chat"
@@ -710,6 +721,10 @@
     [
       "browser",
       "export-signins"
+    ],
+    [
+      "browser",
+      "profiles"
     ],
     [
       "bundles"
@@ -2951,7 +2966,7 @@
       "path": [
         "browser"
       ],
-      "classification": "omitted"
+      "classification": "diverged"
     },
     {
       "name": "upstream_browser_close-profile",
@@ -2968,6 +2983,14 @@
         "export-signins"
       ],
       "classification": "omitted"
+    },
+    {
+      "name": "upstream_browser_profiles",
+      "path": [
+        "browser",
+        "profiles"
+      ],
+      "classification": "present"
     },
     {
       "name": "upstream_bundles",
