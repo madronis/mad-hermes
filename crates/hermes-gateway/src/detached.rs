@@ -242,6 +242,12 @@ impl DetachedResultDispatcher {
             .unwrap_or_else(|| OffsetDateTime::now_utc().unix_timestamp());
         let created_at = OffsetDateTime::from_unix_timestamp(recorded_at)
             .unwrap_or_else(|_| OffsetDateTime::now_utc());
+        // A visible machinery notice declares its producer presentation so the
+        // shared fold boundary and provenance projection never mistake it for
+        // human words; a hidden marker row keeps no metadata at all.
+        let display_metadata =
+            hermes_core::is_producer_notice_display_kind(Some(request.display_kind.as_str()))
+                .then(|| hermes_core::notice_presentation_value(None));
         let message = Message {
             role: Role::User,
             content: persisted_content,
@@ -252,7 +258,7 @@ impl DetachedResultDispatcher {
             tool_call_id: None,
             name: None,
             display_kind: Some(request.display_kind.as_str().to_owned()),
-            display_metadata: None,
+            display_metadata,
             uid: None,
             created_at,
         };
@@ -601,5 +607,133 @@ mod withdrawal_tests {
         ));
         assert_eq!(store.load_messages(&session_id).unwrap().len(), 0);
         drop(active);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod presentation_tests {
+    use hermes_core::{NOTICE_PRESENTATION, PRESENTATION_KEY, SessionMetadata, TokenUsage};
+    use serde_json::Value;
+    use time::OffsetDateTime;
+
+    use super::*;
+
+    fn session(session_id: &SessionId) -> SessionMetadata {
+        SessionMetadata {
+            id: session_id.clone(),
+            title: "presentation fixture".to_owned(),
+            platform: "test".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn dispatcher(store: &Arc<StateStore>) -> DetachedResultDispatcher {
+        DetachedResultDispatcher::new(
+            Arc::clone(store),
+            Arc::new(Semaphore::new(2)),
+            Arc::new(TurnControls::default()),
+            Arc::new(SecretScope::in_memory()),
+        )
+    }
+
+    async fn delivered_row(
+        dispatcher: &DetachedResultDispatcher,
+        store: &Arc<StateStore>,
+        session_id: &SessionId,
+        result_key: &str,
+        display_kind: DetachedDisplayKind,
+        content: &str,
+    ) -> Message {
+        let request = DetachedDeliveryRequest {
+            result_key: result_key.to_owned(),
+            session_id: session_id.clone(),
+            display_kind,
+            content: content.to_owned(),
+            process_ids: Vec::new(),
+            recorded_at: Some(1),
+        };
+        assert!(matches!(
+            dispatcher.deliver(request).await.unwrap(),
+            DetachedDeliveryOutcome::Recorded { .. }
+        ));
+        store.load_messages(session_id).unwrap().pop().unwrap()
+    }
+
+    fn presentation(row: &Message) -> Option<&str> {
+        row.display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(PRESENTATION_KEY))
+            .and_then(Value::as_str)
+    }
+
+    #[tokio::test]
+    async fn machinery_notices_declare_notice_presentation_and_hidden_stays_bare() {
+        let session_id = SessionId("presentation-session".to_owned());
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        store.create_session(&session(&session_id)).unwrap();
+        let dispatcher = dispatcher(&store);
+
+        for kind in [
+            DetachedDisplayKind::ProcessComplete,
+            DetachedDisplayKind::AsyncDelegationComplete,
+        ] {
+            let row = delivered_row(
+                &dispatcher,
+                &store,
+                &session_id,
+                &format!("presentation-key-{}", kind.as_str()),
+                kind,
+                "finished",
+            )
+            .await;
+            assert_eq!(row.display_kind.as_deref(), Some(kind.as_str()));
+            assert_eq!(presentation(&row), Some(NOTICE_PRESENTATION), "{kind:?}");
+        }
+
+        let hidden = delivered_row(
+            &dispatcher,
+            &store,
+            &session_id,
+            "presentation-hidden-key",
+            DetachedDisplayKind::Hidden,
+            "quiet marker",
+        )
+        .await;
+        assert_eq!(hidden.display_kind.as_deref(), Some("hidden"));
+        assert!(hidden.display_metadata.is_none());
+
+        assert_eq!(store.load_messages(&session_id).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn notice_presentation_survives_sqlite_reload() {
+        let session_id = SessionId("presentation-reload".to_owned());
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        store.create_session(&session(&session_id)).unwrap();
+        let dispatcher = dispatcher(&store);
+        let delivered = delivered_row(
+            &dispatcher,
+            &store,
+            &session_id,
+            "reload-key",
+            DetachedDisplayKind::ProcessComplete,
+            "checks finished",
+        )
+        .await;
+        assert_eq!(presentation(&delivered), Some(NOTICE_PRESENTATION));
+
+        let reloaded = store.load_messages(&session_id).unwrap();
+        let row = reloaded.last().unwrap();
+        assert_eq!(presentation(row), Some(NOTICE_PRESENTATION));
+        assert_eq!(row.content, "checks finished");
+        assert_eq!(row.display_kind.as_deref(), Some("process_complete"));
     }
 }

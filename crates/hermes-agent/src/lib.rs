@@ -1176,6 +1176,236 @@ mod tests {
         assert!(silent.tool_calls.is_empty());
     }
 
+    fn row_presentation(row: &Message) -> Option<&str> {
+        row.display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(hermes_core::PRESENTATION_KEY))
+            .and_then(Value::as_str)
+    }
+
+    fn row_verdict(row: &Message) -> hermes_core::UserRowProvenance {
+        hermes_core::classify_user_row_provenance(
+            &hermes_core::UserRowInput::from_message(row),
+            true,
+        )
+    }
+
+    #[tokio::test]
+    async fn restored_runtime_notice_row_never_folds_into_the_next_human_prompt() {
+        let harness = TestHarness::new(
+            base_config(),
+            128_000,
+            vec![final_response("staging deployed")],
+            Vec::new(),
+            Arc::new(AllowAllApprovalHandler),
+        );
+        let session = harness.agent.new_session("Notice boundary", "cli").unwrap();
+        // A pre-upgrade stored row: an unlabelled runtime notice with no
+        // display kind and no presentation declaration.
+        harness
+            .store
+            .append_message(
+                &session.id,
+                &Message::user("[IMPORTANT: Background process proc_9 exited with code 0]"),
+            )
+            .unwrap();
+
+        harness
+            .agent
+            .run_turn(&session.id, "Deploy staging", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let messages = harness.store.load_messages(&session.id).unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(
+            messages[1].content,
+            "[IMPORTANT: Background process proc_9 exited with code 0]"
+        );
+        assert_eq!(messages[1].display_kind, None);
+        let notice_verdict = row_verdict(&messages[1]);
+        assert!(notice_verdict.is_synthetic);
+        assert_eq!(notice_verdict.human_text, "");
+
+        assert_eq!(messages[2].content, "Deploy staging");
+        assert_eq!(
+            row_presentation(&messages[2]),
+            Some(hermes_core::USER_PRESENTATION)
+        );
+        let prompt_verdict = row_verdict(&messages[2]);
+        assert!(prompt_verdict.explicit_user);
+        assert!(!prompt_verdict.is_synthetic);
+        assert_eq!(prompt_verdict.human_text, "Deploy staging");
+        assert_eq!(messages[3].role, Role::Assistant);
+    }
+
+    #[tokio::test]
+    async fn detached_notice_after_trailing_prompt_stays_separate_across_reload() {
+        let valid_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let harness = TestHarness::new(
+            base_config(),
+            128_000,
+            Vec::new(),
+            Vec::new(),
+            Arc::new(AllowAllApprovalHandler),
+        );
+        let session = harness
+            .agent
+            .new_session("Human then notice", "cli")
+            .unwrap();
+        // No queued response: the turn fails after its prompt row persists.
+        harness
+            .agent
+            .run_turn(&session.id, "Deploy staging", watch::channel(false).1)
+            .await
+            .unwrap_err();
+        let failed = harness.store.load_messages(&session.id).unwrap();
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[1].content, "Deploy staging");
+        assert_eq!(
+            row_presentation(&failed[1]),
+            Some(hermes_core::USER_PRESENTATION)
+        );
+
+        // The exact row shape detached delivery persists: a machinery notice
+        // declaring its producer presentation.
+        let mut notice = Message::user("checks finished");
+        notice.display_kind = Some("process_complete".to_owned());
+        notice.display_metadata = Some(hermes_core::notice_presentation_value(None));
+        notice.ensure_uid();
+        assert!(matches!(
+            harness
+                .store
+                .deliver_detached_result_once(
+                    "boundary-notice",
+                    &session.id,
+                    valid_digest,
+                    1,
+                    &notice
+                )
+                .unwrap(),
+            hermes_storage::DetachedStoreOutcome::Recorded { .. }
+        ));
+
+        // SQLite replay keeps both rows and their presentations intact.
+        let reloaded = harness.store.load_messages(&session.id).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert_eq!(reloaded[1].content, "Deploy staging");
+        assert_eq!(
+            row_presentation(&reloaded[1]),
+            Some(hermes_core::USER_PRESENTATION)
+        );
+        assert!(row_verdict(&reloaded[1]).explicit_user);
+        assert_eq!(reloaded[2].content, "checks finished");
+        assert_eq!(
+            reloaded[2].display_kind.as_deref(),
+            Some("process_complete")
+        );
+        assert_eq!(
+            row_presentation(&reloaded[2]),
+            Some(hermes_core::NOTICE_PRESENTATION)
+        );
+        let notice_verdict = row_verdict(&reloaded[2]);
+        assert!(notice_verdict.is_synthetic);
+        assert_eq!(notice_verdict.human_text, "");
+
+        // A later human turn appended against the restored transcript keeps
+        // the notice boundary: the machinery row never absorbs it.
+        harness
+            .agent
+            .run_turn(&session.id, "Then run smoke tests", watch::channel(false).1)
+            .await
+            .unwrap_err();
+        let restored = harness.store.load_messages(&session.id).unwrap();
+        assert_eq!(restored.len(), 4);
+        assert_eq!(restored[2].content, "checks finished");
+        assert_eq!(restored[3].content, "Then run smoke tests");
+        assert_eq!(
+            row_presentation(&restored[3]),
+            Some(hermes_core::USER_PRESENTATION)
+        );
+        assert!(row_verdict(&restored[3]).explicit_user);
+    }
+
+    #[tokio::test]
+    async fn consecutive_human_prompts_still_fold_with_the_user_declaration_intact() {
+        let harness = TestHarness::new(
+            base_config(),
+            128_000,
+            Vec::new(),
+            Vec::new(),
+            Arc::new(AllowAllApprovalHandler),
+        );
+        let session = harness.agent.new_session("Human fold", "cli").unwrap();
+        harness
+            .agent
+            .run_turn(&session.id, "Deploy staging", watch::channel(false).1)
+            .await
+            .unwrap_err();
+        harness
+            .agent
+            .run_turn(&session.id, "Then run smoke tests", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        let messages = harness.store.load_messages(&session.id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, Role::System);
+        let merged = &messages[1];
+        assert_eq!(merged.role, Role::User);
+        assert_eq!(merged.content, "Deploy staging\n\nThen run smoke tests");
+        assert_eq!(
+            row_presentation(merged),
+            Some(hermes_core::USER_PRESENTATION)
+        );
+        let verdict = row_verdict(merged);
+        assert!(verdict.explicit_user);
+        assert!(!verdict.is_synthetic);
+        assert_eq!(verdict.human_text, "Deploy staging\n\nThen run smoke tests");
+    }
+
+    #[tokio::test]
+    async fn notice_lookalike_prompt_keeps_its_own_declared_row() {
+        let harness = TestHarness::new(
+            base_config(),
+            128_000,
+            Vec::new(),
+            Vec::new(),
+            Arc::new(AllowAllApprovalHandler),
+        );
+        let session = harness
+            .agent
+            .new_session("Lookalike boundary", "cli")
+            .unwrap();
+        harness
+            .agent
+            .run_turn(&session.id, "Deploy staging", watch::channel(false).1)
+            .await
+            .unwrap_err();
+        // A person quoting a notice literally submitted it: the row keeps its
+        // user declaration and is never absorbed into the earlier prompt.
+        let lookalike = "[IMPORTANT: Background process proc_9 exited with code 0]";
+        harness
+            .agent
+            .run_turn(&session.id, lookalike, watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        let messages = harness.store.load_messages(&session.id).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].content, "Deploy staging");
+        assert_eq!(messages[2].content, lookalike);
+        assert_eq!(
+            row_presentation(&messages[2]),
+            Some(hermes_core::USER_PRESENTATION)
+        );
+        let verdict = row_verdict(&messages[2]);
+        assert!(verdict.explicit_user);
+        assert!(!verdict.is_synthetic);
+        assert_eq!(verdict.human_text, lookalike);
+    }
+
     // ----------------------------------------------------------------- tools
 
     #[tokio::test]

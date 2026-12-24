@@ -15874,6 +15874,125 @@ mod detached_result_tests {
         assert_eq!(store.prune_detached_results_before(201).unwrap(), 1);
         assert_eq!(store.load_messages(&session).unwrap().len(), 2);
     }
+
+    fn notice_presentation(row: &Message) -> Option<&serde_json::Value> {
+        row.display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(hermes_core::PRESENTATION_KEY))
+    }
+
+    #[test]
+    fn detached_notice_presentation_survives_reload_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("detached-presentation.db");
+        let session = SessionId("presentation-session".to_owned());
+        {
+            let store = StateStore::open(&db).unwrap();
+            create_test_session(&store, "presentation-session");
+            let mut message = detached_message("checks finished", 500);
+            message.display_metadata = Some(hermes_core::notice_presentation_value(None));
+            assert!(matches!(
+                store
+                    .deliver_detached_result_once(
+                        "presentation-key",
+                        &session,
+                        VALID_HASH,
+                        500,
+                        &message
+                    )
+                    .unwrap(),
+                DetachedStoreOutcome::Recorded { .. }
+            ));
+            let reloaded = store.load_messages(&session).unwrap();
+            assert_eq!(reloaded.len(), 1);
+            assert_eq!(
+                notice_presentation(&reloaded[0]),
+                Some(&serde_json::json!(hermes_core::NOTICE_PRESENTATION))
+            );
+        }
+
+        let store = StateStore::open(&db).unwrap();
+        let reloaded = store.load_messages(&session).unwrap();
+        let row = reloaded.last().unwrap();
+        assert_eq!(row.role, hermes_core::Role::User);
+        assert_eq!(row.content, "checks finished");
+        assert_eq!(row.display_kind.as_deref(), Some("process_complete"));
+        assert_eq!(
+            notice_presentation(row),
+            Some(&serde_json::json!(hermes_core::NOTICE_PRESENTATION))
+        );
+    }
+
+    #[test]
+    fn consecutive_prompt_and_notice_rows_reload_separately_in_both_orders() {
+        let store = StateStore::open_in_memory().unwrap();
+        for (session_name, notice_first) in [
+            ("boundary-notice-first", true),
+            ("boundary-human-first", false),
+        ] {
+            create_test_session(&store, session_name);
+            let session = SessionId(session_name.to_owned());
+
+            let mut prompt = Message::user("Deploy staging");
+            prompt.display_metadata =
+                Some(hermes_core::declare_user_presentation(None, None).unwrap());
+            prompt.ensure_uid();
+
+            let mut notice = detached_message(
+                "[IMPORTANT: Background process proc_7 exited with code 0]",
+                600,
+            );
+            notice.display_metadata = Some(hermes_core::notice_presentation_value(None));
+            notice.ensure_uid();
+
+            let rows = if notice_first {
+                [notice, prompt]
+            } else {
+                [prompt, notice]
+            };
+            for row in &rows {
+                store.append_message(&session, row).unwrap();
+            }
+
+            let reloaded = store.load_messages(&session).unwrap();
+            assert_eq!(reloaded.len(), 2, "{session_name}");
+            let (prompt_row, notice_row) = if notice_first {
+                (&reloaded[1], &reloaded[0])
+            } else {
+                (&reloaded[0], &reloaded[1])
+            };
+            assert_eq!(prompt_row.content, "Deploy staging", "{session_name}");
+            assert_eq!(
+                notice_presentation(prompt_row),
+                Some(&serde_json::json!(hermes_core::USER_PRESENTATION))
+            );
+            assert_eq!(prompt_row.display_kind, None);
+
+            let prompt_verdict = hermes_core::classify_user_row_provenance(
+                &hermes_core::UserRowInput::from_message(prompt_row),
+                true,
+            );
+            assert!(prompt_verdict.explicit_user, "{session_name}");
+            assert!(!prompt_verdict.is_synthetic, "{session_name}");
+            assert_eq!(prompt_verdict.human_text, "Deploy staging");
+
+            assert_eq!(
+                notice_row.content, "[IMPORTANT: Background process proc_7 exited with code 0]",
+                "{session_name}"
+            );
+            assert_eq!(
+                notice_presentation(notice_row),
+                Some(&serde_json::json!(hermes_core::NOTICE_PRESENTATION))
+            );
+            assert_eq!(notice_row.display_kind.as_deref(), Some("process_complete"));
+            let notice_verdict = hermes_core::classify_user_row_provenance(
+                &hermes_core::UserRowInput::from_message(notice_row),
+                true,
+            );
+            assert!(notice_verdict.is_synthetic, "{session_name}");
+            assert_eq!(notice_verdict.human_text, "");
+        }
+    }
 }
 
 #[cfg(test)]

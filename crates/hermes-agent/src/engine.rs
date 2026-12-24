@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use hermes_core::types::ToolFailureStatus;
 use hermes_core::{
     AgentEvent, ApprovalAudience, ApprovalChoice, ApprovalMode, HermesConfig, HermesError,
-    HermesHome, HermesResult, INTERRUPTED_STREAM_DISPLAY_KIND, Message, Role, STEER_DISPLAY_KIND,
-    SecretScope, SessionId, SessionMetadata, TerminalBackendKind, TokenUsage, ToolCall,
-    truncate_head_tail,
+    HermesHome, HermesResult, INTERRUPTED_STREAM_DISPLAY_KIND, Message, PRESENTATION_KEY, Role,
+    STEER_DISPLAY_KIND, SecretScope, SessionId, SessionMetadata, TerminalBackendKind, TokenUsage,
+    ToolCall, UserRowInput, can_fold_user_sources, declare_user_presentation, truncate_head_tail,
 };
 use hermes_providers::MAX_PENDING_TOOL_CALLS;
 use hermes_providers::TurnFastRetryState;
@@ -3779,13 +3779,21 @@ impl AIAgent {
                 execution_context.display_kind.as_deref(),
             );
             let storage_offset = messages.len();
+            // The opening row declares its producer presentation: a plain turn
+            // is words a person wrote, while a turn with a display kind keeps
+            // the metadata its surface supplied. The declaration survives
+            // SQLite persistence and keeps runtime notices from absorbing the
+            // row through the fold boundary.
             self.append_user_message(
                 session_id,
                 &mut messages,
                 rendered_user,
                 execution_context.display_kind.clone(),
                 execution_context.wire_turn_id.as_deref(),
-                execution_context.display_metadata.clone(),
+                declare_user_presentation(
+                    execution_context.display_kind.as_deref(),
+                    execution_context.display_metadata.as_ref(),
+                ),
             )?;
             *turn_anchor = Some(TurnAnchor {
                 current_turn_user_idx: messages.len().checked_sub(1),
@@ -4658,7 +4666,8 @@ impl AIAgent {
     }
 
     /// Append a user message, merging only anonymous text into a trailing user message.
-    /// Steering rows and adopted producer identities stay distinct.
+    /// Steering rows and adopted producer identities stay distinct, and the
+    /// shared fold boundary keeps runtime notices separate from human prompts.
     fn append_user_message(
         &self,
         session_id: &SessionId,
@@ -4673,9 +4682,11 @@ impl AIAgent {
         }
         if display_kind.is_none()
             && message_uid.is_none()
-            && messages
-                .last()
-                .is_some_and(|message| message.role == Role::User && message.display_kind.is_none())
+            && messages.last().is_some_and(|message| {
+                message.role == Role::User
+                    && message.display_kind.is_none()
+                    && folds_into_trailing_user_row(message, &content, display_metadata.as_ref())
+            })
         {
             if let Some(last) = messages.last_mut() {
                 last.ensure_uid();
@@ -4684,9 +4695,18 @@ impl AIAgent {
                 }
                 last.content.push_str(&content);
                 if let Some(metadata) = display_metadata {
-                    last.display_metadata
-                        .get_or_insert_with(serde_json::Map::new)
-                        .extend(metadata);
+                    let survivor = last
+                        .display_metadata
+                        .get_or_insert_with(serde_json::Map::new);
+                    for (key, value) in metadata {
+                        // The absorbed row's presentation never widens the
+                        // survivor's own declaration: a legacy merged row
+                        // keeps projecting through its recorded layout
+                        // instead of gaining a blanket user presentation.
+                        if key != PRESENTATION_KEY {
+                            survivor.insert(key, value);
+                        }
+                    }
                 }
                 self.store.replace_messages_compressed(
                     session_id,
@@ -7865,6 +7885,24 @@ fn denied_tool_result(output: impl Into<String>) -> ToolResult {
         is_error: true,
         metadata: serde_json::json!({"error_kind": "denied"}),
     }
+}
+
+/// Whether anonymous incoming text may fold into a trailing plain user row.
+///
+/// Both sides are projected through the shared
+/// [`hermes_core::can_fold_user_sources`] boundary, so a producer notice, a
+/// runtime nudge, or a delegation result never folds into a human prompt row
+/// and a human prompt never absorbs one, in either order. Text shaped like a
+/// runtime row never folds even when a person wrote it: the row's own
+/// declaration keeps it human without making it absorbable.
+fn folds_into_trailing_user_row(
+    last: &Message,
+    content: &str,
+    display_metadata: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    let mut incoming = UserRowInput::user(content);
+    incoming.display_metadata = display_metadata;
+    can_fold_user_sources(&UserRowInput::from_message(last), &incoming)
 }
 
 /// Repair assistant tool-call batches that lack one result per call.
