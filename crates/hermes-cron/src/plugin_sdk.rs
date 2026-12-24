@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use hermes_core::{HermesError, HermesResult};
 use time::OffsetDateTime;
@@ -390,19 +390,22 @@ fn validate_create(schedule: &str, options: &CronCreateOptions) -> CronServiceRe
 }
 
 type CronLockKey = (String, String, String);
-type CronLockMap = BTreeMap<CronLockKey, Arc<Mutex<()>>>;
+type CronLockMap = BTreeMap<CronLockKey, Weak<Mutex<()>>>;
 
 static NAMING_LOCKS: LazyLock<Mutex<CronLockMap>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn naming_lock(profile: &str, plugin: &str, name: &str) -> CronServiceResult<Arc<Mutex<()>>> {
+    let key = (profile.to_owned(), plugin.to_owned(), name.to_owned());
     let mut locks = NAMING_LOCKS
         .lock()
         .map_err(|_| CronServiceError::StoreUnavailable)?;
-    Ok(Arc::clone(
-        locks
-            .entry((profile.to_owned(), plugin.to_owned(), name.to_owned()))
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    ))
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
 }
 
 /// Deterministic backend with stable IDs and configurable registration failures.
@@ -630,6 +633,59 @@ mod tests {
         let backend = Arc::new(MemoryCronBackend::new(jobs, true, None));
         let service = PluginCronService::new("default", plugin, backend.clone()).unwrap();
         (backend, service)
+    }
+
+    #[test]
+    fn naming_locks_reclaim_idle_keys() {
+        const PROFILE: &str = "naming-lock-reclamation";
+
+        for index in 0..256 {
+            {
+                let lock = naming_lock(PROFILE, "plugin", &format!("job-{index}")).unwrap();
+                let _guard = lock.lock().unwrap();
+            }
+            let locks = NAMING_LOCKS.lock().unwrap();
+            let retained = locks.keys().filter(|key| key.0.as_str() == PROFILE).count();
+            assert_eq!(retained, 1);
+        }
+
+        let mut locks = NAMING_LOCKS.lock().unwrap();
+        locks.retain(|key, _| key.0.as_str() != PROFILE);
+    }
+
+    #[test]
+    fn concurrent_naming_lock_calls_share_and_serialize_one_lock() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const PROFILE: &str = "naming-lock-concurrency";
+        const WORKERS: usize = 8;
+
+        let baseline = naming_lock(PROFILE, "plugin", "shared").unwrap();
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                let baseline = Arc::clone(&baseline);
+                let barrier = Arc::clone(&barrier);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let _worker = scope.spawn(move || {
+                    barrier.wait();
+                    let lock = naming_lock(PROFILE, "plugin", "shared").unwrap();
+                    assert!(Arc::ptr_eq(&baseline, &lock));
+                    let _guard = lock.lock().unwrap();
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+
+        let mut locks = NAMING_LOCKS.lock().unwrap();
+        locks.retain(|key, _| key.0.as_str() != PROFILE);
     }
 
     #[test]

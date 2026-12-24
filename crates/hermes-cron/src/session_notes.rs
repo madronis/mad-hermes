@@ -9,8 +9,9 @@
 //! keeps both ends around a counted, visible notice naming what was cut.
 //!
 //! Persistence is deliberately conservative: notes live beside the cron store,
-//! are capped per session, are sanitized before they reach a terminal, and are
-//! written through a same-directory temporary file followed by an atomic rename.
+//! are capped within and across sessions, are sanitized before they reach a
+//! terminal, and are written through a same-directory temporary file followed
+//! by an atomic rename.
 //! Every transaction holds both an in-process mutex and an advisory file lock,
 //! and symlink targets are never followed for a read, write, unlink, or lock.
 
@@ -32,6 +33,8 @@ use serde_json::Value;
 
 /// Maximum queued notes retained for one session (newest kept).
 pub const MAX_NOTES_PER_SESSION: usize = 20;
+/// Maximum distinct sessions retained in least-recently-updated order.
+pub const MAX_NOTE_SESSIONS: usize = 500;
 /// Maximum Undo-to-session mappings retained (newest kept).
 pub const MAX_UNDO_ENTRIES: usize = 200;
 
@@ -229,7 +232,7 @@ impl SessionNoteStore {
         &self.cron_dir
     }
 
-    /// Path to the bounded per-session note queue.
+    /// Path to the bounded session-note queues.
     pub fn notes_path(&self) -> PathBuf {
         self.cron_dir.join(NOTES_FILE_NAME)
     }
@@ -254,7 +257,8 @@ impl SessionNoteStore {
     /// Queue `note` for `session_id`'s next turn.
     ///
     /// Empty ids and notes are no-ops. The newest [`MAX_NOTES_PER_SESSION`]
-    /// notes are retained, oldest-first.
+    /// notes are retained, oldest-first. Updated sessions become newest in the
+    /// session order, bounded by [`MAX_NOTE_SESSIONS`] and the store byte limit.
     pub fn add_session_note(&self, session_id: &str, note: &str) -> SessionNoteResult<()> {
         if session_id.is_empty() || note.is_empty() {
             return Ok(());
@@ -279,17 +283,27 @@ impl SessionNoteStore {
             .iter()
             .position(|(existing, _)| existing == session_id);
         if let Some(position) = position {
-            if let Some(entry) = entries.get_mut(position) {
-                entry.1.push(note);
-                if entry.1.len() > MAX_NOTES_PER_SESSION {
-                    let excess = entry.1.len() - MAX_NOTES_PER_SESSION;
-                    drop(entry.1.drain(..excess));
-                }
+            let (existing, mut notes) = entries.remove(position);
+            notes.push(note);
+            if notes.len() > MAX_NOTES_PER_SESSION {
+                let excess = notes.len() - MAX_NOTES_PER_SESSION;
+                drop(notes.drain(..excess));
             }
+            entries.push((existing, notes));
         } else {
             entries.push((session_id.to_owned(), vec![note]));
         }
-        write_notes(&transaction.directory, NOTES_FILE_NAME, &entries)?;
+        if entries.len() > MAX_NOTE_SESSIONS {
+            let excess = entries.len() - MAX_NOTE_SESSIONS;
+            drop(entries.drain(..excess));
+        }
+
+        let mut encoded = encode_ordered(&entries)?;
+        while encoded.len() > MAX_STORE_BYTES && entries.len() > 1 {
+            drop(entries.drain(..1));
+            encoded = encode_ordered(&entries)?;
+        }
+        write_encoded_ordered(&transaction.directory, NOTES_FILE_NAME, &entries, &encoded)?;
         Ok(())
     }
 
@@ -625,13 +639,26 @@ fn write_undo(
     write_ordered(directory, file_name, &serialized)
 }
 
+fn encode_ordered(entries: &[(String, Vec<String>)]) -> SessionNoteResult<Vec<u8>> {
+    Ok(serde_json::to_vec(&OrderedJsonMap { entries })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?)
+}
+
 fn write_ordered(
     directory: &NoteDirectory,
     file_name: &str,
     entries: &[(String, Vec<String>)],
 ) -> SessionNoteResult<()> {
-    let encoded = serde_json::to_vec(&OrderedJsonMap { entries })
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let encoded = encode_ordered(entries)?;
+    write_encoded_ordered(directory, file_name, entries, &encoded)
+}
+
+fn write_encoded_ordered(
+    directory: &NoteDirectory,
+    file_name: &str,
+    entries: &[(String, Vec<String>)],
+    encoded: &[u8],
+) -> SessionNoteResult<()> {
     if encoded.len() > MAX_STORE_BYTES {
         return Err(store_too_large(file_name).into());
     }
@@ -639,7 +666,7 @@ fn write_ordered(
         directory.remove_regular(file_name)?;
         return Ok(());
     }
-    directory.write_atomic(file_name, &encoded)?;
+    directory.write_atomic(file_name, encoded)?;
     Ok(())
 }
 
@@ -986,6 +1013,88 @@ mod tests {
         assert_eq!(must(store.pop_session_notes("session-a")), "");
         assert_eq!(must(store.pop_session_notes("session-b")), "other");
         assert!(!store.notes_path().exists());
+    }
+
+    #[test]
+    fn session_updates_promote_lru_and_cap_evicts_oldest() {
+        let (_directory, store) = test_store();
+        for index in 0..MAX_NOTE_SESSIONS {
+            must(store.add_session_note(&format!("session-{index}"), "first"));
+        }
+        must(store.add_session_note("session-0", "promoted"));
+        let newest = format!("session-{MAX_NOTE_SESSIONS}");
+        must(store.add_session_note(&newest, "newest"));
+
+        let transaction = must(store.transaction());
+        let entries = must(read_notes(&transaction.directory, NOTES_FILE_NAME));
+        assert_eq!(entries.len(), MAX_NOTE_SESSIONS);
+        assert_eq!(
+            entries.first().map(|(session_id, _)| session_id.as_str()),
+            Some("session-2")
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .position(|(session_id, _)| session_id == "session-0"),
+            Some(MAX_NOTE_SESSIONS - 2)
+        );
+        assert_eq!(
+            entries.last().map(|(session_id, _)| session_id.as_str()),
+            Some(newest.as_str())
+        );
+        assert_eq!(
+            entries
+                .get(MAX_NOTE_SESSIONS - 2)
+                .map(|(_, notes)| notes.as_slice()),
+            Some(["first".to_owned(), "promoted".to_owned()].as_slice())
+        );
+    }
+
+    #[test]
+    fn byte_pressure_evicts_oldest_sessions_and_preserves_the_new_write() {
+        let (_directory, store) = test_store();
+        let full_note = "x".repeat(MAX_NOTE_CHARS);
+        let mut seed = Vec::new();
+        for index in 0..4 {
+            seed.push((
+                format!("old-{index}"),
+                vec![full_note.clone(); MAX_NOTES_PER_SESSION],
+            ));
+        }
+        seed.push((
+            "old-4".to_owned(),
+            vec![
+                full_note.clone(),
+                full_note.clone(),
+                full_note.clone(),
+                "y".repeat(80_000),
+            ],
+        ));
+        {
+            let transaction = must(store.transaction());
+            must(write_notes(&transaction.directory, NOTES_FILE_NAME, &seed));
+        }
+
+        let new_note = "n".repeat(MAX_NOTE_CHARS);
+        must(store.add_session_note("new-session", &new_note));
+
+        let entries = {
+            let transaction = must(store.transaction());
+            must(read_notes(&transaction.directory, NOTES_FILE_NAME))
+        };
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|(session_id, _)| session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["old-1", "old-2", "old-3", "old-4", "new-session"]);
+        assert_eq!(
+            entries
+                .last()
+                .and_then(|(_, notes)| notes.first())
+                .map(String::as_str),
+            Some(new_note.as_str())
+        );
+        assert!(must(fs::metadata(store.notes_path())).len() <= MAX_STORE_BYTES_U64);
     }
 
     #[test]
