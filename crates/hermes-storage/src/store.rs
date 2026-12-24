@@ -3701,7 +3701,7 @@ impl StateStore {
                 "SELECT session_id, admission_id, text, state, created_at, updated_at \
                  FROM lost_turn_admissions \
                  WHERE state <> 'settled' \
-                 ORDER BY created_at ASC, session_id ASC, admission_id ASC",
+                 ORDER BY created_at ASC, rowid ASC, session_id ASC, admission_id ASC",
             )
             .storage()?;
         let rows = statement

@@ -56,6 +56,9 @@ export function hasExistingTurnPrompt(
     const expectedId = `user-${submissionId}`;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
+      if (!message) {
+        continue;
+      }
       if (
         message.role === "user" &&
         (message.message_uid === expectedId || messageSubmissionId(message) === submissionId)
@@ -67,6 +70,9 @@ export function hasExistingTurnPrompt(
 
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
+    if (!message) {
+      continue;
+    }
 
     if (message.display_kind === "hidden") {
       continue;

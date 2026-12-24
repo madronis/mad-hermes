@@ -745,6 +745,8 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
         session_id: asString(rec.session_id),
         error: boundedErrorText(asString(rec.error, "Unknown agent error")),
       };
+    default:
+      return null;
   }
 }
 

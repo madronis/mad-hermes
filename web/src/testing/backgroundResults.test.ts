@@ -36,7 +36,7 @@ describe("background result identity", () => {
     expect(replayed).toHaveLength(1);
     expect(distinct).toHaveLength(2);
     expect(distinct.map((message) => message.message_uid)).toEqual(["turn-one", "turn-two"]);
-    expect(distinct[0].content).toBe(distinct[1].content);
+    expect(distinct[0]?.content).toBe(distinct[1]?.content);
   });
 
   it("matches a hydrated card to its live replay by message_uid", () => {
@@ -47,16 +47,19 @@ describe("background result identity", () => {
     );
 
     expect(replayed).toHaveLength(1);
-    expect(replayed[0].live_background).toBeUndefined();
+    expect(replayed[0]?.live_background).toBeUndefined();
   });
 
   it("keeps two identical-text live cards when only one stored row has hydrated", () => {
-    const liveOne = appendBackgroundMessageStart([], START, "unused")[0];
-    const liveTwo = appendBackgroundMessageStart(
+    const [liveOne] = appendBackgroundMessageStart([], START, "unused");
+    const [liveTwo] = appendBackgroundMessageStart(
       [],
       { ...START, turn_id: "turn-two" },
       "2026-01-01T00:00:02Z",
-    )[0];
+    );
+    if (!liveOne || !liveTwo) {
+      throw new Error("expected two live background messages");
+    }
     const merged = mergeHydratedBackgroundMessages(
       [storedCompletion("turn-one")],
       [liveOne, liveTwo],
