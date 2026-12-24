@@ -10,11 +10,9 @@ after BOTH verification layers pass:
 
   1. the SHA-256 checksums of BOTH the archive and the SBOM match their
      SHA256SUMS-<target> rows;
-  2. keyless `cosign verify-blob` succeeds for BOTH SHA256SUMS-<target>
-     and the archive, pinned to this repository's release.yml workflow
-     identity and OIDC issuer. The signed SHA256SUMS-<target> covers the
-     SBOM row as well, so the SBOM bytes are verified against a signed
-     digest.
+  2. keyless `cosign verify-blob` succeeds for SHA256SUMS-<target>, the
+     archive, and the SBOM, pinned to this repository's release.yml
+     workflow identity and OIDC issuer.
 
 The installer fails closed (non-zero exit) whenever cosign is missing or
 either check fails. The only escape hatch is the explicit
@@ -157,7 +155,7 @@ $SumsFile = "SHA256SUMS-${Target}"
 $SbomFile = "sbom-${Target}.cdx.json"
 $RequiredFiles = @($Archive, $SumsFile, $SbomFile)
 if (-not $UnsafeSkipSignatureVerify) {
-    $RequiredFiles += @("${SumsFile}.bundle", "${Archive}.bundle")
+    $RequiredFiles += @("${SumsFile}.bundle", "${Archive}.bundle", "${SbomFile}.bundle")
 }
 
 $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hermes-install-" + [System.IO.Path]::GetRandomFileName())
@@ -215,7 +213,7 @@ try {
         }
     }
 
-    # --- Check 2: Sigstore keyless signatures on checksums and the archive ----------
+    # --- Check 2: Sigstore keyless signatures on checksums, archive, and SBOM -----
 
     if ($UnsafeSkipSignatureVerify) {
         Note 'signature verification SKIPPED via -UnsafeSkipSignatureVerify (the SHA-256 checksum was still enforced)'
@@ -234,7 +232,7 @@ https://github.com/sigstore/cosign/releases or pass
         $escapedVersion = $Version.Replace('.', '\.')
         $identityRegexp = '^https://github\.com/' + [regex]::Escape($Repo) +
             '/\.github/workflows/release\.yml@refs/tags/' + $escapedVersion + '$'
-        foreach ($blob in @($SumsFile, $Archive)) {
+        foreach ($blob in @($SumsFile, $Archive, $SbomFile)) {
             Note "verifying the Sigstore keyless signature of ${blob}"
             $blobPath = Join-Path $WorkDir $blob
             & cosign verify-blob --bundle "${blobPath}.bundle" `

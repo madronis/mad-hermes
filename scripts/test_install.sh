@@ -11,7 +11,10 @@
 #   - a tampered archive fails the SHA-256 checksum (even with
 #     --unsafe-skip-signature-verify);
 #   - a missing cosign binary fails closed by default;
-#   - a missing target checksum bundle or <archive>.bundle fails closed;
+#   - a missing target checksum, archive, or SBOM bundle fails closed;
+#   - an invalid SBOM bundle fails closed even when the other bundles are
+#     valid, and no binary is installed;
+#   - valid checksum, archive, and SBOM bundles allow a clean offline install;
 #   - a pre-existing destination symlink is refused without changing its target;
 #   - a symlinked install directory, share directory, or share/hermes asset
 #     destination (including a dangling symlink) is refused without
@@ -175,8 +178,9 @@ make_fixture() {
         printf '%s  %s\n' "$(sha256_of "${dir}/${sbom}")" "$sbom"
     } > "${dir}/${sums_file}"
     if [ "$with_bundles" = 'yes' ]; then
-        printf 'placeholder sigstore bundle (never verified offline)\n' > "${dir}/${sums_file}.bundle"
-        printf 'placeholder sigstore bundle (never verified offline)\n' > "${dir}/${archive}.bundle"
+        printf 'valid offline sigstore bundle\n' > "${dir}/${sums_file}.bundle"
+        printf 'valid offline sigstore bundle\n' > "${dir}/${archive}.bundle"
+        printf 'valid offline sigstore bundle\n' > "${dir}/${sbom}.bundle"
     fi
 }
 
@@ -238,9 +242,11 @@ if TARGET="$(detect_target)"; then
     LEGACY_SUMS_DIR="${WORK}/rel-legacy-sums"
     NO_SUMS_BUNDLE_DIR="${WORK}/rel-no-sums-bundle"
     NO_ARCHIVE_BUNDLE_DIR="${WORK}/rel-no-archive-bundle"
+    NO_SBOM_BUNDLE_DIR="${WORK}/rel-no-sbom-bundle"
+    INVALID_SBOM_BUNDLE_DIR="${WORK}/rel-invalid-sbom-bundle"
     TAMPER_DIR="${WORK}/rel-tampered"
     ASSETS_DIR="${WORK}/rel-assets"
-    for dir in "$FULL_DIR" "$NO_BUNDLES_DIR" "$NO_SUMS_DIR" "$LEGACY_SUMS_DIR" "$NO_SUMS_BUNDLE_DIR" "$NO_ARCHIVE_BUNDLE_DIR" "$TAMPER_DIR" "$ASSETS_DIR"; do
+    for dir in "$FULL_DIR" "$NO_BUNDLES_DIR" "$NO_SUMS_DIR" "$LEGACY_SUMS_DIR" "$NO_SUMS_BUNDLE_DIR" "$NO_ARCHIVE_BUNDLE_DIR" "$NO_SBOM_BUNDLE_DIR" "$INVALID_SBOM_BUNDLE_DIR" "$TAMPER_DIR" "$ASSETS_DIR"; do
         mkdir -p "$dir"
     done
     make_fixture "$FULL_DIR" yes
@@ -255,6 +261,10 @@ if TARGET="$(detect_target)"; then
     rm -f "${NO_SUMS_BUNDLE_DIR}/${SUMS_FILE}.bundle"
     make_fixture "$NO_ARCHIVE_BUNDLE_DIR" yes
     rm -f "${NO_ARCHIVE_BUNDLE_DIR}/${ARCHIVE}.bundle"
+    make_fixture "$NO_SBOM_BUNDLE_DIR" yes
+    rm -f "${NO_SBOM_BUNDLE_DIR}/${SBOM}.bundle"
+    make_fixture "$INVALID_SBOM_BUNDLE_DIR" yes
+    printf 'invalid offline sigstore bundle\n' > "${INVALID_SBOM_BUNDLE_DIR}/${SBOM}.bundle"
     make_fixture "$TAMPER_DIR" no
     printf 'tampered' >> "${TAMPER_DIR}/${ARCHIVE}"
 
@@ -268,6 +278,27 @@ if TARGET="$(detect_target)"; then
         tool_path="$(command -v "$tool" 2>/dev/null || true)"
         [ -n "$tool_path" ] && ln -s "$tool_path" "${STUB_BIN}/${tool}"
     done
+
+    COSIGN_STUB_BIN="${WORK}/cosign-stubbin"
+    mkdir -p "$COSIGN_STUB_BIN"
+    cat > "${COSIGN_STUB_BIN}/cosign" <<'STUB'
+#!/bin/sh
+bundle=''
+blob=''
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        verify-blob) shift ;;
+        --bundle) bundle="$2"; shift 2 ;;
+        --certificate-oidc-issuer|--certificate-identity-regexp) shift 2 ;;
+        *) blob="$1"; shift ;;
+    esac
+done
+[ -n "$bundle" ] && [ -n "$blob" ] && [ -f "$bundle" ] && [ -f "$blob" ] || exit 1
+IFS= read -r marker < "$bundle" || exit 1
+[ "$marker" = 'valid offline sigstore bundle' ]
+STUB
+    chmod 0755 "${COSIGN_STUB_BIN}/cosign"
+
     make_stub_curl() {
         # make_stub_curl <bin-dir> <fixture-dir>: write a curl stub that
         # serves the GitHub API documents and the release files of one
@@ -325,6 +356,25 @@ STUB
     rm -f "${FAIL_DEST}/hermes"
     run_install --version "$FIXTURE_VERSION" --offline-dir "$NO_ARCHIVE_BUNDLE_DIR" --dest "$FAIL_DEST"
     expect_fail "missing ${ARCHIVE}.bundle fails closed" 'bundle'
+    nothing_installed
+    rm -f "${FAIL_DEST}/hermes"
+    run_install --version "$FIXTURE_VERSION" --offline-dir "$NO_SBOM_BUNDLE_DIR" --dest "$FAIL_DEST"
+    expect_fail "missing ${SBOM}.bundle fails closed" "missing '${SBOM}.bundle'"
+    nothing_installed
+
+    log "== direct SBOM signature verification (default mode) =="
+    SIGNATURE_OK_DEST="${WORK}/dest-signature-ok"
+    run_install --path "${COSIGN_STUB_BIN}:${PATH}" --version "$FIXTURE_VERSION" --offline-dir "$FULL_DIR" --dest "$SIGNATURE_OK_DEST"
+    expect_ok 'valid checksum, archive, and SBOM bundles allow installation'
+    if [ -x "${SIGNATURE_OK_DEST}/hermes" ] && [ "$("${SIGNATURE_OK_DEST}/hermes")" = "$FIXTURE_MARKER" ]; then
+        ok '  signature-verified install installed the fixture binary'
+    else
+        bad '  signature-verified install did not install the fixture binary'
+    fi
+
+    rm -f "${FAIL_DEST}/hermes"
+    run_install --path "${COSIGN_STUB_BIN}:${PATH}" --version "$FIXTURE_VERSION" --offline-dir "$INVALID_SBOM_BUNDLE_DIR" --dest "$FAIL_DEST"
+    expect_fail 'invalid SBOM bundle fails after checksum and archive signatures succeed' "cosign signature verification failed for '${SBOM}'"
     nothing_installed
 
     log "== symlink destination refusal =="

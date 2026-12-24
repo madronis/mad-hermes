@@ -10,11 +10,9 @@
 #
 #   1. the SHA-256 checksums of BOTH the archive and the SBOM match
 #      their SHA256SUMS-<target> rows;
-#   2. keyless `cosign verify-blob` succeeds for BOTH SHA256SUMS-<target>
-#      and the archive, pinned to this repository's release.yml workflow
-#      identity and OIDC issuer. The signed SHA256SUMS-<target> covers
-#      the SBOM row as well, so the SBOM bytes are verified against a
-#      signed digest.
+#   2. keyless `cosign verify-blob` succeeds for SHA256SUMS-<target>, the
+#      archive, and the SBOM, pinned to this repository's release.yml
+#      workflow identity and OIDC issuer.
 #
 # The installer fails closed (non-zero exit) whenever cosign is missing
 # or either check fails. The only escape hatch is the explicit
@@ -99,9 +97,8 @@ checks pass:
 
   1. the SHA-256 checksums of the archive and the SBOM match their
      SHA256SUMS-<target> rows;
-  2. keyless cosign verify-blob succeeds for SHA256SUMS-<target> and the
-     archive, pinned to the release.yml workflow identity; the signed
-     checksum file also covers the SBOM row.
+  2. keyless cosign verify-blob succeeds for SHA256SUMS-<target>, the
+     archive, and the SBOM, pinned to the release.yml workflow identity.
 
 Options:
   --version <vX.Y.Z>     release tag (default: latest stable release,
@@ -671,6 +668,7 @@ stage_release_file "$SBOM_FILE"
 if [ "$SKIP_SIGNATURE_VERIFY" != 'true' ]; then
     stage_release_file "${SUMS_FILE}.bundle"
     stage_release_file "${ARCHIVE}.bundle"
+    stage_release_file "${SBOM_FILE}.bundle"
 fi
 
 # --- Check 1: SHA-256 checksums against the target's SHA256SUMS --------------
@@ -697,7 +695,7 @@ else
     die 'neither sha256sum nor shasum is available'
 fi
 
-# --- Check 2: Sigstore keyless signatures on checksums and the archive ------
+# --- Check 2: Sigstore keyless signatures on checksums, archive, and SBOM ---
 
 verify_blob() {
     # verify_blob <name>: keyless cosign verification of one release file.
@@ -718,6 +716,7 @@ else
         || die 'cosign not found; install it from https://github.com/sigstore/cosign/releases or pass --unsafe-skip-signature-verify (the SHA-256 checksum is still enforced)'
     verify_blob "$SUMS_FILE"
     verify_blob "$ARCHIVE"
+    verify_blob "$SBOM_FILE"
 fi
 
 # --- Extract and install ----------------------------------------------------
