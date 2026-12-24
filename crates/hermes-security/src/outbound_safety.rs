@@ -25,15 +25,43 @@ pub const DEFAULT_MAX_UPLOAD_SCAN_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_UPLOAD_SCAN_CAP_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum distance between a `BEGIN` prefix and its closing armor line.
-const PEM_PRIVATE_KEY_HEADER_WINDOW: usize = 96;
+const PEM_PRIVATE_KEY_HEADER_WINDOW: usize = 256;
 
 /// `/dev` child names that are blocked; entries ending in `*` are ASCII prefix
 /// matches (e.g. `tty*` covers `/dev/tty0` and `/dev/ttyUSB0`). The exact
 /// lowercase `/dev/null` spelling is exempted by the classifier before this
 /// list is consulted.
 const BLOCKED_DEV_CHILD_PREFIXES: &[&str] = &[
-    "pts", "tty*", "fd", "mem", "kmem", "port", "kmsg", "sd*", "nvme*", "vd*", "hd*", "loop*",
-    "mapper", "zero", "random", "urandom", "full", "null", "stdin", "stdout", "stderr", "console",
+    "pts",
+    "ptmx",
+    "tty*",
+    "fd",
+    "mem",
+    "kmem",
+    "port",
+    "kmsg",
+    "sd*",
+    "nvme*",
+    "vd*",
+    "hd*",
+    "loop*",
+    "dm-*",
+    "md*",
+    "nbd*",
+    "mapper",
+    "fuse",
+    "kvm",
+    "shm",
+    "watchdog*",
+    "zero",
+    "random",
+    "urandom",
+    "full",
+    "null",
+    "stdin",
+    "stdout",
+    "stderr",
+    "console",
 ];
 
 /// Case-insensitive project dotenv basenames whose contents may hold credentials.
@@ -174,6 +202,7 @@ impl OutboundSafetyPolicy {
     /// checked. When the leaf does not exist yet, the deepest existing ancestor
     /// is canonicalized and the missing components are appended. Dangling links
     /// and filesystem failures are refused rather than treated as new paths.
+    /// On Unix, existing special files are refused except for `/dev/null`.
     pub fn check_outbound_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         Self::check_candidate(raw_path, &self.homes, &self.hermes_roots)?;
@@ -183,6 +212,8 @@ impl OutboundSafetyPolicy {
 
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         Self::check_candidate(&resolved, &self.homes, &self.hermes_roots)?;
+        #[cfg(unix)]
+        check_special_file_target(&resolved)?;
         let canonical_homes = canonical_roots(&self.homes)?;
         let canonical_hermes_roots = canonical_roots(&self.hermes_roots)?;
         Self::check_candidate(&resolved, &canonical_homes, &canonical_hermes_roots)?;
@@ -234,7 +265,8 @@ impl OutboundSafetyPolicy {
     /// resolved path is checked against both the supplied and the
     /// canonicalized roots. On Unix an existing resolved char device, block
     /// device, FIFO, or socket is refused as well, closing symlink routes such
-    /// as `/dev/stdin` to `/dev/pts/N`.
+    /// as `/dev/stdin` to `/dev/pts/N`. The lowercase `/dev/null` target remains
+    /// explicitly exempt.
     pub fn check_read_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         if is_blocked_device_path(raw_path) {
@@ -248,9 +280,7 @@ impl OutboundSafetyPolicy {
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         check_read_candidate(&resolved, &self.homes, &self.hermes_roots)?;
         #[cfg(unix)]
-        if is_special_read_target(&resolved) {
-            return Err(OutboundPathDenial::BlockedDevicePath);
-        }
+        check_special_file_target(&resolved)?;
         let canonical_homes = canonical_roots(&self.homes)?;
         let canonical_hermes_roots = canonical_roots(&self.hermes_roots)?;
         check_read_candidate(&resolved, &canonical_homes, &canonical_hermes_roots)?;
@@ -264,7 +294,8 @@ impl OutboundSafetyPolicy {
     /// project dotenv basenames, credential-like filenames, and shell startup
     /// files. The three safe template basenames remain writable outside a
     /// credential directory or store. Both the supplied and the canonicalized
-    /// roots are checked after resolution.
+    /// roots are checked after resolution. On Unix, existing special files are
+    /// refused, while the lowercase `/dev/null` target remains explicitly exempt.
     pub fn check_write_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         if is_pseudo_filesystem_write_path(raw_path) {
@@ -277,6 +308,8 @@ impl OutboundSafetyPolicy {
 
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         check_write_candidate(&resolved, &self.homes, &self.hermes_roots)?;
+        #[cfg(unix)]
+        check_special_file_target(&resolved)?;
         let canonical_homes = canonical_roots(&self.homes)?;
         let canonical_hermes_roots = canonical_roots(&self.hermes_roots)?;
         check_write_candidate(&resolved, &canonical_homes, &canonical_hermes_roots)?;
@@ -749,23 +782,32 @@ fn upload_metadata_error(error: &std::io::Error) -> OutboundPathDenial {
     }
 }
 
-/// Whether an existing Unix read target is a special (non-regular) file.
+/// Refuse an existing Unix special file while allowing directories and new paths.
 ///
-/// Directories are intentionally allowed: callers use `check_read_path` while
-/// listing workspace entries. Char devices, block devices, FIFOs, and sockets
-/// are refused because reading them can block, drain a terminal, or expose
-/// kernel state.
+/// Char devices, block devices, FIFOs, and sockets can block, drain a terminal,
+/// or expose kernel state. The resolved lowercase `/dev/null` target retains its
+/// explicit exemption. Metadata failures other than a missing new path fail closed.
 #[cfg(unix)]
-fn is_special_read_target(path: &Path) -> bool {
+fn check_special_file_target(path: &Path) -> Result<(), OutboundPathDenial> {
     use std::os::unix::fs::FileTypeExt;
 
-    std::fs::metadata(path).is_ok_and(|metadata| {
-        let file_type = metadata.file_type();
-        file_type.is_char_device()
-            || file_type.is_block_device()
-            || file_type.is_fifo()
-            || file_type.is_socket()
-    })
+    if path == Path::new("/dev/null") {
+        return Ok(());
+    }
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(OutboundPathDenial::IoError),
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_char_device()
+        || file_type.is_block_device()
+        || file_type.is_fifo()
+        || file_type.is_socket()
+    {
+        return Err(OutboundPathDenial::BlockedDevicePath);
+    }
+    Ok(())
 }
 
 /// Whether `path` names a blocked device or process pseudo-file.
@@ -820,10 +862,10 @@ fn is_blocked_dev_child(child: &str) -> bool {
 
 /// Whether `path` is an absolute POSIX pseudo-filesystem write target.
 ///
-/// `/dev/shm` and paths strictly beneath it are exempt with exact,
-/// case-sensitive matching. `/dev`, `/proc`, and `/sys` are matched after
-/// Unicode case folding, so a differently-cased spelling cannot widen the
-/// exemption or bypass the block. A non-UTF-8 path is treated as blocked.
+/// Lowercase `/dev/null`, `/dev/shm`, and paths strictly beneath `/dev/shm` are
+/// exempt with exact, case-sensitive matching. `/dev`, `/proc`, and `/sys` are
+/// matched after Unicode case folding, so a differently-cased spelling cannot
+/// widen either exemption or bypass the block. A non-UTF-8 path is treated as blocked.
 #[must_use]
 pub fn is_pseudo_filesystem_write_path(path: &Path) -> bool {
     if path.as_os_str().to_str().is_none() {
@@ -832,7 +874,10 @@ pub fn is_pseudo_filesystem_write_path(path: &Path) -> bool {
     let Some(normalized) = normalize_posix_absolute(path) else {
         return false;
     };
-    if normalized == Path::new("/dev/shm") || normalized.starts_with(Path::new("/dev/shm")) {
+    if normalized == Path::new("/dev/null")
+        || normalized == Path::new("/dev/shm")
+        || normalized.starts_with(Path::new("/dev/shm"))
+    {
         return false;
     }
     ["/dev", "/proc", "/sys"]
@@ -1590,8 +1635,8 @@ impl<'a> OutboundUploadScanner<'a> {
 
     /// Open and identity-pin a validated Unix path for an outbound scan.
     ///
-    /// `O_NOFOLLOW` prevents a final-component symlink from being traversed, and
-    /// device/inode equality binds the descriptor to the validated path before
+    /// Every component is opened with `O_NOFOLLOW` relative to its pinned parent,
+    /// and device/inode equality binds the descriptor to the validated path before
     /// the bounded read and again afterward. Callers that already hold a confined
     /// descriptor should prefer [`Self::scan_and_read_pinned_file`] so no second
     /// path lookup is needed after validation.
@@ -1602,13 +1647,8 @@ impl<'a> OutboundUploadScanner<'a> {
     ) -> Result<VerifiedUploadPayload, UploadScanOutcome> {
         use std::os::unix::fs::MetadataExt;
 
-        use rustix::fs::{CWD, Mode, OFlags, openat};
-
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let Ok(descriptor) = openat(CWD, canonical_path, flags, Mode::empty()) else {
-            return Err(UploadScanOutcome::BlockedPath(OutboundPathDenial::IoError));
-        };
-        let file = std::fs::File::from(descriptor);
+        let file =
+            open_canonical_file_unix(canonical_path).map_err(UploadScanOutcome::BlockedPath)?;
 
         if let Err(denial) = self.policy.check_read_path(canonical_path) {
             return Err(UploadScanOutcome::BlockedPath(denial));
@@ -1772,6 +1812,54 @@ impl<'a> OutboundUploadScanner<'a> {
     }
 }
 
+/// Open a canonical absolute file without following any symbolic link component.
+#[cfg(unix)]
+fn open_canonical_file_unix(canonical_path: &Path) -> Result<std::fs::File, OutboundPathDenial> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+
+    if !canonical_path.is_absolute() {
+        return Err(OutboundPathDenial::InvalidPath);
+    }
+    let mut segments = Vec::new();
+    for component in canonical_path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(segment) => segments.push(segment),
+            Component::Prefix(_) | Component::ParentDir | Component::CurDir => {
+                return Err(OutboundPathDenial::InvalidPath);
+            }
+        }
+    }
+    let Some((leaf, directories)) = segments.split_last() else {
+        return Err(OutboundPathDenial::InvalidPath);
+    };
+
+    let mut directory = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| OutboundPathDenial::IoError)?;
+    for segment in directories {
+        directory = openat(
+            &directory,
+            *segment,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| OutboundPathDenial::IoError)?;
+    }
+    let descriptor = openat(
+        &directory,
+        *leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| OutboundPathDenial::IoError)?;
+    Ok(std::fs::File::from(descriptor))
+}
+
 #[cfg(unix)]
 fn scanned_file_identity(metadata: &std::fs::Metadata) -> ScannedFileIdentity {
     use std::os::unix::fs::MetadataExt;
@@ -1795,8 +1883,6 @@ fn windows_file_identity(
     file: &std::fs::File,
     metadata: &std::fs::Metadata,
 ) -> Result<ScannedFileIdentity, OutboundPathDenial> {
-    use std::time::UNIX_EPOCH;
-
     let file_type = winapi_util::file::typ(file).map_err(|_| OutboundPathDenial::NotRegularFile)?;
     if !file_type.is_disk() {
         return Err(OutboundPathDenial::NotRegularFile);
@@ -1816,18 +1902,12 @@ fn windows_file_identity(
 
     let dev = information.volume_serial_number();
     let ino = information.file_index();
-    if dev == 0 && ino == 0 {
+    if dev == 0 || ino == 0 {
         return Err(OutboundPathDenial::IoError);
     }
 
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    let created = metadata
-        .created()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let modified = metadata.modified().ok();
+    let created = metadata.created().ok();
     let (mtime_secs, mtime_nanos) = duration_parts(modified);
     let (ctime_secs, ctime_nanos) = duration_parts(created);
 
@@ -1842,14 +1922,22 @@ fn windows_file_identity(
     })
 }
 
-#[cfg(windows)]
-fn duration_parts(duration: Option<std::time::Duration>) -> (i64, i64) {
-    duration.map_or((0, 0), |duration| {
-        (
+#[cfg(any(windows, test))]
+fn duration_parts(time: Option<std::time::SystemTime>) -> (i64, i64) {
+    let Some(time) = time else {
+        return (0, 0);
+    };
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => (
             i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
             i64::from(duration.subsec_nanos()),
-        )
-    })
+        ),
+        Err(error) => {
+            let duration = error.duration();
+            let seconds = i64::try_from(duration.as_secs()).map_or(i64::MIN, i64::saturating_neg);
+            (seconds, -i64::from(duration.subsec_nanos()))
+        }
+    }
 }
 
 /// Whether metadata describes a symlink or another Windows reparse point.
@@ -1914,18 +2002,22 @@ fn contains_private_key_header(bytes: &[u8]) -> bool {
         let Some(window) = bytes.get(header_start..header_end) else {
             continue;
         };
-        let Some(close_offset) = window
+        let line_end = window
+            .iter()
+            .position(|byte| matches!(*byte, b'\r' | b'\n'))
+            .unwrap_or(window.len());
+        let Some(header_line) = window.get(..line_end) else {
+            continue;
+        };
+        let Some(close_offset) = header_line
             .windows(CLOSE.len())
-            .position(|candidate| candidate == CLOSE)
+            .rposition(|candidate| candidate == CLOSE)
         else {
             continue;
         };
-        let Some(header) = window.get(..close_offset) else {
+        let Some(header) = header_line.get(..close_offset) else {
             continue;
         };
-        if header.iter().any(|byte| matches!(*byte, b'\r' | b'\n')) {
-            continue;
-        }
         if header_has_private_key_tokens(header) {
             return true;
         }
@@ -1934,25 +2026,20 @@ fn contains_private_key_header(bytes: &[u8]) -> bool {
 }
 
 fn header_has_private_key_tokens(header: &[u8]) -> bool {
-    let mut saw_private = false;
-    for token in header
-        .split(u8::is_ascii_whitespace)
-        .filter(|token| !token.is_empty())
+    let mut saw_private_or_secret = false;
+    let mut saw_key = false;
+    for part in header
+        .split(|byte| byte.is_ascii_whitespace() || matches!(*byte, b'-' | b'_'))
+        .filter(|part| !part.is_empty())
     {
-        for part in token
-            .split(|byte| matches!(*byte, b'-' | b'_'))
-            .filter(|part| !part.is_empty())
-        {
-            if part.eq_ignore_ascii_case(b"PRIVATE") {
-                saw_private = true;
-            } else if saw_private && part.eq_ignore_ascii_case(b"KEY") {
-                return true;
-            } else {
-                saw_private = false;
-            }
+        if part.eq_ignore_ascii_case(b"PRIVATEKEY") || part.eq_ignore_ascii_case(b"SECRETKEY") {
+            return true;
         }
+        saw_private_or_secret |=
+            part.eq_ignore_ascii_case(b"PRIVATE") || part.eq_ignore_ascii_case(b"SECRET");
+        saw_key |= part.eq_ignore_ascii_case(b"KEY");
     }
-    false
+    saw_private_or_secret && saw_key
 }
 
 #[cfg(test)]
@@ -2728,9 +2815,8 @@ mod tests {
         ] {
             assert!(is_blocked_device_path(Path::new(path)), "{path}");
         }
-        for path in ["/dev/null", "/dev/shm/note"] {
-            assert!(!is_blocked_device_path(Path::new(path)), "{path}");
-        }
+        assert!(!is_blocked_device_path(Path::new("/dev/null")));
+        assert!(is_blocked_device_path(Path::new("/dev/shm/note")));
 
         for path in [
             "/dev/sda",
@@ -3327,9 +3413,8 @@ mod tests {
         ] {
             assert!(is_blocked_device_path(Path::new(path)), "{path}");
         }
-        for path in ["/dev/null", "/dev/shm/note"] {
-            assert!(!is_blocked_device_path(Path::new(path)), "{path}");
-        }
+        assert!(!is_blocked_device_path(Path::new("/dev/null")));
+        assert!(is_blocked_device_path(Path::new("/dev/shm/note")));
     }
 
     #[cfg(unix)]
@@ -3398,5 +3483,152 @@ mod tests {
                 "expected {path} to be blocked"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_file_open_refuses_symlinked_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let real_directory = fixture.workspace.join("real-directory");
+        std::fs::create_dir(&real_directory).unwrap();
+        let target = real_directory.join("artifact.txt");
+        write_file(&target);
+        let linked_directory = fixture.workspace.join("linked-directory");
+        symlink(&real_directory, &linked_directory).unwrap();
+
+        assert_eq!(
+            open_canonical_file_unix(&linked_directory.join("artifact.txt")).err(),
+            Some(OutboundPathDenial::IoError)
+        );
+        assert!(open_canonical_file_unix(&canonical(&target)).is_ok());
+        assert_eq!(
+            open_canonical_file_unix(Path::new("relative/artifact.txt")).err(),
+            Some(OutboundPathDenial::InvalidPath)
+        );
+        assert_eq!(
+            open_canonical_file_unix(&fixture.workspace.join("../workspace/artifact.txt")).err(),
+            Some(OutboundPathDenial::InvalidPath)
+        );
+    }
+
+    #[test]
+    fn sensitive_device_families_are_blocked_and_null_remains_exempt() {
+        for path in [
+            "/dev/ptmx",
+            "/dev/kvm",
+            "/dev/fuse",
+            "/dev/shm/foo",
+            "/dev/watchdog0",
+            "/dev/dm-0",
+            "/dev/md0",
+            "/dev/nbd0",
+        ] {
+            assert!(is_blocked_device_path(Path::new(path)), "{path}");
+        }
+        assert!(!is_blocked_device_path(Path::new("/dev/null")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guards_reject_fifos_but_keep_null_directories_and_new_files() {
+        use std::process::Command;
+
+        let fixture = Fixture::new();
+        let fifo = fixture.workspace.join("outbound-stream.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&fifo),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(&fifo),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+
+        let directory = fixture.workspace.join("writable-directory");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(fixture.policy.check_write_path(&directory).is_ok());
+        assert!(
+            fixture
+                .policy
+                .check_write_path(&fixture.workspace.join("new-file.txt"))
+                .is_ok()
+        );
+
+        let null = Path::new("/dev/null");
+        assert_eq!(
+            fixture.policy.check_outbound_path(null),
+            Ok(null.to_path_buf())
+        );
+        assert_eq!(fixture.policy.check_read_path(null), Ok(null.to_path_buf()));
+        assert_eq!(
+            fixture.policy.check_write_path(null),
+            Ok(null.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn private_key_headers_use_the_last_delimiter_and_all_sensitive_tokens() {
+        for header in [
+            concat!("-----BEGIN ", "----- RSA ", "PRIVATE", " KEY-----"),
+            concat!("-----BEGIN ", "PRIVATE", " RSA KEY-----"),
+            concat!("-----BEGIN ", "PRIVATEKEY-----"),
+            concat!("-----BEGIN ", "RSA SECRET KEY-----"),
+            concat!("-----BEGIN ", "SECRETKEY-----"),
+            concat!("-----BEGIN ", "FOO-----", "PRIVATE", " KEY-----"),
+        ] {
+            assert!(
+                contains_private_key_header(header.as_bytes()),
+                "header was not detected: {header}"
+            );
+        }
+
+        let long_header = format!(
+            "{}{}{}",
+            "-----BEGIN ",
+            "A".repeat(128),
+            concat!(" PRIVATE", " KEY-----")
+        );
+        assert!(contains_private_key_header(long_header.as_bytes()));
+
+        for header in [
+            concat!("-----BEGIN ", "CERTIFICATE-----"),
+            concat!("-----BEGIN ", "PUBLIC KEY-----"),
+            concat!("-----BEGIN ", "PGP PUBLIC KEY BLOCK-----"),
+            concat!("-----BEGIN ", "PGP SIGNED MESSAGE-----"),
+            concat!("-----BEGIN ", "X509 CRL-----"),
+        ] {
+            assert!(
+                !contains_private_key_header(header.as_bytes()),
+                "non-private header was detected: {header}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_epoch_timestamps_have_distinct_negative_parts() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let pre_epoch = UNIX_EPOCH - Duration::from_secs(123);
+        assert_eq!(duration_parts(Some(pre_epoch)), (-123, 0));
+        assert_ne!(duration_parts(Some(pre_epoch)), (0, 0));
+        assert_ne!(
+            duration_parts(Some(pre_epoch)),
+            duration_parts(Some(UNIX_EPOCH - Duration::from_secs(124)))
+        );
+        assert_eq!(
+            duration_parts(Some(UNIX_EPOCH - Duration::new(123, 500))),
+            (-123, -500)
+        );
+        assert_eq!(duration_parts(Some(UNIX_EPOCH)), (0, 0));
+        assert_eq!(duration_parts(None), (0, 0));
     }
 }
