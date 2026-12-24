@@ -630,8 +630,12 @@ struct CdpShared {
     default_session_id: StdMutex<Option<String>>,
     url_policy: StdMutex<Option<BrowserUrlPolicy>>,
     /// Monotonic policy generation. Bumped whenever the URL policy is replaced
-    /// while `dns_pins` is held, so an in-flight `Fetch` task that started DNS
-    /// resolution under an older policy cannot commit stale pins afterwards.
+    /// while `dns_pins` is held, so an in-flight navigation or `Fetch` task that
+    /// started DNS resolution under an older policy cannot commit stale pins
+    /// afterwards. Read it through [`CdpShared::snapshot_url_policy`] while
+    /// holding `url_policy`, or under `dns_pins` while committing a pin, but
+    /// never after an await: a late read describes a policy that did not
+    /// adjudicate the resolution being committed.
     policy_epoch: AtomicU64,
     dialog_queue: StdMutex<DialogQueue>,
     auto_dismissed_dialogs: StdMutex<HashMap<String, u64>>,
@@ -1259,11 +1263,32 @@ impl CdpShared {
             .map_err(CdpCommandError::into_error)
     }
 
+    /// Snapshot the attached URL policy together with its generation while
+    /// holding the policy lock.
+    ///
+    /// `with_url_policy` replaces the policy and bumps the generation under
+    /// that same lock, so the epoch returned here always matches the policy
+    /// cloned here. Callers must carry the epoch through their asynchronous
+    /// work and hand it back to [`Self::enforce_dns_pin`] or
+    /// [`Self::enforce_dns_pins`]; the epoch must never be re-read after a
+    /// resolution completes, because it would then describe a policy that did
+    /// not adjudicate that resolution.
+    fn snapshot_url_policy(&self) -> (u64, Option<BrowserUrlPolicy>) {
+        match self.url_policy.lock() {
+            Ok(policy) => (self.policy_epoch.load(Ordering::SeqCst), policy.clone()),
+            Err(poisoned) => (
+                self.policy_epoch.load(Ordering::SeqCst),
+                poisoned.into_inner().clone(),
+            ),
+        }
+    }
+
     async fn validate_navigation_url(&self, url: &str) -> HermesResult<ValidatedBrowserUrl> {
-        let policy = match self.url_policy.lock() {
-            Ok(policy) => policy.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
+        // Capture the generation together with the policy before the first
+        // await. A `with_url_policy` swap that lands while DNS resolution is
+        // in flight therefore fails the commit below instead of letting the
+        // stale resolution be pinned under the replacement policy.
+        let (epoch, policy) = self.snapshot_url_policy();
         let Some(policy) = policy else {
             return Err(HermesError::Security(
                 "CDP navigation refused: no browser URL policy is attached".to_owned(),
@@ -1274,13 +1299,35 @@ impl CdpShared {
         let validated = timeout(budget, policy.resolve_and_validate_url(url))
             .await
             .map_err(|_| HermesError::Timeout("CDP navigation URL validation".to_owned()))??;
-        if !self.enforce_dns_pin(validated.url(), validated.addresses()) {
-            return Err(HermesError::Security(format!(
-                "CDP destination host '{}' resolved differently from its pinned resolution",
-                sanitize_cdp_error_text(validated.url().host_str().unwrap_or_default())
-            )));
-        }
+        self.commit_navigation_pin(epoch, &validated)?;
         Ok(validated)
+    }
+
+    /// Commit the DNS pin for one validated navigation under `expected_epoch`.
+    ///
+    /// Every refusal is a fail-closed [`HermesError::Security`] and no pin is
+    /// inserted. A generation mismatch (the policy was replaced after the
+    /// snapshot) is reported separately from a diverted resolution (the host
+    /// rebound, or the pin table is saturated), and the generation is only
+    /// re-read to label an already-refused commit.
+    fn commit_navigation_pin(
+        &self,
+        expected_epoch: u64,
+        validated: &ValidatedBrowserUrl,
+    ) -> HermesResult<()> {
+        if self.enforce_dns_pin(expected_epoch, validated.url(), validated.addresses()) {
+            return Ok(());
+        }
+        if self.policy_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Err(HermesError::Security(
+                "CDP navigation refused: the browser URL policy changed while the destination was being resolved"
+                    .to_owned(),
+            ));
+        }
+        Err(HermesError::Security(format!(
+            "CDP destination host '{}' resolved differently from its pinned resolution",
+            sanitize_cdp_error_text(validated.url().host_str().unwrap_or_default())
+        )))
     }
 
     /// Re-validate a freshly resolved URL against this connection's pinned
@@ -1310,9 +1357,14 @@ impl CdpShared {
     /// indistinguishable at the protocol level; defense against first-use
     /// resolution relies on Chromium, proxy, or network-layer DNS pinning (for
     /// example `--host-resolver-rules` or a DNS-pinning egress proxy).
-    fn enforce_dns_pin(&self, url: &Url, addresses: &[SocketAddr]) -> bool {
-        let epoch = self.policy_epoch.load(Ordering::SeqCst);
-        self.enforce_dns_pins(epoch, std::iter::once((url, addresses)))
+    ///
+    /// `expected_epoch` is the policy generation captured together with the
+    /// policy that produced `addresses` (see [`Self::snapshot_url_policy`]),
+    /// never the generation read at commit time. A resolution from an older
+    /// generation is refused fail-closed instead of being pinned under the
+    /// replacement policy.
+    fn enforce_dns_pin(&self, expected_epoch: u64, url: &Url, addresses: &[SocketAddr]) -> bool {
+        self.enforce_dns_pins(expected_epoch, std::iter::once((url, addresses)))
     }
 
     /// Validate and commit a group of related URL resolutions atomically.
@@ -2281,14 +2333,9 @@ async fn handle_fetch_event(shared: Arc<CdpShared>, paused: FetchPausedEvent) {
     let validation = async {
         // Capture the generation together with the policy while holding the
         // policy lock. `with_url_policy` replaces both under that lock, so the
-        // epoch read here always matches the policy cloned here.
-        let (epoch, policy) = match shared.url_policy.lock() {
-            Ok(policy) => (shared.policy_epoch.load(Ordering::SeqCst), policy.clone()),
-            Err(poisoned) => (
-                shared.policy_epoch.load(Ordering::SeqCst),
-                poisoned.into_inner().clone(),
-            ),
-        };
+        // epoch captured here always matches the policy cloned here, and the
+        // commit below can never bind this resolution to a later generation.
+        let (epoch, policy) = shared.snapshot_url_policy();
         let (Some(policy), Some(url)) = (policy.as_ref(), paused.url.as_deref()) else {
             return false;
         };
@@ -4808,6 +4855,7 @@ mod tests {
     #[test]
     fn dns_pins_refuse_rebinding_and_enforce_a_bounded_table() {
         let shared = shared_for_dialog_routing();
+        let epoch = shared.policy_epoch.load(Ordering::SeqCst);
         let url = Url::parse("https://example.test/path").unwrap();
         let first: [SocketAddr; 1] = ["93.184.216.34:443".parse().unwrap()];
         let rebound: [SocketAddr; 1] = ["127.0.0.1:443".parse().unwrap()];
@@ -4815,30 +4863,31 @@ mod tests {
             "93.184.216.34:443".parse().unwrap(),
             "8.8.8.8:443".parse().unwrap(),
         ];
-        assert!(shared.enforce_dns_pin(&url, &first));
+        assert!(shared.enforce_dns_pin(epoch, &url, &first));
         assert!(
-            !shared.enforce_dns_pin(&url, &rebound),
+            !shared.enforce_dns_pin(epoch, &url, &rebound),
             "a rebound resolution must be refused"
         );
         assert!(
-            shared.enforce_dns_pin(&url, &first),
+            shared.enforce_dns_pin(epoch, &url, &first),
             "the pinned resolution stays allowed"
         );
         assert!(
-            !shared.enforce_dns_pin(&url, &rotated),
+            !shared.enforce_dns_pin(epoch, &url, &rotated),
             "any changed resolution is refused, including supersets"
         );
         let other = Url::parse("https://other.example.test/").unwrap();
-        assert!(shared.enforce_dns_pin(&other, &rebound));
+        assert!(shared.enforce_dns_pin(epoch, &other, &rebound));
 
         let saturated = shared_for_dialog_routing();
+        let saturated_epoch = saturated.policy_epoch.load(Ordering::SeqCst);
         for index in 0..MAX_DNS_PINS {
             let url = Url::parse(&format!("https://host{index}.test/")).unwrap();
-            assert!(saturated.enforce_dns_pin(&url, &first));
+            assert!(saturated.enforce_dns_pin(saturated_epoch, &url, &first));
         }
         let overflow = Url::parse("https://overflow.test/").unwrap();
         assert!(
-            !saturated.enforce_dns_pin(&overflow, &first),
+            !saturated.enforce_dns_pin(saturated_epoch, &overflow, &first),
             "hosts beyond the global pin cap must be refused, not resolved unpinned"
         );
         {
@@ -4855,7 +4904,7 @@ mod tests {
         }
 
         let blank = Url::parse("about:blank").unwrap();
-        assert!(shared.enforce_dns_pin(&blank, &[]));
+        assert!(shared.enforce_dns_pin(epoch, &blank, &[]));
     }
 
     #[test]
@@ -7667,6 +7716,7 @@ mod tests {
     #[test]
     fn dns_pins_fail_closed_on_empty_network_resolutions() {
         let shared = shared_for_dialog_routing();
+        let epoch = shared.policy_epoch.load(Ordering::SeqCst);
         for raw in [
             "http://example.test/",
             "https://example.test/",
@@ -7675,7 +7725,7 @@ mod tests {
         ] {
             let url = Url::parse(raw).unwrap();
             assert!(
-                !shared.enforce_dns_pin(&url, &[]),
+                !shared.enforce_dns_pin(epoch, &url, &[]),
                 "empty resolution for {raw} must fail closed"
             );
         }
@@ -7686,7 +7736,7 @@ mod tests {
         ] {
             let url = Url::parse(raw).unwrap();
             assert!(
-                shared.enforce_dns_pin(&url, &[]),
+                shared.enforce_dns_pin(epoch, &url, &[]),
                 "inline non-network URL {raw} must be admitted"
             );
         }
@@ -7771,36 +7821,37 @@ mod tests {
     #[test]
     fn dns_pin_flood_is_capped_per_group_without_evicting_or_wedging_other_groups() {
         let shared = shared_for_dialog_routing();
+        let epoch = shared.policy_epoch.load(Ordering::SeqCst);
         let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
         let first = Url::parse("https://first.example.test/").unwrap();
-        assert!(shared.enforce_dns_pin(&first, &[address]));
+        assert!(shared.enforce_dns_pin(epoch, &first, &[address]));
         // `first.example.test` already occupies one slot in the
         // `example.test` group, so the loop fills the remaining per-group
         // capacity with sibling subdomains.
         for index in 0..(MAX_DNS_PINS_PER_GROUP - 1) {
             let url = Url::parse(&format!("https://host{index}.example.test/")).unwrap();
             assert!(
-                shared.enforce_dns_pin(&url, &[address]),
+                shared.enforce_dns_pin(epoch, &url, &[address]),
                 "group A host {index} must fit within the per-group cap"
             );
         }
         let flooded = Url::parse("https://overflow.example.test/").unwrap();
         assert!(
-            !shared.enforce_dns_pin(&flooded, &[address]),
+            !shared.enforce_dns_pin(epoch, &flooded, &[address]),
             "group A must fail closed at its per-group cap"
         );
         let unrelated = Url::parse("https://unrelated.test/").unwrap();
         assert!(
-            shared.enforce_dns_pin(&unrelated, &[address]),
+            shared.enforce_dns_pin(epoch, &unrelated, &[address]),
             "a capped group must not wedge unrelated origins"
         );
         assert!(
-            shared.enforce_dns_pin(&first, &[address]),
+            shared.enforce_dns_pin(epoch, &first, &[address]),
             "an existing pin stays valid after unrelated insertions"
         );
         let rebound: SocketAddr = "127.0.0.1:443".parse().unwrap();
         assert!(
-            !shared.enforce_dns_pin(&first, &[rebound]),
+            !shared.enforce_dns_pin(epoch, &first, &[rebound]),
             "an existing pin is never evicted or allowed to rebind"
         );
         let pins = shared.dns_pins.lock().unwrap();
@@ -7813,27 +7864,28 @@ mod tests {
     #[test]
     fn dns_pin_multi_label_public_suffix_groups_distinct_registrable_domains() {
         let shared = shared_for_dialog_routing();
+        let epoch = shared.policy_epoch.load(Ordering::SeqCst);
         let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
         for index in 0..MAX_DNS_PINS_PER_GROUP {
             let url = Url::parse(&format!("https://host{index}.attacker.co.uk/")).unwrap();
             assert!(
-                shared.enforce_dns_pin(&url, &[address]),
+                shared.enforce_dns_pin(epoch, &url, &[address]),
                 "attacker host {index} must fit within its per-group cap"
             );
         }
         let overflow = Url::parse("https://overflow.attacker.co.uk/").unwrap();
         assert!(
-            !shared.enforce_dns_pin(&overflow, &[address]),
+            !shared.enforce_dns_pin(epoch, &overflow, &[address]),
             "the attacker.co.uk group must fail closed at its per-group cap"
         );
         let victim = Url::parse("https://victim.co.uk/").unwrap();
         assert!(
-            shared.enforce_dns_pin(&victim, &[address]),
+            shared.enforce_dns_pin(epoch, &victim, &[address]),
             "a capped attacker.co.uk group must not wedge victim.co.uk"
         );
         let victim_subdomain = Url::parse("https://app.victim.co.uk/").unwrap();
         assert!(
-            shared.enforce_dns_pin(&victim_subdomain, &[address]),
+            shared.enforce_dns_pin(epoch, &victim_subdomain, &[address]),
             "a capped attacker.co.uk group must not wedge app.victim.co.uk"
         );
         let pins = shared.dns_pins.lock().unwrap();
@@ -7868,7 +7920,8 @@ mod tests {
         };
         let url = Url::parse("https://example.test/").unwrap();
         let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
-        assert!(client.shared.enforce_dns_pin(&url, &[address]));
+        let epoch = client.shared.policy_epoch.load(Ordering::SeqCst);
+        assert!(client.shared.enforce_dns_pin(epoch, &url, &[address]));
         assert!(!client.shared.dns_pins.lock().unwrap().is_empty());
         let client = client.with_url_policy(BrowserUrlPolicy::new());
         assert!(
@@ -7915,6 +7968,85 @@ mod tests {
                 .enforce_dns_pins(current_epoch, [(&url, addresses.as_slice())]),
             "the current epoch may still pin the host"
         );
+    }
+
+    /// A navigation that snapshotted the policy before its DNS resolution must
+    /// never commit pins once another task replaces the policy. The snapshotted
+    /// generation is the only one that may authorize the commit, and the
+    /// refusal is a fail-closed `Security` error that inserts nothing.
+    #[tokio::test]
+    async fn navigation_commit_rejects_resolution_from_a_superseded_policy_generation() {
+        let client = CdpClient {
+            shared: Arc::new(shared_for_dialog_routing()),
+            default_session_id: None,
+            owned_target: Mutex::new(None),
+        };
+        let client = client.with_url_policy(BrowserUrlPolicy::new());
+        let (stale_epoch, policy) = client.shared.snapshot_url_policy();
+        let policy = policy.unwrap();
+        assert_eq!(
+            stale_epoch,
+            client.shared.policy_epoch.load(Ordering::SeqCst),
+            "the snapshot must pair the policy with its own generation"
+        );
+        let destination = policy.validate_url("https://stale.example.test/").unwrap();
+        let validated = ValidatedBrowserUrl::from_parts(
+            destination,
+            vec!["93.184.216.34:443".parse().unwrap()],
+        )
+        .unwrap();
+
+        // Another task replaces the policy while the resolution above is in
+        // flight, which bumps the generation and clears the pin table.
+        let client = client.with_url_policy(BrowserUrlPolicy::new());
+        assert_ne!(
+            stale_epoch,
+            client.shared.policy_epoch.load(Ordering::SeqCst),
+            "replacing the policy must advance the generation"
+        );
+
+        let error = client
+            .shared
+            .commit_navigation_pin(stale_epoch, &validated)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(
+            error.to_string().contains("policy changed"),
+            "a superseded generation must be named as such: {error}"
+        );
+        {
+            let pins = client.shared.dns_pins.lock().unwrap();
+            assert!(
+                !pins.contains_key("stale.example.test"),
+                "a superseded resolution must not pin its host: {pins:?}"
+            );
+            assert_eq!(pins.len(), 0);
+        }
+
+        // Control: the identical resolution commits under the generation that
+        // now owns the policy, so the refusal above was the stale generation
+        // and not an inadmissible destination.
+        let current_epoch = client.shared.policy_epoch.load(Ordering::SeqCst);
+        client
+            .shared
+            .commit_navigation_pin(current_epoch, &validated)
+            .unwrap();
+        assert!(
+            client
+                .shared
+                .dns_pins
+                .lock()
+                .unwrap()
+                .contains_key("stale.example.test"),
+            "the owning generation may pin the same resolution"
+        );
+
+        // The replacement generation still admits fresh navigations.
+        client
+            .shared
+            .validate_navigation_url("about:blank")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -7965,8 +8097,8 @@ mod tests {
         let rebound: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let first_addresses = [first];
         let rebound_addresses = [rebound];
-        assert!(shared.enforce_dns_pin(&redirect_url, &first_addresses));
         let epoch = shared.policy_epoch.load(Ordering::SeqCst);
+        assert!(shared.enforce_dns_pin(epoch, &redirect_url, &first_addresses));
         assert!(!shared.enforce_dns_pins(
             epoch,
             [
