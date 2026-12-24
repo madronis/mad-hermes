@@ -35,6 +35,153 @@ pub(crate) const MAX_PREPARED_COMPACTION_SESSIONS: usize = 64;
 /// Idle lifetime of per-session prepared-compaction state.
 pub(crate) const PREPARED_SESSION_TTL: Duration = Duration::from_mins(30);
 
+/// One configured fallback route whose output cap can apply after failover.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OutputCapFallbackRoute {
+    /// Canonical fallback provider identifier.
+    pub provider: String,
+    /// Optional fallback endpoint override.
+    pub base_url: Option<String>,
+    /// API wire dialect the fallback route uses.
+    pub api_mode: String,
+    /// Model the fallback sends: its override, or the request model when unset.
+    pub model: String,
+}
+
+impl OutputCapFallbackRoute {
+    /// Build one fallback route identity used by output-reserve planning.
+    #[must_use]
+    pub fn new(
+        provider: impl Into<String>,
+        base_url: Option<String>,
+        api_mode: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            base_url,
+            api_mode: api_mode.into(),
+            model: model.into(),
+        }
+    }
+}
+
+/// Route, model, and cap settings that decide one request's output reserve.
+///
+/// Any change to one of these settings invalidates a remembered reserve: the
+/// next request may carry a different cap even when the transcript is stable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OutputCapInputs {
+    /// Provider identifier.
+    pub provider: String,
+    /// Optional endpoint override.
+    pub base_url: Option<String>,
+    /// Provider-specific model identifier.
+    pub model: String,
+    /// Configured API wire dialect.
+    pub api_mode: Option<String>,
+    /// Provider context window examined when clamping output caps.
+    pub context_window: usize,
+    /// Configured completion-token ceiling before route defaults.
+    pub max_tokens: Option<u32>,
+    /// Configured reasoning effort.
+    pub reasoning_effort: Option<String>,
+    /// Configured extended-thinking budget.
+    pub thinking_budget: Option<u32>,
+    /// Configured service tier.
+    pub service_tier: Option<String>,
+    /// Ordered fallback routes that can serve this request after failover.
+    pub fallback_routes: Vec<OutputCapFallbackRoute>,
+}
+
+impl OutputCapInputs {
+    /// Build the identity for one request configuration.
+    ///
+    /// Route-aware fields default to an unknown API mode, a zero context
+    /// window, and no fallback routes. Callers that plan real requests populate
+    /// all three before noting or looking up a reserve.
+    #[must_use]
+    pub fn new(
+        provider: impl Into<String>,
+        base_url: Option<String>,
+        model: impl Into<String>,
+        max_tokens: Option<u32>,
+        reasoning_effort: Option<String>,
+        thinking_budget: Option<u32>,
+        service_tier: Option<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            base_url,
+            model: model.into(),
+            api_mode: None,
+            context_window: 0,
+            max_tokens,
+            reasoning_effort,
+            thinking_budget,
+            service_tier,
+            fallback_routes: Vec::new(),
+        }
+    }
+}
+
+/// Reserve remembered from a main-turn request built with exact settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotedOutputReserve {
+    inputs: OutputCapInputs,
+    reserve: usize,
+}
+
+/// Per-session output reserve and one-shot cap bookkeeping.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputCapState {
+    /// Cap the next request must use exactly once, when one is pending.
+    pub ephemeral_max_output_tokens: Option<u32>,
+    noted: Option<NotedOutputReserve>,
+}
+
+impl OutputCapState {
+    /// Create empty per-session output-cap bookkeeping.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remember the reserve carried by a main-turn request built with `inputs`.
+    ///
+    /// Callers pass the larger of the planned and sent caps, so middleware that
+    /// lowers one request never shrinks the reserve remembered for the next.
+    pub fn note_output_reserve(&mut self, inputs: OutputCapInputs, reserve: usize) {
+        self.noted = Some(NotedOutputReserve { inputs, reserve });
+    }
+
+    /// Return the remembered reserve for exactly `inputs`.
+    ///
+    /// `None` means the next request's output cap is unknown: no request has
+    /// been built with these settings, or a one-shot cap is waiting for it.
+    #[must_use]
+    pub fn next_output_reserve(&self, inputs: &OutputCapInputs) -> Option<usize> {
+        if self.ephemeral_max_output_tokens.is_some() {
+            return None;
+        }
+        self.noted
+            .as_ref()
+            .filter(|noted| noted.inputs == *inputs)
+            .map(|noted| noted.reserve)
+    }
+
+    /// Replace the pending one-shot output cap.
+    pub fn set_ephemeral_max_output_tokens(&mut self, cap: Option<u32>) {
+        self.ephemeral_max_output_tokens = cap;
+    }
+
+    /// Consume and return the pending one-shot output cap, if any.
+    #[must_use]
+    pub fn take_ephemeral_max_output_tokens(&mut self) -> Option<u32> {
+        self.ephemeral_max_output_tokens.take()
+    }
+}
+
 /// Stable identity of the transcript covered by one prepared pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedWindow {
@@ -610,13 +757,18 @@ impl fmt::Debug for PreparedDeferral {
 }
 
 /// Defer only for concrete prepared state, a matching live pass, and a fitting request.
+///
+/// `output_reserve` must be the cap the next request will really carry. An
+/// unknown reserve waits for the running pass instead of admitting a request
+/// whose send-time wire check may later refuse it, and a reserve that leaves no
+/// room is likewise not admitted.
 #[must_use]
 pub fn defer_for_running_prepared(
     prepared: Option<&PreparedCompaction>,
     messages: &[Message],
     session_id: &SessionId,
     request_tokens: Option<usize>,
-    output_reserve: usize,
+    output_reserve: Option<usize>,
     context_window: usize,
     provider_overflow: bool,
 ) -> Option<PreparedDeferral> {
@@ -629,6 +781,7 @@ pub fn defer_for_running_prepared(
     }
     let pending = prepared.matching_running_pass(messages, session_id)?;
     let request_tokens = request_tokens?;
+    let output_reserve = output_reserve?;
     if context_window == 0
         || request_tokens.saturating_add(output_reserve) >= context_window
         || !prepared.is_pass_running(&pending)
@@ -671,15 +824,19 @@ pub fn has_deferred_prepared_guard(session_id: &SessionId) -> bool {
 }
 
 /// Apply the retained prepared-deferral guard to the exact assembled request.
+///
+/// `output_reserve` is the effective cap of the final payload, including a
+/// provider or route default the request itself leaves implicit.
 #[must_use]
 pub fn deferred_prepared_send_decision(
     session_id: &SessionId,
     request: &ChatRequest,
     context_window: usize,
     pressure_tokens: usize,
+    output_reserve: Option<usize>,
 ) -> DeferredSendDecision {
     if current_guard(session_id).is_some()
-        && !deferred_request_fits(request, context_window, pressure_tokens)
+        && !deferred_request_fits(request, context_window, pressure_tokens, output_reserve)
     {
         return DeferredSendDecision::Defer;
     }
@@ -770,6 +927,101 @@ mod tests {
         }
     }
 
+    fn output_inputs() -> OutputCapInputs {
+        let mut inputs = OutputCapInputs::new(
+            "provider-a",
+            Some("https://route.invalid".to_owned()),
+            "test-model",
+            Some(1_024),
+            None,
+            None,
+            None,
+        );
+        inputs.api_mode = Some("chat_completions".to_owned());
+        inputs.context_window = 32_768;
+        inputs.fallback_routes = vec![OutputCapFallbackRoute::new(
+            "openai",
+            None,
+            "chat_completions",
+            "fallback-model",
+        )];
+        inputs
+    }
+
+    #[test]
+    fn output_reserve_is_unknown_before_a_request_changes_settings_or_waits_for_one_shot() {
+        let inputs = output_inputs();
+        let mut state = OutputCapState::default();
+        assert_eq!(state.next_output_reserve(&inputs), None);
+        state.note_output_reserve(inputs.clone(), 1_024);
+        assert_eq!(state.next_output_reserve(&inputs), Some(1_024));
+
+        let mut changed_model = inputs.clone();
+        changed_model.model = "another/model".to_owned();
+        assert_eq!(state.next_output_reserve(&changed_model), None);
+
+        let mut changed_provider = inputs.clone();
+        changed_provider.provider = "provider-b".to_owned();
+        assert_eq!(state.next_output_reserve(&changed_provider), None);
+
+        let mut changed_base_url = inputs.clone();
+        changed_base_url.base_url = None;
+        assert_eq!(state.next_output_reserve(&changed_base_url), None);
+
+        let mut changed_cap = inputs.clone();
+        changed_cap.max_tokens = None;
+        assert_eq!(state.next_output_reserve(&changed_cap), None);
+
+        let mut changed_effort = inputs.clone();
+        changed_effort.reasoning_effort = Some("high".to_owned());
+        assert_eq!(state.next_output_reserve(&changed_effort), None);
+
+        let mut changed_budget = inputs.clone();
+        changed_budget.thinking_budget = Some(2_048);
+        assert_eq!(state.next_output_reserve(&changed_budget), None);
+
+        let mut changed_tier = inputs.clone();
+        changed_tier.service_tier = Some("priority".to_owned());
+        assert_eq!(state.next_output_reserve(&changed_tier), None);
+
+        let mut changed_api_mode = inputs.clone();
+        changed_api_mode.api_mode = Some("anthropic_messages".to_owned());
+        assert_eq!(state.next_output_reserve(&changed_api_mode), None);
+
+        let mut changed_context = inputs.clone();
+        changed_context.context_window = changed_context.context_window.saturating_add(1);
+        assert_eq!(state.next_output_reserve(&changed_context), None);
+
+        let mut changed_fallbacks = inputs.clone();
+        changed_fallbacks.fallback_routes.clear();
+        assert_eq!(state.next_output_reserve(&changed_fallbacks), None);
+
+        let mut changed_fallback_model = inputs.clone();
+        changed_fallback_model.fallback_routes[0].model = "another/fallback".to_owned();
+        assert_eq!(state.next_output_reserve(&changed_fallback_model), None);
+
+        state.set_ephemeral_max_output_tokens(Some(16));
+        assert_eq!(state.next_output_reserve(&inputs), None);
+
+        assert_eq!(state.take_ephemeral_max_output_tokens(), Some(16));
+        assert_eq!(state.next_output_reserve(&inputs), Some(1_024));
+    }
+
+    #[test]
+    fn lowered_or_one_shot_request_caps_do_not_shrink_the_noted_reserve() {
+        let inputs = output_inputs();
+        let mut state = OutputCapState::default();
+        let planned_reserve = 8_192;
+        let sent_reserve = 16;
+        state.note_output_reserve(inputs.clone(), planned_reserve.max(sent_reserve));
+        assert_eq!(state.next_output_reserve(&inputs), Some(8_192));
+
+        state.set_ephemeral_max_output_tokens(Some(16));
+        assert_eq!(state.next_output_reserve(&inputs), None);
+        assert_eq!(state.take_ephemeral_max_output_tokens(), Some(16));
+        assert_eq!(state.next_output_reserve(&inputs), Some(8_192));
+    }
+
     fn compressed_outcome(messages: &[Message]) -> CompressionOutcome {
         let compressor = ContextCompressor::new(CompressionConfig {
             enabled: true,
@@ -796,7 +1048,7 @@ mod tests {
                 &messages,
                 &session_id,
                 Some(tokens),
-                0,
+                Some(0),
                 30_000,
                 false
             )
@@ -808,7 +1060,7 @@ mod tests {
                 &messages,
                 &session_id,
                 Some(tokens),
-                0,
+                Some(0),
                 30_000,
                 false,
             )
@@ -818,12 +1070,25 @@ mod tests {
         let pending = prepared
             .begin_pass(&messages, &session_id)
             .expect("pending");
+        assert!(
+            defer_for_running_prepared(
+                Some(&prepared),
+                &messages,
+                &session_id,
+                Some(tokens),
+                None,
+                30_000,
+                false,
+            )
+            .is_none(),
+            "an unknown output reserve waits for the running pass"
+        );
         let marker = defer_for_running_prepared(
             Some(&prepared),
             &messages,
             &session_id,
             Some(tokens),
-            0,
+            Some(0),
             30_000,
             false,
         )
@@ -844,7 +1109,7 @@ mod tests {
                 &messages,
                 &session("session-b"),
                 Some(tokens),
-                0,
+                Some(0),
                 30_000,
                 false,
             )
@@ -856,7 +1121,7 @@ mod tests {
                 &messages,
                 &session_id,
                 None,
-                0,
+                Some(0),
                 30_000,
                 false,
             )
@@ -868,7 +1133,7 @@ mod tests {
                 &messages,
                 &session_id,
                 Some(tokens),
-                0,
+                Some(0),
                 0,
                 false,
             )
@@ -880,7 +1145,7 @@ mod tests {
                 &messages,
                 &session_id,
                 Some(tokens),
-                0,
+                Some(0),
                 30_000,
                 true,
             )
@@ -892,11 +1157,12 @@ mod tests {
                 &messages,
                 &session_id,
                 Some(tokens),
-                30_000,
+                Some(30_000),
                 30_000,
                 false,
             )
-            .is_none()
+            .is_none(),
+            "a reserve that leaves no room waits instead of deferring"
         );
         assert!(prepared.is_pass_running(&pending));
 
@@ -914,7 +1180,7 @@ mod tests {
                 &messages,
                 &session_id,
                 Some(tokens),
-                0,
+                Some(0),
                 30_000,
                 false,
             )
@@ -981,7 +1247,7 @@ mod tests {
                 &snapshot,
                 &session_id,
                 Some(transcript_tokens(&snapshot)),
-                0,
+                Some(0),
                 30_000,
                 false,
             )
@@ -1048,7 +1314,7 @@ mod tests {
             &messages,
             &session_id,
             Some(transcript_tokens(&messages)),
-            0,
+            Some(0),
             30_000,
             false,
         )
@@ -1060,7 +1326,13 @@ mod tests {
             assert!(has_deferred_prepared_guard(&session_id));
             assert!(has_deferred_prepared_guard(&session_id));
             assert_eq!(
-                deferred_prepared_send_decision(&session_id, &request("small", None), 1_024, 0),
+                deferred_prepared_send_decision(
+                    &session_id,
+                    &request("small", None),
+                    1_024,
+                    0,
+                    None,
+                ),
                 DeferredSendDecision::Send
             );
             assert_eq!(
@@ -1069,6 +1341,7 @@ mod tests {
                     &request(&"x".repeat(2_000), None),
                     128,
                     0,
+                    None,
                 ),
                 DeferredSendDecision::Defer
             );
@@ -1080,6 +1353,7 @@ mod tests {
                         &request(&"x".repeat(2_000), None),
                         128,
                         0,
+                        None,
                     ),
                     DeferredSendDecision::Send
                 );
@@ -1254,7 +1528,7 @@ mod tests {
             }
             let skills = Arc::new(SkillManager::new(&home, Vec::new()));
             let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
-            let config = HermesConfig {
+            let mut config = HermesConfig {
                 model: "test-model".to_owned(),
                 max_tokens: Some(1_024),
                 max_iterations: 6,
@@ -1267,6 +1541,9 @@ mod tests {
                 },
                 ..HermesConfig::default()
             };
+            if tool_description.is_some() {
+                config.toolsets.enabled.push("test".to_owned());
+            }
             let agent = AIAgent::new(
                 AgentConfig {
                     config,
@@ -1389,6 +1666,16 @@ mod tests {
                 .is_ok()
         );
         fixture.summary.wait_started().await;
+        let output_inputs = fixture
+            .agent
+            .output_cap_inputs(&fixture.agent.current_model());
+        assert_eq!(
+            fixture
+                .agent
+                .next_output_reserve(&session_id, &output_inputs),
+            Some(1_024),
+            "the seed turn noted the configured output cap"
+        );
         let prepared = fixture.agent.prepared_compaction_for(&session_id);
         let snapshot = fixture.current_messages(&session_id);
         let pending = prepared
@@ -1507,7 +1794,7 @@ mod tests {
             &snapshot,
             &session_id,
             Some(transcript_tokens(&snapshot)),
-            1_024,
+            Some(1_024),
             30_000,
             false,
         )
@@ -1527,9 +1814,10 @@ mod tests {
             assert!(has_deferred_prepared_guard(&session_id));
             assert!(has_deferred_prepared_guard(&session_id));
             let oversized = request("small", Some(30_000));
-            let deferred = fixture
-                .agent
-                .ensure_request_sendable(&session_id, &oversized);
+            let deferred =
+                fixture
+                    .agent
+                    .ensure_request_sendable(&session_id, &oversized, Some(30_000));
             assert!(
                 deferred.is_err_and(|error| {
                     crate::deferred_send::is_request_deferred_error(&error)
@@ -1540,7 +1828,7 @@ mod tests {
                 assert!(
                     fixture
                         .agent
-                        .ensure_request_sendable(&session_id, &oversized)
+                        .ensure_request_sendable(&session_id, &oversized, Some(30_000))
                         .is_ok()
                 );
             })
@@ -1665,6 +1953,15 @@ mod tests {
                 .is_ok()
         );
         fixture.summary.wait_started().await;
+        let output_inputs = fixture
+            .agent
+            .output_cap_inputs(&fixture.agent.current_model());
+        assert_eq!(
+            fixture
+                .agent
+                .next_output_reserve(&session_id, &output_inputs),
+            Some(1_024)
+        );
         let mut current = fixture.current_messages(&session_id);
         let prepared = fixture.agent.prepared_compaction_for(&session_id);
         let pending = prepared
@@ -1718,7 +2015,7 @@ mod tests {
             &current,
             &session_id,
             Some(transcript_tokens(&current)),
-            1_024,
+            Some(1_024),
             30_000,
             false,
         )
@@ -1744,7 +2041,7 @@ mod tests {
             assert!(
                 fixture
                     .agent
-                    .ensure_request_sendable(&session_id, &oversized)
+                    .ensure_request_sendable(&session_id, &oversized, Some(30_000))
                     .is_ok()
             );
         })
@@ -1779,7 +2076,7 @@ mod tests {
                 &current,
                 &session_id,
                 Some(7_500),
-                1_024,
+                Some(1_024),
                 30_000,
                 false,
             )

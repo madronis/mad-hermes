@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -67,6 +67,7 @@ const RUST_USER_TABLES: &[&str] = &[
     "responses",
     "detached_results",
     "steer_evidence",
+    "async_delegations",
     "store_instance_meta",
 ];
 
@@ -522,6 +523,39 @@ CREATE INDEX IF NOT EXISTS idx_absorbed_identities_session
     ON message_absorbed_identities(session_id, carrier_uid);
 ";
 
+/// Durable async-delegation ledger used by the gateway roster and fan-out
+/// history readers. ``task_json`` keeps the dispatch manifest (task indexes,
+/// keys, and per-call task lists); ``result_json`` keeps the settled outcomes.
+/// The row outlives a process or renderer reload so a fan-out card can still
+/// settle its finished children.
+const MIGRATION_V20_ASYNC_DELEGATIONS: &str = "
+CREATE TABLE IF NOT EXISTS async_delegations (
+    delegation_id TEXT PRIMARY KEY,
+    origin_session TEXT NOT NULL DEFAULT '',
+    origin_ui_session_id TEXT NOT NULL DEFAULT '',
+    parent_session_id TEXT,
+    state TEXT NOT NULL,
+    dispatched_at REAL NOT NULL,
+    completed_at REAL,
+    updated_at REAL NOT NULL,
+    event_json TEXT,
+    result_json TEXT,
+    delivery_state TEXT NOT NULL DEFAULT 'pending',
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    delivered_at REAL,
+    owner_pid INTEGER,
+    owner_started_at INTEGER,
+    task_json TEXT,
+    delivery_claim TEXT,
+    delivery_claimed_at REAL,
+    origin_session_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_async_delegations_parent_completed
+    ON async_delegations(parent_session_id, completed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_async_delegations_origin_completed
+    ON async_delegations(origin_ui_session_id, completed_at DESC);
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -759,6 +793,10 @@ fn apply_pending_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Her
 
     if current < 19 {
         migrate_v19(tx)?;
+    }
+
+    if current < 20 {
+        migrate_v20(tx)?;
     }
 
     Ok(())
@@ -1058,6 +1096,17 @@ fn migrate_v19(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![19],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+fn migrate_v20(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    tx.execute_batch(MIGRATION_V20_ASYNC_DELEGATIONS)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![20],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())

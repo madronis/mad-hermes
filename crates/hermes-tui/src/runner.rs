@@ -191,6 +191,17 @@ pub trait TuiDriver: Send + Sync {
             ))
         })
     }
+
+    /// Return a summary of live, queued, and recently finished delegated work.
+    ///
+    /// Defaults to an informative notice for drivers without a live roster.
+    fn agents_summary(&self) -> DriverFuture<'_, Option<String>> {
+        Box::pin(async {
+            Ok(Some(
+                "Subagent status is not available from the active driver.".to_owned(),
+            ))
+        })
+    }
 }
 
 /// Restores raw mode and the alternate screen on every exit path.
@@ -427,6 +438,7 @@ pub(crate) async fn dispatch_action(
         },
         UiAction::ShowCron => apply_optional_notice(state, driver.cron_summary().await),
         UiAction::ShowHooks => apply_optional_notice(state, driver.hooks_summary().await),
+        UiAction::ShowAgents => apply_optional_notice(state, driver.agents_summary().await),
         UiAction::ChangeTheme(_) => {
             // Theme mutation is already reflected in `state.theme` / `state.palette`.
         }

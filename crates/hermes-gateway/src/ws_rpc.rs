@@ -11,7 +11,7 @@ use hermes_core::{
     SessionMetadata, TokenUsage, normalize_language, validate_profile_name,
 };
 use hermes_security::Redactor;
-use hermes_storage::CronJobRecord;
+use hermes_storage::{CronJobRecord, DelegationSelectors};
 use serde_json::{Map, Value, json};
 
 use crate::server::{
@@ -1001,7 +1001,7 @@ fn delegation_values(
     let Some(snapshot) = state.agent.delegation_status_snapshot() else {
         return Vec::new();
     };
-    snapshot
+    let mut rows: Vec<Value> = snapshot
         .get("delegations")
         .and_then(Value::as_array)
         .into_iter()
@@ -1021,8 +1021,151 @@ fn delegation_values(
                 && visible_session(state, conn_id, child)
         })
         .take(MAX_CATALOG_ENTRIES)
+        .map(normalize_live_delegation)
+        .collect();
+    sort_subagent_rows(&mut rows);
+    rows
+}
+
+fn delegation_status(row: &Value) -> String {
+    row.get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|status| !status.is_empty())
+        .map_or_else(
+            || {
+                if row
+                    .get("cancelled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "interrupted".to_owned()
+                } else {
+                    "running".to_owned()
+                }
+            },
+            str::to_ascii_lowercase,
+        )
+}
+
+fn is_queued_status(status: &str) -> bool {
+    matches!(status, "queued" | "waiting" | "spawn_requested")
+}
+
+fn normalize_live_delegation(delegation: &Value) -> Value {
+    let Some(object) = delegation.as_object() else {
+        return delegation.clone();
+    };
+    let status = delegation_status(delegation);
+    let mut row = Value::Object(object.clone());
+    row["status"] = Value::String(status.clone());
+    row["started_at"] = if is_queued_status(&status) {
+        Value::Null
+    } else {
+        delegation
+            .get("started_at")
+            .filter(|value| value.as_f64().is_some_and(f64::is_finite))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    row["api_calls"] = delegation
+        .get("api_calls")
+        .filter(|value| value.is_number())
         .cloned()
-        .collect()
+        .unwrap_or(Value::Null);
+    row["task_index"] = delegation
+        .get("task_index")
+        .and_then(Value::as_u64)
+        .map_or(Value::Null, |index| json!(index));
+    let label = delegation
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.trim().is_empty())
+        .or_else(|| delegation.get("goal").and_then(Value::as_str))
+        .or_else(|| delegation.get("child_session_id").and_then(Value::as_str));
+    if let Some(label) = label {
+        row["label"] = Value::String(label.to_owned());
+    }
+    if row.get("reason").is_none_or(Value::is_null) {
+        let reason = delegation
+            .get("refusal")
+            .or_else(|| delegation.get("reason"))
+            .or_else(|| delegation.get("error"))
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned)
+            });
+        if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
+            row["reason"] = Value::String(reason);
+        }
+    }
+    row
+}
+
+fn subagent_sort_rank(row: &Value) -> u8 {
+    match delegation_status(row).as_str() {
+        "running" => 0,
+        "queued" | "waiting" | "spawn_requested" => 2,
+        _ => 1,
+    }
+}
+
+fn started_at_seconds(row: &Value) -> f64 {
+    row.get("started_at")
+        .and_then(Value::as_f64)
+        .filter(|started| started.is_finite())
+        .unwrap_or(f64::MAX)
+}
+
+fn task_index_value(row: &Value) -> usize {
+    row.get("task_index")
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .unwrap_or(usize::MAX)
+}
+
+fn count_status(rows: &[Value], status: &str) -> usize {
+    rows.iter()
+        .filter(|row| delegation_status(row) == status)
+        .count()
+}
+
+fn count_queued(rows: &[Value]) -> usize {
+    rows.iter()
+        .filter(|row| is_queued_status(&delegation_status(row)))
+        .count()
+}
+
+fn count_never_started(rows: &[Value]) -> usize {
+    rows.iter()
+        .filter(|row| {
+            matches!(
+                delegation_status(row).as_str(),
+                "cancelled" | "interrupted" | "never_started" | "refused"
+            )
+        })
+        .count()
+}
+
+fn session_started_at(started: time::OffsetDateTime) -> f64 {
+    time::Duration::seconds(started.unix_timestamp()).as_seconds_f64()
+        + f64::from(started.nanosecond()) / 1_000_000_000.0
+}
+
+fn sort_subagent_rows(rows: &mut [Value]) {
+    rows.sort_by(|left, right| {
+        subagent_sort_rank(left)
+            .cmp(&subagent_sort_rank(right))
+            .then_with(|| started_at_seconds(left).total_cmp(&started_at_seconds(right)))
+            .then_with(|| task_index_value(left).cmp(&task_index_value(right)))
+            .then_with(|| {
+                left.get("child_session_id")
+                    .and_then(Value::as_str)
+                    .cmp(&right.get("child_session_id").and_then(Value::as_str))
+            })
+    });
 }
 
 fn durable_subagents(state: &RuntimeState, conn_id: u64, parent: &SessionId) -> RpcResult {
@@ -1043,6 +1186,10 @@ fn durable_subagents(state: &RuntimeState, conn_id: u64, parent: &SessionId) -> 
                 "child_session_id": child.id,
                 "cancelled": null,
                 "live": false,
+                "status": "stored",
+                "started_at": session_started_at(child.created_at),
+                "task_index": null,
+                "api_calls": null,
                 "metadata": {
                     "title": child.title,
                     "platform": child.platform,
@@ -1059,7 +1206,11 @@ fn durable_subagents(state: &RuntimeState, conn_id: u64, parent: &SessionId) -> 
     Ok(json!(roster))
 }
 
-fn subagent_roster(state: &RuntimeState, conn_id: u64, requested: Option<&SessionId>) -> RpcResult {
+fn subagent_roster_rows(
+    state: &RuntimeState,
+    conn_id: u64,
+    requested: Option<&SessionId>,
+) -> Result<Vec<Value>, (i64, String)> {
     let mut roster = delegation_values(state, conn_id, requested);
     for delegation in &mut roster {
         delegation["live"] = Value::Bool(true);
@@ -1075,17 +1226,73 @@ fn subagent_roster(state: &RuntimeState, conn_id: u64, requested: Option<&Sessio
             }
         }
     }
-    roster.sort_by(|left, right| {
-        left.get("child_session_id")
-            .and_then(Value::as_str)
-            .cmp(&right.get("child_session_id").and_then(Value::as_str))
-    });
+    sort_subagent_rows(&mut roster);
     roster.truncate(MAX_CATALOG_ENTRIES);
+    Ok(roster)
+}
+
+fn subagent_roster(state: &RuntimeState, conn_id: u64, requested: Option<&SessionId>) -> RpcResult {
+    let roster = subagent_roster_rows(state, conn_id, requested)?;
     let count = roster.len();
     Ok(json!({
         "supported": state.agent.delegation_status_snapshot().is_some(),
         "count": count,
         "subagents": roster,
+    }))
+}
+
+/// The durable finished-delegation payload of one conversation: failed tasks
+/// newest first and settled outcomes oldest first, read across the stored ids
+/// the conversation ran under (its compression lineage), so calls dispatched
+/// before a rotating compression still settle after a reload.
+///
+/// A store error degrades to no rows, and a session the connection cannot
+/// see reads nothing.
+fn finished_delegation_values(
+    state: &RuntimeState,
+    conn_id: u64,
+    parent: &SessionId,
+) -> (Vec<Value>, Vec<Value>) {
+    if !visible_session(state, conn_id, parent.as_str()) {
+        return (Vec::new(), Vec::new());
+    }
+    let mut selectors = DelegationSelectors::for_parent(parent.as_str());
+    if let Ok(lineage) = state.store.session_compression_lineage(parent.as_str()) {
+        selectors = selectors.with_lineage(lineage);
+    }
+    match state
+        .store
+        .delegation_outcomes_for_session(&selectors, None)
+    {
+        Ok(page) => {
+            let failed = json!(page.failed).as_array().cloned().unwrap_or_default();
+            let outcomes = json!(page.outcomes).as_array().cloned().unwrap_or_default();
+            (failed, outcomes)
+        }
+        Err(error) => {
+            tracing::debug!(%error, "subagent.list: finished-delegation read failed");
+            (Vec::new(), Vec::new())
+        }
+    }
+}
+
+fn subagent_list_result(
+    state: &RuntimeState,
+    conn_id: u64,
+    requested: Option<&SessionId>,
+) -> RpcResult {
+    let roster = subagent_roster_rows(state, conn_id, requested)?;
+    let (delegations, outcomes) = requested.map_or_else(
+        || (Vec::new(), Vec::new()),
+        |parent| finished_delegation_values(state, conn_id, parent),
+    );
+    let count = roster.len();
+    Ok(json!({
+        "supported": state.agent.delegation_status_snapshot().is_some(),
+        "count": count,
+        "subagents": roster,
+        "delegations": delegations,
+        "outcomes": outcomes,
     }))
 }
 
@@ -1654,6 +1861,47 @@ async fn cron_manage_with_access(
     }))
 }
 
+/// The `agents.list` roster: the root agent plus every live delegated child,
+/// each child carrying its dispatch index, status, start time, real API-call
+/// count, and any refusal or never-started reason.
+fn agents_list_result(state: &RuntimeState, conn_id: u64) -> Value {
+    let delegates = delegation_values(state, conn_id, None);
+    let running = count_status(&delegates, "running");
+    let queued = count_queued(&delegates);
+    let never_started = count_never_started(&delegates);
+    let mut agents = vec![json!({
+        "id": "hermes",
+        "kind": "root",
+        "active": true,
+        "model": state.agent.current_model(),
+        "api_calls": null,
+    })];
+    agents.extend(delegates.iter().map(|delegate| {
+        json!({
+            "id": delegate.get("child_session_id"),
+            "kind": "subagent",
+            "active": !delegate.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+            "parent": delegate.get("parent_session_id"),
+            "status": delegate.get("status"),
+            "task_index": delegate.get("task_index"),
+            "started_at": delegate.get("started_at"),
+            "api_calls": delegate.get("api_calls"),
+            "seconds_since_activity": delegate.get("seconds_since_activity"),
+            "current_tool": delegate.get("current_tool"),
+            "last_tool": delegate.get("last_tool"),
+            "reason": delegate.get("reason"),
+        })
+    }));
+    let count = agents.len();
+    json!({
+        "agents": agents,
+        "count": count,
+        "running": running,
+        "queued": queued,
+        "never_started": never_started,
+    })
+}
+
 fn dispatch_ws_rpc_read_core(
     method: &str,
     object: &Map<String, Value>,
@@ -1710,25 +1958,7 @@ fn dispatch_ws_rpc_read_core(
             "current": state.agent.hermes_config().map_or("en", |config| config.display.language.as_str()),
         })),
         "i18n.catalog" => i18n_catalog(state, object),
-        "agents.list" => {
-            let delegates = delegation_values(state, conn_id, None);
-            let mut agents = vec![json!({
-                "id": "hermes",
-                "kind": "root",
-                "active": true,
-                "model": state.agent.current_model(),
-            })];
-            agents.extend(delegates.iter().map(|delegate| {
-                json!({
-                    "id": delegate.get("child_session_id"),
-                    "kind": "subagent",
-                    "active": !delegate.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
-                    "parent": delegate.get("parent_session_id"),
-                })
-            }));
-            let count = agents.len();
-            Ok(json!({"agents": agents, "count": count}))
-        }
+        "agents.list" => Ok(agents_list_result(state, conn_id)),
         "tools.list" => {
             let tools = tools_list(state);
             let count = tools.len();
@@ -1760,6 +1990,27 @@ fn dispatch_ws_rpc_read_core(
         }
         _ => dispatch_ws_rpc_read_sessions(method, object, state, conn_id),
     }
+}
+
+/// The `delegation.status` snapshot: live delegations with per-child status,
+/// start times, dispatch indexes, and running/queued/never-started counts.
+fn delegation_status_result(
+    state: &RuntimeState,
+    conn_id: u64,
+    requested: Option<&SessionId>,
+) -> Value {
+    let delegations = delegation_values(state, conn_id, requested);
+    let snapshot = state.agent.delegation_status_snapshot();
+    json!({
+        "supported": snapshot.is_some(),
+        "active": delegations.len(),
+        "running": count_status(&delegations, "running"),
+        "queued": count_queued(&delegations),
+        "never_started": count_never_started(&delegations),
+        "max_concurrent_global": snapshot.as_ref().and_then(|value| value.get("max_concurrent_global")),
+        "max_concurrent_per_parent": snapshot.as_ref().and_then(|value| value.get("max_concurrent_per_parent")),
+        "delegations": delegations,
+    })
 }
 
 fn dispatch_ws_rpc_read_sessions(
@@ -1822,31 +2073,14 @@ fn dispatch_ws_rpc_read_sessions(
         }
         "delegation.status" => {
             let requested = requested_session(object, false)?;
-            let delegations = delegation_values(state, conn_id, requested.as_ref());
-            let snapshot = state.agent.delegation_status_snapshot();
-            Ok(json!({
-                "supported": snapshot.is_some(),
-                "active": delegations.len(),
-                "max_concurrent_global": snapshot.as_ref().and_then(|value| value.get("max_concurrent_global")),
-                "max_concurrent_per_parent": snapshot.as_ref().and_then(|value| value.get("max_concurrent_per_parent")),
-                "delegations": delegations,
-            }))
+            Ok(delegation_status_result(state, conn_id, requested.as_ref()))
         }
         "subagent.list" | "subagent.roster" => {
             let requested = requested_session(object, false)?;
-            let roster = subagent_roster(state, conn_id, requested.as_ref())?;
             if method == "subagent.list" {
-                let ids: Vec<Value> = roster
-                    .get("subagents")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|entry| entry.get("child_session_id").cloned())
-                    .collect();
-                let count = ids.len();
-                Ok(json!({"subagents": ids, "count": count}))
+                subagent_list_result(state, conn_id, requested.as_ref())
             } else {
-                Ok(roster)
+                subagent_roster(state, conn_id, requested.as_ref())
             }
         }
         "session.usage" => {
@@ -2265,6 +2499,220 @@ mod tests {
         let (sessions, truncated) = collect_test_sessions(&rows, |_| false)?;
         assert_eq!(sessions, Vec::<usize>::new());
         assert!(truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_delegations_have_no_start_time_and_keep_their_api_calls() {
+        let queued = normalize_live_delegation(&json!({
+            "child_session_id": "child-q",
+            "goal": "same goal",
+            "status": "queued",
+            "started_at": 42.0,
+            "task_index": 1,
+            "api_calls": 3,
+        }));
+        assert_eq!(queued["started_at"], Value::Null);
+        assert_eq!(queued["task_index"], json!(1));
+        assert_eq!(queued["api_calls"], json!(3));
+        assert_eq!(queued["label"], json!("same goal"));
+
+        let running = normalize_live_delegation(&json!({
+            "child_session_id": "child-r",
+            "goal": "same goal",
+            "status": "running",
+            "started_at": 41.5,
+            "task_index": 0,
+            "api_calls": 7,
+        }));
+        assert_eq!(running["started_at"], json!(41.5));
+        assert_eq!(running["api_calls"], json!(7));
+    }
+
+    #[test]
+    fn roster_sort_places_running_children_before_queued_ones() {
+        let mut rows = vec![
+            normalize_live_delegation(&json!({
+                "child_session_id": "child-q",
+                "status": "queued",
+                "started_at": 1.0,
+                "task_index": 1,
+            })),
+            normalize_live_delegation(&json!({
+                "child_session_id": "child-r2",
+                "status": "running",
+                "started_at": 9.0,
+                "task_index": 2,
+            })),
+            normalize_live_delegation(&json!({
+                "child_session_id": "child-r1",
+                "status": "running",
+                "started_at": 3.0,
+                "task_index": 0,
+            })),
+        ];
+        sort_subagent_rows(&mut rows);
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row.get("child_session_id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["child-r1", "child-r2", "child-q"]);
+        assert_eq!(count_status(&rows, "running"), 2);
+        assert_eq!(count_queued(&rows), 1);
+    }
+
+    struct SnapshotAgent {
+        snapshot: Value,
+    }
+
+    #[async_trait::async_trait]
+    impl GatewayAgent for SnapshotAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> Result<TurnOutput, HermesError> {
+            Err(HermesError::Validation(
+                "snapshot test agent does not execute turns".to_owned(),
+            ))
+        }
+
+        fn delegation_status_snapshot(&self) -> Option<Value> {
+            Some(self.snapshot.clone())
+        }
+    }
+
+    fn seed_snapshot_session(
+        store: &hermes_storage::StateStore,
+        id: &str,
+        parent: Option<&str>,
+    ) -> TestResult<()> {
+        store
+            .create_session(&SessionMetadata {
+                id: SessionId(id.to_owned()),
+                title: format!("snapshot {id}"),
+                platform: "fixture".to_owned(),
+                provider: "fixture".to_owned(),
+                model: "fixture".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+            })
+            .map_err(|error| internal_error(&error))
+    }
+
+    #[tokio::test]
+    async fn subagent_list_returns_outcomes_and_queued_rows_without_a_start_time() -> TestResult<()>
+    {
+        use hermes_storage::{DelegationCompletion, DelegationDispatch};
+
+        let store =
+            Arc::new(hermes_storage::StateStore::open_in_memory().map_err(|e| internal_error(&e))?);
+        seed_snapshot_session(&store, "root", None)?;
+        seed_snapshot_session(&store, "child-q", Some("root"))?;
+        seed_snapshot_session(&store, "child-r", Some("root"))?;
+        // The finished read uses the real clock, so the seeded completion must
+        // land inside the durable failure window.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| (-32603, e.to_string()))?
+            .as_secs_f64();
+        store
+            .record_delegation_dispatch(&DelegationDispatch {
+                delegation_id: "call-1".to_owned(),
+                parent_session_id: Some("root".to_owned()),
+                dispatched_at: now - 100.0,
+                task: json!({
+                    "goals": ["same goal", "same goal"],
+                    "is_batch": true,
+                    "task_indexes": [0, 1],
+                    "call_task_indexes": [0, 1],
+                    "task_keys": {"0": "alpha", "1": "beta"},
+                }),
+                ..DelegationDispatch::default()
+            })
+            .map_err(|e| internal_error(&e))?;
+        store
+            .record_delegation_completion(&DelegationCompletion::new(
+                "call-1",
+                "completed",
+                now - 50.0,
+                json!({"delegation_id": "call-1"}),
+                json!({
+                    "results": [
+                        {"task_index": 0, "status": "completed"},
+                        {"task_index": 1, "status": "error", "error": "boom"}
+                    ]
+                }),
+            ))
+            .map_err(|e| internal_error(&e))?;
+        let snapshot = json!({
+            "delegations": [
+                {
+                    "generation": 2,
+                    "parent_session_id": "root",
+                    "child_session_id": "child-q",
+                    "cancelled": false,
+                    "status": "queued",
+                    "started_at": 42.0,
+                    "task_index": 1,
+                    "api_calls": 3
+                },
+                {
+                    "generation": 1,
+                    "parent_session_id": "root",
+                    "child_session_id": "child-r",
+                    "cancelled": false,
+                    "status": "running",
+                    "started_at": 41.0,
+                    "task_index": 0,
+                    "api_calls": 7
+                }
+            ]
+        });
+        let pairing =
+            PairingGate::new(b"subagent-list-test".to_vec()).map_err(|e| internal_error(&e))?;
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(SnapshotAgent { snapshot }),
+            Arc::new(Mutex::new(pairing)),
+            TestRouterOptions {
+                store: Some(Arc::clone(&store)),
+                ..TestRouterOptions::default()
+            },
+        )
+        .map_err(|e| internal_error(&e))?;
+        let parent = SessionId("root".to_owned());
+        let result = subagent_list_result(&runtime, 1, Some(&parent))?;
+        let rows = result["subagents"]
+            .as_array()
+            .ok_or_else(|| (-32603, "expected subagents array".to_owned()))?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["child_session_id"], json!("child-r"));
+        assert_eq!(rows[0]["api_calls"], json!(7));
+        assert_eq!(rows[1]["child_session_id"], json!("child-q"));
+        assert_eq!(rows[1]["started_at"], Value::Null);
+        let outcomes = result["outcomes"]
+            .as_array()
+            .ok_or_else(|| (-32603, "expected outcomes array".to_owned()))?;
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(result["outcomes"][0]["task_index"], json!(0));
+        assert_eq!(result["delegations"][0]["task_index"], json!(1));
+        assert_eq!(result["delegations"][0]["error"], json!("boom"));
+
+        let selectors = DelegationSelectors::for_parent("root");
+        assert_eq!(
+            store
+                .delegation_outcomes_for_session(&selectors, Some(now + 10.0))
+                .map_err(|e| internal_error(&e))?
+                .outcomes
+                .len(),
+            2
+        );
         Ok(())
     }
 

@@ -5,6 +5,7 @@
 mod app;
 mod commands;
 mod commands_extra;
+mod delegation_notices;
 mod doctor;
 mod driver;
 mod output;

@@ -5,6 +5,8 @@
 //! skill content can be tracked byte-stably across discovery runs (which keeps
 //! prompt-cache-visible catalog output deterministic).
 
+use std::ops::Range;
+
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::Redactor;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
@@ -379,6 +381,76 @@ pub(crate) fn frontmatter_yaml(raw: &str) -> Result<String, SkillError> {
     let (yaml, _) = split_frontmatter(raw)?;
     reject_yaml_aliases(&yaml)?;
     Ok(yaml)
+}
+
+/// Return the prefix of `content` through the closing frontmatter fence.
+///
+/// A leading UTF-8 byte-order mark is stripped first. The closing fence is the
+/// first `\n---` run followed by optional whitespace and either a final newline
+/// or EOF, so a trailing-space fence such as `---   \n` closes the block. The
+/// returned slice includes the opening `---`, the frontmatter, the closing
+/// `---`, and its terminating newline when present. A document without
+/// frontmatter returns `""`.
+///
+/// Keeping only this block lets a cache retain the part `name:`-lookup
+/// prefiltering needs without copying the skill body.
+#[must_use]
+pub fn frontmatter_block(content: &str) -> &str {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    frontmatter_fence_end(content).map_or("", |fence| &content[..fence.end.saturating_add(3)])
+}
+
+/// Return `true` when the frontmatter could parse to `name: <name>`.
+///
+/// A YAML plain string scalar holds its value verbatim, so an exact substring
+/// match in the frontmatter is necessary unless the header uses an escape
+/// (`\`), a doubled single quote (`''`), a folded or escaped value requiring
+/// whitespace in the name, or the requested name itself is empty. `false`
+/// therefore proves the document cannot declare that name and a lookup can
+/// skip a YAML parse; `true` still requires parsing to confirm the value.
+#[must_use]
+pub fn may_declare_name(content: &str, name: &str) -> bool {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let Some(fence) = frontmatter_fence_end(content) else {
+        return false;
+    };
+    let header = &content[3..fence.start.saturating_add(3)];
+    name.is_empty()
+        || header.contains(name)
+        || header.contains('\\')
+        || header.contains("''")
+        || name.chars().any(char::is_whitespace)
+}
+
+/// Locate the closing fence range within `content[3..]`.
+///
+/// The match starts at the newline before `---` and ends after the last
+/// newline in the fence's whitespace run.
+fn frontmatter_fence_end(content: &str) -> Option<Range<usize>> {
+    let rest = content.strip_prefix("---")?;
+    let mut search_from = 0_usize;
+    while let Some(offset) = rest[search_from..].find("\n---") {
+        let start = search_from.saturating_add(offset);
+        let mut cursor = start.saturating_add(4);
+        let mut last_newline = None;
+        while let Some(character) = rest[cursor..].chars().next() {
+            if !character.is_whitespace() {
+                break;
+            }
+            cursor = cursor.saturating_add(character.len_utf8());
+            if character == '\n' {
+                last_newline = Some(cursor);
+            }
+        }
+        if let Some(end) = last_newline {
+            return Some(start..end);
+        }
+        if cursor == rest.len() {
+            return Some(start..cursor);
+        }
+        search_from = start.saturating_add(1);
+    }
+    None
 }
 
 /// Conditional-activation names declared under `metadata.hermes`.
@@ -1266,6 +1338,75 @@ mod tests {
                 parse_skill_markdown(yaml).is_err(),
                 "author case {idx} must be rejected:\n{yaml}"
             );
+        }
+    }
+
+    #[test]
+    fn frontmatter_block_strips_bom_and_includes_the_closing_fence() {
+        let document = "\u{feff}---\nname: alpha\ndescription: d.\n---\nbody\n";
+        assert_eq!(
+            frontmatter_block(document),
+            "---\nname: alpha\ndescription: d.\n---\n"
+        );
+        assert_eq!(frontmatter_block("\u{feff}body only"), "");
+        assert_eq!(frontmatter_block("body only"), "");
+        assert_eq!(frontmatter_block("---\nname: alpha\n"), "");
+    }
+
+    #[test]
+    fn frontmatter_block_accepts_a_whitespace_padded_closing_fence() {
+        let document = "---\nname: alpha\n---   \nbody\n";
+        assert_eq!(frontmatter_block(document), "---\nname: alpha\n---   \n");
+        assert!(may_declare_name(document, "alpha"));
+    }
+
+    #[test]
+    fn frontmatter_block_accepts_a_closing_fence_at_eof() {
+        let document = "---\nname: alpha\ndescription: Example.\n---";
+        assert_eq!(frontmatter_block(document), document);
+        assert!(may_declare_name(document, "alpha"));
+    }
+
+    #[test]
+    fn may_declare_name_is_a_false_only_prefilter() {
+        let document = "---\nname: alpha\ndescription: d.\n---\nbody\n";
+        assert!(may_declare_name(document, "alpha"));
+        assert!(!may_declare_name(document, "omega"));
+        assert!(!may_declare_name("no frontmatter", "alpha"));
+        assert!(may_declare_name(document, ""));
+        assert!(may_declare_name(
+            "---\nname: \"\\x61lpha\"\ndescription: d.\n---\n",
+            "alpha"
+        ));
+        assert!(may_declare_name(
+            "---\nname: 'alph''a'\ndescription: d.\n---\n",
+            "alpha"
+        ));
+        assert!(may_declare_name(
+            "---\nname: alpha\ndescription: |\n  folded\n---\n",
+            "alpha"
+        ));
+    }
+
+    #[test]
+    fn frontmatter_block_agrees_with_whole_text_prefiltering() {
+        let documents = [
+            "---\nname: alpha\ndescription: d.\n---\nbody\n",
+            "\u{feff}---\nname: alpha\ndescription: d.\n---\nbody\n",
+            "---\nname: \"\\x61lpha\"\ndescription: d.\n---\n",
+            "---\nname: alpha\n---   \nbody\n",
+            "no frontmatter at all",
+            "---\nname: alpha\n",
+        ];
+        for document in documents {
+            let block = frontmatter_block(document);
+            for name in ["alpha", "omega", "", "alpha beta"] {
+                assert_eq!(
+                    may_declare_name(block, name),
+                    may_declare_name(document, name),
+                    "block must answer like the full document for {name:?}"
+                );
+            }
         }
     }
 }

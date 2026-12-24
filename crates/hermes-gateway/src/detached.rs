@@ -253,6 +253,7 @@ impl DetachedResultDispatcher {
             content: persisted_content,
             images: Vec::new(),
             videos: Vec::new(),
+            audio: Vec::new(),
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,

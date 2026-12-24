@@ -101,9 +101,10 @@ pub fn verify_webhook_bearer(secret: &[u8], header: &str) -> bool {
     bearer_token(header).is_some_and(|token| verify_webhook_token(secret, token))
 }
 
-/// Length-prefix a provider event ID by its canonical conversation.
+/// Trim a provider event ID and length-prefix it by its canonical conversation.
 pub(crate) fn scoped_event_id(scope: &str, value: Option<&Value>) -> Option<String> {
     let provider_id = bounded_event_id_value(value)?;
+    let provider_id = provider_id.trim();
     let event_id = format!("{}:{scope}:{provider_id}", scope.len());
     (event_id.len() <= MAX_WEBHOOK_EVENT_ID_BYTES && !event_id.chars().any(char::is_control))
         .then_some(event_id)

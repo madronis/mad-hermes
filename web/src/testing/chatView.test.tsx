@@ -69,4 +69,29 @@ describe("ChatView peer prompt attachments", () => {
     expect(screen.getByText("plain prompt")).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: "Prompt attachments" })).toBeNull();
   });
+
+  it("lists running children before queued ones and reports live counts", () => {
+    const { container } = render(
+      <ChatView
+        {...baseProps()}
+        subagents={[
+          { childId: "q-1", label: "Queued one", state: "queued" },
+          { childId: "done-1", label: "Finished", state: "completed" },
+          { childId: "run-1", label: "Running", state: "running", startedAt: 10, taskIndex: 0 },
+          { childId: "q-2", label: "Queued two", state: "waiting" },
+        ]}
+      />,
+    );
+
+    expect(screen.getByLabelText("Subagent status summary")).toHaveTextContent(
+      "1 running · 2 waiting · 1 done",
+    );
+    const states = Array.from(container.querySelectorAll("[data-subagent-state]")).map((node) =>
+      node.getAttribute("data-subagent-state"),
+    );
+    expect(states).toEqual(["running", "completed", "queued", "waiting"]);
+    expect(screen.queryByText("Queued one · running")).toBeNull();
+    expect(screen.getByText("Queued one · queued")).toBeInTheDocument();
+    expect(screen.getByText("Running · running")).toBeInTheDocument();
+  });
 });

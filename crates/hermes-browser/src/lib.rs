@@ -28,11 +28,13 @@ pub use dialog::{
 pub use real_profile::{
     ActiveOwnerRecord, ActiveProfileRegistry, BrowserCandidate, CleanupDisposition,
     PreservedProfileCopy, ProfileCopyStore, RealProfileCandidates, RealProfileChoice,
-    RealProfileConsent, RealProfileIdentity, RealProfileInfo, SnapshotCleanupReport,
-    cleanup_real_profile_snapshots, cleanup_stale_real_profile_snapshots, clear_active_profile,
-    confirm_real_profile_consent, discover_real_profile_candidates, load_real_profile_choice,
-    load_real_profile_settings, publish_active_profile, resolve_real_profile_identity,
-    running_real_profile, served_profile_choice,
+    RealProfileConsent, RealProfileIdentity, RealProfileInfo, RealProfileRoute,
+    RealProfileSettingsChanged, SnapshotCleanupReport, cleanup_real_profile_snapshots,
+    cleanup_stale_real_profile_snapshots, clear_active_profile, confirm_real_profile_consent,
+    discover_real_profile_candidates, ensure_real_profile_route, load_real_profile_choice,
+    load_real_profile_settings, prepare_real_profile_route, publish_active_profile,
+    resolve_real_profile_identity, route_real_profile_launch, running_real_profile,
+    served_profile_choice,
 };
 pub use run_steps::{
     AllowAllLease, BatchReceipt, BatchStep, BatchValidationError, BatchValidationErrorKind,

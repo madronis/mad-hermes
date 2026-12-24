@@ -49,6 +49,10 @@ use crate::{
 /// a request the API must reject.
 const MAX_OUTPUT_TOKENS_CEILING: u32 = 128_000;
 
+/// Default output budget when an Anthropic model has no catalogued limit and
+/// the request does not opt into extended thinking.
+const DEFAULT_OUTPUT_TOKENS: u32 = 4_096;
+
 /// Hard ceiling on in-call retry attempts for one Anthropic request,
 /// independent of the configured [`RetryConfig`].
 ///
@@ -1021,16 +1025,15 @@ pub(crate) fn request_body_with_ttl(
     };
     let adaptive_requested = adaptive && (effort.is_some() || thinking_budget.is_some());
     let manual_budget = if adaptive { None } else { thinking_budget };
-    let model_limit = model_output_limit(&request.model);
+    let model_limit = model_max_output_tokens(&request.model);
     let max_tokens = match manual_budget {
-        Some(budget) => thinking_max_tokens(request.max_tokens, budget, model_limit)?,
-        None => request
-            .max_tokens
-            .or(model_limit)
-            .unwrap_or(4_096)
+        Some(budget) => thinking_max_tokens(request.max_tokens, budget, &request.model)?,
+        None => request.max_tokens.map_or_else(
+            || default_output_tokens(&request.model, None),
             // Clamp absurd ceilings (such as `u32::MAX`) to the model's output
             // limit instead of serializing a request the API must reject.
-            .min(output_token_ceiling(model_limit)),
+            |max_tokens| max_tokens.min(output_token_ceiling(model_limit)),
+        ),
     };
     if manual_budget.is_some()
         && matches!(
@@ -1254,23 +1257,59 @@ fn output_token_ceiling(model_limit: Option<u32>) -> u32 {
         .min(MAX_OUTPUT_TOKENS_CEILING)
 }
 
-fn model_output_limit(model: &str) -> Option<u32> {
+/// Catalogued maximum output tokens for an Anthropic model id.
+///
+/// The id is normalized exactly like the Messages transport normalizes it:
+/// surrounding whitespace and case are ignored, dots become dashes, and any
+/// gateway path prefix is dropped before the catalog lookup. The same lookup is
+/// shared by request construction and output-reserve planning so both observe
+/// the same limit for aliases such as `anthropic/claude-opus-4.5`.
+#[must_use]
+pub fn model_max_output_tokens(model: &str) -> Option<u32> {
     let model = normalized_model_id(model);
     ModelCatalog::shared()
         .lookup(&model)
         .and_then(|info| u32::try_from(info.max_output_tokens).ok())
 }
 
+/// Default output-token budget the Anthropic Messages transport applies when a
+/// request leaves `max_tokens` unset.
+///
+/// A catalogued model uses its normalized maximum output limit. An unknown
+/// model falls back to `DEFAULT_OUTPUT_TOKENS`. A positive manual thinking
+/// budget raises an implicit cap to at least `budget + 1`, and the result is
+/// always bounded by the model's output ceiling and the hard
+/// `MAX_OUTPUT_TOKENS_CEILING`. Adaptive-thinking models handle the budget
+/// through `output_config` instead of a manual budget, matching the request
+/// body exactly.
+#[must_use]
+pub fn default_output_tokens(model: &str, thinking_budget: Option<u32>) -> u32 {
+    let model_limit = model_max_output_tokens(model);
+    let ceiling = output_token_ceiling(model_limit);
+    let manual_budget = thinking_budget
+        .filter(|budget| *budget > 0)
+        .filter(|_| !supports_adaptive_thinking(model));
+    match manual_budget {
+        Some(budget) => budget
+            .saturating_add(1)
+            .max(DEFAULT_OUTPUT_TOKENS)
+            .max(model_limit.unwrap_or(0))
+            .min(ceiling),
+        None => model_limit.unwrap_or(DEFAULT_OUTPUT_TOKENS).min(ceiling),
+    }
+}
+
 fn thinking_max_tokens(
     configured: Option<u32>,
     budget: u32,
-    model_limit: Option<u32>,
+    model: &str,
 ) -> Result<u32, ProviderError> {
     if budget < 1_024 {
         return Err(ProviderError::Http(
             "Anthropic thinking_budget must be at least 1024 tokens".to_owned(),
         ));
     }
+    let model_limit = model_max_output_tokens(model);
     let ceiling = output_token_ceiling(model_limit);
     if budget >= ceiling {
         return Err(ProviderError::Http(
@@ -1287,17 +1326,7 @@ fn thinking_max_tokens(
         // clamped value still satisfies `max_tokens > budget_tokens` without
         // overflow.
         Some(max_tokens) => Ok(max_tokens.min(ceiling)),
-        None => {
-            let minimum = budget.checked_add(1).ok_or_else(|| {
-                ProviderError::Http(
-                    "Anthropic thinking_budget is too large for an implicit max_tokens".to_owned(),
-                )
-            })?;
-            Ok(minimum
-                .max(4_096)
-                .max(model_limit.unwrap_or(0))
-                .min(ceiling))
-        }
+        None => Ok(default_output_tokens(model, Some(budget))),
     }
 }
 
@@ -1433,7 +1462,17 @@ fn reject_unsupported_images(message: &Message) -> Result<(), ProviderError> {
     )))
 }
 
+fn reject_unsupported_audio(message: &Message) -> Result<(), ProviderError> {
+    if message.audio.is_empty() {
+        return Ok(());
+    }
+    Err(ProviderError::Http(
+        "Anthropic does not support audio input on chat messages".to_owned(),
+    ))
+}
+
 fn message_body(message: &Message) -> Result<WireMessage, ProviderError> {
+    reject_unsupported_audio(message)?;
     match message.role {
         Role::System => {
             reject_unsupported_images(message)?;

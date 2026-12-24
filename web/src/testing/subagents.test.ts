@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { normalizeAgentEvent } from "@/api/gatewayClient";
+import type { SubagentListResult } from "@/api/types";
 import {
+  applySubagentList,
   applySubagentUpdate,
   beginSubagentTurn,
   EMPTY_SUBAGENT_ROLLUP,
+  isQueuedSubagentState,
+  isStoppedSubagentState,
   isTerminalSubagentState,
   MAX_RETIRED_SUBAGENTS,
   type SubagentRollup,
+  sortSubagentRows,
+  subagentCounts,
   TERMINAL_SUBAGENT_STATES,
 } from "@/state/subagents";
 
@@ -34,6 +40,59 @@ function applyGatewayFrame(rollup: SubagentRollup, frame: unknown): SubagentRoll
 }
 
 describe("subagent rollup", () => {
+  it("counts running, waiting, done, and stopped children", () => {
+    const rows = sortSubagentRows([
+      { childId: "q-b", label: "Queued B", state: "queued", taskIndex: 1 },
+      { childId: "r-b", label: "Running B", state: "running", startedAt: 20, taskIndex: 1 },
+      { childId: "done", label: "Done", state: "completed", startedAt: 10, taskIndex: 0 },
+      { childId: "r-a", label: "Running A", state: "running", startedAt: 5, taskIndex: 0 },
+      { childId: "stopped", label: "Stopped", state: "cancelled", startedAt: 8, taskIndex: 2 },
+      { childId: "q-a", label: "Queued A", state: "waiting", taskIndex: 3 },
+    ]);
+
+    expect(isQueuedSubagentState("queued")).toBe(true);
+    expect(isQueuedSubagentState("running")).toBe(false);
+    expect(rows.map((row) => row.childId)).toEqual(["r-a", "r-b", "stopped", "done", "q-b", "q-a"]);
+    expect(subagentCounts(rows)).toEqual({
+      running: 2,
+      waiting: 2,
+      done: 1,
+      cancelled: 1,
+    });
+  });
+
+  it("keeps a queued child's missing start time and a running child's task index", () => {
+    const queued = applySubagentUpdate(EMPTY_SUBAGENT_ROLLUP, {
+      childId: "child-q",
+      label: "Queued",
+      state: "queued",
+      taskIndex: 1,
+      startedAt: null,
+      reason: "waiting for a worker slot",
+    });
+    expect(queued.rows[0]).toMatchObject({
+      state: "queued",
+      taskIndex: 1,
+      startedAt: null,
+      reason: "waiting for a worker slot",
+    });
+
+    const running = applySubagentUpdate(queued, {
+      childId: "child-q",
+      label: "Queued",
+      state: "running",
+      taskIndex: 1,
+      startedAt: 42,
+      apiCalls: 3,
+    });
+    expect(running.rows[0]).toMatchObject({
+      state: "running",
+      taskIndex: 1,
+      startedAt: 42,
+      apiCalls: 3,
+    });
+  });
+
   it("treats only finished states as terminal", () => {
     for (const state of TERMINAL_SUBAGENT_STATES) {
       expect(isTerminalSubagentState(state)).toBe(true);
@@ -41,6 +100,48 @@ describe("subagent rollup", () => {
     for (const state of ["running", "queued", "waiting", ""]) {
       expect(isTerminalSubagentState(state)).toBe(false);
     }
+  });
+
+  it("retires interrupted, refused, never-started, errored, and timed-out rows like cancellations", () => {
+    for (const state of ["interrupted", "refused", "never_started", "error", "timeout"]) {
+      expect(isStoppedSubagentState(state)).toBe(true);
+      const finished = applySubagentUpdate(EMPTY_SUBAGENT_ROLLUP, {
+        childId: `child-${state}`,
+        label: "Worker",
+        state,
+        delegationId: `run-${state}`,
+      });
+      expect(finished.rows[0]).toMatchObject({ state });
+
+      // The finished row leaves at the next turn start, and a late frame of
+      // its retired run cannot bring it back as live work.
+      const pruned = beginSubagentTurn(finished);
+      expect(pruned.rows.map((row) => row.childId)).toEqual([]);
+      expect(
+        applySubagentUpdate(pruned, {
+          childId: `child-${state}`,
+          label: "Worker",
+          state: "running",
+          delegationId: `run-${state}`,
+        }),
+      ).toBe(pruned);
+    }
+    expect(isStoppedSubagentState("completed")).toBe(false);
+    expect(isStoppedSubagentState("running")).toBe(false);
+  });
+
+  it("counts stopped children across every terminal failure shape", () => {
+    const counts = subagentCounts([
+      { childId: "a", label: "A", state: "refused" },
+      { childId: "b", label: "B", state: "never_started" },
+      { childId: "c", label: "C", state: "error" },
+      { childId: "d", label: "D", state: "timeout" },
+      { childId: "e", label: "E", state: "interrupted" },
+      { childId: "f", label: "F", state: "completed" },
+      { childId: "g", label: "G", state: "running" },
+      { childId: "h", label: "H", state: "queued" },
+    ]);
+    expect(counts).toEqual({ running: 1, waiting: 1, done: 1, cancelled: 5 });
   });
 
   it("keeps one row per child and merges later frames into it", () => {
@@ -268,5 +369,84 @@ describe("subagent rollup", () => {
         delegation_id: "delegation-1",
       }),
     ).toBe(continued);
+  });
+
+  it("hydrates a subagent.list reply so reloaded finished outcomes appear", () => {
+    const list: SubagentListResult = {
+      subagents: [
+        { childId: "child-r", label: "Researcher", state: "running", taskIndex: 0, startedAt: 41 },
+        { childId: "child-stored", label: "Stored child", state: "stored" },
+      ],
+      delegations: [
+        {
+          delegationId: "call-1",
+          taskIndex: 1,
+          status: "error",
+          goal: "audit the worktree",
+          error: "boom",
+          dispatchedAt: 100,
+          completedAt: 112,
+        },
+      ],
+      outcomes: [
+        { delegationId: "call-1", taskIndex: 0, status: "completed" },
+        { delegationId: "call-1", taskIndex: 1, status: "error" },
+      ],
+    };
+
+    const hydrated = applySubagentList(EMPTY_SUBAGENT_ROLLUP, list);
+    // Stored child-session rows are not live work; the settled task records
+    // appear as finished rows alongside the live roster row.
+    expect(hydrated.rows.map((row) => row.childId)).toEqual(["child-r", "call-1:0", "call-1:1"]);
+    expect(hydrated.rows[1]).toMatchObject({
+      state: "completed",
+      delegationId: "call-1",
+      taskIndex: 0,
+      label: "Task 1",
+    });
+    expect(hydrated.rows[2]).toMatchObject({
+      state: "error",
+      delegationId: "call-1",
+      taskIndex: 1,
+      label: "audit the worktree",
+      reason: "boom",
+      startedAt: 100,
+    });
+
+    // The settled rows are records of finished work: the next turn retires
+    // them while the live roster row stays.
+    const pruned = beginSubagentTurn(hydrated);
+    expect(pruned.rows.map((row) => row.childId)).toEqual(["child-r"]);
+    expect(pruned.retired).toEqual([
+      { childId: "call-1:0", delegationId: "call-1" },
+      { childId: "call-1:1", delegationId: "call-1" },
+    ]);
+  });
+
+  it("never lets a stale roster row overwrite a newer terminal frame during hydration", () => {
+    // The live frame said the child finished before the roster read answered.
+    const live = applySubagentUpdate(EMPTY_SUBAGENT_ROLLUP, {
+      childId: "child-r",
+      label: "Researcher",
+      state: "completed",
+      delegationId: "run-1",
+    });
+    const hydrated = applySubagentList(live, {
+      subagents: [{ childId: "child-r", label: "Researcher", state: "running" }],
+      delegations: [],
+      outcomes: [],
+    });
+    expect(hydrated.rows[0]).toMatchObject({ state: "completed", delegationId: "run-1" });
+  });
+
+  it("hydrates without duplicating a reply the session already carries", () => {
+    const list: SubagentListResult = {
+      subagents: [],
+      delegations: [],
+      outcomes: [{ delegationId: "call-1", taskIndex: 0, status: "completed" }],
+    };
+    const hydrated = applySubagentList(EMPTY_SUBAGENT_ROLLUP, list);
+    // Re-applying the same settled outcome is a no-op for its finished row.
+    expect(applySubagentList(hydrated, list)).toBe(hydrated);
   });
 });

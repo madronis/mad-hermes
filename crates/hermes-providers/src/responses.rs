@@ -521,6 +521,15 @@ impl LlmProvider for OpenAiResponsesProvider {
 
 const UNSUPPORTED_VIDEO_RULE: &str = "OpenAI Responses does not support raw video parts; route video analysis through a video-capable provider";
 
+const UNSUPPORTED_AUDIO_RULE: &str = "OpenAI Responses does not support raw audio parts; route audio analysis through an audio-capable provider";
+
+fn reject_unsupported_audio(message: &Message) -> Result<(), ProviderError> {
+    if message.audio.is_empty() {
+        return Ok(());
+    }
+    Err(ProviderError::Http(UNSUPPORTED_AUDIO_RULE.to_owned()))
+}
+
 const IMAGE_DETAIL_RULE: &str = "image detail must be 'auto', 'low', or 'high'";
 
 /// Validate client-supplied attachments before any provider attempt.
@@ -608,6 +617,7 @@ fn input_items(request: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
     let mut input = Vec::new();
     for message in &request.messages {
         reject_unsupported_videos(message)?;
+        reject_unsupported_audio(message)?;
         match message.role {
             Role::System => reject_unsupported_images(message)?,
             Role::User => {

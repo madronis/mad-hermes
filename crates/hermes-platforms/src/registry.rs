@@ -17,10 +17,13 @@
 //!
 //! The canonical order groups the four built-in gateway adapters first (with
 //! Telegram as the sole native bidirectional transport), followed by the five
-//! core webhook-routed adapters, followed by the seven native gateway loops,
-//! followed by the seven relay platforms. [`PlatformRegistry::all`] always
-//! returns this order so JSON reports and generated documentation remain
-//! byte-stable.
+//! core webhook-routed adapters, followed by the remaining native gateway
+//! loops and relay platforms in their published sequence. Native gateway
+//! loops are not required to be contiguous: LINE, BlueBubbles, ntfy, and
+//! Home Assistant keep their later catalog positions.
+//! [`PlatformRegistry::all`] always returns this order so JSON reports and
+//! generated documentation remain byte-stable, and
+//! [`PlatformRegistry::by_tier`] preserves it within each tier.
 
 use std::fmt;
 
@@ -45,9 +48,10 @@ pub enum PlatformTransportTier {
     /// Matrix, Mattermost, and Signal).
     CoreWebhook,
     /// Native platform loop supervised by the gateway (DingTalk, Feishu,
-    /// WeCom, SMS, Email, IRC, and SimpleX): a vendor socket client or a
-    /// signed vendor callback feeds gateway turns and replies leave through
-    /// the vendor API, alongside the platform's relay webhook route.
+    /// WeCom, SMS, Email, IRC, SimpleX, LINE, BlueBubbles, ntfy, and Home
+    /// Assistant): a vendor socket client or a signed vendor callback feeds
+    /// gateway turns and replies leave through the vendor API, alongside the
+    /// platform's relay webhook route.
     NativeGatewayLoop,
     /// Relay-dispatched platform adapter mounted under `/webhooks`.
     GatewayRelay,
@@ -378,6 +382,34 @@ impl PlatformDescriptor {
     }
 }
 
+/// Exact-size iterator over the platforms in one transport tier.
+struct PlatformTierIter {
+    inner: std::slice::Iter<'static, PlatformDescriptor>,
+    tier: PlatformTransportTier,
+    remaining: usize,
+}
+
+impl Iterator for PlatformTierIter {
+    type Item = &'static PlatformDescriptor;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for descriptor in self.inner.by_ref() {
+            if descriptor.tier == self.tier {
+                self.remaining = self.remaining.saturating_sub(1);
+                return Some(descriptor);
+            }
+        }
+        self.remaining = 0;
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for PlatformTierIter {}
+
 /// Query surface over the canonical 23-platform registry.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformRegistry;
@@ -386,7 +418,7 @@ impl PlatformRegistry {
     /// Every registered platform in deterministic canonical order.
     ///
     /// The order is four built-in gateway adapters, five core webhook-routed
-    /// adapters, seven native gateway loops, and seven gateway relay
+    /// adapters, eleven native gateway loops, and three gateway relay
     /// adapters.
     #[must_use]
     pub fn all() -> &'static [PlatformDescriptor] {
@@ -420,16 +452,20 @@ impl PlatformRegistry {
     /// Platforms in one transport tier, preserving canonical order.
     ///
     /// The returned iterator is exact-sized, so callers can obtain the count
-    /// with `.len()` without consuming it.
-    pub fn by_tier(tier: PlatformTransportTier) -> std::slice::Iter<'static, PlatformDescriptor> {
-        let range = match tier {
-            PlatformTransportTier::NativeBidirectional => 0..1,
-            PlatformTransportTier::BuiltinGatewayAdapter => 1..4,
-            PlatformTransportTier::CoreWebhook => 4..9,
-            PlatformTransportTier::NativeGatewayLoop => 9..16,
-            PlatformTransportTier::GatewayRelay => 16..PLATFORMS.len(),
-        };
-        PLATFORMS[range].iter()
+    /// with `.len()` without consuming it. Tiers are not required to be
+    /// contiguous in the canonical registry order.
+    pub fn by_tier(
+        tier: PlatformTransportTier,
+    ) -> impl ExactSizeIterator<Item = &'static PlatformDescriptor> {
+        let remaining = PLATFORMS
+            .iter()
+            .filter(|descriptor| descriptor.tier == tier)
+            .count();
+        PlatformTierIter {
+            inner: PLATFORMS.iter(),
+            tier,
+            remaining,
+        }
     }
 
     /// Exact platform counts as
@@ -651,9 +687,14 @@ const SIGNAL_OUTBOUND: &[&str] = &["SIGNAL_HTTP_URL", "SIGNAL_ACCOUNT"];
 const NTFY_OUTBOUND: &[&str] = &["NTFY_SERVER_URL"];
 const LINE_OUTBOUND: &[&str] = &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"];
 
-// Native gateway loop keys: the complete set the gateway requires before it
-// mounts each loop. Optional loop keys (such as `IRC_PORT` or
-// `FEISHU_API_BASE`) stay off these lists.
+// Native gateway loop outbound configuration keys. Ingress credentials stay
+// in `required_secret_keys`; BlueBubbles derives its callback credential from
+// the outbound server password, so `BLUEBUBBLES_WEBHOOK_TOKEN` is an ingress
+// key and not a mandatory `BlueBubblesConfig::new` input. Home Assistant's
+// `HomeAssistantConfig::new` takes its webhook secret as a constructor
+// input, so `HOME_ASSISTANT_WEBHOOK_TOKEN` appears in both its ingress and
+// outbound lists. Optional loop keys (such as `IRC_PORT`, `FEISHU_API_BASE`,
+// or the optional ntfy bearer token) stay off these lists.
 const DINGTALK_OUTBOUND: &[&str] = &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"];
 const FEISHU_OUTBOUND: &[&str] = &[
     "FEISHU_APP_ID",
@@ -681,6 +722,12 @@ const EMAIL_OUTBOUND: &[&str] = &[
 ];
 const IRC_OUTBOUND: &[&str] = &["IRC_SERVER", "IRC_NICK", "IRC_CHANNEL"];
 const SIMPLEX_OUTBOUND: &[&str] = &["SIMPLEX_WS_URL"];
+const BLUEBUBBLES_OUTBOUND: &[&str] = &["BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_SERVER_PASSWORD"];
+const HOME_ASSISTANT_OUTBOUND: &[&str] = &[
+    "HOME_ASSISTANT_API_BASE",
+    "HOME_ASSISTANT_ACCESS_TOKEN",
+    "HOME_ASSISTANT_WEBHOOK_TOKEN",
+];
 
 // Platforms whose outbound adapters are constructed from programmatically
 // supplied configuration; no environment keys configure their outbound
@@ -862,7 +909,7 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         slug: "line",
         display_name: "LINE",
         webhook_path: Some("/webhooks/line"),
-        tier: PlatformTransportTier::GatewayRelay,
+        tier: PlatformTransportTier::NativeGatewayLoop,
         capabilities: PUSH_ONLY,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: LINE_SECRETS,
@@ -872,17 +919,17 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         slug: "bluebubbles",
         display_name: "BlueBubbles",
         webhook_path: Some("/webhooks/bluebubbles"),
-        tier: PlatformTransportTier::GatewayRelay,
+        tier: PlatformTransportTier::NativeGatewayLoop,
         capabilities: PUSH_ONLY,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: BLUEBUBBLES_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
+        outbound_config_keys: BLUEBUBBLES_OUTBOUND,
     },
     PlatformDescriptor {
         slug: "ntfy",
         display_name: "ntfy",
         webhook_path: Some("/webhooks/ntfy"),
-        tier: PlatformTransportTier::GatewayRelay,
+        tier: PlatformTransportTier::NativeGatewayLoop,
         capabilities: PUSH_ONLY,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: NTFY_SECRETS,
@@ -912,11 +959,11 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         slug: "home_assistant",
         display_name: "Home Assistant",
         webhook_path: Some("/webhooks/home_assistant"),
-        tier: PlatformTransportTier::GatewayRelay,
+        tier: PlatformTransportTier::NativeGatewayLoop,
         capabilities: PUSH_ONLY,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: HOME_ASSISTANT_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
+        outbound_config_keys: HOME_ASSISTANT_OUTBOUND,
     },
 ];
 
@@ -979,8 +1026,18 @@ mod tests {
         "/webhooks/home_assistant",
     ];
 
-    const EXPECTED_NATIVE_GATEWAY_LOOPS: [&str; 7] = [
-        "dingtalk", "feishu", "wecom", "sms", "email", "irc", "simplex",
+    const EXPECTED_NATIVE_GATEWAY_LOOPS: [&str; 11] = [
+        "dingtalk",
+        "feishu",
+        "wecom",
+        "sms",
+        "email",
+        "irc",
+        "simplex",
+        "line",
+        "bluebubbles",
+        "ntfy",
+        "home_assistant",
     ];
 
     #[test]
@@ -1021,7 +1078,7 @@ mod tests {
 
     #[test]
     fn tier_counts_match_the_mounted_catalog() {
-        assert_eq!(PlatformRegistry::counts(), (4, 5, 7, 7, 23));
+        assert_eq!(PlatformRegistry::counts(), (4, 5, 11, 3, 23));
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::NativeBidirectional).len(),
             1
@@ -1036,11 +1093,11 @@ mod tests {
         );
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::NativeGatewayLoop).len(),
-            7
+            11
         );
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::GatewayRelay).len(),
-            7
+            3
         );
 
         let total: usize = PlatformTransportTier::ALL
@@ -1257,7 +1314,7 @@ mod tests {
             }
         }
         assert_eq!(ingress_keys.len(), 22);
-        assert_eq!(outbound_keys.len(), 39);
+        assert_eq!(outbound_keys.len(), 44);
     }
 
     /// Exact per-platform ingress and outbound key sets, pinned against the
@@ -1361,11 +1418,23 @@ mod tests {
                 &["LINE_CHANNEL_SECRET"],
                 &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"],
             ),
-            ("bluebubbles", &["BLUEBUBBLES_WEBHOOK_TOKEN"], &[]),
+            (
+                "bluebubbles",
+                &["BLUEBUBBLES_WEBHOOK_TOKEN"],
+                &["BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_SERVER_PASSWORD"],
+            ),
             ("ntfy", &["NTFY_WEBHOOK_TOKEN"], &["NTFY_SERVER_URL"]),
             ("weixin", &["WEIXIN_WEBHOOK_TOKEN"], &[]),
             ("qq", &["QQ_WEBHOOK_TOKEN"], &[]),
-            ("home_assistant", &["HOME_ASSISTANT_WEBHOOK_TOKEN"], &[]),
+            (
+                "home_assistant",
+                &["HOME_ASSISTANT_WEBHOOK_TOKEN"],
+                &[
+                    "HOME_ASSISTANT_API_BASE",
+                    "HOME_ASSISTANT_ACCESS_TOKEN",
+                    "HOME_ASSISTANT_WEBHOOK_TOKEN",
+                ],
+            ),
         ];
         for (slug, ingress, outbound) in expected {
             let Some(descriptor) = PlatformRegistry::find(slug) else {
@@ -1523,13 +1592,14 @@ mod tests {
             first.ends_with(
                 "\"slug\":\"home_assistant\",\"display_name\":\"Home Assistant\",\
                  \"webhook_path\":\"/webhooks/home_assistant\",\
-                 \"tier\":\"gateway_relay\",\
+                 \"tier\":\"native_gateway_loop\",\
                  \"capabilities\":{\"supports_threads\":false,\"supports_media\":false,\
                  \"supports_slash_commands\":false,\"supports_approvals\":false,\
                  \"supports_outbound_push\":true,\"ack_deadline_ms\":null},\
                  \"default_parity_tier\":\"ported\",\
                  \"required_secret_keys\":[\"HOME_ASSISTANT_WEBHOOK_TOKEN\"],\
-                 \"outbound_config_keys\":[]}]"
+                 \"outbound_config_keys\":[\"HOME_ASSISTANT_API_BASE\",\
+                 \"HOME_ASSISTANT_ACCESS_TOKEN\",\"HOME_ASSISTANT_WEBHOOK_TOKEN\"]}]"
             ),
             "{first}"
         );

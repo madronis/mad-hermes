@@ -19,6 +19,7 @@ use hermes_tools::{Tool, ToolContext, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::real_profile::ensure_real_profile_route;
 use crate::{BrowserSessionManager, CdpTransport};
 
 /// Maximum number of dialogs retained for one browser session.
@@ -961,6 +962,7 @@ impl Tool for BrowserDialogTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_real_profile_route(&ctx.hermes_home)?;
         self.run(&args, ctx).await
     }
 }

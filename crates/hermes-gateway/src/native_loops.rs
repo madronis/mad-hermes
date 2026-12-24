@@ -1,21 +1,23 @@
 //! Supervised native platform loops mounted inside the gateway.
 //!
-//! Seven platforms run a native loop next to their relay webhook route:
+//! Eleven platforms run a native loop next to their relay webhook route:
 //!
 //! - IRC keeps a registered TLS client connection (plaintext only to a literal
 //!   loopback bouncer) and answers `PRIVMSG` traffic on the same socket.
 //! - SimpleX keeps a WebSocket connection to a loopback SimpleX CLI and
 //!   answers `newChatItem` events with `/s` send commands.
-//! - DingTalk, Feishu, WeCom, SMS (Twilio), and Email accept signed vendor
-//!   callbacks on `POST /native/webhooks/{platform}` and reply through the
-//!   vendor REST API.
+//! - DingTalk, Feishu, WeCom, SMS (Twilio), Email, LINE, BlueBubbles, ntfy,
+//!   and Home Assistant accept signed or authenticated vendor callbacks on
+//!   `POST /native/webhooks/{platform}` and reply through the vendor REST API.
 //!
 //! Every loop is mounted only when its configuration keys are present. A
 //! partially configured or invalid loop fails gateway startup closed with an
-//! error that names the missing keys but never their values. Inbound
-//! messages are gated by the gateway pairing registry and `allow_from`, run
-//! through the shared turn controls, and every loop stops when the gateway
-//! shutdown signal flips.
+//! error that names the missing keys but never their values. LINE, BlueBubbles,
+//! ntfy, and Home Assistant keep their outbound-only transports available
+//! when their complete outbound credentials are present without native
+//! ingress. Inbound messages are gated by the gateway pairing registry and
+//! `allow_from`, run through the shared turn controls, and every loop stops
+//! when the gateway shutdown signal flips.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -43,9 +45,11 @@ use hermes_platforms::simplex::{
 };
 use hermes_platforms::sms::{SMS_SIGNATURE_HEADER, SmsInbound};
 use hermes_platforms::{
-    DeliveryLedger, DingTalkAdapter, DingTalkConfig, EmailAdapter, EmailConfig, EmailInbound,
-    FeishuAdapter, FeishuConfig, InboundMessage, IrcConfig, IrcMessage, SimpleXAdapter,
-    SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter, WecomConfig,
+    BlueBubblesAdapter, BlueBubblesConfig, DeliveryLedger, DingTalkAdapter, DingTalkConfig,
+    EmailAdapter, EmailConfig, EmailInbound, FeishuAdapter, FeishuConfig, HomeAssistantAdapter,
+    HomeAssistantConfig, InboundMessage, IrcConfig, IrcMessage, LineAdapter, LineConfig,
+    NtfyAdapter, NtfyConfig, SimpleXAdapter, SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter,
+    WecomConfig,
 };
 use hermes_security::{PairingGate, Redactor};
 use serde_json::{Value, json};
@@ -95,6 +99,8 @@ const NATIVE_LOOP_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 // inclusive 600-second boundary.
 const WECOM_REPLAY_TTL: Duration = Duration::from_secs(601);
 const WECOM_REPLAY_CAPACITY: usize = 4_096;
+const NATIVE_EVENT_REPLAY_TTL: Duration = Duration::from_secs(601);
+const NATIVE_EVENT_REPLAY_CAPACITY: usize = 4_096;
 const NATIVE_REPLAY_LEDGER_FILENAME: &str = "native-replay-ledger.json";
 
 const IRC_PLACEHOLDER_RELAY_URL: &str = "https://irc-relay.example.invalid";
@@ -115,7 +121,7 @@ const NATIVE_APPROVER_DENIED_NOTICE: &str =
 const NATIVE_APPROVALS_UNSUPPORTED_NOTICE: &str =
     "Approval policy changes are not available on this platform; no approval state was changed.";
 
-/// One of the seven platforms served by a native gateway loop.
+/// One of the eleven platforms served by a native gateway loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeLoopPlatform {
     /// DingTalk robot callbacks with REST replies.
@@ -132,11 +138,19 @@ pub enum NativeLoopPlatform {
     Irc,
     /// Loopback SimpleX CLI WebSocket connection.
     Simplex,
+    /// LINE Messaging API webhooks with push replies.
+    Line,
+    /// BlueBubbles message webhooks with REST replies.
+    BlueBubbles,
+    /// ntfy message callbacks with topic publishes.
+    Ntfy,
+    /// Home Assistant webhook events with notify service replies.
+    HomeAssistant,
 }
 
 impl NativeLoopPlatform {
     /// Every native loop platform in canonical registry order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::DingTalk,
         Self::Feishu,
         Self::Wecom,
@@ -144,6 +158,10 @@ impl NativeLoopPlatform {
         Self::Email,
         Self::Irc,
         Self::Simplex,
+        Self::Line,
+        Self::BlueBubbles,
+        Self::Ntfy,
+        Self::HomeAssistant,
     ];
 
     /// Canonical registry slug.
@@ -156,6 +174,10 @@ impl NativeLoopPlatform {
             Self::Email => "email",
             Self::Irc => "irc",
             Self::Simplex => "simplex",
+            Self::Line => "line",
+            Self::BlueBubbles => "bluebubbles",
+            Self::Ntfy => "ntfy",
+            Self::HomeAssistant => "home_assistant",
         }
     }
 
@@ -169,6 +191,10 @@ impl NativeLoopPlatform {
             Self::Email => "Email",
             Self::Irc => "IRC",
             Self::Simplex => "SimpleX",
+            Self::Line => "LINE",
+            Self::BlueBubbles => "BlueBubbles",
+            Self::Ntfy => "ntfy",
+            Self::HomeAssistant => "Home Assistant",
         }
     }
 
@@ -181,8 +207,9 @@ impl NativeLoopPlatform {
 
     /// Keys that must all be present before the loop mounts.
     ///
-    /// This is the registry's outbound configuration key list for the
-    /// platform.
+    /// This is the complete native mount list. The registry's outbound
+    /// configuration list can be a subset when the callback credential is
+    /// derived from an outbound secret, as it is for BlueBubbles.
     pub const fn required_keys(self) -> &'static [&'static str] {
         match self {
             Self::DingTalk => &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"],
@@ -212,6 +239,18 @@ impl NativeLoopPlatform {
             ],
             Self::Irc => &["IRC_SERVER", "IRC_NICK", "IRC_CHANNEL"],
             Self::Simplex => &["SIMPLEX_WS_URL"],
+            Self::Line => &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"],
+            Self::BlueBubbles => &[
+                "BLUEBUBBLES_SERVER_URL",
+                "BLUEBUBBLES_SERVER_PASSWORD",
+                "BLUEBUBBLES_WEBHOOK_TOKEN",
+            ],
+            Self::Ntfy => &["NTFY_SERVER_URL", "NTFY_WEBHOOK_TOKEN"],
+            Self::HomeAssistant => &[
+                "HOME_ASSISTANT_API_BASE",
+                "HOME_ASSISTANT_ACCESS_TOKEN",
+                "HOME_ASSISTANT_WEBHOOK_TOKEN",
+            ],
         }
     }
 
@@ -220,7 +259,15 @@ impl NativeLoopPlatform {
         match self {
             Self::Feishu => &["FEISHU_API_BASE"],
             Self::Irc => &["IRC_PORT", "IRC_SERVER_PASSWORD", "IRC_SASL_PASSWORD"],
-            Self::DingTalk | Self::Wecom | Self::Sms | Self::Email | Self::Simplex => &[],
+            Self::Line => &["LINE_API_BASE"],
+            Self::Ntfy => &["NTFY_AUTH_TOKEN"],
+            Self::DingTalk
+            | Self::Wecom
+            | Self::Sms
+            | Self::Email
+            | Self::Simplex
+            | Self::BlueBubbles
+            | Self::HomeAssistant => &[],
         }
     }
 
@@ -228,7 +275,11 @@ impl NativeLoopPlatform {
     ///
     /// Keys shared with other features stay off this list: the relay webhook
     /// tokens and the `TWILIO_*` credentials used by the telephony skill do
-    /// not mount a native loop on their own.
+    /// not mount a native loop on their own. LINE, BlueBubbles, ntfy, and
+    /// Home Assistant are the exceptions that prove the rule: their shared
+    /// or optional outbound credentials alone are usable without native
+    /// ingress, so [`NativeLoopPlatform::is_requested`] treats a complete
+    /// outbound-only key set as an outbound-only deployment.
     pub const fn activation_keys(self) -> &'static [&'static str] {
         match self {
             Self::DingTalk => &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"],
@@ -256,6 +307,66 @@ impl NativeLoopPlatform {
                 "IRC_SASL_PASSWORD",
             ],
             Self::Simplex => &["SIMPLEX_WS_URL"],
+            Self::Line => &[
+                "LINE_CHANNEL_ACCESS_TOKEN",
+                "LINE_CHANNEL_SECRET",
+                "LINE_API_BASE",
+            ],
+            Self::BlueBubbles => &[
+                "BLUEBUBBLES_SERVER_URL",
+                "BLUEBUBBLES_SERVER_PASSWORD",
+                "BLUEBUBBLES_WEBHOOK_TOKEN",
+            ],
+            Self::Ntfy => &["NTFY_SERVER_URL", "NTFY_WEBHOOK_TOKEN"],
+            Self::HomeAssistant => &[
+                "HOME_ASSISTANT_API_BASE",
+                "HOME_ASSISTANT_ACCESS_TOKEN",
+                "HOME_ASSISTANT_WEBHOOK_TOKEN",
+            ],
+        }
+    }
+
+    /// Whether the configured keys request this loop.
+    ///
+    /// Most loops mount when any activation key is present so a partial
+    /// configuration fails closed. LINE mounts when its native-only API base
+    /// override is present or when both shared channel credentials are
+    /// present, leaving relay-only and outbound-only LINE deployments alone.
+    /// BlueBubbles mounts when its callback token is present, or when its
+    /// outbound URL and password are only partially configured. A complete
+    /// outbound pair without `BLUEBUBBLES_WEBHOOK_TOKEN` stays outbound-only.
+    /// ntfy mounts only when both its server URL and callback token are
+    /// present, so outbound-only and relay-only ntfy deployments stay
+    /// unmounted. Home Assistant mounts when its callback token appears with
+    /// at least one native-only credential, or when its native-only pair is
+    /// only partially configured; relay-only and complete outbound-only
+    /// deployments stay unmounted.
+    pub fn is_requested(self, secrets: &SecretScope) -> bool {
+        match self {
+            Self::Line => {
+                secrets.get("LINE_API_BASE").is_some()
+                    || (secrets.get("LINE_CHANNEL_ACCESS_TOKEN").is_some()
+                        && secrets.get("LINE_CHANNEL_SECRET").is_some())
+            }
+            Self::BlueBubbles => {
+                secrets.get("BLUEBUBBLES_WEBHOOK_TOKEN").is_some()
+                    || (secrets.get("BLUEBUBBLES_SERVER_URL").is_some()
+                        != secrets.get("BLUEBUBBLES_SERVER_PASSWORD").is_some())
+            }
+            Self::Ntfy => {
+                secrets.get("NTFY_SERVER_URL").is_some()
+                    && secrets.get("NTFY_WEBHOOK_TOKEN").is_some()
+            }
+            Self::HomeAssistant => {
+                let api_base = secrets.get("HOME_ASSISTANT_API_BASE").is_some();
+                let access_token = secrets.get("HOME_ASSISTANT_ACCESS_TOKEN").is_some();
+                let webhook = secrets.get("HOME_ASSISTANT_WEBHOOK_TOKEN").is_some();
+                (webhook && (api_base || access_token)) || (api_base != access_token)
+            }
+            _ => self
+                .activation_keys()
+                .iter()
+                .any(|key| secrets.get(key).is_some()),
         }
     }
 
@@ -274,6 +385,13 @@ impl NativeLoopPlatform {
             Self::Email => &["EMAIL_API_KEY", "EMAIL_WEBHOOK_TOKEN"],
             Self::Irc => &["IRC_SERVER_PASSWORD", "IRC_SASL_PASSWORD"],
             Self::Simplex => &[],
+            Self::Line => &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"],
+            Self::BlueBubbles => &["BLUEBUBBLES_SERVER_PASSWORD", "BLUEBUBBLES_WEBHOOK_TOKEN"],
+            Self::Ntfy => &["NTFY_AUTH_TOKEN", "NTFY_WEBHOOK_TOKEN"],
+            Self::HomeAssistant => &[
+                "HOME_ASSISTANT_ACCESS_TOKEN",
+                "HOME_ASSISTANT_WEBHOOK_TOKEN",
+            ],
         }
     }
 
@@ -285,6 +403,10 @@ impl NativeLoopPlatform {
             Self::Wecom => Some("/native/webhooks/wecom"),
             Self::Sms => Some("/native/webhooks/sms"),
             Self::Email => Some("/native/webhooks/email"),
+            Self::Line => Some("/native/webhooks/line"),
+            Self::BlueBubbles => Some("/native/webhooks/bluebubbles"),
+            Self::Ntfy => Some("/native/webhooks/ntfy"),
+            Self::HomeAssistant => Some("/native/webhooks/home_assistant"),
             Self::Irc | Self::Simplex => None,
         }
     }
@@ -298,12 +420,18 @@ impl NativeLoopPlatform {
     ///
     /// DingTalk and Feishu callbacks do not carry a trustworthy direct-chat
     /// marker through the adapters, so they are treated as shared chats.
+    /// LINE group (`C...`) and room (`R...`) targets are shared; BlueBubbles
+    /// chat GUIDs identify direct chats with a `-` kind segment. ntfy topics
+    /// are shared broadcast channels, and every Home Assistant conversation
+    /// is a shared chat keyed per entity, never a DM.
     pub fn chat_type(self, channel_id: &str) -> &'static str {
         let shared = match self {
             Self::Irc => channel_id.starts_with('#') || channel_id.starts_with('&'),
             Self::Simplex => channel_id.starts_with('#'),
-            Self::DingTalk | Self::Feishu => true,
+            Self::DingTalk | Self::Feishu | Self::Ntfy | Self::HomeAssistant => true,
             Self::Wecom | Self::Sms | Self::Email => false,
+            Self::Line => channel_id.starts_with('C') || channel_id.starts_with('R'),
+            Self::BlueBubbles => !channel_id.contains(";-;"),
         };
         if shared { "group" } else { "dm" }
     }
@@ -368,8 +496,12 @@ impl NativeInboundTurn {
     }
 
     /// Attach the provider event identifier used to reject replayed callbacks.
+    ///
+    /// Provider identifiers are canonicalized at this ingress boundary so the
+    /// in-memory replay cache and durable delivery ledger share one exact key.
     pub fn with_event_id(mut self, event_id: impl Into<String>) -> Self {
-        self.event_id = Some(event_id.into());
+        let event_id = event_id.into();
+        self.event_id = Some(event_id.trim().to_owned());
         self
     }
 
@@ -729,6 +861,10 @@ enum NativePushAdapter {
     Wecom(Box<NativeWecom>),
     Sms(Box<SmsAdapter>),
     Email(Box<EmailAdapter>),
+    Line(Box<NativeLine>),
+    BlueBubbles(Box<NativeBlueBubbles>),
+    Ntfy(Box<NativeNtfy>),
+    HomeAssistant(Box<NativeHomeAssistant>),
 }
 
 /// WeCom adapter plus the replay guard its signed plaintext callbacks need.
@@ -782,6 +918,148 @@ fn wecom_replay_key(timestamp: &str, nonce: &str, signature: &str) -> [u8; 32] {
     key
 }
 
+/// Bounded TTL cache of authorized callback event identifiers.
+///
+/// LINE callbacks carry no adapter-owned replay guard, BlueBubbles event
+/// GUIDs are independently retried by the vendor, and ntfy and Home Assistant
+/// callbacks carry plain provider event identifiers, so a duplicate callback
+/// is refused before it can occupy the ingress queue. Only senders that
+/// passed authorization may claim capacity here. The durable [`ReplayLedger`]
+/// still records every authorized identifier that reaches a turn.
+struct NativeEventReplay {
+    seen: Mutex<HashMap<[u8; 32], Instant>>,
+    capacity: usize,
+}
+
+impl NativeEventReplay {
+    fn new() -> Self {
+        Self::with_capacity(NATIVE_EVENT_REPLAY_CAPACITY)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            seen: Mutex::new(HashMap::new()),
+            capacity,
+        }
+    }
+
+    /// Claim every event identifier in `items`, refusing the whole batch if
+    /// any identifier is already present or repeats inside the batch.
+    fn claim_items(&self, items: &[NativePushItem]) -> bool {
+        let Some(event_ids) = items
+            .iter()
+            .map(|item| item.turn.event_id.as_deref())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        if event_ids.is_empty() {
+            return true;
+        }
+        let now = Instant::now();
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.retain(|_, recorded| {
+            now.saturating_duration_since(*recorded) < NATIVE_EVENT_REPLAY_TTL
+        });
+        let mut keys = Vec::with_capacity(event_ids.len());
+        for event_id in event_ids {
+            let key = native_event_replay_key(event_id);
+            if seen.contains_key(&key) || keys.contains(&key) {
+                return false;
+            }
+            keys.push(key);
+        }
+        while seen.len().saturating_add(keys.len()) > self.capacity {
+            let Some(oldest) = seen
+                .iter()
+                .min_by_key(|(_, recorded)| **recorded)
+                .map(|(digest, _)| *digest)
+            else {
+                break;
+            };
+            seen.remove(&oldest);
+        }
+        for key in keys {
+            seen.insert(key, now);
+        }
+        true
+    }
+}
+
+fn native_event_replay_key(event_id: &str) -> [u8; 32] {
+    let event_id = event_id.trim();
+    let mut digest = Sha256::new();
+    digest.update(
+        u64::try_from(event_id.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    digest.update(event_id.as_bytes());
+    let mut key = [0_u8; 32];
+    key.copy_from_slice(&digest.finalize());
+    key
+}
+
+/// LINE adapter plus the replay guard its signed webhook needs.
+struct NativeLine {
+    adapter: LineAdapter,
+    replay: NativeEventReplay,
+}
+
+impl NativeLine {
+    fn new(adapter: LineAdapter) -> Self {
+        Self {
+            adapter,
+            replay: NativeEventReplay::new(),
+        }
+    }
+}
+
+/// BlueBubbles adapter plus the replay guard its message GUIDs need.
+struct NativeBlueBubbles {
+    adapter: BlueBubblesAdapter,
+    replay: NativeEventReplay,
+}
+
+impl NativeBlueBubbles {
+    fn new(adapter: BlueBubblesAdapter) -> Self {
+        Self {
+            adapter,
+            replay: NativeEventReplay::new(),
+        }
+    }
+}
+
+/// ntfy adapter plus the replay guard its provider event ids need.
+struct NativeNtfy {
+    adapter: NtfyAdapter,
+    replay: NativeEventReplay,
+}
+
+impl NativeNtfy {
+    fn new(adapter: NtfyAdapter) -> Self {
+        Self {
+            adapter,
+            replay: NativeEventReplay::new(),
+        }
+    }
+}
+
+/// Home Assistant adapter plus the replay guard its event ids need.
+struct NativeHomeAssistant {
+    adapter: HomeAssistantAdapter,
+    replay: NativeEventReplay,
+}
+
+impl NativeHomeAssistant {
+    fn new(adapter: HomeAssistantAdapter) -> Self {
+        Self {
+            adapter,
+            replay: NativeEventReplay::new(),
+        }
+    }
+}
+
 impl NativePushAdapter {
     fn platform(&self) -> NativeLoopPlatform {
         match self {
@@ -790,6 +1068,27 @@ impl NativePushAdapter {
             Self::Wecom(_) => NativeLoopPlatform::Wecom,
             Self::Sms(_) => NativeLoopPlatform::Sms,
             Self::Email(_) => NativeLoopPlatform::Email,
+            Self::Line(_) => NativeLoopPlatform::Line,
+            Self::BlueBubbles(_) => NativeLoopPlatform::BlueBubbles,
+            Self::Ntfy(_) => NativeLoopPlatform::Ntfy,
+            Self::HomeAssistant(_) => NativeLoopPlatform::HomeAssistant,
+        }
+    }
+
+    /// Claim adapter-level replay identifiers before an accepted callback is
+    /// queued. Platforms with adapter-owned replay guards or durable
+    /// dispatch-ledger claims return `true`.
+    fn claim_ingress_replay(&self, items: &[NativePushItem]) -> bool {
+        match self {
+            Self::Line(line) => line.replay.claim_items(items),
+            Self::BlueBubbles(bluebubbles) => bluebubbles.replay.claim_items(items),
+            Self::Ntfy(ntfy) => ntfy.replay.claim_items(items),
+            Self::HomeAssistant(home_assistant) => home_assistant.replay.claim_items(items),
+            Self::DingTalk(_)
+            | Self::Feishu(_)
+            | Self::Wecom(_)
+            | Self::Sms(_)
+            | Self::Email(_) => true,
         }
     }
 }
@@ -832,12 +1131,14 @@ impl NativeLoopConfig {
 
     /// Load every requested native loop from the gateway secret scope.
     ///
-    /// A loop is requested when any of its
-    /// [`NativeLoopPlatform::activation_keys`] is present. A requested loop
-    /// must have every [`NativeLoopPlatform::required_keys`] entry and valid
-    /// values; Email additionally requires `EMAIL_TRUST_FROM_HEADER=true`.
-    /// Startup fails closed otherwise, and the error names keys but never
-    /// values.
+    /// A loop is requested according to [`NativeLoopPlatform::is_requested`],
+    /// which for most platforms means any
+    /// [`NativeLoopPlatform::activation_keys`] entry is present. LINE and
+    /// BlueBubbles deliberately leave complete outbound-only credential pairs
+    /// unmounted. A requested loop must have every
+    /// [`NativeLoopPlatform::required_keys`] entry and valid values; Email
+    /// additionally requires `EMAIL_TRUST_FROM_HEADER=true`. Startup fails
+    /// closed otherwise, and the error names keys but never values.
     pub fn from_secret_scope(secrets: &SecretScope) -> HermesResult<Self> {
         let mut config = Self::new();
         for platform in NativeLoopPlatform::ALL {
@@ -848,11 +1149,7 @@ impl NativeLoopConfig {
             }
         }
         for platform in NativeLoopPlatform::ALL {
-            let requested = platform
-                .activation_keys()
-                .iter()
-                .any(|key| secrets.get(key).is_some());
-            if !requested {
+            if !platform.is_requested(secrets) {
                 continue;
             }
             let missing: Vec<&str> = platform
@@ -938,6 +1235,41 @@ impl NativeLoopConfig {
                 self.simplex = Some(SimplexLoopConfig::new(value("SIMPLEX_WS_URL")?.as_str())?);
                 Ok(())
             }
+            NativeLoopPlatform::Line => {
+                let mut line = LineConfig::new(
+                    value("LINE_CHANNEL_ACCESS_TOKEN")?.as_str(),
+                    value("LINE_CHANNEL_SECRET")?.as_str(),
+                )?;
+                if let Some(base) = secrets.get("LINE_API_BASE") {
+                    line = line.with_api_base(base.as_str())?;
+                }
+                self.insert_line(line)
+            }
+            NativeLoopPlatform::BlueBubbles => {
+                let bluebubbles = BlueBubblesConfig::new(
+                    value("BLUEBUBBLES_SERVER_URL")?.as_str(),
+                    value("BLUEBUBBLES_SERVER_PASSWORD")?.as_str(),
+                )?
+                .with_webhook_secret(value("BLUEBUBBLES_WEBHOOK_TOKEN")?.as_str())?;
+                self.insert_bluebubbles(bluebubbles)
+            }
+            NativeLoopPlatform::Ntfy => {
+                let mut ntfy = NtfyConfig::new()
+                    .with_server_url(value("NTFY_SERVER_URL")?.as_str())?
+                    .with_webhook_token(value("NTFY_WEBHOOK_TOKEN")?.as_str())?;
+                if let Some(token) = secrets.get("NTFY_AUTH_TOKEN") {
+                    ntfy = ntfy.with_auth_token(token.as_str())?;
+                }
+                self.insert_ntfy(ntfy)
+            }
+            NativeLoopPlatform::HomeAssistant => {
+                self.insert_home_assistant(HomeAssistantConfig::new_with_private_access(
+                    value("HOME_ASSISTANT_API_BASE")?.as_str(),
+                    value("HOME_ASSISTANT_ACCESS_TOKEN")?.as_str(),
+                    value("HOME_ASSISTANT_WEBHOOK_TOKEN")?.as_str(),
+                    false,
+                )?)
+            }
         }
     }
 
@@ -988,6 +1320,44 @@ impl NativeLoopConfig {
         Ok(())
     }
 
+    fn insert_line(&mut self, config: LineConfig) -> HermesResult<()> {
+        config.register_redaction(&mut self.redaction)?;
+        let adapter = LineAdapter::new(config, adapter_internal_secret())?;
+        self.insert_push(NativePushAdapter::Line(Box::new(NativeLine::new(adapter))));
+        Ok(())
+    }
+
+    fn insert_bluebubbles(&mut self, config: BlueBubblesConfig) -> HermesResult<()> {
+        config.register_redaction(&mut self.redaction)?;
+        let adapter = BlueBubblesAdapter::new(config, adapter_internal_secret())?;
+        self.insert_push(NativePushAdapter::BlueBubbles(Box::new(
+            NativeBlueBubbles::new(adapter),
+        )));
+        Ok(())
+    }
+
+    fn insert_ntfy(&mut self, config: NtfyConfig) -> HermesResult<()> {
+        if !config.has_webhook_token() {
+            return Err(HermesError::Config(
+                "the native ntfy loop requires NTFY_WEBHOOK_TOKEN to authenticate callbacks"
+                    .to_owned(),
+            ));
+        }
+        config.register_redaction(&mut self.redaction)?;
+        let adapter = NtfyAdapter::new(config)?;
+        self.insert_push(NativePushAdapter::Ntfy(Box::new(NativeNtfy::new(adapter))));
+        Ok(())
+    }
+
+    fn insert_home_assistant(&mut self, config: HomeAssistantConfig) -> HermesResult<()> {
+        config.register_redaction(&mut self.redaction)?;
+        let adapter = HomeAssistantAdapter::new(config, adapter_internal_secret())?;
+        self.insert_push(NativePushAdapter::HomeAssistant(Box::new(
+            NativeHomeAssistant::new(adapter),
+        )));
+        Ok(())
+    }
+
     fn insert_push(&mut self, adapter: NativePushAdapter) {
         self.push.insert(adapter.platform(), adapter);
     }
@@ -1025,6 +1395,30 @@ impl NativeLoopConfig {
         trust_from_header: bool,
     ) -> HermesResult<Self> {
         self.insert_email(config, trust_from_header)?;
+        Ok(self)
+    }
+
+    /// Mount the LINE Messaging API loop with an explicit configuration.
+    pub fn with_line(mut self, config: LineConfig) -> HermesResult<Self> {
+        self.insert_line(config)?;
+        Ok(self)
+    }
+
+    /// Mount the BlueBubbles loop with an explicit configuration.
+    pub fn with_bluebubbles(mut self, config: BlueBubblesConfig) -> HermesResult<Self> {
+        self.insert_bluebubbles(config)?;
+        Ok(self)
+    }
+
+    /// Mount the ntfy loop; `config` must carry the callback token.
+    pub fn with_ntfy(mut self, config: NtfyConfig) -> HermesResult<Self> {
+        self.insert_ntfy(config)?;
+        Ok(self)
+    }
+
+    /// Mount the Home Assistant loop with an explicit configuration.
+    pub fn with_home_assistant(mut self, config: HomeAssistantConfig) -> HermesResult<Self> {
+        self.insert_home_assistant(config)?;
         Ok(self)
     }
 
@@ -1199,6 +1593,7 @@ impl ReplayLedger {
     }
 
     fn claim(&self, platform: &str, event_id: &str) -> HermesResult<bool> {
+        let event_id = event_id.trim();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.load_failed {
             return Err(HermesError::Validation(
@@ -1257,7 +1652,27 @@ struct NativeDispatcher {
 
 impl NativeDispatcher {
     /// Authorize and run one inbound message, returning the reply to send.
+    ///
+    /// Pairing requests use the bounded ingress queue but never touch the
+    /// shared replay cache or durable ledger before the gate accepts a code.
+    /// Every other sender is authorized before an event identifier may claim
+    /// durable replay capacity.
     async fn dispatch(&self, turn: &NativeInboundTurn) -> Option<String> {
+        let action = control_action(&turn.text);
+        if let ControlAction::Pair(code) = &action {
+            return Some(
+                self.senders
+                    .pair(turn.platform, &turn.sender_id, code)
+                    .to_owned(),
+            );
+        }
+        if !self.senders.is_authorized(turn.platform, &turn.sender_id) {
+            tracing::debug!(
+                platform = turn.platform.slug(),
+                "dropping a native-loop message from an unpaired sender"
+            );
+            return None;
+        }
         if let Some(event_id) = turn.event_id.as_deref() {
             match self.replay.claim(turn.platform.slug(), event_id) {
                 Ok(true) => {}
@@ -1277,21 +1692,6 @@ impl NativeDispatcher {
                     return None;
                 }
             }
-        }
-        let action = control_action(&turn.text);
-        if let ControlAction::Pair(code) = &action {
-            return Some(
-                self.senders
-                    .pair(turn.platform, &turn.sender_id, code)
-                    .to_owned(),
-            );
-        }
-        if !self.senders.is_authorized(turn.platform, &turn.sender_id) {
-            tracing::debug!(
-                platform = turn.platform.slug(),
-                "dropping a native-loop message from an unpaired sender"
-            );
-            return None;
         }
         let _permit = if matches!(action, ControlAction::None | ControlAction::Discard) {
             let Ok(permit) = Arc::clone(&self.turn_permits).try_acquire_owned() else {
@@ -1402,6 +1802,7 @@ impl NativeLoopSupervisor {
         let ingress = (!endpoints.is_empty()).then(|| {
             native_ingress_router(NativeIngressState {
                 endpoints: Arc::new(endpoints),
+                senders: dispatcher.senders.clone(),
             })
         });
         Self {
@@ -2129,6 +2530,10 @@ fn parse_json_body(body: &[u8]) -> Result<Value, NativeRejection> {
     serde_json::from_slice(body).map_err(|_| NativeRejection::malformed_json())
 }
 
+fn webhook_parse_rejection(error: hermes_platforms::webhook::WebhookParseError) -> NativeRejection {
+    NativeRejection::new(StatusCode::BAD_REQUEST, error.message())
+}
+
 fn text_item(platform: NativeLoopPlatform, turn: NativeInboundTurn) -> NativePushItem {
     let target = if platform == NativeLoopPlatform::Wecom {
         format!("touser:{}", turn.sender_id)
@@ -2145,6 +2550,25 @@ fn text_items(platform: NativeLoopPlatform, messages: Vec<InboundMessage>) -> Ve
     messages
         .into_iter()
         .map(|message| text_item(platform, NativeInboundTurn::from_inbound(platform, message)))
+        .collect()
+}
+
+/// Convert authenticated inbound webhook records, preserving the provider
+/// event identifier used for replay rejection.
+fn webhook_items(
+    platform: NativeLoopPlatform,
+    messages: Vec<hermes_platforms::webhook::InboundWebhook>,
+) -> Vec<NativePushItem> {
+    messages
+        .into_iter()
+        .filter_map(|message| {
+            let event_id = message.event_id.clone()?;
+            let inbound = message.into_inbound_message(platform.slug())?;
+            Some(text_item(
+                platform,
+                NativeInboundTurn::from_inbound(platform, inbound).with_event_id(event_id),
+            ))
+        })
         .collect()
 }
 
@@ -2242,6 +2666,55 @@ impl NativePushAdapter {
                 return Ok(NativeIngress::Items(sms_items(platform, messages)));
             }
             Self::Email(adapter) => return Self::accept_email(adapter, headers, body),
+            Self::Line(line) => {
+                if !line
+                    .adapter
+                    .verify_webhook_signature(body, header_text(headers, "x-line-signature"))
+                {
+                    return Err(NativeRejection::unauthorized());
+                }
+                let messages =
+                    hermes_platforms::line::parse_gateway_webhook(&parse_json_body(body)?)
+                        .map_err(webhook_parse_rejection)?;
+                return Ok(NativeIngress::Items(webhook_items(platform, messages)));
+            }
+            Self::BlueBubbles(bluebubbles) => {
+                if !bluebubbles
+                    .adapter
+                    .verify_webhook_secret(header_text(headers, "x-bluebubbles-password"))
+                {
+                    return Err(NativeRejection::unauthorized());
+                }
+                let messages =
+                    hermes_platforms::bluebubbles::parse_gateway_webhook(&parse_json_body(body)?)
+                        .map_err(webhook_parse_rejection)?;
+                return Ok(NativeIngress::Items(webhook_items(platform, messages)));
+            }
+            Self::Ntfy(ntfy) => {
+                let Some(token) = bearer_token(headers) else {
+                    return Err(NativeRejection::unauthorized());
+                };
+                if !ntfy.adapter.verify_webhook_token(token) {
+                    return Err(NativeRejection::unauthorized());
+                }
+                let messages =
+                    hermes_platforms::ntfy::parse_gateway_webhook(&parse_json_body(body)?)
+                        .map_err(webhook_parse_rejection)?;
+                return Ok(NativeIngress::Items(webhook_items(platform, messages)));
+            }
+            Self::HomeAssistant(home_assistant) => {
+                let Some(token) = bearer_token(headers) else {
+                    return Err(NativeRejection::unauthorized());
+                };
+                if !home_assistant.adapter.verify_webhook_secret(token) {
+                    return Err(NativeRejection::unauthorized());
+                }
+                let messages = hermes_platforms::home_assistant::parse_gateway_webhook(
+                    &parse_json_body(body)?,
+                )
+                .map_err(webhook_parse_rejection)?;
+                return Ok(NativeIngress::Items(webhook_items(platform, messages)));
+            }
         };
         let messages = messages.map_err(|error| NativeRejection::from_error(&error))?;
         Ok(NativeIngress::Items(text_items(platform, messages)))
@@ -2291,6 +2764,18 @@ impl NativePushAdapter {
             (Self::Sms(adapter), NativeReplyTarget::Text(target)) => {
                 adapter.send_message(target, text).await
             }
+            (Self::Line(line), NativeReplyTarget::Text(target)) => {
+                line.adapter.send_message(target, text).await
+            }
+            (Self::BlueBubbles(bluebubbles), NativeReplyTarget::Text(target)) => {
+                bluebubbles.adapter.send_message(target, text).await
+            }
+            (Self::Ntfy(ntfy), NativeReplyTarget::Text(target)) => {
+                ntfy.adapter.send_message(target, text).await
+            }
+            (Self::HomeAssistant(home_assistant), NativeReplyTarget::Text(target)) => {
+                home_assistant.adapter.send_message(target, text).await
+            }
             (Self::Email(adapter), NativeReplyTarget::Email(message)) => {
                 if message.message_id.is_some() {
                     adapter.send_thread_reply(message, text).await
@@ -2316,6 +2801,7 @@ struct NativePushEndpoint {
 #[derive(Clone)]
 struct NativeIngressState {
     endpoints: Arc<BTreeMap<&'static str, NativePushEndpoint>>,
+    senders: NativeSenderPolicy,
 }
 
 fn native_ingress_router(state: NativeIngressState) -> Router {
@@ -2350,17 +2836,41 @@ async fn native_webhook(
         Ok(NativeIngress::Items(items)) => items,
         Err(rejection) => return native_error(rejection.status, rejection.message),
     };
-    let accepted = items.len();
-    if accepted > NATIVE_INGRESS_QUEUE_CAPACITY {
+    let parsed = items.len();
+    if parsed > NATIVE_INGRESS_QUEUE_CAPACITY {
         return native_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Native platform webhook batch exceeds the intake limit",
         );
     }
+    let mut replay_items = Vec::new();
+    let mut pairing_items = Vec::new();
+    for item in items {
+        if state
+            .senders
+            .is_authorized(item.turn.platform, &item.turn.sender_id)
+        {
+            replay_items.push(item);
+        } else if matches!(control_action(&item.turn.text), ControlAction::Pair(_)) {
+            // Pairing admission stays on the bounded ingress queue but cannot
+            // claim shared replay capacity until the gate accepts the code.
+            pairing_items.push(item);
+        } else {
+            tracing::debug!(
+                platform = item.turn.platform.slug(),
+                "dropping a native-loop callback from an unauthorized sender before replay claim"
+            );
+        }
+    }
+    let accepted = replay_items.len().saturating_add(pairing_items.len());
     if accepted > 0 {
         match endpoint.queue.try_reserve_many(accepted) {
             Ok(permits) => {
-                for (permit, item) in permits.zip(items) {
+                if !endpoint.adapter.claim_ingress_replay(&replay_items) {
+                    let rejection = NativeRejection::unauthorized();
+                    return native_error(rejection.status, rejection.message);
+                }
+                for (permit, item) in permits.zip(replay_items.into_iter().chain(pairing_items)) {
                     permit.send(item);
                 }
             }
@@ -2453,6 +2963,60 @@ mod tests {
     use super::*;
 
     use base64::Engine as _;
+    use hmac::{Hmac, Mac};
+
+    fn native_test_line_body(sender: &str, event_id: &str, text: &str) -> String {
+        json!({
+            "destination": "Uhermes",
+            "events": [{
+                "type": "message",
+                "timestamp": 1_700_000_000_000_i64,
+                "source": { "type": "user", "userId": sender },
+                "message": {
+                    "id": event_id,
+                    "type": "text",
+                    "text": text,
+                },
+            }],
+        })
+        .to_string()
+    }
+
+    fn native_test_line_signature(body: &str, secret: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    }
+
+    async fn native_test_line_response(
+        state: &NativeIngressState,
+        body: &str,
+        secret: &str,
+    ) -> (StatusCode, Value) {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-line-signature",
+            HeaderValue::from_str(&native_test_line_signature(body, secret)).unwrap(),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let response = native_webhook(
+            State(state.clone()),
+            Path("line".to_owned()),
+            Query(HashMap::new()),
+            headers,
+            Bytes::from(body.to_owned()),
+        )
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8_192)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, value)
+    }
 
     #[test]
     fn native_loop_keys_match_the_registry_mount_keys() {
@@ -2465,11 +3029,16 @@ mod tests {
                 hermes_platforms::PlatformTransportTier::NativeGatewayLoop,
                 "{platform}"
             );
-            assert_eq!(
-                descriptor.outbound_config_keys,
-                platform.required_keys(),
-                "{platform}"
-            );
+            for key in descriptor.outbound_config_keys {
+                assert!(platform.required_keys().contains(key), "{platform}: {key}");
+            }
+            for key in platform.required_keys() {
+                assert!(
+                    descriptor.outbound_config_keys.contains(key)
+                        || descriptor.required_secret_keys.contains(key),
+                    "{platform}: {key}"
+                );
+            }
             assert_eq!(
                 NativeLoopPlatform::from_slug(platform.slug()),
                 Some(platform)
@@ -2606,9 +3175,59 @@ mod tests {
         assert_eq!(NativeLoopPlatform::Simplex.chat_type("@7"), "dm");
         assert_eq!(NativeLoopPlatform::DingTalk.chat_type("cid-1"), "group");
         assert_eq!(NativeLoopPlatform::Sms.chat_type("+15550001111"), "dm");
+        assert_eq!(NativeLoopPlatform::Line.chat_type("Uallowed"), "dm");
+        assert_eq!(NativeLoopPlatform::Line.chat_type("Cgroup"), "group");
+        assert_eq!(NativeLoopPlatform::Line.chat_type("Rroom"), "group");
+        assert_eq!(
+            NativeLoopPlatform::BlueBubbles.chat_type("iMessage;-;+15550001111"),
+            "dm"
+        );
+        assert_eq!(
+            NativeLoopPlatform::BlueBubbles.chat_type("iMessage;+;chat123"),
+            "group"
+        );
+        assert_eq!(NativeLoopPlatform::Ntfy.chat_type("hermes_alerts"), "group");
+        assert_eq!(
+            NativeLoopPlatform::HomeAssistant.chat_type("light.kitchen"),
+            "group"
+        );
+        assert_eq!(
+            NativeLoopPlatform::HomeAssistant.chat_type("notify.mobile_app_phone"),
+            "group"
+        );
         let group = NativeInboundTurn::new(NativeLoopPlatform::Irc, "#hermes", "alice", "hi");
         let direct = NativeInboundTurn::new(NativeLoopPlatform::Irc, "alice", "alice", "hi");
         assert_ne!(group.session_id, direct.session_id);
+        let kitchen = NativeInboundTurn::new(
+            NativeLoopPlatform::HomeAssistant,
+            "light.kitchen",
+            "user_1",
+            "hi",
+        );
+        let garage = NativeInboundTurn::new(
+            NativeLoopPlatform::HomeAssistant,
+            "switch.garage",
+            "user_1",
+            "hi",
+        );
+        assert_ne!(kitchen.session_id, garage.session_id);
+        assert_eq!(kitchen.chat_type, "group");
+    }
+
+    #[test]
+    fn native_event_replay_claims_batches_all_or_none() {
+        let replay = NativeEventReplay::new();
+        let item = |event_id: &str| NativePushItem {
+            turn: NativeInboundTurn::new(NativeLoopPlatform::Line, "Uallowed", "Uallowed", "hi")
+                .with_event_id(event_id),
+            reply: NativeReplyTarget::Text("Uallowed".to_owned()),
+        };
+        assert!(replay.claim_items(&[item("event-a"), item("event-b")]));
+        assert!(!replay.claim_items(&[item("event-a")]));
+        assert!(replay.claim_items(&[item("event-c")]));
+        assert!(!replay.claim_items(&[item("event-c"), item("event-d")]));
+        assert!(replay.claim_items(&[item("event-d")]));
+        assert!(!replay.claim_items(&[item("event-d")]));
     }
 
     struct CountingTurnHandler {
@@ -3092,6 +3711,431 @@ mod tests {
         let redacted = config.redaction.redact(&format!("{server} {sasl}"));
         assert!(!redacted.contains(server), "{redacted}");
         assert!(!redacted.contains(sasl), "{redacted}");
+
+        let line_token = "native-line-access-sentinel";
+        let line_secret = "native-line-channel-sentinel";
+        let line = NativeLoopConfig::new()
+            .with_line(
+                LineConfig::new_with_private_access(
+                    "https://api.line.me",
+                    line_token,
+                    line_secret,
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let redacted = line
+            .redaction
+            .redact(&format!("{line_token} {line_secret}"));
+        assert!(!redacted.contains(line_token), "{redacted}");
+        assert!(!redacted.contains(line_secret), "{redacted}");
+
+        let bluebubbles_password = "native-bluebubbles-password-sentinel";
+        let bluebubbles_token = "native-bluebubbles-token-sentinel";
+        let bluebubbles = NativeLoopConfig::new()
+            .with_bluebubbles(
+                BlueBubblesConfig::new("https://bluebubbles.example.org", bluebubbles_password)
+                    .unwrap()
+                    .with_webhook_secret(bluebubbles_token)
+                    .unwrap(),
+            )
+            .unwrap();
+        let redacted = bluebubbles
+            .redaction
+            .redact(&format!("{bluebubbles_password} {bluebubbles_token}"));
+        assert!(!redacted.contains(bluebubbles_password), "{redacted}");
+        assert!(!redacted.contains(bluebubbles_token), "{redacted}");
+
+        let ntfy_auth = "native-ntfy-auth-sentinel";
+        let ntfy_webhook = "native-ntfy-webhook-sentinel";
+        let ntfy = NativeLoopConfig::new()
+            .with_ntfy(
+                NtfyConfig::new()
+                    .with_private_access(true)
+                    .with_server_url("http://127.0.0.1:8080")
+                    .unwrap()
+                    .with_auth_token(ntfy_auth)
+                    .unwrap()
+                    .with_webhook_token(ntfy_webhook)
+                    .unwrap(),
+            )
+            .unwrap();
+        let redacted = ntfy
+            .redaction
+            .redact(&format!("{ntfy_auth} {ntfy_webhook}"));
+        assert!(!redacted.contains(ntfy_auth), "{redacted}");
+        assert!(!redacted.contains(ntfy_webhook), "{redacted}");
+
+        let ha_access = "native-home-assistant-access-sentinel";
+        let ha_webhook = "native-home-assistant-webhook-sentinel";
+        let home_assistant = NativeLoopConfig::new()
+            .with_home_assistant(
+                HomeAssistantConfig::new_with_private_access(
+                    "http://127.0.0.1:8123",
+                    ha_access,
+                    ha_webhook,
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let redacted = home_assistant
+            .redaction
+            .redact(&format!("{ha_access} {ha_webhook}"));
+        assert!(!redacted.contains(ha_access), "{redacted}");
+        assert!(!redacted.contains(ha_webhook), "{redacted}");
+    }
+
+    #[test]
+    fn ntfy_and_home_assistant_activation_needs_complete_native_keys() {
+        let scope = |entries: &[(&str, &str)]| {
+            let mut secrets = SecretScope::in_memory();
+            for (key, value) in entries {
+                secrets.set(key, *value).unwrap();
+            }
+            secrets
+        };
+        // ntfy mounts only with both the server URL and callback token, so
+        // outbound-only, relay-only, and optional-token deployments stay down.
+        for entries in [
+            &[("NTFY_SERVER_URL", "https://ntfy.example.org")] as &[(&str, &str)],
+            &[("NTFY_WEBHOOK_TOKEN", "ntfy-token")],
+            &[
+                ("NTFY_SERVER_URL", "https://ntfy.example.org"),
+                ("NTFY_AUTH_TOKEN", "ntfy-auth"),
+            ],
+        ] {
+            assert!(
+                !NativeLoopPlatform::Ntfy.is_requested(&scope(entries)),
+                "ntfy was requested by {entries:?}"
+            );
+        }
+        assert!(NativeLoopPlatform::Ntfy.is_requested(&scope(&[
+            ("NTFY_SERVER_URL", "https://ntfy.example.org"),
+            ("NTFY_WEBHOOK_TOKEN", "ntfy-token"),
+        ])));
+
+        // Home Assistant stays down for relay-only and outbound-only
+        // deployments, and fails closed for partial native-only key sets.
+        for entries in [
+            &[("HOME_ASSISTANT_WEBHOOK_TOKEN", "ha-token")] as &[(&str, &str)],
+            &[
+                ("HOME_ASSISTANT_API_BASE", "https://ha.example.org"),
+                ("HOME_ASSISTANT_ACCESS_TOKEN", "ha-access"),
+            ],
+        ] {
+            assert!(
+                !NativeLoopPlatform::HomeAssistant.is_requested(&scope(entries)),
+                "home assistant was requested by {entries:?}"
+            );
+        }
+        for entries in [
+            &[("HOME_ASSISTANT_API_BASE", "https://ha.example.org")] as &[(&str, &str)],
+            &[("HOME_ASSISTANT_ACCESS_TOKEN", "ha-access")],
+            &[
+                ("HOME_ASSISTANT_API_BASE", "https://ha.example.org"),
+                ("HOME_ASSISTANT_WEBHOOK_TOKEN", "ha-token"),
+            ],
+            &[
+                ("HOME_ASSISTANT_ACCESS_TOKEN", "ha-access"),
+                ("HOME_ASSISTANT_WEBHOOK_TOKEN", "ha-token"),
+            ],
+            &[
+                ("HOME_ASSISTANT_API_BASE", "https://ha.example.org"),
+                ("HOME_ASSISTANT_ACCESS_TOKEN", "ha-access"),
+                ("HOME_ASSISTANT_WEBHOOK_TOKEN", "ha-token"),
+            ],
+        ] {
+            assert!(
+                NativeLoopPlatform::HomeAssistant.is_requested(&scope(entries)),
+                "home assistant was not requested by {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ntfy_loop_without_a_webhook_token_fails_closed() {
+        let error = NativeLoopConfig::new()
+            .with_ntfy(
+                NtfyConfig::new()
+                    .with_server_url("https://ntfy.example.org")
+                    .unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Config(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("NTFY_WEBHOOK_TOKEN"), "{message}");
+    }
+
+    /// LINE ingress rig with one authorized `line:Uallowed` sender, an adapter
+    /// replay of capacity one, and a dispatcher over a durable replay ledger.
+    struct NativeLineLedgerHarness {
+        pairing: Arc<Mutex<PairingGate>>,
+        state: NativeIngressState,
+        receiver: mpsc::Receiver<NativePushItem>,
+        dispatcher: NativeDispatcher,
+        adapter: Arc<NativePushAdapter>,
+        turns: Arc<AtomicU64>,
+        line_secret: &'static str,
+        _home: tempfile::TempDir,
+    }
+
+    fn native_line_ledger_harness(
+        pairing_seed: &[u8],
+        line_secret: &'static str,
+        line_token: &'static str,
+    ) -> NativeLineLedgerHarness {
+        let pairing = Arc::new(Mutex::new(PairingGate::new(pairing_seed).unwrap()));
+        let senders =
+            NativeSenderPolicy::new(Arc::clone(&pairing), vec!["line:Uallowed".to_owned()]);
+        let line = LineAdapter::new(
+            LineConfig::new_with_private_access(
+                "https://api.line.me",
+                line_token,
+                line_secret,
+                false,
+            )
+            .unwrap(),
+            adapter_internal_secret(),
+        )
+        .unwrap();
+        let adapter = Arc::new(NativePushAdapter::Line(Box::new(NativeLine {
+            adapter: line,
+            replay: NativeEventReplay::with_capacity(1),
+        })));
+        let (queue, receiver) = mpsc::channel(NATIVE_INGRESS_QUEUE_CAPACITY);
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            "line",
+            NativePushEndpoint {
+                adapter: Arc::clone(&adapter),
+                queue,
+            },
+        );
+        let state = NativeIngressState {
+            endpoints: Arc::new(endpoints),
+            senders: senders.clone(),
+        };
+        let turns = Arc::new(AtomicU64::new(0));
+        let home = tempfile::tempdir().unwrap();
+        let dispatcher = NativeDispatcher {
+            handler: Arc::new(CountingTurnHandler {
+                turns: Arc::clone(&turns),
+            }),
+            senders,
+            turn_permits: Arc::new(Semaphore::new(1)),
+            redaction: Arc::new(SecretScope::in_memory()),
+            replay: Arc::new(
+                ReplayLedger::with_capacity_for_test(
+                    home.path().join("native-replay-ledger.json"),
+                    8,
+                )
+                .unwrap(),
+            ),
+        };
+        NativeLineLedgerHarness {
+            pairing,
+            state,
+            receiver,
+            dispatcher,
+            adapter,
+            turns,
+            line_secret,
+            _home: home,
+        }
+    }
+
+    impl NativeLineLedgerHarness {
+        async fn callback(&self, body: &str) -> (StatusCode, Value) {
+            native_test_line_response(&self.state, body, self.line_secret).await
+        }
+
+        fn replay_len(&self) -> usize {
+            match self.adapter.as_ref() {
+                NativePushAdapter::Line(line) => line
+                    .replay
+                    .seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+                _ => 0,
+            }
+        }
+
+        fn ledger_len(&self) -> usize {
+            self.dispatcher
+                .replay
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ledger
+                .len()
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthorized_native_senders_cannot_poison_replay_or_durable_ledger() {
+        const LINE_SECRET: &str = "native-line-auth-before-replay-secret";
+        const LINE_TOKEN: &str = "native-line-auth-before-replay-token";
+        let mut harness =
+            native_line_ledger_harness(b"native-line-auth-before-replay", LINE_SECRET, LINE_TOKEN);
+
+        for index in 0..NATIVE_INGRESS_QUEUE_CAPACITY {
+            let body = native_test_line_body(
+                "Uintruder",
+                &format!("unauthorized-before-{index}"),
+                "unauthorized callback",
+            );
+            let (status, response) = harness.callback(&body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response, json!({ "accepted": 0 }));
+            assert!(harness.receiver.try_recv().is_err());
+        }
+        assert_eq!(harness.replay_len(), 0);
+        assert_eq!(harness.ledger_len(), 0);
+
+        let direct_unauthorized =
+            NativeInboundTurn::new(NativeLoopPlatform::Line, "Uintruder", "Uintruder", "direct")
+                .with_event_id("direct-unauthorized");
+        assert_eq!(
+            harness.dispatcher.dispatch(&direct_unauthorized).await,
+            None,
+            "unauthorized direct dispatch must not claim durable replay"
+        );
+        assert_eq!(harness.ledger_len(), 0);
+
+        let authorized =
+            native_test_line_body("Uallowed", "line-authorized-1", "authorized callback");
+        let (status, response) = harness.callback(&authorized).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response, json!({ "accepted": 1 }));
+        let item = harness.receiver.try_recv().unwrap();
+        assert!(
+            item.turn
+                .event_id
+                .as_deref()
+                .is_some_and(|event_id| event_id.ends_with(":line-authorized-1"))
+        );
+        assert_eq!(
+            harness.dispatcher.dispatch(&item.turn).await.as_deref(),
+            Some("handled")
+        );
+        assert_eq!(harness.turns.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.replay_len(), 1);
+        assert_eq!(harness.ledger_len(), 1);
+
+        for index in 0..NATIVE_INGRESS_QUEUE_CAPACITY {
+            let body = native_test_line_body(
+                "Uintruder",
+                &format!("unauthorized-after-{index}"),
+                "unauthorized callback",
+            );
+            let (status, response) = harness.callback(&body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response, json!({ "accepted": 0 }));
+            assert!(harness.receiver.try_recv().is_err());
+        }
+        assert_eq!(harness.replay_len(), 1);
+        assert_eq!(harness.ledger_len(), 1);
+
+        let (status, response) = harness.callback(&authorized).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response,
+            json!({ "error": "Native webhook authentication failed" })
+        );
+        assert!(harness.receiver.try_recv().is_err());
+        assert_eq!(harness.replay_len(), 1);
+        assert_eq!(harness.ledger_len(), 1);
+        assert_eq!(harness.turns.load(Ordering::SeqCst), 1);
+
+        let padded = native_test_line_body("Uallowed", "line-authorized-1 ", "authorized callback");
+        let (status, response) = harness.callback(&padded).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response,
+            json!({ "error": "Native webhook authentication failed" })
+        );
+        assert!(harness.receiver.try_recv().is_err());
+        assert_eq!(harness.replay_len(), 1);
+        assert_eq!(harness.ledger_len(), 1);
+        assert_eq!(harness.turns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn pairing_gate_graduates_native_senders_into_durable_ledger() {
+        const LINE_SECRET: &str = "native-line-pairing-graduation-secret";
+        const LINE_TOKEN: &str = "native-line-pairing-graduation-token";
+        let mut harness =
+            native_line_ledger_harness(b"native-line-pairing-graduation", LINE_SECRET, LINE_TOKEN);
+
+        let authorized =
+            native_test_line_body("Uallowed", "line-authorized-1", "authorized callback");
+        let (status, response) = harness.callback(&authorized).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response, json!({ "accepted": 1 }));
+        let item = harness.receiver.try_recv().unwrap();
+        assert_eq!(
+            harness.dispatcher.dispatch(&item.turn).await.as_deref(),
+            Some("handled")
+        );
+        assert_eq!(harness.turns.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.replay_len(), 1);
+        assert_eq!(harness.ledger_len(), 1);
+
+        let code = harness.pairing.lock().unwrap().issue_code().unwrap();
+        let pairing_body =
+            native_test_line_body("Unewpair", "line-pairing-1", &format!("/pair {code}"));
+        let (status, response) = harness.callback(&pairing_body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response, json!({ "accepted": 1 }));
+        assert_eq!(harness.replay_len(), 1);
+        let item = harness.receiver.try_recv().unwrap();
+        assert_eq!(
+            harness.dispatcher.dispatch(&item.turn).await.as_deref(),
+            Some(NATIVE_PAIRED_NOTICE)
+        );
+        assert_eq!(harness.ledger_len(), 1);
+        assert!(
+            harness
+                .pairing
+                .lock()
+                .unwrap()
+                .is_authorized("line", "Unewpair")
+        );
+
+        let paired = native_test_line_body("Unewpair", "line-paired-1", "paired callback");
+        let (status, response) = harness.callback(&paired).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response, json!({ "accepted": 1 }));
+        let item = harness.receiver.try_recv().unwrap();
+        assert_eq!(
+            harness.dispatcher.dispatch(&item.turn).await.as_deref(),
+            Some("handled")
+        );
+        assert_eq!(harness.turns.load(Ordering::SeqCst), 2);
+        assert_eq!(harness.ledger_len(), 2);
+    }
+
+    #[test]
+    fn native_event_replay_trims_provider_event_ids() {
+        let replay = NativeEventReplay::with_capacity(4);
+        let item = |event_id: &str| NativePushItem {
+            turn: NativeInboundTurn::new(NativeLoopPlatform::Line, "Uallowed", "Uallowed", "hi")
+                .with_event_id(event_id),
+            reply: NativeReplyTarget::Text("Uallowed".to_owned()),
+        };
+        assert_eq!(item("evt-1 ").turn.event_id.as_deref(), Some("evt-1"));
+        assert!(replay.claim_items(&[item("evt-1")]));
+        assert!(!replay.claim_items(&[item("evt-1 ")]));
+        assert_eq!(
+            native_event_replay_key("evt-1"),
+            native_event_replay_key("evt-1 ")
+        );
+        let durable = ReplayLedger::in_memory();
+        assert!(durable.claim("line", "evt-1").unwrap());
+        assert!(!durable.claim("line", "evt-1 ").unwrap());
     }
 
     #[tokio::test]
@@ -3124,9 +4168,11 @@ mod tests {
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {webhook_secret}")).unwrap(),
         );
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"oversized-email").unwrap()));
         let response = native_webhook(
             State(NativeIngressState {
                 endpoints: Arc::new(endpoints),
+                senders: NativeSenderPolicy::new(pairing, Vec::new()),
             }),
             Path("email".to_owned()),
             Query(HashMap::new()),

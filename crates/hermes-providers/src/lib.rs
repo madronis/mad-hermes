@@ -34,7 +34,7 @@ pub mod responses;
 pub mod router;
 pub mod types;
 
-pub use anthropic::AnthropicProvider;
+pub use anthropic::{AnthropicProvider, default_output_tokens, model_max_output_tokens};
 pub use auth_health::{
     AuthEvalError, AuthHealthCommit, AuthHealthStatus, LocalGrantState, MAX_DETAIL_CHARS,
     OAuthHealthBackend, ProbeOutcome, ProviderAuthHealth, ProviderAuthHealthStore,
@@ -43,7 +43,7 @@ pub use auth_health::{
 };
 pub use catalog::{
     ModelCatalog, ModelInfo, OPENAI_COMPATIBLE_PRESETS, ProviderPreset, find_provider_preset,
-    list_provider_presets,
+    list_provider_presets, model_supports_video_input,
 };
 pub use claude_code_auth::{
     ANTHROPIC_OFFICIAL_HOST, AnthropicOAuthError, AnthropicRefreshPostError,

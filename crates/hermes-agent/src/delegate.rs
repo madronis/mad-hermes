@@ -1788,9 +1788,15 @@ const MAX_PREFIX_STAGGER_SECONDS: f64 = 60.0;
 /// non-numeric value logs and opts out, matching the upstream knob.
 fn prefix_stagger_duration(config: &HermesConfig) -> Duration {
     let Some(raw) = config
+        .delegation
         .upstream
-        .get("delegation")
-        .and_then(|section| section.get("prefix_stagger_seconds"))
+        .get("prefix_stagger_seconds")
+        .or_else(|| {
+            config
+                .upstream
+                .get("delegation")
+                .and_then(|section| section.get("prefix_stagger_seconds"))
+        })
     else {
         return Duration::ZERO;
     };
@@ -5515,9 +5521,9 @@ mod tests {
         if provider.eq_ignore_ascii_case("anthropic") {
             config.api_mode = "anthropic_messages".to_owned();
         }
-        config.upstream.insert(
-            "delegation".to_owned(),
-            serde_json::json!({ "prefix_stagger_seconds": seconds }),
+        config.delegation.upstream.insert(
+            "prefix_stagger_seconds".to_owned(),
+            serde_json::json!(seconds),
         );
         let agent = Arc::new(
             AIAgent::new(
@@ -5550,36 +5556,34 @@ mod tests {
     fn prefix_stagger_duration_reads_clamps_and_fails_closed() {
         let mut config = hermes_core::HermesConfig::default();
         assert_eq!(prefix_stagger_duration(&config), Duration::ZERO);
-        config.upstream.insert(
-            "delegation".to_owned(),
-            serde_json::json!({ "prefix_stagger_seconds": 0 }),
-        );
+        config
+            .delegation
+            .upstream
+            .insert("prefix_stagger_seconds".to_owned(), serde_json::json!(0));
         assert_eq!(prefix_stagger_duration(&config), Duration::ZERO);
-        config.upstream.insert(
-            "delegation".to_owned(),
-            serde_json::json!({ "prefix_stagger_seconds": 12.5 }),
-        );
+        config
+            .delegation
+            .upstream
+            .insert("prefix_stagger_seconds".to_owned(), serde_json::json!(12.5));
         assert_eq!(
             prefix_stagger_duration(&config),
             Duration::from_millis(12_500)
         );
         // Above the upstream clamp the wait is capped at sixty seconds.
-        config.upstream.insert(
-            "delegation".to_owned(),
-            serde_json::json!({ "prefix_stagger_seconds": 600 }),
-        );
+        config
+            .delegation
+            .upstream
+            .insert("prefix_stagger_seconds".to_owned(), serde_json::json!(600));
         assert_eq!(prefix_stagger_duration(&config), Duration::from_secs(60));
         // A negative or non-numeric knob opts out.
-        for invalid in [
-            serde_json::json!({ "prefix_stagger_seconds": -3 }),
-            serde_json::json!({ "prefix_stagger_seconds": "30" }),
-        ] {
-            config.upstream.insert("delegation".to_owned(), invalid);
+        for invalid in [serde_json::json!(-3), serde_json::json!("30")] {
+            config
+                .delegation
+                .upstream
+                .insert("prefix_stagger_seconds".to_owned(), invalid);
             assert_eq!(prefix_stagger_duration(&config), Duration::ZERO);
         }
-        config
-            .upstream
-            .insert("delegation".to_owned(), serde_json::json!({}));
+        config.delegation.upstream.clear();
         assert_eq!(prefix_stagger_duration(&config), Duration::ZERO);
     }
 

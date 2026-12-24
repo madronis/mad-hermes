@@ -24,6 +24,12 @@ import type {
 import { SafeMarkdown } from "@/components/SafeMarkdown";
 import { ToolExecutionCard } from "@/components/ToolExecutionCard";
 import { attachmentRefLabel } from "@/lib/peerPrompt";
+import {
+  isQueuedSubagentState,
+  isStoppedSubagentState,
+  sortSubagentRows,
+  subagentCounts,
+} from "@/state/subagents";
 import type { ChatTransportMode } from "@/state/useGatewayDashboard";
 import { Alert, Badge, Button, Card, CardContent, CardHeader } from "../ui";
 
@@ -87,6 +93,8 @@ export function ChatView({
   const visibleMessages = messages.filter(
     (msg) => msg.role !== "system" && msg.display_kind !== "hidden",
   );
+  const sortedSubagents = sortSubagentRows(subagents);
+  const subagentSummary = subagentCounts(sortedSubagents);
 
   const handleSubmit = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -224,20 +232,37 @@ export function ChatView({
         />
       ) : null}
 
-      {subagents.length > 0 ? (
+      {sortedSubagents.length > 0 ? (
         <section
           aria-label="Active subagents"
           className="flex flex-wrap items-center gap-2 rounded-lg border border-line-subtle bg-surface px-3 py-2"
         >
-          <span className="text-xs font-medium text-content-muted">Subagents:</span>
-          {subagents.map((sub) => (
-            <Badge
-              key={sub.childId}
-              tone={sub.state === "completed" ? "ok" : sub.state === "failed" ? "danger" : "accent"}
-            >
-              {sub.label} · {sub.state}
-            </Badge>
-          ))}
+          <output aria-label="Subagent status summary" className="text-xs text-content-muted">
+            {subagentSummary.running} running · {subagentSummary.waiting} waiting ·{" "}
+            {subagentSummary.done} done
+            {subagentSummary.cancelled > 0 ? ` · ${subagentSummary.cancelled} cancelled` : ""}
+          </output>
+          {sortedSubagents.map((sub) => {
+            const queued = isQueuedSubagentState(sub.state);
+            const stopped = isStoppedSubagentState(sub.state);
+            return (
+              <Badge
+                data-subagent-state={sub.state}
+                key={`${sub.childId}:${sub.delegationId ?? ""}`}
+                tone={
+                  sub.state === "completed"
+                    ? "ok"
+                    : stopped
+                      ? "danger"
+                      : queued
+                        ? "neutral"
+                        : "accent"
+                }
+              >
+                {sub.label} · {queued ? "queued" : sub.state}
+              </Badge>
+            );
+          })}
         </section>
       ) : null}
 

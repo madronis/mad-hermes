@@ -85,11 +85,18 @@ pub(crate) fn redact_display_text(text: &str, secrets: &SecretScope) -> String {
 }
 
 /// Determine whether a configuration key conventionally contains a secret.
+///
+/// Dot paths and bracketed sub-keys are both split into their leaf names, so
+/// `auth.token`, `auth[token]`, and `a[b][api_key]` are all recognized. Splitting
+/// is a single linear pass over the key with no recursion and bounded per-segment
+/// normalization, so arbitrary UTF-8 and deeply nested brackets cannot panic.
 pub(crate) fn is_sensitive_key(key: &str) -> bool {
-    key.split('.').any(is_sensitive_segment)
+    key.split(['.', '[', ']'])
+        .filter(|segment| !segment.is_empty())
+        .any(is_sensitive_segment)
 }
 
-/// Determine whether one dot-separated key segment conventionally contains a secret.
+/// Determine whether one dot- or bracket-separated key segment names a secret.
 fn is_sensitive_segment(segment: &str) -> bool {
     let lowered = segment.to_ascii_lowercase();
     if names_credential(&lowered) {
@@ -223,7 +230,7 @@ fn redact_url_userinfo_inner(text: &str, decode_nested: bool) -> String {
         let authority_end = text[authority_start..]
             .char_indices()
             .find_map(|(offset, ch)| {
-                (is_url_component_terminator(ch)
+                (is_url_authority_terminator(ch)
                     || ch == '/'
                     || ch == '?'
                     || (ch == ':' && text[authority_start + offset..].starts_with("://")))
@@ -244,9 +251,120 @@ fn redact_url_userinfo_inner(text: &str, decode_nested: bool) -> String {
     redact_sensitive_query(&redacted, decode_nested)
 }
 
-/// Whether a character ends a query or fragment body embedded in surrounding text.
-fn is_url_component_terminator(ch: char) -> bool {
+/// Whether a character ends a bare URL authority embedded in surrounding text.
+///
+/// Closing delimiters end an authority because they cannot appear unescaped in a
+/// host and usually close a surrounding markdown or prose wrapper.
+fn is_url_authority_terminator(ch: char) -> bool {
     ch == '#' || ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '>' | '}')
+}
+
+/// Bracket nesting counts used while finding the end of a query or fragment body.
+#[derive(Default)]
+struct QueryDelimiterDepth {
+    square: usize,
+    paren: usize,
+    brace: usize,
+}
+
+impl QueryDelimiterDepth {
+    /// Record an opening delimiter, saturating instead of overflowing.
+    fn open(&mut self, ch: char) {
+        match ch {
+            '[' => self.square = self.square.saturating_add(1),
+            '(' => self.paren = self.paren.saturating_add(1),
+            '{' => self.brace = self.brace.saturating_add(1),
+            _ => {}
+        }
+    }
+
+    /// Whether a closing delimiter has a matching opener inside the body.
+    fn closes_open(&self, ch: char) -> bool {
+        match ch {
+            ']' => self.square > 0,
+            ')' => self.paren > 0,
+            '}' => self.brace > 0,
+            _ => false,
+        }
+    }
+
+    /// Close the matching delimiter when one is open.
+    fn close(&mut self, ch: char) -> bool {
+        if !self.closes_open(ch) {
+            return false;
+        }
+        match ch {
+            ']' => self.square -= 1,
+            ')' => self.paren -= 1,
+            '}' => self.brace -= 1,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Whether a character can close a bracketed query delimiter.
+fn is_closing_delimiter(ch: char) -> bool {
+    matches!(ch, ')' | ']' | '}' | '>')
+}
+
+/// Whether a character is trailing sentence punctuation after an embedded URL.
+fn is_sentence_punctuation(ch: char) -> bool {
+    matches!(ch, ',' | '.' | ':' | '!')
+}
+
+/// Whether an unmatched closing delimiter run is followed by URL content.
+///
+/// A closing delimiter run followed by URL syntax (`&`, `;`, `=`, `[`, `(`) is
+/// part of the same URL, for example a `foo)` value followed by `&token=SECRET`.
+/// Any other non-boundary character also stays inside the URL, which fails closed:
+/// ambiguous punctuation can only expand redaction, never skip a later sensitive
+/// pair. End of input, whitespace, quotes, and `#` end the component so surrounding
+/// markdown or prose wrapper closers stay intact.
+fn unmatched_closer_continues_query(next: Option<char>) -> bool {
+    next.is_some_and(|next| !(next.is_whitespace() || matches!(next, '"' | '\'' | '#')))
+}
+
+/// Find the end of a query or fragment body while respecting balanced delimiters.
+///
+/// Brackets can appear unescaped in query keys, array parameters, and values, so
+/// a closing delimiter only ends the component when its matching opener is not
+/// inside the body and it is followed by a prose boundary. Closing delimiter runs
+/// are inspected once and treated as a unit, which keeps multi-layer markdown or
+/// prose wrappers intact without quadratic rescanning.
+fn query_body_end(text: &str, body_start: usize) -> usize {
+    let mut depth = QueryDelimiterDepth::default();
+    let mut chars = text[body_start..].char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        let index = body_start + offset;
+        match ch {
+            '#' | '"' | '\'' => return index,
+            ch if ch.is_whitespace() => return index,
+            '[' | '(' | '{' => depth.open(ch),
+            ch if is_closing_delimiter(ch) => {
+                if depth.close(ch) {
+                    continue;
+                }
+                while chars.peek().is_some_and(|&(_, next)| {
+                    is_closing_delimiter(next) && !depth.closes_open(next)
+                }) {
+                    let _ = chars.next();
+                }
+                while chars
+                    .peek()
+                    .is_some_and(|&(_, next)| is_sentence_punctuation(next))
+                {
+                    let _ = chars.next();
+                }
+                if unmatched_closer_continues_query(chars.peek().map(|&(_, next)| next)) {
+                    continue;
+                }
+                return index;
+            }
+            _ => {}
+        }
+    }
+    text.len()
 }
 
 /// Redact query and fragment values whose keys indicate credentials.
@@ -258,10 +376,7 @@ fn redact_sensitive_query(text: &str, decode_nested: bool) -> String {
         let body_start = marker + 1;
         redacted.push_str(&text[cursor..body_start]);
 
-        let body_end = text[body_start..]
-            .char_indices()
-            .find_map(|(offset, ch)| is_url_component_terminator(ch).then_some(body_start + offset))
-            .unwrap_or(text.len());
+        let body_end = query_body_end(text, body_start);
 
         let body = &text[body_start..body_end];
         let (pairs, tail) = split_trailing_punctuation(body);
@@ -447,7 +562,12 @@ fn hex_digit(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{camel_case_to_snake, is_sensitive_key, percent_decode_key, redact_url_userinfo};
+    use hermes_core::SecretScope;
+
+    use super::{
+        camel_case_to_snake, is_sensitive_key, percent_decode_key, redact_display_text,
+        redact_url_userinfo,
+    };
 
     #[test]
     fn redacts_all_urls_and_sensitive_queries() {
@@ -464,6 +584,146 @@ mod tests {
             redact_url_userinfo("(\"https://u:p@h.io?secret=S\")"),
             "(\"https://[REDACTED]@h.io?secret=[REDACTED]\")"
         );
+    }
+
+    #[test]
+    fn redacts_query_pairs_after_balanced_delimiters() {
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?arr[]=1&token=SECRET"),
+            "https://example.com/?arr[]=1&token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?foo=[REDACTED]&token=SECRET"),
+            "https://example.com/?foo=[REDACTED]&token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?q=foo(bar)&token=SECRET"),
+            "https://example.com/?q=foo(bar)&token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?q=[a(b)c]&token=SECRET"),
+            "https://example.com/?q=[a(b)c]&token=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_query_pairs_after_unmatched_value_closers() {
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?q=foo]&token=SECRET"),
+            "https://example.com/?q=foo]&token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?q=foo)&token=SECRET"),
+            "https://example.com/?q=foo)&token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?q=foo}&token=SECRET"),
+            "https://example.com/?q=foo}&token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?q=foo>&token=SECRET"),
+            "https://example.com/?q=foo>&token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?q=foo],&token=SECRET"),
+            "https://example.com/?q=foo],&token=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_bracketed_sensitive_keys() {
+        assert!(is_sensitive_key("auth[token]"));
+        assert!(is_sensitive_key("params[api_key]"));
+        assert!(is_sensitive_key("config[client_secret]"));
+        assert!(is_sensitive_key("user[password]"));
+        assert!(is_sensitive_key("a[b][api_key]"));
+        assert!(is_sensitive_key("a[b[c[token]]]"));
+        assert!(!is_sensitive_key("params[limit]"));
+        assert!(!is_sensitive_key("sequence[]"));
+        assert!(!is_sensitive_key("ключ[значение]"));
+        assert!(!is_sensitive_key(&"[".repeat(4096)));
+
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?auth[token]=SECRET"),
+            "https://example.com/?auth[token]=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?params[api_key]=SECRET&ok=1"),
+            "https://example.com/?params[api_key]=[REDACTED]&ok=1"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?a[b][api_key]=SECRET&ok=1"),
+            "https://example.com/?a[b][api_key]=[REDACTED]&ok=1"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?auth%5Btoken%5D=SECRET"),
+            "https://example.com/?auth%5Btoken%5D=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_query_and_fragment_pairs_after_wrappers() {
+        assert_eq!(
+            redact_url_userinfo("https://example.com/?token=SECRET#frag=x&api_key=SECRET2"),
+            "https://example.com/?token=[REDACTED]#frag=x&api_key=[REDACTED]"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://example.com/#auth[token]=SECRET"),
+            "https://example.com/#auth[token]=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn preserves_markdown_and_prose_wrapper_closers() {
+        assert_eq!(
+            redact_url_userinfo("[link](https://example.com/?token=SECRET)"),
+            "[link](https://example.com/?token=[REDACTED])"
+        );
+        assert_eq!(
+            redact_url_userinfo("(https://example.com/?token=SECRET)"),
+            "(https://example.com/?token=[REDACTED])"
+        );
+        assert_eq!(
+            redact_url_userinfo("<https://example.com/?token=SECRET>"),
+            "<https://example.com/?token=[REDACTED]>"
+        );
+        assert_eq!(
+            redact_url_userinfo("[https://example.com/?token=SECRET]"),
+            "[https://example.com/?token=[REDACTED]]"
+        );
+        assert_eq!(
+            redact_url_userinfo("see (https://example.com/?token=SECRET) and more"),
+            "see (https://example.com/?token=[REDACTED]) and more"
+        );
+        assert_eq!(
+            redact_url_userinfo("(<https://example.com/?token=SECRET>)"),
+            "(<https://example.com/?token=[REDACTED]>)"
+        );
+        assert_eq!(
+            redact_url_userinfo("[link](https://example.com/?token=SECRET)."),
+            "[link](https://example.com/?token=[REDACTED])."
+        );
+    }
+
+    #[test]
+    fn redact_display_text_redacts_after_earlier_query_mask() {
+        let mut secrets = SecretScope::in_memory();
+        assert!(secrets.set("QUERY_FIXTURE", "query-secret-value").is_ok());
+        assert_eq!(
+            redact_display_text(
+                "https://example.com/?foo=query-secret-value&token=SECRET",
+                &secrets
+            ),
+            "https://example.com/?foo=[REDACTED]&token=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn handles_deeply_nested_query_brackets_without_recursion() {
+        let nested = "[".repeat(4096);
+        let input = format!("https://example.com/?a{nested}=1&token=SECRET");
+        let output = redact_url_userinfo(&input);
+        assert!(output.ends_with("&token=[REDACTED]"), "{output}");
     }
 
     #[test]

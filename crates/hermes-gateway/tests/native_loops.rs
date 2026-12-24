@@ -35,7 +35,8 @@ use hermes_gateway::{
     serve_with_native_loops,
 };
 use hermes_platforms::{
-    DingTalkConfig, EmailConfig, FeishuConfig, IrcConfig, SmsConfig, WecomConfig,
+    BlueBubblesConfig, DingTalkConfig, EmailConfig, FeishuConfig, HomeAssistantConfig, IrcConfig,
+    LineConfig, NtfyConfig, SmsConfig, WecomConfig,
 };
 use hermes_security::PairingGate;
 use hermes_storage::StateStore;
@@ -72,13 +73,21 @@ const SMS_WEBHOOK_URL: &str = "https://hooks.example.org/hermes/sms";
 const EMAIL_FROM: &str = "hermes@example.org";
 const EMAIL_API_KEY: &str = "email-loopback-api-key";
 const EMAIL_WEBHOOK_TOKEN: &str = "email-loopback-webhook-token";
+const LINE_ACCESS_TOKEN: &str = "line-loopback-access-token";
+const LINE_CHANNEL_SECRET: &str = "line-loopback-channel-secret";
+const BLUEBUBBLES_SERVER_PASSWORD: &str = "bluebubbles-loopback-server-password";
+const BLUEBUBBLES_WEBHOOK_TOKEN: &str = "bluebubbles-loopback-webhook-token";
+const NTFY_AUTH_TOKEN: &str = "ntfy-loopback-auth-token";
+const NTFY_WEBHOOK_TOKEN: &str = "ntfy-loopback-webhook-token";
+const HOME_ASSISTANT_ACCESS_TOKEN: &str = "home-assistant-loopback-access-token";
+const HOME_ASSISTANT_WEBHOOK_TOKEN: &str = "home-assistant-loopback-webhook-token";
 const IRC_RELAY_SECRET: &str = "irc-loopback-relay-secret-0123456789";
 const IRC_SERVER_PASSWORD: &str = "irc-loopback-server-password";
 const IRC_SASL_PASSWORD: &str = "irc-loopback-sasl-password-sentinel";
 const GATEWAY_BEARER: &str = "native-loop-gateway-bearer";
 const SECRET_SENTINEL: &str = "native-loop-secret-sentinel-5521";
 
-const PUSH_SECRETS: [&str; 11] = [
+const PUSH_SECRETS: [&str; 19] = [
     DINGTALK_ACCESS_TOKEN,
     DINGTALK_SECRET,
     FEISHU_APP_SECRET,
@@ -90,6 +99,14 @@ const PUSH_SECRETS: [&str; 11] = [
     EMAIL_API_KEY,
     EMAIL_WEBHOOK_TOKEN,
     FEISHU_TENANT_TOKEN,
+    LINE_ACCESS_TOKEN,
+    LINE_CHANNEL_SECRET,
+    BLUEBUBBLES_SERVER_PASSWORD,
+    BLUEBUBBLES_WEBHOOK_TOKEN,
+    NTFY_AUTH_TOKEN,
+    NTFY_WEBHOOK_TOKEN,
+    HOME_ASSISTANT_ACCESS_TOKEN,
+    HOME_ASSISTANT_WEBHOOK_TOKEN,
 ];
 
 /// Records every turn and answers `echo: <text>`.
@@ -282,6 +299,28 @@ fn assert_no_secret(text: &str, secrets: &[&str]) {
     for secret in secrets {
         assert!(!text.contains(secret), "secret value leaked into {text:?}");
     }
+}
+
+/// Block until the handler has recorded at least `count` turns.
+async fn wait_for_turns(handler: &EchoHandler, count: usize) {
+    let deadline = tokio::time::Instant::now() + PEER_TIMEOUT;
+    while handler.turns().len() < count {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {count} native-loop turns; saw {:?}",
+            handler.sorted_texts()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The recorded turn that arrived on `channel`, by exact channel id.
+fn find_turn(turns: &[NativeInboundTurn], channel: &str) -> NativeInboundTurn {
+    turns
+        .iter()
+        .find(|turn| turn.channel_id == channel)
+        .cloned()
+        .unwrap()
 }
 
 fn unix_millis() -> u128 {
@@ -490,9 +529,114 @@ fn email_body(text: &str) -> String {
     .to_string()
 }
 
+fn line_body(sender: &str, message_id: &str, text: &str) -> String {
+    json!({
+        "destination": "Uhermes",
+        "events": [{
+            "type": "message",
+            "timestamp": i64::try_from(unix_millis()).unwrap_or(i64::MAX),
+            "source": { "type": "user", "userId": sender },
+            "message": {
+                "id": message_id,
+                "type": "text",
+                "text": text,
+            },
+        }],
+    })
+    .to_string()
+}
+
+fn line_signature(body: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(LINE_CHANNEL_SECRET.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+fn bluebubbles_body(guid: &str, sender: &str, chat_guid: &str, text: &str) -> String {
+    json!({
+        "type": "new-message",
+        "data": {
+            "guid": guid,
+            "text": text,
+            "chatGuid": chat_guid,
+            "handle": { "address": sender },
+            "dateCreated": i64::try_from(unix_millis()).unwrap_or(i64::MAX),
+        },
+    })
+    .to_string()
+}
+
+/// One ntfy `message` callback for `topic` carrying a provider event id.
+fn ntfy_body(topic: &str, id: &str, text: &str) -> String {
+    json!({
+        "event": "message",
+        "topic": topic,
+        "message": text,
+        "time": unix_secs(),
+        "id": id,
+    })
+    .to_string()
+}
+
+/// One Home Assistant event keyed by `entity_id` (shared chat per entity).
+fn home_assistant_entity_body(entity_id: &str, event_id: &str, text: &str) -> String {
+    json!({
+        "entity_id": entity_id,
+        "user_id": "user_1",
+        "message": text,
+        "event_id": event_id,
+        "timestamp": unix_secs(),
+    })
+    .to_string()
+}
+
+/// One Home Assistant event keyed by a replyable notify target.
+fn home_assistant_notify_body(user: &str, event_id: &str, text: &str) -> String {
+    json!({
+        "target": "notify.mobile_app_phone",
+        "user_id": user,
+        "message": text,
+        "event_id": event_id,
+        "timestamp": unix_secs(),
+    })
+    .to_string()
+}
+
 fn dingtalk_config(base: &str) -> DingTalkConfig {
     DingTalkConfig::new_with_private_access(base, DINGTALK_ACCESS_TOKEN, DINGTALK_SECRET, true)
         .unwrap()
+}
+
+fn line_config(base: &str) -> LineConfig {
+    LineConfig::new_with_private_access(base, LINE_ACCESS_TOKEN, LINE_CHANNEL_SECRET, true).unwrap()
+}
+
+fn bluebubbles_config(base: &str) -> BlueBubblesConfig {
+    BlueBubblesConfig::new_with_private_access(base, BLUEBUBBLES_SERVER_PASSWORD, true)
+        .unwrap()
+        .with_webhook_secret(BLUEBUBBLES_WEBHOOK_TOKEN)
+        .unwrap()
+}
+
+fn ntfy_config(base: &str) -> NtfyConfig {
+    NtfyConfig::new()
+        .with_private_access(true)
+        .with_server_url(base)
+        .unwrap()
+        .with_auth_token(NTFY_AUTH_TOKEN)
+        .unwrap()
+        .with_webhook_token(NTFY_WEBHOOK_TOKEN)
+        .unwrap()
+}
+
+fn home_assistant_config(base: &str) -> HomeAssistantConfig {
+    HomeAssistantConfig::new_with_private_access(
+        base,
+        HOME_ASSISTANT_ACCESS_TOKEN,
+        HOME_ASSISTANT_WEBHOOK_TOKEN,
+        true,
+    )
+    .unwrap()
 }
 
 fn push_config(base: &str) -> NativeLoopConfig {
@@ -681,6 +825,21 @@ fn full_secret_entries() -> Vec<(&'static str, &'static str)> {
         ("IRC_CHANNEL", "#hermes"),
         ("IRC_SASL_PASSWORD", IRC_SASL_PASSWORD),
         ("SIMPLEX_WS_URL", "ws://127.0.0.1:5225"),
+        ("LINE_API_BASE", "https://api.line.me"),
+        ("LINE_CHANNEL_ACCESS_TOKEN", LINE_ACCESS_TOKEN),
+        ("LINE_CHANNEL_SECRET", LINE_CHANNEL_SECRET),
+        ("BLUEBUBBLES_SERVER_URL", "https://bluebubbles.example.org"),
+        ("BLUEBUBBLES_SERVER_PASSWORD", BLUEBUBBLES_SERVER_PASSWORD),
+        ("BLUEBUBBLES_WEBHOOK_TOKEN", BLUEBUBBLES_WEBHOOK_TOKEN),
+        ("NTFY_SERVER_URL", "https://ntfy.example.org"),
+        ("NTFY_AUTH_TOKEN", NTFY_AUTH_TOKEN),
+        ("NTFY_WEBHOOK_TOKEN", NTFY_WEBHOOK_TOKEN),
+        (
+            "HOME_ASSISTANT_API_BASE",
+            "https://home-assistant.example.org",
+        ),
+        ("HOME_ASSISTANT_ACCESS_TOKEN", HOME_ASSISTANT_ACCESS_TOKEN),
+        ("HOME_ASSISTANT_WEBHOOK_TOKEN", HOME_ASSISTANT_WEBHOOK_TOKEN),
     ]
 }
 
@@ -701,6 +860,10 @@ struct GatewayHarness {
 
 impl GatewayHarness {
     fn new(scripted_reply: &str) -> Self {
+        Self::new_with_replies(&[scripted_reply])
+    }
+
+    fn new_with_replies(scripted_replies: &[&str]) -> Self {
         let directory = tempdir().unwrap();
         let home = HermesHome::new(directory.path().join("home"), "default").unwrap();
         std::fs::create_dir_all(home.root()).unwrap();
@@ -716,7 +879,10 @@ impl GatewayHarness {
                     home,
                 },
                 Arc::clone(&store),
-                vec![scripted_reply.to_owned()],
+                scripted_replies
+                    .iter()
+                    .map(|reply| (*reply).to_owned())
+                    .collect(),
             )
             .unwrap(),
         );
@@ -1339,6 +1505,931 @@ async fn pairing_code_admits_a_new_native_sender() {
 }
 
 #[tokio::test]
+async fn line_and_bluebubbles_round_trip_authenticated_callbacks_and_stop_on_signal() {
+    let provider = ProviderMock::spawn().await;
+    let handler = Arc::new(EchoHandler::default());
+    let pairing = pairing_gate();
+    let config = NativeLoopConfig::new()
+        .with_line(line_config(&provider.base))
+        .unwrap()
+        .with_bluebubbles(bluebubbles_config(&provider.base))
+        .unwrap();
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+        sender_policy(&pairing, &["line:Uallowed", "bluebubbles:+15550001111"]),
+    );
+    assert_eq!(
+        supervisor.platforms(),
+        &[NativeLoopPlatform::Line, NativeLoopPlatform::BlueBubbles]
+    );
+    let ingress = IngressServer::spawn(
+        supervisor
+            .ingress_router()
+            .expect("LINE and BlueBubbles ingress"),
+    )
+    .await;
+    let (stop, stop_receiver) = watch::channel(false);
+    let running = tokio::spawn(supervisor.run(stop_receiver));
+    let turn_count = |text: &str| {
+        handler
+            .turns()
+            .iter()
+            .filter(|turn| turn.text == text)
+            .count()
+    };
+
+    let body = line_body("Uallowed", "line-message-1", "hello line");
+    let signature = line_signature(&body);
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("x-line-signature", &signature)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 1 })
+    );
+    let sent = provider
+        .wait_for_call("/v2/bot/message/push", "echo: hello line")
+        .await;
+    assert_eq!(sent.method, "POST");
+    assert_eq!(
+        sent.authorization.as_deref(),
+        Some(format!("Bearer {LINE_ACCESS_TOKEN}").as_str())
+    );
+    assert!(sent.body.contains("Uallowed"), "{}", sent.body);
+    assert_eq!(turn_count("hello line"), 1);
+
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("x-line-signature", &signature)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(turn_count("hello line"), 1);
+
+    let forged = line_body("Uallowed", "line-message-forged", "forged line");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("x-line-signature", line_signature("different body"))
+        .header("content-type", "application/json")
+        .body(forged)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(turn_count("forged line"), 0);
+
+    let missing = line_body("Uallowed", "line-message-missing", "missing signature");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("content-type", "application/json")
+        .body(missing)
+        .send()
+        .await
+        .unwrap();
+    let (status, _) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(turn_count("missing signature"), 0);
+
+    let body = bluebubbles_body(
+        "bb-message-1",
+        "+15550001111",
+        "iMessage;-;+15550001111",
+        "hello bluebubbles",
+    );
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 1 })
+    );
+    let sent = provider
+        .wait_for_call("/api/v1/message/text", "echo: hello bluebubbles")
+        .await;
+    assert_eq!(sent.method, "POST");
+    assert!(sent.query.contains("password="), "{}", sent.query);
+    assert!(
+        sent.body.contains("iMessage;-;+15550001111"),
+        "{}",
+        sent.body
+    );
+    assert_eq!(turn_count("hello bluebubbles"), 1);
+
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(turn_count("hello bluebubbles"), 1);
+
+    let wrong_password = bluebubbles_body(
+        "bb-message-wrong-password",
+        "+15550001111",
+        "iMessage;-;+15550001111",
+        "wrong password",
+    );
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", "not-the-webhook-token")
+        .header("content-type", "application/json")
+        .body(wrong_password)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(turn_count("wrong password"), 0);
+
+    let intruder = line_body("Uintruder", "line-message-intruder", "intruder line");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("x-line-signature", line_signature(&intruder))
+        .header("content-type", "application/json")
+        .body(intruder)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let again = line_body("Uallowed", "line-message-2", "hello line again");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("x-line-signature", line_signature(&again))
+        .header("content-type", "application/json")
+        .body(again)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/v2/bot/message/push", "echo: hello line again")
+        .await;
+
+    let intruder = bluebubbles_body(
+        "bb-message-intruder",
+        "+15556667777",
+        "iMessage;-;+15556667777",
+        "intruder bluebubbles",
+    );
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(intruder)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let again = bluebubbles_body(
+        "bb-message-2",
+        "+15550001111",
+        "iMessage;-;+15550001111",
+        "hello bluebubbles again",
+    );
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(again)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/api/v1/message/text", "echo: hello bluebubbles again")
+        .await;
+
+    assert_eq!(
+        handler.sorted_texts(),
+        [
+            "hello bluebubbles",
+            "hello bluebubbles again",
+            "hello line",
+            "hello line again",
+        ]
+    );
+    let calls = provider.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.body.contains("intruder"))
+            .count(),
+        0
+    );
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(STOP_TIMEOUT, running)
+        .await
+        .expect("LINE and BlueBubbles loops stop on the shutdown signal")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn line_and_bluebubbles_pairing_codes_admit_new_senders() {
+    let provider = ProviderMock::spawn().await;
+    let handler = Arc::new(EchoHandler::default());
+    let pairing = pairing_gate();
+    let config = NativeLoopConfig::new()
+        .with_line(line_config(&provider.base))
+        .unwrap()
+        .with_bluebubbles(bluebubbles_config(&provider.base))
+        .unwrap();
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+        sender_policy(&pairing, &[]),
+    );
+    let ingress = IngressServer::spawn(
+        supervisor
+            .ingress_router()
+            .expect("LINE and BlueBubbles ingress"),
+    )
+    .await;
+    let (stop, stop_receiver) = watch::channel(false);
+    let running = tokio::spawn(supervisor.run(stop_receiver));
+
+    let code = pairing.lock().unwrap().issue_code().unwrap();
+    let body = line_body("Unewpair", "line-pair-1", &format!("/pair {code}"));
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("x-line-signature", line_signature(&body))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/v2/bot/message/push", "Pairing complete")
+        .await;
+    assert!(pairing.lock().unwrap().is_authorized("line", "Unewpair"));
+
+    let body = line_body("Unewpair", "line-paired-1", "hello paired line");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("x-line-signature", line_signature(&body))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/v2/bot/message/push", "echo: hello paired line")
+        .await;
+
+    let code = pairing.lock().unwrap().issue_code().unwrap();
+    let body = bluebubbles_body(
+        "bb-pair-1",
+        "+15550002222",
+        "iMessage;-;+15550002222",
+        &format!("/pair {code}"),
+    );
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/api/v1/message/text", "Pairing complete")
+        .await;
+    assert!(
+        pairing
+            .lock()
+            .unwrap()
+            .is_authorized("bluebubbles", "+15550002222")
+    );
+
+    let body = bluebubbles_body(
+        "bb-paired-1",
+        "+15550002222",
+        "iMessage;-;+15550002222",
+        "hello paired bluebubbles",
+    );
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/api/v1/message/text", "echo: hello paired bluebubbles")
+        .await;
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(STOP_TIMEOUT, running)
+        .await
+        .expect("LINE and BlueBubbles loops stop on the shutdown signal")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handler.sorted_texts(),
+        ["hello paired bluebubbles", "hello paired line"]
+    );
+}
+
+#[tokio::test]
+async fn line_and_bluebubbles_reject_malformed_senders_and_chat_guids() {
+    let provider = ProviderMock::spawn().await;
+    let handler = Arc::new(EchoHandler::default());
+    let config = NativeLoopConfig::new()
+        .with_line(line_config(&provider.base))
+        .unwrap()
+        .with_bluebubbles(bluebubbles_config(&provider.base))
+        .unwrap();
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+        sender_policy(&pairing_gate(), &[]),
+    );
+    let ingress = IngressServer::spawn(
+        supervisor
+            .ingress_router()
+            .expect("LINE and BlueBubbles ingress"),
+    )
+    .await;
+    let (stop, stop_receiver) = watch::channel(false);
+    let running = tokio::spawn(supervisor.run(stop_receiver));
+
+    let body = line_body("mallory", "line-message-malformed", "malformed LINE sender");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/line"))
+        .header("x-line-signature", line_signature(&body))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 0 })
+    );
+
+    let body = bluebubbles_body(
+        "bb-message-traversal",
+        "+15550001111",
+        "iMessage;+;../../escape",
+        "traversal chat",
+    );
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 0 })
+    );
+
+    let body = json!({
+        "type": "new-message",
+        "data": {
+            "guid": "bb-message-missing-handle",
+            "text": "missing handle",
+            "chatGuid": "iMessage;-;+15550001111",
+            "dateCreated": i64::try_from(unix_millis()).unwrap_or(i64::MAX),
+        },
+    })
+    .to_string();
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 0 })
+    );
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(STOP_TIMEOUT, running)
+        .await
+        .expect("LINE and BlueBubbles loops stop on the shutdown signal")
+        .unwrap()
+        .unwrap();
+    assert_eq!(handler.turns().len(), 0);
+    assert_eq!(provider.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn ntfy_loop_round_trips_callbacks_and_stops_on_signal() {
+    let provider = ProviderMock::spawn().await;
+    let handler = Arc::new(EchoHandler::default());
+    let pairing = pairing_gate();
+    let config = NativeLoopConfig::new()
+        .with_ntfy(ntfy_config(&provider.base))
+        .unwrap();
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+        sender_policy(&pairing, &["ntfy:hermes_loop"]),
+    );
+    assert_eq!(supervisor.platforms(), &[NativeLoopPlatform::Ntfy]);
+    let ingress = IngressServer::spawn(supervisor.ingress_router().expect("ntfy ingress")).await;
+    let (stop, stop_receiver) = watch::channel(false);
+    let running = tokio::spawn(supervisor.run(stop_receiver));
+    let ntfy = |body: String, bearer: &str| {
+        ingress
+            .client
+            .post(ingress.url("/native/webhooks/ntfy"))
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .body(body)
+    };
+
+    let body = ntfy_body("hermes_loop", "ntfy-message-1", "hello ntfy");
+    let response = ntfy(body.clone(), NTFY_WEBHOOK_TOKEN).send().await.unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 1 })
+    );
+    let sent = provider
+        .wait_for_call("/hermes_loop", "echo: hello ntfy")
+        .await;
+    assert_eq!(sent.method, "POST");
+    assert_eq!(
+        sent.authorization.as_deref(),
+        Some(format!("Bearer {NTFY_AUTH_TOKEN}").as_str())
+    );
+    assert_eq!(sent.body, "echo: hello ntfy");
+
+    // Replaying the exact accepted callback is refused before another turn.
+    let response = ntfy(body, NTFY_WEBHOOK_TOKEN).send().await.unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+
+    // Forged and missing credentials never reach the handler.
+    let forged = ntfy_body("hermes_loop", "ntfy-message-2", "forged ntfy");
+    let response = ntfy(forged, "not-the-webhook-token").send().await.unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    let missing = ntfy_body("hermes_loop", "ntfy-message-3", "missing bearer");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/ntfy"))
+        .header("content-type", "application/json")
+        .body(missing)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+
+    // An unauthorized topic cannot claim turns or reply capacity.
+    let intruder = ntfy_body("intruder_loop", "ntfy-message-4", "intruder ntfy");
+    let response = ntfy(intruder, NTFY_WEBHOOK_TOKEN).send().await.unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 0 })
+    );
+    wait_for_turns(&handler, 1).await;
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(STOP_TIMEOUT, running)
+        .await
+        .expect("ntfy loop stops on the shutdown signal")
+        .unwrap()
+        .unwrap();
+    assert_eq!(handler.sorted_texts(), ["hello ntfy"]);
+    let calls = provider.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.path == "/hermes_loop")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.body.contains("intruder") || call.path == "/intruder_loop")
+            .count(),
+        0
+    );
+    for call in &calls {
+        assert_no_secret(&call.body, &[NTFY_AUTH_TOKEN, NTFY_WEBHOOK_TOKEN]);
+    }
+}
+
+#[tokio::test]
+async fn home_assistant_loop_round_trips_and_classifies_shared_groups_per_entity() {
+    let provider = ProviderMock::spawn().await;
+    let handler = Arc::new(EchoHandler::default());
+    let pairing = pairing_gate();
+    let config = NativeLoopConfig::new()
+        .with_home_assistant(home_assistant_config(&provider.base))
+        .unwrap();
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+        sender_policy(&pairing, &["home_assistant:user_1"]),
+    );
+    assert_eq!(supervisor.platforms(), &[NativeLoopPlatform::HomeAssistant]);
+    let ingress =
+        IngressServer::spawn(supervisor.ingress_router().expect("home assistant ingress")).await;
+    let (stop, stop_receiver) = watch::channel(false);
+    let running = tokio::spawn(supervisor.run(stop_receiver));
+    let notify_path = "/api/services/notify/mobile_app_phone";
+    let webhook = HOME_ASSISTANT_WEBHOOK_TOKEN;
+    let post = |body: String, bearer: Option<&str>| {
+        let mut request = ingress
+            .client
+            .post(ingress.url("/native/webhooks/home_assistant"))
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
+        request
+    };
+
+    let body = home_assistant_notify_body("user_1", "ha-notify-1", "hello home assistant");
+    let response = post(body.clone(), Some(webhook)).send().await.unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 1 })
+    );
+    let sent = provider
+        .wait_for_call(notify_path, "echo: hello home assistant")
+        .await;
+    assert_eq!(sent.method, "POST");
+    assert_eq!(
+        sent.authorization.as_deref(),
+        Some(format!("Bearer {HOME_ASSISTANT_ACCESS_TOKEN}").as_str())
+    );
+
+    // Replays, forged credentials, and missing bearers are refused.
+    let response = post(body, Some(webhook)).send().await.unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    let forged = home_assistant_notify_body("user_1", "ha-notify-2", "forged home assistant");
+    let response = post(forged, Some("not-the-webhook-token"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let missing = home_assistant_notify_body("user_1", "ha-notify-3", "missing bearer");
+    let response = post(missing, None).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Entity-keyed events are shared group chats with isolated sessions.
+    for (entity, event_id, text) in [
+        ("light.kitchen", "ha-kitchen-1", "turn on the kitchen light"),
+        ("switch.garage", "ha-garage-1", "close the garage door"),
+    ] {
+        let body = home_assistant_entity_body(entity, event_id, text);
+        let response = post(body, Some(webhook)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    wait_for_turns(&handler, 3).await;
+    let turns = handler.turns();
+    let kitchen = find_turn(&turns, "light.kitchen");
+    let garage = find_turn(&turns, "switch.garage");
+    assert_eq!(kitchen.chat_type, "group");
+    assert_eq!(garage.chat_type, "group");
+    assert_eq!(kitchen.sender_id, "user_1");
+    assert_ne!(kitchen.session_id, garage.session_id);
+
+    // Entity channels never invoke a non-notify service: their replies are
+    // dropped instead of being routed to another Home Assistant target.
+    let calls = provider.calls();
+    assert_eq!(
+        calls.iter().filter(|call| call.path == notify_path).count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.path.contains("light.") || call.path.contains("switch."))
+            .count(),
+        0
+    );
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(STOP_TIMEOUT, running)
+        .await
+        .expect("home assistant loop stops on the shutdown signal")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handler.sorted_texts(),
+        [
+            "close the garage door",
+            "hello home assistant",
+            "turn on the kitchen light",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ntfy_and_home_assistant_pairing_codes_admit_new_senders() {
+    let provider = ProviderMock::spawn().await;
+    let handler = Arc::new(EchoHandler::default());
+    let pairing = pairing_gate();
+    let config = NativeLoopConfig::new()
+        .with_ntfy(ntfy_config(&provider.base))
+        .unwrap()
+        .with_home_assistant(home_assistant_config(&provider.base))
+        .unwrap();
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+        sender_policy(&pairing, &[]),
+    );
+    assert_eq!(
+        supervisor.platforms(),
+        &[NativeLoopPlatform::Ntfy, NativeLoopPlatform::HomeAssistant]
+    );
+    let ingress = IngressServer::spawn(
+        supervisor
+            .ingress_router()
+            .expect("ntfy and home assistant ingress"),
+    )
+    .await;
+    let (stop, stop_receiver) = watch::channel(false);
+    let running = tokio::spawn(supervisor.run(stop_receiver));
+    let notify_path = "/api/services/notify/mobile_app_phone";
+
+    let code = pairing.lock().unwrap().issue_code().unwrap();
+    let body = ntfy_body("newpair_loop", "ntfy-pair-1", &format!("/pair {code}"));
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/ntfy"))
+        .bearer_auth(NTFY_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/newpair_loop", "Pairing complete")
+        .await;
+    assert!(
+        pairing
+            .lock()
+            .unwrap()
+            .is_authorized("ntfy", "newpair_loop")
+    );
+
+    let body = ntfy_body("newpair_loop", "ntfy-paired-1", "hello paired ntfy");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/ntfy"))
+        .bearer_auth(NTFY_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/newpair_loop", "echo: hello paired ntfy")
+        .await;
+
+    let code = pairing.lock().unwrap().issue_code().unwrap();
+    let body = home_assistant_notify_body("user_2", "ha-pair-1", &format!("/pair {code}"));
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/home_assistant"))
+        .bearer_auth(HOME_ASSISTANT_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call(notify_path, "Pairing complete")
+        .await;
+    assert!(
+        pairing
+            .lock()
+            .unwrap()
+            .is_authorized("home_assistant", "user_2")
+    );
+
+    let body = home_assistant_notify_body("user_2", "ha-paired-1", "hello paired home assistant");
+    let response = ingress
+        .client
+        .post(ingress.url("/native/webhooks/home_assistant"))
+        .bearer_auth(HOME_ASSISTANT_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call(notify_path, "echo: hello paired home assistant")
+        .await;
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(STOP_TIMEOUT, running)
+        .await
+        .expect("ntfy and home assistant loops stop on the shutdown signal")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handler.sorted_texts(),
+        ["hello paired home assistant", "hello paired ntfy"]
+    );
+}
+
+#[test]
+fn ntfy_and_home_assistant_outbound_and_relay_only_configs_stay_unmounted() {
+    let cases: [Vec<(&str, &str)>; 6] = [
+        vec![("NTFY_SERVER_URL", "https://ntfy.example.org")],
+        vec![
+            ("NTFY_SERVER_URL", "https://ntfy.example.org"),
+            ("NTFY_AUTH_TOKEN", NTFY_AUTH_TOKEN),
+        ],
+        vec![("NTFY_WEBHOOK_TOKEN", NTFY_WEBHOOK_TOKEN)],
+        vec![("HOME_ASSISTANT_WEBHOOK_TOKEN", HOME_ASSISTANT_WEBHOOK_TOKEN)],
+        vec![
+            (
+                "HOME_ASSISTANT_API_BASE",
+                "https://home-assistant.example.org",
+            ),
+            ("HOME_ASSISTANT_ACCESS_TOKEN", HOME_ASSISTANT_ACCESS_TOKEN),
+        ],
+        vec![
+            ("NTFY_WEBHOOK_TOKEN", NTFY_WEBHOOK_TOKEN),
+            ("HOME_ASSISTANT_WEBHOOK_TOKEN", HOME_ASSISTANT_WEBHOOK_TOKEN),
+            ("QQ_WEBHOOK_TOKEN", "qq-relay-only-token"),
+        ],
+    ];
+    for entries in cases {
+        let config = NativeLoopConfig::from_secret_scope(&secret_scope(&entries)).unwrap();
+        assert_eq!(
+            config.platforms().len(),
+            0,
+            "a native loop mounted for {entries:?}"
+        );
+        let supervisor = NativeLoopSupervisor::new(
+            config,
+            Arc::new(EchoHandler::default()),
+            sender_policy(&pairing_gate(), &[]),
+        );
+        assert_eq!(supervisor.platforms().len(), 0);
+        assert!(supervisor.ingress_router().is_none());
+    }
+}
+
+#[tokio::test]
+async fn gateway_mounts_line_and_bluebubbles_beside_the_api_and_stops_on_signal() {
+    let provider = ProviderMock::spawn().await;
+    let harness =
+        GatewayHarness::new_with_replies(&["LINE agent reply", "BlueBubbles agent reply"]);
+    let config = NativeLoopConfig::new()
+        .with_line(line_config(&provider.base))
+        .unwrap()
+        .with_bluebubbles(bluebubbles_config(&provider.base))
+        .unwrap();
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        harness.handler(),
+        sender_policy(
+            &harness.state.pairing,
+            &["line:Uallowed", "bluebubbles:+15550001111"],
+        ),
+    );
+    let (stop, stop_receiver) = watch::channel(false);
+    let server = tokio::spawn(serve_with_native_loops(
+        Arc::clone(&harness.state),
+        None,
+        stop_receiver,
+        None,
+        supervisor,
+    ));
+    harness.wait_until_serving().await;
+
+    let body = line_body("Uallowed", "line-gateway-1", "hello gateway line");
+    let response = harness
+        .client
+        .post(harness.url("/native/webhooks/line"))
+        .header("x-line-signature", line_signature(&body))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/v2/bot/message/push", "LINE agent reply")
+        .await;
+
+    let body = bluebubbles_body(
+        "bb-gateway-1",
+        "+15550001111",
+        "iMessage;-;+15550001111",
+        "hello gateway bluebubbles",
+    );
+    let response = harness
+        .client
+        .post(harness.url("/native/webhooks/bluebubbles"))
+        .header("x-bluebubbles-password", BLUEBUBBLES_WEBHOOK_TOKEN)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    provider
+        .wait_for_call("/api/v1/message/text", "BlueBubbles agent reply")
+        .await;
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(STOP_TIMEOUT, server)
+        .await
+        .expect("gateway and native loops stop on the shutdown signal")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn irc_loop_answers_privmsg_over_loopback_and_quits_on_signal() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1549,8 +2640,43 @@ fn secret_scope_without_native_keys_mounts_no_loop() {
         ("TWILIO_AUTH_TOKEN", SMS_AUTH_TOKEN),
         ("TWILIO_PHONE_NUMBER", SMS_NUMBER),
         ("TELEGRAM_BOT_TOKEN", SECRET_SENTINEL),
+        ("LINE_CHANNEL_SECRET", LINE_CHANNEL_SECRET),
+        ("NTFY_WEBHOOK_TOKEN", NTFY_WEBHOOK_TOKEN),
+        ("HOME_ASSISTANT_WEBHOOK_TOKEN", HOME_ASSISTANT_WEBHOOK_TOKEN),
     ]);
     let config = NativeLoopConfig::from_secret_scope(&relay_only).unwrap();
+    assert_eq!(config.platforms().len(), 0);
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::new(EchoHandler::default()),
+        sender_policy(&pairing_gate(), &[]),
+    );
+    assert_eq!(supervisor.platforms().len(), 0);
+    assert!(supervisor.ingress_router().is_none());
+
+    let outbound_only = secret_scope(&[
+        ("LINE_CHANNEL_ACCESS_TOKEN", LINE_ACCESS_TOKEN),
+        ("BLUEBUBBLES_SERVER_URL", "https://bluebubbles.example.org"),
+        ("BLUEBUBBLES_SERVER_PASSWORD", BLUEBUBBLES_SERVER_PASSWORD),
+    ]);
+    let config = NativeLoopConfig::from_secret_scope(&outbound_only).unwrap();
+    assert_eq!(config.platforms().len(), 0);
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::new(EchoHandler::default()),
+        sender_policy(&pairing_gate(), &[]),
+    );
+    assert_eq!(supervisor.platforms().len(), 0);
+    assert!(supervisor.ingress_router().is_none());
+}
+
+#[test]
+fn bluebubbles_outbound_only_keeps_gateway_startup_open() {
+    let outbound_only = secret_scope(&[
+        ("BLUEBUBBLES_SERVER_URL", "https://bluebubbles.example.org"),
+        ("BLUEBUBBLES_SERVER_PASSWORD", BLUEBUBBLES_SERVER_PASSWORD),
+    ]);
+    let config = NativeLoopConfig::from_secret_scope(&outbound_only).unwrap();
     assert_eq!(config.platforms().len(), 0);
     let supervisor = NativeLoopSupervisor::new(
         config,
@@ -1586,7 +2712,7 @@ fn fully_configured_secret_scope_mounts_every_native_loop() {
 #[test]
 fn partially_configured_native_loops_fail_closed_without_leaking_secrets() {
     type PartialConfigCase<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a [&'a str]);
-    let cases: [PartialConfigCase<'_>; 6] = [
+    let cases: [PartialConfigCase<'_>; 11] = [
         (
             &[("DINGTALK_ACCESS_TOKEN", SECRET_SENTINEL)],
             "DingTalk",
@@ -1634,12 +2760,97 @@ fn partially_configured_native_loops_fail_closed_without_leaking_secrets() {
             "IRC",
             &["IRC_NICK", "IRC_CHANNEL"],
         ),
+        (
+            &[
+                ("LINE_API_BASE", "https://api.line.me"),
+                ("LINE_CHANNEL_ACCESS_TOKEN", SECRET_SENTINEL),
+            ],
+            "LINE",
+            &["LINE_CHANNEL_SECRET"],
+        ),
+        (
+            &[("BLUEBUBBLES_WEBHOOK_TOKEN", SECRET_SENTINEL)],
+            "BlueBubbles",
+            &["BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_SERVER_PASSWORD"],
+        ),
+        (
+            &[
+                ("BLUEBUBBLES_SERVER_URL", "https://bluebubbles.example.org"),
+                ("BLUEBUBBLES_WEBHOOK_TOKEN", SECRET_SENTINEL),
+            ],
+            "BlueBubbles",
+            &["BLUEBUBBLES_SERVER_PASSWORD"],
+        ),
+        (
+            &[("BLUEBUBBLES_SERVER_URL", "https://bluebubbles.example.org")],
+            "BlueBubbles",
+            &["BLUEBUBBLES_SERVER_PASSWORD", "BLUEBUBBLES_WEBHOOK_TOKEN"],
+        ),
+        (
+            &[
+                ("BLUEBUBBLES_SERVER_PASSWORD", SECRET_SENTINEL),
+                ("BLUEBUBBLES_WEBHOOK_TOKEN", BLUEBUBBLES_WEBHOOK_TOKEN),
+            ],
+            "BlueBubbles",
+            &["BLUEBUBBLES_SERVER_URL"],
+        ),
     ];
     for (entries, display_name, missing) in cases {
         let error = NativeLoopConfig::from_secret_scope(&secret_scope(entries)).unwrap_err();
         assert!(matches!(error, HermesError::Config(_)), "{error:?}");
         let message = error.to_string();
         assert!(message.contains(display_name), "{message}");
+        for key in missing {
+            assert!(message.contains(key), "{message} should name {key}");
+        }
+        assert_no_secret(&message, &[SECRET_SENTINEL]);
+        assert_no_secret(&format!("{error:?}"), &[SECRET_SENTINEL]);
+    }
+}
+
+/// Home Assistant native-only keys must appear as a complete triple; partial
+/// sets fail closed naming the missing keys without leaking their values.
+#[test]
+fn home_assistant_partial_native_configs_fail_closed_without_leaking_secrets() {
+    type PartialHomeAssistantCase<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+    let cases: [PartialHomeAssistantCase<'_>; 4] = [
+        (
+            &[(
+                "HOME_ASSISTANT_API_BASE",
+                "https://home-assistant.example.org",
+            )],
+            &[
+                "HOME_ASSISTANT_ACCESS_TOKEN",
+                "HOME_ASSISTANT_WEBHOOK_TOKEN",
+            ],
+        ),
+        (
+            &[("HOME_ASSISTANT_ACCESS_TOKEN", SECRET_SENTINEL)],
+            &["HOME_ASSISTANT_API_BASE", "HOME_ASSISTANT_WEBHOOK_TOKEN"],
+        ),
+        (
+            &[
+                (
+                    "HOME_ASSISTANT_API_BASE",
+                    "https://home-assistant.example.org",
+                ),
+                ("HOME_ASSISTANT_WEBHOOK_TOKEN", SECRET_SENTINEL),
+            ],
+            &["HOME_ASSISTANT_ACCESS_TOKEN"],
+        ),
+        (
+            &[
+                ("HOME_ASSISTANT_ACCESS_TOKEN", SECRET_SENTINEL),
+                ("HOME_ASSISTANT_WEBHOOK_TOKEN", HOME_ASSISTANT_WEBHOOK_TOKEN),
+            ],
+            &["HOME_ASSISTANT_API_BASE"],
+        ),
+    ];
+    for (entries, missing) in cases {
+        let error = NativeLoopConfig::from_secret_scope(&secret_scope(entries)).unwrap_err();
+        assert!(matches!(error, HermesError::Config(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("Home Assistant"), "{message}");
         for key in missing {
             assert!(message.contains(key), "{message} should name {key}");
         }
@@ -1680,6 +2891,26 @@ fn invalid_native_loop_values_fail_closed_without_leaking_secrets() {
         (replace("SIMPLEX_WS_URL", "wss://127.0.0.1:5225"), "SimpleX"),
         (replace("SIMPLEX_WS_URL", "ws://127.0.0.1"), "SimpleX"),
         (replace("WECOM_AGENT_ID", "agent"), "WeCom"),
+        (replace("LINE_API_BASE", "http://10.0.0.8"), "LINE"),
+        (
+            replace("BLUEBUBBLES_SERVER_URL", "http://10.0.0.8"),
+            "BlueBubbles",
+        ),
+        (replace("NTFY_SERVER_URL", "http://10.0.0.8"), "ntfy"),
+        (replace("NTFY_WEBHOOK_TOKEN", "bad\ntoken"), "ntfy"),
+        (replace("NTFY_AUTH_TOKEN", "bad\ntoken"), "ntfy"),
+        (
+            replace("HOME_ASSISTANT_API_BASE", "http://10.0.0.8"),
+            "Home Assistant",
+        ),
+        (
+            replace("HOME_ASSISTANT_WEBHOOK_TOKEN", "bad\ntoken"),
+            "Home Assistant",
+        ),
+        (
+            replace("HOME_ASSISTANT_ACCESS_TOKEN", "bad\ntoken"),
+            "Home Assistant",
+        ),
     ];
     let secrets: Vec<&str> = PUSH_SECRETS
         .iter()
@@ -1755,7 +2986,18 @@ async fn gateway_mounts_native_loops_beside_the_api_and_stops_on_signal() {
     assert_eq!(dingtalk["outbound_transport_active"], true);
     assert_eq!(dingtalk["runtime_status"], "running");
     assert_eq!(dingtalk["transport_tier"], "native_gateway_loop");
-    for slug in ["feishu", "wecom", "sms", "email", "irc", "simplex"] {
+    for slug in [
+        "feishu",
+        "wecom",
+        "sms",
+        "email",
+        "irc",
+        "simplex",
+        "line",
+        "bluebubbles",
+        "ntfy",
+        "home_assistant",
+    ] {
         let other = platform(slug);
         assert_eq!(other["native_loop_active"], false, "{slug}");
         assert_eq!(other["transport_tier"], "native_gateway_loop", "{slug}");

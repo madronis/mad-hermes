@@ -59,6 +59,171 @@ use crate::{
 /// Maximum permitted size for a local release manifest JSON file (1 MiB).
 const MAX_UPDATE_MANIFEST_BYTES: u64 = 1024 * 1024;
 
+/// Render one delegated child row for the interactive `/agents` summary.
+///
+/// A queued child has no elapsed timer and names why it is waiting. A running
+/// child reports the API-call count the live snapshot carries, never a made-up
+/// placeholder from its message count. The row is numbered by the task's own
+/// dispatch index, the one a seeded interactive dispatch preserved.
+pub(crate) fn agent_status_line(row: &Value, fallback_index: usize) -> String {
+    let status = string_field(row, "status").unwrap_or("running");
+    let index = row
+        .get("task_index")
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .map_or(fallback_index + 1, |index| index + 1);
+    let label = string_field(row, "label")
+        .or_else(|| string_field(row, "goal"))
+        .or_else(|| string_field(row, "child_session_id"))
+        .unwrap_or("subagent");
+    let api_calls = row.get("api_calls").and_then(Value::as_u64).map_or_else(
+        || "api calls: ?".to_owned(),
+        |calls| format!("api calls: {calls}"),
+    );
+    if matches!(status, "queued" | "waiting" | "spawn_requested") {
+        let reason = string_field(row, "reason").unwrap_or("waiting for a worker slot");
+        return format!("#{index} {label} [queued] {reason}");
+    }
+    if matches!(
+        status,
+        "cancelled" | "interrupted" | "never_started" | "refused"
+    ) {
+        let reason = string_field(row, "reason")
+            .or_else(|| string_field(row, "error"))
+            .unwrap_or("never started");
+        return format!("#{index} {label} [{status}] {reason}");
+    }
+    let doing = string_field(row, "current_tool")
+        .or_else(|| string_field(row, "last_tool"))
+        .unwrap_or("between turns");
+    let idle = row
+        .get("seconds_since_activity")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite())
+        .map_or_else(String::new, |seconds| format!(", idle {seconds:.0}s"));
+    format!("#{index} {label} [{status}] {api_calls}, {doing}{idle}")
+}
+
+/// Keep only the live delegation rows whose parent session belongs to
+/// `lineage` (the active session and its compression ancestors), so `/agents`
+/// reports the active conversation's fan-out and never another session's.
+pub(crate) fn filter_agent_rows_to_lineage(rows: Vec<Value>, lineage: &[String]) -> Vec<Value> {
+    rows.into_iter()
+        .filter(|row| {
+            row.get("parent_session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|parent| lineage.iter().any(|id| id == parent))
+        })
+        .collect()
+}
+
+/// One live row's trimmed status, defaulting to `running` like the row line.
+fn row_status(row: &Value) -> &str {
+    string_field(row, "status").unwrap_or("running")
+}
+
+/// Display rank of one live row: running work first, then queued, then
+/// everything settled.
+fn agent_row_rank(status: &str) -> u8 {
+    if status == "running" {
+        0
+    } else if matches!(status, "queued" | "waiting" | "spawn_requested") {
+        1
+    } else {
+        2
+    }
+}
+
+/// One live row's run start in Unix seconds; unknown reads as newest.
+fn row_started_at(row: &Value) -> f64 {
+    row.get("started_at")
+        .and_then(Value::as_f64)
+        .filter(|started| started.is_finite())
+        .unwrap_or(f64::MAX)
+}
+
+/// One live row's dispatch position; unknown reads as last.
+fn row_task_index(row: &Value) -> usize {
+    row.get("task_index")
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// One live row's child identity, for a deterministic final tie-break.
+fn row_child_id(row: &Value) -> &str {
+    row.get("child_session_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// Render the `/agents` summary from the live delegation snapshot and the
+/// conversation's recently failed durable delegation tasks.
+///
+/// Rows are ordered before the display cap: running work first, then queued,
+/// then the settled rows chronologically, so live work is never truncated
+/// away by older finished rows. The failed lines say why each task ended (a
+/// never-started task carries its refusal reason), newest failure first.
+pub(crate) fn agents_summary(
+    rows: &[Value],
+    failures: &[hermes_storage::FailedDelegation],
+    limit: usize,
+) -> String {
+    let running = rows
+        .iter()
+        .filter(|row| agent_row_rank(row_status(row)) == 0)
+        .count();
+    let queued = rows
+        .iter()
+        .filter(|row| agent_row_rank(row_status(row)) == 1)
+        .count();
+    let finished = rows
+        .iter()
+        .filter(|row| agent_row_rank(row_status(row)) == 2)
+        .count();
+    let mut ordered: Vec<&Value> = rows.iter().collect();
+    ordered.sort_by(|left, right| {
+        agent_row_rank(row_status(left))
+            .cmp(&agent_row_rank(row_status(right)))
+            .then_with(|| row_started_at(left).total_cmp(&row_started_at(right)))
+            .then_with(|| row_task_index(left).cmp(&row_task_index(right)))
+            .then_with(|| row_child_id(left).cmp(row_child_id(right)))
+    });
+    let lines: Vec<String> = ordered
+        .into_iter()
+        .take(limit.max(1))
+        .enumerate()
+        .map(|(index, row)| agent_status_line(row, index))
+        .collect();
+    let mut summary = format!("Subagents: {running} running, {queued} queued");
+    if finished > 0 {
+        let _ = std::fmt::Write::write_fmt(&mut summary, format_args!(", {finished} finished"));
+    }
+    if lines.is_empty() && failures.is_empty() {
+        summary.push_str("; no active delegated work");
+    } else {
+        if !lines.is_empty() {
+            summary.push_str(": ");
+            summary.push_str(&lines.join("; "));
+        }
+        if !failures.is_empty() {
+            summary.push_str("\nRecent failures:");
+            for failed in failures.iter().take(limit.max(1)) {
+                let line = crate::delegation_notices::failed_delegation_line(failed, 0);
+                let _ = std::fmt::Write::write_fmt(&mut summary, format_args!("\n  {line}"));
+            }
+        }
+    }
+    summary
+}
+
+fn string_field<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// Environment variable naming the packaged optional-skills directory,
 /// mirroring the private `hermes_ecosystem` constant.
 const OPTIONAL_SKILLS_ENV: &str = "HERMES_OPTIONAL_SKILLS";
@@ -2893,16 +3058,17 @@ pub(crate) fn load_delivery_ledger(path: &Path) -> HermesResult<(DeliveryLedger,
 mod tests {
     use super::{
         Cli, EvalCommand, HermesError, Printer, SecretScope, SkillHubEntry, UpdateCommand,
-        audit_one_line, format_gateway_url, import_fragment, inspect_msgraph, inspect_whatsapp,
-        run_connectors_cli, run_eval, run_gateway_platforms, run_update, skills_hub_client,
-        skills_hub_entry_line, skills_hub_search_value, update_signature_policy,
-        validate_manifest_download_url, validate_worktree_ref,
+        agents_summary, audit_one_line, filter_agent_rows_to_lineage, format_gateway_url,
+        import_fragment, inspect_msgraph, inspect_whatsapp, run_connectors_cli, run_eval,
+        run_gateway_platforms, run_update, skills_hub_client, skills_hub_entry_line,
+        skills_hub_search_value, update_signature_policy, validate_manifest_download_url,
+        validate_worktree_ref,
     };
     #[cfg(unix)]
     use super::{count_assets, web_bundle_available};
     use crate::Command;
     use clap::Parser as _;
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     #[test]
     fn audit_one_line_escapes_terminal_controls_and_backslashes() {
@@ -3640,5 +3806,189 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(value["error"]["code"], "SERVER_NOT_FOUND");
         assert_eq!(text.lines().count(), 1);
+    }
+
+    #[test]
+    fn agents_summary_keeps_queued_work_distinct_and_reports_api_calls() {
+        let rows = json!([
+            {
+                "child_session_id": "child-r",
+                "status": "running",
+                "task_index": 0,
+                "api_calls": 7,
+                "current_tool": "read_file",
+                "seconds_since_activity": 3.4
+            },
+            {
+                "child_session_id": "child-q",
+                "status": "queued",
+                "task_index": 1,
+                "reason": "waiting for a worker slot"
+            }
+        ])
+        .as_array()
+        .cloned()
+        .unwrap();
+        let summary = agents_summary(&rows, &[], 8);
+        assert!(
+            summary.contains("Subagents: 1 running, 1 queued"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("#1 child-r [running] api calls: 7, read_file"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("#2 child-q [queued] waiting for a worker slot"),
+            "{summary}"
+        );
+        assert!(!summary.contains("#2 child-q [running]"), "{summary}");
+        assert!(!summary.contains("Recent failures:"), "{summary}");
+    }
+
+    #[test]
+    fn agents_summary_names_recent_failures_and_their_reasons() {
+        let failures = vec![hermes_storage::FailedDelegation {
+            delegation_id: "deleg-3".to_owned(),
+            task_index: 1,
+            status: "never_started".to_owned(),
+            goal: "audit the worktree".to_owned(),
+            error: Some("task 1 failed and the call set fail_fast".to_owned()),
+            dispatched_at: 100.0,
+            completed_at: Some(100.0),
+        }];
+        let summary = agents_summary(&[], &failures, 8);
+        assert!(summary.contains("Recent failures:"), "{summary}");
+        assert!(
+            summary.contains(
+                "deleg-3 · 2/2] audit the worktree  (0s) - task 1 failed and the call set fail_fast"
+            ),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn agents_summary_sorts_running_then_queued_then_finished_chronologically() {
+        let rows = json!([
+            {
+                "child_session_id": "child-done-new",
+                "status": "completed",
+                "started_at": 50.0,
+                "task_index": 3
+            },
+            {
+                "child_session_id": "child-queued",
+                "status": "queued",
+                "task_index": 1,
+                "reason": "waiting for a worker slot"
+            },
+            {
+                "child_session_id": "child-done-old",
+                "status": "failed",
+                "started_at": 30.0,
+                "task_index": 2
+            },
+            {
+                "child_session_id": "child-run",
+                "status": "running",
+                "started_at": 10.0,
+                "task_index": 0,
+                "api_calls": 4
+            }
+        ])
+        .as_array()
+        .cloned()
+        .unwrap();
+        let summary = agents_summary(&rows, &[], 8);
+        assert!(
+            summary.contains("Subagents: 1 running, 1 queued, 2 finished"),
+            "{summary}"
+        );
+        for label in [
+            "#1 child-run",
+            "#2 child-queued",
+            "#3 child-done-old",
+            "#4 child-done-new",
+        ] {
+            assert!(summary.contains(label), "{label} missing: {summary}");
+        }
+        let positions = [
+            summary.find("#1 child-run").unwrap(),
+            summary.find("#2 child-queued").unwrap(),
+            summary.find("#3 child-done-old").unwrap(),
+            summary.find("#4 child-done-new").unwrap(),
+        ];
+        assert!(
+            positions[0] < positions[1]
+                && positions[1] < positions[2]
+                && positions[2] < positions[3],
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn agents_summary_truncates_after_sorting_so_live_work_is_never_capped_away() {
+        let mut rows = Vec::new();
+        for index in 0..9 {
+            rows.push(json!({
+                "child_session_id": format!("child-done-{index}"),
+                "status": "completed",
+                "started_at": f64::from(index),
+                "task_index": index,
+            }));
+        }
+        rows.push(json!({
+            "child_session_id": "child-run",
+            "status": "running",
+            "started_at": 100.0,
+            "task_index": 9,
+            "api_calls": 2,
+        }));
+        let summary = agents_summary(&rows, &[], 8);
+        assert!(
+            summary.contains("Subagents: 1 running, 0 queued, 9 finished"),
+            "{summary}"
+        );
+        assert!(summary.contains("#10 child-run"), "{summary}");
+        assert!(summary.contains("child-done-6"), "{summary}");
+        assert!(!summary.contains("child-done-7"), "{summary}");
+        assert!(!summary.contains("child-done-8"), "{summary}");
+    }
+
+    #[test]
+    fn agent_row_filtering_keeps_only_the_active_conversations_lineage() {
+        let rows = json!([
+            {
+                "parent_session_id": "session-current",
+                "child_session_id": "child-own",
+                "status": "running"
+            },
+            {
+                "parent_session_id": "session-ancestor",
+                "child_session_id": "child-old-stamp",
+                "status": "running"
+            },
+            {
+                "parent_session_id": "another-conversation",
+                "child_session_id": "child-foreign",
+                "status": "running"
+            },
+            {"child_session_id": "child-orphan", "status": "running"}
+        ])
+        .as_array()
+        .cloned()
+        .unwrap();
+        let lineage = vec!["session-current".to_owned(), "session-ancestor".to_owned()];
+        let kept = filter_agent_rows_to_lineage(rows, &lineage);
+        assert_eq!(
+            kept.iter()
+                .map(|row| {
+                    row.get("child_session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>(),
+            vec!["child-own", "child-old-stamp"]
+        );
     }
 }

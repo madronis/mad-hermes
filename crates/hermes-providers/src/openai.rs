@@ -898,16 +898,17 @@ fn wire_role(role: Role) -> &'static str {
 }
 
 fn message_content(message: &Message) -> Result<Value, ProviderError> {
-    if message.images.is_empty() && message.videos.is_empty() {
+    if message.images.is_empty() && message.videos.is_empty() && message.audio.is_empty() {
         return Ok(json!(message.content));
     }
     if message.role != Role::User {
         return Err(ProviderError::Http(format!(
-            "OpenAI chat completions does not support images on {} messages",
+            "OpenAI chat completions does not support images, video, or audio on {} messages",
             wire_role(message.role)
         )));
     }
-    let mut blocks = Vec::with_capacity(message.images.len() + message.videos.len() + 1);
+    let mut blocks =
+        Vec::with_capacity(message.images.len() + message.videos.len() + message.audio.len() + 1);
     blocks.push(json!({"type": "text", "text": message.content}));
     for image in &message.images {
         image
@@ -940,7 +941,30 @@ fn message_content(message: &Message) -> Result<Value, ProviderError> {
             }
         }));
     }
+    for audio in &message.audio {
+        audio
+            .validate()
+            .map_err(|error| ProviderError::Http(error.to_string()))?;
+        blocks.push(json!({
+            "type": "input_audio",
+            "input_audio": {
+                "data": audio.data_base64,
+                "format": input_audio_format(&audio.media_type),
+            }
+        }));
+    }
     Ok(Value::Array(blocks))
+}
+
+fn input_audio_format(media_type: &str) -> &'static str {
+    match media_type {
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/mp4" => "m4a",
+        "audio/webm" => "webm",
+        _ => "wav",
+    }
 }
 
 fn message_body(message: &Message) -> Result<Value, ProviderError> {
@@ -3185,6 +3209,27 @@ mod tests {
                     "video_url": {
                         "url": expected_video_url
                     }
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn request_body_serializes_audio_as_input_audio_parts() {
+        let mut req = request(false);
+        let audio =
+            hermes_core::AudioInput::from_bytes("audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt ")
+                .unwrap();
+        let expected = audio.data_base64.clone();
+        req.messages = vec![Message::with_audio("describe", vec![audio])];
+        let body = request_body(&req).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "describe"},
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": expected, "format": "wav"}
                 }
             ])
         );

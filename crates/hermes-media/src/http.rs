@@ -584,9 +584,17 @@ mod tests {
 
     #[tokio::test]
     async fn transport_error_with_secret_strips_url_and_scrubs_secret() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Keep the listener bound for the duration of the request so parallel
+        // tests in this binary can never rebind the ephemeral port. The single
+        // accepted connection is dropped without sending any bytes, which
+        // deterministically yields a reqwest transport error on the client.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
 
         let url = format!("http://{addr}/secret-path?api_key=custom_url_secret_999");
         let err = Client::new().get(&url).send().await.unwrap_err();

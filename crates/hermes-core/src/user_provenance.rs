@@ -91,7 +91,8 @@ const TODO_INJECTION_HEADER_LINE: &str =
 
 const ASYNC_DELEGATION_PREFIX: &str = "[ASYNC DELEGATION";
 
-const COMPRESSED_SUMMARY_METADATA_KEY: &str = "_compressed_summary";
+/// Display metadata key marking an internally generated compaction summary carrier.
+pub const COMPRESSED_SUMMARY_METADATA_KEY: &str = "_compressed_summary";
 
 const TODO_SNAPSHOT_SYNTHETIC_KEY: &str = "_todo_snapshot_synthetic";
 

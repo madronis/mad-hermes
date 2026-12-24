@@ -1590,29 +1590,18 @@ pub(crate) fn help_modal_lines(
     let name_width = 10.min(half);
     let description_width = half.saturating_sub(name_width + 1).min(19);
 
-    let mut hotkey_rows = vec![Line::styled(
-        truncate_display_width(hotkeys, bounded),
-        heading,
-    )];
-    for ((left_key, left_action), (right_key, right_action)) in [
-        (("Enter", "send prompt"), ("Ctrl+K", "command palette")),
-        (("Ctrl+N", "new session"), ("Ctrl+S", "switch session")),
-        (("Ctrl+T", "cycle theme"), ("Ctrl+B", "toggle sidebar")),
-        (("Esc", "cancel / close"), ("Ctrl+C", "cancel running turn")),
-        (("Ctrl+D", "quit"), ("?", "show this help")),
-    ] {
-        hotkey_rows.push(Line::from(vec![
-            Span::styled(padded_display_width(left_key, key_width), heading),
-            Span::styled(padded_display_width(left_action, action_width), secondary),
-            Span::raw("  "),
-            Span::styled(padded_display_width(right_key, key_width), heading),
-            Span::styled(
-                truncate_display_width(right_action, action_width),
-                secondary,
-            ),
-        ]));
-    }
-
+    let hotkeys_list = [
+        ("Enter", "send prompt"),
+        ("Ctrl+K", "command palette"),
+        ("Ctrl+N", "new session"),
+        ("Ctrl+S", "switch session"),
+        ("Ctrl+T", "cycle theme"),
+        ("Ctrl+B", "toggle sidebar"),
+        ("Esc", "cancel / close"),
+        ("Ctrl+C", "cancel running turn"),
+        ("Ctrl+D", "quit"),
+        ("?", "show this help"),
+    ];
     let mut command_rows = vec![Line::styled(
         truncate_display_width(commands, bounded),
         heading,
@@ -1633,6 +1622,55 @@ pub(crate) fn help_modal_lines(
             ));
         }
         command_rows.push(Line::from(spans));
+    }
+
+    let two_col_hotkeys = 1 + hotkeys_list.len().div_ceil(2);
+    let use_three_col_hotkeys = width >= 54 && height < two_col_hotkeys + command_rows.len() + 1;
+    let mut hotkey_rows = vec![Line::styled(
+        truncate_display_width(hotkeys, bounded),
+        heading,
+    )];
+    if use_three_col_hotkeys {
+        let third = width.saturating_sub(4) / 3;
+        let k_w = 7.min(third);
+        let a_w = third.saturating_sub(k_w + 1);
+        for triple in hotkeys_list.chunks(3) {
+            let mut spans = Vec::with_capacity(8);
+            for (column, (key, action)) in triple.iter().enumerate() {
+                if column > 0 {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(padded_display_width(key, k_w), heading));
+                spans.push(Span::styled(
+                    if column + 1 == triple.len() {
+                        truncate_display_width(action, a_w)
+                    } else {
+                        padded_display_width(action, a_w)
+                    },
+                    secondary,
+                ));
+            }
+            hotkey_rows.push(Line::from(spans));
+        }
+    } else {
+        for pair in hotkeys_list.chunks(2) {
+            let mut spans = Vec::with_capacity(5);
+            for (column, (key, action)) in pair.iter().enumerate() {
+                if column == 1 {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(padded_display_width(key, key_width), heading));
+                spans.push(Span::styled(
+                    if column == 1 {
+                        truncate_display_width(action, action_width)
+                    } else {
+                        padded_display_width(action, action_width)
+                    },
+                    secondary,
+                ));
+            }
+            hotkey_rows.push(Line::from(spans));
+        }
     }
 
     assemble_help_sections(hotkey_rows, command_rows, hint, footer, height)

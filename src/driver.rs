@@ -67,6 +67,8 @@ const MAX_FORK_LABEL_CHARS: usize = 120;
 
 /// Maximum scheduled jobs rendered inline in [`AgentTuiDriver::cron_summary`].
 const MAX_CRON_SUMMARY_JOBS: usize = 5;
+/// Maximum live child rows rendered inline by `/agents`.
+const MAX_AGENTS_SUMMARY_ROWS: usize = 8;
 
 /// Maximum characters shown per job name in [`AgentTuiDriver::cron_summary`].
 const MAX_CRON_NAME_CHARS: usize = 32;
@@ -627,7 +629,7 @@ impl TuiDriver for AgentTuiDriver {
             self.agent
                 .set_model(model.clone())
                 .map_err(|err| self.redact_error(err))?;
-            *self.active_model.write().await = model.clone();
+            (*self.active_model.write().await).clone_from(&model);
             let message = format!("Active model set to {}.", self.scrub_inline(&model));
             self.emit_status("info", &message);
             Ok(())
@@ -954,6 +956,45 @@ impl TuiDriver for AgentTuiDriver {
             Ok(Some(format!(
                 "Tool interceptors: {total} total ({custom} custom) | plan gate: {plan_state}"
             )))
+        })
+    }
+
+    fn agents_summary(&self) -> DriverFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let snapshot = self.agent.delegation_status_snapshot();
+            let session_id = self.active_session.read().await.clone();
+            // The conversation's stored ids (its compression lineage): the
+            // live roster and the durable failures both stay scoped to the
+            // active session's conversation, so another session's fan-out
+            // never appears here. A failed lineage walk still keeps the
+            // session's own id in scope.
+            let lineage = self
+                .store
+                .session_compression_lineage(session_id.as_str())
+                .unwrap_or_else(|_| vec![session_id.as_str().to_owned()]);
+            let rows = crate::commands_extra::filter_agent_rows_to_lineage(
+                snapshot
+                    .get("delegations")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                &lineage,
+            );
+            // The durable failures of this conversation, read across the same
+            // stored ids, so a task that never started or failed after a
+            // reload still says why here.
+            let failures = self
+                .store
+                .delegation_outcomes_for_session(
+                    &hermes_storage::DelegationSelectors::for_parent(session_id.as_str())
+                        .with_lineage(lineage),
+                    None,
+                )
+                .ok()
+                .map_or_default(|page| page.failed);
+            let summary =
+                crate::commands_extra::agents_summary(&rows, &failures, MAX_AGENTS_SUMMARY_ROWS);
+            Ok(Some(self.scrub_inline(&summary)))
         })
     }
 }

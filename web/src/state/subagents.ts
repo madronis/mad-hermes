@@ -1,7 +1,16 @@
-import type { SubagentStatus } from "@/api/types";
+import type { SubagentListResult, SubagentStatus } from "@/api/types";
 
 /** States after which a subagent run never reports again. */
-export const TERMINAL_SUBAGENT_STATES: readonly string[] = ["completed", "failed", "cancelled"];
+export const TERMINAL_SUBAGENT_STATES: readonly string[] = [
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+  "refused",
+  "never_started",
+  "error",
+  "timeout",
+];
 
 /** How many finished run identities one session retires from display. */
 export const MAX_RETIRED_SUBAGENTS = 256;
@@ -11,6 +20,11 @@ export function isTerminalSubagentState(state: string): boolean {
   return TERMINAL_SUBAGENT_STATES.includes(state);
 }
 
+/** Whether `state` ended a run without completing it successfully. */
+export function isStoppedSubagentState(state: string): boolean {
+  return state !== "completed" && isTerminalSubagentState(state);
+}
+
 /** One `subagent_updated` frame. */
 export interface SubagentUpdate {
   childId: string;
@@ -18,6 +32,62 @@ export interface SubagentUpdate {
   state: string;
   /** Run identity; a continued run of the same child reports a new one. */
   delegationId?: string;
+  /** Dispatch position in the delegate call, when known. */
+  taskIndex?: number;
+  /** Run start in Unix seconds; null means the child never started. */
+  startedAt?: number | null;
+  /** Real model-call count reported by the live child, when known. */
+  apiCalls?: number;
+  /** Why a queued or never-started child is waiting. */
+  reason?: string;
+}
+
+/** States in which a child is announced but has not started running. */
+export const QUEUED_SUBAGENT_STATES: readonly string[] = ["queued", "waiting", "spawn_requested"];
+
+/** Whether a child is waiting for a worker slot rather than running. */
+export function isQueuedSubagentState(state: string): boolean {
+  return QUEUED_SUBAGENT_STATES.includes(state);
+}
+
+/** Live counts shown above the chat transcript. */
+export interface SubagentCounts {
+  running: number;
+  waiting: number;
+  done: number;
+  cancelled: number;
+}
+
+/** Count running, waiting, completed, and stopped children. */
+export function subagentCounts(rows: readonly SubagentStatus[]): SubagentCounts {
+  return rows.reduce<SubagentCounts>(
+    (counts, row) => {
+      if (row.state === "running") {
+        counts.running += 1;
+      } else if (isQueuedSubagentState(row.state)) {
+        counts.waiting += 1;
+      } else if (row.state === "completed") {
+        counts.done += 1;
+      } else if (isTerminalSubagentState(row.state)) {
+        counts.cancelled += 1;
+      }
+      return counts;
+    },
+    { running: 0, waiting: 0, done: 0, cancelled: 0 },
+  );
+}
+
+/** Sort live work first and queued work last, then by dispatch position. */
+export function sortSubagentRows(rows: readonly SubagentStatus[]): SubagentStatus[] {
+  const rank = (row: SubagentStatus): number =>
+    isQueuedSubagentState(row.state) ? 2 : isTerminalSubagentState(row.state) ? 1 : 0;
+  return [...rows].sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      (a.startedAt ?? Number.MAX_SAFE_INTEGER) - (b.startedAt ?? Number.MAX_SAFE_INTEGER) ||
+      (a.taskIndex ?? Number.MAX_SAFE_INTEGER) - (b.taskIndex ?? Number.MAX_SAFE_INTEGER) ||
+      a.childId.localeCompare(b.childId),
+  );
 }
 
 /** A child identity no live row owns any more. */
@@ -101,11 +171,26 @@ export function applySubagentUpdate(
   // A frame that omits the run identity continues the row's own run rather
   // than claiming a fresh, bare one.
   const resolvedDelegationId = delegationId || (existing ? rowDelegationId(existing) : "");
+  const continuedRun =
+    existing !== undefined &&
+    isTerminalSubagentState(existing.state) &&
+    delegationId !== "" &&
+    delegationId !== rowDelegationId(existing) &&
+    !isTerminalSubagentState(update.state);
+  const prior = continuedRun ? undefined : existing;
+  const taskIndex = update.taskIndex ?? prior?.taskIndex;
+  const startedAt = update.startedAt !== undefined ? update.startedAt : prior?.startedAt;
+  const apiCalls = update.apiCalls ?? prior?.apiCalls;
+  const reason = update.reason ?? prior?.reason;
   const next: SubagentStatus = {
     childId: update.childId,
     label: update.label,
     state: update.state,
     ...(resolvedDelegationId ? { delegationId: resolvedDelegationId } : {}),
+    ...(taskIndex === undefined ? {} : { taskIndex }),
+    ...(startedAt === undefined ? {} : { startedAt }),
+    ...(apiCalls === undefined ? {} : { apiCalls }),
+    ...(reason === undefined ? {} : { reason }),
   };
 
   if (existing === undefined) {
@@ -149,4 +234,59 @@ export function beginSubagentTurn(rollup: SubagentRollup): SubagentRollup {
     rows: rollup.rows.filter((row) => !isTerminalSubagentState(row.state)),
     retired: retired.slice(-MAX_RETIRED_SUBAGENTS),
   };
+}
+
+/** The identity of one settled durable task of a `subagent.list` reply. */
+function settledTaskIdentity(delegationId: string, taskIndex: number): string {
+  return `${delegationId}:${taskIndex}`;
+}
+
+/**
+ * Merge one `subagent.list` reply into the rollup.
+ *
+ * Live roster rows and settled durable outcomes hydrate through the same
+ * frame rules as live updates, so a stale roster row can never overwrite a
+ * newer terminal frame and a late frame of a retired run cannot reappear.
+ * Stored child-session rows are skipped: they are not live work, and their
+ * settled records arrive as outcome rows.
+ */
+export function applySubagentList(
+  rollup: SubagentRollup,
+  list: SubagentListResult,
+): SubagentRollup {
+  let next = rollup;
+  for (const row of list.subagents) {
+    if (row.state === "stored") {
+      continue;
+    }
+    next = applySubagentUpdate(next, {
+      childId: row.childId,
+      label: row.label,
+      state: row.state,
+      delegationId: row.delegationId,
+      taskIndex: row.taskIndex,
+      startedAt: row.startedAt,
+      apiCalls: row.apiCalls,
+      reason: row.reason,
+    });
+  }
+  const failedByTask = new Map(
+    list.delegations.map((failed) => [
+      settledTaskIdentity(failed.delegationId, failed.taskIndex),
+      failed,
+    ]),
+  );
+  for (const outcome of list.outcomes) {
+    const failed = failedByTask.get(settledTaskIdentity(outcome.delegationId, outcome.taskIndex));
+    next = applySubagentUpdate(next, {
+      childId: settledTaskIdentity(outcome.delegationId, outcome.taskIndex),
+      label: failed && failed.goal !== "" ? failed.goal : `Task ${outcome.taskIndex + 1}`,
+      state: outcome.status,
+      delegationId: outcome.delegationId,
+      taskIndex: outcome.taskIndex,
+      reason: failed?.error ?? undefined,
+      startedAt: failed?.dispatchedAt ?? null,
+    });
+  }
+  return next;
 }

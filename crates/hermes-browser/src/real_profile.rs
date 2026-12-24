@@ -3,7 +3,10 @@
 //! The selected browser and source profile form one identity. Resolution never
 //! falls through from an invalid or unavailable choice to another identity, and
 //! saved credential copies are deleted only after fresh, explicit agreement in
-//! `config.yaml`.
+//! `config.yaml`, re-confirmed immediately before each copy goes. A copy is
+//! taken whole by one atomic move aside before it is erased; one that cannot
+//! be moved is marked partial, naming the completion marker it cancels, so a
+//! deletion cut short never passes for a complete copy.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -14,7 +17,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
+
+#[cfg(not(unix))]
+use std::io::Write as _;
+
+#[cfg(not(unix))]
+use std::time::SystemTime;
 
 #[cfg(not(unix))]
 use hermes_core::ensure_private_dir;
@@ -36,6 +45,7 @@ const MAX_SOURCE_MARKER_BYTES: u64 = 256;
 const MAX_PROFILE_ENTRIES: usize = 1024;
 const MAX_PROFILE_NAME_CHARS: usize = 256;
 const SNAPSHOT_COMPLETE_MARKER: &str = ".hermes-snapshot-complete";
+const SNAPSHOT_PARTIAL_MARKER: &str = ".hermes-snapshot-partial";
 const COPY_LOCK_SUFFIX: &str = ".hermes-copy.lock";
 
 /// Browser and source-profile settings saved together in `config.yaml`.
@@ -203,6 +213,39 @@ pub fn confirm_real_profile_consent(config_path: &Path) -> RealProfileConsent {
 /// Read both saved selectors atomically from one configuration document.
 pub fn load_real_profile_choice(config_path: &Path) -> HermesResult<RealProfileChoice> {
     RealProfileChoice::from_settings(&load_real_profile_settings(config_path)?)
+}
+
+/// The saved browser settings changed while an operation was using them.
+///
+/// No browser failed, so none may stand in for the real profile: a caller
+/// routing real-profile sessions returns this dedicated error, runs nothing,
+/// and asks for a retry instead of falling back to a signed-out browser or
+/// blaming the Chromium install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealProfileSettingsChanged;
+
+impl RealProfileSettingsChanged {
+    /// The routing error for a call that was using the settings.
+    ///
+    /// Nothing was run, and no stand-in browser may be launched.
+    #[must_use]
+    pub fn routing_error(&self) -> String {
+        format!("The user's browser profile can't be used: {self} Nothing was run.")
+    }
+}
+
+impl std::fmt::Display for RealProfileSettingsChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the browser settings changed just now. Retry.")
+    }
+}
+
+impl std::error::Error for RealProfileSettingsChanged {}
+
+impl From<RealProfileSettingsChanged> for HermesError {
+    fn from(error: RealProfileSettingsChanged) -> Self {
+        Self::Config(error.routing_error())
+    }
 }
 
 /// The one process-local record naming which identity a real-profile CDP URL serves.
@@ -880,7 +923,7 @@ fn is_plain_executable(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_link_file_type(metadata.file_type()) || !metadata.is_file() {
         return false;
     }
     #[cfg(unix)]
@@ -908,7 +951,7 @@ fn inspect_directory(path: &Path) -> DirectoryStatus {
         Err(error) if error.kind() == ErrorKind::NotFound => return DirectoryStatus::Missing,
         Err(_) => return DirectoryStatus::AccessDenied,
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_link_file_type(metadata.file_type()) || !metadata.is_dir() {
         return DirectoryStatus::Rejected;
     }
     match fs::read_dir(path) {
@@ -1210,14 +1253,14 @@ fn resolve_from_candidates(
             "the system default browser"
         };
         return Err(HermesError::NotFound(format!(
-            "{context}, {}, is not installed with a launchable plain executable",
-            candidate.label
+            "{context}, {label}, is not installed with a launchable plain executable",
+            label = candidate.label
         )));
     }
     if candidate.status != DirectoryStatus::Readable {
         return Err(HermesError::NotFound(format!(
-            "{} has no readable, non-symlink user-data directory; launch it once or pick another browser",
-            candidate.label
+            "{label} has no readable, non-symlink user-data directory; launch it once or pick another browser",
+            label = candidate.label
         )));
     }
     let profile = resolve_profile_in(&candidate.source, choice.profile.as_deref())?;
@@ -1334,9 +1377,11 @@ impl ProfileCopyStore {
     /// emptiness, so it stops resolution instead of permitting a rebuild.
     pub fn copy_dir(&self, browser: &str, source_profile: &str) -> HermesResult<PathBuf> {
         let identity = RealProfileIdentity::new(browser, source_profile)?;
-        let own = self
-            .root
-            .join(format!("{}@{}", identity.browser, identity.profile));
+        let own = self.root.join(format!(
+            "{browser}@{profile}",
+            browser = identity.browser,
+            profile = identity.profile
+        ));
         match self.snapshot_source(&own)? {
             Some(source) if source == identity.profile => return Ok(own),
             Some(_) => {
@@ -1367,7 +1412,7 @@ impl ProfileCopyStore {
     /// Read and validate a completed marker and its populated `Default/` tree.
     pub fn snapshot_source(&self, copy_dir: &Path) -> HermesResult<Option<String>> {
         match fs::symlink_metadata(&self.root) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Ok(metadata) if is_link_file_type(metadata.file_type()) || !metadata.is_dir() => {
                 return Err(HermesError::Security(
                     "saved profile store is not a plain directory".to_owned(),
                 ));
@@ -1378,7 +1423,7 @@ impl ProfileCopyStore {
         }
         self.validate_copy_path(copy_dir)?;
         match fs::symlink_metadata(copy_dir) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Ok(metadata) if is_link_file_type(metadata.file_type()) || !metadata.is_dir() => {
                 return Err(HermesError::Security(
                     "saved profile copy is not a plain directory".to_owned(),
                 ));
@@ -1399,7 +1444,13 @@ impl ProfileCopyStore {
             return Ok(None);
         };
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        normalize_real_profile_pin(raw.trim())
+        let source = normalize_real_profile_pin(raw.trim())?;
+        if source.is_some() && snapshot_cut_short(copy_dir)? {
+            // a deletion could not finish this copy: the next launch rebuilds
+            // it in full instead of treating a half-deleted copy as complete
+            return Ok(None);
+        }
+        Ok(source)
     }
 
     fn validate_copy_path(&self, copy_dir: &Path) -> HermesResult<()> {
@@ -1419,37 +1470,107 @@ impl ProfileCopyStore {
     }
 }
 
+/// Identity of the completion marker a partial marker names: its modification
+/// time, so a completion marker written since (by a rebuild that knows no
+/// partial marker) does not match it.
+fn done_marker_version(copy_dir: &Path) -> HermesResult<String> {
+    let metadata = match fs::symlink_metadata(copy_dir.join(SNAPSHOT_COMPLETE_MARKER)) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok("none".to_owned()),
+        Err(error) => return Err(error.into()),
+    };
+    let modified = metadata.modified()?;
+    Ok(match modified.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos().to_string(),
+        Err(error) => {
+            let before_epoch = error.duration().as_nanos();
+            format!("-{before_epoch}")
+        }
+    })
+}
+
+/// Whether the completion marker is one a deletion could not remove.
+///
+/// The partial marker names the exact completion marker it cancels, so a
+/// stale partial marker left beside a newer completion marker (written by an
+/// older rebuild that knows no partial marker) does not discard that copy.
+fn snapshot_cut_short(copy_dir: &Path) -> HermesResult<bool> {
+    let Some(raw) = read_nofollow_string(
+        &copy_dir.join(SNAPSHOT_PARTIAL_MARKER),
+        MAX_SOURCE_MARKER_BYTES,
+        "saved profile partial-deletion marker",
+    )?
+    else {
+        return Ok(false);
+    };
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    Ok(raw.trim() == done_marker_version(copy_dir)?)
+}
+
+/// How one saved-copy store entry is taken out when cleanup deletes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedCopyKind {
+    /// A plain directory: taken whole by one atomic move aside, then erased.
+    Directory,
+    /// A symbolic link or Windows junction: only the link itself ever goes,
+    /// never what it points to.
+    Link,
+    /// A plain file: unlinked.
+    File,
+}
+
+/// Parsed identity of a managed saved-copy entry name.
+#[derive(Debug, Clone)]
+struct CopySelection {
+    browser: String,
+    identity: Option<RealProfileIdentity>,
+}
+
 #[derive(Debug, Clone)]
 struct ManagedCopy {
     path: PathBuf,
-    browser: String,
-    identity: Option<RealProfileIdentity>,
+    kind: ManagedCopyKind,
+    /// Parsed copy identity when the entry name is a managed copy name.
+    selection: Option<CopySelection>,
     #[cfg(unix)]
     store_identity: unix_cleanup::DirectoryIdentity,
+    /// Pinned identity of the plain directory; `None` for links and files.
     #[cfg(unix)]
-    directory_identity: unix_cleanup::DirectoryIdentity,
+    directory_identity: Option<unix_cleanup::DirectoryIdentity>,
 }
 
-fn managed_copy_name(name: &str) -> Option<(String, Option<RealProfileIdentity>)> {
+fn managed_copy_name(name: &str) -> Option<CopySelection> {
     if REAL_PROFILE_BROWSER_KEYS.contains(&name) {
-        return Some((name.to_owned(), None));
+        return Some(CopySelection {
+            browser: name.to_owned(),
+            identity: None,
+        });
     }
     let (browser, profile) = name.split_once('@')?;
     if profile.contains('@') {
         return None;
     }
     let identity = RealProfileIdentity::new(browser, profile).ok()?;
-    Some((browser.to_owned(), Some(identity)))
+    Some(CopySelection {
+        browser: browser.to_owned(),
+        identity: Some(identity),
+    })
 }
 
 fn copy_lock_name(copy_name: &str) -> String {
     format!(".{copy_name}{COPY_LOCK_SUFFIX}")
 }
 
+/// The managed copy name a lock file guards, when `name` is a lock name.
+fn lock_guarded_copy_name(name: &str) -> Option<String> {
+    let copy_name = name
+        .strip_prefix('.')
+        .and_then(|stripped| stripped.strip_suffix(COPY_LOCK_SUFFIX))?;
+    managed_copy_name(copy_name).map(|_| copy_name.to_owned())
+}
+
 fn is_copy_lock_name(name: &str) -> bool {
-    name.strip_prefix('.')
-        .and_then(|name| name.strip_suffix(COPY_LOCK_SUFFIX))
-        .is_some_and(|copy_name| managed_copy_name(copy_name).is_some())
+    lock_guarded_copy_name(name).is_some()
 }
 
 /// Why cleanup ran, or why no filesystem mutation was allowed.
@@ -1462,6 +1583,10 @@ pub enum CleanupDisposition {
     CurrentChoiceConfirmed,
     /// Consent was absent, unreadable, malformed, or otherwise ambiguous.
     ConsentUnconfirmed,
+    /// The saved settings changed to another readable state while the pass
+    /// ran: the copies not reached yet were kept, and the caller should
+    /// retry instead of treating this as a completed cleanup.
+    SettingsChanged,
 }
 
 /// One saved copy deliberately left in place and the safety reason.
@@ -1486,6 +1611,18 @@ pub struct SnapshotCleanupReport {
     pub consent_unconfirmed: bool,
 }
 
+impl SnapshotCleanupReport {
+    /// Whether the saved settings changed while the pass ran.
+    ///
+    /// Nothing may stand in for the real profile then: the caller retries
+    /// (see [`RealProfileSettingsChanged`]) rather than falling back to a
+    /// signed-out browser.
+    #[must_use]
+    pub fn settings_changed(&self) -> bool {
+        self.disposition == CleanupDisposition::SettingsChanged
+    }
+}
+
 #[derive(Debug, Clone)]
 enum CleanupPolicy<'a> {
     Disabled,
@@ -1502,14 +1639,67 @@ fn cleanup_disposition(policy: &CleanupPolicy<'_>) -> CleanupDisposition {
     }
 }
 
-fn consent_permits(policy: &CleanupPolicy<'_>, config_path: &Path) -> bool {
+/// One fresh consent reading for a cleanup pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsentReading {
+    /// The saved settings still confirm this deletion.
+    Confirmed,
+    /// The saved settings changed to another readable state: the copies not
+    /// reached yet are kept, and the caller should retry.
+    Changed,
+    /// Consent could not be confirmed: nothing may be deleted.
+    Unconfirmed,
+}
+
+fn consent_reading(policy: &CleanupPolicy<'_>, config_path: &Path) -> ConsentReading {
     match (policy, confirm_real_profile_consent(config_path)) {
-        (CleanupPolicy::Disabled, RealProfileConsent::ExplicitlyDisabled) => true,
-        (CleanupPolicy::Stale { choice, .. }, RealProfileConsent::Enabled(saved_choice)) => {
-            *choice == &saved_choice
+        (CleanupPolicy::Disabled, RealProfileConsent::ExplicitlyDisabled) => {
+            ConsentReading::Confirmed
         }
-        _ => false,
+        (CleanupPolicy::Stale { choice, .. }, RealProfileConsent::Enabled(saved_choice)) => {
+            if *choice == &saved_choice {
+                ConsentReading::Confirmed
+            } else {
+                ConsentReading::Changed
+            }
+        }
+        (CleanupPolicy::Stale { .. }, RealProfileConsent::ExplicitlyDisabled) => {
+            ConsentReading::Changed
+        }
+        (_, RealProfileConsent::Unconfirmed) => ConsentReading::Unconfirmed,
+        (CleanupPolicy::Disabled, RealProfileConsent::Enabled(_)) => ConsentReading::Changed,
     }
+}
+
+const SETTINGS_CHANGED_PRESERVED_REASON: &str =
+    "the browser settings changed while this cleanup ran; retry";
+
+/// Ask again right before a saved copy goes.
+///
+/// Records the preservation reason and returns `false` when the answer is no
+/// longer a confirmation; the copy itself is left untouched either way.
+fn reconfirm_deletion<F>(
+    confirm: &F,
+    path: &Path,
+    preserved: &mut Vec<PreservedProfileCopy>,
+    settings_changed: &mut bool,
+) -> bool
+where
+    F: Fn() -> ConsentReading,
+{
+    let reason = match confirm() {
+        ConsentReading::Confirmed => return true,
+        ConsentReading::Changed => {
+            *settings_changed = true;
+            SETTINGS_CHANGED_PRESERVED_REASON
+        }
+        ConsentReading::Unconfirmed => "config.yaml no longer confirms this deletion",
+    };
+    preserved.push(PreservedProfileCopy {
+        path: path.to_path_buf(),
+        reason: reason.to_owned(),
+    });
+    false
 }
 
 #[cfg(unix)]
@@ -1552,45 +1742,94 @@ fn discover_managed_copies(
         if is_copy_lock_name(name) {
             continue;
         }
-        let Some((browser, identity)) = managed_copy_name(name) else {
-            preserved.push(PreservedProfileCopy {
-                path,
-                reason: "not a recognized Hermes real-profile copy".to_owned(),
-            });
-            continue;
-        };
+        let selection = managed_copy_name(name);
         let file_type = entry.file_type()?;
-        if file_type.is_symlink() || !file_type.is_dir() {
-            preserved.push(PreservedProfileCopy {
+        if is_link_file_type(file_type) {
+            managed.push(ManagedCopy {
                 path,
-                reason: "saved copy is not a plain directory".to_owned(),
+                kind: ManagedCopyKind::Link,
+                selection,
             });
             continue;
         }
-        managed.push(ManagedCopy {
+        if file_type.is_dir() {
+            managed.push(ManagedCopy {
+                path,
+                kind: ManagedCopyKind::Directory,
+                selection,
+            });
+            continue;
+        }
+        if file_type.is_file() {
+            managed.push(ManagedCopy {
+                path,
+                kind: ManagedCopyKind::File,
+                selection,
+            });
+            continue;
+        }
+        preserved.push(PreservedProfileCopy {
             path,
-            browser,
-            identity,
+            reason: "refusing to classify a non-regular saved-copy entry".to_owned(),
         });
     }
     managed.sort_by(|left, right| left.path.cmp(&right.path));
     Ok((managed, preserved))
 }
 
-fn copy_matches_identity(copy: &ManagedCopy, current: &RealProfileIdentity) -> HermesResult<bool> {
-    if let Some(identity) = &copy.identity {
-        return Ok(identity == current);
+/// Why a saved copy is or is not deletable under the stale-cleanup policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleVerdict {
+    /// The copy serves the current choice and is kept.
+    Current,
+    /// The copy is superseded and may be deleted.
+    Stale,
+    /// Whose copy it is cannot be established, so it is kept.
+    Unverifiable,
+}
+
+fn unverifiable_copy_reason(copy: &ManagedCopy) -> String {
+    match copy.kind {
+        ManagedCopyKind::Directory => "not a recognized Hermes real-profile copy".to_owned(),
+        ManagedCopyKind::Link => "a linked saved copy cannot be read, so it is kept".to_owned(),
+        ManagedCopyKind::File => "a saved-copy store file cannot be read, so it is kept".to_owned(),
     }
-    if copy.browser != current.browser {
-        return Ok(false);
+}
+
+/// Judge one saved copy against the current identity, never guessing.
+///
+/// A source-scoped copy is named by the profile inside it, never by how it
+/// was chosen, so its name alone settles the question. A legacy copy is named
+/// by its browser and completion marker; a linked or non-directory legacy
+/// copy cannot be read safely enough to prove it superseded.
+fn stale_verdict(copy: &ManagedCopy, current: &RealProfileIdentity) -> HermesResult<StaleVerdict> {
+    let Some(selection) = &copy.selection else {
+        return Ok(StaleVerdict::Unverifiable);
+    };
+    if let Some(identity) = &selection.identity {
+        return Ok(if identity == current {
+            StaleVerdict::Current
+        } else {
+            StaleVerdict::Stale
+        });
     }
-    let source = ProfileCopyStore::new(
+    if copy.kind != ManagedCopyKind::Directory {
+        return Ok(StaleVerdict::Unverifiable);
+    }
+    if selection.browser != current.browser {
+        return Ok(StaleVerdict::Stale);
+    }
+    let store = ProfileCopyStore::new(
         copy.path
             .parent()
             .ok_or_else(|| HermesError::Security("saved copy lost its store parent".to_owned()))?,
-    )
-    .snapshot_source(&copy.path)?;
-    Ok(source.as_deref() == Some(current.profile.as_str()))
+    );
+    let source = store.snapshot_source(&copy.path)?;
+    Ok(if source.as_deref() == Some(current.profile.as_str()) {
+        StaleVerdict::Current
+    } else {
+        StaleVerdict::Stale
+    })
 }
 
 #[cfg(unix)]
@@ -1611,7 +1850,7 @@ fn acquire_copy_lock(copy: &ManagedCopy) -> HermesResult<fs::File> {
         .ok_or_else(|| HermesError::Security("saved copy name must be valid UTF-8".to_owned()))?;
     let lock_path = root.join(copy_lock_name(name));
     match fs::symlink_metadata(&lock_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        Ok(metadata) if is_link_file_type(metadata.file_type()) || !metadata.is_file() => {
             return Err(HermesError::Security(
                 "saved-copy lock is not a plain file".to_owned(),
             ));
@@ -1636,9 +1875,318 @@ fn acquire_copy_lock(copy: &ManagedCopy) -> HermesResult<fs::File> {
 
 #[cfg(not(unix))]
 fn delete_saved_copy(copy: &ManagedCopy) -> HermesResult<()> {
+    match copy.kind {
+        ManagedCopyKind::Link => remove_link_entry(&copy.path),
+        ManagedCopyKind::File => fs::remove_file(&copy.path).map_err(HermesError::from),
+        ManagedCopyKind::Directory => delete_copy_directory(copy),
+    }
+}
+
+/// Whether a saved-copy store entry is a link: a symbolic link on every
+/// platform, or a Windows junction or directory reparse point as well.
+#[cfg(unix)]
+fn is_link_file_type(file_type: fs::FileType) -> bool {
+    file_type.is_symlink()
+}
+
+#[cfg(not(unix))]
+fn is_link_file_type(file_type: fs::FileType) -> bool {
+    if file_type.is_symlink() {
+        return true;
+    }
+    is_junction_file_type(&file_type)
+}
+
+#[cfg(all(not(unix), windows))]
+fn is_junction_file_type(file_type: &fs::FileType) -> bool {
+    use std::os::windows::fs::FileTypeExt as _;
+    file_type.is_reparse_point()
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn is_junction_file_type(_file_type: &fs::FileType) -> bool {
+    false
+}
+
+/// Remove a linked saved copy: only the link itself goes, never what it
+/// points to. Windows directory symlinks and junctions both unlink through
+/// `remove_dir`, file symlinks through `remove_file`.
+#[cfg(not(unix))]
+fn remove_link_entry(path: &Path) -> HermesResult<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !is_link_file_type(metadata.file_type()) {
+        return Err(HermesError::Security(
+            "saved-copy entry is not a link".to_owned(),
+        ));
+    }
+    fs::remove_file(path)
+        .or_else(|_| fs::remove_dir(path))
+        .map_err(HermesError::from)
+}
+
+#[cfg(not(unix))]
+const MAX_CLEANUP_DEPTH: usize = 64;
+
+#[cfg(not(unix))]
+fn record_cleanup_failure(failure: &mut Option<HermesError>, error: impl Into<HermesError>) {
+    if failure.is_none() {
+        *failure = Some(error.into());
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_plain_directory(path: &Path) -> HermesResult<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link_file_type(metadata.file_type()) || !metadata.is_dir() {
+        return Err(HermesError::Security(
+            "saved-copy path is not a plain directory".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Remove one entry without ever following a link or junction.
+///
+/// Every directory is re-checked with `symlink_metadata` immediately before
+/// it is entered and immediately before it is removed. A link or junction is
+/// unlinked as the link itself, never traversed, and this function never calls
+/// `remove_dir_all`.
+#[cfg(not(unix))]
+fn remove_tree_entry(path: &Path, depth: usize) -> HermesResult<()> {
+    let mut failure = None;
+    remove_tree_entry_tracking(path, depth, &mut failure);
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_tree_entry_tracking(path: &Path, depth: usize, failure: &mut Option<HermesError>) {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            record_cleanup_failure(failure, error);
+            return;
+        }
+    };
+    let file_type = metadata.file_type();
+    if is_link_file_type(file_type) {
+        if let Err(error) = remove_link_entry(path) {
+            record_cleanup_failure(failure, error);
+        }
+        return;
+    }
+    if !file_type.is_dir() {
+        if let Err(error) = fs::remove_file(path) {
+            record_cleanup_failure(failure, error);
+        }
+        return;
+    }
+    if depth >= MAX_CLEANUP_DEPTH {
+        record_cleanup_failure(
+            failure,
+            HermesError::Security(
+                "saved copy exceeds its directory-depth deletion bound".to_owned(),
+            ),
+        );
+        return;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_link_file_type(metadata.file_type()) => {
+            if let Err(error) = remove_link_entry(path) {
+                record_cleanup_failure(failure, error);
+            }
+            return;
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            record_cleanup_failure(
+                failure,
+                HermesError::Security(
+                    "saved-copy directory changed before it was entered".to_owned(),
+                ),
+            );
+            return;
+        }
+        Err(error) => {
+            record_cleanup_failure(failure, error);
+            return;
+        }
+    }
+    match fs::read_dir(path) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        remove_tree_entry_tracking(&entry.path(), depth + 1, failure);
+                    }
+                    Err(error) => record_cleanup_failure(failure, error),
+                }
+            }
+        }
+        Err(error) => record_cleanup_failure(failure, error),
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_link_file_type(metadata.file_type()) => {
+            if let Err(error) = remove_link_entry(path) {
+                record_cleanup_failure(failure, error);
+            }
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            if let Err(error) = fs::remove_dir(path) {
+                record_cleanup_failure(failure, error);
+            }
+        }
+        Ok(_) => record_cleanup_failure(
+            failure,
+            HermesError::Security("saved-copy directory changed before it was removed".to_owned()),
+        ),
+        Err(error) => record_cleanup_failure(failure, error),
+    }
+}
+
+/// Unmanaged name a copy is moved aside to before erasure, so it is never
+/// found half deleted under its managed name.
+#[cfg(not(unix))]
+fn deletion_aside_path(root: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let pid = std::process::id();
+    root.join(format!(".deleting-{pid}-{count:x}-{nanos:x}"))
+}
+
+/// Write the partial marker first, naming the completion marker it cancels.
+///
+/// Nothing is deleted when it cannot be written: the copy is left whole for
+/// the next cleanup. Creation and replacement never follow a symlink planted
+/// at the marker name.
+#[cfg(not(unix))]
+fn write_partial_marker(copy_dir: &Path) -> HermesResult<String> {
+    let version = done_marker_version(copy_dir)?;
+    write_partial_marker_content(copy_dir, version.as_bytes())?;
+    Ok(version)
+}
+
+#[cfg(not(unix))]
+fn write_partial_marker_content(copy_dir: &Path, bytes: &[u8]) -> HermesResult<()> {
+    ensure_plain_directory(copy_dir)?;
+    let partial = copy_dir.join(SNAPSHOT_PARTIAL_MARKER);
+    if fs::symlink_metadata(&partial).is_ok() {
+        let temp = copy_dir.join(format!(".{SNAPSHOT_PARTIAL_MARKER}.tmp"));
+        if fs::symlink_metadata(&temp).is_ok() {
+            remove_tree_entry(&temp, 0)?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        drop(file);
+        return fs::rename(&temp, &partial).map_err(HermesError::from);
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)?;
+    file.write_all(bytes).map_err(HermesError::from)
+}
+
+/// Delete what can be deleted of a copy that could not be moved aside.
+///
+/// The partial marker comes first, naming the completion marker it cancels,
+/// and is removed last, only after no other entry remains. If any other entry
+/// is left, or the marker removal, or the final directory removal fails, the
+/// marker stays in place and the error is returned so cleanup reports the
+/// copy as preserved, never as deleted.
+#[cfg(not(unix))]
+fn delete_in_place(copy_dir: &Path) -> HermesResult<()> {
+    ensure_plain_directory(copy_dir)?;
+    let version = write_partial_marker(copy_dir)?;
+    let mut failure = None;
+    let entries = fs::read_dir(copy_dir).map_err(HermesError::from)?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                record_cleanup_failure(&mut failure, error);
+                continue;
+            }
+        };
+        if entry.file_name() == OsStr::new(SNAPSHOT_PARTIAL_MARKER) {
+            continue;
+        }
+        if let Err(error) = remove_tree_entry(&entry.path(), 0) {
+            record_cleanup_failure(&mut failure, error);
+        }
+    }
+    if let Err(error) = ensure_plain_directory(copy_dir) {
+        return Err(error);
+    }
+    let mut other_remains = false;
+    match fs::read_dir(copy_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) if entry.file_name() != OsStr::new(SNAPSHOT_PARTIAL_MARKER) => {
+                        other_remains = true;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        record_cleanup_failure(&mut failure, error);
+                        other_remains = true;
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            record_cleanup_failure(&mut failure, error);
+            other_remains = true;
+        }
+    }
+    if other_remains {
+        let detail = failure.map_or_else(
+            || "an entry still remains".to_owned(),
+            |error| error.to_string(),
+        );
+        return Err(HermesError::Storage(format!(
+            "the saved copy still has entries after in-place deletion ({detail}); \
+             its partial marker is kept"
+        )));
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    ensure_plain_directory(copy_dir)?;
+    if let Err(error) = fs::remove_file(copy_dir.join(SNAPSHOT_PARTIAL_MARKER)) {
+        return Err(HermesError::from(error));
+    }
+    let metadata = fs::symlink_metadata(copy_dir)?;
+    if is_link_file_type(metadata.file_type()) {
+        return remove_link_entry(copy_dir);
+    }
+    if !metadata.is_dir() {
+        return Err(HermesError::Security(
+            "saved copy changed before its directory was removed".to_owned(),
+        ));
+    }
+    if let Err(error) = fs::remove_dir(copy_dir) {
+        let _unused = write_partial_marker_content(copy_dir, version.as_bytes());
+        return Err(HermesError::from(error));
+    }
+    Ok(())
+}
+
+/// Delete a plain-directory saved copy: lock it, refuse live-browser
+/// singletons, take it whole with one atomic move aside, then erase it.
+#[cfg(not(unix))]
+fn delete_copy_directory(copy: &ManagedCopy) -> HermesResult<()> {
     let path = &copy.path;
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_link_file_type(metadata.file_type()) || !metadata.is_dir() {
         return Err(HermesError::Security(
             "refusing to delete a saved copy that is not a plain directory".to_owned(),
         ));
@@ -1655,40 +2203,194 @@ fn delete_saved_copy(copy: &ManagedCopy) -> HermesResult<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    let marker = path.join(SNAPSHOT_COMPLETE_MARKER);
-    match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            return Err(HermesError::Security(
-                "refusing to delete through an unsafe completion marker".to_owned(),
-            ));
-        }
-        Ok(_) => fs::remove_file(&marker)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    let root = copy
+        .path
+        .parent()
+        .ok_or_else(|| HermesError::Security("saved copy lost its store parent".to_owned()))?;
+    let aside = deletion_aside_path(root);
+    if fs::rename(path, &aside).is_ok() {
+        return remove_tree_entry(&aside, 0).map_err(|error| {
+            HermesError::Storage(format!(
+                "the saved copy was moved aside but could not be erased ({error}); \
+                 it is retried on the next cleanup"
+            ))
+        });
     }
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(HermesError::Security(
-            "saved copy changed while it was being deleted".to_owned(),
-        ));
-    }
-    fs::remove_dir_all(path)?;
-    Ok(())
+    // A file in it may be held open: mark it partial, then erase all that can
+    // go, so the next launch rebuilds the copy in full.
+    delete_in_place(path)
 }
 
-fn cleanup_with_policy(
-    config_path: &Path,
+/// Remove lock files whose copy no longer exists, then the empty store root.
+///
+/// Not a tree delete: a copy made since the last confirmation is wanted, so
+/// the root only goes when nothing remains inside it. Consent-off cleanup
+/// only; a stale-cleanup pass leaves the store in place.
+fn retire_empty_store(snapshot_root: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(snapshot_root) else {
+        return;
+    };
+    if is_link_file_type(metadata.file_type()) || !metadata.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(snapshot_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(copy_name) = lock_guarded_entry_name(&name) else {
+            continue;
+        };
+        if !snapshot_root.join(copy_name).exists() {
+            let _unused = fs::remove_file(entry.path());
+        }
+    }
+    let _unused = fs::remove_dir(snapshot_root);
+}
+
+/// The store entry name a lock file guards, by the lock naming alone.
+///
+/// Unlike [`is_copy_lock_name`], the guarded name need not be a managed copy
+/// name: a stray entry's lock is swept with it once the entry itself is gone.
+fn lock_guarded_entry_name(name: &str) -> Option<String> {
+    let copy_name = name
+        .strip_prefix('.')
+        .and_then(|stripped| stripped.strip_suffix(COPY_LOCK_SUFFIX))?;
+    if copy_name.is_empty() {
+        return None;
+    }
+    Some(copy_name.to_owned())
+}
+
+/// The report to return before the store scan when the first consent reading
+/// is not a confirmation.
+fn initial_consent_report<F>(confirm: &F) -> Option<SnapshotCleanupReport>
+where
+    F: Fn() -> ConsentReading,
+{
+    let (disposition, consent_unconfirmed) = match confirm() {
+        ConsentReading::Confirmed => return None,
+        // The saved settings turned back on, or to another choice, while this
+        // cleanup's caller was using them: nothing is deleted, and the caller
+        // retries instead of standing a signed-out browser in.
+        ConsentReading::Changed => (CleanupDisposition::SettingsChanged, false),
+        ConsentReading::Unconfirmed => (CleanupDisposition::ConsentUnconfirmed, true),
+    };
+    Some(SnapshotCleanupReport {
+        disposition,
+        deleted: Vec::new(),
+        preserved: Vec::new(),
+        consent_unconfirmed,
+    })
+}
+
+/// The saved copy the recorded active browser still owns, when one is live.
+fn active_owner_copy(store: &ProfileCopyStore) -> HermesResult<Option<PathBuf>> {
+    let Some(owner) = ACTIVE_OWNER.current() else {
+        return Ok(None);
+    };
+    store
+        .copy_dir(&owner.identity.browser, &owner.identity.profile)
+        .map(Some)
+}
+
+/// Delete the store entries the policy condemns and return the deleted paths.
+///
+/// Every deletion asks the consent oracle again immediately beforehand, so a
+/// settings change mid-cleanup never deletes the copy that is active again.
+fn sweep_saved_copies<F, D>(
+    policy: &CleanupPolicy<'_>,
+    confirm: &F,
+    copies: &[ManagedCopy],
+    active_copy: Option<&Path>,
+    preserved: &mut Vec<PreservedProfileCopy>,
+    settings_changed: &mut bool,
+    delete: &D,
+) -> Vec<PathBuf>
+where
+    F: Fn() -> ConsentReading,
+    D: Fn(&ManagedCopy) -> HermesResult<()>,
+{
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    for copy in copies {
+        if let CleanupPolicy::Stale { current, .. } = policy {
+            match stale_verdict(copy, current) {
+                Ok(StaleVerdict::Current) => continue,
+                Ok(StaleVerdict::Stale) => {}
+                Ok(StaleVerdict::Unverifiable) => {
+                    preserved.push(PreservedProfileCopy {
+                        path: copy.path.clone(),
+                        reason: unverifiable_copy_reason(copy),
+                    });
+                    continue;
+                }
+                Err(error) => {
+                    preserved.push(PreservedProfileCopy {
+                        path: copy.path.clone(),
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
+            }
+        }
+        if active_copy == Some(copy.path.as_path()) {
+            preserved.push(PreservedProfileCopy {
+                path: copy.path.clone(),
+                reason: "the recorded active browser still owns this copy".to_owned(),
+            });
+            continue;
+        }
+        // Ask again right before each saved copy goes, so turning real-profile
+        // browsing back on, or switching back to a profile, mid-cleanup never
+        // deletes the copy that is active again.
+        if !reconfirm_deletion(confirm, &copy.path, preserved, settings_changed) {
+            continue;
+        }
+        match delete(copy) {
+            Ok(()) => deleted.push(copy.path.clone()),
+            Err(error) => failed.push((copy, error)),
+        }
+    }
+    // A file held only for a moment is gone the second time: one retry per
+    // failed entry, asked to confirm again first.
+    for (copy, first_error) in failed {
+        if fs::symlink_metadata(&copy.path).is_err() {
+            // It went from its managed name (moved aside) but could not be
+            // erased; the leftover aside is swept on the next cleanup.
+            preserved.push(PreservedProfileCopy {
+                path: copy.path.clone(),
+                reason: first_error.to_string(),
+            });
+            continue;
+        }
+        if !reconfirm_deletion(confirm, &copy.path, preserved, settings_changed) {
+            continue;
+        }
+        match delete(copy) {
+            Ok(()) => deleted.push(copy.path.clone()),
+            Err(error) => preserved.push(PreservedProfileCopy {
+                path: copy.path.clone(),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    deleted
+}
+
+fn cleanup_with_policy<F>(
     snapshot_root: &Path,
     policy: &CleanupPolicy<'_>,
-) -> SnapshotCleanupReport {
+    confirm: &F,
+) -> SnapshotCleanupReport
+where
+    F: Fn() -> ConsentReading,
+{
     let disposition = cleanup_disposition(policy);
-    if !consent_permits(policy, config_path) {
-        return SnapshotCleanupReport {
-            disposition: CleanupDisposition::ConsentUnconfirmed,
-            deleted: Vec::new(),
-            preserved: Vec::new(),
-            consent_unconfirmed: true,
-        };
+    if let Some(report) = initial_consent_report(confirm) {
+        return report;
     }
     let store = ProfileCopyStore::new(snapshot_root);
     let (copies, mut preserved) = match discover_managed_copies(snapshot_root) {
@@ -1705,66 +2407,42 @@ fn cleanup_with_policy(
             };
         }
     };
-    let active = ACTIVE_OWNER.current();
-    let active_copy = match active.as_ref() {
-        Some(owner) => match store.copy_dir(&owner.identity.browser, &owner.identity.profile) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                let reason = error.to_string();
-                preserved.extend(copies.into_iter().map(|copy| PreservedProfileCopy {
-                    path: copy.path,
-                    reason: reason.clone(),
-                }));
-                return SnapshotCleanupReport {
-                    disposition,
-                    deleted: Vec::new(),
-                    preserved,
-                    consent_unconfirmed: false,
-                };
-            }
-        },
-        None => None,
+    let active_copy = match active_owner_copy(&store) {
+        Ok(path) => path,
+        Err(error) => {
+            let reason = error.to_string();
+            preserved.extend(copies.into_iter().map(|copy| PreservedProfileCopy {
+                path: copy.path,
+                reason: reason.clone(),
+            }));
+            return SnapshotCleanupReport {
+                disposition,
+                deleted: Vec::new(),
+                preserved,
+                consent_unconfirmed: false,
+            };
+        }
     };
-    let mut deleted = Vec::new();
-    for copy in copies {
-        let current = match policy {
-            CleanupPolicy::Disabled => None,
-            CleanupPolicy::Stale { current, .. } => Some(*current),
-        };
-        if let Some(current) = current {
-            match copy_matches_identity(&copy, current) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    preserved.push(PreservedProfileCopy {
-                        path: copy.path,
-                        reason: error.to_string(),
-                    });
-                    continue;
-                }
-            }
-        }
-        if active_copy.as_deref() == Some(copy.path.as_path()) {
-            preserved.push(PreservedProfileCopy {
-                path: copy.path,
-                reason: "the recorded active browser still owns this copy".to_owned(),
-            });
-            continue;
-        }
-        if !consent_permits(policy, config_path) {
-            preserved.push(PreservedProfileCopy {
-                path: copy.path,
-                reason: "config.yaml no longer confirms this deletion".to_owned(),
-            });
-            continue;
-        }
-        match delete_saved_copy(&copy) {
-            Ok(()) => deleted.push(copy.path),
-            Err(error) => preserved.push(PreservedProfileCopy {
-                path: copy.path,
-                reason: error.to_string(),
-            }),
-        }
+    let mut settings_changed = false;
+    let deleted = sweep_saved_copies(
+        policy,
+        confirm,
+        &copies,
+        active_copy.as_deref(),
+        &mut preserved,
+        &mut settings_changed,
+        &delete_saved_copy,
+    );
+    let disposition = if settings_changed {
+        CleanupDisposition::SettingsChanged
+    } else {
+        disposition
+    };
+    if matches!(policy, CleanupPolicy::Disabled) && !settings_changed {
+        // Consent-off also removes stray files and links from the store,
+        // whose leftover entries would read as kept copies; the store root
+        // goes only when nothing remains inside it.
+        retire_empty_store(snapshot_root);
     }
     SnapshotCleanupReport {
         disposition,
@@ -1776,21 +2454,26 @@ fn cleanup_with_policy(
 
 /// Delete managed saved copies only when a parsed config explicitly says off.
 ///
-/// Each deletion re-reads the file. An unreadable, malformed, missing, blank,
-/// enabled, or merely defaulted config performs no deletion and returns
-/// `consent_unconfirmed: true` before the store scan.
+/// Each deletion re-reads the file right before the copy goes, and strays in
+/// the store are removed with the copies. An unreadable, malformed, missing,
+/// blank, enabled, or merely defaulted config performs no deletion and
+/// returns `consent_unconfirmed: true` before the store scan; an enabled
+/// config is reported as [`CleanupDisposition::SettingsChanged`] instead.
 #[must_use]
 pub fn cleanup_real_profile_snapshots(
     config_path: &Path,
     snapshot_root: &Path,
 ) -> SnapshotCleanupReport {
-    cleanup_with_policy(config_path, snapshot_root, &CleanupPolicy::Disabled)
+    let policy = CleanupPolicy::Disabled;
+    let confirm = || consent_reading(&policy, config_path);
+    cleanup_with_policy(snapshot_root, &policy, &confirm)
 }
 
 /// Delete only copies superseded by `current` while config still has `choice` on.
 ///
 /// The currently selected copy and the one active-owner record are retained.
-/// Every stale deletion independently reconfirms the saved choice.
+/// Every stale deletion independently reconfirms the saved choice; one that
+/// changed mid-pass keeps the copies not reached yet.
 #[must_use]
 pub fn cleanup_stale_real_profile_snapshots(
     config_path: &Path,
@@ -1798,11 +2481,121 @@ pub fn cleanup_stale_real_profile_snapshots(
     choice: &RealProfileChoice,
     current: &RealProfileIdentity,
 ) -> SnapshotCleanupReport {
-    cleanup_with_policy(
-        config_path,
-        snapshot_root,
-        &CleanupPolicy::Stale { choice, current },
-    )
+    let policy = CleanupPolicy::Stale { choice, current };
+    let confirm = || consent_reading(&policy, config_path);
+    cleanup_with_policy(snapshot_root, &policy, &confirm)
+}
+
+/// What a browser-backed call may do after preparing the real-profile route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealProfileRoute {
+    /// Saved settings explicitly turn real-profile browsing off.
+    Disabled,
+    /// Saved settings name this identity, ready for the caller to launch.
+    Ready(RealProfileIdentity),
+    /// Saved settings turn real profile on, but no single identity resolved.
+    Unavailable,
+}
+
+fn settings_changed_routing_error() -> HermesError {
+    RealProfileSettingsChanged.into()
+}
+
+/// Run the saved-copy cleanup a real-profile launch needs, then re-confirm
+/// the saved settings.
+///
+/// A settings change reported by cleanup or found when the settings are read
+/// again returns [`RealProfileSettingsChanged`] as a configuration error, so
+/// the caller aborts without launching or falling back to a signed-out
+/// browser. Nothing is launched here.
+pub fn prepare_real_profile_route(
+    config_path: &Path,
+    snapshot_root: &Path,
+) -> HermesResult<RealProfileRoute> {
+    prepare_real_profile_route_with_hook(config_path, snapshot_root, || {})
+}
+
+fn prepare_real_profile_route_with_hook<H>(
+    config_path: &Path,
+    snapshot_root: &Path,
+    after_cleanup: H,
+) -> HermesResult<RealProfileRoute>
+where
+    H: FnOnce(),
+{
+    let settings = load_real_profile_settings(config_path)?;
+    if !settings.use_real_profile {
+        let report = cleanup_real_profile_snapshots(config_path, snapshot_root);
+        after_cleanup();
+        if report.settings_changed() {
+            return Err(settings_changed_routing_error());
+        }
+        let latest = load_real_profile_settings(config_path)?;
+        if latest.use_real_profile {
+            return Err(settings_changed_routing_error());
+        }
+        return Ok(RealProfileRoute::Disabled);
+    }
+    let choice = RealProfileChoice::from_settings(&settings)?;
+    let identity = resolve_real_profile_identity(&settings).ok();
+    let cleanup_changed = identity.as_ref().is_some_and(|identity| {
+        cleanup_stale_real_profile_snapshots(config_path, snapshot_root, &choice, identity)
+            .settings_changed()
+    });
+    after_cleanup();
+    if cleanup_changed {
+        return Err(settings_changed_routing_error());
+    }
+    let latest = load_real_profile_settings(config_path)?;
+    if !latest.use_real_profile {
+        return Err(settings_changed_routing_error());
+    }
+    if RealProfileChoice::from_settings(&latest)? != choice {
+        return Err(settings_changed_routing_error());
+    }
+    Ok(identity.map_or(RealProfileRoute::Unavailable, RealProfileRoute::Ready))
+}
+
+/// Prepare the route for one Hermes profile home.
+pub fn ensure_real_profile_route(home: &HermesHome) -> HermesResult<RealProfileRoute> {
+    let store = ProfileCopyStore::for_home(home);
+    prepare_real_profile_route(&home.config_file(), store.root())
+}
+
+/// Prepare the route and call `launch` only when the same settings still
+/// confirm one identity.
+///
+/// A settings change during preparation returns the dedicated retry error
+/// before `launch` runs, so a caller cannot fall back to another browser.
+pub fn route_real_profile_launch<T, F>(
+    config_path: &Path,
+    snapshot_root: &Path,
+    launch: F,
+) -> HermesResult<Option<T>>
+where
+    F: FnOnce(&RealProfileIdentity) -> HermesResult<T>,
+{
+    route_real_profile_launch_with_hook(config_path, snapshot_root, launch, || {})
+}
+
+fn route_real_profile_launch_with_hook<T, F, H>(
+    config_path: &Path,
+    snapshot_root: &Path,
+    launch: F,
+    after_cleanup: H,
+) -> HermesResult<Option<T>>
+where
+    F: FnOnce(&RealProfileIdentity) -> HermesResult<T>,
+    H: FnOnce(),
+{
+    match prepare_real_profile_route_with_hook(config_path, snapshot_root, after_cleanup)? {
+        RealProfileRoute::Ready(identity) => launch(&identity).map(Some),
+        RealProfileRoute::Disabled => Ok(None),
+        RealProfileRoute::Unavailable => Err(HermesError::NotFound(
+            "no single real-profile browser identity could be resolved; Nothing was run."
+                .to_owned(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1810,6 +2603,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::fs;
+    use std::time::SystemTime;
 
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
@@ -1905,6 +2699,18 @@ mod tests {
         fs::write(path.join(SNAPSHOT_COMPLETE_MARKER), profile).unwrap();
         fs::write(path.join("payload"), b"saved-profile-data").unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        rustix::process::geteuid().as_raw() == 0
     }
 
     #[cfg(unix)]
@@ -2072,6 +2878,73 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_marker_cancels_only_the_done_marker_it_names() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let copy = saved_copy(&root, "chrome", "Default", false);
+        let store = ProfileCopyStore::new(&root);
+        let version = done_marker_version(&copy).unwrap();
+
+        // A deletion could not finish this copy: it no longer passes for
+        // complete, so the next launch rebuilds it in full.
+        fs::write(copy.join(SNAPSHOT_PARTIAL_MARKER), &version).unwrap();
+        assert_eq!(store.snapshot_source(&copy).unwrap(), None);
+
+        // A completion marker written since (by an older rebuild that knows
+        // no partial marker) is NOT cancelled by the stale partial marker.
+        let marker = copy.join(SNAPSHOT_COMPLETE_MARKER);
+        fs::write(&marker, "Default").unwrap();
+        let file = fs::OpenOptions::new().append(true).open(&marker).unwrap();
+        file.set_times(
+            fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(3600)),
+        )
+        .unwrap();
+        assert_eq!(
+            store.snapshot_source(&copy).unwrap().as_deref(),
+            Some("Default")
+        );
+
+        // A partial marker naming no known completion marker cancels nothing.
+        fs::write(copy.join(SNAPSHOT_PARTIAL_MARKER), "not-a-version").unwrap();
+        assert_eq!(
+            store.snapshot_source(&copy).unwrap().as_deref(),
+            Some("Default")
+        );
+    }
+
+    #[test]
+    fn a_partly_deleted_legacy_copy_does_not_pass_for_complete() {
+        let tempdir = tempdir().unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let legacy = saved_copy(&root, "chrome", "Default", true);
+        let version = done_marker_version(&legacy).unwrap();
+        fs::write(legacy.join(SNAPSHOT_PARTIAL_MARKER), &version).unwrap();
+        let store = ProfileCopyStore::new(&root);
+
+        assert_eq!(store.snapshot_source(&legacy).unwrap(), None);
+        // The cut-short legacy copy is not reused as the profile's copy.
+        assert_eq!(
+            store.copy_dir("chrome", "Default").unwrap(),
+            root.join("chrome@Default")
+        );
+        // A later stale cleanup deletes it instead of treating it as the
+        // current profile's complete copy.
+        let config = tempdir.path().join("config.yaml");
+        fs::write(
+            &config,
+            "browser:\n  use_real_profile: true\n  real_profile_browser: chrome\n  real_profile_pin: Profile 2\n",
+        )
+        .unwrap();
+        let choice = RealProfileChoice {
+            browser: Some("chrome".to_owned()),
+            profile: Some("Profile 2".to_owned()),
+        };
+        let identity = RealProfileIdentity::new("chrome", "Profile 2").unwrap();
+        let report = cleanup_stale_real_profile_snapshots(&config, &root, &choice, &identity);
+        assert_eq!(report.deleted, vec![legacy]);
+    }
+
+    #[test]
     fn ipv6_loopback_is_parsed_by_host_type_and_other_hosts_fail_closed() {
         let record = ActiveOwnerRecord::new(
             "http://[::1]:9223/devtools/browser/one",
@@ -2167,7 +3040,8 @@ mod tests {
     #[test]
     fn dead_owner_record_cannot_override_profile_resolution() {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let cdp_url = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let cdp_url = format!("http://{address}");
         let registry = ActiveProfileRegistry::default();
         let choice = RealProfileChoice::default();
         let identity = RealProfileIdentity::new("chrome", "Default").unwrap();
@@ -2477,7 +3351,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_boolean_off_permits_only_managed_copy_deletion() {
+    fn turning_it_off_removes_every_entry_of_the_store() {
         let tempdir = tempdir().unwrap();
         let config = tempdir.path().join("config.yaml");
         fs::write(
@@ -2489,19 +3363,335 @@ mod tests {
         let chrome = saved_copy(&root, "chrome", "Default", false);
         let brave = saved_copy(&root, "brave", "Profile 2", false);
         let legacy = saved_copy(&root, "chromium", "Default", true);
-        let unrelated = root.join("do-not-touch");
-        fs::create_dir(&unrelated).unwrap();
-        fs::write(unrelated.join("payload"), b"unmanaged").unwrap();
+        let stray = root.join("do-not-touch");
+        fs::create_dir(&stray).unwrap();
+        fs::write(stray.join("payload"), b"stray").unwrap();
+        fs::write(root.join(".DS_Store"), b"stray file").unwrap();
 
         let report = cleanup_real_profile_snapshots(&config, &root);
-        assert_eq!(report.deleted.len(), 3);
+        assert_eq!(report.deleted.len(), 5);
         assert!(!report.consent_unconfirmed);
         assert_eq!(report.disposition, CleanupDisposition::ExplicitlyDisabled);
         assert!(!chrome.exists());
         assert!(!brave.exists());
         assert!(!legacy.exists());
-        assert!(unrelated.join("payload").exists());
+        assert!(!stray.exists());
+        assert!(!root.join(".DS_Store").exists());
+        assert_eq!(report.preserved.len(), 0);
+        // Not a tree delete, but nothing was wanted anymore: the store root
+        // itself goes once no entry remains inside it.
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_settings_change_during_cleanup_keeps_the_copies_left() {
+        let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(&config, "browser:\n  use_real_profile: false\n").unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let first = saved_copy(&root, "chrome", "Default", false);
+        let second = saved_copy(&root, "chrome", "Profile 2", false);
+        let policy = CleanupPolicy::Disabled;
+        // The user turns real-profile browsing back on while the cleanup runs:
+        // right after the first copy goes, config.yaml says on again.
+        let confirm = || {
+            if !first.join("Default/payload").exists() {
+                fs::write(&config, "browser:\n  use_real_profile: true\n").unwrap();
+            }
+            consent_reading(&policy, &config)
+        };
+
+        let report = cleanup_with_policy(&root, &policy, &confirm);
+
+        assert_eq!(report.deleted, vec![first]);
+        assert!(second.join("Default/payload").exists());
+        assert!(report.preserved.iter().any(|kept| kept.path == second));
+        assert!(report.settings_changed());
+        assert_eq!(report.disposition, CleanupDisposition::SettingsChanged);
+        assert_eq!(
+            RealProfileSettingsChanged.routing_error(),
+            "The user's browser profile can't be used: the browser settings \
+             changed just now. Retry. Nothing was run."
+        );
+    }
+
+    #[test]
+    fn a_settings_change_during_route_preparation_returns_retry_and_launches_nothing() {
+        use std::cell::Cell;
+
+        let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(
+            &config,
+            "browser:\n  use_real_profile: true\n  real_profile_browser: chrome\n  \
+             real_profile_pin: Default\n",
+        )
+        .unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let launches = Cell::new(0_u32);
+        let result = route_real_profile_launch_with_hook(
+            &config,
+            &root,
+            |_identity| -> HermesResult<()> {
+                launches.set(launches.get() + 1);
+                Ok(())
+            },
+            || {
+                fs::write(
+                    &config,
+                    "browser:\n  use_real_profile: true\n  real_profile_browser: chrome\n  \
+                     real_profile_pin: Profile 2\n",
+                )
+                .unwrap();
+            },
+        );
+
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error,
+            HermesError::Config(message) if message == RealProfileSettingsChanged.routing_error()
+        ));
+        assert_eq!(
+            launches.get(),
+            0,
+            "a settings change must launch zero browsers"
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_delete_in_place_removes_the_partial_marker_last_and_the_copy_directory() {
+        let tempdir = tempdir().unwrap();
+        let copy = tempdir.path().join("chrome@Default");
+        fs::create_dir_all(copy.join("Default")).unwrap();
+        fs::write(copy.join("Default/payload"), b"saved-profile-data").unwrap();
+        fs::write(copy.join("payload"), b"saved-profile-data").unwrap();
+        fs::write(copy.join(SNAPSHOT_COMPLETE_MARKER), "Default").unwrap();
+
+        delete_in_place(&copy).expect("in-place deletion");
+
+        assert!(!copy.exists());
+        assert!(!copy.join(SNAPSHOT_PARTIAL_MARKER).exists());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_delete_in_place_keeps_the_partial_marker_when_a_file_is_held() {
+        let tempdir = tempdir().unwrap();
+        let copy = tempdir.path().join("chrome@Default");
+        fs::create_dir_all(copy.join("Default")).unwrap();
+        fs::write(copy.join("Default/payload"), b"saved-profile-data").unwrap();
+        fs::write(copy.join(SNAPSHOT_COMPLETE_MARKER), "Default").unwrap();
+        let held = copy.join("held-file");
+        fs::write(&held, b"held").unwrap();
+        let mut permissions = fs::metadata(&held).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&held, permissions).unwrap();
+
+        assert!(
+            delete_in_place(&copy).is_err(),
+            "a held entry must fail in-place deletion, not report success"
+        );
+        assert!(copy.join(SNAPSHOT_PARTIAL_MARKER).exists());
+        assert!(held.exists());
+
+        let mut permissions = fs::metadata(&held).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&held, permissions).unwrap();
+    }
+
+    #[test]
+    fn a_config_turned_back_on_before_the_pass_deletes_nothing_and_reports_retry() {
+        let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(&config, "browser:\n  use_real_profile: true\n").unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let copy = saved_copy(&root, "chrome", "Default", false);
+
+        let report = cleanup_real_profile_snapshots(&config, &root);
+
+        // The caller saw consent off moments ago: an enabled config means the
+        // settings changed, so nothing is deleted and the store is never even
+        // listed. No browser may stand in for the real profile: retry.
+        assert_eq!(report.deleted, Vec::<PathBuf>::new());
+        assert_eq!(report.preserved, Vec::<PreservedProfileCopy>::new());
+        assert!(!report.consent_unconfirmed);
+        assert!(report.settings_changed());
+        assert_eq!(report.disposition, CleanupDisposition::SettingsChanged);
+        assert!(copy.join("Default/payload").exists());
+        assert!(!root.join(copy_lock_name("chrome@Default")).exists());
+    }
+
+    #[test]
+    fn consent_turned_off_before_a_stale_pass_keeps_every_copy_and_reports_retry() {
+        let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(&config, "browser:\n  use_real_profile: false\n").unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let superseded = saved_copy(&root, "chrome", "Default", false);
+        let choice = RealProfileChoice {
+            browser: Some("chrome".to_owned()),
+            profile: Some("Profile 2".to_owned()),
+        };
+        let identity = RealProfileIdentity::new("chrome", "Profile 2").unwrap();
+
+        let report = cleanup_stale_real_profile_snapshots(&config, &root, &choice, &identity);
+
+        // The pass premised an enabled config still holding this choice: an
+        // explicitly disabled one is a change, not a completed cleanup.
+        assert_eq!(report.deleted, Vec::<PathBuf>::new());
+        assert_eq!(report.preserved, Vec::<PreservedProfileCopy>::new());
+        assert!(!report.consent_unconfirmed);
+        assert!(report.settings_changed());
+        assert_eq!(report.disposition, CleanupDisposition::SettingsChanged);
+        assert!(superseded.join("Default/payload").exists());
+    }
+
+    #[test]
+    fn an_unreadable_config_mid_pass_keeps_the_copies_left_without_reporting_a_change() {
+        let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(&config, "browser:\n  use_real_profile: false\n").unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let first = saved_copy(&root, "chrome", "Default", false);
+        let second = saved_copy(&root, "chrome", "Profile 2", false);
+        let policy = CleanupPolicy::Disabled;
+        // The config breaks while the cleanup runs: nothing further may be
+        // deleted, but a file that cannot be read is not proof it changed.
+        let confirm = || {
+            if !first.join("Default/payload").exists() {
+                fs::write(&config, "browser: [\n").unwrap();
+            }
+            consent_reading(&policy, &config)
+        };
+
+        let report = cleanup_with_policy(&root, &policy, &confirm);
+
+        assert_eq!(report.deleted, vec![first]);
+        assert!(second.join("Default/payload").exists());
+        assert!(report.preserved.iter().any(|kept| kept.path == second));
+        assert!(!report.settings_changed());
+        assert_eq!(report.disposition, CleanupDisposition::ExplicitlyDisabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_moved_aside_but_not_erased_is_swept_whole_by_the_next_cleanup() {
+        if running_as_root() {
+            // Root ignores file modes, so an unerasable directory cannot be simulated.
+            return;
+        }
+        let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(&config, "browser:\n  use_real_profile: false\n").unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let copy = saved_copy(&root, "chrome", "Default", false);
+        // The copy can be taken whole by one move aside, but the held
+        // directory inside it cannot be erased with it.
+        set_mode(&copy.join("Default"), 0o500);
+
+        let report = cleanup_real_profile_snapshots(&config, &root);
+
+        assert_eq!(report.deleted, Vec::<PathBuf>::new());
         assert_eq!(report.preserved.len(), 1);
+        assert_eq!(report.preserved[0].path, copy);
+        assert!(report.preserved[0].reason.contains("moved aside"));
+        assert!(!copy.exists());
+        let aside = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.starts_with(".deleting-"))
+            })
+            .unwrap();
+        assert!(aside.join("Default/payload").exists());
+        set_mode(&aside.join("Default"), 0o700);
+
+        let retried = cleanup_real_profile_snapshots(&config, &root);
+
+        // The leftover aside is an unmanaged store entry: consent-off cleanup
+        // sweeps it whole, and nothing wanted is lost with the store root.
+        assert_eq!(retried.deleted, vec![aside]);
+        assert_eq!(retried.preserved, Vec::<PreservedProfileCopy>::new());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn switching_back_while_unused_copies_go_keeps_the_rest() {
+        let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(
+            &config,
+            "browser:\n  use_real_profile: true\n  real_profile_browser: chrome\n  real_profile_pin: Profile 2\n",
+        )
+        .unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let current = saved_copy(&root, "chrome", "Profile 2", false);
+        let other_browser = saved_copy(&root, "brave", "Default", false);
+        let switched_back = saved_copy(&root, "chrome", "Default", false);
+        let choice = RealProfileChoice {
+            browser: Some("chrome".to_owned()),
+            profile: Some("Profile 2".to_owned()),
+        };
+        let identity = RealProfileIdentity::new("chrome", "Profile 2").unwrap();
+        let policy = CleanupPolicy::Stale {
+            choice: &choice,
+            current: &identity,
+        };
+        // The saved choice switches back to Default right after the first
+        // unused copy goes, so the rest is the one now chosen.
+        let confirm = || {
+            if !other_browser.join("Default/payload").exists() {
+                fs::write(
+                    &config,
+                    "browser:\n  use_real_profile: true\n  real_profile_browser: chrome\n  real_profile_pin: Default\n",
+                )
+                .unwrap();
+            }
+            consent_reading(&policy, &config)
+        };
+
+        let report = cleanup_with_policy(&root, &policy, &confirm);
+
+        assert_eq!(report.deleted, vec![other_browser]);
+        assert!(current.join("Default/payload").exists());
+        assert!(switched_back.join("Default/payload").exists());
+        assert!(
+            report
+                .preserved
+                .iter()
+                .any(|kept| kept.path == switched_back)
+        );
+        assert_eq!(report.disposition, CleanupDisposition::SettingsChanged);
+    }
+
+    #[test]
+    fn a_stale_pass_never_removes_the_store_root() {
+        let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(
+            &config,
+            "browser:\n  use_real_profile: true\n  real_profile_browser: chrome\n  real_profile_pin: Profile 2\n",
+        )
+        .unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let stale = saved_copy(&root, "brave", "Default", false);
+        let choice = RealProfileChoice {
+            browser: Some("chrome".to_owned()),
+            profile: Some("Profile 2".to_owned()),
+        };
+        let identity = RealProfileIdentity::new("chrome", "Profile 2").unwrap();
+
+        let report = cleanup_stale_real_profile_snapshots(&config, &root, &choice, &identity);
+
+        assert_eq!(report.deleted, vec![stale]);
+        // Retiring the store root is reserved for consent-off cleanup: a copy
+        // made after this pass must not lose its store, so the root stays
+        // even once every entry inside it is gone.
+        assert!(root.exists());
     }
 
     #[test]
@@ -2562,12 +3752,11 @@ mod tests {
     #[test]
     fn one_active_owner_record_replaces_and_fences_the_old_identity() {
         let first_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let first_url = format!("http://{}", first_listener.local_addr().unwrap());
+        let first_address = first_listener.local_addr().unwrap();
+        let first_url = format!("http://{first_address}");
         let second_listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        let second_url = format!(
-            "http://{}/devtools/browser/one",
-            second_listener.local_addr().unwrap()
-        );
+        let second_address = second_listener.local_addr().unwrap();
+        let second_url = format!("http://{second_address}/devtools/browser/one");
         let registry = ActiveProfileRegistry::default();
         let first_choice = RealProfileChoice::default();
         let first_identity = RealProfileIdentity::new("chrome", "Default").unwrap();
@@ -2649,22 +3838,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_copy_entry_is_preserved_without_touching_its_target() {
+    fn a_linked_copy_loses_only_its_link() {
         use std::os::unix::fs::symlink;
 
         let tempdir = tempdir().unwrap();
+        let config = tempdir.path().join("config.yaml");
+        fs::write(
+            &config,
+            "browser:\n  use_real_profile: true\n  real_profile_browser: chrome\n  real_profile_pin: Profile 2\n",
+        )
+        .unwrap();
+        let root = tempdir.path().join("browser-profile");
+        let kept = saved_copy(&root, "chrome", "Profile 2", false);
+        let linked = root.join("chrome@Default");
         let outside = tempdir.path().join("outside-copy");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("payload"), b"outside").unwrap();
-        let root = tempdir.path().join("browser-profile");
-        fs::create_dir(&root).unwrap();
-        symlink(&outside, root.join("chrome@Default")).unwrap();
-        let config = tempdir.path().join("config.yaml");
-        fs::write(&config, "browser:\n  use_real_profile: false\n").unwrap();
-        let report = cleanup_real_profile_snapshots(&config, &root);
-        assert_eq!(report.deleted.len(), 0);
-        assert_eq!(report.preserved.len(), 1);
+        symlink(&outside, &linked).unwrap();
+        let choice = RealProfileChoice {
+            browser: Some("chrome".to_owned()),
+            profile: Some("Profile 2".to_owned()),
+        };
+        let identity = RealProfileIdentity::new("chrome", "Profile 2").unwrap();
+        let report = cleanup_stale_real_profile_snapshots(&config, &root, &choice, &identity);
+        assert_eq!(report.deleted, vec![linked.clone()]);
+        assert!(!linked.exists());
         assert!(outside.join("payload").exists());
+        assert!(kept.join("Default/payload").exists());
     }
 
     #[cfg(unix)]

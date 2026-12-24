@@ -1191,6 +1191,7 @@ mod tests {
             (UiAction::ShowStatus, "session-1"),
             (UiAction::ShowCron, "Cron job"),
             (UiAction::ShowHooks, "Tool hook"),
+            (UiAction::ShowAgents, "Subagent status"),
         ] {
             let quit = crate::runner::dispatch_action(&mut state, &driver, action).await;
             assert!(!quit);

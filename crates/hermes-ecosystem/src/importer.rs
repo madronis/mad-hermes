@@ -1296,6 +1296,7 @@ fn python_message_from_row(row: &Row<'_>) -> HermesResult<(i64, Message)> {
             content: content.unwrap_or_default(),
             images: Vec::new(),
             videos: Vec::new(),
+            audio: Vec::new(),
             reasoning,
             tool_calls: Vec::new(),
             tool_call_id,

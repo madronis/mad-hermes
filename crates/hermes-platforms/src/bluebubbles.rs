@@ -172,6 +172,13 @@ impl BlueBubblesConfig {
     pub fn has_webhook_secret(&self) -> bool {
         !self.webhook_secret.is_empty()
     }
+
+    /// Register credentials for exact-match redaction without exposing their values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("BLUEBUBBLES_SERVER_PASSWORD", self.server_password.as_str())?;
+        scope.set("BLUEBUBBLES_WEBHOOK_TOKEN", self.webhook_secret.as_str())?;
+        Ok(())
+    }
 }
 
 impl fmt::Debug for BlueBubblesConfig {

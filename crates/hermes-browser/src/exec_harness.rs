@@ -37,6 +37,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::VaultPreviewRedactor;
+use crate::real_profile::ensure_real_profile_route;
 
 /// Maximum accepted size of one script read through [`PathPolicy`].
 pub const MAX_EXEC_SCRIPT_BYTES: usize = 256 * 1024;
@@ -3181,6 +3182,7 @@ impl Tool for BrowserExecTool {
         args: &Value,
         ctx: &ToolContext,
     ) -> HermesResult<Option<PreparedApproval>> {
+        ensure_real_profile_route(&ctx.hermes_home)?;
         validate_exec_args(args)?;
         let call_id = authoritative_call_id(ctx)?;
         let script_path = required_exec_string(args, "script")?;
@@ -3241,6 +3243,7 @@ impl Tool for BrowserExecTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_real_profile_route(&ctx.hermes_home)?;
         validate_exec_args(&args)?;
         let call_id = authoritative_call_id(ctx)?;
         let workspace_root = canonical_workspace_root(ctx)?;

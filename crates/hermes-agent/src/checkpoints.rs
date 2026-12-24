@@ -40,8 +40,12 @@ const MAX_WORKSPACE_FILES: usize = 10_000;
 const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum combined size of files accepted into a checkpoint tree (128 MiB).
 const MAX_CHECKPOINT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
-/// Empty object identifier used to enforce create-only checkpoint ref updates.
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+/// Maximum serialized project metadata read when consulting the exclude cache.
+const MAX_PROJECT_META_BYTES: u64 = 64 * 1024;
+/// Project metadata key naming a tree with no paths hidden by `info/exclude`.
+const CLEAN_EXCLUDE_TREE: &str = "clean_exclude_tree";
+/// Project metadata key naming the SHA-256 digest of `info/exclude`.
+const CLEAN_EXCLUDE_HASH: &str = "clean_exclude_hash";
 /// Default wall-clock timeout applied to every shadow-git subprocess.
 ///
 /// Git for Windows starts through MSYS2 and is frequently delayed by on-access
@@ -254,6 +258,31 @@ struct CheckpointEntry {
     info: CheckpointInfo,
 }
 
+/// A commit and its tree returned by one fail-closed ref lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefTip {
+    commit: String,
+    tree: String,
+}
+
+/// Project metadata needed by the tree-keyed exclude cache.
+#[derive(Debug, Clone, Copy)]
+struct ProjectExcludeCache<'a> {
+    store_root: &'a Path,
+    workspace_hash: &'a str,
+}
+
+/// A staged tree and the evidence needed to update the exclude cache safely.
+#[derive(Debug)]
+struct StagedWorkspaceTree {
+    tree_oid: String,
+    /// Whether the staged delta proves the tree identical to its parent (or
+    /// empty for a first capture), so `snapshot` can skip persisting it.
+    delta_empty: bool,
+    new_tree_clean: bool,
+    exclude_digest: Option<String>,
+}
+
 /// One recorded agent write: the content digest of a file the agent wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AgentWriteRecord {
@@ -360,6 +389,136 @@ fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 fn hash_file_for_ledger(path: &Path) -> Option<String> {
     let contents = read_bounded_regular_file(path, MAX_CHECKPOINT_FILE_BYTES)?;
     Some(Redactor::sha256_hex(&contents))
+}
+
+fn project_meta_path(store_root: &Path, workspace_hash: &str) -> PathBuf {
+    store_root
+        .join("projects")
+        .join(format!("{workspace_hash}.json"))
+}
+
+/// Read project metadata without following a symlink or replacing malformed state.
+fn read_project_meta(
+    store_root: &Path,
+    workspace_hash: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let contents = read_bounded_regular_file(
+        &project_meta_path(store_root, workspace_hash),
+        MAX_PROJECT_META_BYTES,
+    )?;
+    let contents = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&contents);
+    match serde_json::from_slice(contents).ok()? {
+        serde_json::Value::Object(meta) => Some(meta),
+        _ => None,
+    }
+}
+
+/// Create the project identity needed by future orphan pruning without healing
+/// an existing unreadable or partial metadata file.
+///
+/// A non-UTF-8 workspace root has no serializable string form, so identity
+/// creation is skipped rather than failing an otherwise valid snapshot.
+fn ensure_project_meta(
+    store_root: &Path,
+    workspace_hash: &str,
+    workspace_canon: &Path,
+) -> HermesResult<()> {
+    let path = project_meta_path(store_root, workspace_hash);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(sanitize_io_error(
+                "inspect checkpoint project metadata",
+                error.kind(),
+            ));
+        }
+    }
+    // A non-UTF-8 workspace root has no JSON string form. Skip identity
+    // creation instead of failing a snapshot that is otherwise valid; without
+    // `workdir` the exclude cache stays disabled for this workspace.
+    let Some(workdir) = workspace_canon.to_str() else {
+        return Ok(());
+    };
+    let Some(parent) = path.parent() else {
+        return Err(HermesError::Validation(
+            "checkpoint project metadata path has no parent".to_owned(),
+        ));
+    };
+    ensure_private_dir(parent)?;
+    let serialized = serde_json::to_vec(&serde_json::json!({
+        "workdir": workdir,
+    }))?;
+    write_file_atomic(&path, &serialized)
+        .map_err(|error| sanitize_io_error("write checkpoint project metadata", error.kind()))
+}
+
+/// Record a clean tree only in complete, readable project metadata. Writing
+/// just the cache keys over an unreadable or workdir-less object could erase
+/// its identity and let orphan pruning delete a live project's refs.
+fn record_clean_exclude(
+    store_root: &Path,
+    workspace_hash: &str,
+    tree_oid: &str,
+    exclude_digest: &str,
+) {
+    let Some(mut meta) = read_project_meta(store_root, workspace_hash) else {
+        return;
+    };
+    if !meta.contains_key("workdir") {
+        return;
+    }
+    if meta
+        .get(CLEAN_EXCLUDE_TREE)
+        .and_then(serde_json::Value::as_str)
+        == Some(tree_oid)
+        && meta
+            .get(CLEAN_EXCLUDE_HASH)
+            .and_then(serde_json::Value::as_str)
+            == Some(exclude_digest)
+    {
+        return;
+    }
+    meta.insert(
+        CLEAN_EXCLUDE_TREE.to_owned(),
+        serde_json::Value::String(tree_oid.to_owned()),
+    );
+    meta.insert(
+        CLEAN_EXCLUDE_HASH.to_owned(),
+        serde_json::Value::String(exclude_digest.to_owned()),
+    );
+    let serialized = match serde_json::to_vec(&serde_json::Value::Object(meta)) {
+        Ok(serialized) => serialized,
+        Err(error) => {
+            tracing::debug!(%error, "could not serialize checkpoint exclude state");
+            return;
+        }
+    };
+    if let Err(error) =
+        write_file_atomic(&project_meta_path(store_root, workspace_hash), &serialized)
+    {
+        tracing::debug!(
+            error = %sanitize_io_error("write checkpoint exclude state", error.kind()),
+            "could not record checkpoint exclude state"
+        );
+    }
+}
+
+/// The one on-disk size-cap predicate. An unstattable path is not oversize,
+/// and `lstat` keeps a symlink's own link length from ever following an
+/// external target outside the workspace.
+fn size_exceeds(path: &Path, cap_bytes: u64) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.len() > cap_bytes)
+}
+
+/// Whether a NUL-separated `diff-index --name-status` delta contains only
+/// modifications and deletions. Additions, type changes, copies, and renames
+/// can introduce a newly ignored path and therefore cannot prove cleanliness.
+fn keeps_paths_clean(name_status_z: &[u8]) -> bool {
+    name_status_z
+        .split(|&byte| byte == 0)
+        .step_by(2)
+        .all(|status| status.is_empty() || status == b"M" || status == b"D")
 }
 
 /// Read a regular file without following symlinks, refusing anything whose
@@ -749,6 +908,33 @@ fn ensure_shadow_attributes(shadow_dir: &Path) -> HermesResult<()> {
         .map_err(|error| sanitize_io_error("write shadow repository attributes", error.kind()))
 }
 
+/// Ensure the shadow repository always has a regular `info/exclude` file.
+fn ensure_shadow_excludes(shadow_dir: &Path) -> HermesResult<()> {
+    let info_dir = shadow_dir.join("info");
+    ensure_private_dir(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    match fs::symlink_metadata(&exclude_path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(HermesError::Validation(
+            "shadow repository exclude file is not regular".to_owned(),
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => write_file_atomic(&exclude_path, b"")
+            .map_err(|error| sanitize_io_error("write shadow repository excludes", error.kind())),
+        Err(error) => Err(sanitize_io_error(
+            "inspect shadow repository excludes",
+            error.kind(),
+        )),
+    }
+}
+
+fn info_exclude_digest(shadow_dir: &Path) -> Option<String> {
+    read_bounded_regular_file(
+        &shadow_dir.join("info").join("exclude"),
+        MAX_PROJECT_META_BYTES,
+    )
+    .map(|contents| Redactor::sha256_hex(&contents))
+}
+
 /// Manages per-workspace bare shadow-git checkpoints scoped by session.
 #[derive(Debug, Clone)]
 pub struct CheckpointManager {
@@ -807,9 +993,10 @@ impl CheckpointManager {
     /// Capture a shadow-git snapshot of `workspace` for `(session_id, turn)`.
     ///
     /// Returns `Ok(None)` when a checkpoint already exists for `(session_id, turn)`
-    /// (at most one snapshot per turn) or when the staged workspace tree matches the
-    /// session's most recent checkpoint. Enforces the workspace file count ceiling and
-    /// prunes oldest checkpoints beyond `max_checkpoints`.
+    /// (at most one snapshot per turn), when the staged workspace tree matches the
+    /// session's most recent checkpoint, or when exclusions and size limits leave a
+    /// first take empty. Enforces the workspace file count ceiling and prunes oldest
+    /// checkpoints beyond `max_checkpoints`.
     pub async fn snapshot(
         &self,
         workspace: &Path,
@@ -836,33 +1023,40 @@ impl CheckpointManager {
             return Ok(None);
         }
 
-        let tree_oid = stage_workspace_tree(
+        let id = format!("{turn}-1");
+        let full_ref = format!("{REF_PREFIX}/{sanitized_session}/{id}");
+        let target_tip = ref_tip(&git, &shadow_dir, &workspace_canon, &full_ref).await?;
+        if target_tip.is_some() {
+            return Ok(None);
+        }
+        let parent = match existing.first() {
+            Some(latest) => {
+                ref_tip_and_tree(&git, &shadow_dir, &workspace_canon, &latest.refname).await?
+            }
+            None => None,
+        };
+        let store_root = self.store_root();
+        let workspace_hash = workspace_repo_hash(&workspace_canon);
+        ensure_project_meta(&store_root, &workspace_hash, &workspace_canon)?;
+        let cache = ProjectExcludeCache {
+            store_root: &store_root,
+            workspace_hash: &workspace_hash,
+        };
+        let staged = stage_workspace_tree_internal(
             &git,
             &shadow_dir,
             &workspace_canon,
             self.max_workspace_files,
+            parent.as_ref(),
+            Some(cache),
+            MAX_CHECKPOINT_FILE_BYTES,
+            MAX_CHECKPOINT_TOTAL_BYTES,
         )
         .await?;
-        if let Some(latest) = existing.first() {
-            let tree_spec = format!("{}^{{tree}}", latest.info.commit);
-            let prev_tree = run_git(
-                &GitInvocation {
-                    binary: &git,
-                    shadow_dir: &shadow_dir,
-                    workspace: Some(&workspace_canon),
-                    cwd: &workspace_canon,
-                    index_file: None,
-                    args: os_args(&["rev-parse", "--verify", &tree_spec]),
-                },
-                "rev-parse",
-            )
-            .await?;
-            if String::from_utf8_lossy(&prev_tree).trim() == tree_oid {
-                return Ok(None);
-            }
+        if staged.delta_empty {
+            return Ok(None);
         }
-
-        let id = format!("{turn}-1");
+        let tree_oid = &staged.tree_oid;
         let created_at_epoch_secs = OffsetDateTime::now_utc().unix_timestamp();
         let clean_summary = redact_summary(summary);
         let meta = CheckpointMeta {
@@ -874,10 +1068,10 @@ impl CheckpointManager {
         };
         let meta_json = serde_json::to_string(&meta)?;
 
-        let mut commit_args = os_args(&["commit-tree", &tree_oid]);
-        if let Some(latest) = existing.first() {
+        let mut commit_args = os_args(&["commit-tree", tree_oid]);
+        if let Some(parent) = &parent {
             commit_args.push(OsString::from("-p"));
-            commit_args.push(OsString::from(latest.info.commit.as_str()));
+            commit_args.push(OsString::from(parent.commit.as_str()));
         }
         commit_args.push(OsString::from("-m"));
         commit_args.push(OsString::from(meta_json.as_str()));
@@ -901,7 +1095,6 @@ impl CheckpointManager {
             ));
         }
 
-        let full_ref = format!("{REF_PREFIX}/{sanitized_session}/{id}");
         let _ = run_git(
             &GitInvocation {
                 binary: &git,
@@ -909,11 +1102,21 @@ impl CheckpointManager {
                 workspace: Some(&workspace_canon),
                 cwd: &workspace_canon,
                 index_file: None,
-                args: os_args(&["update-ref", "--", &full_ref, &commit, ZERO_OID]),
+                args: checkpoint_update_ref_args(&full_ref, &commit, target_tip.as_deref()),
             },
             "update-ref",
         )
         .await?;
+        if staged.new_tree_clean
+            && let Some(exclude_digest) = &staged.exclude_digest
+        {
+            record_clean_exclude(
+                &store_root,
+                &workspace_hash,
+                &staged.tree_oid,
+                exclude_digest,
+            );
+        }
 
         let _ = prune_locked(
             &git,
@@ -1312,6 +1515,7 @@ impl CheckpointManager {
             )),
             Ok(meta) if meta.is_file() => {
                 ensure_shadow_attributes(&shadow_dir)?;
+                ensure_shadow_excludes(&shadow_dir)?;
                 Ok(Some(shadow_dir))
             }
             Ok(_) => Err(HermesError::Validation(
@@ -1378,6 +1582,7 @@ impl CheckpointManager {
         }
 
         ensure_shadow_attributes(&shadow_dir)?;
+        ensure_shadow_excludes(&shadow_dir)?;
         Ok(shadow_dir)
     }
 }
@@ -1441,18 +1646,6 @@ pub fn undo_hint(info: &CheckpointInfo) -> String {
     format!(
         "/undo to restore checkpoint {} (turn {})",
         info.id, info.turn
-    )
-}
-
-fn validate_workspace_tree_bounds(
-    workspace_canon: &Path,
-    max_workspace_files: usize,
-) -> HermesResult<Vec<PathBuf>> {
-    validate_workspace_tree_bounds_with_limits(
-        workspace_canon,
-        max_workspace_files,
-        MAX_CHECKPOINT_FILE_BYTES,
-        MAX_CHECKPOINT_TOTAL_BYTES,
     )
 }
 
@@ -1538,15 +1731,15 @@ fn validate_workspace_tree_bounds_with_limits(
                 continue;
             }
 
+            if meta.is_file() && size_exceeds(&path, max_file_bytes) {
+                // Oversize files are left on disk and excluded from the tree,
+                // so they consume neither the file-count nor byte budgets.
+                continue;
+            }
             file_count = file_count.saturating_add(1);
             if file_count > max_workspace_files {
                 return Err(HermesError::Validation(format!(
                     "workspace contains more than {max_workspace_files} checkpoint files"
-                )));
-            }
-            if meta.is_file() && meta.len() > max_file_bytes {
-                return Err(HermesError::Validation(format!(
-                    "workspace file exceeds checkpoint per-file limit ({max_file_bytes} bytes)"
                 )));
             }
             total_bytes = total_bytes.checked_add(meta.len()).ok_or_else(|| {
@@ -1562,60 +1755,550 @@ fn validate_workspace_tree_bounds_with_limits(
     Ok(nested_repo_roots)
 }
 
-async fn stage_workspace_tree(
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn append_os_bytes(output: &mut Vec<u8>, value: &OsStr) -> HermesResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        output.extend_from_slice(value.as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        let text = value
+            .to_str()
+            .ok_or_else(|| HermesError::Validation("git pathspec is not valid UTF-8".to_owned()))?;
+        output.extend_from_slice(text.as_bytes());
+    }
+    Ok(())
+}
+
+fn write_staging_pathspec(
+    path: &Path,
+    nested_repo_roots: &[PathBuf],
+    oversize: &[PathBuf],
+) -> HermesResult<()> {
+    let mut serialized = Vec::new();
+    for spec in STAGE_PATHSPECS {
+        append_os_bytes(&mut serialized, OsStr::new(spec))?;
+        serialized.push(0);
+    }
+    for relative in nested_repo_roots.iter().chain(oversize) {
+        let exclusion = exclude_literal_pathspec(relative).ok_or_else(|| {
+            HermesError::Validation(
+                "workspace path cannot be expressed as a staging pathspec".to_owned(),
+            )
+        })?;
+        append_os_bytes(&mut serialized, &exclusion)?;
+        serialized.push(0);
+    }
+    write_file_atomic(path, &serialized)
+        .map_err(|error| sanitize_io_error("write oversize staging pathspec", error.kind()))
+}
+
+/// Return `(all, tracked)` workspace paths currently over the staging cap.
+async fn oversize_paths_for_staging(
     git: &Path,
     shadow_dir: &Path,
     workspace_canon: &Path,
-    max_workspace_files: usize,
-) -> HermesResult<String> {
-    let nested_repo_roots = validate_workspace_tree_bounds(workspace_canon, max_workspace_files)?;
-    let index_guard = IndexFileGuard::new(shadow_dir);
-    let mut add_args = os_args(&["add", "-A", "--"]);
-    add_args.extend(STAGE_PATHSPECS.iter().copied().map(OsString::from));
-    // Every nested repository root is excluded from staging: `git add`
-    // would abort on a marker it cannot resolve or record the parent as a
-    // gitlink referencing a commit absent from the shadow repository.
-    for root in &nested_repo_roots {
-        let exclusion = exclude_literal_pathspec(root).ok_or_else(|| {
-            HermesError::Validation(
-                "nested repository path cannot be expressed as a staging pathspec".to_owned(),
-            )
-        })?;
-        add_args.push(exclusion);
+    index_file: &Path,
+    max_file_bytes: u64,
+) -> HermesResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let listed = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: os_args(&[
+                "ls-files",
+                "-t",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ]),
+        },
+        "ls-files",
+    )
+    .await?;
+    let mut oversize = Vec::new();
+    let mut tracked = Vec::new();
+    for record in listed.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        if record.len() < 3 || record[1] != b' ' {
+            return Err(HermesError::Tool(
+                "git ls-files returned a malformed tagged path".to_owned(),
+            ));
+        }
+        let relative = parse_single_git_path(&record[2..])?;
+        if size_exceeds(&workspace_canon.join(&relative), max_file_bytes) {
+            oversize.push(relative.clone());
+            if record[0] != b'?' {
+                tracked.push(relative);
+            }
+        }
     }
+    Ok((oversize, tracked))
+}
 
+/// Stage without opening paths found over the cap during preflight. Tracked
+/// preflight hits retain their old index entries until the caller re-stats them.
+async fn stage_with_oversize_preflight(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+    nested_repo_roots: &[PathBuf],
+    max_file_bytes: u64,
+) -> HermesResult<Vec<PathBuf>> {
+    let (oversize, tracked) = if max_file_bytes > 0 {
+        oversize_paths_for_staging(git, shadow_dir, workspace_canon, index_file, max_file_bytes)
+            .await?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut add_args = os_args(&["add", "-A"]);
+    let pathspec_guard = if oversize.is_empty() {
+        add_args.push(OsString::from("--"));
+        add_args.extend(STAGE_PATHSPECS.iter().copied().map(OsString::from));
+        for root in nested_repo_roots {
+            let exclusion = exclude_literal_pathspec(root).ok_or_else(|| {
+                HermesError::Validation(
+                    "nested repository path cannot be expressed as a staging pathspec".to_owned(),
+                )
+            })?;
+            add_args.push(exclusion);
+        }
+        None
+    } else {
+        let guard = IndexFileGuard::new(shadow_dir);
+        write_staging_pathspec(guard.path(), nested_repo_roots, &oversize)?;
+        let mut from_file = OsString::from("--pathspec-from-file=");
+        from_file.push(guard.path().as_os_str());
+        add_args.push(from_file);
+        add_args.push(OsString::from("--pathspec-file-nul"));
+        Some(guard)
+    };
     let _ = run_git(
         &GitInvocation {
             binary: git,
             shadow_dir,
             workspace: Some(workspace_canon),
             cwd: workspace_canon,
-            index_file: Some(index_guard.path()),
+            index_file: Some(index_file),
             args: add_args,
         },
         "add",
     )
     .await?;
+    drop(pathspec_guard);
+    Ok(tracked)
+}
 
-    let (listed, ls_files_exceeded) = run_git_capped(
+fn still_oversize(workspace_canon: &Path, paths: &[PathBuf], cap_bytes: u64) -> Vec<PathBuf> {
+    if cap_bytes == 0 {
+        return Vec::new();
+    }
+    paths
+        .iter()
+        .filter(|relative| size_exceeds(&workspace_canon.join(relative), cap_bytes))
+        .cloned()
+        .collect()
+}
+
+/// Remove exact index entries through NUL-separated stdin, so raw path bytes
+/// (including non-UTF-8 names on Unix) and arbitrarily long path sets never
+/// hit the platform argument-length limit. A host that cannot express a path
+/// as bytes fails closed before any index mutation.
+async fn drop_index_paths(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+    paths: &[PathBuf],
+) -> HermesResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut removal_list = Vec::new();
+    for relative in paths {
+        append_os_bytes(&mut removal_list, relative.as_os_str())?;
+        removal_list.push(0);
+    }
+    let list_guard = IndexFileGuard::new(shadow_dir);
+    write_file_atomic(list_guard.path(), &removal_list)
+        .map_err(|error| sanitize_io_error("write index removal list", error.kind()))?;
+    let _ = run_git_with_stdin_file(
         &GitInvocation {
             binary: git,
             shadow_dir,
             workspace: Some(workspace_canon),
             cwd: workspace_canon,
-            index_file: Some(index_guard.path()),
-            args: os_args(&["ls-files", "-z"]),
+            index_file: Some(index_file),
+            args: os_args(&["update-index", "--force-remove", "-z", "--stdin"]),
         },
-        "ls-files",
-        MAX_LS_FILES_OUTPUT_BYTES,
+        list_guard.path(),
+        "update-index",
+        MAX_GIT_OUTPUT_BYTES,
     )
     .await?;
-    if ls_files_exceeded {
-        return Err(HermesError::Tool(format!(
-            "git ls-files stdout exceeded limit ({MAX_LS_FILES_OUTPUT_BYTES} bytes)"
-        )));
+    Ok(())
+}
+
+/// Drop index entries newly covered by `info/exclude`, returning their count.
+async fn unstage_excluded(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+) -> HermesResult<usize> {
+    let mut exclude_from = OsString::from("--exclude-from=");
+    exclude_from.push(shadow_dir.join("info").join("exclude").as_os_str());
+    let listed = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: vec![
+                OsString::from("ls-files"),
+                OsString::from("--cached"),
+                OsString::from("--ignored"),
+                OsString::from("-z"),
+                exclude_from,
+            ],
+        },
+        "ls-files --ignored",
+    )
+    .await?;
+    let paths = parse_nul_paths(&listed)?;
+    drop_index_paths(git, shadow_dir, workspace_canon, index_file, &paths).await?;
+    Ok(paths.len())
+}
+
+/// Drop index entries hidden by every standard ignore source (`.gitignore`
+/// files at any depth plus `info/exclude`), returning their count.
+///
+/// `git add -A` never removes a tracked path that later became ignored, so a
+/// seeded index must be filtered before staging. This scan deliberately
+/// includes `.gitignore` and always runs: the clean-exclude cache only proves
+/// `info/exclude` cleanliness, never that a `.gitignore` is unchanged.
+async fn unstage_gitignore_excluded(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+) -> HermesResult<usize> {
+    let listed = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: os_args(&[
+                "ls-files",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ]),
+        },
+        "ls-files --ignored --exclude-standard",
+    )
+    .await?;
+    let paths = parse_nul_paths(&listed)?;
+    drop_index_paths(git, shadow_dir, workspace_canon, index_file, &paths).await?;
+    Ok(paths.len())
+}
+
+/// Skip the `info/exclude`-only scan only when both the seeded tree and
+/// `info/exclude` match a previously proven-clean pair. `.gitignore` is never
+/// covered by this cache: [`unstage_gitignore_excluded`] always runs on a
+/// seeded index, and the caller records a new clean pair only after every
+/// pre-add exclusion scan drops nothing.
+async fn drop_excluded(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+    cache: ProjectExcludeCache<'_>,
+    seeded_tree: Option<&str>,
+    exclude_digest: Option<&str>,
+) -> HermesResult<bool> {
+    if let (Some(seeded_tree), Some(exclude_digest)) = (seeded_tree, exclude_digest)
+        && let Some(meta) = read_project_meta(cache.store_root, cache.workspace_hash)
+        && meta
+            .get(CLEAN_EXCLUDE_TREE)
+            .and_then(serde_json::Value::as_str)
+            == Some(seeded_tree)
+        && meta
+            .get(CLEAN_EXCLUDE_HASH)
+            .and_then(serde_json::Value::as_str)
+            == Some(exclude_digest)
+    {
+        return Ok(true);
     }
-    let file_count = listed
+    let dropped = unstage_excluded(git, shadow_dir, workspace_canon, index_file).await?;
+    Ok(seeded_tree.is_some() && dropped == 0)
+}
+
+/// Protect old checkpoints from newly expanded static exclusions and foreign
+/// nested repositories before `add -A` preserves their tracked entries.
+async fn unstage_workspace_exclusions(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+    nested_repo_roots: &[PathBuf],
+) -> HermesResult<usize> {
+    let listed = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: os_args(&["ls-files", "--cached", "-z"]),
+        },
+        "ls-files",
+    )
+    .await?;
+    let shadow_relative = shadow_dir
+        .strip_prefix(workspace_canon)
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty());
+    let excluded: Vec<PathBuf> = parse_nul_paths(&listed)?
+        .into_iter()
+        .filter(|path| {
+            is_unsafe_or_protected_rel_path(path)
+                || is_excluded_checkpoint_directory(path)
+                || nested_repo_roots.iter().any(|root| path.starts_with(root))
+                || shadow_relative.is_some_and(|root| path.starts_with(root))
+        })
+        .collect();
+    let dropped = excluded.len();
+    drop_index_paths(git, shadow_dir, workspace_canon, index_file, &excluded).await?;
+    Ok(dropped)
+}
+
+/// Post-add fail-safe: drop any staged path protected by credential rules or
+/// checkpoint directory exclusions, including non-UTF-8 names that no UTF-8
+/// staging pathspec can express.
+///
+/// Index entries are parsed from raw bytes into `OsStr` values, so non-UTF-8
+/// paths are removed without any lossy conversion before a tree is written.
+async fn unstage_protected_index_paths(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+) -> HermesResult<usize> {
+    let listed = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: os_args(&["ls-files", "--cached", "-z"]),
+        },
+        "ls-files",
+    )
+    .await?;
+    let excluded: Vec<PathBuf> = parse_nul_paths(&listed)?
+        .into_iter()
+        .filter(|path| {
+            is_unsafe_or_protected_rel_path(path) || is_excluded_checkpoint_directory(path)
+        })
+        .collect();
+    let dropped = excluded.len();
+    drop_index_paths(git, shadow_dir, workspace_canon, index_file, &excluded).await?;
+    Ok(dropped)
+}
+
+fn parse_diff_index_paths(bytes: &[u8]) -> HermesResult<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut fields = bytes.split(|&byte| byte == 0);
+    while let Some(status) = fields.next() {
+        if status.is_empty() {
+            if fields.any(|field| !field.is_empty()) {
+                return Err(HermesError::Tool(
+                    "git diff-index returned an empty status".to_owned(),
+                ));
+            }
+            break;
+        }
+        let Some(path) = fields.next() else {
+            return Err(HermesError::Tool(
+                "git diff-index returned a status without a path".to_owned(),
+            ));
+        };
+        if path.is_empty() {
+            return Err(HermesError::Tool(
+                "git diff-index returned an empty path".to_owned(),
+            ));
+        }
+        if status != b"D" {
+            paths.push(parse_single_git_path(path)?);
+        }
+    }
+    Ok(paths)
+}
+
+fn filter_nul_paths(workspace_paths: &[PathBuf], dropped: &[PathBuf]) -> HermesResult<Vec<u8>> {
+    let dropped: HashSet<&Path> = dropped.iter().map(PathBuf::as_path).collect();
+    let mut filtered = Vec::new();
+    for path in workspace_paths {
+        if dropped.contains(path.as_path()) {
+            continue;
+        }
+        append_os_bytes(&mut filtered, path.as_os_str())?;
+        filtered.push(0);
+    }
+    Ok(filtered)
+}
+
+/// List the exact staged delta, drop paths that grew over the cap during add,
+/// and refresh the delta after a late drop. Only listed, non-deleted paths are
+/// statted on disk.
+async fn staged_changes(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+    parent: Option<&RefTip>,
+    max_file_bytes: u64,
+) -> HermesResult<Vec<u8>> {
+    let args = if let Some(parent) = parent {
+        os_args(&[
+            "diff-index",
+            "--cached",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            parent.commit.as_str(),
+        ])
+    } else {
+        os_args(&["ls-files", "--cached", "-z"])
+    };
+    let listing = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: args.clone(),
+        },
+        "staged changes",
+    )
+    .await?;
+    let paths = if parent.is_some() {
+        parse_diff_index_paths(&listing)?
+    } else {
+        parse_nul_paths(&listing)?
+    };
+    let late = still_oversize(workspace_canon, &paths, max_file_bytes);
+    if late.is_empty() {
+        return Ok(listing);
+    }
+    drop_index_paths(git, shadow_dir, workspace_canon, index_file, &late).await?;
+    if parent.is_none() {
+        return filter_nul_paths(&paths, &late);
+    }
+    run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args,
+        },
+        "staged changes after oversize drop",
+    )
+    .await
+}
+
+/// Parse NUL-separated `git ls-files --stage -z` output into the blob OIDs in
+/// index order. Gitlink entries are skipped (their OID names a commit, not
+/// staged content); malformed headers, unknown modes, and invalid OIDs fail
+/// closed instead of silently shrinking the byte budget.
+fn staged_blob_oids(listing: &[u8]) -> HermesResult<Vec<&[u8]>> {
+    let mut object_ids = Vec::new();
+    for entry in listing.split(|&byte| byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
+            return Err(HermesError::Tool(
+                "git ls-files --stage returned an entry without a path".to_owned(),
+            ));
+        };
+        let mut fields = entry[..tab].split(|&byte| byte == b' ');
+        let (Some(mode), Some(object_id), Some(stage), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(HermesError::Tool(
+                "git ls-files --stage returned a malformed header".to_owned(),
+            ));
+        };
+        if !stage.iter().all(u8::is_ascii_digit) {
+            return Err(HermesError::Tool(
+                "git ls-files --stage returned a malformed stage number".to_owned(),
+            ));
+        }
+        if mode == b"160000" {
+            continue;
+        }
+        if mode != b"100644" && mode != b"100755" && mode != b"120000" {
+            return Err(HermesError::Tool(
+                "git ls-files --stage returned an unexpected entry mode".to_owned(),
+            ));
+        }
+        if !std::str::from_utf8(object_id).is_ok_and(is_valid_oid) {
+            return Err(HermesError::Tool(
+                "git ls-files --stage returned an invalid object id".to_owned(),
+            ));
+        }
+        object_ids.push(object_id);
+    }
+    Ok(object_ids)
+}
+
+/// Enforce the staged file-count, per-file, and total-byte caps on the actual
+/// post-add index, before any tree is written.
+///
+/// Blob sizes come from one `git cat-file --batch-check` over every staged
+/// OID, so every cap is exact even for non-UTF-8 paths, symlinks (their link
+/// length), and files that shrank after the preflight stat.
+async fn enforce_staged_index_limits(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+    max_workspace_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> HermesResult<(usize, u64)> {
+    let listing = run_git_large_output(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: os_args(&["ls-files", "--stage", "-z"]),
+        },
+        "ls-files --stage",
+    )
+    .await?;
+    let file_count = listing
         .split(|&byte| byte == 0)
         .filter(|entry| !entry.is_empty())
         .count();
@@ -1623,6 +2306,270 @@ async fn stage_workspace_tree(
         return Err(HermesError::Validation(format!(
             "workspace contains {file_count} staged files, exceeding checkpoint limit ({max_workspace_files})"
         )));
+    }
+    let staged_oids = staged_blob_oids(&listing)?;
+    if staged_oids.is_empty() {
+        return Ok((file_count, 0));
+    }
+    let mut object_id_list =
+        Vec::with_capacity(staged_oids.iter().map(|blob_oid| blob_oid.len() + 1).sum());
+    for &blob_oid in &staged_oids {
+        object_id_list.extend_from_slice(blob_oid);
+        object_id_list.push(b'\n');
+    }
+    let list_guard = IndexFileGuard::new(shadow_dir);
+    write_file_atomic(list_guard.path(), &object_id_list)
+        .map_err(|error| sanitize_io_error("write staged object list", error.kind()))?;
+    let size_output = run_git_with_stdin_file(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: os_args(&["cat-file", "--batch-check=%(objecttype) %(objectsize)"]),
+        },
+        list_guard.path(),
+        "cat-file --batch-check",
+        MAX_LS_FILES_OUTPUT_BYTES,
+    )
+    .await?;
+    let mut size_records = size_output
+        .split(|&byte| byte == b'\n')
+        .filter(|candidate| !candidate.is_empty());
+    let mut total_bytes = 0_u64;
+    for _ in &staged_oids {
+        let record = size_records.next().ok_or_else(|| {
+            HermesError::Tool("git cat-file returned too few object sizes".to_owned())
+        })?;
+        let Some(space) = record.iter().position(|&byte| byte == b' ') else {
+            return Err(HermesError::Tool(
+                "git cat-file returned a malformed object size".to_owned(),
+            ));
+        };
+        if record[..space] != b"blob"[..] {
+            return Err(HermesError::Tool(
+                "staged checkpoint entry is not a blob".to_owned(),
+            ));
+        }
+        let object_size = std::str::from_utf8(&record[space + 1..])
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .ok_or_else(|| {
+                HermesError::Tool("git cat-file returned an invalid object size".to_owned())
+            })?;
+        if object_size > max_file_bytes {
+            return Err(HermesError::Validation(format!(
+                "workspace file exceeds checkpoint per-file byte limit ({max_file_bytes} bytes)"
+            )));
+        }
+        total_bytes = total_bytes.checked_add(object_size).ok_or_else(|| {
+            HermesError::Validation("staged checkpoint byte count overflowed".to_owned())
+        })?;
+        if total_bytes > max_total_bytes {
+            return Err(HermesError::Validation(format!(
+                "workspace exceeds checkpoint total byte limit ({max_total_bytes} bytes)"
+            )));
+        }
+    }
+    if size_records.next().is_some() {
+        return Err(HermesError::Tool(
+            "git cat-file returned too many object sizes".to_owned(),
+        ));
+    }
+    Ok((file_count, total_bytes))
+}
+
+/// Prove the seeded tree clean and record the exclude cache only when every
+/// pre-add exclusion scan dropped nothing.
+///
+/// The `info/exclude` scan runs first so [`unstage_workspace_exclusions`] can
+/// never hide a dirty seed tree from the clean proof; `.gitignore` is always
+/// checked separately because the cache does not cover it.
+async fn seed_index_exclusions(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+    nested_repo_roots: &[PathBuf],
+    project_cache: Option<ProjectExcludeCache<'_>>,
+    seeded_tree: Option<&str>,
+    exclude_digest: Option<&str>,
+) -> HermesResult<bool> {
+    let info_exclude_clean = match project_cache {
+        Some(cache) => {
+            drop_excluded(
+                git,
+                shadow_dir,
+                workspace_canon,
+                index_file,
+                cache,
+                seeded_tree,
+                exclude_digest,
+            )
+            .await?
+        }
+        None => unstage_excluded(git, shadow_dir, workspace_canon, index_file).await? == 0,
+    };
+    let workspace_dropped = unstage_workspace_exclusions(
+        git,
+        shadow_dir,
+        workspace_canon,
+        index_file,
+        nested_repo_roots,
+    )
+    .await?;
+    let gitignore_dropped =
+        unstage_gitignore_excluded(git, shadow_dir, workspace_canon, index_file).await?;
+    let clean = info_exclude_clean && workspace_dropped == 0 && gitignore_dropped == 0;
+    if clean
+        && let (Some(cache), Some(tree), Some(digest)) =
+            (project_cache, seeded_tree, exclude_digest)
+    {
+        record_clean_exclude(cache.store_root, cache.workspace_hash, tree, digest);
+    }
+    Ok(clean)
+}
+
+async fn seed_index(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    index_file: &Path,
+    parent: Option<&RefTip>,
+) -> HermesResult<bool> {
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    let _ = run_git(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: Some(index_file),
+            args: os_args(&["read-tree", parent.commit.as_str()]),
+        },
+        "read-tree",
+    )
+    .await?;
+    Ok(true)
+}
+
+async fn stage_workspace_tree(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    max_workspace_files: usize,
+) -> HermesResult<String> {
+    let staged = stage_workspace_tree_internal(
+        git,
+        shadow_dir,
+        workspace_canon,
+        max_workspace_files,
+        None,
+        None,
+        MAX_CHECKPOINT_FILE_BYTES,
+        MAX_CHECKPOINT_TOTAL_BYTES,
+    )
+    .await?;
+    Ok(staged.tree_oid)
+}
+
+async fn stage_workspace_tree_internal(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    max_workspace_files: usize,
+    parent: Option<&RefTip>,
+    project_cache: Option<ProjectExcludeCache<'_>>,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> HermesResult<StagedWorkspaceTree> {
+    let nested_repo_roots = validate_workspace_tree_bounds_with_limits(
+        workspace_canon,
+        max_workspace_files,
+        max_file_bytes,
+        max_total_bytes,
+    )?;
+    let index_guard = IndexFileGuard::new(shadow_dir);
+    let seeded = seed_index(git, shadow_dir, workspace_canon, index_guard.path(), parent).await?;
+    let exclude_digest = info_exclude_digest(shadow_dir);
+    let seeded_clean = if seeded {
+        seed_index_exclusions(
+            git,
+            shadow_dir,
+            workspace_canon,
+            index_guard.path(),
+            &nested_repo_roots,
+            project_cache,
+            parent.map(|tip| tip.tree.as_str()),
+            exclude_digest.as_deref(),
+        )
+        .await?
+    } else {
+        false
+    };
+    let preflight_tracked = stage_with_oversize_preflight(
+        git,
+        shadow_dir,
+        workspace_canon,
+        index_guard.path(),
+        &nested_repo_roots,
+        max_file_bytes,
+    )
+    .await?;
+    // A preflight-flagged file may have shrunk. Only paths still over the
+    // unified on-disk cap lose the stored copy retained in the seeded index.
+    let tracked_oversize = still_oversize(workspace_canon, &preflight_tracked, max_file_bytes);
+    drop_index_paths(
+        git,
+        shadow_dir,
+        workspace_canon,
+        index_guard.path(),
+        &tracked_oversize,
+    )
+    .await?;
+    // Static pathspecs cannot spell every protected or non-UTF-8 name, so the
+    // actual post-add index is filtered before any delta or tree is computed.
+    unstage_protected_index_paths(git, shadow_dir, workspace_canon, index_guard.path()).await?;
+    // `git add` updates tracked paths that `.gitignore` started matching only
+    // after the seed scan ran, so the ignore rules are re-enforced on the
+    // post-add index before the delta and clean proof are computed from it.
+    unstage_gitignore_excluded(git, shadow_dir, workspace_canon, index_guard.path()).await?;
+
+    let changes = staged_changes(
+        git,
+        shadow_dir,
+        workspace_canon,
+        index_guard.path(),
+        parent,
+        max_file_bytes,
+    )
+    .await?;
+    let delta_empty = changes.is_empty();
+    // Enforce the caps on the actual post-add, post-late-drop index before any
+    // tree is accepted. A file that shrank after the preflight stat may now be
+    // staged, so only the exact blob sizes of the final index can fail closed.
+    enforce_staged_index_limits(
+        git,
+        shadow_dir,
+        workspace_canon,
+        index_guard.path(),
+        max_workspace_files,
+        max_file_bytes,
+        max_total_bytes,
+    )
+    .await?;
+    if delta_empty && let Some(parent) = parent {
+        // The validated index matches the parent tree, so reuse it instead of
+        // writing an identical tree object.
+        return Ok(StagedWorkspaceTree {
+            tree_oid: parent.tree.clone(),
+            delta_empty,
+            new_tree_clean: false,
+            exclude_digest,
+        });
     }
 
     let tree_out = run_git(
@@ -1643,7 +2590,13 @@ async fn stage_workspace_tree(
             "git write-tree returned an invalid object identifier".to_owned(),
         ));
     }
-    Ok(tree_oid)
+    let new_tree_clean = seeded_clean && parent.is_some() && keeps_paths_clean(&changes);
+    Ok(StagedWorkspaceTree {
+        tree_oid,
+        delta_empty,
+        new_tree_clean,
+        exclude_digest,
+    })
 }
 
 /// Plan the path mutations a rollback to `target_commit` must perform.
@@ -1708,6 +2661,83 @@ async fn rollback_path_plans(
 /// while wrongly missing one can only make a redundant checkout run.
 fn is_stage_excluded_rel_path(rel: &Path) -> bool {
     rel.to_str().is_some() && is_unsafe_or_protected_rel_path(rel)
+}
+
+/// Resolve a commit and tree in one subprocess. `Ok(None)` is reserved for a
+/// genuinely absent ref; every execution or parse failure aborts the caller.
+async fn ref_tip_and_tree(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    refname: &str,
+) -> HermesResult<Option<RefTip>> {
+    let output = run_git(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: None,
+            args: os_args(&["for-each-ref", "--format=%(objectname) %(tree)", refname]),
+        },
+        "for-each-ref",
+    )
+    .await?;
+    if output.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&output)
+        .map_err(|_| HermesError::Tool("git ref lookup returned non-UTF-8 output".to_owned()))?;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return Err(HermesError::Tool(
+            "git ref lookup returned an ambiguous result".to_owned(),
+        ));
+    }
+    let mut parts = lines[0].split_whitespace();
+    let (Some(commit), Some(tree), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(HermesError::Tool(
+            "git ref lookup returned a malformed result".to_owned(),
+        ));
+    };
+    if !is_valid_oid(commit) || !is_valid_oid(tree) {
+        return Err(HermesError::Tool(
+            "git ref lookup returned an invalid object identifier".to_owned(),
+        ));
+    }
+    Ok(Some(RefTip {
+        commit: commit.to_owned(),
+        tree: tree.to_owned(),
+    }))
+}
+
+/// Return only the commit while retaining fail-closed lookup semantics.
+async fn ref_tip(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    refname: &str,
+) -> HermesResult<Option<String>> {
+    Ok(ref_tip_and_tree(git, shadow_dir, workspace_canon, refname)
+        .await?
+        .map(|tip| tip.commit))
+}
+
+/// Use a matching all-zero old OID for a first create, or the exact old tip
+/// for a later update. SHA-1 and SHA-256 stores therefore share one code path.
+fn checkpoint_update_ref_args(
+    refname: &str,
+    new_oid: &str,
+    previous_tip: Option<&str>,
+) -> Vec<OsString> {
+    let expected = match previous_tip {
+        Some(previous) => previous.to_owned(),
+        None => "0".repeat(new_oid.len()),
+    };
+    os_args(&["update-ref", "--", refname, new_oid, expected.as_str()])
 }
 
 async fn list_locked(
@@ -1970,6 +3000,27 @@ async fn run_git(inv: &GitInvocation<'_>, label: &str) -> HermesResult<Vec<u8>> 
 async fn run_git_large_output(inv: &GitInvocation<'_>, label: &str) -> HermesResult<Vec<u8>> {
     let mut command = build_git_command(inv);
     run_git_output(&mut command, label, MAX_LS_FILES_OUTPUT_BYTES).await
+}
+
+/// Run one git invocation whose stdin is a bounded private file instead of
+/// the default null device, keeping both output streams capped like every
+/// other shadow-git call.
+///
+/// Input file names are always literal: `GIT_LITERAL_PATHSPECS=1` keeps a
+/// workspace name with pathspec magic from being reinterpreted, while
+/// `cat-file` callers are unaffected because they pass object IDs.
+async fn run_git_with_stdin_file(
+    inv: &GitInvocation<'_>,
+    input_path: &Path,
+    label: &str,
+    maximum: usize,
+) -> HermesResult<Vec<u8>> {
+    let stdin = fs::File::open(input_path)
+        .map_err(|error| sanitize_io_error("open git stdin input", error.kind()))?;
+    let mut command = build_git_command(inv);
+    command.env("GIT_LITERAL_PATHSPECS", "1");
+    command.stdin(Stdio::from(stdin));
+    run_git_output(&mut command, label, maximum).await
 }
 
 /// Run one bounded subprocess whose stdout/stderr are captured with the same
@@ -3134,20 +4185,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rollback_from_empty_checkpoint_removes_added_file() {
+    async fn rollback_removes_added_files_and_restores_tracked_files() {
         let Ok(_) = resolve_git_binary() else {
             return;
         };
         let temp = tempfile::tempdir().unwrap();
         let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
-        let workspace = temp.path().join("empty-ws");
+        let workspace = temp.path().join("rollback-ws");
         fs::create_dir_all(&workspace).unwrap();
-
+        fs::write(workspace.join("tracked.txt"), "checkpoint").unwrap();
         let cp = manager
-            .snapshot(&workspace, "sess-empty", 1, "empty")
+            .snapshot(&workspace, "sess-empty", 1, "base")
             .await
             .unwrap()
             .unwrap();
+        fs::write(workspace.join("tracked.txt"), "changed").unwrap();
         fs::write(workspace.join("stray.txt"), "remove me").unwrap();
 
         let _ = manager
@@ -3155,6 +4207,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!workspace.join("stray.txt").exists());
+        assert_eq!(
+            fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
+            "checkpoint"
+        );
     }
 
     #[tokio::test]
@@ -3863,9 +4919,10 @@ mod tests {
         let outside = temp.path().join("outside.txt");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(&outside, "external contents").unwrap();
+        fs::write(workspace.join("base.txt"), "base").unwrap();
         let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
         let checkpoint = manager
-            .snapshot(&workspace, "sess-symlink", 1, "empty")
+            .snapshot(&workspace, "sess-symlink", 1, "base")
             .await
             .unwrap()
             .unwrap();
@@ -3890,7 +4947,11 @@ mod tests {
         assert!(!is_protected_credential_path(Path::new(
             "foo.keystore/oversize.bin"
         )));
-        assert!(validate_workspace_tree_bounds_with_limits(&workspace, 10, 16, 128).is_err());
+        validate_workspace_tree_bounds_with_limits(&workspace, 10, 16, 128).unwrap();
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            write_fixture(&workspace, &format!("foo.keystore/{name}"), "x");
+        }
+        assert!(validate_workspace_tree_bounds_with_limits(&workspace, 2, 16, 128).is_err());
 
         fs::remove_dir_all(workspace.join("foo.keystore")).unwrap();
         for name in ["one.bin", "two.bin", "three.bin"] {
@@ -3907,9 +4968,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("base.txt"), "base").unwrap();
         let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
         let checkpoint = manager
-            .snapshot(&workspace, "sess-credential-dirs", 1, "empty")
+            .snapshot(&workspace, "sess-credential-dirs", 1, "base")
             .await
             .unwrap()
             .unwrap();
@@ -4034,12 +5096,12 @@ mod tests {
     }
 
     #[test]
-    fn workspace_bounds_reject_oversized_files_and_total_bytes() {
+    fn workspace_bounds_ignore_oversized_files_and_enforce_total_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("oversized.bin"), vec![b'x'; 17]).unwrap();
-        assert!(validate_workspace_tree_bounds_with_limits(&workspace, 10, 16, 128).is_err());
+        validate_workspace_tree_bounds_with_limits(&workspace, 10, 16, 128).unwrap();
 
         fs::remove_file(workspace.join("oversized.bin")).unwrap();
         fs::write(workspace.join("first.bin"), vec![b'x'; 6]).unwrap();
@@ -4192,18 +5254,22 @@ mod tests {
             format!("build\n{padding}\n!build\n"),
         )
         .unwrap();
-        assert!(ignored_top_level_directory_names(&workspace).is_empty());
+        assert_eq!(
+            ignored_top_level_directory_names(&workspace),
+            HashSet::<String>::new()
+        );
 
         // Limits that tolerate the over-budget `.gitignore` itself, so only
-        // the oversized file inside `build/` can trip them.
+        // accepted files inside `build/` can trip the count ceiling.
         let max_file_bytes = (MAX_GITIGNORE_PARSE_BYTES * 2) as u64;
         let max_total_bytes = (MAX_GITIGNORE_PARSE_BYTES * 4) as u64;
         write_fixture(&workspace, "build/small.txt", "x");
         validate_workspace_tree_bounds_with_limits(&workspace, 8, max_file_bytes, max_total_bytes)
             .unwrap();
 
-        let oversized = "x".repeat(MAX_GITIGNORE_PARSE_BYTES * 3);
-        write_fixture(&workspace, "build/oversized.bin", &oversized);
+        for index in 0..8 {
+            write_fixture(&workspace, &format!("build/file-{index}.txt"), "x");
+        }
         assert!(
             validate_workspace_tree_bounds_with_limits(
                 &workspace,
@@ -4345,7 +5411,10 @@ mod tests {
         // while the bounds walk never visited it.
         for gitignore in ["target\n![t]arget\n", "target\n!targe?\n"] {
             fs::write(workspace.join(".gitignore"), gitignore).unwrap();
-            assert!(ignored_top_level_directory_names(&workspace).is_empty());
+            assert_eq!(
+                ignored_top_level_directory_names(&workspace),
+                HashSet::<String>::new()
+            );
             for index in 0..6 {
                 write_fixture(&workspace, &format!("target/file{index}.txt"), "x");
             }
@@ -4379,8 +5448,9 @@ mod tests {
         // no match for every one of them.
         for pattern in ["target\t", "/target//", "target\r ", "target\r\r"] {
             fs::write(workspace.join(".gitignore"), format!("{pattern}\n")).unwrap();
-            assert!(
-                ignored_top_level_directory_names(&workspace).is_empty(),
+            assert_eq!(
+                ignored_top_level_directory_names(&workspace),
+                HashSet::<String>::new(),
                 "pattern {pattern:?} must not ignore the top-level target directory"
             );
         }
@@ -4399,7 +5469,10 @@ mod tests {
         symlink(&outside, workspace.join(".gitignore")).unwrap();
         // A plain read would follow the link and skip `target`; the bounded
         // regular-file read must treat the symlink as unparseable.
-        assert!(ignored_top_level_directory_names(&workspace).is_empty());
+        assert_eq!(
+            ignored_top_level_directory_names(&workspace),
+            HashSet::<String>::new()
+        );
     }
 
     #[test]
@@ -4422,7 +5495,10 @@ mod tests {
         // A single byte past the budget is treated as unparseable, even
         // though its final line would otherwise add another plain skip.
         fs::write(workspace.join(".gitignore"), format!("{at_limit}b\n")).unwrap();
-        assert!(ignored_top_level_directory_names(&workspace).is_empty());
+        assert_eq!(
+            ignored_top_level_directory_names(&workspace),
+            HashSet::<String>::new()
+        );
     }
 
     #[tokio::test]
@@ -4914,5 +5990,776 @@ mod tests {
                 contents
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ref_lookup_distinguishes_absent_refs_from_failures() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("tracked.txt"), "base").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-ref-lookup", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let session = sanitize_session_id("sess-ref-lookup").unwrap();
+        let reference = format!("{REF_PREFIX}/{session}/{}", checkpoint.id);
+
+        let found = ref_tip_and_tree(&git, &shadow_dir, &workspace_canon, &reference)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.commit, checkpoint.commit);
+        assert!(is_valid_oid(&found.tree));
+        assert_eq!(
+            ref_tip(&git, &shadow_dir, &workspace_canon, &reference)
+                .await
+                .unwrap(),
+            Some(found.commit)
+        );
+        let missing = format!("{REF_PREFIX}/{session}/999-1");
+        assert_eq!(
+            ref_tip_and_tree(&git, &shadow_dir, &workspace_canon, &missing)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let failed_git = temp.path().join("missing-git");
+        assert!(
+            ref_tip_and_tree(&failed_git, &shadow_dir, &workspace_canon, &reference)
+                .await
+                .is_err(),
+            "a failed lookup must not become an absent ref"
+        );
+        assert!(
+            ref_tip(&failed_git, &shadow_dir, &workspace_canon, &reference)
+                .await
+                .is_err(),
+            "the commit-only compatibility helper must also fail closed"
+        );
+    }
+
+    #[test]
+    fn first_update_ref_zero_oid_matches_the_store_hash_width() {
+        let sha1 = "a".repeat(40);
+        let sha1_args = checkpoint_update_ref_args("refs/test", &sha1, None);
+        assert_eq!(sha1_args[4], OsString::from("0".repeat(40)));
+
+        let sha256 = "b".repeat(64);
+        let sha256_args = checkpoint_update_ref_args("refs/test", &sha256, None);
+        assert_eq!(sha256_args[4], OsString::from("0".repeat(64)));
+        let previous = "c".repeat(64);
+        let later = checkpoint_update_ref_args("refs/test", &sha256, Some(&previous));
+        assert_eq!(later[4], OsString::from(previous));
+    }
+
+    #[test]
+    fn clean_path_deltas_allow_only_modifications_and_deletions() {
+        assert!(keeps_paths_clean(b""));
+        assert!(keeps_paths_clean(b"M\0modified.txt\0D\0deleted.txt\0"));
+        for delta in [
+            b"A\0added.txt\0".as_slice(),
+            b"T\0type-change.txt\0".as_slice(),
+            b"C100\0old.txt\0new.txt\0".as_slice(),
+            b"R100\0old.txt\0new.txt\0".as_slice(),
+        ] {
+            assert!(
+                !keeps_paths_clean(delta),
+                "unclean delta was accepted: {}",
+                String::from_utf8_lossy(delta)
+            );
+        }
+    }
+
+    #[test]
+    fn clean_exclude_metadata_guard_preserves_project_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_root = temp.path().join("store");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        ensure_project_meta(&store_root, "live", &workspace).unwrap();
+        let metadata_path = project_meta_path(&store_root, "live");
+        let original = serde_json::json!({
+            "workdir": workspace,
+            "parent": "refs/hermes/project/live",
+            "unrelated": 17,
+        });
+        fs::write(&metadata_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+        record_clean_exclude(&store_root, "live", "tree-one", "digest-one");
+        let updated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+        assert_eq!(updated["workdir"], original["workdir"]);
+        assert_eq!(updated["parent"], original["parent"]);
+        assert_eq!(updated["unrelated"], original["unrelated"]);
+        assert_eq!(updated[CLEAN_EXCLUDE_TREE], "tree-one");
+        assert_eq!(updated[CLEAN_EXCLUDE_HASH], "digest-one");
+
+        let unreadable_path = project_meta_path(&store_root, "unreadable");
+        let unreadable = b"{not valid json";
+        fs::write(&unreadable_path, unreadable).unwrap();
+        record_clean_exclude(&store_root, "unreadable", "tree", "digest");
+        assert_eq!(fs::read(&unreadable_path).unwrap(), unreadable);
+
+        let partial_path = project_meta_path(&store_root, "partial");
+        let partial = b"{\"parent\":\"refs/hermes/project/partial\"}";
+        fs::write(&partial_path, partial).unwrap();
+        record_clean_exclude(&store_root, "partial", "tree", "digest");
+        assert_eq!(fs::read(&partial_path).unwrap(), partial);
+    }
+
+    #[tokio::test]
+    async fn clean_exclude_cache_skips_ignored_scan_and_tracks_exclude_digest() {
+        let temp = tempfile::tempdir().unwrap();
+        let store_root = temp.path().join("store");
+        let workspace = temp.path().join("workspace");
+        let shadow_dir = temp.path().join("shadow");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(shadow_dir.join("info")).unwrap();
+        ensure_project_meta(&store_root, "cache", &workspace).unwrap();
+        let exclude_path = shadow_dir.join("info").join("exclude");
+        fs::write(&exclude_path, "ignored.txt\n").unwrap();
+        let tree = "a".repeat(40);
+        let digest = info_exclude_digest(&shadow_dir).unwrap();
+        record_clean_exclude(&store_root, "cache", &tree, &digest);
+        let cache = ProjectExcludeCache {
+            store_root: &store_root,
+            workspace_hash: "cache",
+        };
+        let missing_git = temp.path().join("missing-git");
+        let index = temp.path().join("index");
+
+        assert!(
+            drop_excluded(
+                &missing_git,
+                &shadow_dir,
+                &workspace,
+                &index,
+                cache,
+                Some(&tree),
+                Some(&digest),
+            )
+            .await
+            .unwrap(),
+            "a matching cache entry skipped the ignored-path scan"
+        );
+        assert!(
+            drop_excluded(
+                &missing_git,
+                &shadow_dir,
+                &workspace,
+                &index,
+                cache,
+                Some(&"b".repeat(40)),
+                Some(&digest),
+            )
+            .await
+            .is_err(),
+            "a different seeded tree must not use the cached clean bit"
+        );
+
+        fs::write(&exclude_path, "other-ignored.txt\n").unwrap();
+        let changed_digest = info_exclude_digest(&shadow_dir).unwrap();
+        assert_ne!(digest, changed_digest);
+        assert!(
+            drop_excluded(
+                &missing_git,
+                &shadow_dir,
+                &workspace,
+                &index,
+                cache,
+                Some(&tree),
+                Some(&changed_digest),
+            )
+            .await
+            .is_err(),
+            "an info/exclude change must invalidate the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn shrank_tracked_preflight_file_keeps_its_seeded_index_entry() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let tracked_path = workspace.join("tracked.txt");
+        fs::write(&tracked_path, "small").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-restat", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let session = sanitize_session_id("sess-restat").unwrap();
+        let reference = format!("{REF_PREFIX}/{session}/{}", checkpoint.id);
+        let parent = ref_tip_and_tree(&git, &shadow_dir, &workspace_canon, &reference)
+            .await
+            .unwrap()
+            .unwrap();
+        let index = IndexFileGuard::new(&shadow_dir);
+        assert!(
+            seed_index(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                index.path(),
+                Some(&parent),
+            )
+            .await
+            .unwrap()
+        );
+
+        fs::write(&tracked_path, vec![b'x'; 17]).unwrap();
+        let (oversize, tracked) =
+            oversize_paths_for_staging(&git, &shadow_dir, &workspace_canon, index.path(), 16)
+                .await
+                .unwrap();
+        assert_eq!(oversize, [PathBuf::from("tracked.txt")]);
+        assert_eq!(tracked, oversize);
+        fs::write(&tracked_path, "shrunk").unwrap();
+        let still = still_oversize(&workspace_canon, &tracked, 16);
+        assert_eq!(still, Vec::<PathBuf>::new());
+        drop_index_paths(&git, &shadow_dir, &workspace_canon, index.path(), &still)
+            .await
+            .unwrap();
+        let listed = run_git_large_output(
+            &GitInvocation {
+                binary: &git,
+                shadow_dir: &shadow_dir,
+                workspace: Some(&workspace_canon),
+                cwd: &workspace_canon,
+                index_file: Some(index.path()),
+                args: os_args(&["ls-files", "--cached", "-z"]),
+            },
+            "ls-files",
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed, b"tracked.txt\0");
+    }
+
+    #[tokio::test]
+    async fn late_oversize_drop_refreshes_first_and_warm_staged_deltas() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let tracked_path = workspace.join("tracked.txt");
+        fs::write(&tracked_path, "small").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-late-size", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let session = sanitize_session_id("sess-late-size").unwrap();
+        let reference = format!("{REF_PREFIX}/{session}/{}", checkpoint.id);
+        let parent = ref_tip_and_tree(&git, &shadow_dir, &workspace_canon, &reference)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let first_index = IndexFileGuard::new(&shadow_dir);
+        let _ = stage_with_oversize_preflight(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            first_index.path(),
+            &[],
+            16,
+        )
+        .await
+        .unwrap();
+        // Growth after `git add` is the late-drop window. Dropping the only
+        // first-take file leaves no delta, which snapshot treats as a skip.
+        fs::write(&tracked_path, vec![b'x'; 17]).unwrap();
+        let first = staged_changes(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            first_index.path(),
+            None,
+            16,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, b"");
+
+        fs::write(&tracked_path, "modified").unwrap();
+        let warm_index = IndexFileGuard::new(&shadow_dir);
+        assert!(
+            seed_index(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                warm_index.path(),
+                Some(&parent),
+            )
+            .await
+            .unwrap()
+        );
+        let _ = stage_with_oversize_preflight(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            warm_index.path(),
+            &[],
+            16,
+        )
+        .await
+        .unwrap();
+        fs::write(&tracked_path, vec![b'y'; 17]).unwrap();
+        let warm = staged_changes(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            warm_index.path(),
+            Some(&parent),
+            16,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            warm, b"D\0tracked.txt\0",
+            "the refreshed diff-index must describe the post-drop index"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_first_take_after_oversize_drop_is_not_saved() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let oversized = workspace.join("oversized.bin");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_CHECKPOINT_FILE_BYTES + 1)
+            .unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        assert_eq!(
+            manager
+                .snapshot(&workspace, "sess-empty-size", 1, "oversize")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            manager.list(&workspace, "sess-empty-size").await.unwrap(),
+            Vec::new()
+        );
+
+        fs::write(&oversized, "small").unwrap();
+        assert!(
+            manager
+                .snapshot(&workspace, "sess-empty-size", 1, "small")
+                .await
+                .unwrap()
+                .is_some(),
+            "a skipped first take must not reserve the turn's ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn newly_gitignored_tracked_path_is_dropped_and_cannot_bypass_total_cap() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("keep.txt"), "keep-data\n").unwrap();
+        fs::write(workspace.join("ignored.log"), "log-data\n").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let first = manager
+            .snapshot(&workspace, "sess-ignore", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let session = sanitize_session_id("sess-ignore").unwrap();
+        let first_ref = format!("{REF_PREFIX}/{session}/{}", first.id);
+        let parent = ref_tip_and_tree(&git, &shadow_dir, &workspace_canon, &first_ref)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Before the ignore rule exists, the seeded pair already exceeds a
+        // tiny cap; retaining it would bypass `MAX_CHECKPOINT_TOTAL_BYTES`.
+        let seeded = IndexFileGuard::new(&shadow_dir);
+        assert!(
+            seed_index(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                seeded.path(),
+                Some(&parent),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            enforce_staged_index_limits(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                seeded.path(),
+                usize::MAX,
+                16,
+                1,
+            )
+            .await
+            .is_err(),
+            "the seeded pair must exceed the tiny cap before the ignore drop"
+        );
+
+        fs::write(workspace.join(".gitignore"), "ignored.log\n").unwrap();
+        assert_eq!(
+            unstage_gitignore_excluded(&git, &shadow_dir, &workspace_canon, seeded.path())
+                .await
+                .unwrap(),
+            1,
+            "a newly ignored tracked path must leave the seeded index"
+        );
+        enforce_staged_index_limits(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            seeded.path(),
+            usize::MAX,
+            16,
+            16,
+        )
+        .await
+        .expect("only the non-ignored file remains under the cap");
+
+        fs::write(workspace.join("keep.txt"), "keep-data-two\n").unwrap();
+        manager
+            .snapshot(&workspace, "sess-ignore", 2, "ignored")
+            .await
+            .unwrap()
+            .unwrap();
+        // A clean capture primes the tree-keyed exclude cache.
+        fs::write(workspace.join("keep.txt"), "keep-data-three\n").unwrap();
+        let third = manager
+            .snapshot(&workspace, "sess-ignore", 3, "warm")
+            .await
+            .unwrap()
+            .unwrap();
+        let store_root = manager.store_root();
+        let workspace_hash = workspace_repo_hash(&workspace_canon);
+        let third_ref = format!("{REF_PREFIX}/{session}/{}", third.id);
+        let third_tip = ref_tip_and_tree(&git, &shadow_dir, &workspace_canon, &third_ref)
+            .await
+            .unwrap()
+            .unwrap();
+        let cache_meta = read_project_meta(&store_root, &workspace_hash).unwrap();
+        assert_eq!(
+            cache_meta
+                .get(CLEAN_EXCLUDE_TREE)
+                .and_then(serde_json::Value::as_str),
+            Some(third_tip.tree.as_str()),
+            "the third capture must prime the tree-keyed cache used below"
+        );
+
+        // The cache hit still must run the `.gitignore` scan: keep.txt is now
+        // tracked but newly ignored, so it must not survive into the tree.
+        fs::write(workspace.join(".gitignore"), "ignored.log\nkeep.txt\n").unwrap();
+        let fourth = manager
+            .snapshot(&workspace, "sess-ignore", 4, "newly ignored")
+            .await
+            .unwrap()
+            .unwrap();
+        let listing = run_git_large_output(
+            &GitInvocation {
+                binary: &git,
+                shadow_dir: &shadow_dir,
+                workspace: Some(&workspace_canon),
+                cwd: &workspace_canon,
+                index_file: None,
+                args: os_args(&["ls-tree", "-r", "--name-only", "-z", fourth.commit.as_str()]),
+            },
+            "ls-tree",
+        )
+        .await
+        .unwrap();
+        let paths = parse_nul_paths(&listing).unwrap();
+        assert!(paths.contains(&PathBuf::from(".gitignore")));
+        assert!(!paths.contains(&PathBuf::from("keep.txt")));
+        assert!(!paths.contains(&PathBuf::from("ignored.log")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn size_exceeds_never_follows_a_symlink_to_an_oversized_target() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside.bin");
+        fs::File::create(&outside)
+            .unwrap()
+            .set_len(MAX_CHECKPOINT_FILE_BYTES + 1)
+            .unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let link = workspace.join("link.bin");
+        symlink(&outside, &link).unwrap();
+        assert!(
+            !size_exceeds(&link, MAX_CHECKPOINT_FILE_BYTES),
+            "a symlink's own link length must not inherit its target's size"
+        );
+        assert!(size_exceeds(&outside, MAX_CHECKPOINT_FILE_BYTES));
+    }
+
+    #[tokio::test]
+    async fn post_add_total_cap_catches_a_shrunk_preflight_oversize_file() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("target.bin");
+        fs::write(&target, vec![b'a'; 15]).unwrap();
+        fs::write(workspace.join("other.bin"), vec![b'b'; 6]).unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-shrink-cap", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let session = sanitize_session_id("sess-shrink-cap").unwrap();
+        let reference = format!("{REF_PREFIX}/{session}/{}", checkpoint.id);
+        let parent = ref_tip_and_tree(&git, &shadow_dir, &workspace_canon, &reference)
+            .await
+            .unwrap()
+            .unwrap();
+        let index = IndexFileGuard::new(&shadow_dir);
+        assert!(
+            seed_index(
+                &git,
+                &shadow_dir,
+                &workspace_canon,
+                index.path(),
+                Some(&parent),
+            )
+            .await
+            .unwrap()
+        );
+
+        // The preflight sees a file over the 16-byte per-file cap, excludes it
+        // from `git add`, and leaves the seeded 15-byte entry in place.
+        fs::write(&target, vec![b'c'; 17]).unwrap();
+        let preflight_tracked = stage_with_oversize_preflight(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            index.path(),
+            &[],
+            16,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preflight_tracked, [PathBuf::from("target.bin")]);
+
+        // The file shrinks below the per-file cap after add, so the late
+        // re-stat keeps the seeded entry. The post-add total remains 15 + 6.
+        fs::write(&target, vec![b'd'; 15]).unwrap();
+        assert_eq!(
+            still_oversize(&workspace_canon, &preflight_tracked, 16),
+            Vec::<PathBuf>::new()
+        );
+        let error = enforce_staged_index_limits(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            index.path(),
+            usize::MAX,
+            16,
+            20,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            HermesError::Validation(message) if message.contains("total byte limit")
+        ));
+    }
+
+    #[tokio::test]
+    async fn post_add_per_file_cap_rejects_an_exact_oversize_blob() {
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("base.txt"), "base\n").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        manager
+            .snapshot(&workspace, "sess-file-cap", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+
+        // A zero preflight cap stages every file verbatim, so `git add` reads
+        // the 17-byte blob before the shrink below erases the on-disk evidence.
+        let index = IndexFileGuard::new(&shadow_dir);
+        let target = workspace.join("target.bin");
+        fs::write(&target, vec![b'a'; 17]).unwrap();
+        let _ = stage_with_oversize_preflight(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            index.path(),
+            &[],
+            0,
+        )
+        .await
+        .unwrap();
+        // The shrink closes every lstat-based drop, so only the exact staged
+        // blob size can fail closed against the per-file cap.
+        fs::write(&target, vec![b'a'; 5]).unwrap();
+        assert_eq!(
+            still_oversize(&workspace_canon, &[PathBuf::from("target.bin")], 16),
+            Vec::<PathBuf>::new()
+        );
+        let error = enforce_staged_index_limits(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            index.path(),
+            usize::MAX,
+            16,
+            MAX_CHECKPOINT_TOTAL_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            HermesError::Validation(message) if message.contains("per-file byte limit")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_workspace_path_is_never_staged_into_a_checkpoint_tree() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let Ok(git) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("ok.txt"), "one\n").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        manager
+            .snapshot(&workspace, "sess-nonutf8", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+        let raw_name = OsString::from_vec(b"secret-\xff.bin".to_vec());
+        fs::write(workspace.join(&raw_name), "must-not-be-captured").unwrap();
+        fs::write(workspace.join("ok.txt"), "two\n").unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-nonutf8", 2, "nonutf8")
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_canon = validate_workspace(&workspace).unwrap();
+        let shadow_dir = manager
+            .existing_shadow_dir(&workspace_canon)
+            .unwrap()
+            .unwrap();
+        let listing = run_git_large_output(
+            &GitInvocation {
+                binary: &git,
+                shadow_dir: &shadow_dir,
+                workspace: Some(&workspace_canon),
+                cwd: &workspace_canon,
+                index_file: None,
+                args: os_args(&[
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    "-z",
+                    checkpoint.commit.as_str(),
+                ]),
+            },
+            "ls-tree",
+        )
+        .await
+        .unwrap();
+        let paths = parse_nul_paths(&listing).unwrap();
+        assert_eq!(paths, [PathBuf::from("ok.txt")]);
+        assert!(
+            !paths
+                .iter()
+                .any(|candidate| candidate.as_os_str() == raw_name.as_os_str()),
+            "a non-UTF-8 path must never reach a checkpoint tree"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_meta_creation_skips_a_non_utf8_workspace_root() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp
+            .path()
+            .join(OsString::from_vec(b"workspace-\xff".to_vec()));
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace_canon = fs::canonicalize(&workspace).unwrap();
+        assert!(workspace_canon.to_str().is_none());
+        let store_root = temp.path().join("store");
+        ensure_project_meta(&store_root, "nonutf8-root", &workspace_canon).unwrap();
+        assert!(
+            !project_meta_path(&store_root, "nonutf8-root").exists(),
+            "a non-UTF-8 root is skipped instead of failing the snapshot"
+        );
     }
 }

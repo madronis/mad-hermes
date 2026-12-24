@@ -6,6 +6,68 @@ use hermes_core::TokenUsage;
 /// Default context window used when a model is not present in the catalog.
 const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 
+/// Exact curated model identifiers whose routes accept native video input.
+///
+/// The lookup is a positive exact match, never a substring test: a lookalike
+/// such as `custom/not-gemini` must not inherit Gemini's modality metadata.
+/// Each entry is the bare model identifier; a provider-qualified spelling is
+/// reduced to its final segment before comparison. Operators can still
+/// declare a custom model as video-capable through the native video route
+/// override.
+const VIDEO_INPUT_MODEL_IDS: &[&str] = &[
+    "gemini-2.0-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-3",
+    "gemini-3-flash",
+    "gemini-3-pro",
+    "glm-4.5v",
+    "glm-4.6v",
+    "glm-4v",
+    "glm-4v-plus",
+    "kimi-vl",
+    "kimi-vl-a3b-instruct",
+    "kimi-vl-a3b-thinking",
+    "mimo-vl",
+    "mimo-vl-7b-rl",
+    "qwen-video",
+    "qwen-vl-max",
+    "qwen-vl-plus",
+    "qwen2.5-vl-72b-instruct",
+    "qwen3-vl",
+    "qwen3-vl-plus",
+];
+
+/// Providers whose curated chat models are known to reject `video_url` input.
+const TEXT_IMAGE_ONLY_VIDEO_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "deepseek",
+    "fireworks",
+    "groq",
+    "openai",
+    "openai-codex",
+];
+
+/// Resolve native video capability for a provider/model pair.
+///
+/// `Some(true)` means the route is known to accept `video_url` input,
+/// `Some(false)` means it is known not to, and `None` means the curated
+/// catalog has no verdict. Callers fail closed on `None`.
+#[must_use]
+pub fn model_supports_video_input(provider: &str, model: &str) -> Option<bool> {
+    let provider = provider.trim().to_ascii_lowercase();
+    if TEXT_IMAGE_ONLY_VIDEO_PROVIDERS.contains(&provider.as_str()) {
+        return Some(false);
+    }
+    let model = model.trim().to_ascii_lowercase();
+    let model = model.rsplit('/').next().unwrap_or(model.as_str());
+    if VIDEO_INPUT_MODEL_IDS.contains(&model) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Static metadata for a model available through a configured provider.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
@@ -27,6 +89,14 @@ pub struct ModelInfo {
     pub input_cost_per_mtok: f64,
     /// Output cost in US dollars per million tokens.
     pub output_cost_per_mtok: f64,
+}
+
+impl ModelInfo {
+    /// Whether the curated catalog records native video input for this model.
+    #[must_use]
+    pub fn supports_video_input(&self) -> bool {
+        model_supports_video_input(&self.provider, &self.id) == Some(true)
+    }
 }
 
 /// In-memory catalog of curated model metadata.
@@ -713,6 +783,54 @@ pub const fn list_provider_presets() -> &'static [ProviderPreset] {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_video_capability_is_positive_and_fail_closed() {
+        assert_eq!(
+            model_supports_video_input("openrouter", "google/gemini-3"),
+            Some(true)
+        );
+        assert_eq!(
+            model_supports_video_input("openai", "gpt-6.3-astra"),
+            Some(false)
+        );
+        assert_eq!(model_supports_video_input("custom", "unknown"), None);
+        // A substring lookalike must never inherit a curated modality: the
+        // lookup is an exact positive catalog match.
+        assert_eq!(
+            model_supports_video_input("custom", "custom/not-gemini"),
+            None
+        );
+        assert_eq!(
+            model_supports_video_input("custom", "not-a-qwen-clone"),
+            None
+        );
+        assert_eq!(model_supports_video_input("custom", "gemini-3-text"), None);
+        assert_eq!(model_supports_video_input("custom", "gemini-3"), Some(true));
+        assert_eq!(
+            model_supports_video_input("openrouter", "google/gemini-3-pro"),
+            Some(true)
+        );
+        assert_eq!(model_supports_video_input("openai", "gpt-4o"), Some(false));
+        assert_eq!(
+            model_supports_video_input("anthropic", "claude-opus-5-6"),
+            Some(false)
+        );
+        let mut model = ModelInfo {
+            id: "qwen-video".to_owned(),
+            provider: "custom".to_owned(),
+            display_name: "Qwen".to_owned(),
+            context_window: 1_000,
+            max_output_tokens: 100,
+            supports_tools: true,
+            supports_reasoning: false,
+            input_cost_per_mtok: 0.0,
+            output_cost_per_mtok: 0.0,
+        };
+        assert!(model.supports_video_input());
+        model.id = "unknown".to_owned();
+        assert!(!model.supports_video_input());
+    }
 
     #[test]
     fn claude_5_6_entries_carry_limits_capabilities_and_pricing() {

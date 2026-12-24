@@ -21,6 +21,15 @@ pub const MAX_VIDEO_BYTES: usize = 37 * 1024 * 1024;
 /// Maximum encoded size of one video attachment (50 MiB).
 pub const MAX_VIDEO_BASE64_BYTES: usize = 50 * 1024 * 1024;
 
+/// Maximum decoded size of one audio attachment (36 MiB).
+///
+/// Base64 inflates by exactly four thirds, so 36 MiB of raw audio stays
+/// below the 48 MiB encoded ceiling accepted by audio-capable endpoints.
+pub const MAX_AUDIO_BYTES: usize = 36 * 1024 * 1024;
+
+/// Maximum encoded size of one audio attachment (48 MiB).
+pub const MAX_AUDIO_BASE64_BYTES: usize = 48 * 1024 * 1024;
+
 /// Supported visual themes for the terminal UI and CLI output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -253,6 +262,14 @@ impl VideoInput {
     /// Enforce MIME, canonical-spelling, encoded-size, decoded-size, and
     /// magic-byte invariants.
     pub fn validate(&self) -> HermesResult<()> {
+        self.decoded_bytes().map(|_| ())
+    }
+
+    /// Decode and validate the exact bytes a provider would receive.
+    ///
+    /// The encoded and decoded ceilings, canonical media type, and container
+    /// magic bytes are checked before any byte is returned.
+    pub fn decoded_bytes(&self) -> HermesResult<Vec<u8>> {
         let media_type = canonical_video_media_type(&self.media_type)
             .ok_or_else(unsupported_video_media_type)?;
         if self.media_type != media_type {
@@ -261,7 +278,8 @@ impl VideoInput {
             ));
         }
         let decoded = decode_base64(&self.data_base64, &VIDEO_BASE64_LIMITS)?;
-        validate_video_bytes(media_type, &decoded)
+        validate_video_bytes(media_type, &decoded)?;
+        Ok(decoded)
     }
 
     /// Return the decoded byte length without exposing the encoded payload.
@@ -269,6 +287,193 @@ impl VideoInput {
     pub fn decoded_len(&self) -> usize {
         base64_decoded_len(&self.data_base64)
     }
+}
+
+/// One audio attachment carried by a message as padded standard base64.
+///
+/// Audio is sent as one `input_audio` part on routes that accept it. The
+/// declared media type is canonicalized from the upstream format spelling
+/// (`audio/wav`, `audio/mpeg`, `audio/ogg`, `audio/flac`, `audio/mp4`, or
+/// `audio/webm`), and fixed magic bytes must agree with it so a mislabeled
+/// payload never reaches a provider or a replay.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioInput {
+    /// Canonical audio MIME type.
+    pub media_type: String,
+    /// Base64-encoded audio bytes.
+    pub data_base64: String,
+}
+
+impl std::fmt::Debug for AudioInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AudioInput")
+            .field("media_type", &self.media_type)
+            .field("data_base64", &RedactedBase64(self.data_base64.len()))
+            .finish()
+    }
+}
+
+impl AudioInput {
+    /// Validate and construct an audio attachment from its encoded form.
+    pub fn new(media_type: impl AsRef<str>, data_base64: impl AsRef<str>) -> HermesResult<Self> {
+        let media_type = canonical_audio_media_type(media_type.as_ref())
+            .ok_or_else(unsupported_audio_media_type)?;
+        let data_base64 = data_base64.as_ref();
+        let decoded = decode_base64(data_base64, &AUDIO_BASE64_LIMITS)?;
+        validate_audio_bytes(media_type, &decoded)?;
+        Ok(Self {
+            media_type: media_type.to_owned(),
+            data_base64: data_base64.to_owned(),
+        })
+    }
+
+    /// Validate and encode raw audio bytes.
+    pub fn from_bytes(media_type: impl AsRef<str>, bytes: &[u8]) -> HermesResult<Self> {
+        let media_type = canonical_audio_media_type(media_type.as_ref())
+            .ok_or_else(unsupported_audio_media_type)?;
+        validate_audio_bytes(media_type, bytes)?;
+        Ok(Self {
+            media_type: media_type.to_owned(),
+            data_base64: encode_base64(bytes),
+        })
+    }
+
+    /// Enforce MIME, canonical-spelling, encoded-size, decoded-size, and
+    /// magic-byte invariants.
+    pub fn validate(&self) -> HermesResult<()> {
+        self.decoded_bytes().map(|_| ())
+    }
+
+    /// Decode and validate the exact bytes a provider would receive.
+    pub fn decoded_bytes(&self) -> HermesResult<Vec<u8>> {
+        let media_type = canonical_audio_media_type(&self.media_type)
+            .ok_or_else(unsupported_audio_media_type)?;
+        if self.media_type != media_type {
+            return Err(HermesError::Validation(
+                "audio media type must use its canonical spelling".to_owned(),
+            ));
+        }
+        let decoded = decode_base64(&self.data_base64, &AUDIO_BASE64_LIMITS)?;
+        validate_audio_bytes(media_type, &decoded)?;
+        Ok(decoded)
+    }
+
+    /// Return the decoded byte length without exposing the encoded payload.
+    #[must_use]
+    pub fn decoded_len(&self) -> usize {
+        base64_decoded_len(&self.data_base64)
+    }
+}
+
+fn unsupported_audio_media_type() -> HermesError {
+    HermesError::Validation(
+        "unsupported audio media type; expected WAV, MP3, OGG, FLAC, MP4, or WebM".to_owned(),
+    )
+}
+
+fn canonical_audio_media_type(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        "audio/wav" | "audio/x-wav" | "audio/vnd.wave" => Some("audio/wav"),
+        "audio/mpeg" | "audio/mp3" => Some("audio/mpeg"),
+        "audio/ogg" => Some("audio/ogg"),
+        "audio/flac" | "audio/x-flac" => Some("audio/flac"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("audio/mp4"),
+        "audio/webm" => Some("audio/webm"),
+        _ => None,
+    }
+}
+
+/// Audio container families detected through fixed magic header bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AudioContainer {
+    /// RIFF/WAVE PCM or compressed WAV.
+    Wav,
+    /// MPEG audio frame or an ID3-tagged MP3.
+    Mpeg,
+    /// Ogg page stream (Vorbis or Opus).
+    Ogg,
+    /// Native FLAC stream.
+    Flac,
+    /// ISO base media `ftyp` box shared by MP4 and M4A.
+    IsoBmff,
+    /// EBML header shared by WebM and Matroska.
+    Ebml,
+}
+
+fn sniff_audio_container(bytes: &[u8]) -> Option<AudioContainer> {
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE" {
+        Some(AudioContainer::Wav)
+    } else if bytes.starts_with(b"ID3") || is_mpeg_audio_frame(bytes) {
+        Some(AudioContainer::Mpeg)
+    } else if bytes.starts_with(b"OggS") {
+        Some(AudioContainer::Ogg)
+    } else if bytes.starts_with(b"fLaC") {
+        Some(AudioContainer::Flac)
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        Some(AudioContainer::IsoBmff)
+    } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        Some(AudioContainer::Ebml)
+    } else {
+        None
+    }
+}
+
+/// Whether `bytes` begins with a complete, valid MPEG Layer III frame header.
+///
+/// The first two bytes must carry the eleven-bit frame sync (`0xFF`, then
+/// `(b1 & 0xE0) == 0xE0`) with a defined MPEG version (`!= 0b01`) and Layer III
+/// (`(b1 & 0x06) == 0x02`). CRC-protected headers such as `FF FA` and MPEG-2.5
+/// headers such as `FF E3` and `FF E2` are accepted, while a UTF-16 byte-order
+/// mark, a reserved version, a free or invalid bitrate index, and the reserved
+/// sample-rate index are rejected. Four header bytes are required so the
+/// bitrate and sample-rate fields are actually present.
+fn is_mpeg_audio_frame(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let version = (bytes[1] >> 3) & 0x03;
+    let layer = (bytes[1] >> 1) & 0x03;
+    let bitrate_index = (bytes[2] >> 4) & 0x0F;
+    let sample_rate_index = (bytes[2] >> 2) & 0x03;
+    bytes[0] == 0xFF
+        && (bytes[1] & 0xE0) == 0xE0
+        && version != 0b01
+        && layer == 0b01
+        && bitrate_index != 0x00
+        && bitrate_index != 0x0F
+        && sample_rate_index != 0b11
+}
+
+fn container_matches_audio_media_type(container: AudioContainer, media_type: &str) -> bool {
+    match container {
+        AudioContainer::Wav => media_type == "audio/wav",
+        AudioContainer::Mpeg => media_type == "audio/mpeg",
+        AudioContainer::Ogg => media_type == "audio/ogg",
+        AudioContainer::Flac => media_type == "audio/flac",
+        AudioContainer::IsoBmff => media_type == "audio/mp4",
+        AudioContainer::Ebml => media_type == "audio/webm",
+    }
+}
+
+fn validate_audio_bytes(media_type: &str, bytes: &[u8]) -> HermesResult<()> {
+    if bytes.is_empty() || bytes.len() > MAX_AUDIO_BYTES {
+        return Err(HermesError::Validation(format!(
+            "raw audio size must be between 1 and {MAX_AUDIO_BYTES} bytes"
+        )));
+    }
+    let container = sniff_audio_container(bytes).ok_or_else(|| {
+        HermesError::Validation(
+            "audio magic bytes do not match a supported WAV, MP3, OGG, FLAC, MP4, or WebM container"
+                .to_owned(),
+        )
+    })?;
+    if !container_matches_audio_media_type(container, media_type) {
+        return Err(HermesError::Validation(
+            "audio magic bytes do not match the declared media type".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn unsupported_video_media_type() -> HermesError {
@@ -453,6 +658,12 @@ const VIDEO_BASE64_LIMITS: Base64Limits = Base64Limits {
     label: "video",
 };
 
+const AUDIO_BASE64_LIMITS: Base64Limits = Base64Limits {
+    max_encoded: MAX_AUDIO_BASE64_BYTES,
+    max_decoded: MAX_AUDIO_BYTES,
+    label: "audio",
+};
+
 fn decode_base64(encoded: &str, limits: &Base64Limits) -> HermesResult<Vec<u8>> {
     let Base64Limits {
         max_encoded,
@@ -600,6 +811,9 @@ pub struct Message {
     /// Video attachments accompanying the text payload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub videos: Vec<VideoInput>,
+    /// Audio attachments accompanying the text payload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<AudioInput>,
     /// Optional model reasoning / thinking trace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
@@ -648,6 +862,7 @@ impl Message {
             content: content.into(),
             images: Vec::new(),
             videos: Vec::new(),
+            audio: Vec::new(),
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -666,6 +881,7 @@ impl Message {
             content: content.into(),
             images: Vec::new(),
             videos: Vec::new(),
+            audio: Vec::new(),
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -693,6 +909,14 @@ impl Message {
         message
     }
 
+    /// Construct a user message with audio attachments.
+    #[must_use]
+    pub fn with_audio(content: impl Into<String>, audio: Vec<AudioInput>) -> Self {
+        let mut message = Self::user(content);
+        message.audio = audio;
+        message
+    }
+
     /// Construct an assistant text response (optionally with reasoning and tool calls).
     pub fn assistant(
         content: impl Into<String>,
@@ -704,6 +928,7 @@ impl Message {
             content: content.into(),
             images: Vec::new(),
             videos: Vec::new(),
+            audio: Vec::new(),
             reasoning,
             tool_calls,
             tool_call_id: None,
@@ -726,6 +951,7 @@ impl Message {
             content: content.into(),
             images: Vec::new(),
             videos: Vec::new(),
+            audio: Vec::new(),
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
@@ -1311,5 +1537,42 @@ mod tests {
         let aliased: crate::HermesConfig =
             serde_yaml_ng::from_str("approvals:\n  approvers: [' 12345 ', '12345']").unwrap();
         assert_eq!(aliased.approval.approvers, vec!["12345".to_owned()]);
+    }
+
+    #[test]
+    fn mpeg_layer_three_frame_headers_are_decoded_and_invalid_syncs_are_rejected() {
+        for header in [
+            [0xFF, 0xFB, 0x90, 0x64],
+            [0xFF, 0xFA, 0x90, 0x64],
+            [0xFF, 0xF3, 0x90, 0x64],
+            [0xFF, 0xE3, 0x90, 0x64],
+            [0xFF, 0xE2, 0x90, 0x64],
+        ] {
+            assert!(super::is_mpeg_audio_frame(&header), "{header:02X?}");
+            assert!(
+                crate::AudioInput::from_bytes("audio/mpeg", &header).is_ok(),
+                "{header:02X?}"
+            );
+        }
+        for invalid in [
+            vec![0xFF, 0xFB],
+            vec![0xFF, 0xFB, 0x00, 0x64],
+            vec![0xFF, 0xFB, 0xF0, 0x64],
+            vec![0xFF, 0xFB, 0x9C, 0x64],
+            vec![0xFF, 0xE9, 0x90, 0x64],
+            vec![0xFF, 0xEB, 0x90, 0x64],
+            vec![0xFF, 0xFE, 0x90, 0x64],
+            vec![0xFE, 0xFB, 0x90, 0x64],
+        ] {
+            assert!(!super::is_mpeg_audio_frame(&invalid), "{invalid:02X?}");
+            assert_ne!(
+                super::sniff_audio_container(&invalid),
+                Some(super::AudioContainer::Mpeg)
+            );
+        }
+        assert_eq!(
+            super::sniff_audio_container(b"ID3\x04\x00\x00\x00\x00\x00\x00"),
+            Some(super::AudioContainer::Mpeg)
+        );
     }
 }

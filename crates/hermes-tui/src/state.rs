@@ -151,6 +151,10 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Show configured tool hook status",
     },
     SlashCommandSpec {
+        name: "/agents",
+        description: "Show live, queued, and finished subagent work",
+    },
+    SlashCommandSpec {
         name: "/steer",
         description: "Redirect the active agent turn",
     },
@@ -312,6 +316,8 @@ pub enum UiAction {
     ShowCron,
     /// Display the configured tool-hook status.
     ShowHooks,
+    /// Display live and queued delegated subagent work.
+    ShowAgents,
     /// Request cancellation of the active turn.
     CancelTurn,
     /// Return an approval decision for a gated invocation.
@@ -1257,7 +1263,7 @@ impl AppState {
             |index| index.saturating_sub(1),
         );
         if let Some(value) = self.input_history.get(index) {
-            self.composer = value.clone();
+            self.composer.clone_from(value);
             self.history_index = Some(index);
             self.refresh_slash_suggestions();
         }
@@ -1269,7 +1275,7 @@ impl AppState {
         };
         let next = index.saturating_add(1);
         if let Some(value) = self.input_history.get(next) {
-            self.composer = value.clone();
+            self.composer.clone_from(value);
             self.history_index = Some(next);
         } else {
             self.composer.clear();
@@ -1390,6 +1396,7 @@ impl AppState {
             "/status" => self.no_arg_action(arguments, "/status", UiAction::ShowStatus),
             "/cron" => self.no_arg_action(arguments, "/cron", UiAction::ShowCron),
             "/hooks" => self.no_arg_action(arguments, "/hooks", UiAction::ShowHooks),
+            "/agents" => self.no_arg_action(arguments, "/agents", UiAction::ShowAgents),
             "/steer" => {
                 if arguments.is_empty() {
                     self.set_status("warn", "Usage: /steer <instructions>");
@@ -2289,6 +2296,10 @@ mod tests {
             state.execute_slash_command("/hooks"),
             Some(UiAction::ShowHooks)
         );
+        assert_eq!(
+            state.execute_slash_command("/agents"),
+            Some(UiAction::ShowAgents)
+        );
     }
 
     #[test]
@@ -2310,7 +2321,7 @@ mod tests {
         // `/fork` and `/plan` preserve a trailing space when argument space is requested.
         for prefix in ["/fork", "/plan"] {
             let mut state = test_state();
-            state.composer = prefix.to_owned();
+            prefix.clone_into(&mut state.composer);
             state.refresh_slash_suggestions();
             assert_ne!(state.slash_suggestions.len(), 0);
             state.accept_slash_suggestion(true);

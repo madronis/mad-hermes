@@ -70,7 +70,7 @@ where
         let mut retained = Vec::with_capacity(message.images.len());
         let mut notes = Vec::new();
         for image in &message.images {
-            let key = cache_key(image);
+            let key = cache_key(message.role, image);
             if inline_image_oversized(image) {
                 notes.push(cached_note(cache, key, || oversized_note(message.role)));
                 continue;
@@ -114,13 +114,41 @@ fn inline_image_oversized(image: &ImageInput) -> bool {
         || image.decoded_len() > hermes_core::MAX_IMAGE_BYTES
 }
 
-fn cache_key(image: &ImageInput) -> String {
+// The oversized gate runs before `image.validate()`, so `media_type` is still
+// untrusted: hash it instead of embedding it verbatim, which keeps every cache
+// entry compact no matter how large the unvalidated media type string is.
+fn cache_key(role: Role, image: &ImageInput) -> String {
     if inline_image_oversized(image) {
-        return format!("oversized:{}:{}", image.media_type, image.data_base64.len());
+        let media_digest = Redactor::sha256_hex(image.media_type.as_bytes());
+        return format!(
+            "oversized:{}:{media_digest}:{}",
+            role_tag(role),
+            image.data_base64.len()
+        );
     }
-    let digest =
-        Redactor::sha256_hex(format!("{}\0{}", image.media_type, image.data_base64).as_bytes());
+    let digest = Redactor::sha256_hex(
+        format!(
+            "{}\0{}\0{}",
+            role_tag(role),
+            image.media_type,
+            image.data_base64
+        )
+        .as_bytes(),
+    );
     format!("payload:{digest}")
+}
+
+// Distinct cache scope per `Role` variant, so identical image bytes never share
+// entries across roles: the notes embed a role-specific label and `describe`
+// receives the message role, so a shared entry would both mislabel the sender
+// and bypass role-specific descriptions.
+const fn role_tag(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
 }
 
 fn cached_note(
@@ -338,5 +366,66 @@ mod tests {
         }
         assert_eq!(cache.len(), MAX_FALLBACK_CACHE_ENTRIES);
         assert_eq!(cache.order.len(), MAX_FALLBACK_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn identical_image_bytes_describe_once_per_role() {
+        let mut cache = InlineImageFallbackCache::default();
+        let image = valid_image(9);
+        let mut tool = Message::with_images("tool turn", vec![image.clone()]);
+        tool.role = Role::Tool;
+        let messages = vec![Message::with_images("user turn", vec![image]), tool];
+        let user_calls = AtomicUsize::new(0);
+        let tool_calls = AtomicUsize::new(0);
+        let prepared = prepare_inline_images(&messages, false, &mut cache, |_, role| match role {
+            Role::User => {
+                user_calls.fetch_add(1, Ordering::SeqCst);
+                Ok("a user diagram".to_owned())
+            }
+            Role::Tool => {
+                tool_calls.fetch_add(1, Ordering::SeqCst);
+                Ok("a tool capture".to_owned())
+            }
+            Role::System | Role::Assistant => Ok("unexpected role".to_owned()),
+        });
+        assert_eq!(user_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+        assert!(prepared[0].content.contains("The user attached an image"));
+        assert!(prepared[0].content.contains("a user diagram"));
+        assert!(
+            prepared[1]
+                .content
+                .contains("The tool result attached an image")
+        );
+        assert!(prepared[1].content.contains("a tool capture"));
+        assert_ne!(prepared[0].content, prepared[1].content);
+        assert_eq!(cache.len(), 2);
+
+        let replayed = prepare_inline_images(&messages, false, &mut cache, |_, _| {
+            user_calls.fetch_add(1, Ordering::SeqCst);
+            Ok("changed later".to_owned())
+        });
+        assert_eq!(replayed, prepared);
+        assert_eq!(user_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn oversized_cache_key_hashes_media_type_and_scopes_role() {
+        let base = oversized_image();
+        let bloated_media_type = "x".repeat(64 * 1024);
+        let bloated = ImageInput {
+            media_type: bloated_media_type.clone(),
+            data_base64: base.data_base64.clone(),
+            detail: None,
+        };
+        let key = cache_key(Role::User, &bloated);
+        assert!(!key.contains(&bloated_media_type));
+        assert!(!key.contains('x'), "raw media type must not leak: {key}");
+        // "oversized:" + role tag + ":" + 64 hex digest chars + ":" + length digits.
+        assert!(key.len() <= 96, "cache key must stay compact: {key}");
+        assert_eq!(key, cache_key(Role::User, &bloated));
+        assert_ne!(key, cache_key(Role::User, &base));
+        assert_ne!(key, cache_key(Role::Tool, &bloated));
     }
 }

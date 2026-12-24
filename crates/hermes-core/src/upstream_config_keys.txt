@@ -431,10 +431,12 @@ delegation.gateway_mode
 delegation.independent_completions
 delegation.inherit_mcp_toolsets
 delegation.max_concurrent_children
+delegation.max_cost_usd_per_call
 delegation.max_iterations
 delegation.max_resumable
 delegation.max_spawn_depth
 delegation.max_summary_chars
+delegation.max_tasks_per_call
 delegation.model
 delegation.oneshot_max_children
 delegation.orchestrator_enabled

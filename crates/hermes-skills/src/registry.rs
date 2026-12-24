@@ -28,6 +28,7 @@ use walkdir::WalkDir;
 
 use crate::error::SkillError;
 use crate::frontmatter::{self, ParsedSkill, SkillFrontmatter, SkillOfferGates};
+use crate::stat_cache::DeclaredNameStatCache;
 
 /// Canonical filename of a skill document inside its skill directory.
 pub(crate) const SKILL_FILE: &str = "SKILL.md";
@@ -361,6 +362,8 @@ pub struct SkillManager {
     home_skills_dir: PathBuf,
     /// Stat-keyed parsed records shared by registry clones.
     file_cache: Arc<Mutex<SkillFileCache>>,
+    /// Bounded declared-name stat cache shared by registry clones.
+    declared_names: Arc<DeclaredNameStatCache>,
     /// Serializes create, install, and remove across registry clones.
     write_lock: Arc<Mutex<()>>,
 }
@@ -377,16 +380,31 @@ impl SkillManager {
             roots,
             home_skills_dir,
             file_cache: Arc::new(Mutex::new(SkillFileCache::new(FILE_CACHE_MAX_ENTRIES))),
+            declared_names: Arc::new(DeclaredNameStatCache::new()),
             write_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    /// Clear cached skill records across clones and advance the generation so
-    /// reads started before this reload cannot publish stale entries afterward.
+    /// Clear cached skill records and declared names across clones.
+    ///
+    /// Both caches advance their generation so reads started before this
+    /// reload cannot publish stale entries afterward.
     pub fn reload(&self) {
         let mut cache = self.cache_lock();
         cache.clear();
         cache.generation = cache.generation.wrapping_add(1);
+        drop(cache);
+        self.declared_names.clear();
+    }
+
+    /// Bounded declared-name cache shared by registry clones.
+    ///
+    /// A warm-up or embedder may share this cache to avoid repeating the
+    /// frontmatter read for an unchanged settled document. Clearing it through
+    /// [`SkillManager::reload`] fences any lookup already in flight.
+    #[must_use]
+    pub fn declared_name_cache(&self) -> &Arc<DeclaredNameStatCache> {
+        &self.declared_names
     }
 
     fn cache_lock(&self) -> MutexGuard<'_, SkillFileCache> {
@@ -833,9 +851,10 @@ impl SkillManager {
     ///
     /// Directory spellings (`<leaf>`, `<parent>/<leaf>`, and root-relative
     /// paths) are matched first, honouring root precedence and lexical ties as
-    /// full discovery. Only when no directory matches does discovery run to
-    /// resolve a display name. This keeps repeated management lookups cheap
-    /// while still seeing edits, renames, and profile switches immediately.
+    /// full discovery. Only when no directory matches does a fresh tree walk
+    /// resolve a declared display name. No directory listing from an earlier
+    /// pass is reused, so an edit, rename, or category change landing in the
+    /// middle of a lookup is seen by the next walk.
     ///
     /// # Errors
     ///
@@ -844,10 +863,7 @@ impl SkillManager {
         if let Some(record) = self.find_directory_skill(name)? {
             return Ok(Some(record));
         }
-        Ok(self
-            .discover()?
-            .into_iter()
-            .find(|record| record.name == name))
+        self.find_declared_skill(name)
     }
 
     /// Compatibility spelling for callers that name the upstream lookup.
@@ -1082,6 +1098,109 @@ impl SkillManager {
                         continue;
                     }
                 };
+                let replace = best.as_ref().is_none_or(|current| {
+                    record.source.precedence() > current.source.precedence()
+                        || (record.source.precedence() == current.source.precedence()
+                            && record.path < current.path)
+                });
+                if replace {
+                    best = Some(record);
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// Resolve a display name across roots, prefiltering every document
+    /// through the shared declared-name stat cache.
+    ///
+    /// A settled, unchanged document on a trusted local POSIX filesystem
+    /// answers from one stat instead of a read and YAML parse. Every other
+    /// document is read fresh. Root precedence and equal-precedence path ties
+    /// match full discovery.
+    fn find_declared_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
+        let revocations = self
+            .home_skills_dir
+            .parent()
+            .map(crate::revoked::InstalledRevocations::new);
+        let mut best: Option<SkillRecord> = None;
+        for (source, root) in &self.roots {
+            let effective = effective_root(root);
+            if !effective.is_dir() {
+                continue;
+            }
+            let policy = PathPolicy::new(&effective)?;
+            let walk = WalkDir::new(&effective)
+                .follow_links(false)
+                .max_depth(MAX_SKILL_DISCOVERY_DEPTH + 1)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|entry| {
+                    entry.depth() == 0
+                        || !entry.file_type().is_dir()
+                        || !entry
+                            .file_name()
+                            .as_encoded_bytes()
+                            .starts_with(STAGING_DIR_PREFIX.as_bytes())
+                });
+            let mut walked = 0_usize;
+            let mut candidates = 0_usize;
+            for entry in walk {
+                walked = walked.saturating_add(1);
+                if walked > MAX_DISCOVERED_SKILLS.saturating_mul(32) {
+                    tracing::warn!(
+                        root = %effective.display(),
+                        "declared-name skill lookup reached its walk budget"
+                    );
+                    break;
+                }
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if !entry.file_type().is_file() || entry.file_name() != OsStr::new(SKILL_FILE) {
+                    continue;
+                }
+                let declared = self.declared_names.lookup_name(
+                    entry.path(),
+                    Some(name),
+                    |candidate_path| read_declared_name_candidate(&policy, candidate_path),
+                    declared_name_from_text,
+                );
+                if declared.as_deref() != Some(name) {
+                    continue;
+                }
+                candidates = candidates.saturating_add(1);
+                if candidates > MAX_DISCOVERED_SKILLS {
+                    break;
+                }
+                let file = match policy.open_read(entry.path()) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        tracing::debug!(
+                            path = %entry.path().display(),
+                            error = %error,
+                            "refusing unconfined declared-name skill read"
+                        );
+                        continue;
+                    }
+                };
+                let record = match self.cached_record_from_file(*source, entry.path(), &file) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        tracing::debug!(
+                            path = %entry.path().display(),
+                            error = %error,
+                            "skipping malformed declared-name skill candidate"
+                        );
+                        continue;
+                    }
+                };
+                if record.name != name {
+                    continue;
+                }
+                if record_is_revoked(revocations.as_ref(), &record) {
+                    continue;
+                }
                 let replace = best.as_ref().is_none_or(|current| {
                     record.source.precedence() > current.source.precedence()
                         || (record.source.precedence() == current.source.precedence()
@@ -2487,6 +2606,21 @@ fn read_bounded_utf8_file_with_metadata(
     })
 }
 
+fn read_declared_name_candidate(policy: &PathPolicy, path: &Path) -> Option<String> {
+    let file = policy.open_read(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > FILE_CACHE_MAX_DOCUMENT_BYTES {
+        return None;
+    }
+    read_bounded_utf8_file_with_metadata(&file, &metadata, path, FILE_CACHE_MAX_DOCUMENT_BYTES).ok()
+}
+
+fn declared_name_from_text(text: &str) -> Option<String> {
+    frontmatter::parse_frontmatter_metadata(text)
+        .ok()
+        .map(|parsed| parsed.frontmatter.name)
+}
+
 fn record_approximate_bytes(record: &SkillRecord) -> usize {
     std::mem::size_of::<SkillRecord>()
         .saturating_add(record.name.len())
@@ -2811,6 +2945,84 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(record.description, "stale");
         assert_eq!(manager.file_cache_stats().0, 0);
+    }
+
+    #[test]
+    fn find_resolves_a_declared_name_from_a_differently_named_directory() {
+        let (_directory, manager, skills_root) = empty_manager();
+        let skill_dir = skills_root.join("custom/folder-name");
+        std::fs::create_dir_all(&skill_dir)
+            .unwrap_or_else(|error| panic!("skill directory: {error}"));
+        write_skill(
+            &skill_dir.join(SKILL_FILE),
+            "declared-name",
+            "declared lookup",
+        );
+        let record = manager
+            .find("declared-name")
+            .unwrap_or_else(|error| panic!("find: {error}"))
+            .unwrap_or_else(|| panic!("declared name must resolve"));
+        assert_eq!(record.name, "declared-name");
+        assert_eq!(record.source, SkillSource::UserHome);
+        assert_eq!(record.description, "declared lookup");
+        manager.reload();
+        assert!(manager.declared_name_cache().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_rejects_a_mismatched_reopened_record_without_shadowing_alpha() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let project_root = directory.path().join("project-skills");
+        let manager = SkillManager::new(&home, vec![(SkillSource::Project, project_root.clone())]);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+
+        let high_dir = home.skills_dir().join("custom/high-folder");
+        let low_dir = project_root.join("custom/low-folder");
+        std::fs::create_dir_all(&high_dir).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        std::fs::create_dir_all(&low_dir).unwrap_or_else(|error| panic!("mkdir: {error}"));
+        let high_path = high_dir.join(SKILL_FILE);
+        let low_path = low_dir.join(SKILL_FILE);
+        write_skill(&high_path, "alpha", "higher precedence before the edit");
+        write_skill(&low_path, "alpha", "lower precedence real alpha");
+        let high_path = high_path
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical high path: {error}"));
+        let low_path = low_path
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonical low path: {error}"));
+
+        // Model an alpha-to-omega edit whose parsed record wins the race with
+        // the declared-name prefilter and reaches the post-reopen check.
+        let metadata =
+            std::fs::metadata(&high_path).unwrap_or_else(|error| panic!("high metadata: {error}"));
+        let signature = FileSignature::from_metadata(&metadata);
+        let edited = frontmatter::parse_frontmatter_metadata(
+            "---\nname: omega\ndescription: edited during lookup\n---\nbody\n",
+        )
+        .unwrap_or_else(|error| panic!("edited record: {error}"));
+        let mismatched =
+            record_from_parsed_at(SkillSource::UserHome, high_path.clone(), &edited, signature);
+        let mut cache = manager.cache_lock();
+        let generation = cache.generation;
+        cache.publish(
+            SkillSource::UserHome,
+            &high_path,
+            signature,
+            mismatched,
+            generation,
+        );
+        drop(cache);
+
+        let record = manager
+            .find("alpha")
+            .unwrap_or_else(|error| panic!("find: {error}"))
+            .unwrap_or_else(|| panic!("lower-precedence alpha must remain visible"));
+        assert_eq!(record.name, "alpha");
+        assert_eq!(record.source, SkillSource::Project);
+        assert_eq!(record.path, low_path);
     }
 
     #[cfg(unix)]

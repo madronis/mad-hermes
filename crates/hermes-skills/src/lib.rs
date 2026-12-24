@@ -35,6 +35,7 @@ pub mod listing;
 pub mod pending_preview;
 pub mod registry;
 pub mod revoked;
+pub mod stat_cache;
 pub mod view_dedup;
 pub mod warmup;
 
@@ -44,9 +45,9 @@ pub use configuration::{SkillConfigCatalog, SkillConfigEntry, SkillLookupError};
 pub use curator::{LearningCurator, LearningNudgeConfig};
 pub use error::SkillError;
 pub use frontmatter::{
-    ParsedSkill, SkillConditions, SkillFrontmatter, SkillOfferGates, parse_conditions,
-    parse_environments, parse_offer_gates, parse_platforms, parse_requires_apps,
-    parse_skill_markdown, render_skill_markdown,
+    ParsedSkill, SkillConditions, SkillFrontmatter, SkillOfferGates, frontmatter_block,
+    may_declare_name, parse_conditions, parse_environments, parse_offer_gates, parse_platforms,
+    parse_requires_apps, parse_skill_markdown, render_skill_markdown,
 };
 pub use hub_search::{
     HubSearchSource, HubSkillMeta, HubTrustLevel, IdentifierRegistry, ParallelSearchOptions,
@@ -80,6 +81,12 @@ pub use revoked::{
     installed_notices, load_refusal, parse_feed_bytes, policy_source_id, read_feed_file,
     read_lock_records, resolve_install_dir, resolve_install_path, revocations_for_home,
     save_feed_bytes, saved_feed_path, source_repos, strip_utf8_bom,
+};
+pub use stat_cache::{
+    DeclaredNameStatCache, FileStamp, FilesystemTypeResolver, LOCAL_POSIX_FILESYSTEMS,
+    MOUNTINFO_MAX_BYTES, NAME_BLOCK_MAX_BYTES, NAME_STAT_CACHE_MAX, NAME_STAT_TTL, SETTLE_WINDOW,
+    StatClock, SystemClock, SystemFilesystemTypeResolver, device_major, device_minor,
+    filesystem_type, fs_type_from_mountinfo, is_local_posix_filesystem, settled_stamps_supported,
 };
 pub use view_dedup::{
     LinkedFileSource, ReplacedSkillViewRow, SKILL_VIEW_DEDUP_CAP, SKILL_VIEW_DEDUP_MESSAGE,

@@ -240,6 +240,106 @@ describe("HermesGatewayClient", () => {
     client.disconnect();
   });
 
+  it("calls subagent.list for a session and normalizes roster, failure, and outcome rows", async () => {
+    const sockets: MockWebSocket[] = [];
+    const client = new HermesGatewayClient({
+      baseUrl: "http://127.0.0.1:8787",
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        queueMicrotask(() => ws.open());
+        return ws;
+      },
+    });
+
+    await client.connect();
+    const ws = sockets[0];
+    expect(ws).toBeDefined();
+
+    const listPromise = client.subagentList("sess-1");
+    const listFrame = JSON.parse(ws?.sent[0] ?? "{}") as RpcRequest;
+    expect(listFrame).toMatchObject({
+      jsonrpc: "2.0",
+      method: "subagent.list",
+      params: { session_id: "sess-1" },
+    });
+    ws?.emitServerJson({
+      jsonrpc: "2.0",
+      id: listFrame.id,
+      result: {
+        supported: true,
+        count: 3,
+        subagents: [
+          {
+            child_session_id: "child-r",
+            parent_session_id: "sess-1",
+            status: "running",
+            started_at: 41.0,
+            task_index: 0,
+            api_calls: 7,
+            label: "Researcher",
+          },
+          {
+            child_session_id: "child-stored",
+            status: "stored",
+            started_at: 20.0,
+          },
+          "not-a-record",
+        ],
+        delegations: [
+          {
+            delegation_id: "call-1",
+            task_index: 1,
+            status: "error",
+            goal: "audit the worktree",
+            error: "boom",
+            dispatched_at: 100.0,
+            completed_at: 112.0,
+          },
+        ],
+        outcomes: [
+          { delegation_id: "call-1", task_index: 0, status: "completed" },
+          { delegation_id: "call-1", task_index: 1, status: "error" },
+        ],
+      },
+    });
+    await expect(listPromise).resolves.toEqual({
+      subagents: [
+        {
+          childId: "child-r",
+          label: "Researcher",
+          state: "running",
+          taskIndex: 0,
+          startedAt: 41,
+          apiCalls: 7,
+        },
+        {
+          childId: "child-stored",
+          label: "child-stored",
+          state: "stored",
+          startedAt: 20,
+        },
+      ],
+      delegations: [
+        {
+          delegationId: "call-1",
+          taskIndex: 1,
+          status: "error",
+          goal: "audit the worktree",
+          error: "boom",
+          dispatchedAt: 100,
+          completedAt: 112,
+        },
+      ],
+      outcomes: [
+        { delegationId: "call-1", taskIndex: 0, status: "completed" },
+        { delegationId: "call-1", taskIndex: 1, status: "error" },
+      ],
+    });
+
+    client.disconnect();
+  });
+
   it("rejects malformed RPC errors with a bounded fallback instead of leaving them pending", async () => {
     let socket: MockWebSocket | undefined;
     const client = new HermesGatewayClient({
@@ -614,6 +714,28 @@ describe("HermesGatewayClient", () => {
       label: "verifier",
       state: "running",
       delegation_id: "run-2",
+    });
+
+    expect(
+      normalizeAgentEvent({
+        type: "subagent_updated",
+        child_id: "child-q",
+        label: "researcher",
+        state: "queued",
+        task_index: 1,
+        started_at: null,
+        api_calls: 0,
+        reason: "waiting for a worker slot",
+      }),
+    ).toEqual({
+      type: "subagent_updated",
+      child_id: "child-q",
+      label: "researcher",
+      state: "queued",
+      task_index: 1,
+      started_at: null,
+      api_calls: 0,
+      reason: "waiting for a worker slot",
     });
 
     expect(

@@ -23,6 +23,7 @@ pub mod native_loops;
 pub mod peer_files;
 pub mod plugin_platform_delivery;
 pub mod plugin_platform_reconcile;
+pub mod prompt_cache_miss;
 pub mod protocol;
 pub mod public_status;
 pub(crate) mod responses_api;

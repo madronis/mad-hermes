@@ -20,6 +20,9 @@ enum OuterErrorOrigin {
     /// A provider failure the provider boundary already handled by exhausting
     /// its own retry machinery.
     ProviderHandled,
+    /// The provider refused a native video part and the request already fell
+    /// back to its portable representation.
+    VideoFallback,
 }
 
 /// An escaped completion error retaining its origin across the shared `HermesError` taxonomy.
@@ -48,6 +51,18 @@ impl OuterLoopError {
         Self {
             error,
             origin: OuterErrorOrigin::ProviderHandled,
+        }
+    }
+
+    /// Mark a refusal that already retired the native video part.
+    ///
+    /// This is the one retry that may re-issue a classified provider error:
+    /// the request body changes from a native file to its portable
+    /// representation, so the retry is not the same paid request.
+    pub(crate) fn video_fallback(error: HermesError) -> Self {
+        Self {
+            error,
+            origin: OuterErrorOrigin::VideoFallback,
         }
     }
 
@@ -89,6 +104,7 @@ enum OuterErrorClass {
     LocalProcessing,
     Terminal,
     ProviderHandled,
+    VideoFallback,
 }
 
 /// Classification and retry verdict for one escaped outer-loop error.
@@ -155,6 +171,9 @@ pub(crate) fn handle_outer_loop_error(error: &OuterLoopError) -> OuterErrorVerdi
         OuterErrorClass::ProviderHandled => {
             OuterErrorVerdict::stop(class, "provider_failure_already_handled")
         }
+        OuterErrorClass::VideoFallback => {
+            OuterErrorVerdict::retry(class, "video_refused_retry_without_file")
+        }
         OuterErrorClass::Api => {
             OuterErrorVerdict::retry(class, "provider_error_after_inner_retries")
         }
@@ -166,6 +185,7 @@ fn outer_error_class(error: &OuterLoopError) -> OuterErrorClass {
         OuterErrorOrigin::Local(_) => OuterErrorClass::LocalProcessing,
         OuterErrorOrigin::Terminal => OuterErrorClass::Terminal,
         OuterErrorOrigin::ProviderHandled => OuterErrorClass::ProviderHandled,
+        OuterErrorOrigin::VideoFallback => OuterErrorClass::VideoFallback,
         OuterErrorOrigin::Api => {
             // Only a classified transient provider failure may re-enter the
             // iteration. An error the closed taxonomy cannot classify -
@@ -246,6 +266,17 @@ mod tests {
         assert_eq!(verdict.class, OuterErrorClass::Api);
         assert!(verdict.retryable());
         assert_eq!(verdict.reason(), "provider_error_after_inner_retries");
+    }
+
+    #[test]
+    fn a_retired_video_file_retries_once_with_changed_request_content() {
+        let error = OuterLoopError::video_fallback(HermesError::Provider(
+            "HTTP 400: invalid value: 'video_url'".to_owned(),
+        ));
+        let verdict = handle_outer_loop_error(&error);
+        assert_eq!(verdict.class, OuterErrorClass::VideoFallback);
+        assert!(verdict.retryable());
+        assert_eq!(verdict.reason(), "video_refused_retry_without_file");
     }
 
     #[test]

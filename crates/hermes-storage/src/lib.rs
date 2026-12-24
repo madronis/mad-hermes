@@ -7,11 +7,22 @@
 
 #![forbid(unsafe_code)]
 
+pub mod coordination;
 pub mod history_identity;
 pub mod models;
 pub mod schema;
 pub mod store;
 
+pub use coordination::{
+    DELEGATION_FAILED_LIMIT, DELEGATION_FAILURE_STATUSES, DELEGATION_FAILURE_WINDOW_SECONDS,
+    DELEGATION_OUTCOME_ROW_LIMIT, DELEGATION_TASK_FIELDS, DelegationCompletion, DelegationDelivery,
+    DelegationDispatch, DelegationOutcome, DelegationOutcomePage, DelegationSelectors,
+    FailedDelegation, FinishedDelegationRow, FinishedDelegationTask, InflightDelegationRow,
+    MAX_DELEGATION_ID_BYTES, MAX_SESSION_LINEAGE_IDS, delegation_call_key,
+    delegation_outcomes_from_rows, failed_delegations_from_rows, finished_delegation_tasks,
+    missing_task_indexes, running_task_indexes, sanitize_delegation_task, task_indexes_for,
+    uncut_finished_calls,
+};
 pub use history_identity::{
     CopyIdentity, DisplayDigest, HistoryCopy, HistoryCopyState, HistoryResolution, resolve_history,
     resolve_history_with_lineage, visible_history_ids,
@@ -1384,7 +1395,7 @@ mod tests {
 
     #[test]
     fn schema_v11_adds_display_kind_and_round_trips_message_classification() {
-        assert_eq!(SCHEMA_VERSION, 19);
+        assert_eq!(SCHEMA_VERSION, 20);
         let directory = tempdir().unwrap();
         let database = directory.path().join("v10-to-v11.db");
         let connection = Connection::open(&database).unwrap();
@@ -2290,7 +2301,7 @@ mod tests {
 
     #[test]
     fn schema_v8_through_v11_upgrade_v7_databases() {
-        assert_eq!(SCHEMA_VERSION, 19);
+        assert_eq!(SCHEMA_VERSION, 20);
         let directory = tempdir().unwrap();
         let database = directory.path().join("state.db");
         {

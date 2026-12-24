@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
+use crate::real_profile::ensure_real_profile_route;
 use crate::run_steps::{
     BatchStep, LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepBatch,
     StepDispatcher, StepErrorKind, StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps as execute_steps,
@@ -917,6 +918,7 @@ impl BrowserTool {
     /// Validate and dispatch one action; [`BrowserTool::execute`] redacts every
     /// propagated error.
     async fn execute_validated(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_real_profile_route(&ctx.hermes_home)?;
         ensure_object(args)?;
         let action = required_string(args, "action")?;
         self.execute_action(action, args, ctx).await
@@ -1929,6 +1931,7 @@ impl ComputerUseTool {
     /// Normalize and dispatch one action; [`ComputerUseTool::execute`] redacts
     /// every propagated error.
     async fn execute_validated(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_real_profile_route(&ctx.hermes_home)?;
         let action = normalized_action(args)?;
         self.execute_action(action.as_str(), args, ctx).await
     }

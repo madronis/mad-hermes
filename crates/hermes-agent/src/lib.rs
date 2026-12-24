@@ -11,17 +11,23 @@ pub mod compaction_state;
 pub mod compressor;
 pub mod deferred_send;
 pub mod delegate;
+pub mod delegate_waves;
 pub mod dispatch_receipts;
 pub mod engine;
 pub mod error_surface;
+pub mod fanout_outcomes;
 pub mod hooks;
+pub mod image_replay;
 pub mod inline_images;
 pub mod interceptor;
+pub mod native_video;
 pub mod observer;
 pub mod plan;
 pub mod prepared_compaction;
 pub mod prompt;
+pub mod prompt_cache_miss;
 pub mod receipts;
+pub mod redact_structured;
 pub mod stream_fence;
 mod tool_runtime;
 pub mod trajectory;
@@ -29,6 +35,9 @@ mod turn_loop_errors;
 pub mod turn_policy;
 pub mod turn_retry_receipt;
 pub mod usage_anchor;
+
+/// Compatibility spelling for callers that name the clip replay module.
+pub use image_replay as clip_replay;
 
 pub use checkpoints::{
     CheckpointDiff, CheckpointInfo, CheckpointManager, DEFAULT_MAX_CHECKPOINTS, undo_hint,
@@ -58,6 +67,13 @@ pub use delegate::{
     run_subagent_with_receipt_and_secrets, run_subagents_parallel,
     run_subagents_parallel_with_secrets, validate_subagent_output_schema,
 };
+pub use delegate_waves::{
+    FailFastTrigger, FanoutCall, FanoutCallOutcome, FanoutControl, FanoutManifest,
+    FanoutRosterEntry, FanoutStop, FanoutTaskIdentity, FanoutTaskOutcome, FanoutTaskSpec,
+    FanoutTaskStatus, FanoutTerminal, FanoutWorkerContext, FanoutWorkerOutcome,
+    MAX_FANOUT_GOAL_BYTES, MAX_FANOUT_IDENTIFIER_BYTES, MAX_FANOUT_TEXT_CHARS, ValidatedFanout,
+    spawn_fanout, spawn_fanout_with_config,
+};
 pub use dispatch_receipts::{
     Admission, AutoResumePolicy, AutoResumeReceipt, AutoResumeVerdict, ClaimOutcome,
     DispatchReceipt, DispatchReceipts, FencedSummary, ReceiptOwner, prepare_auto_resume,
@@ -67,12 +83,24 @@ pub use engine::{
     SteerTicketState, TurnExecutionContext, TurnOutcome, interrupted_steer_refusal_detail,
     steer_evidence_notice,
 };
+pub use fanout_outcomes::{
+    FanoutDispatchCard, FanoutDispatchCards, RecoveredFanoutEntry, recover_fanout_unit,
+};
 pub use hermes_providers::diagnostics::{
     FirstOutputKind, TurnTrace, TurnTraceGuard, current_turn_trace, scope_turn_trace,
     scope_without_turn_trace,
 };
 pub use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmProvider};
 pub use hooks::{HookDecision, HookEvent, MAX_SHELL_HOOKS, ShellHookConfig, ShellHookInterceptor};
+pub use image_replay::{
+    AUDIO_CONTEXT_TOKEN_ESTIMATE, AUDIO_HINT_PREFIX, AUDIO_OMITTED_MARKER, ClipKind,
+    ClipReplayOutcome, ClipReplayState, KEPT_ENCODE_NAME, MAX_REPLAY_EXCLUSIONS, MAX_REPLAY_ROUTES,
+    MAX_REPLAY_SESSIONS, MAX_RETAINED_CLIPS, NOT_VISIBLE, PreparedClip, ReplayRoute, RetainedClip,
+    SavedVideoGroup, VIDEO_GROUP_LABEL_PREFIX, audio_hint_path, audio_marker, audio_saved_text,
+    clip_note, is_photo_marker, photo_marker_count, recover_replay_too_large, replay_newest_clips,
+    safe_basename, saved_video_groups, video_group_path, video_label, video_label_fields,
+    video_marker, video_saved_text,
+};
 pub use inline_images::{
     INLINE_IMAGE_FILE_LIMIT_MIB, InlineImageFallbackCache, MAX_INLINE_IMAGE_BASE64_BYTES,
     prepare_inline_images,
@@ -80,6 +108,14 @@ pub use inline_images::{
 pub use interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, DenyAllApprovalHandler,
     NoopToolInterceptor, ToolInterceptor,
+};
+pub use native_video::{
+    MAX_VIDEO_DECISIONS, MAX_VIDEO_ROUTES, NOUS_REQUEST_BODY_BYTES, NOUS_REQUEST_VIDEO_BYTES,
+    NativeVideoLimits, NativeVideoPreparation, NativeVideoRoute, NativeVideoState,
+    PreparedMediaAttempt, REQUEST_BODY_BYTES, REQUEST_VIDEO_BYTES, VIDEO_CONTEXT_TOKEN_ESTIMATE,
+    VideoInputMode, VideoRefusal, VideoRefusalCause, classify_video_refusal,
+    configured_audio_capability, http_status_hint, message_may_carry_videos,
+    read_confined_native_video, read_native_video,
 };
 pub use observer::{NoopTurnObserver, TurnEndInfo, TurnObserver, TurnStartInfo};
 pub use plan::{PLAN_MODE_SYSTEM_NOTE, PlanMode, PlanModeInterceptor};
@@ -94,6 +130,10 @@ pub use receipts::{
     MAX_CHECK_RECEIPT_FILES, MAX_CHECK_RECEIPT_PATH_CHARS, MAX_CHECK_RECEIPTS,
     SharedWorkspaceEntry, SubagentChecksSummary, build_receipts, build_receipts_from_messages,
     mark_shared_workspace,
+};
+pub use redact_structured::{
+    MIN_BASE64_RUN, omit_base64, omit_base64_in_place, omit_base64_runs, redact_structured,
+    redact_structured_with_secrets,
 };
 pub use stream_fence::{
     DroppedCallbackEntry, MAX_DELIVERED_COMMENTARY_TEXTS, MAX_DROPPED_CALLBACK_AUDIT,

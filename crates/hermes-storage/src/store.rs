@@ -4827,7 +4827,7 @@ impl StateStore {
     /// The path checks use `lstat` rather than a second descriptor: closing
     /// any descriptor on the live database or its `-shm` would release the
     /// POSIX advisory locks SQLite holds on them for this process.
-    fn snapshot_connection(&self) -> HermesResult<Option<Connection>> {
+    pub(crate) fn snapshot_connection(&self) -> HermesResult<Option<Connection>> {
         if self.connection.is_poisoned() {
             return Err(HermesError::Storage(
                 "state database connection mutex is poisoned".to_owned(),
@@ -4850,7 +4850,7 @@ impl StateStore {
     }
 
     /// Lock the database connection, converting mutex poisoning into an error.
-    fn lock(&self) -> HermesResult<MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> HermesResult<MutexGuard<'_, Connection>> {
         self.connection.lock().map_err(|_| {
             HermesError::Storage("state database connection mutex is poisoned".to_owned())
         })
@@ -5827,6 +5827,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         content: row.get(1)?,
         images: Vec::new(),
         videos: Vec::new(),
+        audio: Vec::new(),
         reasoning: row.get(2)?,
         tool_calls,
         tool_call_id: row.get(4)?,
@@ -5843,6 +5844,7 @@ fn stored_message_matches(stored: &Message, wanted: &Message) -> bool {
         && stored.content == wanted.content
         && stored.images == wanted.images
         && stored.videos == wanted.videos
+        && stored.audio == wanted.audio
         && stored.reasoning == wanted.reasoning
         && stored.tool_calls == wanted.tool_calls
         && stored.tool_call_id == wanted.tool_call_id
@@ -5854,10 +5856,20 @@ fn stored_message_matches(stored: &Message, wanted: &Message) -> bool {
         && stored.created_at == wanted.created_at
 }
 
+/// Refuse raw media at the durable history boundary.
+///
+/// The agent ingests inbound audio and video into its session-scoped retained
+/// store and persists the resulting text projection, so this boundary keeps
+/// media bytes out of SQLite while the saved markers stay replayable.
 fn validate_message_for_storage(message: &Message) -> HermesResult<()> {
     if !message.videos.is_empty() {
         return Err(HermesError::Validation(
             "persisting raw video attachments in session history is not supported".to_owned(),
+        ));
+    }
+    if !message.audio.is_empty() {
+        return Err(HermesError::Validation(
+            "persisting raw audio attachments in session history is not supported".to_owned(),
         ));
     }
     if approx_message_bytes(message) > MAX_LOAD_MESSAGES_BYTES {
@@ -6220,6 +6232,11 @@ fn approx_message_bytes(message: &Message) -> usize {
             .saturating_add(image.data_base64.len())
             .saturating_add(image.detail.as_ref().map_or(0, String::len))
     });
+    let audio_bytes = message.audio.iter().fold(0_usize, |total, audio| {
+        total
+            .saturating_add(audio.media_type.len())
+            .saturating_add(audio.data_base64.len())
+    });
     let display_metadata_bytes = message.display_metadata.as_ref().map_or(0, |metadata| {
         metadata.iter().fold(0_usize, |total, (key, value)| {
             total
@@ -6238,6 +6255,7 @@ fn approx_message_bytes(message: &Message) -> usize {
         .saturating_add(display_metadata_bytes)
         .saturating_add(tool_bytes)
         .saturating_add(image_bytes)
+        .saturating_add(audio_bytes)
 }
 
 fn compression_from_row(row: &Row<'_>) -> rusqlite::Result<CompressionRecord> {
@@ -10937,6 +10955,40 @@ mod tests {
             "validation error: persisting raw video attachments in session history is not supported"
         );
         // The fail-closed check leaves the session history untouched.
+        assert_eq!(store.load_messages(&session_id)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn append_message_fails_closed_on_audio_attachments() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("audio-attachment-fail-closed".to_owned());
+        let timestamp = OffsetDateTime::UNIX_EPOCH;
+        store.create_session(&SessionMetadata {
+            id: session_id.clone(),
+            title: "Audio attachments".to_owned(),
+            platform: "cli".to_owned(),
+            provider: "test".to_owned(),
+            model: "test-model".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: timestamp,
+            updated_at: timestamp,
+        })?;
+        let audio =
+            hermes_core::AudioInput::from_bytes("audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt ")?;
+        let Err(error) =
+            store.append_message(&session_id, &Message::with_audio("listen", vec![audio]))
+        else {
+            panic!("audio-bearing messages must not persist");
+        };
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "validation error: persisting raw audio attachments in session history is not supported"
+        );
         assert_eq!(store.load_messages(&session_id)?.len(), 0);
         Ok(())
     }

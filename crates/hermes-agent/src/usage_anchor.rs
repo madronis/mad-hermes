@@ -171,6 +171,18 @@ fn fingerprint_message(message: &Message) -> u64 {
         feed_attachment_sample(&mut hash, &video.data_base64);
         feed_separator(&mut hash, 0xf4);
     }
+    if !message.audio.is_empty() {
+        feed_separator(&mut hash, 0xec);
+        feed_bytes(&mut hash, &(message.audio.len() as u64).to_le_bytes());
+        for audio in &message.audio {
+            feed_bytes(&mut hash, audio.media_type.as_bytes());
+            feed_separator(&mut hash, 0xef);
+            feed_bytes(&mut hash, &(audio.data_base64.len() as u64).to_le_bytes());
+            feed_separator(&mut hash, 0xee);
+            feed_attachment_sample(&mut hash, &audio.data_base64);
+            feed_separator(&mut hash, 0xed);
+        }
+    }
     hash
 }
 

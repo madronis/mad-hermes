@@ -64,7 +64,7 @@ impl ToolRuntime {
         selection: &ToolsetsConfig,
         provider: Option<Arc<dyn MemoryToolProvider>>,
     ) -> HermesResult<Self> {
-        let mut definitions = registry_definitions(&registry, selection, provider.is_some());
+        let mut definitions = registry_definitions(&registry, selection);
         let mut memory = provider
             .map(|provider| {
                 let live_definitions = normalized_definitions(provider.tool_definitions()?);
@@ -167,9 +167,14 @@ impl ToolRuntime {
             .collect();
         let old_claims = self.memory_provider_tool_names();
         let new_claims = fresh.memory_provider_tool_names();
+        let fresh_memory_exposed = fresh.memory.as_ref().is_some_and(|binding| binding.exposed);
         let mut claims = BTreeSet::new();
         for name in &old_claims {
-            if current_names.contains(name) && fresh_names.contains(name) {
+            if new_claims.contains(name)
+                && fresh_memory_exposed
+                && current_names.contains(name)
+                && fresh_names.contains(name)
+            {
                 claims.insert(name.clone());
             }
         }
@@ -179,10 +184,19 @@ impl ToolRuntime {
             }
         }
 
+        let fresh_by_name: BTreeMap<&str, &ToolDefinition> = fresh
+            .definitions
+            .iter()
+            .map(|definition| (definition.name.as_str(), definition))
+            .collect();
         let mut definitions = Vec::with_capacity(fresh.definitions.len());
         for definition in &self.definitions {
-            if fresh_names.contains(&definition.name) {
-                definitions.push(definition.clone());
+            if let Some(fresh_definition) = fresh_by_name.get(definition.name.as_str()) {
+                if old_claims.contains(&definition.name) && !claims.contains(&definition.name) {
+                    definitions.push((**fresh_definition).clone());
+                } else {
+                    definitions.push(definition.clone());
+                }
             }
         }
         definitions.extend(
@@ -251,7 +265,10 @@ impl ToolRuntime {
                 repin: true,
             });
         }
+        self.restore_snapshot(saved)
+    }
 
+    fn restore_snapshot(&self, saved: &ToolSnapshotPin) -> HermesResult<RestoreOutcome> {
         let pinned = decode_pinned_definitions(&saved.tools)?;
         let fresh_definitions: BTreeMap<String, ToolDefinition> = self
             .definitions
@@ -321,7 +338,7 @@ impl ToolRuntime {
                 .as_ref()
                 .is_some_and(|binding| binding.exposed && binding.provider.has_tool(name));
             if pinned_is_memory {
-                if memory_is_live {
+                if memory_is_live && self.memory_claim_allowed(name, &registered_names) {
                     reconciled_claims.insert(name.to_owned());
                     definitions.push(definition);
                 } else if let Some(fresh) = fresh_definitions.get(name)
@@ -359,6 +376,18 @@ impl ToolRuntime {
         })
     }
 
+    fn memory_claim_allowed(&self, name: &str, registered_names: &BTreeSet<String>) -> bool {
+        let Some(binding) = self.memory.as_ref() else {
+            return false;
+        };
+        let provider_id = binding.provider.provider_id();
+        !self
+            .registry
+            .memory_tool_name_reserved(name, &self.toolsets, provider_id)
+            && (!registered_names.contains(name)
+                || self.registry.memory_provider_owner(name) == Some(provider_id))
+    }
+
     fn surface_changed(&self, other: &Self) -> bool {
         self.definitions != other.definitions
             || self.memory_provider_tool_names() != other.memory_provider_tool_names()
@@ -368,14 +397,10 @@ impl ToolRuntime {
 fn registry_definitions(
     registry: &ToolRegistry,
     selection: &ToolsetsConfig,
-    filter_registry: bool,
 ) -> Vec<ToolDefinition> {
-    let definitions = if filter_registry {
-        registry.filtered(selection).definitions()
-    } else {
-        registry.definitions()
-    };
-    definitions
+    registry
+        .filtered(selection)
+        .definitions()
         .into_iter()
         .map(|(name, description, parameters)| ToolDefinition {
             name,
@@ -722,6 +747,33 @@ mod tests {
     }
 
     #[test]
+    fn fresh_without_memory_provider_still_applies_toolset_filter() {
+        let registry = registry(vec![
+            StubTool {
+                name: "web_search",
+                toolset: "web",
+                memory_owner: None,
+            },
+            StubTool {
+                name: "read_file",
+                toolset: "filesystem",
+                memory_owner: None,
+            },
+        ]);
+        let fresh =
+            ToolRuntime::fresh(registry, &selection(&["filesystem"], &["web"]), None).unwrap();
+
+        assert_eq!(fresh.definitions().len(), 1);
+        assert_eq!(fresh.definitions()[0].name, "read_file");
+        assert!(
+            !fresh
+                .definitions()
+                .iter()
+                .any(|definition| definition.name == "web_search")
+        );
+    }
+
+    #[test]
     fn self_registered_provider_tool_survives_initialization_and_reload() {
         let initial_registry = registry(vec![StubTool {
             name: "selfmem_recall",
@@ -752,10 +804,15 @@ mod tests {
     }
 
     #[test]
-    fn preserve_prefix_keeps_owner_but_explicit_reload_takes_registry() {
+    fn preserve_prefix_drops_claims_taken_by_registry() {
         let selected = selection(&["memory", "web"], &[]);
-        let provider =
-            StubMemoryProvider::new("stubmem", vec![definition("late_search", "MEMORY LATE")]);
+        let provider = StubMemoryProvider::new(
+            "stubmem",
+            vec![
+                definition("late_search", "MEMORY LATE"),
+                definition("memory_only", "MEMORY ONLY"),
+            ],
+        );
         let initial = runtime(registry(Vec::new()), &selected, &provider);
         let late_registry = registry(vec![StubTool {
             name: "late_search",
@@ -764,19 +821,66 @@ mod tests {
         }]);
         let rebuilt = ToolRuntime::fresh(late_registry, &selected, Some(provider)).unwrap();
 
-        let (preserved, _) = initial.reloaded(rebuilt.clone(), true);
-        assert!(preserved.memory_executor("late_search").is_some());
+        let (preserved, repin) = initial.reloaded(rebuilt.clone(), true);
+        assert!(repin);
+        assert!(preserved.memory_executor("late_search").is_none());
+        assert!(preserved.memory_executor("memory_only").is_some());
         assert_eq!(
             advertised(&preserved, "late_search").description,
-            "MEMORY LATE"
+            "late_search"
+        );
+        assert_eq!(
+            advertised(&preserved, "memory_only").description,
+            "MEMORY ONLY"
         );
 
         let (reloaded, repin) = initial.reloaded(rebuilt, false);
         assert!(repin);
         assert!(reloaded.memory_executor("late_search").is_none());
+        assert!(reloaded.memory_executor("memory_only").is_some());
         assert_eq!(
             advertised(&reloaded, "late_search").description,
             "late_search"
+        );
+    }
+
+    #[test]
+    fn preserve_prefix_drops_claims_when_memory_provider_is_not_exposed() {
+        let initial = runtime(
+            registry(Vec::new()),
+            &selection(&["memory", "web"], &[]),
+            &StubMemoryProvider::new(
+                "stubmem",
+                vec![definition("hidden_recall", "MEMORY HIDDEN")],
+            ),
+        );
+        let provider = StubMemoryProvider::new(
+            "stubmem",
+            vec![definition("hidden_recall", "MEMORY HIDDEN")],
+        );
+        let hidden = ToolRuntime::fresh(
+            registry(vec![StubTool {
+                name: "hidden_recall",
+                toolset: "web",
+                memory_owner: None,
+            }]),
+            &selection(&["web"], &["memory"]),
+            Some(provider),
+        )
+        .unwrap();
+        assert!(
+            hidden
+                .memory
+                .as_ref()
+                .is_some_and(|binding| !binding.exposed)
+        );
+
+        let (preserved, repin) = initial.reloaded(hidden, true);
+        assert!(repin);
+        assert!(preserved.memory_executor("hidden_recall").is_none());
+        assert_eq!(
+            advertised(&preserved, "hidden_recall").description,
+            "hidden_recall"
         );
     }
 
@@ -799,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn pin_restore_keeps_live_pinned_memory_owner_during_registry_collision() {
+    fn pin_restore_rejects_registry_owned_saved_claim() {
         let selected = selection(&["memory", "web"], &[]);
         let memory = definition("restored_search", "MEMORY PINNED");
         let provider = StubMemoryProvider::new("stubmem", vec![memory.clone()]);
@@ -820,16 +924,78 @@ mod tests {
             restored
                 .runtime
                 .memory_executor("restored_search")
-                .is_some()
+                .is_none()
         );
+        assert!(restored.runtime.memory_provider_tool_names().is_empty());
         assert_eq!(
             advertised(&restored.runtime, "restored_search").description,
-            "MEMORY PINNED"
+            "restored_search"
         );
+        assert!(restored.repin);
         let ToolPin::Snapshot(repinned) = restored.runtime.pin("build-a").unwrap() else {
             unreachable!("runtime pins are snapshots");
         };
         assert_eq!(repinned.delegation_backend.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn restore_rejects_reserved_and_registry_owned_saved_claims() {
+        let selected = selection(&["memory", "web"], &[]);
+        let provider = StubMemoryProvider::new(
+            "stubmem",
+            vec![
+                definition("builtin_search", "MEMORY BUILTIN"),
+                definition("reserved_search", "MEMORY RESERVED"),
+            ],
+        );
+        let fresh = runtime(
+            registry(vec![
+                StubTool {
+                    name: "builtin_search",
+                    toolset: "web",
+                    memory_owner: None,
+                },
+                StubTool {
+                    name: "reserved_search",
+                    toolset: "web",
+                    memory_owner: Some("othermem"),
+                },
+            ]),
+            &selected,
+            &provider,
+        );
+        assert!(fresh.memory_provider_tool_names().is_empty());
+
+        let restored = fresh
+            .restore(
+                &pinned(
+                    &[
+                        definition("builtin_search", "MEMORY BUILTIN"),
+                        definition("reserved_search", "MEMORY RESERVED"),
+                    ],
+                    Some(&["builtin_search", "reserved_search"]),
+                ),
+                "build-a",
+            )
+            .unwrap();
+
+        assert!(restored.runtime.memory_provider_tool_names().is_empty());
+        assert!(restored.runtime.memory_executor("builtin_search").is_none());
+        assert!(
+            restored
+                .runtime
+                .memory_executor("reserved_search")
+                .is_none()
+        );
+        assert_eq!(
+            advertised(&restored.runtime, "builtin_search").description,
+            "builtin_search"
+        );
+        assert_eq!(
+            advertised(&restored.runtime, "reserved_search").description,
+            "reserved_search"
+        );
+        assert!(restored.repin);
     }
 
     #[test]
@@ -933,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_schema_pin_restore_recovers_memory_owner_without_byte_change() {
+    fn equal_schema_pin_restore_rejects_registry_owned_claim() {
         let shared = definition("equal_pin", "IDENTICAL SCHEMA");
         let provider = StubMemoryProvider::new("stubmem", vec![shared.clone()]);
         let fresh = runtime(
@@ -950,11 +1116,15 @@ mod tests {
         let restored = fresh
             .restore(&pinned(&[shared], Some(&["equal_pin"])), "build-a")
             .unwrap();
-        assert!(restored.runtime.memory_executor("equal_pin").is_some());
+        assert!(restored.runtime.memory_executor("equal_pin").is_none());
+        assert_eq!(
+            advertised(&restored.runtime, "equal_pin").description,
+            "equal_pin"
+        );
     }
 
     #[test]
-    fn absent_owner_metadata_infers_but_explicit_empty_does_not() {
+    fn absent_owner_metadata_does_not_infer_registry_owned_claim() {
         let memory = definition("legacy_search", "LEGACY SCHEMA");
         let provider = StubMemoryProvider::new("stubmem", vec![memory.clone()]);
         let fresh = runtime(
@@ -970,7 +1140,7 @@ mod tests {
         let inferred = fresh
             .restore(&pinned(std::slice::from_ref(&memory), None), "build-a")
             .unwrap();
-        assert!(inferred.runtime.memory_executor("legacy_search").is_some());
+        assert!(inferred.runtime.memory_executor("legacy_search").is_none());
         let registry_owned = fresh
             .restore(&pinned(&[memory], Some(&[])), "build-a")
             .unwrap();

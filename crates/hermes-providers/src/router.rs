@@ -845,6 +845,30 @@ impl ProviderRouter {
         (provider, model)
     }
 
+    /// Return the effective base URL an auxiliary task's provider uses.
+    ///
+    /// The answer follows the same disabled-route and same-origin rules as
+    /// [`Self::build_auxiliary_provider`], so a caller that needs the exact
+    /// origin of an auxiliary wire route (for example a hosted Files API
+    /// transport) never reconstructs a different endpoint.
+    #[must_use]
+    pub fn auxiliary_base_url(&self, task: AuxiliaryTask) -> String {
+        let (provider, _model) = self.resolve_auxiliary(task);
+        let normalized = canonical_provider_name(&provider);
+        let route_base_url = match self.auxiliary_route(task) {
+            Some(route) if !self.route_provider_disabled(route) => route.base_url.as_deref(),
+            _ => None,
+        };
+        let route_base_url = normalized_optional_str(route_base_url);
+        if normalized == self.provider
+            && route_base_url
+                .is_none_or(|route_base_url| same_base_url(route_base_url, &self.base_url))
+        {
+            return self.base_url.clone();
+        }
+        configured_base_url(route_base_url, default_base_url(&normalized))
+    }
+
     /// Build the provider and model for an auxiliary task.
     ///
     /// Routes on the primary provider reuse its transport (including its fallback chain)

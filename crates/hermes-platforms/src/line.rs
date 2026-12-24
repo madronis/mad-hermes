@@ -152,6 +152,16 @@ impl LineConfig {
     pub fn has_credentials(&self) -> bool {
         !self.channel_access_token.is_empty() && !self.channel_secret.is_empty()
     }
+
+    /// Register credentials for exact-match redaction without exposing their values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set(
+            "LINE_CHANNEL_ACCESS_TOKEN",
+            self.channel_access_token.as_str(),
+        )?;
+        scope.set("LINE_CHANNEL_SECRET", self.channel_secret.as_str())?;
+        Ok(())
+    }
 }
 
 impl fmt::Debug for LineConfig {

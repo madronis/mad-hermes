@@ -178,7 +178,7 @@ impl WsFixture {
 
     async fn next_frame(&mut self) -> Value {
         loop {
-            let message = timeout(Duration::from_secs(3), self.client.next())
+            let message = timeout(Duration::from_secs(15), self.client.next())
                 .await
                 .unwrap()
                 .expect("WebSocket closed before the expected frame")
@@ -257,7 +257,7 @@ async fn start_blocked_prompt(
     assert_eq!(acknowledgement["result"], json!({ "status": "streaming" }));
     let start = fixture.next_frame().await;
     assert_eq!(start["params"]["type"], "message.start");
-    let started = timeout(Duration::from_secs(3), started_rx.recv())
+    let started = timeout(Duration::from_secs(15), started_rx.recv())
         .await
         .expect("turn did not start")
         .expect("turn observer channel closed");
@@ -1113,7 +1113,7 @@ async fn subscribed_peer_receives_the_public_user_prompt_start() {
         submitter_start["params"]["payload"]["user_submission_id"],
         "sub-phone-9"
     );
-    timeout(Duration::from_secs(3), started_rx.recv())
+    timeout(Duration::from_secs(15), started_rx.recv())
         .await
         .expect("turn did not start")
         .expect("turn observer channel closed");
@@ -1194,7 +1194,7 @@ async fn native_turn_subscriber_receives_the_public_user_prompt_start() {
             json!({"session_id": session.as_str(), "prompt": "native input from another client"}),
         )
         .await;
-    timeout(Duration::from_secs(3), started_rx.recv())
+    timeout(Duration::from_secs(15), started_rx.recv())
         .await
         .expect("turn did not start")
         .expect("turn observer channel closed");

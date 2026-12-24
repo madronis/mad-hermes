@@ -168,6 +168,14 @@ impl HomeAssistantConfig {
     pub fn has_credentials(&self) -> bool {
         !self.access_token.is_empty() && !self.webhook_secret.is_empty()
     }
+
+    /// Register credentials for exact-match redaction without exposing their
+    /// values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("HOME_ASSISTANT_ACCESS_TOKEN", self.access_token.as_str())?;
+        scope.set("HOME_ASSISTANT_WEBHOOK_TOKEN", self.webhook_secret.as_str())?;
+        Ok(())
+    }
 }
 
 impl fmt::Debug for HomeAssistantConfig {
@@ -1210,6 +1218,11 @@ mod tests {
         );
         assert!(!error.contains(&token), "{error}");
         assert!(!error.contains(&webhook), "{error}");
+        let mut scope = hermes_core::SecretScope::in_memory();
+        adapter.config().register_redaction(&mut scope).unwrap();
+        let redacted = scope.redact(&format!("failed with {token} and {webhook}"));
+        assert!(!redacted.contains(&token), "{redacted}");
+        assert!(!redacted.contains(&webhook), "{redacted}");
         assert!(
             HomeAssistantConfig::new("https://ha.example.org", "bad\r\ntoken", &webhook).is_err()
         );

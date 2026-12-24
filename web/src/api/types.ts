@@ -422,6 +422,14 @@ export type AgentEvent =
       label: string;
       state: string;
       delegation_id?: string;
+      /** Dispatch position in the delegate call, when the backend sends it. */
+      task_index?: number;
+      /** Run start in Unix seconds; null or absent while the child is queued. */
+      started_at?: number | null;
+      /** Real model-call count reported by the live child, when known. */
+      api_calls?: number;
+      /** Why a queued or never-started child is waiting. */
+      reason?: string;
     }
   | { type: "turn_completed"; session_id: string; final_response: string; usage: TokenUsage }
   | { type: "status"; level: string; message: string }
@@ -465,4 +473,37 @@ export interface SubagentStatus {
   state: string;
   /** Run identity, when the gateway reports one: a continued run changes it. */
   delegationId?: string;
+  /** Dispatch position in the delegate call, when known. */
+  taskIndex?: number;
+  /** Run start in Unix seconds; null means the child never started. */
+  startedAt?: number | null;
+  /** Real model-call count reported by the live child, when known. */
+  apiCalls?: number;
+  /** Why a queued or never-started child is waiting. */
+  reason?: string;
+}
+
+/** One recently failed durable delegation task, newest first. */
+export interface FailedDelegationTask {
+  delegationId: string;
+  taskIndex: number;
+  status: string;
+  goal: string;
+  error: string | null;
+  dispatchedAt: number;
+  completedAt: number | null;
+}
+
+/** One settled durable delegation task, oldest finished unit first. */
+export interface SettledDelegationTask {
+  delegationId: string;
+  taskIndex: number;
+  status: string;
+}
+
+/** One `subagent.list` reply: live roster rows plus settled task records. */
+export interface SubagentListResult {
+  subagents: SubagentStatus[];
+  delegations: FailedDelegationTask[];
+  outcomes: SettledDelegationTask[];
 }

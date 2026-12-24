@@ -21,6 +21,7 @@ import {
   type CronJobRecord,
   type CronRunRecord,
   type DashboardMemoryEntry,
+  type FailedDelegationTask,
   type ForkSessionRequest,
   GatewayApiError,
   type GatewayConfigResponse,
@@ -45,9 +46,12 @@ import {
   type RpcResponse,
   type SessionMetadata,
   type SetSessionModelResponse,
+  type SettledDelegationTask,
   type SkillContent,
   type SkillSummary,
   type SkillsResponse,
+  type SubagentListResult,
+  type SubagentStatus,
   type TokenUsage,
   type ToolDescriptor,
   type ToolsetSummary,
@@ -505,6 +509,56 @@ export function normalizeCronRun(value: unknown): CronRunRecord {
   return run;
 }
 
+/** Normalize one live roster row of a `subagent.list` reply. */
+export function normalizeSubagentStatusRow(value: unknown): SubagentStatus {
+  const rec = asRecord(value) ?? {};
+  const delegationId = asString(rec.delegation_id);
+  const taskIndex = typeof rec.task_index === "number" ? rec.task_index : undefined;
+  const startedAt =
+    typeof rec.started_at === "number"
+      ? rec.started_at
+      : rec.started_at === null
+        ? null
+        : undefined;
+  const apiCalls = typeof rec.api_calls === "number" ? rec.api_calls : undefined;
+  const reason = asString(rec.reason);
+  const childId = asString(rec.child_session_id);
+  return {
+    childId,
+    label: asString(rec.label) || childId,
+    state: asString(rec.status, "running"),
+    ...(delegationId ? { delegationId } : {}),
+    ...(taskIndex === undefined ? {} : { taskIndex }),
+    ...(startedAt === undefined ? {} : { startedAt }),
+    ...(apiCalls === undefined ? {} : { apiCalls }),
+    ...(reason ? { reason } : {}),
+  };
+}
+
+/** Normalize one recently failed durable delegation task. */
+export function normalizeFailedDelegationTask(value: unknown): FailedDelegationTask {
+  const rec = asRecord(value) ?? {};
+  return {
+    delegationId: asString(rec.delegation_id),
+    taskIndex: asNumber(rec.task_index),
+    status: asString(rec.status),
+    goal: asString(rec.goal),
+    error: asNullableString(rec.error),
+    dispatchedAt: asNumber(rec.dispatched_at),
+    completedAt: typeof rec.completed_at === "number" ? rec.completed_at : null,
+  };
+}
+
+/** Normalize one settled durable delegation task. */
+export function normalizeSettledDelegationTask(value: unknown): SettledDelegationTask {
+  const rec = asRecord(value) ?? {};
+  return {
+    delegationId: asString(rec.delegation_id),
+    taskIndex: asNumber(rec.task_index),
+    status: asString(rec.status),
+  };
+}
+
 export function normalizeMemoryEntry(value: unknown): MemoryEntry {
   const rec = asRecord(value) ?? {};
   const scope =
@@ -700,6 +754,15 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
       };
     case "subagent_updated": {
       const delegationId = asString(rec.delegation_id);
+      const taskIndex = typeof rec.task_index === "number" ? rec.task_index : undefined;
+      const startedAt =
+        typeof rec.started_at === "number"
+          ? rec.started_at
+          : rec.started_at === null
+            ? null
+            : undefined;
+      const apiCalls = typeof rec.api_calls === "number" ? rec.api_calls : undefined;
+      const reason = asString(rec.reason);
       return {
         type: "subagent_updated",
         child_id: asString(rec.child_id),
@@ -708,6 +771,10 @@ export function normalizeAgentEvent(raw: unknown): AgentEvent | null {
         // A continued run of the same child reports a new run identity; the
         // field is optional because the gateway need not send one.
         ...(delegationId ? { delegation_id: delegationId } : {}),
+        ...(taskIndex === undefined ? {} : { task_index: taskIndex }),
+        ...(startedAt === undefined ? {} : { started_at: startedAt }),
+        ...(apiCalls === undefined ? {} : { api_calls: apiCalls }),
+        ...(reason ? { reason } : {}),
       };
     }
     case "turn_completed":
@@ -2547,6 +2614,23 @@ export class HermesGatewayClient {
   async getSessionHistory(sessionId: string): Promise<Message[]> {
     const result = await this.request<unknown>("session.history", { session_id: sessionId });
     return asRecordArrayField<Message>(result, "messages", "history");
+  }
+
+  /**
+   * Read one session's subagent state over `subagent.list`: its live roster
+   * rows plus the settled durable task records of its reloaded fan-outs, so
+   * a client that just loaded or switched to the session can hydrate what
+   * finished while it was away.
+   */
+  async subagentList(sessionId: string): Promise<SubagentListResult> {
+    const result = await this.request<unknown>("subagent.list", { session_id: sessionId });
+    return {
+      subagents: asRecordArrayField<unknown>(result, "subagents").map(normalizeSubagentStatusRow),
+      delegations: asRecordArrayField<unknown>(result, "delegations").map(
+        normalizeFailedDelegationTask,
+      ),
+      outcomes: asRecordArrayField<unknown>(result, "outcomes").map(normalizeSettledDelegationTask),
+    };
   }
 
   sendTurn(sessionId: string, prompt: string): Promise<TurnSendResult> {

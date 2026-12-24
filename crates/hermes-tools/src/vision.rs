@@ -25,6 +25,9 @@ use url::{Host, Url};
 
 use crate::bounded_compact_json;
 use crate::fs_tools::file_safety_policy_for;
+use crate::hosted_video::{
+    HostedVideoReadTransport, HostedVideoRoute, analyze_video_via_hosted_read,
+};
 use crate::trait_def::{Tool, ToolContext, ToolResult};
 use crate::web_tools::resolve_and_validate_url_bounded;
 
@@ -292,6 +295,13 @@ impl Tool for VisionAnalyzeTool {
 #[derive(Clone, Default)]
 pub struct VideoAnalyzeTool {
     backend: Option<MultimodalBackend>,
+    hosted: Option<HostedVideoBackend>,
+}
+
+#[derive(Clone)]
+struct HostedVideoBackend {
+    transport: Arc<dyn HostedVideoReadTransport>,
+    route: HostedVideoRoute,
 }
 
 impl std::fmt::Debug for VideoAnalyzeTool {
@@ -299,6 +309,7 @@ impl std::fmt::Debug for VideoAnalyzeTool {
         formatter
             .debug_struct("VideoAnalyzeTool")
             .field("provider_configured", &self.backend.is_some())
+            .field("hosted_configured", &self.hosted.is_some())
             .finish()
     }
 }
@@ -307,7 +318,10 @@ impl VideoAnalyzeTool {
     /// Construct an offline tool that returns structured configuration errors.
     #[must_use]
     pub const fn new() -> Self {
-        Self { backend: None }
+        Self {
+            backend: None,
+            hosted: None,
+        }
     }
 
     /// Attach the provider and model used for non-streaming video analysis.
@@ -319,7 +333,29 @@ impl VideoAnalyzeTool {
         } else {
             Some(MultimodalBackend { provider, model })
         };
-        Self { backend }
+        Self {
+            backend,
+            hosted: None,
+        }
+    }
+
+    /// Attach the official OpenAI API hosted-video transport.
+    ///
+    /// The transport is only invoked when the base URL, model, and absence of
+    /// function tools satisfy [`HostedVideoRoute::eligible`]. Any hosted
+    /// failure falls back to the configured multimodal provider.
+    #[must_use]
+    pub fn with_hosted_video_read(
+        mut self,
+        transport: Arc<dyn HostedVideoReadTransport>,
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        self.hosted = Some(HostedVideoBackend {
+            transport,
+            route: HostedVideoRoute::new(base_url, model, false),
+        });
+        self
     }
 
     async fn analyze(
@@ -328,13 +364,6 @@ impl VideoAnalyzeTool {
         video: VideoInput,
         ctx: &ToolContext,
     ) -> HermesResult<ToolResult> {
-        let Some(backend) = &self.backend else {
-            return Ok(structured_failure(
-                "video provider is not configured",
-                ctx.secrets.as_ref(),
-                "video analysis failed",
-            ));
-        };
         let media_type = video.media_type.clone();
         let bytes = video.decoded_len();
         let prompt = format!(
@@ -342,6 +371,35 @@ impl VideoAnalyzeTool {
 including visual content, motion, audio cues, text overlays, and scene \
 transitions. Then answer the following question:\n\n{question}"
         );
+        if let Some(hosted) = &self.hosted {
+            let extension = match media_type.as_str() {
+                "video/webm" => "webm",
+                "video/mov" => "mov",
+                "video/mpeg" => "mpeg",
+                _ => "mp4",
+            };
+            let file_name = format!("clip.{extension}");
+            if let Some(answer) = analyze_video_via_hosted_read(
+                hosted.transport.as_ref(),
+                &hosted.route,
+                &file_name,
+                &video,
+                &prompt,
+            )
+            .await
+            {
+                let answer = Redactor::redact_text(&answer, Some(ctx.secrets.as_ref()));
+                let analysis = bounded_text(&answer, MAX_ANALYSIS_BYTES);
+                return Self::successful_result(&media_type, bytes, &analysis);
+            }
+        }
+        let Some(backend) = &self.backend else {
+            return Ok(structured_failure(
+                "video provider is not configured",
+                ctx.secrets.as_ref(),
+                "video analysis failed",
+            ));
+        };
         let request = ChatRequest {
             model: backend.model.clone(),
             messages: vec![Message::with_videos(prompt, vec![video])],
@@ -376,6 +434,14 @@ transitions. Then answer the following question:\n\n{question}"
             }
         };
         let analysis = bounded_text(&analysis, MAX_ANALYSIS_BYTES);
+        Self::successful_result(&media_type, bytes, &analysis)
+    }
+
+    fn successful_result(
+        media_type: &str,
+        bytes: usize,
+        analysis: &str,
+    ) -> HermesResult<ToolResult> {
         let value = json!({
             "success": true,
             "analysis": analysis,
@@ -956,6 +1022,7 @@ fn structured_failure(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::Path as TestPath;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use hermes_core::{Role, TokenUsage};
     use hermes_providers::{ChatResponse, MockProvider};
@@ -1002,6 +1069,68 @@ mod tests {
             finish_reason: "stop".to_owned(),
             model: "vision-test".to_owned(),
         }
+    }
+
+    struct HostedVideoMock {
+        deletes: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::hosted_video::HostedVideoReadTransport for HostedVideoMock {
+        async fn upload_video(
+            &self,
+            _file_name: &str,
+            _bytes: &[u8],
+            _expires_after_seconds: u64,
+        ) -> hermes_core::HermesResult<String> {
+            Ok("file-1".to_owned())
+        }
+
+        async fn read_video(
+            &self,
+            _file_id: &str,
+            _prompt: &str,
+            _model: &str,
+        ) -> hermes_core::HermesResult<crate::hosted_video::HostedVideoAnswer> {
+            Ok(crate::hosted_video::HostedVideoAnswer::completed(
+                "the hosted model read the clip",
+            ))
+        }
+
+        async fn delete_video(&self, _file_id: &str) -> hermes_core::HermesResult<()> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn video_tool_uses_hosted_read_before_any_sampling() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("clip.mp4"), MP4_BYTES).unwrap();
+        let ctx = context(directory.path());
+        let transport = Arc::new(HostedVideoMock {
+            deletes: AtomicUsize::new(0),
+        });
+        let tool = VideoAnalyzeTool::new().with_hosted_video_read(
+            transport.clone(),
+            "https://api.openai.com/v1/",
+            "gpt-6.3-astra",
+        );
+        let result = tool
+            .execute(
+                json!({"video_url": "clip.mp4", "question": "What happens?"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert_eq!(
+            result.metadata["analysis"],
+            json!("the hosted model read the clip")
+        );
+        assert_eq!(result.metadata["media_type"], json!("video/mp4"));
+        assert_eq!(result.metadata["bytes"], json!(MP4_BYTES.len()));
+        assert_eq!(transport.deletes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

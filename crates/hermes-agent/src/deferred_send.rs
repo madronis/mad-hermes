@@ -168,6 +168,7 @@ pub fn deferred_send_decision(
     route: &DeferredRoute,
     context_window: usize,
     pressure_tokens: usize,
+    output_reserve: Option<usize>,
 ) -> DeferredSendDecision {
     let marker = CURRENT_DEFERRED_COMPRESSION.try_with(Clone::clone).ok();
     deferred_send_decision_with(
@@ -177,6 +178,7 @@ pub fn deferred_send_decision(
         route,
         context_window,
         pressure_tokens,
+        output_reserve,
     )
 }
 
@@ -189,6 +191,7 @@ pub fn deferred_send_decision_with(
     route: &DeferredRoute,
     context_window: usize,
     pressure_tokens: usize,
+    output_reserve: Option<usize>,
 ) -> DeferredSendDecision {
     let Some(marker) = marker.filter(|marker| marker.matches_session(session_id)) else {
         return DeferredSendDecision::Send;
@@ -196,7 +199,9 @@ pub fn deferred_send_decision_with(
     if !marker.is_active() {
         return DeferredSendDecision::Send;
     }
-    if marker.route() != route || !deferred_request_fits(request, context_window, pressure_tokens) {
+    if marker.route() != route
+        || !deferred_request_fits(request, context_window, pressure_tokens, output_reserve)
+    {
         return DeferredSendDecision::Defer;
     }
     DeferredSendDecision::Send
@@ -204,14 +209,17 @@ pub fn deferred_send_decision_with(
 
 /// Estimate the input-bearing request body and compare it with the route window.
 ///
-/// Only the request's own output cap is reserved. An uncapped request reserves
-/// nothing, while `pressure_tokens` supplies a floor under the wire estimate.
-/// The wire estimate includes a fixed provider-framing allowance.
+/// `output_reserve` is the effective output cap of the final payload, including
+/// a provider or route default the request leaves implicit. `None` falls back
+/// to the request's own cap, and an uncapped request reserves nothing.
+/// `pressure_tokens` supplies a floor under the wire estimate, which includes a
+/// fixed provider-framing allowance.
 #[must_use]
 pub fn deferred_request_fits(
     request: &ChatRequest,
     context_window: usize,
     pressure_tokens: usize,
+    output_reserve: Option<usize>,
 ) -> bool {
     if context_window == 0 {
         return false;
@@ -221,9 +229,10 @@ pub fn deferred_request_fits(
         return false;
     }
     let wire = content.saturating_add(REQUEST_CONTEXT_OVERHEAD_TOKENS);
-    let reserve = request
+    let request_cap = request
         .max_tokens
-        .map_or(0_usize, |cap| usize::try_from(cap).unwrap_or(usize::MAX));
+        .map(|cap| usize::try_from(cap).unwrap_or(usize::MAX));
+    let reserve = output_reserve.or(request_cap).unwrap_or(0);
     pressure_tokens.max(wire).saturating_add(reserve) < context_window
 }
 
@@ -232,9 +241,6 @@ fn estimate_request_context_tokens(request: &ChatRequest) -> usize {
     for message in &request.messages {
         for image in &message.images {
             total = total.saturating_add(image.data_base64.len().div_ceil(4));
-        }
-        for video in &message.videos {
-            total = total.saturating_add(video.data_base64.len().div_ceil(4));
         }
     }
     for tool in &request.tools {
@@ -288,22 +294,28 @@ mod tests {
     }
 
     #[test]
-    fn final_fit_uses_tools_attachments_pressure_and_only_the_own_output_cap() {
+    fn final_fit_uses_tools_attachments_pressure_and_the_effective_output_cap() {
         let mut built = request("small request");
         built.tools.push(ToolDefinition {
             name: "declare".to_owned(),
             description: "a bounded declaration".to_owned(),
             parameters: json!({"type": "object", "properties": {"x": {"type": "string"}}}),
         });
-        assert!(deferred_request_fits(&built, 1_024, 0));
-        assert!(deferred_request_fits(&built, 1_024, 32));
-        assert!(!deferred_request_fits(&built, 1_024, 1_024));
-        assert!(!deferred_request_fits(&built, 0, 0));
+        assert!(deferred_request_fits(&built, 1_024, 0, None));
+        assert!(deferred_request_fits(&built, 1_024, 32, None));
+        assert!(!deferred_request_fits(&built, 1_024, 1_024, None));
+        assert!(!deferred_request_fits(&built, 0, 0, None));
 
         built.max_tokens = Some(900);
-        assert!(!deferred_request_fits(&built, 1_024, 0));
+        assert!(!deferred_request_fits(&built, 1_024, 0, None));
         built.max_tokens = None;
-        assert!(deferred_request_fits(&built, 1_024, 0));
+        assert!(deferred_request_fits(&built, 1_024, 0, None));
+
+        // The route's effective cap wins over the request's implicit one, so a
+        // provider default cannot be missed before the send.
+        assert!(deferred_request_fits(&built, 2_048, 0, Some(900)));
+        assert!(!deferred_request_fits(&built, 1_024, 0, Some(900)));
+        assert!(deferred_request_fits(&built, 1_024, 0, Some(0)));
 
         built.messages[0].tool_calls.push(ToolCall {
             id: "call-a".to_owned(),
@@ -329,20 +341,20 @@ mod tests {
 
         assert_eq!(
             scope_deferred_compression(Some(marker.clone()), async {
-                deferred_send_decision(&session, &built, &route(), 1_024, 0)
+                deferred_send_decision(&session, &built, &route(), 1_024, 0, None)
             })
             .await,
             DeferredSendDecision::Send
         );
         assert_eq!(
-            deferred_send_decision(&other, &built, &route(), 1_024, 0),
+            deferred_send_decision(&other, &built, &route(), 1_024, 0, None),
             DeferredSendDecision::Send
         );
 
         let oversized = request(&"x".repeat(2_000));
         assert_eq!(
             scope_deferred_compression(Some(marker.clone()), async {
-                deferred_send_decision(&session, &oversized, &route(), 128, 0)
+                deferred_send_decision(&session, &oversized, &route(), 128, 0, None)
             })
             .await,
             DeferredSendDecision::Defer
@@ -350,7 +362,7 @@ mod tests {
         assert_eq!(
             scope_deferred_compression(Some(marker.clone()), async {
                 let wrong = DeferredRoute::new("provider-b", None, "model-b");
-                deferred_send_decision(&session, &built, &wrong, 1_024, 0)
+                deferred_send_decision(&session, &built, &wrong, 1_024, 0, None)
             })
             .await,
             DeferredSendDecision::Defer
@@ -359,13 +371,13 @@ mod tests {
         active.store(false, Ordering::Release);
         assert_eq!(
             scope_deferred_compression(Some(marker), async {
-                deferred_send_decision(&session, &oversized, &route(), 128, 0)
+                deferred_send_decision(&session, &oversized, &route(), 128, 0, None)
             })
             .await,
             DeferredSendDecision::Send
         );
         assert_eq!(
-            deferred_send_decision(&session, &oversized, &route(), 128, 0),
+            deferred_send_decision(&session, &oversized, &route(), 128, 0, None),
             DeferredSendDecision::Send
         );
     }

@@ -45,6 +45,7 @@ import type {
   SessionMetadata,
   SetSessionModelResponse,
   SkillsResponse,
+  SubagentListResult,
   SubagentStatus,
   ToolDescriptor,
   ToolsetsResponse,
@@ -61,6 +62,7 @@ import { DEFAULT_MEMORY_PREVIEW, DEFAULT_TOOL_CATALOG } from "./offlineCatalog";
 import { appendPeerUserPrompt, peerPromptDefersHydration } from "./peerPrompts";
 import { SessionTranscriptCache } from "./sessionTranscriptCache";
 import {
+  applySubagentList,
   applySubagentUpdate,
   beginSubagentTurn,
   EMPTY_SUBAGENT_ROLLUP,
@@ -206,6 +208,26 @@ function normalizeSkillsResponse(value: unknown): SkillsResponse | null {
 
 function isSameApproval(item: PendingApproval, sessionId: string, callId: string): boolean {
   return item.sessionId === sessionId && item.callId === callId;
+}
+
+/**
+ * Read one session's stored subagent state (live roster rows plus settled
+ * durable outcomes) for hydration while its history loads. Older clients
+ * without the RPC and failed reads degrade to no hydration instead of
+ * surfacing an error.
+ */
+async function readSubagentList(
+  client: HermesGatewayClient,
+  sessionId: string,
+): Promise<SubagentListResult | null> {
+  if (typeof client.subagentList !== "function") {
+    return null;
+  }
+  try {
+    return await client.subagentList(sessionId);
+  } catch {
+    return null;
+  }
 }
 
 export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDashboardState {
@@ -467,6 +489,16 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         setMessages([]);
         activeSessionRef.current = firstId;
         setActiveSessionId(firstId);
+        void readSubagentList(client, firstId).then((listedSubagents) => {
+          if (
+            listedSubagents !== null &&
+            connectionEpochRef.current === epoch &&
+            sessionRequestSeqRef.current === requestSeq &&
+            activeSessionRef.current === firstId
+          ) {
+            setSubagentRollup((current) => applySubagentList(current, listedSubagents));
+          }
+        });
         const listedHistory = await client.getSessionHistory(firstId);
         if (connectionEpochRef.current !== epoch) {
           return;
@@ -948,6 +980,10 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
               label: event.label,
               state: event.state,
               delegationId: event.delegation_id,
+              taskIndex: event.task_index,
+              startedAt: event.started_at,
+              apiCalls: event.api_calls,
+              reason: event.reason,
             }),
           );
           break;
@@ -960,8 +996,10 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
         case "status":
           setStatusBanner({ level: event.level, message: event.message });
           break;
-        case "session_switched":
+        case "session_switched": {
           sessionRequestSeqRef.current += 1;
+          const requestSeq = sessionRequestSeqRef.current;
+          const epoch = connectionEpochRef.current;
           turnRequestSeqRef.current += 1;
           activeSessionRef.current = event.session_id;
           // Switch the transcript and its owner before the active session, so
@@ -978,7 +1016,22 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
           setLiveTools([]);
           setSubagentRollup(EMPTY_SUBAGENT_ROLLUP);
           setStatusBanner({ level: "info", message: `Switched to session “${event.title}”.` });
+          const switchedClient = clientRef.current;
+          if (switchedClient?.connectionState === "connected") {
+            const switchedSessionId = event.session_id;
+            void readSubagentList(switchedClient, switchedSessionId).then((listedSubagents) => {
+              if (
+                listedSubagents !== null &&
+                connectionEpochRef.current === epoch &&
+                sessionRequestSeqRef.current === requestSeq &&
+                activeSessionRef.current === switchedSessionId
+              ) {
+                setSubagentRollup((current) => applySubagentList(current, listedSubagents));
+              }
+            });
+          }
           break;
+        }
         case "turn_completed": {
           if (!eventSessionId && activeSessionRef.current) {
             const activeId = activeSessionRef.current;
@@ -1265,15 +1318,23 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
       return;
     }
     setLoadingHistory(true);
+    const epoch = connectionEpochRef.current;
+    void readSubagentList(client, sessionId).then((listedSubagents) => {
+      if (
+        listedSubagents !== null &&
+        connectionEpochRef.current === epoch &&
+        sessionRequestSeqRef.current === requestSeq &&
+        activeSessionRef.current === sessionId
+      ) {
+        setSubagentRollup((current) => applySubagentList(current, listedSubagents));
+      }
+    });
     try {
-      const history = asRecordArrayField<Message>(
-        await client.getSessionHistory(sessionId),
-        "messages",
-        "history",
-      );
+      const listedHistory = await client.getSessionHistory(sessionId);
       if (sessionRequestSeqRef.current !== requestSeq || activeSessionRef.current !== sessionId) {
         return;
       }
+      const history = asRecordArrayField<Message>(listedHistory, "messages", "history");
       messagesSessionIdRef.current = sessionId;
       setMessages((current) => mergeHydratedBackgroundMessages(history, current));
       setLastError(null);

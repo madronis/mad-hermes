@@ -35,11 +35,13 @@ pub use background_results::{
 };
 pub use config::{
     A2AConfig, AgentSection, ApprovalConfig, ApprovalMode, AuxiliaryRouteConfig, BrowserConfig,
-    CompressionConfig, ConfigKeyClassification, CronConfig, DisplayConfig, GatewayConfig,
-    GroupSessionsConfig, HermesConfig, McpServerConfig, MemoryConfig, PrivacyConfig,
+    CompressionConfig, ConfigKeyClassification, CronConfig, DelegationConfig,
+    DelegationFanoutLimits, DisplayConfig, GatewayConfig, GroupSessionsConfig, HermesConfig,
+    MAX_FANOUT_LANE_WIDTH, MAX_FANOUT_TASKS, McpServerConfig, MemoryConfig, PrivacyConfig,
     REAL_PROFILE_BROWSER_KEYS, RecallScope, SecurityConfig, TerminalBackendKind, TerminalConfig,
     ToolsetsConfig, UPSTREAM_CONFIG_KEYS, is_known_upstream_config_key,
     normalize_real_profile_browser, normalize_real_profile_pin, parse_and_classify_config_keys,
+    read_fanout_limits,
 };
 pub use context::{
     DEFAULT_CONTEXT_MAX_CHARS, LoadedContext, load_startup_context, load_subdirectory_hint,
@@ -118,16 +120,18 @@ pub use tool_outcomes::{
     is_interrupted_tool_result, is_unfinished_message_result, is_unfinished_tool_result,
 };
 pub use types::{
-    AgentEvent, ApprovalAudience, ApprovalChoice, ImageInput, MAX_IMAGE_BASE64_BYTES,
-    MAX_IMAGE_BYTES, MAX_VIDEO_BASE64_BYTES, MAX_VIDEO_BYTES, Message, Role, STEER_DISPLAY_KIND,
-    SessionId, SessionMetadata, ThemeName, TokenUsage, ToolCall, VideoInput, submission_metadata,
+    AgentEvent, ApprovalAudience, ApprovalChoice, AudioInput, ImageInput, MAX_AUDIO_BASE64_BYTES,
+    MAX_AUDIO_BYTES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BASE64_BYTES,
+    MAX_VIDEO_BYTES, Message, Role, STEER_DISPLAY_KIND, SessionId, SessionMetadata, ThemeName,
+    TokenUsage, ToolCall, VideoInput, submission_metadata,
 };
 pub use user_provenance::{
-    EXTRA_RUNTIME_USER_PREFIXES, HOOK_WAKE_PREFIX, MAX_ITERATIONS_SUMMARY_REQUEST,
-    MERGED_TURN_PREFIX, MERGED_TURN_SPANS, TODO_INJECTION_HEADER, UserProvenanceTag, UserRowInput,
-    UserRowProvenance, can_fold_user_sources, classify_user_row_provenance,
-    extract_human_user_text, is_delegation_text, is_runtime_user_text, is_task_context_text,
-    merged_text_constituents, project_human_constituents, row_provenance_tag,
+    COMPRESSED_SUMMARY_METADATA_KEY, EXTRA_RUNTIME_USER_PREFIXES, HOOK_WAKE_PREFIX,
+    MAX_ITERATIONS_SUMMARY_REQUEST, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, TODO_INJECTION_HEADER,
+    UserProvenanceTag, UserRowInput, UserRowProvenance, can_fold_user_sources,
+    classify_user_row_provenance, extract_human_user_text, is_delegation_text,
+    is_runtime_user_text, is_task_context_text, merged_text_constituents,
+    project_human_constituents, row_provenance_tag,
 };
 pub use voice_transcripts::{
     MAX_VOICE_ENVELOPES, MAX_VOICE_LINES, MAX_VOICE_METADATA_BYTES, MAX_VOICE_METADATA_DEPTH,
@@ -920,6 +924,31 @@ mod tests {
             data_base64: sensitive.clone(),
         };
         let rendered = format!("{video:?}");
+        assert!(rendered.len() < 256, "{rendered}");
+        assert!(!rendered.contains(&sensitive));
+        assert!(rendered.contains("redacted"));
+        assert!(rendered.contains("65536"));
+    }
+
+    #[test]
+    fn multimodal_audio_roundtrip_validates_magic_and_redacts_debug() {
+        let audio = AudioInput::from_bytes("audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        let mut message = Message::with_audio("listen", vec![audio]);
+        message.created_at = time::OffsetDateTime::UNIX_EPOCH;
+        let encoded = serde_json::to_string(&message).unwrap();
+        let decoded: Message = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(decoded.audio.len(), 1);
+        assert_eq!(decoded.audio[0].media_type, "audio/wav");
+
+        assert!(AudioInput::from_bytes("audio/wav", b"not-a-wave").is_err());
+        assert!(AudioInput::from_bytes("audio/mpeg", b"RIFF\x24\x00\x00\x00WAVEfmt ").is_err());
+        let sensitive = "A".repeat(64 * 1024);
+        let audio = AudioInput {
+            media_type: "audio/wav".to_owned(),
+            data_base64: sensitive.clone(),
+        };
+        let rendered = format!("{audio:?}");
         assert!(rendered.len() < 256, "{rendered}");
         assert!(!rendered.contains(&sensitive));
         assert!(rendered.contains("redacted"));

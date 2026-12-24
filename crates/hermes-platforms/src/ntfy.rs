@@ -8,8 +8,10 @@
 //!   the test-only `allow_private` flag) and re-validated on every adapter
 //!   construction and send, so flipping private access back off fails
 //!   closed;
-//! - the optional bearer token lives in a [`zeroize::Zeroizing`] buffer and never
-//!   appears in [`Debug`] output;
+//! - the optional bearer token and the shared callback token live in
+//!   [`zeroize::Zeroizing`] buffers and never appear in [`Debug`] output, and
+//!   native-loop callbacks are authenticated by a constant-time comparison of
+//!   the shared callback token;
 //! - topics, titles, tags, and priorities are strictly validated, so they can
 //!   never smuggle path traversal or HTTP header injection into the request
 //!   target or headers;
@@ -24,7 +26,7 @@ use std::fmt;
 use crate::adapter::{OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult};
-use hermes_security::SsrfPolicy;
+use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -74,6 +76,8 @@ pub struct NtfyConfig {
     server_url: String,
     /// Optional bearer token for protected topics.
     auth_token: Option<Zeroizing<String>>,
+    /// Shared constant-time callback token for the native loop.
+    webhook_token: Option<Zeroizing<String>>,
     /// Default `X-Priority` applied when a send omits one.
     default_priority: Option<u8>,
     /// Whether private/loopback destinations are allowed (tests only).
@@ -86,6 +90,7 @@ impl NtfyConfig {
         Self {
             server_url: DEFAULT_NTFY_SERVER_URL.to_owned(),
             auth_token: None,
+            webhook_token: None,
             default_priority: None,
             allow_private: false,
         }
@@ -108,6 +113,20 @@ impl NtfyConfig {
     /// control-character-bearing tokens (header injection).
     pub fn with_auth_token(mut self, token: impl Into<String>) -> HermesResult<Self> {
         self.auth_token = Some(Zeroizing::new(validate_auth_token(&token.into())?));
+        Ok(self)
+    }
+
+    /// Set the shared callback token the native loop authenticates with.
+    ///
+    /// The token is compared in constant time by
+    /// [`NtfyAdapter::verify_webhook_token`] and never appears in [`Debug`]
+    /// output.
+    ///
+    /// # Errors
+    /// Returns a validation error for empty, oversized, or
+    /// control-character-bearing tokens.
+    pub fn with_webhook_token(mut self, token: impl Into<String>) -> HermesResult<Self> {
+        self.webhook_token = Some(Zeroizing::new(validate_webhook_token(&token.into())?));
         Ok(self)
     }
 
@@ -140,6 +159,25 @@ impl NtfyConfig {
         self.auth_token.is_some()
     }
 
+    /// Whether a shared callback token is configured.
+    pub fn has_webhook_token(&self) -> bool {
+        self.webhook_token
+            .as_ref()
+            .is_some_and(|token| !token.is_empty())
+    }
+
+    /// Register credentials for exact-match redaction without exposing their
+    /// values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        if let Some(token) = self.auth_token.as_ref() {
+            scope.set("NTFY_AUTH_TOKEN", token.as_str())?;
+        }
+        if let Some(token) = self.webhook_token.as_ref() {
+            scope.set("NTFY_WEBHOOK_TOKEN", token.as_str())?;
+        }
+        Ok(())
+    }
+
     /// Default notification priority, when configured.
     pub fn default_priority(&self) -> Option<u8> {
         self.default_priority
@@ -166,6 +204,10 @@ impl fmt::Debug for NtfyConfig {
             .field(
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "webhook_token",
+                &self.webhook_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("default_priority", &self.default_priority)
             .field("allow_private", &self.allow_private)
@@ -223,6 +265,18 @@ fn validate_auth_token(raw: &str) -> HermesResult<String> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Validate a non-empty, bounded, control-character-free shared callback
+/// token that [`NtfyAdapter::verify_webhook_token`] compares in constant
+/// time.
+///
+/// # Errors
+/// Returns a validation error for empty, oversized, or
+/// control-character-bearing tokens.
+fn validate_webhook_token(raw: &str) -> HermesResult<String> {
+    validate_identity_field("ntfy webhook token", raw, MAX_TOKEN_CHARS)?;
+    Ok(raw.trim().to_owned())
 }
 
 /// Validate an ntfy topic name.
@@ -350,12 +404,33 @@ impl NtfyAdapter {
         if let Some(priority) = config.default_priority {
             validate_priority(priority)?;
         }
+        if let Some(token) = config.webhook_token.as_ref() {
+            validate_webhook_token(token.as_str())?;
+        }
         Ok(Self { config })
     }
 
     /// Validated adapter configuration.
     pub fn config(&self) -> &NtfyConfig {
         &self.config
+    }
+
+    /// Verify a native-loop callback token in constant time.
+    ///
+    /// # Security
+    ///
+    /// This comparison proves only that the caller knows the shared token. It
+    /// provides neither message integrity nor replay protection on its own,
+    /// so the native callback route must be reached over an isolated network
+    /// or TLS, and the token must never be shared with untrusted parties.
+    pub fn verify_webhook_token(&self, supplied: &str) -> bool {
+        let supplied = supplied.trim();
+        let Some(token) = self.config.webhook_token.as_ref() else {
+            return false;
+        };
+        !supplied.is_empty()
+            && !token.is_empty()
+            && Redactor::constant_time_eq(supplied.as_bytes(), token.as_str().as_bytes())
     }
 
     /// Publish a plain-text notification to `topic`.
@@ -468,6 +543,18 @@ impl NtfyAdapter {
                 "ntfy publish returned HTTP {status}"
             )))
         }
+    }
+
+    /// Publish a plain-text notification to `topic` without optional headers.
+    ///
+    /// Alias for [`NtfyAdapter::send_notification`] used by the native loop's
+    /// reply delivery.
+    ///
+    /// # Errors
+    /// Returns the same validation, security, and provider errors as
+    /// [`NtfyAdapter::send_notification`].
+    pub async fn send_message(&self, topic: &str, body: &str) -> HermesResult<()> {
+        self.send_notification(topic, body, None, None, &[]).await
     }
 }
 
@@ -731,6 +818,71 @@ mod tests {
             !rendered.contains("ntfy-secret-token-9876543210"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn debug_output_redacts_webhook_token() {
+        let config = NtfyConfig::new()
+            .with_webhook_token("ntfy-webhook-token-9876543210")
+            .unwrap();
+        assert!(config.has_webhook_token());
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains("ntfy-webhook-token-9876543210"),
+            "{rendered}"
+        );
+        assert!(!NtfyConfig::new().has_webhook_token());
+    }
+
+    #[test]
+    fn webhook_token_verification_is_constant_time_and_fail_closed() {
+        let config = NtfyConfig::new()
+            .with_webhook_token("ntfy-webhook-token")
+            .unwrap();
+        let adapter = NtfyAdapter::new(config).unwrap();
+        assert!(adapter.verify_webhook_token("ntfy-webhook-token"));
+        assert!(adapter.verify_webhook_token("  ntfy-webhook-token  "));
+        assert!(!adapter.verify_webhook_token(""));
+        assert!(!adapter.verify_webhook_token("ntfy-webhook-tokenx"));
+        // Without a configured token every supplied value is refused.
+        let bare = NtfyAdapter::new(NtfyConfig::new()).unwrap();
+        assert!(!bare.verify_webhook_token("ntfy-webhook-token"));
+
+        for bad in ["", "   ", "bad\ntoken"] {
+            assert!(
+                NtfyConfig::new().with_webhook_token(bad).is_err(),
+                "token accepted: {bad:?}"
+            );
+        }
+
+        let mut scope = hermes_core::SecretScope::in_memory();
+        NtfyConfig::new()
+            .with_auth_token("ntfy-auth-sentinel-1")
+            .unwrap()
+            .with_webhook_token("ntfy-webhook-sentinel-1")
+            .unwrap()
+            .register_redaction(&mut scope)
+            .unwrap();
+        let redacted = scope.redact("ntfy-auth-sentinel-1 ntfy-webhook-sentinel-1");
+        assert!(!redacted.contains("ntfy-auth-sentinel-1"), "{redacted}");
+        assert!(!redacted.contains("ntfy-webhook-sentinel-1"), "{redacted}");
+    }
+
+    #[tokio::test]
+    async fn send_message_publishes_without_optional_headers() {
+        let (address, captured) = spawn_ntfy_mock(StatusCode::OK, "").await;
+        let adapter = loopback_adapter(&address);
+
+        adapter.send_message("alerts", "plain body").await.unwrap();
+
+        let posts = captured.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].path, "/alerts");
+        assert_eq!(posts[0].body, "plain body");
+        assert_eq!(posts[0].title, None);
+        assert_eq!(posts[0].tags, None);
+        // The loopback adapter's default priority still applies.
+        assert_eq!(posts[0].priority.as_deref(), Some("4"));
     }
 
     #[tokio::test]

@@ -34,9 +34,9 @@ use hermes_skills::{SkillManager, SkillSource};
 use hermes_storage::{CronJobRecord, StateStore};
 use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend, backend_from_config};
 use hermes_tools::{
-    McpClient, McpHttpClient, McpStdioClient, McpToolAdapter, Tool, ToolContext, ToolPinStore,
-    ToolRegistry, ToolResult, VideoAnalyzeTool, VisionAnalyzeTool, build_default_registry,
-    sanitize_mcp_error_text,
+    HttpHostedVideoReadTransport, McpClient, McpHttpClient, McpStdioClient, McpToolAdapter, Tool,
+    ToolContext, ToolPinStore, ToolRegistry, ToolResult, VideoAnalyzeTool, VisionAnalyzeTool,
+    build_default_registry, sanitize_mcp_error_text,
 };
 use hermes_tui::{AppState, ToolCard, TranscriptEntry};
 use time::OffsetDateTime;
@@ -603,7 +603,23 @@ fn build_native_tooling_with_vision(
         && let Some(router) = vision_router
     {
         let (provider, model) = router.build_auxiliary_provider(AuxiliaryTask::Video)?;
-        registry.register(Arc::new(VideoAnalyzeTool::with_provider(provider, model)));
+        let mut tool = VideoAnalyzeTool::with_provider(provider, model.clone());
+        let base_url = router.auxiliary_base_url(AuxiliaryTask::Video);
+        if hermes_tools::hosted_video_read_eligible(&base_url, &model) {
+            match HttpHostedVideoReadTransport::from_secrets(&base_url, secrets) {
+                Ok(transport) => {
+                    tool = tool.with_hosted_video_read(Arc::new(transport), base_url, model);
+                }
+                Err(error) => tracing::warn!(
+                    error = %hermes_security::Redactor::redact_text(
+                        &error.to_string(),
+                        Some(secrets),
+                    ),
+                    "hosted video read is configured but its transport is unavailable"
+                ),
+            }
+        }
+        registry.register(Arc::new(tool));
     }
     Ok(NativeTooling {
         registry,
