@@ -1300,12 +1300,14 @@
         "docker/s6-rc.d/main-hermes/run",
         "pyproject.toml"
       ],
-      "rust_crate": "none",
+      "rust_crate": "hermes",
       "entrypoint": "Containerfile ENTRYPOINT /usr/local/bin/hermes",
-      "disposition": "todo",
-      "reason": "A pinned three-stage Containerfile with non-root runtime is present, but no image build or Rust test gate verifies packaging yet; verification remains tracked work.",
+      "disposition": "verified_binary",
+      "reason": "Three-stage digest-pinned Containerfile pins the exact rust-toolchain.toml channel, builds the hermes binary with cargo --locked, and serves web assets from a minimal runtime that creates 65532:65532 ownership, switches to non-root USER 65532:65532, and declares ENTRYPOINT /usr/local/bin/hermes; tests/packaging_containerfile.rs is the deterministic text-only packaging gate.",
       "golden_fixtures": [],
-      "test_targets": []
+      "test_targets": [
+        "tests/packaging_containerfile.rs"
+      ]
     },
     {
       "id": "subsystem-parity-golden-fixtures",
