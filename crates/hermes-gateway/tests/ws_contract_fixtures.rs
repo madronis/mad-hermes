@@ -533,7 +533,7 @@ async fn dashboard_http_views_match_frontend_container_contract() {
     assert!(
         skill_rows[0]["path"]
             .as_str()
-            .is_some_and(|path| path.ends_with("/skills/contract-skill")),
+            .is_some_and(|path| path.replace('\\', "/").ends_with("/skills/contract-skill")),
         "expected managed skill path in `/v1/skills`: {skills}"
     );
 

@@ -1840,11 +1840,7 @@ export class HermesGatewayClient {
     };
   }
 
-  async getSkillContent(
-    name: string,
-    path?: string,
-    signal?: AbortSignal,
-  ): Promise<SkillContent> {
+  async getSkillContent(name: string, path?: string, signal?: AbortSignal): Promise<SkillContent> {
     const query = new URLSearchParams({ name });
     if (path !== undefined) {
       query.set("path", path);

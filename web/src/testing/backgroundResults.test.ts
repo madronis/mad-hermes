@@ -51,11 +51,7 @@ describe("background result identity", () => {
   });
 
   it("keeps two identical-text live cards when only one stored row has hydrated", () => {
-    const liveOne = appendBackgroundMessageStart(
-      [],
-      START,
-      "unused",
-    )[0];
+    const liveOne = appendBackgroundMessageStart([], START, "unused")[0];
     const liveTwo = appendBackgroundMessageStart(
       [],
       { ...START, turn_id: "turn-two" },

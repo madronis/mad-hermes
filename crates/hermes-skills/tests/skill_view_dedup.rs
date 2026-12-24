@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hermes_security::strip_windows_verbatim_drive;
 use hermes_skills::view_dedup::{
     LinkedFileSource, SKILL_VIEW_DEDUP_SESSION_CAP, SkillViewDedup, SkillViewOutcome,
     serve_skill_file,
@@ -43,9 +44,14 @@ fn skills_home() -> TestResult<(TempDir, PathBuf, PathBuf, PathBuf)> {
     Ok((home, skill_dir.clone(), guide, skill_dir.join("SKILL.md")))
 }
 
-/// Resolve a path lexically the way the registry's resolved sources compare.
+/// Resolve a path to the canonical local-drive spelling the registry compares.
+///
+/// `PathPolicy` stores its root without the exact `\\?\` prefix Rust adds when
+/// canonicalizing a Windows path, so resolved sources use the same stripped
+/// spelling.
 fn absolute(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_drive(&canonical)
 }
 
 /// Serve the skill's main document as a `skill_view` result.

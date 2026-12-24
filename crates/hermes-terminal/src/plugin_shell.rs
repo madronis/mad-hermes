@@ -473,11 +473,15 @@ impl PrefixedShell {
         let mut launch = self.supervisor.begin()?;
         let (kill, execute) = self.all_teardown(self.backend.supports_background())?;
         let cwd = self.working_directory(req.cwd.as_deref())?;
-        let readiness = format!(
-            "{}/.hermes-exec-{}.pid",
-            self.options.scratch.display(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let readiness = self
+            .options
+            .scratch
+            .join(format!(
+                ".hermes-exec-{}.pid",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .to_string_lossy()
+            .into_owned();
         let command = self.wrap_command(req, &cwd, &readiness)?;
         let mut argv = execute.prefix.clone();
         argv.push("bash".to_owned());
@@ -550,11 +554,12 @@ impl PrefixedShell {
         let mut launch = self.supervisor.begin()?;
         let (kill, execute) = self.all_teardown(true)?;
         let cwd = self.working_directory(req.cwd.as_deref())?;
-        let readiness = format!(
-            "{}/.hermes-svc-{}.pid",
-            self.options.scratch.display(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let readiness = self
+            .options
+            .scratch
+            .join(format!(".hermes-svc-{}.pid", uuid::Uuid::new_v4().simple()))
+            .to_string_lossy()
+            .into_owned();
         let body = self.wrap_command(req, &cwd, &readiness)?;
         let mut argv = execute.prefix.clone();
         argv.extend(["bash".to_owned(), "-c".to_owned(), body]);
@@ -671,9 +676,10 @@ impl PrefixedShell {
             ));
         }
         let escaped = req.command.replace('\'', "'\\''");
-        let quoted_cwd = shell_quote(&cwd.used.to_string_lossy());
-        let snap = shell_quote(&self.snapshot.to_string_lossy());
-        let tmp = shell_quote(&format!("{}.tmp.XXXXXX", self.snapshot.display()));
+        let quoted_cwd = shell_quote(&shell_path(&cwd.used));
+        let snapshot_path = shell_path(&self.snapshot);
+        let snap = shell_quote(&snapshot_path);
+        let tmp = shell_quote(&format!("{snapshot_path}.tmp.XXXXXX"));
         let marker = format!("{CWD_MARKER}{}", uuid::Uuid::new_v4().simple());
         let mut parts = Vec::new();
         if self.snapshot_ready.load(Ordering::Acquire) {
@@ -758,12 +764,10 @@ fn close_inner(
     }
     supervisor.release_stale();
     if valid_prefix(&snapshot_teardown.prefix) {
-        let snap = shell_quote(&snapshot.to_string_lossy());
-        let stem = snapshot
-            .to_string_lossy()
-            .strip_suffix(".sh")
-            .map_or_else(|| snapshot.to_string_lossy().into_owned(), str::to_owned);
-        let temporary = format!("{}*", shell_quote(&format!("{}.tmp.", snapshot.display())));
+        let snapshot = shell_path(snapshot);
+        let snap = shell_quote(&snapshot);
+        let stem = snapshot.strip_suffix(".sh").unwrap_or(snapshot.as_str());
+        let temporary = format!("{}*", shell_quote(&format!("{snapshot}.tmp.")));
         let children = format!("{}*.sh*", shell_quote(&format!("{stem}-")));
         let script = format!("rm -f -- {snap} {temporary} {children}");
         let _ = run_control_sync(
@@ -794,14 +798,14 @@ fn kill_record_sync(record: &ProcessRecord, deadline: Instant) -> HermesResult<(
 }
 
 fn exec_group_kill_script(pidfile: &str) -> String {
-    let quoted = shell_quote(pidfile);
+    let quoted = shell_quote(&shell_path(Path::new(pidfile)));
     format!(
         ": 2>/dev/null > {quoted}.stop; p=$(cat {quoted} 2>/dev/null); [ -n \"$p\" ] || exit 0; rm -f {quoted} {quoted}.stop; g=$(ps -o pgid= -p \"$p\" 2>/dev/null | tr -d \" \"); t=-${{g:-$p}}; kill -TERM -- \"$t\" 2>/dev/null || {{ t=$p; kill -TERM \"$t\" 2>/dev/null; }} || exit 0; for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- \"$t\" 2>/dev/null || exit 0; sleep 0.1; done; kill -KILL -- \"$t\" 2>/dev/null; exit 0"
     )
 }
 
 fn service_stop_script(pidfile: &str) -> String {
-    let quoted = shell_quote(pidfile);
+    let quoted = shell_quote(&shell_path(Path::new(pidfile)));
     format!(
         "(set +e; f={quoted}; p=; t=; {{ read -r p t < \"$f\"; }} 2>/dev/null; case \"$p\" in \"\"|*[!0-9]*) p=;; esac; [ -n \"$p\" ] && [ \"$p\" -gt 1 ] 2>/dev/null || p=; if [ -n \"$p\" ] && [ -n \"$t\" ]; then c=$(cat /proc/\"$p\"/stat 2>/dev/null); c=${{c##*\\)}}; set -- $c; [ \"${{20:-}}\" = \"$t\" ] || p=; fi; if [ -n \"$p\" ]; then pkill -TERM -P $p 2>/dev/null; kill -TERM $p 2>/dev/null; fi; rm -f \"$f\")"
     )
@@ -845,7 +849,7 @@ fn run_control_sync(teardown: &Teardown, script: &str, deadline: Instant) -> Her
 }
 
 fn record_exec_group(command: &str, pidfile: &str) -> String {
-    let quoted = shell_quote(pidfile);
+    let quoted = shell_quote(&shell_path(Path::new(pidfile)));
     format!(
         "{{ echo $$ > {quoted}; }} 2>/dev/null\nif [ -e {quoted}.stop ]; then rm -f {quoted} {quoted}.stop; exit 130; fi\n(\n{command}\n)\n__hermes_exec_rc=$?\nrm -f {quoted}\nexit $__hermes_exec_rc"
     )
@@ -897,6 +901,86 @@ fn strip_cwd_marker(stdout: &mut String) {
     let _ = take_cwd_marker(stdout);
 }
 
+/// Render a native path in the spelling the sandbox's POSIX `bash` accepts.
+///
+/// On Unix the native spelling already is a POSIX path. The Windows sandbox
+/// shell is MSYS/Git Bash, which addresses a local drive as `/c/...`: leaving
+/// `C:\...` inside a script makes backslashes act as glob escapes, so patterns
+/// such as `rm -f 'C:\...\snapshot.tmp.'*` never match even though the file
+/// exists.
+fn shell_path(path: &Path) -> String {
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+    #[cfg(windows)]
+    {
+        let path = hermes_security::strip_windows_verbatim_drive(path);
+        let text = path.to_string_lossy().replace('\\', "/");
+        let mut characters = text.chars();
+        if let (Some(drive), Some(':')) = (characters.next(), characters.next())
+            && drive.is_ascii_alphabetic()
+        {
+            let tail = text.get(2..).unwrap_or_default();
+            let tail = tail.strip_prefix('/').unwrap_or(tail);
+            return if tail.is_empty() {
+                format!("/{}", drive.to_ascii_lowercase())
+            } else {
+                format!("/{}/{}", drive.to_ascii_lowercase(), tail)
+            };
+        }
+        text
+    }
+}
+
+/// Convert the `pwd -P` payload into a native absolute path.
+fn cwd_payload_path(payload: &str) -> Option<PathBuf> {
+    let native = PathBuf::from(payload);
+    if native.is_absolute() {
+        return Some(native);
+    }
+    #[cfg(windows)]
+    {
+        msys_path_to_native(payload)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Convert an MSYS shell path such as `/c/Users/...` to a native drive path.
+#[cfg(windows)]
+fn msys_path_to_native(payload: &str) -> Option<PathBuf> {
+    let path = payload.replace('\\', "/");
+    if path.starts_with("//") {
+        return Some(PathBuf::from(path));
+    }
+    let mut segments = path.split('/');
+    if !segments.next()?.is_empty() {
+        return None;
+    }
+    let first = segments.next()?;
+    if first.eq_ignore_ascii_case("cygdrive") {
+        return drive_letter_path(segments.next()?, segments);
+    }
+    drive_letter_path(first, segments)
+}
+
+/// Build `C:/tail` from an MSYS drive segment and the remaining segments.
+#[cfg(windows)]
+fn drive_letter_path<'a>(drive: &str, tail: impl Iterator<Item = &'a str>) -> Option<PathBuf> {
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let tail: Vec<&str> = tail.collect();
+    Some(PathBuf::from(format!(
+        "{}:/{}",
+        drive.to_ascii_uppercase(),
+        tail.join("/")
+    )))
+}
+
 fn take_cwd_marker(stdout: &mut String) -> Option<PathBuf> {
     let mut marker = None;
     let mut line_start: usize = 0;
@@ -914,10 +998,7 @@ fn take_cwd_marker(stdout: &mut String) -> Option<PathBuf> {
     let payload = &id_and_path[..separator];
     let first_slash = payload.find('/')?;
     let path = payload.get(first_slash..)?.trim_end_matches('\r');
-    let path = PathBuf::from(path);
-    if !path.is_absolute() {
-        return None;
-    }
+    let path = cwd_payload_path(path)?;
     let line_start = stdout
         .get(..prefix_start)?
         .rfind('\n')
@@ -1121,11 +1202,8 @@ mod tests {
         backend.accepts.store(false, Ordering::Release);
         let moved = shell.working_directory(Some(Path::new("project"))).unwrap();
         assert_eq!(moved.used, initial);
-        assert!(
-            shell
-                .working_directory(Some(Path::new("/missing/explicit")))
-                .is_err()
-        );
+        let missing = directory.path().join("missing").join("explicit");
+        assert!(shell.working_directory(Some(&missing)).is_err());
     }
 
     #[test]
@@ -1151,11 +1229,12 @@ mod tests {
 
     #[test]
     fn cwd_marker_is_removed_and_only_absolute_payload_is_accepted() {
-        let mut output = format!("before\n{CWD_MARKER}id/tmp/work{CWD_MARKER}id\n");
-        assert_eq!(
-            take_cwd_marker(&mut output),
-            Some(PathBuf::from("/tmp/work"))
-        );
+        #[cfg(unix)]
+        let (payload, expected) = ("/tmp/work", PathBuf::from("/tmp/work"));
+        #[cfg(windows)]
+        let (payload, expected) = ("/c/tmp/work", PathBuf::from("C:/tmp/work"));
+        let mut output = format!("before\n{CWD_MARKER}id{payload}{CWD_MARKER}id\n");
+        assert_eq!(take_cwd_marker(&mut output), Some(expected));
         assert_eq!(output, "before\n");
         let mut no_marker = "ordinary".to_owned();
         assert_eq!(take_cwd_marker(&mut no_marker), None);

@@ -259,12 +259,14 @@ describe("subagent rollup", () => {
     expect(continued.rows).toMatchObject([
       { childId: "child-1", state: "running", delegationId: "delegation-2" },
     ]);
-    expect(applyGatewayFrame(continued, {
-      type: "subagent_updated",
-      child_id: "child-1",
-      label: "Researcher",
-      state: "running",
-      delegation_id: "delegation-1",
-    })).toBe(continued);
+    expect(
+      applyGatewayFrame(continued, {
+        type: "subagent_updated",
+        child_id: "child-1",
+        label: "Researcher",
+        state: "running",
+        delegation_id: "delegation-1",
+      }),
+    ).toBe(continued);
   });
 });

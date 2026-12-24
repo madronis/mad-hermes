@@ -21,8 +21,8 @@ import {
 } from "@/api/types";
 import { ERROR_TEXT_FALLBACK, ERROR_TEXT_TOO_LARGE, MAX_ERROR_TEXT_BYTES } from "@/lib/errorText";
 import {
-  MAX_PEER_PROMPT_ATTACHMENT_REFS,
   MAX_PEER_PROMPT_ATTACHMENT_REF_CHARS,
+  MAX_PEER_PROMPT_ATTACHMENT_REFS,
   MAX_PEER_PROMPT_TEXT_CHARS,
 } from "@/lib/peerPrompt";
 

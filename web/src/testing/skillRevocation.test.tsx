@@ -52,8 +52,7 @@ describe("revocation-aware web skills", () => {
   });
 
   it("renders duplicate names independently and the entire notice without clamping", async () => {
-    const longNotice =
-      `Revoked skill 'helper' will not load: ${"rotate every token ".repeat(60)}Rotate credentials now. Its files were kept. Remove it with hermes skills uninstall helper.`;
+    const longNotice = `Revoked skill 'helper' will not load: ${"rotate every token ".repeat(60)}Rotate credentials now. Its files were kept. Remove it with hermes skills uninstall helper.`;
     const skills: SkillsResponse = {
       count: 2,
       skills: [

@@ -24,6 +24,15 @@ fn manager(home: &Path) -> SkillManager {
     SkillManager::new(&HermesHome::new(home, "default").unwrap(), Vec::new())
 }
 
+/// Canonical spelling discovery records for a folder.
+///
+/// Windows canonicalization returns the extended-length `\\?\` form and
+/// resolves an 8.3 short tempdir name to its long form, so catalog paths must
+/// be compared through this helper instead of the lexical path a test built.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn write_skill(
     root: &Path,
     relative: &str,
@@ -221,7 +230,7 @@ fn environment_hidden_revoked_rows_remain_config_notices_but_never_picker_choice
     assert_eq!(helper.len(), 2, "{:?}", catalog.entries());
     let revoked_row = helper.iter().find(|entry| entry.revoked.is_some()).unwrap();
     assert!(!revoked_row.visible);
-    assert_eq!(revoked_row.record.path, evil);
+    assert_eq!(revoked_row.record.path, canonical(&evil));
     assert!(revoked_row.revoked.as_deref().unwrap().contains(REASON));
     assert!(revoked_row.revoked.as_deref().unwrap().contains(ACTION));
     assert!(
@@ -235,7 +244,7 @@ fn environment_hidden_revoked_rows_remain_config_notices_but_never_picker_choice
             .discover()
             .unwrap()
             .iter()
-            .any(|record| record.path == evil)
+            .any(|record| record.path == canonical(&evil))
     );
 
     let selected: Vec<_> = catalog
@@ -309,7 +318,7 @@ fn path_targets_clean_duplicate_and_all_name_forms_reject_ambiguous_management()
     let selected = catalog
         .resolve_managed_skill(&manager, "helper", clean_dir.to_str(), Some(&skills))
         .unwrap();
-    assert_eq!(selected, clean_dir);
+    assert_eq!(selected, canonical(clean_dir));
     assert!(manager.read_at(&selected).unwrap().contains("CLEAN"));
     manager
         .rewrite_at(
@@ -398,11 +407,11 @@ fn two_component_nested_names_reject_revoked_ambiguity_and_full_paths_stay_addre
 
     for (relative, expected) in [("a/x/helper", evil), ("z/x/helper", clean)] {
         let found = manager.find(relative).unwrap().unwrap();
-        assert_eq!(found.path, expected);
+        assert_eq!(found.path, canonical(&expected));
         let resolved_dir = catalog
             .resolve_managed_skill(&manager, relative, None, Some(&skills))
             .unwrap();
-        assert_eq!(resolved_dir, expected.parent().unwrap());
+        assert_eq!(resolved_dir, canonical(expected.parent().unwrap()));
     }
 }
 
@@ -473,7 +482,10 @@ fn linked_aliases_keep_distinct_load_names_and_project_links_resolve_to_managed_
     let shared_entry = catalog.find_by_path(&shared_alias).unwrap();
     let shared_managed = shared_entry.managed_record.as_ref().unwrap();
     assert_eq!(shared_managed.name, "shared");
-    assert_eq!(shared_managed.path, skills.join("real/SKILL.md"));
+    assert_eq!(
+        shared_managed.path,
+        canonical(&skills.join("real/SKILL.md"))
+    );
     let resolved = catalog
         .resolve_managed_skill(
             &manager,
@@ -482,13 +494,13 @@ fn linked_aliases_keep_distinct_load_names_and_project_links_resolve_to_managed_
             Some(&skills),
         )
         .unwrap();
-    assert_eq!(resolved, skills.join("real"));
+    assert_eq!(resolved, canonical(&skills.join("real")));
 
     let linked = project_skills.join("mine");
     let resolved = catalog
         .resolve_managed_skill(&manager, "mine", linked.to_str(), Some(&skills))
         .unwrap();
-    assert_eq!(resolved, skills.join("mine"));
+    assert_eq!(resolved, canonical(&skills.join("mine")));
     manager
         .rewrite_at(
             &resolved,
@@ -534,7 +546,7 @@ fn name_only_alias_resolution_uses_the_real_managed_folder_and_fails_closed() {
     let resolved = catalog
         .resolve_managed_skill(&manager, "alias", None, Some(&skills))
         .unwrap();
-    assert_eq!(resolved, target_dir);
+    assert_eq!(resolved, canonical(target_dir));
     assert!(manager.read_at(&resolved).unwrap().contains("MANAGED"));
     assert_eq!(
         manager.set_skill_locked_at(&resolved, true).unwrap(),

@@ -843,8 +843,7 @@ export function OperationsView({
                       typeof skill.category === "string" ? skill.category.trim() : "";
                     const revoked = typeof skill.revoked === "string" ? skill.revoked : "";
                     const description =
-                      revoked ||
-                      (typeof skill.description === "string" ? skill.description : "");
+                      revoked || (typeof skill.description === "string" ? skill.description : "");
                     const hasDescription = description.trim().length > 0;
                     return (
                       <section
@@ -859,9 +858,7 @@ export function OperationsView({
                           </h3>
                           <div className="flex items-center gap-1">
                             {revoked ? <Badge tone="warning">Revoked</Badge> : null}
-                            {category.length > 0 ? (
-                              <Badge tone="accent">{category}</Badge>
-                            ) : null}
+                            {category.length > 0 ? <Badge tone="accent">{category}</Badge> : null}
                           </div>
                         </div>
                         <p

@@ -166,11 +166,16 @@ impl SkillConfigCatalog {
         )
     }
 
-    /// Find the exact catalog row returned for a directory path.
+    /// Find the catalog row for a directory path.
     ///
-    /// A symlink alias whose leaf name and real folder matched an existing row
-    /// during configuration discovery (`discovery_key` deduplication) resolves
-    /// to that same verified catalog row.
+    /// The exact stored spelling wins. A non-symlink path may otherwise name
+    /// the same real folder through a different spelling: on Windows an 8.3
+    /// short name, a `\\?\` verbatim prefix, different case, or mixed path
+    /// separators; on Unix a hard link. Those paths match by
+    /// `configuration_folder_key`, which canonicalizes the target before
+    /// deriving the folder identity. Symlinks do not take that broader route:
+    /// they keep the stricter discovery-key rule below, so a link can select
+    /// only the row whose leaf name and real folder matched during discovery.
     #[must_use]
     pub fn find_by_path(&self, path: &Path) -> Option<&SkillConfigEntry> {
         if let Some(exact) = self
@@ -182,14 +187,19 @@ impl SkillConfigCatalog {
         }
         let is_symlink =
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
-        if !is_symlink {
-            return None;
+        if is_symlink {
+            let leaf = path.file_name()?.to_string_lossy();
+            let key = configuration_folder_key(path);
+            return self.entries.iter().find(|entry| {
+                entry.load_name == leaf.as_ref()
+                    && entry.folder_key().as_deref() == Some(key.as_str())
+            });
         }
-        let leaf = path.file_name()?.to_string_lossy();
-        let key = configuration_folder_key(path);
-        self.entries.iter().find(|entry| {
-            entry.load_name == leaf.as_ref() && entry.folder_key().as_deref() == Some(key.as_str())
-        })
+        let canonical = path.canonicalize().ok()?;
+        let key = configuration_folder_key(&canonical);
+        self.entries
+            .iter()
+            .find(|entry| entry.folder_key().as_deref() == Some(key.as_str()))
     }
 
     /// Reject a name-only operation when multiple real folders match any

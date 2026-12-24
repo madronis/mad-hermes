@@ -7986,6 +7986,10 @@ mod tests {
 
     #[test]
     fn bounded_command_enforces_the_timeout_and_the_output_cap() {
+        // `/bin/sh` does not exist on Windows, so exercise the same bounded
+        // subprocess path through `cmd /C` there. The echo output keeps the
+        // asserted cap prefix identical on both platforms.
+        #[cfg(unix)]
         let quick = run_bounded_command(
             "/bin/sh",
             &["-c", "printf 'hello'"],
@@ -7994,10 +7998,23 @@ mod tests {
             64,
         )
         .unwrap();
+        #[cfg(windows)]
+        let quick = run_bounded_command(
+            "cmd",
+            &["/C", "echo", "hello"],
+            None,
+            Duration::from_secs(5),
+            64,
+        )
+        .unwrap();
         assert!(quick.success);
+        #[cfg(unix)]
         assert_eq!(quick.stdout, b"hello".to_vec());
+        #[cfg(windows)]
+        assert_eq!(quick.stdout, b"hello\r\n".to_vec());
         assert!(!quick.timed_out);
 
+        #[cfg(unix)]
         let capped = run_bounded_command(
             "/bin/sh",
             &["-c", "printf 'abcdefghij'"],
@@ -8006,11 +8023,30 @@ mod tests {
             4,
         )
         .unwrap();
+        #[cfg(windows)]
+        let capped = run_bounded_command(
+            "cmd",
+            &["/C", "echo", "abcdefghij"],
+            None,
+            Duration::from_secs(5),
+            4,
+        )
+        .unwrap();
         assert_eq!(capped.stdout, b"abcd".to_vec());
 
+        #[cfg(unix)]
         let slow = run_bounded_command(
             "/bin/sh",
             &["-c", "sleep 5"],
+            None,
+            Duration::from_millis(120),
+            MAX_SECURITY_OUTPUT_BYTES,
+        )
+        .unwrap();
+        #[cfg(windows)]
+        let slow = run_bounded_command(
+            "cmd",
+            &["/C", "ping", "-n", "3", "127.0.0.1"],
             None,
             Duration::from_millis(120),
             MAX_SECURITY_OUTPUT_BYTES,

@@ -4592,6 +4592,15 @@ mod tests {
         reqwest::Client::builder().no_proxy().build().unwrap()
     }
 
+    /// Canonical spelling of a path as the discovery catalog records it.
+    ///
+    /// Windows canonicalization returns the extended-length `\\?\` form and
+    /// resolves an 8.3 short tempdir name to its long form, so responses must
+    /// be compared against this spelling instead of the lexical test path.
+    fn canonical_path(path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+
     async fn dashboard_fixture_with_options(
         bearer_token: Option<&str>,
         attach_home: bool,
@@ -7732,6 +7741,7 @@ mod tests {
             "{live_skills_text}"
         );
         let live_skills: Value = serde_json::from_str(&live_skills_text).unwrap();
+        let skill_path = canonical_path(&skill_dir);
         assert_eq!(
             live_skills,
             json!({
@@ -7739,7 +7749,7 @@ mod tests {
                     "name": "live-skill",
                     "description": "Live desc",
                     "category": "dev",
-                    "path": skill_dir,
+                    "path": skill_path,
                     "enabled": true,
                     "locked": false,
                 }],
@@ -7805,8 +7815,8 @@ mod tests {
             .unwrap(),
         );
         let fixture = spawn_agent_fixture(agent.clone(), Some("dashboard-token"), true).await;
-        let clean_path = clean_dir.to_string_lossy().into_owned();
-        let evil_path = evil_dir.to_string_lossy().into_owned();
+        let clean_path = canonical_path(&clean_dir).to_string_lossy().into_owned();
+        let evil_path = canonical_path(&evil_dir).to_string_lossy().into_owned();
         let response = client
             .get(format!("{}/api/skills", fixture.base))
             .bearer_auth("dashboard-token")
@@ -7979,8 +7989,11 @@ mod tests {
             .set_skill_locked("mine", true)
             .unwrap();
         let fixture = spawn_agent_fixture(agent.clone(), Some("dashboard-token"), true).await;
-        let managed_path = managed.to_string_lossy().into_owned();
-        let alias_path = alias.to_string_lossy().into_owned();
+        let managed_path = canonical_path(&managed).to_string_lossy().into_owned();
+        let alias_path = canonical_path(&home.skills_dir())
+            .join("alias")
+            .to_string_lossy()
+            .into_owned();
         let assert_pair = |payload: &Value, enabled: bool, locked: bool| {
             let rows = payload["skills"].as_array().unwrap();
             assert_eq!(rows.len(), 2, "{rows:?}");

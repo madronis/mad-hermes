@@ -40,12 +40,7 @@ describe("peer user prompt rendering", () => {
     ]);
 
     // A re-sent frame of the same turn never paints a second row.
-    const replayed = appendPeerUserPrompt(
-      first.messages,
-      START,
-      "2026-01-01T00:00:02Z",
-      false,
-    );
+    const replayed = appendPeerUserPrompt(first.messages, START, "2026-01-01T00:00:02Z", false);
     expect(replayed.appended).toBe(false);
     expect(replayed.messages).toHaveLength(1);
   });

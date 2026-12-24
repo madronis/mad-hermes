@@ -32,7 +32,7 @@ use std::sync::{
 };
 
 use hermes_core::{HermesError, HermesResult};
-use hermes_security::{PathPolicy, Redactor};
+use hermes_security::{PathPolicy, Redactor, strip_windows_verbatim_drive};
 use serde_json::{Map, Value, json};
 
 /// Maximum linked-file bytes served in one view, matching skill documents.
@@ -447,8 +447,13 @@ pub fn serve_skill_file(
     let target = policy.root().join(file_path);
     // Resolve without failing on a missing file (a missing path is a
     // not-found, not an escape), then confine: symlinks (or symlink chains)
-    // that escape the skill's directory tree are refused.
-    let source = match std::fs::canonicalize(&target) {
+    // that escape the skill's directory tree are refused. `PathPolicy` already
+    // stores its root without the exact local-drive `\\?\` prefix Rust adds on
+    // Windows, so strip that prefix from a copy of the resolved source before
+    // the component-wise containment comparison. The canonical spelling is
+    // still the one opened, so the file is read through the exact resolved
+    // path rather than a normalized spelling.
+    let canonical_source = match std::fs::canonicalize(&target) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(failed_skill_file(
@@ -465,6 +470,7 @@ pub fn serve_skill_file(
             ));
         }
     };
+    let source = strip_windows_verbatim_drive(&canonical_source);
     if !source.starts_with(policy.root()) {
         return Ok(failed_skill_file(
             &format!(
@@ -480,24 +486,24 @@ pub fn serve_skill_file(
     // bytes are read from the same file the containment check approved, and
     // read at most one byte past the cap so an oversized file is never read
     // whole into memory.
-    let (file, size) = match hermes_core::open_regular_nofollow(&source, "skill linked file", true)
-    {
-        Ok(Some((file, meta))) => (file, meta.len()),
-        Ok(None) => {
-            return Ok(failed_skill_file(
-                &format!("File '{file_path}' not found in skill '{label}'."),
-                label,
-                file_path,
-            ));
-        }
-        Err(error) => {
-            return Ok(failed_skill_file(
-                &format!("Failed to read '{file_path}': {error}"),
-                label,
-                file_path,
-            ));
-        }
-    };
+    let (file, size) =
+        match hermes_core::open_regular_nofollow(&canonical_source, "skill linked file", true) {
+            Ok(Some((file, meta))) => (file, meta.len()),
+            Ok(None) => {
+                return Ok(failed_skill_file(
+                    &format!("File '{file_path}' not found in skill '{label}'."),
+                    label,
+                    file_path,
+                ));
+            }
+            Err(error) => {
+                return Ok(failed_skill_file(
+                    &format!("Failed to read '{file_path}': {error}"),
+                    label,
+                    file_path,
+                ));
+            }
+        };
     let mut bytes = Vec::new();
     if file
         .take(MAX_LINKED_FILE_BYTES.saturating_add(1) as u64)

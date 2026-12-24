@@ -324,15 +324,9 @@ export function ChatView({
                     title={ref}
                   >
                     {ref.startsWith("@image:") ? (
-                      <ImageIcon
-                        aria-hidden="true"
-                        className="h-3 w-3 shrink-0 text-accent-text"
-                      />
+                      <ImageIcon aria-hidden="true" className="h-3 w-3 shrink-0 text-accent-text" />
                     ) : (
-                      <Paperclip
-                        aria-hidden="true"
-                        className="h-3 w-3 shrink-0 text-accent-text"
-                      />
+                      <Paperclip aria-hidden="true" className="h-3 w-3 shrink-0 text-accent-text" />
                     )}
                     <span className="truncate">{attachmentRefLabel(ref)}</span>
                   </li>

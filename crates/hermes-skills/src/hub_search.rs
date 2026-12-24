@@ -570,7 +570,7 @@ impl<'a> ParallelSearchOptions<'a> {
 /// which source answered first. When the centralized index stood in for the
 /// external registries and found nothing for a non-empty query, those
 /// registries are queried within the same overall timeout, capped at
-/// [`INDEX_MISS_FALLBACK_BUDGET`].
+/// `INDEX_MISS_FALLBACK_BUDGET`.
 pub fn parallel_search_sources(
     sources: &[SharedHubSearchSource],
     options: ParallelSearchOptions<'_>,
