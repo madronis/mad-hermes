@@ -1423,8 +1423,42 @@ fn sanitize_result_url(raw: &str) -> Option<String> {
     let _ = url.set_username("");
     let _ = url.set_password(None);
     url.set_fragment(None);
+    redact_credential_query_values(&mut url);
     let serialized = url.to_string();
     (serialized.len() <= MAX_RESULT_URL_CHARS).then_some(serialized)
+}
+
+/// Replace the value of every credential query pair with `[REDACTED]`.
+///
+/// Non-credential pairs render byte-for-byte: decoding is inspection only, so
+/// their original encoding survives. Both the raw and the percent-decoded key
+/// are compared, matching [`scrub_fallback_query`], so encoded names like
+/// `app%5fkey` cannot dodge the redaction.
+fn redact_credential_query_values(url: &mut Url) {
+    if !url_query_has_credential(url) {
+        return;
+    }
+    let Some(query) = url.query() else {
+        return;
+    };
+    let scrubbed = query
+        .split('&')
+        .map(|pair| {
+            let Some((key, value)) = pair.split_once('=') else {
+                return pair.to_owned();
+            };
+            let decoded_key = percent_decode_query_component(key);
+            let is_credential = is_credential_query_pair(key, value)
+                || is_credential_query_pair(&decoded_key, value);
+            if is_credential {
+                format!("{key}=[REDACTED]")
+            } else {
+                pair.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    url.set_query(Some(&scrubbed));
 }
 
 #[async_trait]
@@ -1683,7 +1717,10 @@ fn html_to_text(input: &str) -> HermesResult<String> {
     let without_unclosed_blocks = replace_pattern(&without_comments, &HTML_UNCLOSED_BLOCK_RE, "")?;
     let with_breaks = replace_pattern(&without_unclosed_blocks, &HTML_BREAK_TAG_RE, "\n")?;
     let without_tags = replace_pattern(&with_breaks, &HTML_TAG_RE, "")?;
-    let decoded = decode_html_entities(&without_tags);
+    // `decode_numeric_entity` only rejects dangerous scalars spelled as numeric
+    // entities, so raw Unicode Tags, bidi overrides, and control characters in
+    // the document must be filtered here before reaching direct callers.
+    let decoded = sanitize_payload_text(&decode_html_entities(&without_tags));
     Ok(normalize_text(&decoded))
 }
 
@@ -2627,6 +2664,36 @@ mod tests {
         assert!(!rendered.contains('\x1b'));
         assert!(!rendered.contains('\u{202e}'));
         assert!(rendered.contains("Ab"), "{rendered}");
+    }
+
+    #[test]
+    fn html_to_text_strips_raw_invisible_and_control_characters() {
+        // Raw scalars in the document body never pass through
+        // `decode_numeric_entity`, so `html_to_text` must filter the decoded
+        // text itself: raw Unicode Tags, bidi RLO, zero-width space, NUL, and
+        // ANSI escapes are prompt-injection vectors.
+        let poisoned = concat!(
+            "<p>keep\u{e0001}\u{e0042}\u{e0070}",
+            "\u{202e}bidi",
+            "\u{200b}zero",
+            "nul\0",
+            "esc\x1b[31m",
+            "</p>"
+        );
+        let text = html_to_text(poisoned).unwrap();
+        for forbidden in [
+            '\u{e0001}',
+            '\u{e0042}',
+            '\u{e0070}',
+            '\u{202e}',
+            '\u{200b}',
+            '\0',
+            '\x1b',
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden:?} in {text:?}");
+        }
+        // Benign text between the stripped scalars survives in reading order.
+        assert_eq!(text, "keepbidizeronulesc[31m");
     }
 
     #[tokio::test]
@@ -3909,6 +3976,34 @@ mod tests {
         }
         let empty = Url::parse("https://api.example.com/search?token=").unwrap();
         assert!(!url_query_has_credential(&empty));
+    }
+
+    #[test]
+    fn sanitize_result_url_redacts_credential_query_parameters() {
+        // Credential values are replaced with the shared `[REDACTED]` marker
+        // while non-credential pairs render byte-for-byte.
+        assert_eq!(
+            sanitize_result_url("https://api.example.com/v1/search?api_key=secret&q=rust"),
+            Some("https://api.example.com/v1/search?api_key=[REDACTED]&q=rust".to_owned())
+        );
+        assert_eq!(
+            sanitize_result_url("https://api.example.com/v1/search?token=abc123"),
+            Some("https://api.example.com/v1/search?token=[REDACTED]".to_owned())
+        );
+        assert_eq!(
+            sanitize_result_url("https://api.example.com/v1/search?q=rust"),
+            Some("https://api.example.com/v1/search?q=rust".to_owned())
+        );
+        // Empty credential values carry no secret and survive unchanged.
+        assert_eq!(
+            sanitize_result_url("https://api.example.com/v1/search?token=&q=rust"),
+            Some("https://api.example.com/v1/search?token=&q=rust".to_owned())
+        );
+        // Percent-encoded credential keys cannot dodge the redaction.
+        assert_eq!(
+            sanitize_result_url("https://api.example.com/p?api%5Fkey=secret&q=rust"),
+            Some("https://api.example.com/p?api%5Fkey=[REDACTED]&q=rust".to_owned())
+        );
     }
 
     #[tokio::test]

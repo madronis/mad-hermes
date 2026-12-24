@@ -75,6 +75,31 @@ fn apply_stdio_environment<I>(
     }
 }
 
+/// Register environment credentials under synthetic `HERMES_MCP_ENV_{slot}` keys.
+///
+/// A synthetic key already holding a distinct caller secret is never
+/// overwritten: the value moves to the next unused slot, so neither the
+/// caller-provided scope entries nor the environment credentials are lost in
+/// either builder chaining order.
+fn insert_mcp_env_secrets(
+    scoped: &mut SecretScope,
+    environment: &BTreeMap<String, zeroize::Zeroizing<String>>,
+) {
+    let mut slot = 0_usize;
+    for value in environment.values() {
+        let mut key = format!("HERMES_MCP_ENV_{slot}");
+        while scoped
+            .get(&key)
+            .is_some_and(|existing| existing.as_str() != value.as_str())
+        {
+            slot = slot.saturating_add(1);
+            key = format!("HERMES_MCP_ENV_{slot}");
+        }
+        let _ = scoped.set(&key, value.as_str());
+        slot = slot.saturating_add(1);
+    }
+}
+
 const RESERVED_BUILTIN_TOOL_NAMES: &[&str] = &[
     "terminal",
     "process_manage",
@@ -1519,18 +1544,29 @@ impl McpStdioClient {
             .as_deref()
             .cloned()
             .unwrap_or_else(SecretScope::in_memory);
-        for (index, value) in environment.values().enumerate() {
-            let _ = scoped.set(&format!("HERMES_MCP_ENV_{index}"), value.as_str());
-        }
+        insert_mcp_env_secrets(&mut scoped, &environment);
         self.secrets = Some(Arc::new(scoped));
         self.environment = environment;
         self
     }
 
     /// Attach the secret scope used to redact stdio transport errors.
+    ///
+    /// Environment credentials registered by [`Self::with_environment`] under
+    /// their synthetic `HERMES_MCP_ENV_{slot}` keys are re-registered on the
+    /// incoming scope, so chaining `.with_environment(...).with_secret_scope(...)`
+    /// keeps both the passed secrets and the child-process environment redacted.
+    /// A caller secret already occupying a synthetic key is never overwritten;
+    /// the environment credential moves to the next unused slot.
     #[must_use]
     pub fn with_secret_scope(mut self, secrets: Arc<SecretScope>) -> Self {
-        self.secrets = Some(secrets);
+        if self.environment.is_empty() {
+            self.secrets = Some(secrets);
+        } else {
+            let mut scoped = (*secrets).clone();
+            insert_mcp_env_secrets(&mut scoped, &self.environment);
+            self.secrets = Some(Arc::new(scoped));
+        }
         self
     }
 
@@ -4673,6 +4709,103 @@ printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"leaked %s"}}\n
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
         let debug = format!("{error_client:?}");
         assert!(!debug.contains(TEST_ENV_VAL), "{debug}");
+    }
+
+    #[test]
+    fn stdio_secret_scope_replacement_keeps_environment_redaction() {
+        // Chaining `.with_environment(...).with_secret_scope(...)` must keep
+        // redacting both the passed scope's secrets and the environment
+        // values registered under `HERMES_MCP_ENV_{index}`: the scope the
+        // second builder replaces must not drop the first one's entries.
+        const ENV_VALUE: &str = "mcp-env-fixture-77";
+        const SCOPE_VALUE: &str = "scope-fixture-88";
+
+        let environment = BTreeMap::from([(
+            "MCP_TEST_ENV_VAL".to_owned(),
+            zeroize::Zeroizing::new(ENV_VALUE.to_owned()),
+        )]);
+        let mut scope = SecretScope::in_memory();
+        scope.set("SCOPE_TOKEN", SCOPE_VALUE).unwrap();
+
+        let client = McpStdioClient::new(
+            format!("run-{SCOPE_VALUE}"),
+            vec![format!("leak-{ENV_VALUE}")],
+        )
+        .with_environment(environment)
+        .with_secret_scope(Arc::new(scope));
+
+        let attached = client.secrets.as_deref().unwrap();
+        assert!(
+            attached
+                .get("HERMES_MCP_ENV_0")
+                .is_some_and(|value| value.as_str() == ENV_VALUE)
+        );
+        assert!(
+            attached
+                .get("SCOPE_TOKEN")
+                .is_some_and(|value| value.as_str() == SCOPE_VALUE)
+        );
+
+        let debug = format!("{client:?}");
+        assert!(!debug.contains(ENV_VALUE), "{debug}");
+        assert!(!debug.contains(SCOPE_VALUE), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[test]
+    fn stdio_environment_secret_registration_never_overwrites_caller_secrets() {
+        // A caller secret already registered under `HERMES_MCP_ENV_0` must
+        // never be overwritten by a distinct environment credential, and the
+        // environment credential must still be registered, in either builder
+        // chaining order: the environment value takes the next free slot.
+        const SCOPE_VALUE: &str = "scope-collision-secret-111";
+        const ENV_VALUE: &str = "env-collision-secret-222";
+
+        let environment = BTreeMap::from([(
+            "MCP_TEST_ENV_VAL".to_owned(),
+            zeroize::Zeroizing::new(ENV_VALUE.to_owned()),
+        )]);
+        let build_scope = || {
+            let mut scope = SecretScope::in_memory();
+            scope.set("HERMES_MCP_ENV_0", SCOPE_VALUE).unwrap();
+            Arc::new(scope)
+        };
+
+        let env_then_scope = McpStdioClient::new(
+            format!("run-{SCOPE_VALUE}"),
+            vec![format!("leak-{ENV_VALUE}")],
+        )
+        .with_environment(environment.clone())
+        .with_secret_scope(build_scope());
+        let scope_then_env = McpStdioClient::new(
+            format!("run-{SCOPE_VALUE}"),
+            vec![format!("leak-{ENV_VALUE}")],
+        )
+        .with_secret_scope(build_scope())
+        .with_environment(environment);
+
+        for (label, client) in [
+            ("with_environment_then_with_secret_scope", env_then_scope),
+            ("with_secret_scope_then_with_environment", scope_then_env),
+        ] {
+            let attached = client.secrets.as_deref().unwrap();
+            assert!(
+                attached
+                    .get("HERMES_MCP_ENV_0")
+                    .is_some_and(|value| value.as_str() == SCOPE_VALUE),
+                "{label}: caller secret was overwritten"
+            );
+            assert!(
+                attached
+                    .get("HERMES_MCP_ENV_1")
+                    .is_some_and(|value| value.as_str() == ENV_VALUE),
+                "{label}: environment secret was dropped"
+            );
+            let debug = format!("{client:?}");
+            assert!(!debug.contains(SCOPE_VALUE), "{label}: {debug}");
+            assert!(!debug.contains(ENV_VALUE), "{label}: {debug}");
+            assert!(debug.contains("[REDACTED]"), "{label}: {debug}");
+        }
     }
 
     #[tokio::test]
