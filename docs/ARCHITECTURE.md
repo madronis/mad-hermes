@@ -88,7 +88,9 @@ flowchart TD
     hermes-gateway --> hermes-cron
     hermes-gateway -.-> hermes-media
     hermes-gateway --> hermes-platforms
+    hermes-gateway --> hermes-providers
     hermes-gateway --> hermes-security
+    hermes-gateway --> hermes-skills
     hermes-gateway --> hermes-storage
     hermes --> hermes-agent
     hermes --> hermes-browser
@@ -133,7 +135,7 @@ Dashed edges are only compiled when their enabling feature is turned on:
 | `hermes-ecosystem` | library | 5 | hermes-core, hermes-security, hermes-skills, hermes-storage, hermes-tools |
 | `hermes-media` | library | 5 | hermes-core, hermes-security, hermes-tools |
 | `hermes-sandbox` | library | 5 | hermes-core, hermes-security, hermes-terminal, hermes-tools |
-| `hermes-gateway` | library | 6 | hermes-agent, hermes-core, hermes-cron, hermes-media, hermes-platforms, hermes-security, hermes-storage |
+| `hermes-gateway` | library | 6 | hermes-agent, hermes-core, hermes-cron, hermes-media, hermes-platforms, hermes-providers, hermes-security, hermes-skills, hermes-storage |
 | `hermes` | binary | 7 | hermes-agent, hermes-browser, hermes-core, hermes-cron, hermes-ecosystem, hermes-gateway, hermes-media, hermes-platforms, hermes-providers, hermes-sandbox, hermes-security, hermes-skills, hermes-storage, hermes-terminal, hermes-tools, hermes-tui |
 
-Totals: 17 crates, 68 edges (67 unconditional, 1 feature-gated).
+Totals: 17 crates, 70 edges (69 unconditional, 1 feature-gated).
