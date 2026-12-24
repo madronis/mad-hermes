@@ -27,6 +27,10 @@ fn validate_env_name(name: &str) -> bool {
     })
 }
 
+/// Maximum UTF-8 byte length of one shared environment prefix, matching the
+/// manifest's environment-name bound.
+const MAX_SHARED_ENV_PREFIX_BYTES: usize = 128;
+
 /// Dashboard presentation for a platform declaration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformDashboard {
@@ -206,6 +210,17 @@ impl PlatformDeclaration {
         })
     }
 
+    /// Every environment name this declaration can probe, across all fields.
+    fn env_names(&self) -> impl Iterator<Item = &str> {
+        self.required_env
+            .iter()
+            .chain(&self.env_enable_credentials)
+            .chain(self.env_value_rules.keys())
+            .chain(self.named_env_fields.iter())
+            .chain(self.dashboard.iter().flat_map(|card| card.env_vars.iter()))
+            .map(String::as_str)
+    }
+
     /// Validate all declarations and require every platform credential in the manifest.
     pub fn validate(&self, manifest_requires_env: &BTreeSet<String>) -> HermesResult<()> {
         if (self.access_policy_case_insensitive || self.access_policy_wildcard)
@@ -215,35 +230,39 @@ impl PlatformDeclaration {
                 "access policy matching options need access_policy".to_owned(),
             ));
         }
-        for name in self
-            .required_env
-            .iter()
-            .chain(&self.env_enable_credentials)
-            .chain(self.env_value_rules.keys())
-            .chain(self.named_env_fields.iter())
-            .chain(self.dashboard.iter().flat_map(|card| card.env_vars.iter()))
-        {
+        for name in self.env_names() {
             if !validate_env_name(name) {
                 return Err(HermesError::Validation(format!(
                     "'{name}' is not an environment variable name"
                 )));
             }
         }
-        for name in &self.required_env {
+        for name in self.env_names() {
             if !manifest_requires_env.contains(name) {
                 return Err(HermesError::Security(format!(
                     "platform credential '{name}' is not declared by the plugin manifest"
                 )));
             }
         }
-        if self
-            .shared_env_prefixes
-            .iter()
-            .any(|prefix| prefix.trim().is_empty())
-        {
-            return Err(HermesError::Validation(
-                "shared environment prefixes must not be empty".to_owned(),
-            ));
+        for prefix in &self.shared_env_prefixes {
+            if prefix.len() < 3
+                || prefix.len() > MAX_SHARED_ENV_PREFIX_BYTES
+                || !prefix.ends_with('_')
+                || !validate_env_name(prefix.trim_end_matches('_'))
+            {
+                return Err(HermesError::Validation(
+                    "shared environment prefixes must end with '_' after a variable name"
+                        .to_owned(),
+                ));
+            }
+            if crate::plugin_sdk::RESERVED_HOST_ENV_PREFIXES
+                .iter()
+                .any(|reserved| prefix.starts_with(reserved))
+            {
+                return Err(HermesError::Security(format!(
+                    "shared environment prefix '{prefix}' belongs to a reserved host family"
+                )));
+            }
         }
         if let Some(policy) = &self.send_policy {
             policy.validate()?;
@@ -339,8 +358,14 @@ impl AccessPolicy {
     }
 
     /// Whether a message may be dispatched into the gateway.
+    ///
+    /// An undeclared policy admits nothing, failing closed exactly like
+    /// [`AccessPolicy::authorized`]; `allow_all` remains the explicit open form.
     pub fn admits(&self, message: &Inbound) -> bool {
-        if !self.declared || self.allow_all {
+        if !self.declared {
+            return false;
+        }
+        if self.allow_all {
             return true;
         }
         match message.chat_type {
@@ -509,6 +534,22 @@ impl Receipt {
     }
 }
 
+/// Upper bound accepted for a transport's requested retry delay, in seconds.
+///
+/// One day, matching the repo's other retry caps, and far below the point where
+/// `Duration::from_secs_f64` would overflow and panic.
+const MAX_RETRY_AFTER_SECS: f64 = 86_400.0;
+
+/// Whether `seconds` is a delay `Duration::from_secs_f64` accepts safely.
+///
+/// The value must be finite, signed positive (rejecting `-0.0`, whose comparison
+/// with `0.0` is otherwise true), and at most `MAX_RETRY_AFTER_SECS`; every
+/// negative, NaN, infinite, or oversized value maps to `None`.
+fn sanitize_retry_after(seconds: f64) -> Option<f64> {
+    (seconds.is_finite() && seconds.is_sign_positive() && seconds <= MAX_RETRY_AFTER_SECS)
+        .then_some(seconds)
+}
+
 /// Normalized send outcome consumed by retry and settlement paths.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SendResult {
@@ -520,7 +561,8 @@ pub struct SendResult {
     pub error: Option<String>,
     /// Whether a fresh whole-message send is allowed.
     pub retryable: bool,
-    /// Delay before a resume or retry, in seconds.
+    /// Delay before a resume or retry, in seconds; never negative, infinite,
+    /// NaN, or above one day.
     pub retry_after: Option<f64>,
     /// Known visible prefix, absent when any earlier part's text is unknown.
     pub delivered_prefix: Option<String>,
@@ -554,11 +596,18 @@ impl SendResult {
     }
 
     /// Delay used by a resume transport, defaulting to one second.
+    ///
+    /// A stored delay that is negative, infinite, NaN, or above one day is
+    /// discarded so it can never reach `Duration::from_secs_f64` and panic.
     pub fn resume_delay(&self) -> Option<f64> {
         if !self.can_resume() {
             return None;
         }
-        Some(self.retry_after.unwrap_or(1.0))
+        Some(
+            self.retry_after
+                .and_then(sanitize_retry_after)
+                .unwrap_or(1.0),
+        )
     }
 }
 
@@ -574,6 +623,7 @@ pub fn send_result(receipt: &Receipt) -> SendResult {
     let visible = !receipt.delivered_ids.is_empty() || !prefix_empty || receipt.uncertain;
     let partial_overflow = !success && visible;
     let permanent = !success && receipt.permanent;
+    let retry_after = receipt.retry_after.and_then(sanitize_retry_after);
     let resume_token = (!success && visible && !receipt.permanent)
         .then(|| receipt.resume_token.clone())
         .flatten();
@@ -589,10 +639,8 @@ pub fn send_result(receipt: &Receipt) -> SendResult {
         retryable: !success
             && !visible
             && !receipt.permanent
-            && (receipt.retry_after.is_some() || receipt.never_sent),
-        retry_after: (!receipt.permanent)
-            .then_some(receipt.retry_after)
-            .flatten(),
+            && (retry_after.is_some() || receipt.never_sent),
+        retry_after: (!receipt.permanent).then_some(retry_after).flatten(),
         delivered_prefix: (partial_overflow && !prefix_empty).then_some(prefix),
         delivered_message_ids: receipt.delivered_ids.clone(),
         continuation_message_ids: receipt
@@ -779,10 +827,46 @@ impl Drop for ConvertedVoiceFile {
     }
 }
 
+/// Whether a conversion output is a private regular file that cannot alias the source.
+///
+/// The converter runs inside the plugin process, so its output is untrusted:
+/// the caller's original file, a symlink to it, or a hardlink of it must never
+/// reach the deleting [`ConvertedVoiceFile`] guard.
+fn converted_copy_is_safe(source: &Path, copy: &Path) -> bool {
+    if copy == source {
+        return false;
+    }
+    let Ok(copy_metadata) = std::fs::symlink_metadata(copy) else {
+        return false;
+    };
+    if !copy_metadata.file_type().is_file() {
+        return false;
+    }
+    if let (Ok(source_canonical), Ok(copy_canonical)) =
+        (std::fs::canonicalize(source), std::fs::canonicalize(copy))
+        && source_canonical == copy_canonical
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(source_metadata) = std::fs::metadata(source)
+            && (source_metadata.dev(), source_metadata.ino())
+                == (copy_metadata.dev(), copy_metadata.ino())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Convert before sending and remove the copy unless the transport took delivery over.
 ///
 /// Failure to convert falls back to the original, exactly like an unavailable
 /// ffmpeg. Send errors also remove the copy, including early-return cleanup.
+/// A converter output that is the source itself, a symlink, or a hardlink of it
+/// is refused instead of deleted.
 pub fn send_opus(
     note: &VoiceNote,
     source_bytes: &[u8],
@@ -795,6 +879,11 @@ pub fn send_opus(
     let Some(copy) = transcode(&note.source) else {
         return send(&note.source);
     };
+    if !converted_copy_is_safe(&note.source, &copy) {
+        return Err(HermesError::Security(
+            "voice conversion must return a separate regular file".to_owned(),
+        ));
+    }
     let cleanup = ConvertedVoiceFile::new(copy);
     let path = cleanup.path().unwrap_or(&note.source);
     let result = send(path)?;
@@ -862,7 +951,10 @@ mod tests {
             .unwrap_err();
         declared.required_env.pop();
         declared
-            .validate(&BTreeSet::from(["KIT_TOKEN".to_owned()]))
+            .validate(&BTreeSet::from([
+                "KIT_TOKEN".to_owned(),
+                "KIT_ENABLE".to_owned(),
+            ]))
             .unwrap();
         assert!(declared.enabled_by_env(&BTreeMap::from([(
             "KIT_ENABLE".to_owned(),
@@ -1129,5 +1221,249 @@ mod tests {
             resolve_target("raw", |_| None, |_| Some(expected.clone()), |_| None),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn undeclared_access_policy_fails_closed_on_every_check() {
+        let inbound = Inbound {
+            chat_id: "chat".to_owned(),
+            user_id: "alice".to_owned(),
+            chat_type: ChatKind::Direct,
+            acl_chat_id: None,
+        };
+        let undeclared = AccessPolicy::default();
+        assert!(!undeclared.admits(&inbound));
+        assert!(!undeclared.authorized(&inbound));
+        let open = AccessPolicy {
+            declared: true,
+            allow_all: true,
+            ..AccessPolicy::default()
+        };
+        assert!(open.admits(&inbound));
+        assert!(open.authorized(&inbound));
+
+        let dirs = tempdir().unwrap();
+        let launch = dirs.path().join("launch");
+        let owner = dirs.path().join("owner");
+        std::fs::create_dir(&launch).unwrap();
+        std::fs::create_dir(&owner).unwrap();
+        std::fs::write(owner.join(".env"), "").unwrap();
+        let owner_policy =
+            OwnerProfilePolicy::new(&owner, &launch, true, ProfileProcessOverlay::default())
+                .unwrap();
+        let connection = PlatformConnection::new(owner_policy, AccessPolicy::default());
+        let borrowed = ProfileCaller::turn(&launch, None);
+        assert!(!connection.intake_allowed(&borrowed, &inbound));
+        assert!(!connection.authorized(&borrowed, &inbound));
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            connection
+                .dispatch(&borrowed, &inbound, |_home| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(7)
+                })
+                .unwrap(),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn undeclared_env_probing_fields_and_broad_prefixes_are_refused() {
+        let manifest = BTreeSet::from(["KIT_TOKEN".to_owned()]);
+        let base = PlatformDeclaration::new("kit", "Kit").unwrap();
+        let mut enable = base.clone();
+        enable.env_enable_credentials = vec!["KIT_ENABLE".to_owned()];
+        assert!(matches!(
+            enable.validate(&manifest),
+            Err(HermesError::Security(_))
+        ));
+        let mut rules = base.clone();
+        rules.env_value_rules.insert(
+            "KIT_RULE".to_owned(),
+            PlatformEnvRule::new("required", |value| !value.is_empty()),
+        );
+        assert!(matches!(
+            rules.validate(&manifest),
+            Err(HermesError::Security(_))
+        ));
+        let mut named = base.clone();
+        named.named_env_fields = vec!["KIT_FIELD".to_owned()];
+        assert!(matches!(
+            named.validate(&manifest),
+            Err(HermesError::Security(_))
+        ));
+        let mut dashboard = base.clone();
+        dashboard.dashboard = Some(PlatformDashboard {
+            env_vars: vec!["KIT_SHOW".to_owned()],
+            ..PlatformDashboard::default()
+        });
+        assert!(matches!(
+            dashboard.validate(&manifest),
+            Err(HermesError::Security(_))
+        ));
+        let mut broad = base.clone();
+        broad.shared_env_prefixes = vec!["A".to_owned()];
+        assert!(matches!(
+            broad.validate(&manifest),
+            Err(HermesError::Validation(_))
+        ));
+        broad.shared_env_prefixes = vec!["A_".to_owned()];
+        assert!(matches!(
+            broad.validate(&manifest),
+            Err(HermesError::Validation(_))
+        ));
+        for reserved in ["HERMES_", "LD_", "DYLD_", "XDG_", "PYTHON_", "LD_LIBRARY_"] {
+            broad.shared_env_prefixes = vec![reserved.to_owned()];
+            assert!(matches!(
+                broad.validate(&manifest),
+                Err(HermesError::Security(_))
+            ));
+        }
+        broad.shared_env_prefixes = vec![format!("{}_", "K".repeat(MAX_SHARED_ENV_PREFIX_BYTES))];
+        assert!(matches!(
+            broad.validate(&manifest),
+            Err(HermesError::Validation(_))
+        ));
+        broad.shared_env_prefixes =
+            vec![format!("{}_", "K".repeat(MAX_SHARED_ENV_PREFIX_BYTES - 1))];
+        assert!(broad.validate(&manifest).is_ok());
+        let mut narrow = base.clone();
+        narrow.shared_env_prefixes = vec!["KIT_".to_owned()];
+        assert!(narrow.validate(&manifest).is_ok());
+        let mut probing = base.clone();
+        probing.env_enable_credentials = vec!["KIT_TOKEN".to_owned()];
+        assert!(probing.validate(&manifest).is_ok());
+    }
+
+    #[test]
+    fn invalid_retry_after_values_never_reach_a_duration() {
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            86_401.0,
+            2e19,
+            1e308,
+            f64::MAX,
+        ] {
+            let receipt = Receipt {
+                retry_after: Some(invalid),
+                never_sent: true,
+                ..Receipt::default()
+            };
+            let result = send_result(&receipt);
+            assert_eq!(result.retry_after, None);
+            assert_eq!(sanitize_retry_after(invalid), None);
+            let stored = SendResult {
+                partial_overflow: true,
+                resume_token: Some("token".to_owned()),
+                retry_after: Some(invalid),
+                ..SendResult::default()
+            };
+            assert_eq!(stored.resume_delay(), Some(1.0));
+        }
+        for valid in [0.0, 2.5, 86_400.0] {
+            let receipt = Receipt {
+                retry_after: Some(valid),
+                never_sent: true,
+                ..Receipt::default()
+            };
+            let result = send_result(&receipt);
+            assert_eq!(result.retry_after, Some(valid));
+            assert!(result.retryable);
+            let stored = SendResult {
+                partial_overflow: true,
+                resume_token: Some("token".to_owned()),
+                retry_after: Some(valid),
+                ..SendResult::default()
+            };
+            assert_eq!(stored.resume_delay(), Some(valid));
+        }
+        let unsanitized = Receipt {
+            retry_after: Some(f64::NAN),
+            ..Receipt::default()
+        };
+        assert!(!send_result(&unsanitized).retryable);
+    }
+
+    #[test]
+    fn send_opus_refuses_conversion_outputs_that_alias_the_source() {
+        let dirs = tempdir().unwrap();
+        let original = dirs.path().join("voice.wav");
+        std::fs::write(&original, b"wave").unwrap();
+        let note = VoiceNote {
+            source: original.clone(),
+            is_voice: true,
+        };
+        let refused = send_opus(
+            &note,
+            b"wave",
+            |_| Some(original.clone()),
+            |_| Ok(Receipt::default()),
+        );
+        assert!(matches!(refused, Err(HermesError::Security(_))));
+        assert!(original.exists());
+        let dotted = dirs.path().join("./voice.wav");
+        let aliased = send_opus(
+            &note,
+            b"wave",
+            |_| Some(dotted.clone()),
+            |_| Ok(Receipt::default()),
+        );
+        assert!(matches!(aliased, Err(HermesError::Security(_))));
+        assert!(original.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn send_opus_refuses_symlink_conversion_outputs() {
+        let dirs = tempdir().unwrap();
+        let original = dirs.path().join("voice.wav");
+        std::fs::write(&original, b"wave").unwrap();
+        let target = dirs.path().join("opus.ogg");
+        std::fs::write(&target, b"opus").unwrap();
+        let link = dirs.path().join("link.ogg");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let note = VoiceNote {
+            source: original.clone(),
+            is_voice: true,
+        };
+        let refused = send_opus(
+            &note,
+            b"wave",
+            |_| Some(link.clone()),
+            |_| Ok(Receipt::default()),
+        );
+        assert!(matches!(refused, Err(HermesError::Security(_))));
+        let link_metadata = std::fs::symlink_metadata(&link).unwrap();
+        assert!(link_metadata.file_type().is_symlink());
+        assert!(target.exists());
+        assert!(original.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn send_opus_refuses_hardlinked_conversion_outputs() {
+        let dirs = tempdir().unwrap();
+        let original = dirs.path().join("voice.wav");
+        std::fs::write(&original, b"wave").unwrap();
+        let alias = dirs.path().join("alias.ogg");
+        std::fs::hard_link(&original, &alias).unwrap();
+        let note = VoiceNote {
+            source: original.clone(),
+            is_voice: true,
+        };
+        let refused = send_opus(
+            &note,
+            b"wave",
+            |_| Some(alias.clone()),
+            |_| Ok(Receipt::default()),
+        );
+        assert!(matches!(refused, Err(HermesError::Security(_))));
+        assert!(original.exists());
+        assert!(alias.exists());
     }
 }

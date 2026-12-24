@@ -231,21 +231,21 @@ impl StoredMessage {
             return None;
         }
         let mut text = projected.map_or_else(|| self.raw_text(), str::to_owned);
-        if self.role == "user" {
-            if text.trim_start().starts_with("[System:") {
-                return None;
-            }
-            if self.display_kind == MessageDisplayKind::Steering {
-                text = self.steered_text.clone().unwrap_or(text);
-            }
-            if self.display_kind == MessageDisplayKind::WithheldPrompt {
-                text = self.withheld_text.clone().unwrap_or(text);
-            }
-            if self.display_kind == MessageDisplayKind::SkillInvocation
-                && let Some(command) = &self.skill_invocation
-            {
-                command.clone_into(&mut text);
-            }
+        if text
+            .trim_start()
+            .get(..8)
+            .is_some_and(|probe| probe.eq_ignore_ascii_case("[system:"))
+        {
+            return None;
+        }
+        if self.role == "user" && self.display_kind == MessageDisplayKind::Steering {
+            text = self.steered_text.clone().unwrap_or(text);
+        }
+        if self.display_kind == MessageDisplayKind::WithheldPrompt {
+            text = self.withheld_text.clone()?;
+        }
+        if self.display_kind == MessageDisplayKind::SkillInvocation {
+            text = self.skill_invocation.clone()?;
         }
         if text.trim().is_empty() && !self.has_media() && self.role != "tool" {
             return None;
@@ -427,6 +427,7 @@ impl SessionReader {
             return Ok(Vec::new());
         }
         let snapshot = self.read()?;
+        let index = SessionIndex::new(&snapshot);
         let mut candidates: Vec<&StoredSession> = snapshot
             .sessions
             .iter()
@@ -457,7 +458,7 @@ impl SessionReader {
             let key = if session.info.source == "tool" {
                 session.info.session_id.clone()
             } else {
-                compression_lineage(&snapshot, &session.info.session_id)
+                compression_lineage(&index, &session.info.session_id)
                     .first()
                     .cloned()
                     .unwrap_or_else(|| session.info.session_id.clone())
@@ -495,10 +496,14 @@ impl SessionReader {
     pub fn lineage(&self, session_id: &str) -> SessionStoreResult<Vec<String>> {
         validate_session_id(session_id)?;
         let snapshot = self.read()?;
-        Ok(compression_lineage(&snapshot, session_id))
+        let index = SessionIndex::new(&snapshot);
+        Ok(compression_lineage(&index, session_id))
     }
 
     /// Read transcript rows oldest first with newest-row pagination.
+    ///
+    /// An omitted limit reads at most [`MAX_SESSION_ROWS`] newest rows, and the
+    /// stored rows are sliced by reference before any clone.
     pub fn transcript(
         &self,
         session_id: &str,
@@ -507,22 +512,20 @@ impl SessionReader {
         view: TranscriptView,
     ) -> SessionStoreResult<Vec<SessionMessage>> {
         validate_session_id(session_id)?;
-        if let Some(limit) = limit {
-            validate_window(limit, offset)?;
-        }
+        let limit = limit.unwrap_or(MAX_SESSION_ROWS);
+        validate_window(limit, offset)?;
         let snapshot = self.read()?;
         let Some(session) = find_session(&snapshot, session_id) else {
             return Ok(Vec::new());
         };
-        let mut rows: Vec<StoredMessage> = session
+        let mut rows: Vec<&StoredMessage> = session
             .messages
             .iter()
             .filter(|message| view == TranscriptView::Display || message.active)
-            .cloned()
             .collect();
         rows.sort_by_key(|message| message.id);
         let end = rows.len().saturating_sub(offset);
-        let start = limit.map_or(0, |limit| end.saturating_sub(limit));
+        let start = end.saturating_sub(limit);
         Ok(rows
             .get(start..end)
             .unwrap_or_default()
@@ -560,17 +563,18 @@ impl SessionReader {
             return Ok(BTreeMap::new());
         }
         let snapshot = self.read()?;
+        let index = SessionIndex::new(&snapshot);
         let shorten = roles.is_some_and(|roles| !roles.contains("tool"));
         let mut found = BTreeMap::new();
         for id in unique {
-            if find_session(&snapshot, &id).is_none() {
+            if index.get(&id).is_none() {
                 continue;
             }
-            let direct = latest_shown(&snapshot, std::slice::from_ref(&id), roles, shorten);
+            let direct = latest_shown(&index, std::slice::from_ref(&id), roles, shorten);
             let message = direct.or_else(|| {
-                let lineage = compression_lineage(&snapshot, &id);
+                let lineage = compression_lineage(&index, &id);
                 (lineage.len() > 1)
-                    .then(|| latest_shown(&snapshot, &lineage, roles, shorten))
+                    .then(|| latest_shown(&index, &lineage, roles, shorten))
                     .flatten()
             });
             if let Some(message) = message {
@@ -582,13 +586,13 @@ impl SessionReader {
 }
 
 fn latest_shown(
-    snapshot: &ProfileSessionSnapshot,
+    index: &SessionIndex<'_>,
     lineage: &[String],
     roles: Option<&BTreeSet<String>>,
     shorten: bool,
 ) -> Option<SessionMessage> {
     for id in lineage.iter().rev() {
-        let Some(session) = find_session(snapshot, id) else {
+        let Some(session) = index.get(id) else {
             continue;
         };
         let mut rows: Vec<&StoredMessage> = session.messages.iter().collect();
@@ -635,17 +639,45 @@ fn find_session<'a>(snapshot: &'a ProfileSessionSnapshot, id: &str) -> Option<&'
         .find(|session| session.info.session_id == id)
 }
 
-fn compression_lineage(snapshot: &ProfileSessionSnapshot, id: &str) -> Vec<String> {
-    let Some(target) = find_session(snapshot, id) else {
+/// Session-ID index for O(log n) lookups over one read snapshot.
+///
+/// Built once per listing, lineage, or last-message call, so walking parent hops
+/// does not rescan the whole snapshot for every step.
+struct SessionIndex<'a> {
+    sessions: &'a [StoredSession],
+    by_id: BTreeMap<&'a str, &'a StoredSession>,
+}
+
+impl<'a> SessionIndex<'a> {
+    fn new(snapshot: &'a ProfileSessionSnapshot) -> Self {
+        let mut by_id = BTreeMap::new();
+        for session in &snapshot.sessions {
+            by_id
+                .entry(session.info.session_id.as_str())
+                .or_insert(session);
+        }
+        Self {
+            sessions: &snapshot.sessions,
+            by_id,
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<&'a StoredSession> {
+        self.by_id.get(id).copied()
+    }
+}
+
+fn compression_lineage(index: &SessionIndex<'_>, id: &str) -> Vec<String> {
+    let Some(target) = index.get(id) else {
         return Vec::new();
     };
     if target.info.source == "tool" {
-        return rotation_lineage(snapshot, target);
+        return rotation_lineage(index, target);
     }
-    lineage_to_root(snapshot, target)
+    lineage_to_root(index, target)
 }
 
-fn lineage_to_root(snapshot: &ProfileSessionSnapshot, target: &StoredSession) -> Vec<String> {
+fn lineage_to_root(index: &SessionIndex<'_>, target: &StoredSession) -> Vec<String> {
     let mut current = Some(target);
     let mut reverse = Vec::new();
     let mut seen = BTreeSet::new();
@@ -659,7 +691,7 @@ fn lineage_to_root(snapshot: &ProfileSessionSnapshot, target: &StoredSession) ->
                 .info
                 .parent_session_id
                 .as_deref()
-                .and_then(|parent| find_session(snapshot, parent)),
+                .and_then(|parent| index.get(parent)),
             _ => None,
         };
     }
@@ -667,13 +699,13 @@ fn lineage_to_root(snapshot: &ProfileSessionSnapshot, target: &StoredSession) ->
     reverse
 }
 
-fn rotation_lineage(snapshot: &ProfileSessionSnapshot, target: &StoredSession) -> Vec<String> {
-    let root = lineage_to_root(snapshot, target);
+fn rotation_lineage(index: &SessionIndex<'_>, target: &StoredSession) -> Vec<String> {
+    let root = lineage_to_root(index, target);
     let Some(root_id) = root.first() else {
         return vec![target.info.session_id.clone()];
     };
     let mut lineage = Vec::new();
-    let mut current = find_session(snapshot, root_id);
+    let mut current = index.get(root_id);
     let mut seen = BTreeSet::new();
     while let Some(session) = current {
         if !seen.insert(session.info.session_id.clone()) {
@@ -683,7 +715,7 @@ fn rotation_lineage(snapshot: &ProfileSessionSnapshot, target: &StoredSession) -
         if session.end_reason.as_deref() != Some("compression") {
             break;
         }
-        let mut children: Vec<&StoredSession> = snapshot
+        let mut children: Vec<&StoredSession> = index
             .sessions
             .iter()
             .filter(|child| {
@@ -1006,18 +1038,14 @@ mod tests {
         let reader = reader(vec![session]);
         let ids = ["s".to_owned()];
         let user_only = BTreeSet::from(["user".to_owned()]);
-        assert!(
-            reader
-                .last_messages(&ids, Some(&user_only))
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            reader.last_messages(&ids, Some(&user_only)).unwrap(),
+            BTreeMap::new()
         );
         let no_tools = BTreeSet::from(["assistant".to_owned()]);
-        assert!(
-            reader
-                .last_messages(&ids, Some(&no_tools))
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            reader.last_messages(&ids, Some(&no_tools)).unwrap(),
+            BTreeMap::new()
         );
         assert_eq!(
             reader
@@ -1098,5 +1126,52 @@ mod tests {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         assert_ne!(configure_sqlite(&connection, true).unwrap(), "");
         assert_eq!(CURATED_MEMORY_DELIMITER, "\n§\n");
+    }
+
+    #[test]
+    fn withheld_and_skill_rows_never_leak_raw_text_in_any_role() {
+        for role in ["user", "assistant", "system", "developer"] {
+            let mut withheld = StoredMessage::text(1, role, "hidden model input");
+            withheld.display_kind = MessageDisplayKind::WithheldPrompt;
+            assert_eq!(withheld.shown(), None);
+            withheld.withheld_text = Some("typed by the user".to_owned());
+            assert_eq!(
+                withheld.shown().map(|row| row.text),
+                Some("typed by the user".to_owned())
+            );
+
+            let mut skill = StoredMessage::text(2, role, "expanded skill body");
+            skill.display_kind = MessageDisplayKind::SkillInvocation;
+            assert_eq!(skill.shown(), None);
+            skill.skill_invocation = Some("/work fix it".to_owned());
+            assert_eq!(
+                skill.shown().map(|row| row.text),
+                Some("/work fix it".to_owned())
+            );
+
+            let notice = StoredMessage::text(3, role, "[System: internal notice]");
+            assert_eq!(notice.shown(), None);
+            for suppressed in [
+                "[system: quiet]",
+                "  [SYSTEM: quiet]",
+                "\t[sYsTeM: quiet]",
+                "\n[system: quiet]",
+            ] {
+                let bypass = StoredMessage::text(4, role, suppressed);
+                assert_eq!(bypass.shown(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn last_messages_hides_withheld_assistant_rows_without_fallback() {
+        let mut session = StoredSession::new("s", "telegram", 1.0);
+        at(&mut session, StoredMessage::text(1, "user", "question"));
+        let mut withheld = StoredMessage::text(2, "assistant", "hidden model input");
+        withheld.display_kind = MessageDisplayKind::WithheldPrompt;
+        at(&mut session, withheld);
+        let reader = reader(vec![session]);
+        let last = reader.last_messages(&["s".to_owned()], None).unwrap();
+        assert_eq!(last.get("s").unwrap().text, "question");
     }
 }
