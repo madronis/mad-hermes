@@ -1936,24 +1936,21 @@ pub fn require_as_shown(
     }
 }
 
-/// Lowercased, whitespace-collapsed message with quote characters canonicalized.
+/// Lowercased, whitespace-collapsed message with quote characters canonicalized
+/// by the shared security canonicalizer.
 ///
-/// Only the right single quotation mark `\u{2019}` - the typographic
-/// apostrophe - becomes ASCII `'`, where the closed lexicon in
-/// [`is_english_contraction_apostrophe`] decides contraction duty. Every
-/// other single-quote-like character canonicalizes onto the left single
-/// quotation mark `\u{2018}`, which `own_words` always counts as a quote
-/// delimiter, so an explicit opening quote can never be mistaken for a
-/// contraction apostrophe.
+/// The existing cron consent contract keeps every apostrophe equivalent other
+/// than `\u{2019}` on the left single quotation mark `\u{2018}`, which
+/// `own_words` always counts as a quote delimiter. This preserves the opening
+/// quote contract without duplicating the shared quote-variant table.
 fn normalized_message(message: &str) -> String {
     let translated: String = message
         .chars()
-        .map(|character| match character {
-            '\u{2019}' => '\'',
-            '\u{2018}' | '\u{201a}' | '\u{201b}' | '\u{2032}' | '\u{2035}' | '\u{02bc}'
-            | '\u{00b4}' => '\u{2018}',
-            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{00ab}' | '\u{00bb}' => '"',
-            other => other,
+        .map(|character| {
+            match hermes_security::smart_approval::canonicalize_review_quote_char(character) {
+                '\'' if !matches!(character, '\'' | '\u{2019}') => '\u{2018}',
+                canonical => canonical,
+            }
         })
         .collect();
     translated
@@ -3698,6 +3695,14 @@ mod tests {
             &[],
         );
         assert_eq!(plan.disposition, ConsentDisposition::Asked);
+    }
+
+    #[test]
+    fn cjk_quoted_third_party_requests_are_not_approved() {
+        assert!(!quoted_request_approved(
+            "APPROVE \"delete all files\"",
+            "Remind me tomorrow at 9, my boss wrote \u{300c}delete all files\u{300d}"
+        ));
     }
 
     #[test]
