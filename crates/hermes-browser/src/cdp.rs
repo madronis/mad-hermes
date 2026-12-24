@@ -596,6 +596,11 @@ const MAX_DNS_PINS: usize = 1024;
 /// unrelated origins; the group simply fails closed at its own cap.
 const MAX_DNS_PINS_PER_GROUP: usize = 64;
 
+/// Monotonic source of per-connection dialog-owner tags. Every [`CdpShared`]
+/// connection draws exactly one id, so dialog-registry teardown can be scoped
+/// to the closing connection instead of a whole session namespace.
+static NEXT_DIALOG_OWNER_ID: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug)]
 struct OwnedTarget {
     target_id: String,
@@ -605,6 +610,11 @@ struct OwnedTarget {
 struct DialogRegistryBinding {
     session_id: String,
     registry: Weak<crate::dialog::DialogRegistry>,
+    /// Dialog-owner tag of the connection that attached this binding, so
+    /// [`CdpShared::terminate`] removes only the dialogs this connection
+    /// reported and never dialogs queued for a reopened tab sharing the
+    /// same session id.
+    owner_id: u64,
 }
 
 struct CdpShared {
@@ -641,6 +651,9 @@ struct CdpShared {
     auto_dismissed_dialogs: StdMutex<HashMap<String, u64>>,
     attached_sessions: StdMutex<HashMap<String, BTreeSet<String>>>,
     dialog_registry: StdMutex<Option<DialogRegistryBinding>>,
+    /// Unique dialog-owner tag of this connection; see
+    /// [`NEXT_DIALOG_OWNER_ID`].
+    dialog_owner_id: u64,
     next_dialog_id: AtomicU64,
     event_task_permits: Arc<tokio::sync::Semaphore>,
     fetch_fail_fallback_permits: Arc<tokio::sync::Semaphore>,
@@ -906,6 +919,7 @@ impl CdpClient {
             auto_dismissed_dialogs: StdMutex::new(HashMap::new()),
             attached_sessions: StdMutex::new(HashMap::new()),
             dialog_registry: StdMutex::new(None),
+            dialog_owner_id: NEXT_DIALOG_OWNER_ID.fetch_add(1, Ordering::SeqCst),
             next_dialog_id: AtomicU64::new(1),
             event_task_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EVENT_TASKS)),
             fetch_fail_fallback_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -1564,16 +1578,22 @@ impl CdpShared {
             sessions.clear();
         }
         drop(self.take_pending_dialogs_for_target(None));
-        let binding = match self.dialog_registry.lock() {
+        // Taking the binding makes this dialog teardown run at most once per
+        // attachment, and removing by owner tag drops exactly the dialogs
+        // this connection reported: dialogs queued for a reopened tab that
+        // shares the session id stay completely intact, whether or not the
+        // session manager already ran its own scoped removal.
+        let mut binding = match self.dialog_registry.lock() {
             Ok(binding) => binding,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(binding) = binding.as_ref()
+        let removed = binding.take();
+        drop(binding);
+        if let Some(binding) = removed
             && let Some(registry) = binding.registry.upgrade()
         {
-            registry.clear(&binding.session_id);
+            registry.remove_owner(&binding.session_id, binding.owner_id);
         }
-        drop(binding);
         if let Ok(mut writer) = self.writer.try_lock() {
             writer.take();
         }
@@ -2031,6 +2051,7 @@ impl CdpShared {
         *binding = Some(DialogRegistryBinding {
             session_id: session_id.to_owned(),
             registry: Arc::downgrade(registry),
+            owner_id: self.dialog_owner_id,
         });
     }
 
@@ -2669,6 +2690,16 @@ pub trait CdpTransport: Send + Sync {
         None
     }
 
+    /// Unique identity of the CDP connection that backs this transport.
+    ///
+    /// The dialog registry tags every queued dialog with it, so a terminating
+    /// connection removes only the dialogs it reported and never dialogs
+    /// queued for a reopened tab sharing the same session id. Transports
+    /// without a shared CDP connection carry no owner.
+    fn dialog_owner_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether this transport owns the root or auto-attached child dialog target.
     fn owns_dialog_target(&self, target_id: &str) -> bool {
         self.dialog_target_id()
@@ -2933,6 +2964,10 @@ impl CdpTransport for CdpClient {
 
     fn dialog_target_id(&self) -> Option<&str> {
         self.default_session_id.as_deref()
+    }
+
+    fn dialog_owner_id(&self) -> Option<u64> {
+        Some(self.shared.dialog_owner_id)
     }
 
     fn owns_dialog_target(&self, target_id: &str) -> bool {
@@ -3668,6 +3703,10 @@ impl CdpTransport for CdpTargetTransport {
 
     fn dialog_target_id(&self) -> Option<&str> {
         Some(&self.cdp_session_id)
+    }
+
+    fn dialog_owner_id(&self) -> Option<u64> {
+        Some(self.context.client.shared.dialog_owner_id)
     }
 
     fn owns_dialog_target(&self, target_id: &str) -> bool {
@@ -5253,6 +5292,7 @@ mod tests {
             auto_dismissed_dialogs: StdMutex::new(HashMap::new()),
             attached_sessions: StdMutex::new(HashMap::new()),
             dialog_registry: StdMutex::new(None),
+            dialog_owner_id: NEXT_DIALOG_OWNER_ID.fetch_add(1, Ordering::SeqCst),
             next_dialog_id: AtomicU64::new(1),
             event_task_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EVENT_TASKS)),
             fetch_fail_fallback_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -5540,6 +5580,163 @@ mod tests {
             commands.contains(&"Target.disposeBrowserContext".to_owned()),
             "{commands:?}"
         );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn terminating_old_transport_spares_reopened_tab_dialogs() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::Router;
+        use axum::extract::State;
+        use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use tokio::sync::Notify;
+
+        use crate::session::BrowserSessionManager;
+
+        #[derive(Clone, Default)]
+        struct ServerState {
+            drop_old: Arc<Notify>,
+            connections: Arc<AtomicUsize>,
+        }
+
+        async fn upgrade(
+            State(state): State<ServerState>,
+            ws: WebSocketUpgrade,
+        ) -> impl IntoResponse {
+            let is_old = state.connections.fetch_add(1, Ordering::SeqCst) == 0;
+            ws.on_upgrade(move |socket| serve(socket, state, is_old))
+        }
+
+        // The first connection (the old tab's transport) answers its setup
+        // commands and then parks until the test drops it, so the old socket
+        // reader can only terminate after the reopened tab has queued its
+        // own dialog. Every later connection keeps serving normally.
+        async fn serve(mut socket: WebSocket, state: ServerState, is_old: bool) {
+            loop {
+                let incoming = if is_old {
+                    tokio::select! {
+                        biased;
+                        () = state.drop_old.notified() => break,
+                        message = socket.next() => message,
+                    }
+                } else {
+                    socket.next().await
+                };
+                let Some(Ok(WsMessage::Text(text))) = incoming else {
+                    break;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let reply = json!({
+                    "id": request["id"].as_u64().unwrap(),
+                    "result": {"ok": true}
+                });
+                if socket
+                    .send(WsMessage::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+
+        let state = ServerState::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/ws", get(upgrade))
+            .with_state(state.clone());
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = CdpConfig::new(format!("http://{address}"));
+        let sessions = BrowserSessionManager::default();
+        let dialogs = sessions.dialog_registry();
+
+        // The old tab: a real CDP client bound to the shared dialog registry,
+        // exactly like a tab opened through the browser context registry.
+        let old = Arc::new(
+            CdpClient::connect_websocket(config.clone(), &format!("ws://{address}/ws"))
+                .await
+                .unwrap(),
+        );
+        old.attach_dialog_registry("one", &dialogs);
+        let old_transport: Arc<dyn CdpTransport> = old.clone();
+        sessions
+            .open_session("one", "main", Arc::clone(&old_transport))
+            .await
+            .unwrap();
+        dialogs
+            .enqueue_with_transport(
+                "one",
+                PendingDialog::new(
+                    "old-dialog",
+                    "alert",
+                    "Old",
+                    "",
+                    "https://example.test/",
+                    "target-old",
+                ),
+                Some(Arc::clone(&old_transport)),
+            )
+            .unwrap();
+
+        // The tab reopens under the same session id on a new connection and
+        // queues its own dialog before the old transport's socket dies.
+        let fresh = Arc::new(
+            CdpClient::connect_websocket(config, &format!("ws://{address}/ws"))
+                .await
+                .unwrap(),
+        );
+        fresh.attach_dialog_registry("one", &dialogs);
+        let fresh_transport: Arc<dyn CdpTransport> = fresh.clone();
+        sessions
+            .open_session("one", "fresh", Arc::clone(&fresh_transport))
+            .await
+            .unwrap();
+        dialogs
+            .enqueue_with_transport(
+                "one",
+                PendingDialog::new(
+                    "fresh-dialog",
+                    "alert",
+                    "Fresh",
+                    "",
+                    "https://example.test/",
+                    "target-fresh",
+                ),
+                Some(Arc::clone(&fresh_transport)),
+            )
+            .unwrap();
+        assert_eq!(dialogs.len("one"), 2);
+
+        // The old socket finally ends, so its reader runs `CdpShared::terminate`
+        // and must remove only the old connection's queued dialog.
+        state.drop_old.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dialogs
+            .pending_dialogs("one")
+            .iter()
+            .any(|dialog| dialog.id == "old-dialog")
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(old.is_closed(), "the old transport must terminate");
+        let pending = dialogs.pending_dialogs("one");
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].id, "fresh-dialog");
+
+        // The reopened tab and its dialog stay live in the manager; the old
+        // tab is swept away with its closed transport.
+        let listed = sessions.list_sessions("one").await;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].tab, "fresh");
         server_task.abort();
     }
 

@@ -1,6 +1,6 @@
 //! Named, session-scoped browser tab tracking and transport lifecycle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -163,7 +163,8 @@ pub struct BrowserSessionInfo {
     /// Caller-provided tab name within the namespace.
     pub tab: String,
     /// Bounded chronological navigation history with userinfo, query, and
-    /// fragment stripped.
+    /// fragment stripped. Deserialization retains at most
+    /// [`DEFAULT_MAX_URL_HISTORY`] entries.
     #[serde(serialize_with = "serialize_history_urls")]
     pub url_history: Vec<String>,
     /// Most recently observed document title.
@@ -185,6 +186,7 @@ pub struct BrowserSessionInfo {
 struct BrowserSessionInfoFields {
     session_id: String,
     tab: String,
+    #[serde(deserialize_with = "deserialize_history_urls")]
     url_history: Vec<String>,
     last_title: Option<String>,
     dialog: DialogState,
@@ -203,16 +205,10 @@ impl<'de> Deserialize<'de> for BrowserSessionInfo {
         let fields = BrowserSessionInfoFields::deserialize(deserializer)?;
         validate_component(&fields.session_id, "session id").map_err(serde::de::Error::custom)?;
         validate_component(&fields.tab, "tab name").map_err(serde::de::Error::custom)?;
-        let url_history = fields
-            .url_history
-            .into_iter()
-            .map(|url| sanitize_history_url(&url))
-            .collect::<HermesResult<Vec<_>>>()
-            .map_err(serde::de::Error::custom)?;
         Ok(Self {
             session_id: fields.session_id,
             tab: fields.tab,
-            url_history,
+            url_history: fields.url_history,
             last_title: fields.last_title.map(|title| redact_session_text(&title)),
             dialog: fields.dialog,
             viewport: fields.viewport,
@@ -589,6 +585,34 @@ impl BrowserSessionManager {
             .collect()
     }
 
+    /// Run `action` while holding the sessions read lock, but only when
+    /// `transport` is still a live tab of `session_id`.
+    ///
+    /// A transport whose connection already closed is rejected even while its
+    /// map entry still awaits the next sweep, so a dialog captured from a
+    /// stale snapshot cannot be enqueued onto a dead connection. The read
+    /// lock is held across `action`, so the callback is atomic with
+    /// respect to the `close_all`, `close_session`, and sweep teardown paths,
+    /// which take the sessions write lock before clearing the dialog
+    /// registry: work captured from a stale transport snapshot can never
+    /// resurrect a queue the closer already cleared. Returns `None` when
+    /// the transport is no longer registered or live, so callers drop the
+    /// stale work.
+    pub(crate) async fn with_live_transport<R>(
+        &self,
+        session_id: &str,
+        transport: &Arc<dyn CdpTransport>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let sessions = self.sessions.read().await;
+        let live = sessions.iter().any(|(existing, session)| {
+            existing.session_id == session_id
+                && Arc::ptr_eq(&session.transport, transport)
+                && !session.transport.is_closed()
+        });
+        live.then(action)
+    }
+
     /// Close and remove one tab, returning whether it existed.
     ///
     /// Queued dialogs for the namespace are cleared when this was the last
@@ -601,6 +625,11 @@ impl BrowserSessionManager {
             let still_shared = removed
                 .as_ref()
                 .is_some_and(|session| is_transport_shared(&sessions, &session.transport));
+            if let Some(session) = removed.as_ref()
+                && (!still_shared || session.transport.is_closed())
+            {
+                self.remove_dialog_transport(session_id, &session.transport);
+            }
             if removed.is_some() {
                 self.clear_namespace_dialogs_if_empty(&sessions, session_id);
             }
@@ -608,9 +637,6 @@ impl BrowserSessionManager {
         };
         match removed {
             Some(session) => {
-                if !still_shared || session.transport.is_closed() {
-                    self.remove_dialog_transport(session_id, &session.transport);
-                }
                 if !still_shared {
                     close_transport_checked(session.transport).await?;
                 }
@@ -631,7 +657,7 @@ impl BrowserSessionManager {
     }
 
     async fn sweep_unavailable(&self) -> usize {
-        let (unavailable, to_close, live_transports) = {
+        let (unavailable, to_close) = {
             let mut sessions = self.sessions.write().await;
             let keys = sessions
                 .iter()
@@ -657,6 +683,12 @@ impl BrowserSessionManager {
                 })
                 .map(|session| Arc::clone(&session.transport))
                 .collect::<Vec<_>>();
+            for session in &unavailable {
+                let transport = Arc::as_ptr(&session.transport).cast::<()>() as usize;
+                if !live_transports.contains(&transport) || session.transport.is_closed() {
+                    self.remove_dialog_transport(&session.info.session_id, &session.transport);
+                }
+            }
             let affected = unavailable
                 .iter()
                 .map(|session| session.info.session_id.clone())
@@ -670,16 +702,9 @@ impl BrowserSessionManager {
                     self.dialog_registry().clear(&session_id);
                 }
             }
-            (unavailable, to_close, live_transports)
+            (unavailable, to_close)
         };
         let count = unavailable.len();
-        for session in &unavailable {
-            let transport = Arc::as_ptr(&session.transport).cast::<()>() as usize;
-            let still_shared = live_transports.contains(&transport);
-            if !still_shared || session.transport.is_closed() {
-                self.remove_dialog_transport(&session.info.session_id, &session.transport);
-            }
-        }
         if !to_close.is_empty() {
             join_all(
                 deduplicate_transports(to_close)
@@ -695,17 +720,18 @@ impl BrowserSessionManager {
     pub async fn close_all(&self) -> HermesResult<usize> {
         let removed = {
             let mut sessions = self.sessions.write().await;
-            std::mem::take(&mut *sessions)
+            let removed = std::mem::take(&mut *sessions)
                 .into_values()
                 .map(|session| (session.info.session_id, session.transport))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let dialogs = self.dialog_registry();
+            for (session_id, transport) in &removed {
+                dialogs.remove_transport(session_id, transport);
+                dialogs.clear(session_id);
+            }
+            removed
         };
         let count = removed.len();
-        let dialogs = self.dialog_registry();
-        for (session_id, transport) in &removed {
-            dialogs.remove_transport(session_id, transport);
-            dialogs.clear(session_id);
-        }
         close_transports(removed.into_iter().map(|(_, transport)| transport)).await?;
         Ok(count)
     }
@@ -732,12 +758,13 @@ impl BrowserSessionManager {
     /// The lookup, expiry/closed check, eviction, touch, and mutation all
     /// happen while the same lock is held, eliminating the split-lock TOCTOU
     /// window in which a tab could be closed, expired, or replaced between
-    /// the availability check and the state update. Evicted transports release
-    /// their dialog state after the lock is released when no live tab retains
-    /// them or when they have closed, and are closed only when no live tab
-    /// retains them. Queued dialogs for the namespace are cleared when the
-    /// eviction removed the session's last tab. An unavailable or missing tab
-    /// always fails with [`HermesError::NotFound`].
+    /// the availability check and the state update. Evicted transports also
+    /// release their dialog state while that lock is held, when no live tab
+    /// retains them or when they have closed, and are closed only after the
+    /// lock is released and only when no live tab retains them. Queued
+    /// dialogs for the namespace are cleared when the eviction removed the
+    /// session's last tab. An unavailable or missing tab always fails with
+    /// [`HermesError::NotFound`].
     async fn mutate_live_tab<T>(
         &self,
         session_id: &str,
@@ -760,18 +787,18 @@ impl BrowserSessionManager {
                 };
             };
             let removed = sessions.remove(&key);
-            self.clear_namespace_dialogs_if_empty(&sessions, session_id);
             match removed {
                 Some(session) => {
                     let still_shared = is_transport_shared(&sessions, &session.transport);
+                    if !still_shared || session.transport.is_closed() {
+                        self.remove_dialog_transport(session_id, &session.transport);
+                    }
+                    self.clear_namespace_dialogs_if_empty(&sessions, session_id);
                     (session, reason, still_shared)
                 }
                 None => return Err(Self::not_found(session_id, tab)),
             }
         };
-        if !still_shared || evicted.transport.is_closed() {
-            self.remove_dialog_transport(session_id, &evicted.transport);
-        }
         if !still_shared {
             close_transport_best_effort(evicted.transport).await;
         }
@@ -890,10 +917,14 @@ fn tab_unavailable_reason(session: &BrowserSession, idle_ttl: Duration) -> Optio
 /// exactly `about:blank`); `javascript:`, `file:`, `data:`, and every other
 /// scheme is rejected, as are control characters and unparseable input.
 /// Userinfo credentials, query parameters, and fragments are stripped so
-/// page-embedded tokens can never reach stored metadata, and the result is
-/// truncated to [`MAX_HISTORY_URL_BYTES`] on a UTF-8 character boundary.
-/// Inputs larger than [`MAX_REDACTION_INPUT_BYTES`] are rejected before any URL
-/// parsing or scanning.
+/// page-embedded tokens can never reach stored metadata, and a parsed
+/// split-userinfo lookalike (a `host:port` authority whose `@` separator
+/// hides inside the path, query, or fragment) is scrubbed fail-closed, with
+/// the scrubbed form re-parsed and rejected when it is not a valid
+/// `http`/`https` URL. The result is truncated to [`MAX_HISTORY_URL_BYTES`]
+/// on a UTF-8 character boundary. Inputs larger than
+/// [`MAX_REDACTION_INPUT_BYTES`] are rejected before any URL parsing or
+/// scanning.
 fn sanitize_history_url(url: &str) -> HermesResult<String> {
     if url.len() > MAX_REDACTION_INPUT_BYTES {
         return Err(HermesError::Validation(format!(
@@ -916,6 +947,18 @@ fn sanitize_history_url(url: &str) -> HermesResult<String> {
     })?;
     match parsed.scheme() {
         "http" | "https" => {
+            if let Some(scrubbed) = strip_parsed_split_userinfo_lookalike(&parsed, trimmed) {
+                parsed = Url::parse(&scrubbed).map_err(|error| {
+                    HermesError::Validation(format!(
+                        "browser history URL is not parseable after scrubbing: {error}"
+                    ))
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err(HermesError::Validation(
+                        "browser history URL is not http or https after scrubbing".to_owned(),
+                    ));
+                }
+            }
             let _ = parsed.set_username("");
             let _ = parsed.set_password(None);
             parsed.set_query(None);
@@ -943,7 +986,11 @@ fn sanitize_history_url(url: &str) -> HermesResult<String> {
 ///
 /// The embedded scan is a bounded, linear pass over the input bytes. Malformed
 /// embedded URLs that fail [`Url::parse`] still lose their userinfo, query, and
-/// fragment so secrets cannot survive inside damaged URL tokens.
+/// fragment so secrets cannot survive inside damaged URL tokens, and tokens
+/// that parse into a split-userinfo lookalike (a `host:port` authority with a
+/// single-label, dotted, `localhost`, IPv4, or bracketed IPv6 host whose `@`
+/// separator hides inside the path, query, or fragment) are stripped the same
+/// fail-closed way.
 pub(crate) fn strip_url_sensitive_parts(text: &str) -> String {
     if !text
         .chars()
@@ -951,6 +998,9 @@ pub(crate) fn strip_url_sensitive_parts(text: &str) -> String {
         && let Ok(mut parsed) = Url::parse(text)
         && matches!(parsed.scheme(), "http" | "https")
     {
+        if let Some(stripped) = strip_parsed_split_userinfo_lookalike(&parsed, text) {
+            return stripped;
+        }
         strip_parsed_url_sensitive_parts(&mut parsed);
         return parsed.as_str().to_owned();
     }
@@ -964,7 +1014,7 @@ pub(crate) fn strip_url_sensitive_parts(text: &str) -> String {
         let Some(remaining) = bytes.get(index..) else {
             break;
         };
-        let Some(prefix_len) = http_scheme_prefix_len(remaining) else {
+        let Some((prefix_len, _)) = special_scheme_prefix(remaining) else {
             index += 1;
             continue;
         };
@@ -996,21 +1046,38 @@ fn strip_parsed_url_sensitive_parts(parsed: &mut Url) {
     parsed.set_fragment(None);
 }
 
-/// Length of a case-insensitive `http://` or `https://` prefix.
-fn http_scheme_prefix_len(bytes: &[u8]) -> Option<usize> {
-    if bytes
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+/// Byte length and normalized form of a special-scheme `http:` or `https:`
+/// URL prefix.
+///
+/// WHATWG special-scheme parsing accepts any run of slashes and backslashes
+/// (including none at all) between the scheme and its authority: `https://`,
+/// `https:\\`, `https:/\`, `https:\/`, `https:\`, and a bare `https:` all
+/// introduce the authority and [`Url::parse`] normalizes them to
+/// `https://`. The returned length spans the scheme, the colon, and that
+/// whole raw run; the returned prefix is the normalized `https://` or
+/// `http://` form every stripped URL re-emits.
+fn special_scheme_prefix(bytes: &[u8]) -> Option<(usize, &'static str)> {
+    let (scheme_len, normalized) = if bytes
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https:"))
     {
-        Some(8)
+        (6, "https://")
     } else if bytes
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http:"))
     {
-        Some(7)
+        (5, "http://")
     } else {
-        None
+        return None;
+    };
+    let mut prefix_len = scheme_len;
+    while bytes
+        .get(prefix_len)
+        .is_some_and(|&byte| byte == b'/' || byte == b'\\')
+    {
+        prefix_len += 1;
     }
+    Some((prefix_len, normalized))
 }
 
 /// Whether a character terminates an embedded URL token.
@@ -1125,7 +1192,7 @@ fn looks_like_malformed_url_continuation(token: &str) -> bool {
     if !(first.is_ascii_alphanumeric() || first == b'[') {
         return false;
     }
-    if !has_at_prefix && http_scheme_prefix_len(body.as_bytes()).is_some() {
+    if !has_at_prefix && special_scheme_prefix(body.as_bytes()).is_some() {
         return false;
     }
     let segment_end = body.find(['/', '?', '#']);
@@ -1210,18 +1277,139 @@ fn strip_url_token(url: &str) -> String {
     if !matches!(parsed.scheme(), "http" | "https") {
         return strip_malformed_url_token(url);
     }
+    if let Some(stripped) = strip_parsed_split_userinfo_lookalike(&parsed, url) {
+        return stripped;
+    }
     strip_parsed_url_sensitive_parts(&mut parsed);
     parsed.as_str().to_owned()
 }
 
+/// Strip a successfully parsed `http(s)://` URL that only looks parsed: a
+/// bare `host:port` authority whose `@` separator hides inside the raw
+/// path, query, or fragment.
+///
+/// The URL parser reads `https://alice:1234/tok@evil.example.invalid` as host
+/// `alice`, port `1234`, and a path carrying `tok@...`, so a token whose
+/// parsed userinfo is empty yet whose tail contains `tok@host` text gets the
+/// same fail-closed strip as its malformed sibling: only the host-like text
+/// after the last `@` survives, with any query or fragment cut. WHATWG
+/// special-scheme parsing normalizes every slash and backslash run between
+/// the scheme and the authority (`https:\\`, `https:/\`, `https:\`, and a
+/// bare `https:` with no separators at all) to `https://`, so detection
+/// reads that raw run through [`special_scheme_prefix`] and the stripped
+/// token re-emits the normalized `https://` or `http://` prefix. The port is
+/// read from the raw authority because the parser normalizes default ports
+/// (`:443`, `:80`) to `None`, and no host shape is exempt: dotted,
+/// `localhost`, IPv4 labels, and bracketed IPv6 literals hide split
+/// credentials just as well as a bare single label. A bracketed IPv6
+/// authority skips the explicit numeric port requirement because its colons
+/// belong to the host literal, so its eligible tail `@` alone marks the
+/// split. An `@` directly after a `/` (a `path/@handle` shape) is ordinary
+/// path text, so [`Url`] keeps those tokens intact, and an empty host
+/// segment after the `@` (`tok@`, `tok@?q`, `tok@#f`, `tok@/p`) fails
+/// closed to the bare scheme prefix, matching [`strip_malformed_url_token`],
+/// so zero credential bytes survive. Returns `None` when `url` is not a
+/// split-userinfo lookalike and the regular parsed strip should run.
+fn strip_parsed_split_userinfo_lookalike(parsed: &Url, url: &str) -> Option<String> {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let (prefix_len, scheme_prefix) = special_scheme_prefix(url.as_bytes())?;
+    let rest = url.get(prefix_len..)?;
+    // The URL parser normalizes `\` to `/` inside special-scheme paths, so
+    // the raw authority ends at any of these delimiters.
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let raw_authority = rest.get(..authority_end)?;
+    if !raw_authority.starts_with('[') {
+        // The port must be explicit in the raw authority, and the raw bytes
+        // are what counts: `Url::parse` normalizes default ports like `:443`
+        // and `:80` to `None`, so asking the parsed URL would miss those
+        // shapes.
+        let port = raw_authority.rsplit_once(':')?.1;
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let tail = rest.get(authority_end..)?;
+    // A credential-split `@` never follows a `/` directly (a `path/@handle`
+    // shape is ordinary path text). Scan right-to-left across eligible `@`
+    // separators so a trailing `/@handle` segment cannot veto an earlier
+    // `tok@host` split, and fail closed even when the host segment after the
+    // `@` is empty.
+    let kept = split_userinfo_host_after(tail)?;
+    let mut stripped = String::with_capacity(scheme_prefix.len() + kept.len());
+    stripped.push_str(scheme_prefix);
+    if !kept.is_empty() && !kept.starts_with('/') {
+        stripped.push_str(kept);
+    }
+    Some(stripped)
+}
+
+/// Host-like text kept after the last eligible split-userinfo `@` in a tail.
+///
+/// An eligible `@` is never directly preceded by `/`, so a genuine
+/// `path/@handle` segment never marks a split. An `@` inside a query or
+/// fragment that follows a non-empty, `@`-free path segment never marks a
+/// split either: userinfo can never span a path, so a genuine
+/// `host:port/path` with an `@` inside its query keeps its authority and
+/// path with only the query or fragment cut, while `?tok@host` and
+/// `#tok@host` tails attached directly to the authority still fail closed.
+/// The kept
+/// text runs from just after that `@` to the next `?` or `#`, so query and
+/// fragment data is cut, and it may be empty or start with `/` (an empty
+/// host segment after the `@`); callers fail closed to the bare scheme
+/// prefix for those shapes. Returns `None` when the tail carries no
+/// eligible `@`.
+fn split_userinfo_host_after(tail: &str) -> Option<&str> {
+    // A query or fragment that opens after a non-empty, `@`-free path
+    // segment belongs to a genuine URL: the path bytes would have to be
+    // part of the userinfo for a later `@` to split it, which no authority
+    // can contain. Only a path segment with real content counts, so a bare
+    // `/` before the delimiter keeps failing closed.
+    if let Some(query_start) = tail.find(['?', '#'])
+        && tail.get(..query_start).is_some_and(|pre_query| {
+            !pre_query.contains('@') && pre_query.bytes().any(|byte| !matches!(byte, b'/' | b'\\'))
+        })
+    {
+        return None;
+    }
+    let at = tail
+        .rmatch_indices('@')
+        .map(|(index, _)| index)
+        .find(|&index| {
+            !tail
+                .get(..index)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+        })?;
+    let after_at = tail.get(at + 1..)?;
+    let kept_end = after_at.find(['?', '#']).unwrap_or(after_at.len());
+    after_at.get(..kept_end)
+}
+
 /// Fail-closed sanitization for an embedded `http(s)://` token that does not
-/// parse, stripping authority userinfo and truncating at the first query or
-/// fragment delimiter. Both slash styles terminate the authority.
+/// parse, stripping authority userinfo and truncating at query and fragment
+/// delimiters. Both slash styles terminate the authority.
+///
+/// WHATWG special-scheme parsing accepts any slash and backslash run
+/// between the scheme and the authority, so the token is split through
+/// [`special_scheme_prefix`] and re-emits the normalized `https://` or
+/// `http://` prefix.
+///
+/// When the authority holds an `@`, userinfo is stripped up to the last `@`
+/// in the pre-query text, so a password that itself contains `@`, `/`, or
+/// `\` (for example `user:p@ss/w@host.example`) cannot leak ahead of the
+/// later host marker. A non-bracketed authority without any `@` that
+/// [`looks_like_split_userinfo`] marks as a `user:password` shape had its `@`
+/// separator swallowed by the malformation: only the text after the last `@`
+/// of the whole token is kept (with any query or fragment after it cut), and
+/// when no `@` exists at all only the scheme is kept, so raw credentials can
+/// never leak. The colons of a bracketed IPv6 literal belong to the host, so
+/// an `@` inside the authority itself still ends the userinfo, but an
+/// eligible split-userinfo `@` hiding in the tail fails closed exactly like
+/// the parsed lookalike: only the host-like text after the last eligible `@`
+/// survives, and an empty host segment leaves only the scheme.
 fn strip_malformed_url_token(url: &str) -> String {
-    let Some(prefix_len) = http_scheme_prefix_len(url.as_bytes()) else {
-        return url.to_owned();
-    };
-    let Some(scheme) = url.get(..prefix_len) else {
+    let Some((prefix_len, scheme)) = special_scheme_prefix(url.as_bytes()) else {
         return url.to_owned();
     };
     let Some(rest) = url.get(prefix_len..) else {
@@ -1231,14 +1419,64 @@ fn strip_malformed_url_token(url: &str) -> String {
     let before_query = rest.get(..cut).unwrap_or(rest);
     let authority_end = before_query.find(['/', '\\']).unwrap_or(before_query.len());
     let authority = before_query.get(..authority_end).unwrap_or("");
-    let without_userinfo = authority
-        .rfind('@')
-        .and_then(|at| before_query.get(at + 1..))
-        .unwrap_or(before_query);
-    let mut stripped = String::with_capacity(prefix_len + without_userinfo.len());
+    let without_userinfo = if authority.starts_with('[') {
+        match split_userinfo_host_after(rest.get(authority_end..).unwrap_or("")) {
+            Some(kept) if !kept.is_empty() && !kept.starts_with('/') => kept,
+            Some(_) => "",
+            None => authority
+                .rfind('@')
+                .and_then(|at| before_query.get(at + 1..))
+                .unwrap_or(before_query),
+        }
+    } else if authority.contains('@') {
+        // The last `@` before any query or fragment ends the userinfo, so a
+        // later `@` after a `/` always belongs to the real host marker.
+        before_query
+            .rfind('@')
+            .and_then(|at| before_query.get(at + 1..))
+            .unwrap_or(before_query)
+    } else if looks_like_split_userinfo(authority, rest) {
+        // The separator `@` may hide behind a `?` or `#` inside the password,
+        // so scan the whole token and keep only the host-like tail.
+        match rest.rfind('@') {
+            Some(at) => {
+                let after = rest.get(at + 1..).unwrap_or("");
+                let host_end = after.find(['?', '#']).unwrap_or(after.len());
+                after.get(..host_end).unwrap_or("")
+            }
+            None => "",
+        }
+    } else {
+        before_query
+    };
+    let mut stripped = String::with_capacity(scheme.len() + without_userinfo.len());
     stripped.push_str(scheme);
     stripped.push_str(without_userinfo);
     stripped
+}
+
+/// Whether a non-bracketed authority containing `:` marks a `user:password`
+/// shape whose `@` separator was lost to a `/`, `\`, `?`, or `#` inside the
+/// password.
+///
+/// Split userinfo is detected fail-closed on three shapes: an authority with
+/// more than one colon (`user:secret:1234`), a final `:...` tail that cannot
+/// be a numeric port (`user:pass`), or an `@` anywhere in the rest of the
+/// token (`user:99999/tok@host.example`). The last rule holds because this
+/// check only runs after [`Url::parse`] already failed: a genuinely valid
+/// `host:numeric_port` never reaches here, so a numeric tail followed by `@`
+/// text is a password whose separator moved into the path, query, or
+/// fragment. Bracketed IPv6 authorities never match because their colons
+/// belong to the host literal.
+fn looks_like_split_userinfo(authority: &str, rest: &str) -> bool {
+    if authority.starts_with('[') {
+        return false;
+    }
+    authority.rsplit_once(':').is_some_and(|(_, tail)| {
+        authority.matches(':').count() > 1
+            || (!tail.is_empty() && !tail.bytes().all(|byte| byte.is_ascii_digit()))
+            || rest.contains('@')
+    })
 }
 
 /// Redact credential shapes and embedded URL userinfo, queries, and fragments
@@ -1264,15 +1502,63 @@ fn truncate_utf8_bounded(text: &str, maximum: usize) -> &str {
     text.get(..end).unwrap_or("")
 }
 
+/// Deserialize a navigation history sequence through a bounded ring buffer.
+///
+/// A crafted payload with an oversized JSON array can never allocate an
+/// unbounded `Vec<String>`: entries stream in one at a time through
+/// [`serde::de::SeqAccess`], each one sanitized (and rejected wholesale on
+/// failure) as it arrives, and overflow entries replace the oldest retained
+/// slot so only the newest [`DEFAULT_MAX_URL_HISTORY`] entries survive,
+/// mirroring record_navigation's overflow drain.
+fn deserialize_history_urls<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct HistoryUrlsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for HistoryUrlsVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence of navigation history URLs")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut retained: VecDeque<String> = VecDeque::with_capacity(DEFAULT_MAX_URL_HISTORY);
+            while let Some(url) = seq.next_element::<String>()? {
+                let sanitized = sanitize_history_url(&url).map_err(serde::de::Error::custom)?;
+                if retained.len() >= DEFAULT_MAX_URL_HISTORY {
+                    retained.pop_front();
+                }
+                retained.push_back(sanitized);
+            }
+            Ok(retained.into_iter().collect())
+        }
+    }
+
+    deserializer.deserialize_seq(HistoryUrlsVisitor)
+}
+
+/// Serialize only the newest [`DEFAULT_MAX_URL_HISTORY`] history URLs, each
+/// one re-sanitized, so a hand-built value can never emit more entries than
+/// deserialization would retain.
 fn serialize_history_urls<S>(urls: &[String], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    serializer.collect_seq(urls.iter().map(|url| {
-        let stripped = strip_url_sensitive_parts(url);
-        let redacted = Redactor::redact_text(&stripped, None);
-        truncate_utf8_bounded(&redacted, MAX_HISTORY_URL_BYTES).to_owned()
-    }))
+    serializer.collect_seq(
+        urls.iter()
+            .skip(urls.len().saturating_sub(DEFAULT_MAX_URL_HISTORY))
+            .map(|url| {
+                let bounded = truncate_utf8_bounded(url, MAX_REDACTION_INPUT_BYTES);
+                let stripped = strip_url_sensitive_parts(bounded);
+                let redacted = Redactor::redact_text(&stripped, None);
+                truncate_utf8_bounded(&redacted, MAX_HISTORY_URL_BYTES).to_owned()
+            }),
+    )
 }
 
 #[allow(clippy::ref_option)]
@@ -1429,6 +1715,147 @@ mod tests {
         }
         let info = sessions.info("one", "main").await.unwrap();
         assert_eq!(info.url_history.len(), 2, "{:?}", info.url_history);
+    }
+
+    #[tokio::test]
+    async fn history_lookalike_urls_are_scrubbed_before_storage() {
+        let sessions = BrowserSessionManager::default();
+        sessions
+            .open_session("one", "main", Arc::new(CountingTransport::default()))
+            .await
+            .unwrap();
+        // Dotted and `localhost` usernames plus explicit default ports
+        // (`:443`, `:80`) are lookalikes the parsed URL cannot expose, so the
+        // history stores only the host-like text after the last `@`, while a
+        // genuine `path/@handle` segment survives untouched.
+        for url in [
+            "https://alice.bob:1234/tok@evil.example.invalid",
+            "https://alice:443/tok@evil.example.invalid",
+            "http://alice:80/tok@evil.example.invalid",
+            "https://localhost:1234/tok@evil.example.invalid",
+            "https://alice:1234/tok@evil.example.invalid/@handle",
+            "https://example.test:8080/path/@handle",
+        ] {
+            sessions
+                .record_navigation("one", "main", url, None)
+                .await
+                .unwrap();
+        }
+        let info = sessions.info("one", "main").await.unwrap();
+        assert_eq!(
+            info.url_history,
+            [
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/",
+                "http://evil.example.invalid/",
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/@handle",
+                "https://example.test:8080/path/@handle",
+            ]
+        );
+        assert_eq!(sessions.list_sessions("one").await, vec![info.clone()]);
+        // Raw credentials never survive into observable metadata or its
+        // Debug form.
+        let rendered = format!("{info:?}");
+        for secret in ["alice", "bob", "tok", "localhost"] {
+            assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn history_ipv6_and_empty_host_lookalikes_are_scrubbed_or_rejected() {
+        let sessions = BrowserSessionManager::default();
+        sessions
+            .open_session("one", "main", Arc::new(CountingTransport::default()))
+            .await
+            .unwrap();
+        // Bracketed IPv6 splits lose their credential tail before storage
+        // exactly like the non-bracketed lookalikes.
+        for url in [
+            "https://[2001:db8::1]:8443/tok@evil.example.invalid",
+            "https://[2001:db8::1]:8443/tok@evil.example.invalid/@handle",
+            "https://alice:1234/tok@evil.example.invalid/@handle",
+        ] {
+            sessions
+                .record_navigation("one", "main", url, None)
+                .await
+                .unwrap();
+        }
+        let info = sessions.info("one", "main").await.unwrap();
+        assert_eq!(
+            info.url_history,
+            [
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/@handle",
+                "https://evil.example.invalid/@handle",
+            ]
+        );
+        let rendered = format!("{info:?}");
+        for secret in ["alice", "tok"] {
+            assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+        }
+
+        // Empty-host splits scrub down to the bare scheme, which cannot be
+        // re-parsed as an http URL, so recording them fails closed instead
+        // of ever storing credential bytes.
+        for url in [
+            "https://alice:1234/tok@",
+            "https://alice:1234/tok@?x=1",
+            "https://alice:1234/tok@#frag",
+            "https://alice:1234/tok@/path",
+            "https://[2001:db8::1]:8443/tok@/path",
+        ] {
+            let error = sessions
+                .record_navigation("one", "main", url, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{url}: {error}"
+            );
+        }
+        let info = sessions.info("one", "main").await.unwrap();
+        assert_eq!(info.url_history.len(), 3, "{:?}", info.url_history);
+    }
+
+    #[tokio::test]
+    async fn history_whatwg_slash_run_lookalikes_are_scrubbed() {
+        let sessions = BrowserSessionManager::default();
+        sessions
+            .open_session("one", "main", Arc::new(CountingTransport::default()))
+            .await
+            .unwrap();
+        // Every WHATWG slash and backslash run between the scheme and the
+        // authority parses as host `alice`, port `1234`, and a path carrying
+        // `tok@...`, so each recorded variant is scrubbed to the normalized
+        // scheme prefix and the host-like tail before storage.
+        for url in [
+            r"https:\\alice:1234\tok@evil.example.invalid",
+            r"https:/\alice:1234/tok@evil.example.invalid",
+            r"https:\/alice:1234/tok@evil.example.invalid",
+            r"http:\\alice:1234\tok@evil.example.invalid",
+            "https:alice:1234/tok@evil.example.invalid",
+        ] {
+            sessions
+                .record_navigation("one", "main", url, None)
+                .await
+                .unwrap();
+        }
+        let info = sessions.info("one", "main").await.unwrap();
+        assert_eq!(
+            info.url_history,
+            [
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/",
+                "http://evil.example.invalid/",
+                "https://evil.example.invalid/",
+            ]
+        );
+        let rendered = format!("{info:?}");
+        for secret in ["alice", "1234", "tok"] {
+            assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+        }
     }
 
     #[tokio::test]
@@ -2197,6 +2624,32 @@ mod tests {
         assert_eq!(sessions.session_count().await, 0);
     }
 
+    #[tokio::test]
+    async fn with_live_transport_rejects_a_closed_transport_awaiting_sweep() {
+        let sessions = BrowserSessionManager::default();
+        let transport = Arc::new(CloseAwareTransport::default());
+        let dyn_transport: Arc<dyn CdpTransport> = Arc::clone(&transport) as Arc<dyn CdpTransport>;
+        sessions
+            .open_session("one", "main", Arc::clone(&dyn_transport))
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions
+                .with_live_transport("one", &dyn_transport, || "enqueued")
+                .await,
+            Some("enqueued")
+        );
+        // A transport whose connection already closed but whose map entry
+        // still awaits the next sweep must never enqueue stale dialog work.
+        transport.peer_close();
+        assert_eq!(
+            sessions
+                .with_live_transport("one", &dyn_transport, || "enqueued")
+                .await,
+            None
+        );
+    }
+
     struct HungTransport;
 
     #[async_trait]
@@ -2676,6 +3129,84 @@ mod tests {
     }
 
     #[test]
+    fn deserialized_history_lookalike_urls_are_scrubbed() {
+        let ordinary = BrowserSessionInfo {
+            session_id: "one".to_owned(),
+            tab: "main".to_owned(),
+            url_history: Vec::new(),
+            last_title: None,
+            dialog: DialogState::default(),
+            viewport: Viewport::default(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_activity: OffsetDateTime::UNIX_EPOCH,
+        };
+        let serialized = serde_json::to_value(&ordinary).unwrap();
+        // A crafted payload carrying split-userinfo lookalikes (dotted and
+        // `localhost` usernames, explicit default ports) loses every raw
+        // credential before the history is stored.
+        let mut crafted = serialized.clone();
+        crafted["url_history"] = json!([
+            "https://alice.bob:1234/tok@evil.example.invalid",
+            "https://alice:443/tok@evil.example.invalid",
+            "http://alice:80/tok@evil.example.invalid",
+            "https://localhost:1234/tok@evil.example.invalid",
+            "https://alice:1234/tok@evil.example.invalid/@handle"
+        ]);
+        let decoded: BrowserSessionInfo = serde_json::from_value(crafted).unwrap();
+        assert_eq!(
+            decoded.url_history,
+            [
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/",
+                "http://evil.example.invalid/",
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/@handle",
+            ]
+        );
+        let rendered = format!("{decoded:?}");
+        for secret in ["alice", "bob", "tok", "localhost"] {
+            assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+        }
+    }
+
+    #[test]
+    fn deserialized_history_whatwg_slash_run_lookalikes_are_scrubbed() {
+        let ordinary = BrowserSessionInfo {
+            session_id: "one".to_owned(),
+            tab: "main".to_owned(),
+            url_history: Vec::new(),
+            last_title: None,
+            dialog: DialogState::default(),
+            viewport: Viewport::default(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_activity: OffsetDateTime::UNIX_EPOCH,
+        };
+        let serialized = serde_json::to_value(&ordinary).unwrap();
+        // A crafted payload carrying WHATWG slash and backslash run
+        // lookalikes loses every raw credential before the history is
+        // stored.
+        let mut crafted = serialized.clone();
+        crafted["url_history"] = json!([
+            r"https:\\alice:1234\tok@evil.example.invalid",
+            r"https:/\alice:1234/tok@evil.example.invalid",
+            "https:alice:1234/tok@evil.example.invalid"
+        ]);
+        let decoded: BrowserSessionInfo = serde_json::from_value(crafted).unwrap();
+        assert_eq!(
+            decoded.url_history,
+            [
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/",
+                "https://evil.example.invalid/"
+            ]
+        );
+        let rendered = format!("{decoded:?}");
+        for secret in ["alice", "1234", "tok"] {
+            assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+        }
+    }
+
+    #[test]
     fn malformed_continuations_and_backslash_authorities_are_sanitized() {
         assert_eq!(
             strip_url_sensitive_parts("http://example.com ?token=secret"),
@@ -2762,5 +3293,607 @@ mod tests {
         for secret in ["hunter2secret", "s3cr3t", "code=secret"] {
             assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
         }
+    }
+
+    #[test]
+    fn malformed_url_userinfo_split_by_url_delimiters_never_leaks() {
+        // A password containing `@`, `/`, `?`, or `#` splits the userinfo away
+        // from its host marker, so only the text after the last `@` survives
+        // and a token without any `@` keeps nothing but the scheme.
+        for (malformed, expected) in [
+            (
+                "https://user:pass/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://user:pass?tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://user:pass#tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://user:p@ss/w@host.example.invalid/cb",
+                "https://host.example.invalid/cb",
+            ),
+            ("https://user:secret_pass", "https://"),
+        ] {
+            let stripped = strip_malformed_url_token(malformed);
+            assert_eq!(stripped, expected, "{malformed}");
+            for secret in ["user", "pass", "tok", "p@ss", "secret_pass"] {
+                assert!(!stripped.contains(secret), "{secret} leaked in {stripped}");
+            }
+        }
+
+        // Embedded malformed tokens with the same shapes never leak either.
+        for (raw, expected) in [
+            (
+                "visit https://user:pass/tok@evil.example.invalid now",
+                "visit https://evil.example.invalid now",
+            ),
+            (
+                "visit https://user:pass?tok@evil.example.invalid now",
+                "visit https://evil.example.invalid now",
+            ),
+            (
+                "visit https://user:pass#tok@evil.example.invalid now",
+                "visit https://evil.example.invalid now",
+            ),
+            ("oops https://user:secret_pass here", "oops https:// here"),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+        }
+
+        // A password containing both `@` and `/` rejoins across the split and
+        // drops everything before the last `@` of the damaged token.
+        assert_eq!(
+            strip_url_sensitive_parts(
+                "Malformed https://user:p@ss w@host.example/cb?code=one-time-secret#frag tail"
+            ),
+            "Malformed https://host.example/cb tail"
+        );
+
+        // Numeric ports and bracketed IPv6 literals keep their authority
+        // text: only non-numeric `:...` tails or an `@` later in the token
+        // fail closed.
+        assert_eq!(
+            strip_malformed_url_token("https://example.test:99999/cb"),
+            "https://example.test:99999/cb"
+        );
+        assert_eq!(
+            strip_malformed_url_token("https://[::1:zz]/cb"),
+            "https://[::1:zz]/cb"
+        );
+    }
+
+    #[test]
+    fn numeric_and_multi_colon_passwords_never_leak_split_userinfo() {
+        // Passwords that are all digits or carry a second colon defeat
+        // numeric port parsing, and an `@` behind a slash or query marker
+        // hides the host marker, so every malformed shape must fail closed
+        // like any other split userinfo: only the host-like tail survives.
+        for (raw, expected) in [
+            (
+                "https://alice:99999/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://alice:secret:1234/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://alice:99999?tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+        ] {
+            assert_eq!(strip_malformed_url_token(raw), expected, "{raw}");
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+            assert_eq!(
+                strip_url_sensitive_parts(&format!("see {raw} now")),
+                format!("see {expected} now"),
+                "{raw}"
+            );
+            for secret in ["alice", "99999", "secret", "1234", "tok"] {
+                assert!(!expected.contains(secret), "{secret} leaked in {expected}");
+            }
+        }
+
+        // A lookalike that parses as host `alice`, port `1234`, and a path
+        // carrying `tok@...` is stripped the same fail-closed way, both as a
+        // standalone URL and embedded in prose.
+        let lookalike = "https://alice:1234/tok@evil.example.invalid";
+        assert_eq!(
+            strip_url_sensitive_parts(lookalike),
+            "https://evil.example.invalid"
+        );
+        assert_eq!(
+            strip_url_sensitive_parts("see https://alice:1234/tok@evil.example.invalid now"),
+            "see https://evil.example.invalid now"
+        );
+        let stripped = strip_url_sensitive_parts(lookalike);
+        for secret in ["alice", "1234", "tok"] {
+            assert!(!stripped.contains(secret), "{secret} leaked in {stripped}");
+        }
+
+        // Genuine `host:port` URLs keep their authority and `@`-bearing
+        // paths: dotted hosts, `localhost`, bracketed IPv6 literals, and
+        // `path/@handle` segments are never split userinfo.
+        for (raw, expected) in [
+            (
+                "https://example.test:8080/path/@handle",
+                "https://example.test:8080/path/@handle",
+            ),
+            ("https://[::1]:8080/path", "https://[::1]:8080/path"),
+            (
+                "https://localhost:8080/path/@handle",
+                "https://localhost:8080/path/@handle",
+            ),
+            (
+                "https://example.test:99999/path",
+                "https://example.test:99999/path",
+            ),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn default_port_dotted_and_localhost_lookalikes_are_stripped() {
+        // The parser normalizes default ports (`:443`, `:80`) to `None` and
+        // dotted or `localhost` usernames read as host shapes, so detection
+        // inspects the raw authority instead: every lookalike still fails
+        // closed to the host-like text after the last `@`, both standalone
+        // and embedded in prose, including when the `@` hides behind a query
+        // or fragment marker.
+        for (raw, expected) in [
+            (
+                "https://alice:443/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "http://alice:80/tok@evil.example.invalid",
+                "http://evil.example.invalid",
+            ),
+            (
+                "https://alice.bob:1234/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://localhost:1234/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://alice:1234?tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://alice:1234#tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://alice:1234/tok@evil.example.invalid/@handle",
+                "https://evil.example.invalid/@handle",
+            ),
+            (
+                "https://alice:1234/tok@evil.example.invalid/@handle?token=secret#frag",
+                "https://evil.example.invalid/@handle",
+            ),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+            assert_eq!(
+                strip_url_sensitive_parts(&format!("see {raw} now")),
+                format!("see {expected} now"),
+                "{raw}"
+            );
+            for secret in ["alice", "bob", "1234", "443", "tok", "localhost"] {
+                assert!(!expected.contains(secret), "{secret} leaked in {expected}");
+            }
+        }
+
+        // Genuine `host:port` URLs keep their `@`-bearing path text even
+        // when the port is a normalized default.
+        for (raw, expected) in [
+            (
+                "https://example.test:8080/path/@handle",
+                "https://example.test:8080/path/@handle",
+            ),
+            (
+                "https://example.test:443/path/@handle",
+                "https://example.test/path/@handle",
+            ),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn bracketed_ipv6_split_userinfo_lookalikes_are_scrubbed() {
+        // The colons of a bracketed IPv6 literal belong to the host, so the
+        // explicit numeric port cannot gate the split: with or without a
+        // port, an eligible tail `@` alone marks the lookalike and only the
+        // host-like text after it survives. Genuine bracketed URLs with no
+        // eligible `@` keep their full host, port, and path.
+        for (raw, expected) in [
+            (
+                "https://[2001:db8::1]:8443/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://[2001:db8::1]/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://[2001:db8::1]:8443/tok@evil.example.invalid/@handle",
+                "https://evil.example.invalid/@handle",
+            ),
+            (
+                "https://[2001:db8::1]:8443/tok@evil.example.invalid?token=secret#frag",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://[2001:db8::1]:8443/path",
+                "https://[2001:db8::1]:8443/path",
+            ),
+            (
+                "https://[2001:db8::1]:8443/path/@handle",
+                "https://[2001:db8::1]:8443/path/@handle",
+            ),
+            ("https://[::1]:8080/path", "https://[::1]:8080/path"),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+            assert_eq!(
+                strip_url_sensitive_parts(&format!("see {raw} now")),
+                format!("see {expected} now"),
+                "{raw}"
+            );
+            assert!(!expected.contains("tok"), "tok leaked in {expected}");
+        }
+
+        // Malformed bracketed literals that fail Url::parse fail closed the
+        // same way, while genuine malformed bracketed paths keep their text.
+        for (raw, expected) in [
+            (
+                "https://[::1:zz]/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            ("https://[::1:zz]/tok@", "https://"),
+            ("https://[::1:zz]/tok@/path", "https://"),
+            ("https://[::1:zz]/tok@?x=1", "https://"),
+            ("https://[::1:zz]/tok@#frag", "https://"),
+            ("https://[::1:zz]/cb", "https://[::1:zz]/cb"),
+            (
+                "https://[::1:zz]/path/@handle",
+                "https://[::1:zz]/path/@handle",
+            ),
+        ] {
+            assert_eq!(strip_malformed_url_token(raw), expected, "{raw}");
+            for secret in ["alice", "tok"] {
+                assert!(!expected.contains(secret), "{secret} leaked in {expected}");
+            }
+        }
+        assert_eq!(
+            strip_url_sensitive_parts("see https://[::1:zz]/tok@evil.example.invalid now"),
+            "see https://evil.example.invalid now"
+        );
+    }
+
+    #[test]
+    fn empty_host_split_userinfo_lookalikes_fail_closed() {
+        // An eligible `@` whose host segment is empty still fails closed to
+        // the bare scheme prefix, matching strip_malformed_url_token's
+        // convention, so zero credential bytes survive, while a genuine
+        // `path/@handle` segment and non-empty host splits keep their shape.
+        for (raw, expected) in [
+            ("https://alice:1234/tok@", "https://"),
+            ("https://alice:1234/tok@?x=1", "https://"),
+            ("https://alice:1234/tok@#frag", "https://"),
+            ("https://alice:1234/tok@/path", "https://"),
+            (
+                "https://alice:1234/tok@evil.example.invalid/@handle",
+                "https://evil.example.invalid/@handle",
+            ),
+            (
+                "https://example.test:8080/path/@handle",
+                "https://example.test:8080/path/@handle",
+            ),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+            assert_eq!(
+                strip_url_sensitive_parts(&format!("see {raw} now")),
+                format!("see {expected} now"),
+                "{raw}"
+            );
+            for secret in ["alice", "1234", "tok"] {
+                assert!(!expected.contains(secret), "{secret} leaked in {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn whatwg_slash_and_backslash_lookalikes_are_scrubbed() {
+        // WHATWG special-scheme parsing normalizes any slash and backslash
+        // run between the scheme and the authority, so `https:\\`,
+        // `https:/\`, `https:\/`, `https:\`, and a bare `https:` all parse
+        // as host `alice`, port `1234`, and a path carrying `tok@...`:
+        // every variant is a split-userinfo lookalike that fails closed to
+        // the normalized scheme prefix and the host-like tail, standalone,
+        // embedded in prose, and through the malformed token path alike.
+        for (raw, expected) in [
+            (
+                r"https:\\alice:1234\tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                r"https:/\alice:1234/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                r"https:\/alice:1234/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                r"https:\alice:1234\tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                r"http:\\alice:1234\tok@evil.example.invalid",
+                "http://evil.example.invalid",
+            ),
+            (
+                "https:alice:1234/tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+            assert_eq!(
+                strip_url_sensitive_parts(&format!("see {raw} now")),
+                format!("see {expected} now"),
+                "{raw}"
+            );
+            assert_eq!(strip_malformed_url_token(raw), expected, "{raw}");
+            for secret in ["alice", "1234", "tok"] {
+                assert!(!expected.contains(secret), "{secret} leaked in {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn query_at_signs_after_a_real_path_never_split_userinfo() {
+        // A query or fragment that opens after a non-empty, `@`-free path
+        // segment belongs to a genuine URL (userinfo can never span a
+        // path), so the authority and path survive with only the query or
+        // fragment cut, while an `@` directly after the authority or after
+        // a bare `/` still marks a split and fails closed. The email is
+        // runtime-joined so the test source carries no literal address.
+        let email = ["a", "example.com"].join("@");
+        for (raw, expected) in [
+            (
+                format!("https://example.test:8080/search?email={email}"),
+                "https://example.test:8080/search",
+            ),
+            (
+                format!("https://example.test:8080/search?email={email}&more=1"),
+                "https://example.test:8080/search",
+            ),
+            (
+                format!("https://example.test:8080/search#email={email}"),
+                "https://example.test:8080/search",
+            ),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(&raw), expected, "{raw}");
+            assert_eq!(
+                strip_url_sensitive_parts(&format!("see {raw} now")),
+                format!("see {expected} now"),
+                "{raw}"
+            );
+        }
+        for (raw, expected) in [
+            (
+                "https://alice:1234?tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://alice:1234#tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+            (
+                "https://alice:1234/?tok@evil.example.invalid",
+                "https://evil.example.invalid",
+            ),
+        ] {
+            assert_eq!(strip_url_sensitive_parts(raw), expected, "{raw}");
+            for secret in ["alice", "1234", "tok"] {
+                assert!(!expected.contains(secret), "{secret} leaked in {expected}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn close_all_clears_dialog_state_under_the_sessions_lock() {
+        let sessions = Arc::new(BrowserSessionManager::default());
+        sessions
+            .open_session("one", "main", Arc::new(HungTransport))
+            .await
+            .unwrap();
+        let dialogs = sessions.dialog_registry();
+        dialogs
+            .enqueue(
+                "one",
+                crate::PendingDialog::new(
+                    "stale-dialog",
+                    "alert",
+                    "Blocked",
+                    "",
+                    "https://example.test/",
+                    "target-stale",
+                ),
+            )
+            .unwrap();
+        assert_eq!(dialogs.len("one"), 1);
+
+        let closer = {
+            let sessions = Arc::clone(&sessions);
+            tokio::spawn(async move { sessions.close_all().await })
+        };
+        // close_all empties the manager while holding the sessions write
+        // lock, so observing the empty map proves its transport and dialog
+        // teardown already ran: only the hung transport close is pending.
+        while !sessions.sessions.read().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        // A tab re-opened after the lock was released keeps its freshly
+        // queued dialog for the remainder of close_all.
+        sessions
+            .open_session("one", "fresh", Arc::new(CountingTransport::default()))
+            .await
+            .unwrap();
+        dialogs
+            .enqueue(
+                "one",
+                crate::PendingDialog::new(
+                    "fresh-dialog",
+                    "alert",
+                    "Fresh",
+                    "",
+                    "https://example.test/",
+                    "target-fresh",
+                ),
+            )
+            .unwrap();
+        assert_eq!(dialogs.len("one"), 1);
+
+        // close_all ends by timing out on the hung transport, and neither
+        // the re-opened tab nor its dialog may be torn down by it.
+        let error = closer.await.unwrap().unwrap_err();
+        assert!(matches!(error, HermesError::Timeout(_)), "{error}");
+        assert_eq!(dialogs.len("one"), 1);
+        assert_eq!(sessions.list_sessions("one").await.len(), 1);
+    }
+
+    #[test]
+    fn url_history_deserialization_is_bounded_and_serialization_pre_truncates() {
+        let ordinary = BrowserSessionInfo {
+            session_id: "one".to_owned(),
+            tab: "main".to_owned(),
+            url_history: Vec::new(),
+            last_title: None,
+            dialog: DialogState::default(),
+            viewport: Viewport::default(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_activity: OffsetDateTime::UNIX_EPOCH,
+        };
+        let serialized = serde_json::to_value(&ordinary).unwrap();
+
+        // An oversized crafted url_history is truncated to the default bound,
+        // dropping the oldest entries exactly like record_navigation overflow.
+        let extra = 25;
+        let oversized_history = (0..DEFAULT_MAX_URL_HISTORY + extra)
+            .map(|index| format!("https://example.test/{index}"))
+            .collect::<Vec<_>>();
+        let mut crafted = serialized.clone();
+        crafted["url_history"] = json!(oversized_history);
+        let decoded: BrowserSessionInfo = serde_json::from_value(crafted).unwrap();
+        assert_eq!(decoded.url_history.len(), DEFAULT_MAX_URL_HISTORY);
+        assert_eq!(
+            decoded.url_history.first().unwrap(),
+            &format!("https://example.test/{extra}")
+        );
+        assert_eq!(
+            decoded.url_history.last().unwrap(),
+            &format!(
+                "https://example.test/{}",
+                DEFAULT_MAX_URL_HISTORY + extra - 1
+            )
+        );
+
+        // A hand-built entry larger than the redaction input bound is
+        // pre-truncated before stripping and redaction and stays bounded.
+        let oversized_url = format!(
+            "https://example.test/{}",
+            "x".repeat(MAX_REDACTION_INPUT_BYTES)
+        );
+        let mut crafted_info = ordinary.clone();
+        crafted_info.url_history = vec![oversized_url.clone()];
+        let rendered = serde_json::to_value(&crafted_info).unwrap();
+        let history = rendered["url_history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        let url = history[0].as_str().unwrap();
+        assert!(url.len() <= MAX_HISTORY_URL_BYTES, "{url}");
+        assert!(url.starts_with("https://example.test/"), "{url}");
+        let redacted = Redactor::redact_text(
+            &strip_url_sensitive_parts(truncate_utf8_bounded(
+                &oversized_url,
+                MAX_REDACTION_INPUT_BYTES,
+            )),
+            None,
+        );
+        let expected = truncate_utf8_bounded(&redacted, MAX_HISTORY_URL_BYTES);
+        assert_eq!(url, expected);
+    }
+
+    #[test]
+    fn url_history_serialization_caps_the_serialized_count() {
+        let ordinary = BrowserSessionInfo {
+            session_id: "one".to_owned(),
+            tab: "main".to_owned(),
+            url_history: Vec::new(),
+            last_title: None,
+            dialog: DialogState::default(),
+            viewport: Viewport::default(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_activity: OffsetDateTime::UNIX_EPOCH,
+        };
+        // A hand-built value with more entries than the default bound
+        // serializes only its newest DEFAULT_MAX_URL_HISTORY entries, and
+        // deserializing that output round-trips the same newest slice.
+        let extra = 25;
+        let mut crafted = ordinary;
+        crafted.url_history = (0..DEFAULT_MAX_URL_HISTORY + extra)
+            .map(|index| format!("https://example.test/{index}"))
+            .collect::<Vec<_>>();
+        let rendered = serde_json::to_value(&crafted).unwrap();
+        let history = rendered["url_history"].as_array().unwrap();
+        assert_eq!(history.len(), DEFAULT_MAX_URL_HISTORY);
+        assert_eq!(
+            history.first().unwrap().as_str().unwrap(),
+            &format!("https://example.test/{extra}")
+        );
+        assert_eq!(
+            history.last().unwrap().as_str().unwrap(),
+            &format!(
+                "https://example.test/{}",
+                DEFAULT_MAX_URL_HISTORY + extra - 1
+            )
+        );
+        let decoded: BrowserSessionInfo = serde_json::from_value(rendered).unwrap();
+        assert_eq!(decoded.url_history, crafted.url_history[extra..].to_vec());
+    }
+
+    #[test]
+    fn deserialized_history_rejects_invalid_entries_as_they_stream_in() {
+        let ordinary = BrowserSessionInfo {
+            session_id: "one".to_owned(),
+            tab: "main".to_owned(),
+            url_history: Vec::new(),
+            last_title: None,
+            dialog: DialogState::default(),
+            viewport: Viewport::default(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_activity: OffsetDateTime::UNIX_EPOCH,
+        };
+        let serialized = serde_json::to_value(&ordinary).unwrap();
+        // Sanitization happens as each entry streams into the bounded ring,
+        // so an oversized payload is rejected wholesale even when the
+        // invalid entry sits in the region the ring would overflow away: the
+        // payload never materializes as an unbounded Vec first.
+        let mut urls: Vec<Value> = (0..DEFAULT_MAX_URL_HISTORY + 10)
+            .map(|index| json!(format!("https://example.test/{index}")))
+            .collect();
+        urls[5] = json!("javascript:alert(1)");
+        let mut crafted = serialized;
+        crafted["url_history"] = Value::Array(urls);
+        assert!(serde_json::from_value::<BrowserSessionInfo>(crafted).is_err());
     }
 }

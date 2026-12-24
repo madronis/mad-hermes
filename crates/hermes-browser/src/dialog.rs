@@ -392,6 +392,10 @@ impl DialogQueue {
 struct QueuedDialog {
     dialog: PendingDialog,
     transport: Option<Arc<dyn CdpTransport>>,
+    /// Dialog-owner tag of the CDP connection that reported this dialog, so
+    /// a terminating connection can drop exactly its own entries. `None`
+    /// for transports without a shared CDP connection.
+    owner_id: Option<u64>,
     in_flight: bool,
     claim_id: u64,
 }
@@ -411,7 +415,10 @@ const MAX_DIALOG_REGISTRY_SESSIONS: usize = 64;
 /// restore operation can only ever act on the exact enqueued generation it
 /// observed: a dialog id re-enqueued after a `clear`, `close_target`, or
 /// `remove_transport` removal cannot be finished or restored by a stale claim
-/// (ABA prevention).
+/// (ABA prevention). Entries also carry the dialog-owner tag of their
+/// reporting transport, so a terminating CDP connection drops exactly its own
+/// dialogs via `DialogRegistry::remove_owner` and never the dialogs queued
+/// for a reopened tab sharing the session id.
 #[derive(Default)]
 pub struct DialogRegistry {
     queues: StdMutex<BTreeMap<String, VecDeque<QueuedDialog>>>,
@@ -478,9 +485,13 @@ impl DialogRegistry {
                 "pending JavaScript dialog queue is full ({MAX_PENDING_DIALOGS})"
             )));
         }
+        let owner_id = transport
+            .as_ref()
+            .and_then(|origin| origin.dialog_owner_id());
         queue.push_back(QueuedDialog {
             dialog,
             transport,
+            owner_id,
             in_flight: false,
             claim_id: self.next_claim_id.fetch_add(1, Ordering::SeqCst),
         });
@@ -608,6 +619,14 @@ impl DialogRegistry {
         });
     }
 
+    /// Remove only the queued dialogs that the CDP connection owning
+    /// `owner_id` reported, leaving dialogs from every other transport of
+    /// the session namespace - for example a tab reopened under the same
+    /// session id - completely intact.
+    pub(crate) fn remove_owner(&self, session_id: &str, owner_id: u64) {
+        self.retain(session_id, |entry| entry.owner_id != Some(owner_id));
+    }
+
     fn retain(&self, session_id: &str, predicate: impl FnMut(&QueuedDialog) -> bool) {
         let mut queues = self.lock_queues();
         let empty = {
@@ -723,28 +742,55 @@ impl BrowserDialogTool {
 
     async fn absorb_transport_dialogs(&self, session_id: &str) -> Vec<Arc<dyn CdpTransport>> {
         let transports = self.sessions.transports_for_session(session_id).await;
+        let mut dismissals = Vec::new();
         for transport in &transports {
             for dialog in transport.take_pending_dialogs() {
                 let target_id = dialog.target_id.clone();
-                if let Err(error) = self.dialogs.enqueue_with_transport(
-                    session_id,
-                    dialog,
-                    Some(Arc::clone(transport)),
-                ) {
-                    if matches!(error, HermesError::Conflict(_)) {
-                        // A duplicate id means the live dialog for this target
-                        // is already queued: dismissing it here would answer
-                        // the legitimate dialog, so the duplicate is dropped.
-                        tracing::warn!(%error, "dropping a captured dialog that is already queued");
-                        continue;
+                // Fence the enqueue on the transport still being a live tab
+                // of the namespace, with the sessions read lock held across
+                // the enqueue itself: close_all and close_session need that
+                // lock's write half before clearing the dialog registry, so
+                // a dialog captured from this snapshot can never resurrect
+                // an already-cleared queue and is instead dropped alongside
+                // its stale transport.
+                let enqueued = self
+                    .sessions
+                    .with_live_transport(session_id, transport, || {
+                        self.dialogs.enqueue_with_transport(
+                            session_id,
+                            dialog,
+                            Some(Arc::clone(transport)),
+                        )
+                    })
+                    .await;
+                match enqueued {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => {
+                        if matches!(error, HermesError::Conflict(_)) {
+                            // A duplicate id means the live dialog for this
+                            // target is already queued: dismissing it here would
+                            // answer the legitimate dialog, so the duplicate
+                            // is dropped.
+                            tracing::warn!(%error, "dropping a captured dialog that is already queued");
+                            continue;
+                        }
+                        tracing::warn!(%error, "auto-dismissing an unqueueable captured dialog");
+                        dismissals.push((Arc::clone(transport), target_id));
                     }
-                    tracing::warn!(%error, "auto-dismissing an unqueueable captured dialog");
-                    // Awaited inline so the dismissal settles before this
-                    // tool claims a dialog on the same target.
-                    if let Err(error) = transport.dismiss_overflow_dialog(&target_id).await {
-                        tracing::warn!(%error, "failed to auto-dismiss a captured dialog");
+                    None => {
+                        tracing::warn!(
+                            "dropping a captured dialog from a transport that left session '{session_id}'"
+                        );
                     }
                 }
+            }
+        }
+        // Dismissals run after the fenced enqueues so no transport command
+        // is awaited while the sessions read lock is held, and they settle
+        // before this tool claims a dialog on the same target.
+        for (transport, target_id) in dismissals {
+            if let Err(error) = transport.dismiss_overflow_dialog(&target_id).await {
+                tracing::warn!(%error, "failed to auto-dismiss a captured dialog");
             }
         }
         transports
@@ -1003,6 +1049,11 @@ mod tests {
         pending: StdMutex<Vec<PendingDialog>>,
         closed: AtomicBool,
         block_next: AtomicBool,
+        /// Optional rendezvous that blocks the next `take_pending_dialogs`
+        /// until the test releases it, so a close can be interleaved between
+        /// the supervisor's transport snapshot and its fenced enqueue.
+        take_gate: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        take_gate_reached: AtomicBool,
         started: tokio::sync::Notify,
         release: tokio::sync::Notify,
     }
@@ -1022,6 +1073,14 @@ mod tests {
 
         fn block_next(&self) {
             self.block_next.store(true, Ordering::SeqCst);
+        }
+
+        fn hold_next_take(&self, gate: std::sync::mpsc::Receiver<()>) {
+            *self.take_gate.lock().unwrap() = Some(gate);
+        }
+
+        fn take_gate_reached(&self) -> bool {
+            self.take_gate_reached.load(Ordering::SeqCst)
         }
 
         fn mark_closed(&self) {
@@ -1055,6 +1114,10 @@ mod tests {
         }
 
         fn take_pending_dialogs(&self) -> Vec<PendingDialog> {
+            if let Some(gate) = self.take_gate.lock().unwrap().take() {
+                self.take_gate_reached.store(true, Ordering::SeqCst);
+                let _ = gate.recv();
+            }
             std::mem::take(&mut *self.pending.lock().unwrap())
         }
 
@@ -1558,6 +1621,50 @@ mod tests {
         assert_eq!(commands.len(), 1, "{commands:?}");
         assert_eq!(commands[0].0, "Page.handleJavaScriptDialog");
         assert_eq!(commands[0].1["accept"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dialogs_absorbed_after_close_are_dropped_not_resurrected() {
+        for closer in ["close_all", "close_session"] {
+            let directory = TempDir::new().unwrap();
+            let session_id = "dialog-session";
+            let (transport, tool) = attached_tool(directory.path(), session_id).await;
+            transport.queue_pending(dialog("d-late", "alert", "Captured before close"));
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            transport.hold_next_take(gate);
+
+            let absorber = {
+                let tool = tool.clone();
+                tokio::spawn(async move { tool.absorb_transport_dialogs(session_id).await })
+            };
+            // The supervisor has snapshotted the transport and is now
+            // blocked inside its pending-dialog capture.
+            while !transport.take_gate_reached() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            // The closer runs entirely while the supervisor holds only its
+            // stale snapshot, after which the fenced enqueue must drop the
+            // captured dialog instead of resurrecting the cleared queue.
+            match closer {
+                "close_all" => {
+                    tool.sessions().close_all().await.unwrap();
+                }
+                _ => {
+                    tool.sessions()
+                        .close_session(session_id, "main")
+                        .await
+                        .unwrap();
+                }
+            }
+            drop(release);
+            let transports = absorber.await.unwrap();
+            // The snapshot is stale, yet no queue was resurrected for the
+            // closed namespace and no dialog command reached the transport.
+            assert_eq!(transports.len(), 1, "{closer}");
+            assert_eq!(tool.dialogs().len(session_id), 0, "{closer}");
+            assert_eq!(tool.pending_dialogs(session_id).len(), 0, "{closer}");
+            assert_eq!(transport.commands().len(), 0, "{closer}");
+        }
     }
 
     #[test]
