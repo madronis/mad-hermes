@@ -1184,19 +1184,47 @@ impl VaultPreviewRedactor {
     /// variants are also covered completely in the one merged pass.
     #[must_use]
     pub fn redact_with_scope(&self, input: &str, scope: &SecretScope) -> String {
-        self.redact_with_scope_and_env(input, scope, |key| std::env::var(key).ok())
+        self.redact_with_scope_and_env(input, scope, |key| std::env::var(key).ok(), true)
+    }
+
+    /// Redact an in-flight stream with the configured and invocation scopes.
+    ///
+    /// Mirrors [`Self::redact_with_scope`] except that an unclosed private-key
+    /// PEM block is retained instead of being redacted, so capture-window
+    /// trimming can strip a truncated block back to its `-----BEGIN` marker
+    /// and a final one-shot pass redacts whatever survives the cut intact.
+    pub(crate) fn redact_streaming_with_scope(&self, input: &str, scope: &SecretScope) -> String {
+        self.redact_with_scope_and_env(input, scope, |key| std::env::var(key).ok(), false)
     }
 
     /// Overlap-safe scope redaction with an injectable process-environment
     /// lookup, so the fallback-key path stays deterministically testable.
-    fn redact_with_scope_and_env<F>(&self, input: &str, scope: &SecretScope, env: F) -> String
+    ///
+    /// `redact_incomplete_pem` selects the one-shot redaction surface
+    /// ([`Redactor::redact_text`]) when set and the streaming surface
+    /// ([`Redactor::redact_streaming_text`]), which retains unclosed PEM
+    /// blocks, when unset.
+    fn redact_with_scope_and_env<F>(
+        &self,
+        input: &str,
+        scope: &SecretScope,
+        env: F,
+        redact_incomplete_pem: bool,
+    ) -> String
     where
         F: Fn(&str) -> Option<String>,
     {
+        let redact = |text: &str, scope: &SecretScope| {
+            if redact_incomplete_pem {
+                Redactor::redact_text(text, Some(scope))
+            } else {
+                Redactor::redact_streaming_text(text, Some(scope))
+            }
+        };
         let values = self.combined_secret_values_with_env(scope, &env);
         let Some(configured) = self.secrets.as_deref() else {
             let merged_spans = redact_overlapping_secret_values(input, &values);
-            return Redactor::redact_text(&merged_spans, Some(scope));
+            return redact(&merged_spans, scope);
         };
         // The base is whichever scope keeps the process-environment fallback
         // active (fallback keys consult the same process environment for both
@@ -1212,7 +1240,7 @@ impl VaultPreviewRedactor {
         };
         let merged = merge_redaction_scopes(base, other);
         let merged_spans = redact_overlapping_secret_values(input, &values);
-        Redactor::redact_text(&merged_spans, Some(&merged))
+        redact(&merged_spans, &merged)
     }
 
     /// Collect every distinct secret value the combined configured and
@@ -3495,7 +3523,7 @@ mod tests {
         // leaked prefix or suffix fragments, in both overlap directions.
         let redactor = VaultPreviewRedactor::new();
         for input in ["aaaaaabbbbbbcccccc", "bbbbbbccccccdddddd"] {
-            let rendered = redactor.redact_with_scope_and_env(input, &invocation, env);
+            let rendered = redactor.redact_with_scope_and_env(input, &invocation, env, true);
             assert_eq!(rendered, "[REDACTED]", "{rendered}");
         }
 
@@ -3505,13 +3533,15 @@ mod tests {
         let mut configured = SecretScope::in_memory();
         configured.set("CONFIGURED", "aaaaaabbbbbb").unwrap();
         let redactor = VaultPreviewRedactor::with_secrets(Arc::new(configured));
-        let rendered = redactor.redact_with_scope_and_env("aaaaaabbbbbbcccccc", &invocation, env);
+        let rendered =
+            redactor.redact_with_scope_and_env("aaaaaabbbbbbcccccc", &invocation, env, true);
         assert_eq!(rendered, "[REDACTED]", "{rendered}");
 
         // A stored secret overlapping the base64 variant of a fallback secret
         // is likewise covered by the same merged single pass.
         invocation.set("VARIANT", "Y2NjY2Nj").unwrap();
-        let rendered = redactor.redact_with_scope_and_env("YmJiYmJiY2NjY2Nj", &invocation, env);
+        let rendered =
+            redactor.redact_with_scope_and_env("YmJiYmJiY2NjY2Nj", &invocation, env, true);
         assert_eq!(rendered, "[REDACTED]", "{rendered}");
 
         // Without the fallback active the environment is not consulted, so

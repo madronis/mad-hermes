@@ -2310,10 +2310,15 @@ impl OutputCapture {
 ///
 /// Redaction runs over everything the capture retained, including the
 /// lookahead beyond [`MAX_EXEC_OUTPUT_BYTES`], so a secret straddling the
-/// caller's cap is substituted before any truncation is applied. A
-/// capture-truncated stream first loses any incomplete trailing UTF-8
-/// sequence: `String::from_utf8_lossy` would otherwise append U+FFFD and hide
-/// a secret prefix that the trailing-prefix clamp must still recognize.
+/// caller's cap is substituted before any truncation is applied. The pass
+/// uses the streaming surface, so an unclosed PEM block stays available for
+/// the capture-window clamps, which strip a truncated block back to its
+/// `-----BEGIN` marker instead of collapsing it early;
+/// [`finish_redacted_script_output`] redacts whatever block survives the
+/// clamps intact. A capture-truncated stream first loses any incomplete
+/// trailing UTF-8 sequence: `String::from_utf8_lossy` would otherwise append
+/// U+FFFD and hide a secret prefix that the trailing-prefix clamp must still
+/// recognize.
 fn redact_script_output(mut output: ScriptOutput, scope: &SecretScope) -> ScriptOutput {
     let redactor = VaultPreviewRedactor::new();
     let stdout_bytes = if output.truncated {
@@ -2326,8 +2331,10 @@ fn redact_script_output(mut output: ScriptOutput, scope: &SecretScope) -> Script
     } else {
         output.stderr.as_slice()
     };
-    let stdout = redactor.redact_with_scope(&String::from_utf8_lossy(stdout_bytes), scope);
-    let stderr = redactor.redact_with_scope(&String::from_utf8_lossy(stderr_bytes), scope);
+    let stdout =
+        redactor.redact_streaming_with_scope(&String::from_utf8_lossy(stdout_bytes), scope);
+    let stderr =
+        redactor.redact_streaming_with_scope(&String::from_utf8_lossy(stderr_bytes), scope);
     output.stdout = stdout.into_bytes();
     output.stderr = stderr.into_bytes();
     output
@@ -2371,7 +2378,10 @@ fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
 /// The pre-redaction byte length is retained so a stream that exceeded the
 /// caller's cap keeps reporting truncation even when redaction made the
 /// visible text shorter, and the combined secret surface is collected once
-/// for both the redaction pass and the trailing-prefix clamp.
+/// for both the redaction pass and the trailing-prefix clamp. After the
+/// bounded cut, any unclosed PEM block that survived the clamps intact is
+/// shrunk to `[REDACTED]` by [`Redactor::redact_incomplete_pem_blocks`],
+/// which only ever shortens the stream, so the caller's cap keeps holding.
 fn finish_redacted_script_output(
     output: ScriptOutput,
     scope: &SecretScope,
@@ -2381,14 +2391,28 @@ fn finish_redacted_script_output(
     let secret_values = redactor.combined_secret_values(scope);
     let raw_output_bytes = output.stdout.len().saturating_add(output.stderr.len());
     let capture_truncated = output.truncated;
-    let output = redact_script_output(output, scope);
-    bounded_redacted_script_output(
+    let mut output = redact_script_output(output, scope);
+    output = bounded_redacted_script_output(
         output,
         max_output_bytes,
         &secret_values,
         capture_truncated,
         raw_output_bytes,
-    )
+    );
+    output.stdout = redact_incomplete_pem_bytes(output.stdout);
+    output.stderr = redact_incomplete_pem_bytes(output.stderr);
+    output
+}
+
+/// Apply [`Redactor::redact_incomplete_pem_blocks`] to a valid UTF-8 stream.
+///
+/// Invalid UTF-8 (a cut that split a multi-byte character) is returned
+/// unchanged: the pass never re-encodes a stream it cannot decode.
+fn redact_incomplete_pem_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Redactor::redact_incomplete_pem_blocks(&text).into_bytes(),
+        Err(error) => error.into_bytes(),
+    }
 }
 
 /// Redact the complete captured streams before applying the caller's output

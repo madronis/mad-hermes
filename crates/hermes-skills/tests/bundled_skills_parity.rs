@@ -64,6 +64,7 @@ const EXPECTED_SECRET_EXAMPLE_SKILLS: &[&str] = &[
     "here-now",
     "canvas",
     "page-agent",
+    "blocked-page-recovery",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

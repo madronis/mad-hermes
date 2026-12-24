@@ -2315,8 +2315,11 @@ impl AcpDeltaRedactor {
         self.pending.push_str(delta);
         // Replace every complete credential before choosing a split point. A
         // complete match can otherwise be cut into frames that individually no
-        // longer resemble a secret.
-        let redacted = Redactor::redact_text(&self.pending, secrets);
+        // longer resemble a secret. Incomplete PEM armor is retained instead of
+        // being shrunk to a placeholder here, so an unclosed key keeps the
+        // buffer above the overflow bound and latches fail-closed below
+        // instead of silently shrinking under it.
+        let redacted = Redactor::redact_streaming_text(&self.pending, secrets);
         if redacted != self.pending {
             self.pending = redacted;
         }

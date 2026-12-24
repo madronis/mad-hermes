@@ -10559,6 +10559,21 @@ fn redact_text_with_ordered_scopes(text: &str, scopes: &[SecretScope]) -> String
     })
 }
 
+/// [`redact_text_with_ordered_scopes`] on the streaming redaction surface.
+///
+/// Unclosed private-key PEM blocks are retained instead of being shrunk to a
+/// placeholder, so an oversized streaming buffer that consists of a growing
+/// key stays above the carry window and latches fail-closed rather than
+/// quietly dropping below the overflow bound.
+fn redact_streaming_text_with_ordered_scopes(text: &str, scopes: &[SecretScope]) -> String {
+    if scopes.is_empty() {
+        return Redactor::redact_streaming_text(text, None);
+    }
+    scopes.iter().fold(text.to_owned(), |text, scope| {
+        Redactor::redact_streaming_text(&text, Some(scope))
+    })
+}
+
 fn redact_json_with_ordered_scopes(value: Value, scopes: &[SecretScope]) -> Value {
     if scopes.is_empty() {
         return redact_json_value_with_secrets(value, None);
@@ -10658,9 +10673,11 @@ impl StreamingDeltaRedactor {
 
         if split == 0 && self.pending.len() > STREAMING_REDACTION_MAX_BUFFER_BYTES {
             // Redact the full pending buffer before forced overflow slicing so
-            // secrets or PEM blocks crossing the forced split boundary are
-            // already replaced, then clamp the forced split against every scope.
-            self.pending = redact_text_with_ordered_scopes(&self.pending, &self.scopes);
+            // secrets crossing the forced split boundary are already replaced.
+            // The streaming surface keeps an unclosed PEM block intact, so it
+            // can never shrink the buffer below the carry window: the block
+            // still pins the split at zero and latches fail-closed below.
+            self.pending = redact_streaming_text_with_ordered_scopes(&self.pending, &self.scopes);
             if self.pending.len() <= self.carry_bytes {
                 return None;
             }

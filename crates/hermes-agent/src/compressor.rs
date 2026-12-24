@@ -628,10 +628,13 @@ const REDACTION_LOOKAHEAD_FLOOR_BYTES: usize = 64;
 /// collecting the guarded window, the result is truncated by the guard length
 /// so no prefix of a straddling secret can survive.
 ///
-/// Any `-----BEGIN ` remaining after redaction failed to form a complete block
+/// Any `-----BEGIN` remaining after redaction failed to form a complete block
 /// (including a cut mid-`-----END` footer) and is replaced from its marker with
-/// `[REDACTED]`, so no key body survives. A final cap keeps the result within
-/// the budget without slicing a remaining word or `[REDACTED]` marker.
+/// `[REDACTED]`, so no key body survives. Redaction inside the window uses the
+/// streaming surface, so a truncated PEM block survives it verbatim and the
+/// trimming and scrubbing below decide how it is neutralized. A final cap
+/// keeps the result within the budget without slicing a remaining word or
+/// `[REDACTED]` marker.
 fn bound_and_redact_safely(text: &str, max_bytes: usize, secrets: Option<&SecretScope>) -> String {
     let secret_guard = secrets.map_or(0, SecretScope::max_secret_len);
     let guard = secret_guard.max(REDACTION_LOOKAHEAD_FLOOR_BYTES);
@@ -663,7 +666,7 @@ fn bound_and_redact_safely(text: &str, max_bytes: usize, secrets: Option<&Secret
     }
 
     let window = text.get(..raw_end).unwrap_or_default();
-    let mut redacted = redact_after_control_join(window, secrets);
+    let mut redacted = redact_after_control_join_with_options(window, secrets, false);
     let window_truncated = !consumed_all;
     if !consumed_all {
         if hit_raw_scan_cap {
@@ -691,10 +694,11 @@ fn trim_partial_tail(text: &str) -> String {
 /// Replace every remaining (therefore incomplete) PEM opening with `[REDACTED]`.
 ///
 /// Complete private-key blocks were already replaced by redaction. A surviving
-/// `-----BEGIN ` can only be truncated or malformed, so everything from the
-/// earliest marker onward is neutralized rather than trusted.
+/// `-----BEGIN` marker, including one without a following space, can only be
+/// truncated or malformed, so everything from the earliest marker onward is
+/// neutralized rather than trusted.
 fn scrub_unterminated_pem(text: &str) -> String {
-    match find_ascii_case_insensitive(text, "-----BEGIN ") {
+    match find_ascii_case_insensitive(text, "-----BEGIN") {
         Some(begin) => {
             let mut scrubbed = text.get(..begin).unwrap_or_default().to_owned();
             scrubbed.push_str("[REDACTED]");
@@ -782,12 +786,33 @@ fn retains_after_control_join(character: char) -> bool {
 /// on the joined text. Newlines, carriage returns, and tabs are preserved;
 /// every other control and smuggling format character is stripped.
 pub(crate) fn redact_after_control_join(text: &str, secrets: Option<&SecretScope>) -> String {
-    let first_pass = Redactor::redact_text(text, secrets);
+    redact_after_control_join_with_options(text, secrets, true)
+}
+
+/// [`redact_after_control_join`] with a switch for incomplete PEM armor.
+///
+/// The streaming variant (`redact_incomplete_pem` off) keeps an unclosed PEM
+/// block in place so the window trimming that follows can scrub its truncated
+/// header, non-base64 body, or partial footer back to the `-----BEGIN` marker
+/// itself; the one-shot variant redacts the block before any cut.
+fn redact_after_control_join_with_options(
+    text: &str,
+    secrets: Option<&SecretScope>,
+    redact_incomplete_pem: bool,
+) -> String {
+    let redact = |text: &str| {
+        if redact_incomplete_pem {
+            Redactor::redact_text(text, secrets)
+        } else {
+            Redactor::redact_streaming_text(text, secrets)
+        }
+    };
+    let first_pass = redact(text);
     let joined: String = first_pass
         .chars()
         .filter(|character| retains_after_control_join(*character))
         .collect();
-    Redactor::redact_text(&joined, secrets)
+    redact(&joined)
 }
 
 /// Prevent any ASCII-case variant of a carried delimiter escaping the envelope.
@@ -8397,6 +8422,20 @@ mod tests {
         let bounded = bound_and_redact_safely(&unterminated_pem, 64, None);
         assert!(!bounded.contains("BEGIN"), "{bounded}");
         assert!(bounded.contains("[REDACTED]"), "{bounded}");
+    }
+
+    #[test]
+    fn bound_redaction_scrubs_no_space_incomplete_pem_openings() {
+        for input in [
+            concat!("-----BEGIN", "XPRIVATE KEY-----\nAAAA"),
+            concat!("-----BEGIN", "0PRIVATE KEY BLOCK-----\nBBBB"),
+        ] {
+            assert_eq!(
+                bound_and_redact_safely(input, 64, None),
+                "[REDACTED]",
+                "{input}"
+            );
+        }
     }
 
     #[test]

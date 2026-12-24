@@ -44,9 +44,6 @@ const VALUE_PATTERN_SPECS: &[&str] = &[
     r"xox[a-eprs]-[A-Za-z0-9-]{10,}",
     // PEM and PGP private key blocks (RSA / EC / DSA / OPENSSH / ENCRYPTED / PGP).
     r"-----BEGIN[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----",
-    // Incomplete blocks accept armor headers and one blank separator, then stop
-    // before the next blank line after the body has started.
-    r"-----BEGIN[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----[^\r\n]*(?:(?:\r\n|\n|\r)[A-Za-z0-9-]+: [^\r\n]*)*(?:(?:(?:\r\n|\n|\r)[ \t]*(?:\r\n|\n|\r)[A-Za-z0-9+/=]+|(?:\r\n|\n|\r)[A-Za-z0-9+/=]+)(?:(?:\r\n|\n|\r)[A-Za-z0-9+/=]+)*)?",
     // Stripe live secret and restricted API keys.
     r"\b[sr]k_live_[A-Za-z0-9]{20,}\b",
     // Telegram bot tokens.
@@ -150,6 +147,16 @@ fn may_have_assignment_key(input: &str) -> bool {
         .any(|word| lowercase.contains(word))
 }
 
+/// Incomplete (never closed) private-key armor.
+///
+/// Matches a `-----BEGIN ... PRIVATE KEY-----` header that no complete-block
+/// pattern consumed, accepting horizontal whitespace around armor headers and
+/// body lines plus one blank separator, then stopping before the next blank line
+/// after the body has started. Kept out of [`VALUE_PATTERN_SPECS`] so streaming
+/// callers can retain an unclosed block that may still grow across deltas and
+/// finalize it at end of stream.
+const INCOMPLETE_PEM_SPEC: &str = r"-----BEGIN[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----[^\r\n]*(?:(?:\r\n|\n|\r)[ \t]*[A-Za-z0-9-]+: [^\r\n]*)*(?:(?:(?:\r\n|\n|\r)[ \t]*(?:\r\n|\n|\r)[ \t]*[A-Za-z0-9+/=]+|(?:\r\n|\n|\r)[ \t]*[A-Za-z0-9+/=]+)(?:[ \t]*(?:\r\n|\n|\r)[ \t]*[A-Za-z0-9+/=]+)*(?m:[ \t]*$)?)?";
+
 /// Compiled credential-shape patterns.
 ///
 /// Patterns are compile-time constants; a spec that somehow failed to compile would be
@@ -161,6 +168,14 @@ static VALUE_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         .filter_map(|spec| Regex::new(spec).ok())
         .collect()
 });
+
+/// Compiled incomplete private-key armor pattern.
+///
+/// Applied by the one-shot passes ([`Redactor::redact_text`] and
+/// [`Redactor::redact_file_content`]) and by [`Redactor::redact_incomplete_pem_blocks`],
+/// never by [`Redactor::redact_streaming_text`].
+static INCOMPLETE_PEM_PATTERN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(INCOMPLETE_PEM_SPEC).ok());
 
 fn assignment_prefix_spec() -> String {
     format!(
@@ -456,8 +471,35 @@ impl Redactor {
     ///
     /// Structured credential spans are collected against the original input and
     /// replaced as a union before generic credential-key assignments are applied.
+    /// Incomplete PEM armor is part of that union, so a one-shot pass also
+    /// replaces an unclosed private-key block.
     pub fn redact_text(input: &str, secrets: Option<&SecretScope>) -> String {
-        let mut output = Redactor::redact_structured(input, secrets);
+        Redactor::redact_text_with_options(input, secrets, true)
+    }
+
+    /// Redact every secret except incomplete PEM armor.
+    ///
+    /// For in-flight streaming buffers and pre-clamp capture windows: an
+    /// unclosed `-----BEGIN ... PRIVATE KEY-----` block may still grow into a
+    /// complete block across later deltas, so it is retained verbatim while
+    /// every other surface - scoped secrets, structured credential shapes,
+    /// bearer and Basic headers, and generic assignments - is redacted exactly
+    /// as [`Redactor::redact_text`] redacts it. Callers either strip the
+    /// truncated block themselves or finalize the stream with
+    /// [`Redactor::redact_text`] (or [`Redactor::redact_incomplete_pem_blocks`])
+    /// at end of stream.
+    pub fn redact_streaming_text(input: &str, secrets: Option<&SecretScope>) -> String {
+        Redactor::redact_text_with_options(input, secrets, false)
+    }
+
+    /// [`Redactor::redact_text`] with a switch for incomplete PEM armor.
+    fn redact_text_with_options(
+        input: &str,
+        secrets: Option<&SecretScope>,
+        redact_incomplete_pem: bool,
+    ) -> String {
+        let mut output =
+            Redactor::redact_structured_with_options(input, secrets, redact_incomplete_pem);
         if (input.contains('=') || input.contains(':')) && may_have_assignment_key(&output) {
             output = redact_multiline_assignments(&output);
             if let Some(pattern) = ASSIGNMENT_PATTERN.as_ref() {
@@ -485,11 +527,12 @@ impl Redactor {
     /// Redact file content without applying generic assignment heuristics.
     ///
     /// Only configured secret values, exact structured credential formats, bearer
-    /// tokens, and Basic authorization headers are replaced. Source code such as
-    /// `password: String` or `token = foo` is preserved byte-for-byte so reading a
-    /// file can never corrupt identifiers into `[REDACTED]`.
+    /// tokens, Basic authorization headers, and incomplete PEM armor are replaced.
+    /// Source code such as `password: String` or `token = foo` is preserved
+    /// byte-for-byte so reading a file can never corrupt identifiers into
+    /// `[REDACTED]`.
     pub fn redact_file_content(input: &str, secrets: Option<&SecretScope>) -> String {
-        Redactor::redact_structured(input, secrets)
+        Redactor::redact_structured_with_options(input, secrets, true)
     }
 
     /// Redact file content for callers holding a [`Redactor`] value.
@@ -499,16 +542,26 @@ impl Redactor {
     }
 
     /// Replace the union of auth, configured-value, and credential-shape matches.
-    fn redact_structured(input: &str, secrets: Option<&SecretScope>) -> String {
+    ///
+    /// When `redact_incomplete_pem` is set, incomplete PEM armor joins the union
+    /// so a one-shot pass also replaces an unclosed private-key block; a
+    /// streaming pass omits it so the caller can retain a still-growing block.
+    fn redact_structured_with_options(
+        input: &str,
+        secrets: Option<&SecretScope>,
+        redact_incomplete_pem: bool,
+    ) -> String {
         let scope_spans = secrets.map_or_else(Vec::new, |scope| scope.redaction_spans(input));
-        // `redaction_spans` yields spans sorted by (start, end); coalescing them
-        // into disjoint intervals up front lets the scope-bearer overlap check
-        // below advance one monotonic cursor instead of rescanning every span
-        // for each bearer token.
+        // `redaction_spans` yields spans sorted by (start, end); coalescing
+        // strictly overlapping ones into disjoint intervals up front lets the
+        // scope-bearer overlap check below advance one monotonic cursor
+        // instead of rescanning every span for each bearer token. Adjacent
+        // spans stay separate so repeated distinct secrets keep one
+        // `[REDACTED]` each.
         let mut merged_scope: Vec<(usize, usize)> = Vec::with_capacity(scope_spans.len());
         for &(start, end) in &scope_spans {
             match merged_scope.last_mut() {
-                Some((_, previous_end)) if start <= *previous_end => {
+                Some((_, previous_end)) if start < *previous_end => {
                     *previous_end = (*previous_end).max(end);
                 }
                 _ => merged_scope.push((start, end)),
@@ -517,6 +570,13 @@ impl Redactor {
         let mut spans = Vec::new();
         spans.extend(merged_scope.iter().copied());
         for pattern in VALUE_PATTERNS.iter() {
+            spans.extend(
+                pattern
+                    .find_iter(input)
+                    .map(|found| (found.start(), found.end())),
+            );
+        }
+        if redact_incomplete_pem && let Some(pattern) = INCOMPLETE_PEM_PATTERN.as_ref() {
             spans.extend(
                 pattern
                     .find_iter(input)
@@ -568,7 +628,11 @@ impl Redactor {
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
         for (start, end) in spans {
             match merged.last_mut() {
-                Some((_, previous_end)) if start <= *previous_end => {
+                // Overlapping, contained, and duplicate spans still merge into
+                // one `[REDACTED]`; adjacent spans (one secret ending exactly
+                // where the next begins) stay separate so each distinct
+                // secret keeps its own placeholder.
+                Some((_, previous_end)) if start < *previous_end => {
                     *previous_end = (*previous_end).max(end);
                 }
                 _ => merged.push((start, end)),
@@ -588,6 +652,20 @@ impl Redactor {
             output.push_str(tail);
         }
         output
+    }
+
+    /// Shrink every surviving unclosed private-key PEM block to `[REDACTED]`.
+    ///
+    /// Applies only [`INCOMPLETE_PEM_PATTERN`], without re-running the
+    /// expansion heuristics of [`Redactor::redact_text`], for streaming
+    /// callers that retained an incomplete block themselves and now finalize
+    /// it. Every replacement is strictly shorter than the block it replaces,
+    /// so the result never grows past a byte cap already applied to `input`.
+    pub fn redact_incomplete_pem_blocks(input: &str) -> String {
+        match INCOMPLETE_PEM_PATTERN.as_ref() {
+            Some(pattern) => pattern.replace_all(input, REDACTED).into_owned(),
+            None => input.to_owned(),
+        }
     }
 
     /// Compute the SHA-256 digest of `data` as a lowercase hex string.
@@ -703,6 +781,7 @@ mod tests {
         assert!(SCOPE_BEARER_PATTERN.is_some());
         assert!(ASSIGNMENT_PATTERN.is_some());
         assert!(ASSIGNMENT_PREFIX_PATTERN.is_some());
+        assert!(INCOMPLETE_PEM_PATTERN.is_some());
     }
 
     #[test]
@@ -1044,14 +1123,98 @@ mod tests {
     }
 
     #[test]
-    fn structured_redaction_merges_adjacent_spans() {
+    fn adjacent_scoped_secrets_keep_separate_placeholders() {
         let mut scope = SecretScope::in_memory();
-        scope.set("FIRST_SECRET", "abcdef").unwrap();
-        scope.set("SECOND_SECRET", "ghijkl").unwrap();
+        scope.set("REPEATED_SECRET", "abcdef").unwrap();
+        scope.set("FOLLOWING_SECRET", "ghijkl").unwrap();
+        for input in ["abcdefabcdef", "abcdefghijkl", "abcdefabcdefabcdef"] {
+            let expected = "[REDACTED]".repeat(input.len() / 6);
+            assert_eq!(Redactor::redact_text(input, Some(&scope)), expected);
+            assert_eq!(Redactor::redact_file_content(input, Some(&scope)), expected);
+            assert_eq!(
+                Redactor::redact_streaming_text(input, Some(&scope)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_scoped_secrets_merge_into_one_placeholder() {
+        let mut scope = SecretScope::in_memory();
+        scope.set("OVERLAPPING_FIRST", "abcdef").unwrap();
+        scope.set("OVERLAPPING_SECOND", "defghi").unwrap();
+        for (input, expected) in [("abcdefghi", "[REDACTED]"), ("zabcdefghiz", "z[REDACTED]z")] {
+            assert_eq!(Redactor::redact_text(input, Some(&scope)), expected);
+            assert_eq!(Redactor::redact_file_content(input, Some(&scope)), expected);
+        }
+    }
+
+    #[test]
+    fn redact_streaming_text_preserves_an_unclosed_pem_block_verbatim() {
+        let unclosed = concat!("-----BEGIN ", "PRIVATE KEY-----\nAAAA");
+        let input = format!("lead {unclosed} trail");
+        assert_eq!(Redactor::redact_streaming_text(&input, None), input);
+        assert_eq!(Redactor::redact_text(&input, None), "lead [REDACTED] trail");
         assert_eq!(
-            Redactor::redact_file_content("abcdefghijkl", Some(&scope)),
-            "[REDACTED]"
+            Redactor::redact_incomplete_pem_blocks(&input),
+            "lead [REDACTED] trail"
         );
+    }
+
+    #[test]
+    fn redact_streaming_text_redacts_every_surface_except_unclosed_pem() {
+        let mut scope = SecretScope::in_memory();
+        scope
+            .set("STREAMING_SECRET", "streaming-scoped-secret")
+            .unwrap();
+        let unclosed = concat!("-----BEGIN ", "PRIVATE KEY-----\nAAAA");
+        let closed = format!(
+            "{}\n{}\n{}",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+            concat!("-----END ", "PRIVATE KEY-----")
+        );
+        let api_key = format!("sk-{}", "a".repeat(20));
+        let bearer_token = "b".repeat(24);
+        let input = format!(
+            "pre {closed} mid {unclosed} post {api_key} Authorization: Bearer {bearer_token} Authorization: Basic dXNlcjpwYXNz password=supersecretvalue {scoped} end",
+            scoped = "streaming-scoped-secret"
+        );
+
+        let streamed = Redactor::redact_streaming_text(&input, Some(&scope));
+        assert!(streamed.contains(unclosed), "{streamed}");
+        assert!(
+            !streamed.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo"),
+            "{streamed}"
+        );
+        assert!(!streamed.contains(&api_key), "{streamed}");
+        assert!(!streamed.contains(&bearer_token), "{streamed}");
+        assert!(!streamed.contains("dXNlcjpwYXNz"), "{streamed}");
+        assert!(!streamed.contains("supersecretvalue"), "{streamed}");
+        assert!(!streamed.contains("streaming-scoped-secret"), "{streamed}");
+        assert!(
+            streamed.contains("Authorization: Bearer [REDACTED]"),
+            "{streamed}"
+        );
+        assert!(streamed.contains("password=[REDACTED]"), "{streamed}");
+
+        let oneshot = Redactor::redact_text(&input, Some(&scope));
+        assert!(!oneshot.contains("-----BEGIN"), "{oneshot}");
+        assert!(!oneshot.contains("AAAA"), "{oneshot}");
+    }
+
+    #[test]
+    fn redact_incomplete_pem_blocks_leaves_other_surfaces_alone() {
+        assert_eq!(
+            Redactor::redact_incomplete_pem_blocks("password=supersecretvalue"),
+            "password=supersecretvalue"
+        );
+        let api_key = format!("sk-{}", "a".repeat(20));
+        assert_eq!(Redactor::redact_incomplete_pem_blocks(&api_key), api_key);
+        let unclosed = concat!("-----BEGIN ", "RSA PRIVATE KEY-----\nAAAA");
+        let redacted = Redactor::redact_incomplete_pem_blocks(&format!("pre {unclosed} post"));
+        assert_eq!(redacted, "pre [REDACTED] post");
+        assert!(redacted.len() < unclosed.len(), "{redacted}");
     }
 
     #[test]
@@ -1409,6 +1572,68 @@ mod tests {
         let expected = "[REDACTED]\n\nafter";
         assert_eq!(Redactor::redact_text(&input, None), expected);
         assert_eq!(Redactor::redact_file_content(&input, None), expected);
+    }
+
+    #[test]
+    fn indented_incomplete_pem_blocks_are_redacted_by_every_one_shot_surface() {
+        let cases = [
+            (
+                concat!("-----BEGIN ", "PRIVATE KEY-----\n  AAAA\n  BBBB"),
+                "[REDACTED]",
+            ),
+            (
+                concat!(
+                    "-----BEGIN ",
+                    "PRIVATE KEY-----\n  AAAA\n  BBBB\n\npublic tail"
+                ),
+                "[REDACTED]\n\npublic tail",
+            ),
+            (
+                concat!("-----BEGIN ", "PRIVATE KEY-----\n\tAAAA\t\n\tBBBB  "),
+                "[REDACTED]",
+            ),
+            (
+                concat!(
+                    "-----BEGIN ",
+                    "RSA PRIVATE KEY-----\n",
+                    "  Proc-Type: 4,ENCRYPTED  \n",
+                    "  DEK-Info: AES-128-CBC,0123456789ABCDEF\t\n",
+                    "  \n",
+                    "  MIIEAAAA  \n",
+                    "\tBBBB\t\n",
+                    "  \n",
+                    "public tail"
+                ),
+                "[REDACTED]\n  \npublic tail",
+            ),
+            (
+                concat!(
+                    "-----BEGIN ",
+                    "RSA PRIVATE KEY-----\n",
+                    "\tProc-Type: 4,ENCRYPTED\t\n",
+                    "\t\n",
+                    "\tMIIEAAAA\t\n",
+                    "\tBBBB\n",
+                    "\t\n",
+                    "public tail"
+                ),
+                "[REDACTED]\n\t\npublic tail",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+            assert_eq!(
+                Redactor::redact_file_content(input, None),
+                expected,
+                "{input:?}"
+            );
+            assert_eq!(
+                Redactor::redact_incomplete_pem_blocks(input),
+                expected,
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
