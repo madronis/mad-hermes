@@ -1128,14 +1128,16 @@ impl CheckpointManager {
     /// namespace; cross-session identifiers and arbitrary git refspecs are rejected.
     ///
     /// Tracked files are restored via `git checkout --force <commit> --` with the
-    /// same credential-excluding pathspecs used for capture (skipped when the target
-    /// checkpoint tree is empty). Files added after the checkpoint are removed only
-    /// when reported by `git diff --no-renames --name-only --diff-filter=A -z` against
-    /// the current non-ignored working tree, and protected credential paths are never
-    /// removed. A tracked file whose path is currently occupied by an ignored
-    /// directory is simply not restored over it. Destructive `git clean -fdx` is
-    /// never invoked, leaving `.git`, credential files, and ignored artifacts
-    /// untouched.
+    /// same credential-excluding pathspecs used for capture, skipped when no
+    /// tracked entry remains restorable (an empty target tree, or every
+    /// tracked path replaced by an ignored directory). Files added after the
+    /// checkpoint are removed only when reported by
+    /// `git diff --no-renames --name-only --diff-filter=A -z` against
+    /// the current non-ignored working tree, and protected credential paths
+    /// are never removed. A tracked file whose path is currently occupied
+    /// by an ignored directory is simply not restored over it. Destructive
+    /// `git clean -fdx` is never invoked, leaving `.git`, credential files,
+    /// and ignored artifacts untouched.
     ///
     /// # Caller Invariant (`0b3996702cf`)
     ///
@@ -1187,7 +1189,7 @@ impl CheckpointManager {
             self.max_workspace_files,
         )
         .await?;
-        let (added_paths, has_tracked_entries, checkout_file_paths) = rollback_path_plans(
+        let (added_paths, tracked_paths, checkout_file_paths) = rollback_path_plans(
             &git,
             &shadow_dir,
             &workspace_canon,
@@ -1206,6 +1208,14 @@ impl CheckpointManager {
             &checkout_file_paths,
             self.max_workspace_files,
         )?;
+        // The checkout only runs while at least one tracked entry stays
+        // restorable: once the staging pathspecs and the skipped paths
+        // exclude every entry, `git checkout --force` matches nothing and
+        // exits 1, failing the rollback only after the removals below had
+        // already mutated the workspace.
+        let has_restorable_entries = tracked_paths.iter().any(|rel_path| {
+            !is_stage_excluded_rel_path(rel_path) && !skipped_checkout_paths.contains(rel_path)
+        });
 
         // Remove post-checkpoint files before restoring tracked paths: a
         // restored file, directory, or symlink can otherwise sit at (or above)
@@ -1215,7 +1225,7 @@ impl CheckpointManager {
             remove_workspace_file_safely(&workspace_canon, rel_path)?;
         }
 
-        if has_tracked_entries {
+        if has_restorable_entries {
             let index_guard = IndexFileGuard::new(&shadow_dir);
             let mut checkout_args = os_args(&["checkout", "--force", &target.info.commit, "--"]);
             checkout_args.extend(STAGE_PATHSPECS.iter().copied().map(OsString::from));
@@ -1637,15 +1647,17 @@ async fn stage_workspace_tree(
 /// Plan the path mutations a rollback to `target_commit` must perform.
 ///
 /// Returns the post-checkpoint files the current `tree` added (which the
-/// rollback removes) and every tracked file path in `target_commit` (which
-/// the forced checkout restores).
+/// rollback removes), every tracked entry path in `target_commit` (which
+/// decides whether a forced checkout has anything left to restore), and the
+/// tracked file paths the checkout restores (gitlinks excluded, because
+/// they never collide with working-tree files).
 async fn rollback_path_plans(
     git: &Path,
     shadow_dir: &Path,
     workspace_canon: &Path,
     target_commit: &str,
     current_tree: &str,
-) -> HermesResult<(Vec<PathBuf>, bool, Vec<PathBuf>)> {
+) -> HermesResult<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
     let added_out = run_git_large_output(
         &GitInvocation {
             binary: git,
@@ -1679,8 +1691,21 @@ async fn rollback_path_plans(
         "ls-tree",
     )
     .await?;
-    let (has_tracked_entries, checkout_file_paths) = parse_ls_tree_checkout_files(&tracked_out)?;
-    Ok((added_paths, has_tracked_entries, checkout_file_paths))
+    let (tracked_paths, checkout_file_paths) = parse_ls_tree_checkout_files(&tracked_out)?;
+    Ok((added_paths, tracked_paths, checkout_file_paths))
+}
+
+/// Whether the static staging pathspecs ([`STAGE_PATHSPECS`]) would exclude
+/// `rel` from the forced checkout, mirroring the credential rules those
+/// pathspecs apply to staging and restore alike.
+///
+/// Git's exclusion globs match raw bytes while this mirror decodes UTF-8,
+/// so a path with no UTF-8 spelling is never treated as excluded: the
+/// checkout still runs for it rather than silently stranding a tracked
+/// file. Wrongly claiming an exclusion can only strand restorable files,
+/// while wrongly missing one can only make a redundant checkout run.
+fn is_stage_excluded_rel_path(rel: &Path) -> bool {
+    rel.to_str().is_some() && is_unsafe_or_protected_rel_path(rel)
 }
 
 async fn list_locked(
@@ -2396,13 +2421,16 @@ fn parse_nul_paths(bytes: &[u8]) -> HermesResult<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Parse NUL-separated `git ls-tree -r -z` output into `(has_any_tracked, checkout_file_paths)`.
+/// Parse NUL-separated `git ls-tree -r -z` output into the full list of
+/// tracked entry paths and the subset a forced checkout writes as files.
 ///
-/// Gitlink entries (`160000 commit`) remain directories on `git checkout --force`
-/// and do not unlink working-tree subdirectories, so only non-gitlink entries
-/// (regular files and symlinks) are returned for directory-collision checks.
-fn parse_ls_tree_checkout_files(bytes: &[u8]) -> HermesResult<(bool, Vec<PathBuf>)> {
-    let mut has_any = false;
+/// Gitlink entries (`160000 commit`) remain directories on `git checkout
+/// --force` and do not unlink working-tree subdirectories, so only
+/// non-gitlink entries (regular files and symlinks) are returned for
+/// directory-collision checks. Gitlinks still count toward the tracked
+/// list, because the checkout must run for a tree holding nothing else.
+fn parse_ls_tree_checkout_files(bytes: &[u8]) -> HermesResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut tracked_paths = Vec::new();
     let mut checkout_files = Vec::new();
     for entry in bytes.split(|&byte| byte == 0) {
         if entry.is_empty() {
@@ -2415,12 +2443,12 @@ fn parse_ls_tree_checkout_files(bytes: &[u8]) -> HermesResult<(bool, Vec<PathBuf
         };
         let header = &entry[..tab];
         let path = parse_single_git_path(&entry[tab + 1..])?;
-        has_any = true;
         if !header.starts_with(b"160000 ") {
-            checkout_files.push(path);
+            checkout_files.push(path.clone());
         }
+        tracked_paths.push(path);
     }
-    Ok((has_any, checkout_files))
+    Ok((tracked_paths, checkout_files))
 }
 
 fn protected_credential_directory(name: &str) -> bool {
@@ -2516,6 +2544,15 @@ fn is_ignored_top_level_directory(relative: &Path, ignored: &HashSet<String>) ->
 ///   descend into an excluded directory;
 /// * no deeper pattern can affect a top-level path at all.
 ///
+/// The file is read through [`read_bounded_regular_file`], so a symlinked,
+/// non-regular, or over-budget `.gitignore` (a FIFO that would block a plain
+/// read, or a multi-gigabyte file) is treated as unparseable instead of
+/// followed, hung on, or loaded whole. Line and pattern trimming mirror
+/// `git check-ignore`: at most one trailing `\r` (the CRLF half of the line
+/// ending, which `lines` already strips) and unescaped trailing ASCII spaces
+/// are removed, then at most one leading and one trailing `/` - never `\t`,
+/// a lone `\r`, or repeated slashes, which git keeps distinct.
+///
 /// Anything ambiguous bails out to an empty set, which only makes the bounds
 /// walk visit more of the tree - never less than git stages. That includes
 /// a negation that is not itself a plain component: `![t]arget` re-includes
@@ -2524,16 +2561,21 @@ fn is_ignored_top_level_directory(relative: &Path, ignored: &HashSet<String>) ->
 /// inside the directory without bounds. Globs, multi-component paths,
 /// escaped or commented lines, and over-budget files are likewise ignored.
 fn ignored_top_level_directory_names(workspace: &Path) -> HashSet<String> {
-    let Ok(raw) = fs::read(workspace.join(".gitignore")) else {
+    let Some(raw) = read_bounded_regular_file(
+        &workspace.join(".gitignore"),
+        MAX_GITIGNORE_PARSE_BYTES as u64,
+    ) else {
         return HashSet::new();
     };
-    if raw.len() > MAX_GITIGNORE_PARSE_BYTES {
-        return HashSet::new();
-    }
     let text = String::from_utf8_lossy(&raw);
     let mut ignored = HashSet::new();
     for line in text.lines() {
-        let line = line.trim_end_matches(['\r', ' ', '\t']);
+        // Spaces only, never `\t` or a lone `\r`: git keeps `target\t`,
+        // `target\r `, and `target\r\r` distinct from `target`, so those
+        // bytes must survive and fail the plain-component check below. An
+        // escaped trailing space (`target\ `) also survives git's trim, but
+        // its backslash alone already fails that check.
+        let line = line.trim_end_matches(' ');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -2541,10 +2583,11 @@ fn ignored_top_level_directory_names(workspace: &Path) -> HashSet<String> {
             Some(rest) => (true, rest),
             None => (false, line),
         };
-        let pattern = pattern
-            .strip_prefix('/')
-            .unwrap_or(pattern)
-            .trim_end_matches('/');
+        // At most one `/` on either side: stripping a second trailing slash
+        // off `/target//` would invent a skip git never stages, so the
+        // leftover `/` must stay and fail the plain-component check.
+        let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+        let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
         if !is_plain_ignore_component(pattern) {
             if negated {
                 // A negation that is not a plain component could still
@@ -4312,6 +4355,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gitignore_top_level_skips_match_git_whitespace_and_slash_parity() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        // Git strips one trailing `\r` (the CRLF ending `lines` removes),
+        // unescaped trailing spaces, and one trailing `/` - never `\t`, a
+        // lone `\r`, or a second slash - so only these keep git ignoring
+        // the directory.
+        for pattern in ["target", "/target", "target/", "/target/", "target/   "] {
+            fs::write(workspace.join(".gitignore"), format!("{pattern}\n")).unwrap();
+            assert_eq!(
+                ignored_top_level_directory_names(&workspace),
+                HashSet::from(["target".to_owned()]),
+                "pattern {pattern:?} must ignore the top-level target directory"
+            );
+        }
+        // Each of these leaves a stray byte git also leaves in place, so
+        // none of them may skip the directory: `git check-ignore` reports
+        // no match for every one of them.
+        for pattern in ["target\t", "/target//", "target\r ", "target\r\r"] {
+            fs::write(workspace.join(".gitignore"), format!("{pattern}\n")).unwrap();
+            assert!(
+                ignored_top_level_directory_names(&workspace).is_empty(),
+                "pattern {pattern:?} must not ignore the top-level target directory"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitignore_read_never_follows_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let outside = temp.path().join("outside.gitignore");
+        fs::write(&outside, "target/\n").unwrap();
+        symlink(&outside, workspace.join(".gitignore")).unwrap();
+        // A plain read would follow the link and skip `target`; the bounded
+        // regular-file read must treat the symlink as unparseable.
+        assert!(ignored_top_level_directory_names(&workspace).is_empty());
+    }
+
+    #[test]
+    fn gitignore_read_is_bounded_by_the_parse_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        // A `.gitignore` of exactly the budget still parses: the comment
+        // padding keeps the file at the limit without adding patterns.
+        let at_limit = format!(
+            "target\n#{}\n",
+            "a".repeat(MAX_GITIGNORE_PARSE_BYTES - "target\n#\n".len())
+        );
+        assert_eq!(at_limit.len(), MAX_GITIGNORE_PARSE_BYTES);
+        fs::write(workspace.join(".gitignore"), &at_limit).unwrap();
+        assert_eq!(
+            ignored_top_level_directory_names(&workspace),
+            HashSet::from(["target".to_owned()])
+        );
+        // A single byte past the budget is treated as unparseable, even
+        // though its final line would otherwise add another plain skip.
+        fs::write(workspace.join(".gitignore"), format!("{at_limit}b\n")).unwrap();
+        assert!(ignored_top_level_directory_names(&workspace).is_empty());
+    }
+
     #[tokio::test]
     async fn agent_write_ledger_keys_are_workspace_relative() {
         let temp = tempfile::tempdir().unwrap();
@@ -4752,5 +4863,54 @@ mod tests {
             fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
             "before\n"
         );
+    }
+
+    #[tokio::test]
+    async fn rollback_skips_checkout_when_all_tracked_entries_become_ignored_directories() {
+        let Ok(_) = resolve_git_binary() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        // The checkpoint tracks two top-level files and no `.gitignore`,
+        // so nothing in its tree can stay restorable once both files are
+        // replaced by ignored directories.
+        fs::write(workspace.join("alpha"), "checkpoint one\n").unwrap();
+        fs::write(workspace.join("beta"), "checkpoint two\n").unwrap();
+        let manager = CheckpointManager::new(temp.path().join("home"), 5).unwrap();
+        let checkpoint = manager
+            .snapshot(&workspace, "sess-all-skipped", 1, "base")
+            .await
+            .unwrap()
+            .unwrap();
+
+        fs::write(workspace.join(".gitignore"), "alpha/\nbeta/\n").unwrap();
+        fs::remove_file(workspace.join("alpha")).unwrap();
+        write_fixture(&workspace, "alpha/inner.txt", "ignored one\n");
+        fs::remove_file(workspace.join("beta")).unwrap();
+        write_fixture(&workspace, "beta/inner.txt", "ignored two\n");
+        fs::write(workspace.join("added.txt"), "added later\n").unwrap();
+
+        // Every tracked entry is skipped, so the checkout pathspecs match
+        // nothing: the rollback must still succeed instead of failing with
+        // `git checkout` exit 1 after `added.txt` and `.gitignore` were
+        // already removed as post-checkpoint files.
+        manager
+            .rollback(&workspace, "sess-all-skipped", &checkpoint.id)
+            .await
+            .unwrap();
+        assert!(!workspace.join("added.txt").exists());
+        assert!(!workspace.join(".gitignore").exists());
+        for (name, contents) in [("alpha", "ignored one\n"), ("beta", "ignored two\n")] {
+            assert!(
+                fs::symlink_metadata(workspace.join(name)).unwrap().is_dir(),
+                "ignored directory {name} must stay in place"
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.join(name).join("inner.txt")).unwrap(),
+                contents
+            );
+        }
     }
 }
