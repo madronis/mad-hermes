@@ -45,11 +45,13 @@ const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Default wall-clock timeout applied to every shadow-git subprocess.
 ///
 /// Git for Windows starts through MSYS2 and is frequently delayed by on-access
-/// antivirus scanning under parallel load, so give it a wider bounded window
-/// without changing the tighter Unix budget.
-#[cfg(windows)]
+/// antivirus scanning under parallel load. On macOS, the Xcode `git` shim and
+/// APFS process startup can also add latency under parallel workspace tests,
+/// so both platforms get a wider bounded window without changing the tighter
+/// budget on other Unix targets.
+#[cfg(any(windows, target_os = "macos"))]
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grace period spent draining subprocess pipes or reaping a terminated child.
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
