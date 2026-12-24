@@ -16,7 +16,7 @@ mod cli_contract_tests;
 mod tests;
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -1245,13 +1245,47 @@ fn init_tracing(no_color: bool) {
         .try_init();
 }
 
+/// Unix `EIO`, returned when a terminal's peer disappears.
+#[cfg(unix)]
+const UNIX_EIO: i32 = 5;
+
+/// Return whether an error means stdout disappeared (closed pipe or terminal).
+fn is_lost_stdout_error(error: &HermesError) -> bool {
+    let HermesError::Io(io_err) = error else {
+        return false;
+    };
+    if io_err.kind() == io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        io_err.raw_os_error() == Some(UNIX_EIO)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Translate a command result into a process exit code, reporting real failures.
+fn exit_code_for_command_result(cli: &Cli, result: hermes_core::HermesResult<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if is_lost_stdout_error(&error) => ExitCode::SUCCESS,
+        Err(error) => {
+            report_error(cli, &error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Print a redacted terminal error in text or JSON form.
 fn report_error(cli: &Cli, error: &HermesError) {
     let message = format_error_message(cli, error);
     if cli.json {
-        eprintln!("{}", json!({ "error": message }));
+        let _ = writeln!(io::stderr(), "{}", json!({ "error": message }));
     } else {
-        eprintln!("hermes: {message}");
+        let _ = writeln!(io::stderr(), "hermes: {message}");
     }
 }
 
@@ -1293,11 +1327,54 @@ async fn main() -> ExitCode {
             commands_extra::run_connectors_cli(&cli, command, &mut output).await,
         );
     }
-    match commands::execute(&cli, &mut output).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            report_error(&cli, &error);
-            ExitCode::FAILURE
+    exit_code_for_command_result(&cli, commands::execute(&cli, &mut output).await)
+}
+
+#[cfg(test)]
+mod command_result_tests {
+    use super::*;
+
+    fn cli() -> Cli {
+        Cli::parse_from(["hermes", "version"])
+    }
+
+    fn io_error(kind: io::ErrorKind) -> HermesError {
+        HermesError::Io(io::Error::new(kind, "test error"))
+    }
+
+    #[test]
+    fn broken_pipe_is_a_lost_stdout_error() {
+        let error = io_error(io::ErrorKind::BrokenPipe);
+        assert!(is_lost_stdout_error(&error));
+        assert_eq!(
+            exit_code_for_command_result(&cli(), Err(error)),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_eio_is_a_lost_stdout_error() {
+        let error = HermesError::Io(io::Error::from_raw_os_error(UNIX_EIO));
+        assert!(is_lost_stdout_error(&error));
+        assert_eq!(
+            exit_code_for_command_result(&cli(), Err(error)),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn other_io_and_config_errors_are_failures() {
+        for error in [
+            io_error(io::ErrorKind::PermissionDenied),
+            io_error(io::ErrorKind::NotFound),
+            HermesError::Config("test error".to_owned()),
+        ] {
+            assert!(!is_lost_stdout_error(&error));
+            assert_eq!(
+                exit_code_for_command_result(&cli(), Err(error)),
+                ExitCode::FAILURE
+            );
         }
     }
 }
