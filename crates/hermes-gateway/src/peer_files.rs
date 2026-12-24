@@ -18,7 +18,9 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, PoisonError};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
@@ -85,9 +87,13 @@ const MAX_PEER_PASS_BYTES: usize = 8_192;
 const MAX_PEER_PASS_PAYLOAD_BYTES: usize = 4_096;
 const MAX_PEER_ENV_FILE_BYTES: u64 = 1024 * 1024;
 const PEER_FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const PEER_TRANSFER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+const PEER_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const PEER_TRANSFER_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const PEER_UPLOAD_STAGING_PREFIX: &str = ".peer-upload-";
 const PEER_UPLOAD_STAGING_SUFFIX: &str = ".tmp";
 const MAX_PRIVATE_KEY_MARKER_BYTES: usize = 64;
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 const PEER_PASS_ENV_KEYS: [&str; 2] = ["HERMES_PEER_PASS_SECRET", "HERMES_PEER_PASS_PROVIDER_KEY"];
 const PEER_PASS_VERSION: &str = "hpp1";
 const PEER_PASS_DEFAULT_TTL_SECONDS: i64 = 10 * 60;
@@ -526,9 +532,8 @@ fn workspace_root(home: &Path, create: bool) -> Result<PathBuf, PeerFailure> {
     }
     let canonical_workspace =
         std::fs::canonicalize(&workspace).map_err(|error| map_io_failure(&error))?;
-    if let Ok(canonical_home) = std::fs::canonicalize(home)
-        && !canonical_workspace.starts_with(&canonical_home)
-    {
+    let canonical_home = std::fs::canonicalize(home).map_err(|error| map_io_failure(&error))?;
+    if !canonical_workspace.starts_with(&canonical_home) {
         return Err(PeerFailure::Forbidden("Workspace escaped the profile home"));
     }
     Ok(canonical_workspace)
@@ -753,12 +758,76 @@ where
     .map_err(|_| PeerFailure::Internal)?
 }
 
+#[derive(Clone, Copy)]
+struct StreamFileVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_secs: i64,
+    #[cfg(unix)]
+    mtime_nanos: i64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+impl StreamFileVersion {
+    fn from_metadata(metadata: &std::fs::Metadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            mtime_secs: metadata.mtime(),
+            #[cfg(unix)]
+            mtime_nanos: metadata.mtime_nsec(),
+            #[cfg(unix)]
+            ctime_secs: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nanos: metadata.ctime_nsec(),
+        })
+    }
+
+    fn matches(&self, metadata: &std::fs::Metadata) -> bool {
+        if self.len != metadata.len() || metadata.modified().ok() != Some(self.modified) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            self.dev == metadata.dev()
+                && self.ino == metadata.ino()
+                && self.mtime_secs == metadata.mtime()
+                && self.mtime_nanos == metadata.mtime_nsec()
+                && self.ctime_secs == metadata.ctime()
+                && self.ctime_nanos == metadata.ctime_nsec()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
 enum PeerRead {
     Listing(Vec<String>),
     File {
         file: std::fs::File,
         name: String,
         size: u64,
+        expected_version: StreamFileVersion,
     },
 }
 
@@ -935,12 +1004,24 @@ fn open_peer_file(
     if metadata.len() > MAX_PEER_DOWNLOAD_BYTES as u64 {
         return Err(PeerFailure::TooLarge);
     }
+    let expected_version =
+        StreamFileVersion::from_metadata(&metadata).map_err(|error| map_io_failure(&error))?;
     let mut prefix = [0_u8; 16];
-    let read = file
-        .read(&mut prefix)
-        .map_err(|error| map_io_failure(&error))?;
+    let mut read = 0;
+    while read < prefix.len() {
+        let Some(remaining) = prefix.get_mut(read..) else {
+            return Err(PeerFailure::Internal);
+        };
+        let count = file
+            .read(remaining)
+            .map_err(|error| map_io_failure(&error))?;
+        if count == 0 {
+            break;
+        }
+        read = read.saturating_add(count);
+    }
     let head = prefix.get(..read).unwrap_or(&[]);
-    if head == b"SQLite format 3\0" {
+    if head == SQLITE_HEADER {
         return Err(PeerFailure::Conflict(
             "A live database or database sidecar is not downloadable",
         ));
@@ -969,6 +1050,10 @@ fn open_peer_file(
             return Err(PeerFailure::Forbidden("Private keys are not readable"));
         }
     }
+    let current_metadata = file.metadata().map_err(|error| map_io_failure(&error))?;
+    if !expected_version.matches(&current_metadata) {
+        return Err(PeerFailure::Forbidden("File changed during download"));
+    }
     file.seek(SeekFrom::Start(0))
         .map_err(|error| map_io_failure(&error))?;
     let name = resolved
@@ -980,6 +1065,7 @@ fn open_peer_file(
         file,
         name,
         size: metadata.len(),
+        expected_version,
     })
 }
 
@@ -1007,6 +1093,22 @@ fn validate_upload_target_blocking(root: &Path, relative: &Path) -> Result<(), P
     }
 }
 
+struct StagingFileGuard(Option<PathBuf>);
+
+impl StagingFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn create_upload_staging_blocking(root: &Path) -> Result<(PathBuf, std::fs::File), PeerFailure> {
     let policy = PathPolicy::new(root).map_err(map_path_failure)?;
     let relative = PathBuf::from(format!(
@@ -1031,7 +1133,7 @@ fn commit_upload_blocking(
     root: &Path,
     relative: &Path,
     staged: &Path,
-) -> Result<(String, usize), PeerFailure> {
+) -> Result<(String, usize, bool), PeerFailure> {
     let policy = PathPolicy::new(root).map_err(map_path_failure)?;
     let resolved = policy.check_write(relative).map_err(map_path_failure)?;
     if is_sensitive_path(relative, None) || is_sensitive_path(&resolved, Some(root)) {
@@ -1046,12 +1148,12 @@ fn commit_upload_blocking(
     let staged_relative = staged
         .strip_prefix(policy.root())
         .map_err(|_| PeerFailure::Internal)?;
-    let staged_file = policy
+    let mut staged_file = policy
         .open_read(staged_relative)
         .map_err(map_path_failure)?;
     let read_limit = u64::try_from(MAX_PEER_FILE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
     let mut staged_bytes = Vec::new();
-    staged_file
+    std::io::Read::by_ref(&mut staged_file)
         .take(read_limit)
         .read_to_end(&mut staged_bytes)
         .map_err(|error| map_io_failure(&error))?;
@@ -1062,8 +1164,17 @@ fn commit_upload_blocking(
     let outcome = policy
         .write_atomic_with_status(relative, &staged_bytes, true)
         .map_err(map_write_failure)?;
-    let _ = std::fs::remove_file(staged);
-    Ok((outcome.path.to_string_lossy().into_owned(), size))
+    drop(staged_file);
+    let staging_removed = match std::fs::remove_file(staged) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    Ok((
+        outcome.path.to_string_lossy().into_owned(),
+        size,
+        staging_removed,
+    ))
 }
 
 fn multipart_boundary(headers: &HeaderMap) -> Option<String> {
@@ -1188,6 +1299,9 @@ impl StreamingMultipart {
             .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
         if self.total > MAX_PEER_MULTIPART_BYTES as u64 {
             return Err(PeerFailure::TooLarge);
+        }
+        if self.state == MultipartState::Done {
+            return Ok(());
         }
         self.buffer.extend_from_slice(data);
         loop {
@@ -1320,13 +1434,50 @@ async fn receive_upload_body(
     boundary: &str,
     body: Body,
 ) -> Result<u64, PeerFailure> {
+    receive_upload_body_with_timeouts(
+        sink,
+        boundary,
+        body,
+        PEER_TRANSFER_IDLE_TIMEOUT,
+        PEER_TRANSFER_TOTAL_TIMEOUT,
+    )
+    .await
+}
+
+async fn receive_upload_body_with_timeouts(
+    sink: &mut tokio::fs::File,
+    boundary: &str,
+    body: Body,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<u64, PeerFailure> {
+    let deadline = tokio::time::Instant::now() + total_timeout;
     let mut parser = StreamingMultipart::new(boundary);
     let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait = idle_timeout.min(remaining);
+        if wait.is_zero() {
+            return Err(PeerFailure::Unavailable);
+        }
+        let next = tokio::time::timeout(wait, stream.next())
+            .await
+            .map_err(|_| PeerFailure::Unavailable)?;
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|_| StreamingMultipart::malformed())?;
-        parser.feed(&chunk, sink).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(PeerFailure::Unavailable);
+        }
+        tokio::time::timeout(remaining, parser.feed(&chunk, sink))
+            .await
+            .map_err(|_| PeerFailure::Unavailable)??;
     }
-    parser.finish(sink).await
+    tokio::time::timeout_at(deadline, parser.finish(sink))
+        .await
+        .map_err(|_| PeerFailure::Unavailable)?
 }
 
 fn safe_filename(name: &str) -> String {
@@ -1352,9 +1503,10 @@ fn file_stream_response(
     file: std::fs::File,
     name: &str,
     size: u64,
+    expected_version: StreamFileVersion,
     permit: OwnedSemaphorePermit,
 ) -> Response {
-    let mut response = Response::new(file_body(file, size, permit));
+    let mut response = Response::new(file_body(file, size, expected_version, permit));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         CONTENT_TYPE,
@@ -1370,40 +1522,287 @@ fn file_stream_response(
     response
 }
 
-fn file_body(file: std::fs::File, size: u64, permit: OwnedSemaphorePermit) -> Body {
-    let file = tokio::fs::File::from_std(file);
-    let stream = futures_util::stream::unfold(
-        (file, size, permit),
-        |(mut file, remaining, permit)| async move {
-            if remaining == 0 {
-                drop(permit);
-                return None;
+type TransferPermitSlot = Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>;
+
+fn release_transfer_permit(permit_slot: &TransferPermitSlot) {
+    let permit = permit_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    drop(permit);
+}
+
+struct FileStreamState {
+    file: tokio::fs::File,
+    remaining: u64,
+    permit_slot: TransferPermitSlot,
+    expired: Arc<AtomicBool>,
+    watchdog_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    expected_version: StreamFileVersion,
+    scanner: PrivateKeyScanner,
+    initial_buf: Vec<u8>,
+    initial_scanned: bool,
+    terminated: bool,
+    chunk_bytes: usize,
+    deadline: tokio::time::Instant,
+    idle_timeout: Duration,
+}
+
+impl FileStreamState {
+    fn finish(&mut self) {
+        release_transfer_permit(&self.permit_slot);
+        drop(self.watchdog_cancel.take());
+    }
+}
+
+impl Drop for FileStreamState {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn peer_download_timeout() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "peer download timed out")
+}
+
+#[cfg(test)]
+fn body_io_error_kind(error: &axum::Error) -> std::io::ErrorKind {
+    let mut cur = std::error::Error::source(error);
+    while let Some(src) = cur {
+        if let Some(io_error) = src.downcast_ref::<std::io::Error>() {
+            return io_error.kind();
+        }
+        cur = src.source();
+    }
+    panic!("body error did not contain an io::Error source: {error}");
+}
+
+fn check_file_stream_deadline(state: &mut FileStreamState) -> std::io::Result<()> {
+    if state.expired.load(Ordering::Acquire) || tokio::time::Instant::now() >= state.deadline {
+        state.finish();
+        return Err(peer_download_timeout());
+    }
+    Ok(())
+}
+
+async fn read_verified_file_chunk(
+    state: &mut FileStreamState,
+    chunk_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    check_file_stream_deadline(state)?;
+    let remaining = state
+        .deadline
+        .saturating_duration_since(tokio::time::Instant::now());
+    let wait = state.idle_timeout.min(remaining);
+    if wait.is_zero() {
+        state.finish();
+        return Err(peer_download_timeout());
+    }
+    let mut buffer = vec![0_u8; chunk_bytes];
+    let Ok(read) = tokio::time::timeout(wait, state.file.read(&mut buffer)).await else {
+        state.finish();
+        return Err(peer_download_timeout());
+    };
+    let read = read?;
+    buffer.truncate(read);
+    check_file_stream_deadline(state)?;
+    let metadata = state.file.metadata().await?;
+    check_file_stream_deadline(state)?;
+    if !state.expected_version.matches(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "file changed during download",
+        ));
+    }
+    Ok(buffer)
+}
+
+fn stream_read_size(state: &FileStreamState, limit: usize) -> usize {
+    usize::try_from(state.remaining.min(state.chunk_bytes as u64))
+        .unwrap_or(state.chunk_bytes)
+        .min(limit)
+}
+
+async fn read_file_stream_chunk(state: &mut FileStreamState) -> std::io::Result<Option<Bytes>> {
+    if state.terminated {
+        return Ok(None);
+    }
+    if state.remaining == 0 {
+        state.finish();
+        return Ok(None);
+    }
+    check_file_stream_deadline(state)?;
+    if !state.initial_scanned {
+        while state.initial_buf.len() < SQLITE_HEADER.len() && state.remaining > 0 {
+            let needed = SQLITE_HEADER.len().saturating_sub(state.initial_buf.len());
+            let chunk_bytes = stream_read_size(state, needed);
+            let buffer = read_verified_file_chunk(state, chunk_bytes).await?;
+            if buffer.is_empty() {
+                state.remaining = 0;
+                break;
             }
-            let chunk = usize::try_from(remaining.min(PEER_FILE_STREAM_CHUNK_BYTES as u64))
-                .unwrap_or(PEER_FILE_STREAM_CHUNK_BYTES);
-            let mut buffer = vec![0_u8; chunk];
-            match file.read(&mut buffer).await {
-                Ok(0) => {
-                    drop(permit);
-                    None
-                }
-                Ok(read) => {
-                    buffer.truncate(read);
-                    let remaining =
-                        remaining.saturating_sub(u64::try_from(read).unwrap_or(remaining));
-                    Some((
-                        Ok::<Bytes, std::io::Error>(Bytes::from(buffer)),
-                        (file, remaining, permit),
-                    ))
-                }
-                Err(error) => Some((Err(error), (file, 0, permit))),
+            state.initial_buf.extend_from_slice(&buffer);
+            let read = u64::try_from(buffer.len()).unwrap_or(state.remaining);
+            state.remaining = state.remaining.saturating_sub(read);
+        }
+        check_file_stream_deadline(state)?;
+        if state.initial_buf.starts_with(SQLITE_HEADER) || state.scanner.feed(&state.initial_buf) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "stream aborted by security check",
+            ));
+        }
+        state.initial_scanned = true;
+        if !state.initial_buf.is_empty() {
+            if state.remaining == 0 {
+                state.finish();
             }
-        },
-    );
+            return Ok(Some(Bytes::from(std::mem::take(&mut state.initial_buf))));
+        }
+    }
+    if state.remaining == 0 {
+        return Ok(None);
+    }
+    let chunk_bytes = stream_read_size(state, state.chunk_bytes);
+    let buffer = read_verified_file_chunk(state, chunk_bytes).await?;
+    if buffer.is_empty() {
+        state.remaining = 0;
+        return Ok(None);
+    }
+    let read = u64::try_from(buffer.len()).unwrap_or(state.remaining);
+    state.remaining = state.remaining.saturating_sub(read);
+    check_file_stream_deadline(state)?;
+    if state.scanner.feed(&buffer) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "stream aborted by security check",
+        ));
+    }
+    if state.remaining == 0 {
+        state.finish();
+    }
+    Ok(Some(Bytes::from(buffer)))
+}
+
+fn file_body(
+    file: std::fs::File,
+    size: u64,
+    expected_version: StreamFileVersion,
+    permit: OwnedSemaphorePermit,
+) -> Body {
+    file_body_with_timeouts(
+        file,
+        size,
+        expected_version,
+        permit,
+        PEER_TRANSFER_IDLE_TIMEOUT,
+        PEER_TRANSFER_TOTAL_TIMEOUT,
+    )
+}
+
+fn file_body_with_timeouts(
+    file: std::fs::File,
+    size: u64,
+    expected_version: StreamFileVersion,
+    permit: OwnedSemaphorePermit,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+) -> Body {
+    file_body_using_timeouts(
+        file,
+        size,
+        expected_version,
+        permit,
+        idle_timeout,
+        total_timeout,
+        PEER_FILE_STREAM_CHUNK_BYTES,
+    )
+}
+
+#[cfg(test)]
+fn file_body_with_timeouts_and_chunk_size(
+    file: std::fs::File,
+    size: u64,
+    expected_version: StreamFileVersion,
+    permit: OwnedSemaphorePermit,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+    chunk_bytes: usize,
+) -> Body {
+    file_body_using_timeouts(
+        file,
+        size,
+        expected_version,
+        permit,
+        idle_timeout,
+        total_timeout,
+        chunk_bytes,
+    )
+}
+
+fn file_body_using_timeouts(
+    file: std::fs::File,
+    size: u64,
+    expected_version: StreamFileVersion,
+    permit: OwnedSemaphorePermit,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+    chunk_bytes: usize,
+) -> Body {
+    let permit_slot = Arc::new(std::sync::Mutex::new(Some(permit)));
+    let expired = Arc::new(AtomicBool::new(false));
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let watchdog_permit = Arc::clone(&permit_slot);
+        let watchdog_expired = Arc::clone(&expired);
+        let _watchdog_task = handle.spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {
+                    watchdog_expired.store(true, Ordering::Release);
+                    release_transfer_permit(&watchdog_permit);
+                }
+                _ = cancel_rx => {}
+            }
+        });
+    } else {
+        drop(cancel_rx);
+    }
+    let state = FileStreamState {
+        file: tokio::fs::File::from_std(file),
+        remaining: size,
+        permit_slot,
+        expired,
+        watchdog_cancel: Some(cancel_tx),
+        expected_version,
+        scanner: PrivateKeyScanner::default(),
+        initial_buf: Vec::with_capacity(SQLITE_HEADER.len()),
+        initial_scanned: false,
+        terminated: false,
+        chunk_bytes,
+        deadline,
+        idle_timeout,
+    };
+    let stream = futures_util::stream::unfold(state, |mut state| async move {
+        match read_file_stream_chunk(&mut state).await {
+            Ok(Some(chunk)) => Some((Ok(chunk), state)),
+            Ok(None) => {
+                state.finish();
+                None
+            }
+            Err(error) => {
+                state.remaining = 0;
+                state.terminated = true;
+                state.finish();
+                Some((Err(error), state))
+            }
+        }
+    });
     Body::from_stream(stream)
 }
 
-fn audit_peer_file(
+async fn audit_peer_file(
+    state: &Arc<RuntimeState>,
     home: Option<&Path>,
     event: AuditEvent,
     principal: &PeerPrincipal,
@@ -1421,12 +1820,41 @@ fn audit_peer_file(
         status,
         "peer file audit"
     );
-    let Some(home) = home else {
+    let Some(home) = home.map(Path::to_path_buf) else {
         return;
     };
+    let principal = principal.clone();
+    let method = method.to_owned();
+    let path = path.to_owned();
+    let _ = run_peer_blocking(state, move || {
+        audit_peer_file_blocking(&home, event, &principal, &method, &path, status);
+        Ok(())
+    })
+    .await;
+}
+
+fn audit_peer_file_blocking(
+    home: &Path,
+    event: AuditEvent,
+    principal: &PeerPrincipal,
+    method: &str,
+    path: &str,
+    status: u16,
+) {
     let logs = home.join("logs");
+    match std::fs::symlink_metadata(&logs) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => return,
+    }
     if std::fs::create_dir_all(&logs).is_err() {
         return;
+    }
+    let audit_path = logs.join("dashboard-auth.log");
+    match std::fs::symlink_metadata(&audit_path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => return,
     }
     let record = json!({
         "event": event.as_str(),
@@ -1436,19 +1864,52 @@ fn audit_peer_file(
         "path": path,
         "status": status,
     });
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(logs.join("dashboard-auth.log"))
-    else {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let Ok(mut file) = options.open(&audit_path) else {
         return;
     };
+    let Ok(metadata) = file.metadata() else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let Ok(path_metadata) = std::fs::symlink_metadata(&audit_path) else {
+            return;
+        };
+        if path_metadata.file_type().is_symlink()
+            || metadata.dev() != path_metadata.dev()
+            || metadata.ino() != path_metadata.ino()
+        {
+            return;
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     let _ = writeln!(file, "{record}");
+}
+
+async fn acquire_peer_transfer(
+    semaphore: Arc<Semaphore>,
+    timeout: Duration,
+) -> Result<OwnedSemaphorePermit, PeerFailure> {
+    match tokio::time::timeout(timeout, semaphore.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) | Err(_) => Err(PeerFailure::Unavailable),
+    }
 }
 
 async fn serve_get(
@@ -1462,81 +1923,112 @@ async fn serve_get(
     let root = match workspace_root(home, true) {
         Ok(root) => root,
         Err(failure) => {
+            let status = failure.status().as_u16();
             audit_peer_file(
+                &state,
                 Some(home),
                 AuditEvent::PeerFile,
                 principal,
                 method_text,
                 request_path,
-                failure.status().as_u16(),
-            );
+                status,
+            )
+            .await;
             return failure.into_response();
         }
     };
     // Take the tight transfer permit before opening any file, so at most a
     // handful of downloads can pin descriptors or stream at once.
-    let Ok(transfer) = Arc::clone(&*PEER_FILE_TRANSFERS).acquire_owned().await else {
-        return audited_peer_failure(
-            home,
-            principal,
-            method_text,
-            request_path,
-            PeerFailure::Unavailable,
-        );
+    let transfer = match acquire_peer_transfer(
+        Arc::clone(&*PEER_FILE_TRANSFERS),
+        PEER_TRANSFER_ACQUIRE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(transfer) => transfer,
+        Err(failure) => {
+            return audited_peer_failure(
+                &state,
+                home,
+                principal,
+                method_text,
+                request_path,
+                failure,
+            )
+            .await;
+        }
     };
     let read = run_peer_blocking(&state, move || read_peer_path_blocking(&root, &relative)).await;
     match read {
         Ok(PeerRead::Listing(entries)) => {
+            drop(transfer);
             audit_peer_file(
+                &state,
                 Some(home),
                 AuditEvent::PeerFile,
                 principal,
                 method_text,
                 request_path,
                 StatusCode::OK.as_u16(),
-            );
+            )
+            .await;
             Json(json!({ "entries": entries })).into_response()
         }
-        Ok(PeerRead::File { file, name, size }) => {
+        Ok(PeerRead::File {
+            file,
+            name,
+            size,
+            expected_version,
+        }) => {
             audit_peer_file(
+                &state,
                 Some(home),
                 AuditEvent::PeerFile,
                 principal,
                 method_text,
                 request_path,
                 StatusCode::OK.as_u16(),
-            );
-            file_stream_response(file, &name, size, transfer)
+            )
+            .await;
+            file_stream_response(file, &name, size, expected_version, transfer)
         }
         Err(failure) => {
+            drop(transfer);
+            let status = failure.status().as_u16();
             audit_peer_file(
+                &state,
                 Some(home),
                 AuditEvent::PeerFile,
                 principal,
                 method_text,
                 request_path,
-                failure.status().as_u16(),
-            );
+                status,
+            )
+            .await;
             failure.into_response()
         }
     }
 }
 
-fn audited_peer_failure(
+async fn audited_peer_failure(
+    state: &Arc<RuntimeState>,
     home: &Path,
     principal: &PeerPrincipal,
     method_text: &str,
     request_path: &str,
     failure: PeerFailure,
 ) -> Response {
+    let status = failure.status().as_u16();
     audit_peer_file(
+        state,
         Some(home),
         AuditEvent::PeerFile,
         principal,
         method_text,
         request_path,
-        failure.status().as_u16(),
-    );
+        status,
+    )
+    .await;
     failure.into_response()
 }
 
@@ -1552,6 +2044,32 @@ async fn serve_post(
     if relative.as_os_str().is_empty() {
         return PeerFailure::Invalid("A file path is required").into_response();
     }
+    match serve_post_inner(&state, home, relative, request).await {
+        Ok((path, size)) => {
+            audit_peer_file(
+                &state,
+                Some(home),
+                AuditEvent::PeerFile,
+                principal,
+                method_text,
+                request_path,
+                StatusCode::OK.as_u16(),
+            )
+            .await;
+            (StatusCode::OK, Json(json!({ "path": path, "size": size }))).into_response()
+        }
+        Err(failure) => {
+            audited_peer_failure(&state, home, principal, method_text, request_path, failure).await
+        }
+    }
+}
+
+async fn serve_post_inner(
+    state: &Arc<RuntimeState>,
+    home: &Path,
+    relative: PathBuf,
+    request: Request,
+) -> Result<(String, u64), PeerFailure> {
     if request
         .headers()
         .get(CONTENT_LENGTH)
@@ -1559,99 +2077,51 @@ async fn serve_post(
         .and_then(|value| value.parse::<u64>().ok())
         .is_some_and(|length| length > MAX_PEER_MULTIPART_BYTES as u64)
     {
-        return audited_peer_failure(
-            home,
-            principal,
-            method_text,
-            request_path,
-            PeerFailure::TooLarge,
-        );
+        return Err(PeerFailure::TooLarge);
     }
-    let Some(boundary) = multipart_boundary(request.headers()) else {
-        return audited_peer_failure(
-            home,
-            principal,
-            method_text,
-            request_path,
-            PeerFailure::Invalid("Send the file as multipart form data, in the field 'file'."),
-        );
-    };
-    let root = match workspace_root(home, true) {
-        Ok(root) => root,
-        Err(failure) => {
-            return audited_peer_failure(home, principal, method_text, request_path, failure);
-        }
-    };
+    let boundary = multipart_boundary(request.headers()).ok_or(PeerFailure::Invalid(
+        "Send the file as multipart form data, in the field 'file'.",
+    ))?;
+    let root = workspace_root(home, true)?;
     let target_root = root.clone();
     let target_relative = relative.clone();
-    if let Err(failure) = run_peer_blocking(&state, move || {
+    run_peer_blocking(state, move || {
         validate_upload_target_blocking(&target_root, &target_relative)
     })
-    .await
-    {
-        return audited_peer_failure(home, principal, method_text, request_path, failure);
-    }
+    .await?;
 
     // The permit is held for the whole transfer, including while the request
     // body is read; upload bytes never accumulate before this point.
-    let Ok(transfer) = Arc::clone(&*PEER_FILE_TRANSFERS).acquire_owned().await else {
-        return audited_peer_failure(
-            home,
-            principal,
-            method_text,
-            request_path,
-            PeerFailure::Unavailable,
-        );
-    };
+    let transfer = acquire_peer_transfer(
+        Arc::clone(&*PEER_FILE_TRANSFERS),
+        PEER_TRANSFER_ACQUIRE_TIMEOUT,
+    )
+    .await?;
     let staging_root = root.clone();
-    let (staging_path, staging_file) = match run_peer_blocking(&state, move || {
-        create_upload_staging_blocking(&staging_root)
+    let (staging_path, mut staging_guard, staging_file) = run_peer_blocking(state, move || {
+        let (staging_path, staging_file) = create_upload_staging_blocking(&staging_root)?;
+        let staging_guard = StagingFileGuard(Some(staging_path.clone()));
+        Ok((staging_path, staging_guard, staging_file))
     })
-    .await
-    {
-        Ok(value) => value,
-        Err(failure) => {
-            drop(transfer);
-            return audited_peer_failure(home, principal, method_text, request_path, failure);
-        }
-    };
+    .await?;
 
     let mut sink = tokio::fs::File::from_std(staging_file);
-    let received = receive_upload_body(&mut sink, &boundary, request.into_body()).await;
-    if let Err(failure) = received {
-        drop(sink);
-        let _ = std::fs::remove_file(&staging_path);
-        drop(transfer);
-        return audited_peer_failure(home, principal, method_text, request_path, failure);
-    }
+    receive_upload_body(&mut sink, &boundary, request.into_body()).await?;
     drop(sink);
 
     let commit_root = root.clone();
     let commit_relative = relative.clone();
     let staged = staging_path.clone();
-    let written = run_peer_blocking(&state, move || {
+    let (path, size, staging_removed) = run_peer_blocking(state, move || {
         commit_upload_blocking(&commit_root, &commit_relative, &staged)
     })
-    .await;
-    match written {
-        Ok((path, size)) => {
-            drop(transfer);
-            audit_peer_file(
-                Some(home),
-                AuditEvent::PeerFile,
-                principal,
-                method_text,
-                request_path,
-                StatusCode::OK.as_u16(),
-            );
-            (StatusCode::OK, Json(json!({ "path": path, "size": size }))).into_response()
-        }
-        Err(failure) => {
-            let _ = std::fs::remove_file(&staging_path);
-            drop(transfer);
-            audited_peer_failure(home, principal, method_text, request_path, failure)
-        }
+    .await?;
+    if staging_removed {
+        staging_guard.disarm();
     }
+    drop(staging_guard);
+    drop(transfer);
+    Ok((path, u64::try_from(size).unwrap_or(u64::MAX)))
 }
 
 async fn serve(
@@ -1674,33 +2144,39 @@ async fn serve(
 
     if !principal.has_scope(SCOPE_FILES) {
         audit_peer_file(
+            &state,
             Some(&home),
             AuditEvent::TokenAuthFailure,
             &principal,
             &method_text,
             &request_path,
             StatusCode::FORBIDDEN.as_u16(),
-        );
+        )
+        .await;
         audit_peer_file(
+            &state,
             Some(&home),
             AuditEvent::PeerFile,
             &principal,
             &method_text,
             &request_path,
             StatusCode::FORBIDDEN.as_u16(),
-        );
+        )
+        .await;
         return insufficient_scope_response();
     }
 
     let Some(relative) = safe_relative_path(&raw_path) else {
         audit_peer_file(
+            &state,
             Some(&home),
             AuditEvent::PeerFile,
             &principal,
             &method_text,
             &request_path,
             StatusCode::BAD_REQUEST.as_u16(),
-        );
+        )
+        .await;
         return PeerFailure::Invalid("Path must be a normalized workspace path").into_response();
     };
 
@@ -2484,5 +2960,378 @@ mod tests {
             status["peer_access"].as_u64(),
             Some(u64::from(PEER_ACCESS_CONTRACT))
         );
+    }
+
+    #[tokio::test]
+    async fn saturated_transfer_semaphores_return_service_unavailable_immediately() {
+        let Err(failure) =
+            acquire_peer_transfer(Arc::new(Semaphore::new(0)), Duration::from_millis(10)).await
+        else {
+            panic!("a saturated transfer semaphore granted a permit");
+        };
+        assert_eq!(failure, PeerFailure::Unavailable);
+        assert_eq!(failure.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn staging_guard_removes_armed_files_and_preserves_disarmed_commits() {
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("staging.tmp");
+        std::fs::write(&staging, b"partial").unwrap();
+        {
+            let _guard = StagingFileGuard(Some(staging.clone()));
+        }
+        assert!(!staging.exists());
+
+        let target = directory.path().join("committed.bin");
+        std::fs::write(&staging, b"complete").unwrap();
+        let mut guard = StagingFileGuard(Some(staging.clone()));
+        std::fs::rename(&staging, &target).unwrap();
+        guard.disarm();
+        drop(guard);
+        assert_eq!(std::fs::read(&target).unwrap(), b"complete");
+    }
+
+    fn stalled_body() -> Body {
+        Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>())
+    }
+
+    #[tokio::test]
+    async fn upload_idle_and_total_timeouts_release_transfer_permits() {
+        let directory = tempfile::tempdir().unwrap();
+        let cases = [
+            (Duration::from_millis(25), Duration::from_millis(200)),
+            (Duration::from_millis(200), Duration::from_millis(25)),
+        ];
+        for (idle_timeout, total_timeout) in cases {
+            let mut sink = tokio::fs::File::create(directory.path().join("upload.bin"))
+                .await
+                .unwrap();
+            let semaphore = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+            let result = async move {
+                let _permit = permit;
+                receive_upload_body_with_timeouts(
+                    &mut sink,
+                    "stalled-upload",
+                    stalled_body(),
+                    idle_timeout,
+                    total_timeout,
+                )
+                .await
+            }
+            .await;
+            assert_eq!(result, Err(PeerFailure::Unavailable));
+            assert_eq!(semaphore.available_permits(), 1);
+        }
+    }
+
+    fn test_file_version(file: &std::fs::File) -> StreamFileVersion {
+        let metadata = file.metadata().unwrap();
+        StreamFileVersion::from_metadata(&metadata).unwrap()
+    }
+
+    #[tokio::test]
+    async fn download_idle_and_total_timeouts_abort_and_release_transfer_permits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("download.bin");
+        std::fs::write(&path, b"data").unwrap();
+        let cases = [
+            (Duration::ZERO, Duration::from_secs(60)),
+            (Duration::from_secs(60), Duration::ZERO),
+        ];
+        for (idle_timeout, total_timeout) in cases {
+            let file = std::fs::File::open(&path).unwrap();
+            let expected_version = test_file_version(&file);
+            let semaphore = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+            let body = file_body_with_timeouts(
+                file,
+                4,
+                expected_version,
+                permit,
+                idle_timeout,
+                total_timeout,
+            );
+            let mut stream = body.into_data_stream();
+            let error = match stream.next().await {
+                Some(Err(error)) => error,
+                Some(Ok(_)) => panic!("an expired download emitted bytes"),
+                None => panic!("an expired download ended without an error"),
+            };
+            assert_eq!(body_io_error_kind(&error), std::io::ErrorKind::TimedOut);
+            assert_eq!(error.to_string(), "peer download timed out");
+            assert_eq!(semaphore.available_permits(), 1);
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn unpolled_stalled_download_releases_transfer_permit_at_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stalled.bin");
+        let contents = vec![b'x'; PEER_FILE_STREAM_CHUNK_BYTES];
+        std::fs::write(&path, &contents).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let expected_version = test_file_version(&file);
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        let body = file_body_with_timeouts(
+            file,
+            u64::try_from(contents.len()).unwrap(),
+            expected_version,
+            permit,
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+        );
+        let mut stream = body.into_data_stream();
+        match stream.next().await {
+            Some(Ok(chunk)) => {
+                assert_eq!(chunk.len(), SQLITE_HEADER.len());
+                assert!(chunk.iter().all(|byte| *byte == b'x'));
+            }
+            Some(Err(error)) => panic!("the first download chunk failed: {error}"),
+            None => panic!("a non-empty download ended without a chunk"),
+        }
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(semaphore.available_permits(), 1);
+        let error = match stream.next().await {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("an expired download emitted another chunk"),
+            None => panic!("an expired download ended without an error"),
+        };
+        assert_eq!(body_io_error_kind(&error), std::io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "peer download timed out");
+        assert_eq!(semaphore.available_permits(), 1);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn split_sqlite_header_emits_zero_bytes_before_permission_denied() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("split.bin");
+        let mut contents = SQLITE_HEADER.to_vec();
+        contents.extend_from_slice(b"payload");
+        std::fs::write(&path, &contents).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let expected_version = test_file_version(&file);
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        let body = file_body_with_timeouts_and_chunk_size(
+            file,
+            u64::try_from(contents.len()).unwrap(),
+            expected_version,
+            permit,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            8,
+        );
+        let mut stream = body.into_data_stream();
+        let error = match stream.next().await {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("a split SQLite header emitted bytes"),
+            None => panic!("a split SQLite header ended without an error"),
+        };
+        assert_eq!(
+            body_io_error_kind(&error),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(error.to_string(), "stream aborted by security check");
+        assert_eq!(semaphore.available_permits(), 1);
+        assert!(stream.next().await.is_none());
+    }
+
+    async fn assert_replaced_download_is_blocked(replacement: &[u8]) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.bin");
+        std::fs::write(&path, vec![b'x'; replacement.len().saturating_add(1)]).unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let PeerRead::File {
+            file,
+            size,
+            expected_version,
+            ..
+        } = open_peer_file(&policy, directory.path(), Path::new("data.bin")).unwrap()
+        else {
+            panic!("a regular test file was listed as a directory");
+        };
+
+        std::fs::write(&path, replacement).unwrap();
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        let body = file_body_with_timeouts(
+            file,
+            size,
+            expected_version,
+            permit,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let mut stream = body.into_data_stream();
+        let error = match stream.next().await {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("a replaced download emitted sensitive bytes"),
+            None => panic!("a replaced download ended without an error"),
+        };
+        assert_eq!(
+            body_io_error_kind(&error),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(error.to_string(), "file changed during download");
+        assert_eq!(semaphore.available_permits(), 1);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn file_body_blocks_private_keys_and_sqlite_written_after_the_initial_scan() {
+        let mut pem_header = Vec::from(&b"-----"[..]);
+        pem_header.extend_from_slice(b"BEGIN PRIVATE ");
+        pem_header.extend_from_slice(b"KEY-----");
+        for replacement in [pem_header.as_slice(), SQLITE_HEADER.as_slice()] {
+            assert_replaced_download_is_blocked(replacement).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn in_place_overwrite_between_chunks_aborts_without_emitting_mutated_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.bin");
+        let contents = vec![b'x'; PEER_FILE_STREAM_CHUNK_BYTES.saturating_mul(2) + 31];
+        std::fs::write(&path, &contents).unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let PeerRead::File {
+            file,
+            size,
+            expected_version,
+            ..
+        } = open_peer_file(&policy, directory.path(), Path::new("data.bin")).unwrap()
+        else {
+            panic!("a regular test file was listed as a directory");
+        };
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        let body = file_body_with_timeouts(
+            file,
+            size,
+            expected_version,
+            permit,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let mut stream = body.into_data_stream();
+        match stream.next().await {
+            Some(Ok(chunk)) => {
+                assert_eq!(chunk.len(), SQLITE_HEADER.len());
+                assert!(chunk.iter().all(|byte| *byte == b'x'));
+            }
+            Some(Err(error)) => panic!("the first download chunk failed: {error}"),
+            None => panic!("a non-empty download ended without a chunk"),
+        }
+
+        let mut replacement = SQLITE_HEADER.to_vec();
+        replacement.resize(contents.len().saturating_add(1), b'y');
+        std::fs::write(&path, &replacement).unwrap();
+        let error = match stream.next().await {
+            Some(Err(error)) => error,
+            Some(Ok(chunk)) => panic!("a replaced download emitted {} mutated bytes", chunk.len()),
+            None => panic!("a replaced download ended without an error"),
+        };
+        assert_eq!(
+            body_io_error_kind(&error),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(error.to_string(), "file changed during download");
+        assert_eq!(semaphore.available_permits(), 1);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn multipart_done_discards_trailers_but_still_enforces_the_byte_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut sink = tokio::fs::File::create(directory.path().join("upload.bin"))
+            .await
+            .unwrap();
+        let (boundary, body) = multipart_body("file", "data.bin", b"contents");
+        let mut parser = StreamingMultipart::new(&boundary);
+        parser.feed(&body, &mut sink).await.unwrap();
+        assert_eq!(parser.state, MultipartState::Done);
+        let buffered = parser.buffer.clone();
+        let total = parser.total;
+        let trailer = b"trailing bytes that must not be buffered";
+        parser.feed(trailer, &mut sink).await.unwrap();
+        assert_eq!(parser.buffer, buffered);
+        assert_eq!(
+            parser.total,
+            total.saturating_add(u64::try_from(trailer.len()).unwrap())
+        );
+
+        parser.total = MAX_PEER_MULTIPART_BYTES as u64;
+        assert_eq!(
+            parser.feed(b"x", &mut sink).await,
+            Err(PeerFailure::TooLarge)
+        );
+        assert_eq!(parser.buffer, buffered);
+    }
+
+    #[test]
+    fn audit_files_are_private_and_symlink_targets_are_not_written() {
+        let home = tempfile::tempdir().unwrap();
+        let principal = PeerPrincipal::new("peer-test", "test", &[SCOPE_FILES]);
+        audit_peer_file_blocking(
+            home.path(),
+            AuditEvent::PeerFile,
+            &principal,
+            "GET",
+            "/api/peer/files/data.bin",
+            StatusCode::OK.as_u16(),
+        );
+        let audit_path = home.path().join("logs").join("dashboard-auth.log");
+        assert!(
+            std::fs::read_to_string(&audit_path)
+                .unwrap()
+                .contains("peer_file")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mode = std::fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let linked_home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(linked_home.path().join("logs")).unwrap();
+            let outside = home.path().join("outside.log");
+            std::fs::write(&outside, b"").unwrap();
+            std::os::unix::fs::symlink(
+                &outside,
+                linked_home.path().join("logs").join("dashboard-auth.log"),
+            )
+            .unwrap();
+            audit_peer_file_blocking(
+                linked_home.path(),
+                AuditEvent::PeerFile,
+                &principal,
+                "GET",
+                "/api/peer/files/data.bin",
+                StatusCode::OK.as_u16(),
+            );
+            assert_eq!(std::fs::read(&outside).unwrap(), b"");
+
+            let linked_logs_home = tempfile::tempdir().unwrap();
+            let outside_logs = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside_logs.path(), linked_logs_home.path().join("logs"))
+                .unwrap();
+            audit_peer_file_blocking(
+                linked_logs_home.path(),
+                AuditEvent::PeerFile,
+                &principal,
+                "GET",
+                "/api/peer/files/data.bin",
+                StatusCode::OK.as_u16(),
+            );
+            assert!(!outside_logs.path().join("dashboard-auth.log").exists());
+        }
     }
 }
