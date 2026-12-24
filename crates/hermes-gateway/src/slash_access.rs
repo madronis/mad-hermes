@@ -85,18 +85,28 @@ pub fn is_private_owner_sender(
     let Ok(config) = HermesConfig::load_strict(config_path) else {
         return false;
     };
+    let platform_norm = platform.trim().to_ascii_lowercase();
+    let sender_id = sender_id.trim();
+    if platform_norm.is_empty() || sender_id.is_empty() {
+        return false;
+    }
     let admins = &config.gateway.allow_admin_from;
     if admins.is_empty() {
         return statically_allowed;
     }
-    let sender_id = sender_id.trim();
-    if sender_id.is_empty() {
-        return false;
-    }
-    let qualified_sender = format!("{}:{sender_id}", platform.trim());
     admins.iter().any(|admin| {
         let admin = admin.trim();
-        admin == sender_id || admin == qualified_sender
+        if admin.is_empty() {
+            return false;
+        }
+        if !admin.starts_with('@')
+            && let Some((admin_platform, admin_id)) = admin.split_once(':')
+        {
+            return admin_platform.trim().eq_ignore_ascii_case(&platform_norm)
+                && !admin_id.trim().is_empty()
+                && admin_id.trim() == sender_id;
+        }
+        admin == sender_id
     })
 }
 
@@ -287,6 +297,104 @@ mod tests {
             Some(&path),
             "telegram",
             "42",
+            true
+        ));
+    }
+
+    #[test]
+    fn qualified_owner_entries_refuse_cross_platform_spoofing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        std::fs::write(&path, "gateway:\n  allow_admin_from: ['telegram:43']\n").unwrap();
+
+        assert!(!is_private_owner_sender(
+            Some(&path),
+            "slack",
+            "telegram:43",
+            true
+        ));
+        assert!(is_private_owner_sender(
+            Some(&path),
+            "telegram",
+            "43",
+            false
+        ));
+    }
+
+    #[test]
+    fn qualified_owner_entries_match_platform_case_insensitively() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        std::fs::write(&path, "gateway:\n  allow_admin_from: ['Telegram:43']\n").unwrap();
+
+        assert!(is_private_owner_sender(
+            Some(&path),
+            "telegram",
+            "43",
+            false
+        ));
+        assert!(is_private_owner_sender(
+            Some(&path),
+            "TELEGRAM",
+            "43",
+            false
+        ));
+    }
+
+    #[test]
+    fn matrix_owner_handles_support_qualified_and_bare_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "gateway:\n  allow_admin_from: ['matrix:@alice:example.org']\n",
+        )
+        .unwrap();
+
+        assert!(is_private_owner_sender(
+            Some(&path),
+            "matrix",
+            "@alice:example.org",
+            false
+        ));
+        assert!(!is_private_owner_sender(
+            Some(&path),
+            "slack",
+            "matrix:@alice:example.org",
+            true
+        ));
+        assert!(!is_private_owner_sender(
+            Some(&path),
+            "slack",
+            "@alice:example.org",
+            true
+        ));
+
+        std::fs::write(
+            &path,
+            "gateway:\n  allow_admin_from: ['@alice:example.org']\n",
+        )
+        .unwrap();
+        assert!(is_private_owner_sender(
+            Some(&path),
+            "matrix",
+            "@alice:example.org",
+            false
+        ));
+    }
+
+    #[test]
+    fn owner_access_rejects_blank_platforms_and_qualified_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        std::fs::write(&path, "gateway:\n  allow_admin_from: ['telegram:43']\n").unwrap();
+        assert!(!is_private_owner_sender(Some(&path), "  ", "43", true));
+
+        std::fs::write(&path, "gateway:\n  allow_admin_from: ['telegram:']\n").unwrap();
+        assert!(!is_private_owner_sender(
+            Some(&path),
+            "telegram",
+            "43",
             true
         ));
     }

@@ -71,6 +71,21 @@ pub enum ControlCommand {
 /// assert_eq!(parse_control_command("hello"), None);
 /// ```
 pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
+    parse_control_command_for_bot(text, None)
+}
+
+/// Parse a Layer-1 slash command, optionally restricting addressed commands to
+/// one bot username. An unqualified command is accepted for every bot.
+///
+/// When `bot_username` is `Some`, a command with an `@botname` suffix is parsed
+/// only if the suffix matches that username case-insensitively. A leading `@`
+/// and surrounding whitespace on the expected username are ignored; any further
+/// `@` in the suffix or the username is rejected.
+#[must_use]
+pub fn parse_control_command_for_bot(
+    text: &str,
+    bot_username: Option<&str>,
+) -> Option<ControlCommand> {
     let trimmed = text.trim();
     let raw = trimmed.strip_prefix('/')?;
     if raw.is_empty() || raw.starts_with('/') {
@@ -79,29 +94,78 @@ pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
 
     let mut parts = raw.split_whitespace();
     let command_token = parts.next()?;
-    let command = command_token.split('@').next()?.to_ascii_lowercase();
+    let command = if let Some((command, target)) = command_token.split_once('@') {
+        if let Some(expected) = bot_username {
+            let expected = expected.trim();
+            let expected = expected.strip_prefix('@').unwrap_or(expected);
+            if expected.is_empty()
+                || target.is_empty()
+                || target.contains('@')
+                || expected.contains('@')
+                || !target.eq_ignore_ascii_case(expected)
+            {
+                return None;
+            }
+        }
+        command
+    } else {
+        command_token
+    };
     if command.is_empty() {
         return None;
     }
 
-    let arguments: Vec<String> = parts.map(str::to_ascii_lowercase).collect();
+    let arg1 = parts.next();
+    let has_extra = parts.next().is_some();
 
-    match command.as_str() {
-        "stop" | "cancel" if arguments.is_empty() => Some(ControlCommand::Stop),
-        "new" | "reset" if arguments.is_empty() => Some(ControlCommand::New),
-        "status" if arguments.is_empty() => Some(ControlCommand::Status),
-        "queue" if arguments.is_empty() => Some(ControlCommand::Queue),
-        "deny" | "reject" => Some(ControlCommand::Deny),
-        "approve" | "approve-once" | "approve_once" => match arguments.as_slice() {
-            [] => Some(ControlCommand::ApproveOnce),
-            [once] if once == "once" || once == "1" => Some(ControlCommand::ApproveOnce),
-            [session] if session == "session" || session == "always" => {
-                Some(ControlCommand::ApproveSession)
+    match command {
+        command
+            if command.eq_ignore_ascii_case("stop") || command.eq_ignore_ascii_case("cancel") =>
+        {
+            arg1.is_none().then_some(ControlCommand::Stop)
+        }
+        command if command.eq_ignore_ascii_case("new") || command.eq_ignore_ascii_case("reset") => {
+            arg1.is_none().then_some(ControlCommand::New)
+        }
+        command if command.eq_ignore_ascii_case("status") => {
+            arg1.is_none().then_some(ControlCommand::Status)
+        }
+        command if command.eq_ignore_ascii_case("queue") => {
+            arg1.is_none().then_some(ControlCommand::Queue)
+        }
+        command
+            if command.eq_ignore_ascii_case("deny") || command.eq_ignore_ascii_case("reject") =>
+        {
+            Some(ControlCommand::Deny)
+        }
+        command
+            if command.eq_ignore_ascii_case("approve")
+                || command.eq_ignore_ascii_case("approve-once")
+                || command.eq_ignore_ascii_case("approve_once") =>
+        {
+            if has_extra {
+                None
+            } else {
+                match arg1 {
+                    None => Some(ControlCommand::ApproveOnce),
+                    Some(argument) if argument.eq_ignore_ascii_case("once") || argument == "1" => {
+                        Some(ControlCommand::ApproveOnce)
+                    }
+                    Some(argument)
+                        if argument.eq_ignore_ascii_case("session")
+                            || argument.eq_ignore_ascii_case("always") =>
+                    {
+                        Some(ControlCommand::ApproveSession)
+                    }
+                    Some(_) => None,
+                }
             }
-            _ => None,
-        },
-        "approve-session" | "approve_session" if arguments.is_empty() => {
-            Some(ControlCommand::ApproveSession)
+        }
+        command
+            if command.eq_ignore_ascii_case("approve-session")
+                || command.eq_ignore_ascii_case("approve_session") =>
+        {
+            arg1.is_none().then_some(ControlCommand::ApproveSession)
         }
         _ => None,
     }
@@ -263,6 +327,9 @@ struct SessionSlot {
 
     /// One-shot approval decision sender, present only while approval is pending.
     approval_tx: Option<oneshot::Sender<ApprovalChoice>>,
+
+    /// Request identifier bound to the pending approval, when request-specific.
+    approval_request_id: Option<String>,
 }
 
 /// Coordinates turn locks, cancellation, and approvals across gateway sessions.
@@ -323,6 +390,7 @@ impl SessionTurnCoordinator {
                 generation,
                 cancel_tx,
                 approval_tx: None,
+                approval_request_id: None,
             },
         );
         Ok((cancel_rx, generation))
@@ -362,6 +430,7 @@ impl SessionTurnCoordinator {
         }
         let was_active = slot.state.is_active();
         slot.state = TurnState::Idle;
+        slot.approval_request_id = None;
         slot.approval_tx = None;
         let _ = slot.cancel_tx.send_replace(false);
         prune_idle_slot(&mut sessions, session_id);
@@ -379,6 +448,7 @@ impl SessionTurnCoordinator {
         };
         let was_active = slot.state.is_active();
         slot.state = TurnState::Idle;
+        slot.approval_request_id = None;
         slot.approval_tx = None;
         let _ = slot.cancel_tx.send_replace(false);
         prune_idle_slot(&mut sessions, session_id);
@@ -405,6 +475,7 @@ impl SessionTurnCoordinator {
         }
 
         let _ = slot.cancel_tx.send_replace(true);
+        slot.approval_request_id = None;
         if let Some(approval_tx) = slot.approval_tx.take() {
             let _ = approval_tx.send(ApprovalChoice::Deny);
         }
@@ -428,6 +499,7 @@ impl SessionTurnCoordinator {
         };
         let was_active = slot.state.is_active();
         let _ = slot.cancel_tx.send_replace(true);
+        slot.approval_request_id = None;
         slot.approval_tx = None;
         slot.state = TurnState::Idle;
         if was_active {
@@ -464,6 +536,40 @@ impl SessionTurnCoordinator {
         &self,
         session_id: &str,
     ) -> GatewayResult<oneshot::Receiver<ApprovalChoice>> {
+        self.request_approval_inner(session_id, None)
+    }
+
+    /// Create a one-shot approval request bound to `request_id`.
+    ///
+    /// The identifier must contain only ASCII alphanumeric characters, `-`, or
+    /// `_`, and must be at most [`MAX_APPROVAL_CALLBACK_REQUEST_BYTES`] bytes.
+    /// Use [`Self::resolve_approval_for_request`] with the same identifier to
+    /// resolve this request without accepting a stale callback.
+    pub fn request_approval_with_id(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> GatewayResult<oneshot::Receiver<ApprovalChoice>> {
+        if request_id.trim().is_empty()
+            || request_id != request_id.trim()
+            || request_id.len() > MAX_APPROVAL_CALLBACK_REQUEST_BYTES
+            || !request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(GatewayError::Protocol(
+                "approval request id must be non-empty ASCII alphanumeric, '-', or '_' and at most 48 bytes"
+                    .to_owned(),
+            ));
+        }
+        self.request_approval_inner(session_id, Some(request_id))
+    }
+
+    fn request_approval_inner(
+        &self,
+        session_id: &str,
+        request_id: Option<&str>,
+    ) -> GatewayResult<oneshot::Receiver<ApprovalChoice>> {
         let mut sessions = self.lock_sessions();
         let Some(slot) = sessions.get_mut(session_id) else {
             return Err(GatewayError::Protocol(format!(
@@ -485,6 +591,7 @@ impl SessionTurnCoordinator {
         }
 
         let (approval_tx, approval_rx) = oneshot::channel();
+        slot.approval_request_id = request_id.map(str::to_owned);
         slot.approval_tx = Some(approval_tx);
         slot.state = TurnState::AwaitingApproval;
         Ok(approval_rx)
@@ -507,6 +614,39 @@ impl SessionTurnCoordinator {
         if slot.state != TurnState::AwaitingApproval {
             return Ok(false);
         }
+        slot.approval_request_id = None;
+        let Some(approval_tx) = slot.approval_tx.take() else {
+            slot.state = TurnState::Running;
+            return Ok(false);
+        };
+        let delivered = approval_tx.send(choice).is_ok();
+        slot.state = TurnState::Running;
+        if !delivered {
+            slot.state = TurnState::Stopping;
+        }
+        Ok(delivered)
+    }
+
+    /// Deliver a choice only to the pending approval bound to `request_id`.
+    ///
+    /// A state or request-identifier mismatch returns `Ok(false)` without
+    /// consuming or changing the pending approval.
+    pub fn resolve_approval_for_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        choice: ApprovalChoice,
+    ) -> GatewayResult<bool> {
+        let mut sessions = self.lock_sessions();
+        let Some(slot) = sessions.get_mut(session_id) else {
+            return Ok(false);
+        };
+        if slot.state != TurnState::AwaitingApproval
+            || slot.approval_request_id.as_deref() != Some(request_id)
+        {
+            return Ok(false);
+        }
+        slot.approval_request_id = None;
         let Some(approval_tx) = slot.approval_tx.take() else {
             slot.state = TurnState::Running;
             return Ok(false);
@@ -682,6 +822,10 @@ impl fmt::Debug for SessionSlot {
             .field("generation", &self.generation)
             .field("cancelled", &*self.cancel_tx.borrow())
             .field("has_pending_approval", &self.approval_tx.is_some())
+            .field(
+                "has_approval_request_id",
+                &self.approval_request_id.is_some(),
+            )
             .finish()
     }
 }
@@ -776,6 +920,127 @@ mod tests {
 
         assert!(coordinator.finish_turn_for_generation("second", second_generation));
         assert!(!coordinator.has_any_active_turn());
+    }
+
+    #[test]
+    fn control_command_parser_handles_large_inputs_without_collecting_arguments() {
+        let arguments = "a ".repeat(200_000);
+        assert_eq!(
+            parse_control_command(&format!("/unknown {arguments}")),
+            None
+        );
+        assert_eq!(
+            parse_control_command(&format!("/approve {arguments}")),
+            None
+        );
+        assert_eq!(
+            parse_control_command(&format!("/deny {arguments}")),
+            Some(ControlCommand::Deny)
+        );
+    }
+
+    #[test]
+    fn bot_aware_control_command_parser_enforces_addressed_username() {
+        for expected in [Some("hermes_bot"), Some("@Hermes_Bot")] {
+            assert_eq!(
+                parse_control_command_for_bot("/stop@hermes_bot", expected),
+                Some(ControlCommand::Stop)
+            );
+        }
+        assert_eq!(
+            parse_control_command_for_bot("/stop@other_bot", Some("hermes_bot")),
+            None
+        );
+        assert_eq!(
+            parse_control_command_for_bot("/stop", Some("hermes_bot")),
+            Some(ControlCommand::Stop)
+        );
+        assert_eq!(
+            parse_control_command_for_bot("/stop@", Some("hermes_bot")),
+            None
+        );
+        assert_eq!(
+            parse_control_command_for_bot("/approve@other_bot session", Some("hermes_bot")),
+            None
+        );
+    }
+
+    #[test]
+    fn bot_aware_control_command_parser_rejects_embedded_at_signs() {
+        assert_eq!(
+            parse_control_command_for_bot("/stop@a@b", Some("a@b")),
+            None
+        );
+        assert_eq!(
+            parse_control_command_for_bot("/stop@hermes_bot", Some("@@hermes_bot")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_request_approval_cannot_resolve_a_new_request() {
+        let coordinator = SessionTurnCoordinator::new();
+        let _first_cancel = coordinator.begin_turn("s1").unwrap();
+        let first_approval = coordinator.request_approval_with_id("s1", "req-1").unwrap();
+        assert!(coordinator.finish_turn("s1"));
+        assert!(first_approval.await.is_err());
+
+        let _second_cancel = coordinator.begin_turn("s1").unwrap();
+        let second_approval = coordinator.request_approval_with_id("s1", "req-2").unwrap();
+        assert!(
+            !coordinator
+                .resolve_approval_for_request("s1", "req-1", ApprovalChoice::ApproveSession)
+                .unwrap()
+        );
+        assert_eq!(coordinator.state("s1"), Some(TurnState::AwaitingApproval));
+        assert!(coordinator.snapshot("s1").has_pending_approval);
+
+        assert!(
+            coordinator
+                .resolve_approval_for_request("s1", "req-2", ApprovalChoice::Deny)
+                .unwrap()
+        );
+        assert_eq!(second_approval.await.unwrap(), ApprovalChoice::Deny);
+        assert_eq!(coordinator.state("s1"), Some(TurnState::Running));
+    }
+
+    #[tokio::test]
+    async fn request_scoped_resolution_leaves_unbound_approval_pending() {
+        let coordinator = SessionTurnCoordinator::new();
+        let _cancel = coordinator.begin_turn("s1").unwrap();
+        let approval = coordinator.request_approval("s1").unwrap();
+
+        assert!(
+            !coordinator
+                .resolve_approval_for_request("s1", "req-1", ApprovalChoice::ApproveOnce)
+                .unwrap()
+        );
+        assert_eq!(coordinator.state("s1"), Some(TurnState::AwaitingApproval));
+        assert!(coordinator.snapshot("s1").has_pending_approval);
+
+        assert!(
+            coordinator
+                .resolve_approval("s1", ApprovalChoice::ApproveOnce)
+                .unwrap()
+        );
+        assert_eq!(approval.await.unwrap(), ApprovalChoice::ApproveOnce);
+    }
+
+    #[test]
+    fn request_approval_rejects_empty_malformed_and_oversized_ids() {
+        let coordinator = SessionTurnCoordinator::new();
+        let _cancel = coordinator.begin_turn("s1").unwrap();
+        let oversized = "a".repeat(MAX_APPROVAL_CALLBACK_REQUEST_BYTES + 1);
+
+        for request_id in ["", " \t", " req-1", "req-1 ", "bad/id", oversized.as_str()] {
+            let result = coordinator.request_approval_with_id("s1", request_id);
+            assert!(
+                matches!(result, Err(GatewayError::Protocol(_))),
+                "request id: {request_id:?}"
+            );
+        }
+        assert_eq!(coordinator.state("s1"), Some(TurnState::Running));
+        assert!(!coordinator.snapshot("s1").has_pending_approval);
     }
 
     #[test]
