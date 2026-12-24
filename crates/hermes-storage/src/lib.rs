@@ -28,9 +28,9 @@ pub use history_identity::{
     resolve_history_with_lineage, visible_history_ids,
 };
 pub use models::{
-    CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
-    SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse, ToolPin,
-    ToolSnapshotPin,
+    CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessageEnds,
+    MessagePage, SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
+    ToolPin, ToolSnapshotPin,
 };
 pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{
@@ -1110,6 +1110,169 @@ mod tests {
         assert_eq!(two_msgs.messages.len(), 2);
         assert!(two_msgs.has_more);
         assert_eq!(two_msgs.next_after_seq, Some(2));
+    }
+
+    /// Seed `count` user messages with stable, ordered content.
+    fn seed_numbered_messages(store: &StateStore, session_id: &str, count: usize) {
+        let session = test_session(session_id);
+        store.create_session(&session).unwrap();
+        for index in 1..=count {
+            store
+                .append_message(&session.id, &Message::user(format!("msg-{index:03}")))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn load_message_ends_returns_the_visible_ends_of_a_long_session() {
+        let directory = tempdir().unwrap();
+        let store = test_result(StateStore::open(&directory.path().join("state.db")));
+        seed_numbered_messages(&store, "long", 80);
+
+        let ends = test_result(store.load_message_ends(&SessionId("long".to_owned()), 20, 10));
+        assert_eq!(ends.total, 80);
+        let contents: Vec<String> = ends
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        let expected: Vec<String> = (1..=20)
+            .chain(71..=80)
+            .map(|index| format!("msg-{index:03}"))
+            .collect();
+        assert_eq!(contents, expected);
+    }
+
+    #[test]
+    fn load_message_ends_returns_every_message_when_they_fit() {
+        let directory = tempdir().unwrap();
+        let store = test_result(StateStore::open(&directory.path().join("state.db")));
+        seed_numbered_messages(&store, "fits", 25);
+
+        let ends = test_result(store.load_message_ends(&SessionId("fits".to_owned()), 20, 10));
+        assert_eq!(ends.total, 25);
+        assert_eq!(ends.messages.len(), 25);
+        assert_eq!(ends.messages.first().unwrap().content, "msg-001");
+        assert_eq!(ends.messages.last().unwrap().content, "msg-025");
+    }
+
+    #[test]
+    fn load_message_ends_reads_a_pinned_snapshot_while_the_writer_is_busy() {
+        let directory = tempdir().unwrap();
+        let store = test_result(StateStore::open(&directory.path().join("state.db")));
+        seed_numbered_messages(&store, "pinned", 45);
+
+        // Some platforms cannot attach a committed snapshot read-only. They
+        // use the writer fallback covered below, so skip only this lock check.
+        if store.snapshot_connection().unwrap().is_none() {
+            return;
+        }
+
+        // A held writer lock must not delay the ends read: the pinned reads
+        // answer from the committed snapshot without waiting for it.
+        let writer = store.lock().unwrap();
+        let ends = test_result(store.load_message_ends(&SessionId("pinned".to_owned()), 20, 10));
+        drop(writer);
+        assert_eq!(ends.total, 45);
+        assert_eq!(ends.messages.len(), 30);
+        assert_eq!(ends.messages.first().unwrap().content, "msg-001");
+        assert_eq!(ends.messages.last().unwrap().content, "msg-045");
+    }
+
+    #[test]
+    fn load_message_ends_uses_bounded_writer_reads_without_a_snapshot_reader() {
+        // An in-memory store has no second connection to pin a generation, so
+        // all three bounded reads share one transaction on the writer.
+        let store = StateStore::open_in_memory().unwrap();
+        seed_numbered_messages(&store, "fallback", 45);
+
+        let ends = test_result(store.load_message_ends(&SessionId("fallback".to_owned()), 20, 10));
+        assert_eq!(ends.total, 45);
+        assert_eq!(ends.messages.len(), 30);
+        assert_eq!(ends.messages.first().unwrap().content, "msg-001");
+        assert_eq!(ends.messages.last().unwrap().content, "msg-045");
+
+        let absent = test_result(store.load_message_ends(&SessionId("missing".to_owned()), 20, 10));
+        assert_eq!(absent.total, 0);
+        assert_eq!(absent.messages, Vec::<hermes_core::Message>::new());
+    }
+
+    #[test]
+    fn load_message_ends_omits_exactly_one_middle_message_when_ends_leave_one_out() {
+        let directory = tempdir().unwrap();
+        let store = test_result(StateStore::open(&directory.path().join("state.db")));
+        seed_numbered_messages(&store, "one-short", 31);
+
+        // `head + tail == total - 1`: the transcript is longer than the
+        // visible ends, so one middle message is dropped.
+        let ends = test_result(store.load_message_ends(&SessionId("one-short".to_owned()), 20, 10));
+        assert_eq!(ends.total, 31);
+        let contents: Vec<String> = ends
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        let expected: Vec<String> = (1..=20)
+            .chain(22..=31)
+            .map(|index| format!("msg-{index:03}"))
+            .collect();
+        assert_eq!(contents, expected);
+    }
+
+    #[test]
+    fn load_message_ends_handles_zero_head() {
+        let store = StateStore::open_in_memory().unwrap();
+        seed_numbered_messages(&store, "zero-head", 5);
+
+        let ends = test_result(store.load_message_ends(&SessionId("zero-head".to_owned()), 0, 2));
+        assert_eq!(ends.total, 5);
+        let contents: Vec<&str> = ends
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, ["msg-004", "msg-005"]);
+    }
+
+    #[test]
+    fn load_message_ends_handles_zero_tail() {
+        let store = StateStore::open_in_memory().unwrap();
+        seed_numbered_messages(&store, "zero-tail", 5);
+
+        let ends = test_result(store.load_message_ends(&SessionId("zero-tail".to_owned()), 2, 0));
+        assert_eq!(ends.total, 5);
+        let contents: Vec<&str> = ends
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, ["msg-001", "msg-002"]);
+    }
+
+    #[test]
+    fn load_message_ends_handles_an_empty_transcript() {
+        let store = StateStore::open_in_memory().unwrap();
+
+        let ends = test_result(store.load_message_ends(&SessionId("empty".to_owned()), 20, 10));
+        assert_eq!(ends.total, 0);
+        assert_eq!(ends.messages, Vec::<hermes_core::Message>::new());
+    }
+
+    #[test]
+    fn load_message_ends_rejects_an_overflowing_end_sum() {
+        let store = StateStore::open_in_memory().unwrap();
+
+        // Both `head + tail` overflowing and `head + tail + 1` overflowing
+        // are validation failures, not wrapped reads.
+        for (head, tail) in [(usize::MAX, 0), (usize::MAX, 1), (usize::MAX, usize::MAX)] {
+            let error = store
+                .load_message_ends(&SessionId("overflow".to_owned()), head, tail)
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "head {head}, tail {tail} must fail validation: {error:?}"
+            );
+        }
     }
 
     #[test]

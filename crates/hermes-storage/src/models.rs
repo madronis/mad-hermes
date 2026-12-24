@@ -19,6 +19,16 @@ pub struct MessagePage {
     pub next_after_seq: Option<i64>,
 }
 
+/// The visible ends of one session's transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageEnds {
+    /// `head` leading and `tail` trailing messages in transcript order, or
+    /// every message when the transcript holds no more than `head + tail`.
+    pub messages: Vec<Message>,
+    /// Total rows in the transcript, which may exceed `messages.len()`.
+    pub total: usize,
+}
+
 /// A durable, first-write-wins stop marker for one parent session.
 ///
 /// Starting a new turn explicitly clears this admission marker. Cancellation

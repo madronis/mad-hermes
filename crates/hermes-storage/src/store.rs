@@ -36,8 +36,9 @@ use uuid::Uuid;
 
 use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history};
 use crate::models::{
-    CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessagePage,
-    SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse, ToolPin,
+    CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessageEnds,
+    MessagePage, SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
+    ToolPin,
 };
 use crate::schema;
 
@@ -3051,6 +3052,67 @@ impl StateStore {
         )
     }
 
+    /// Load only the visible ends of one session's transcript.
+    ///
+    /// Returns `head` leading and `tail` trailing messages in transcript
+    /// order - every message when the transcript holds no more than
+    /// `head + tail` and the shared `MAX_LOAD_MESSAGES_BYTES` budget -
+    /// together with the transcript's total row count, so a reply about a
+    /// long session never loads the middle it would drop.
+    ///
+    /// One deferred transaction covers the head read, tail read, and row
+    /// count. It uses a committed-snapshot connection when available and the
+    /// locked writer otherwise, so both connection kinds see one generation
+    /// and share the same bounded head-plus-tail behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for a failed read or a value SQLite cannot
+    /// bind, and [`HermesError::Validation`] when `head + tail` or
+    /// `head + tail + 1` exceeds `usize`.
+    pub fn load_message_ends(
+        &self,
+        session_id: &SessionId,
+        head: usize,
+        tail: usize,
+    ) -> HermesResult<MessageEnds> {
+        let (fits, fetch_limit) = head
+            .checked_add(tail)
+            .and_then(|fits| fits.checked_add(1).map(|limit| (fits, limit)))
+            .ok_or_else(|| HermesError::Validation("head + tail exceeds usize".to_owned()))?;
+        if let Some(mut connection) = self.snapshot_connection()? {
+            let transaction = match connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+            {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    debug!(%error, "session ends read cannot open a snapshot read transaction");
+                    return self.load_message_ends_whole(session_id, fits, fetch_limit, head, tail);
+                }
+            };
+            return load_message_ends_on(&transaction, session_id, fits, fetch_limit, head, tail);
+        }
+        self.load_message_ends_whole(session_id, fits, fetch_limit, head, tail)
+    }
+
+    /// Read bounded ends through the writer when a snapshot is unavailable.
+    fn load_message_ends_whole(
+        &self,
+        session_id: &SessionId,
+        fits: usize,
+        fetch_limit: usize,
+        head: usize,
+        tail: usize,
+    ) -> HermesResult<MessageEnds> {
+        let mut connection = self.connection.lock().map_err(|_| {
+            HermesError::Storage("state database connection mutex is poisoned".to_owned())
+        })?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .storage()?;
+        load_message_ends_on(&transaction, session_id, fits, fetch_limit, head, tail)
+    }
+
     fn load_messages_page_inner(
         &self,
         session_id: &SessionId,
@@ -5001,6 +5063,79 @@ fn list_child_sessions_on(
     rows.collect::<rusqlite::Result<Vec<_>>>().storage()
 }
 
+/// Read bounded ends and their exact row count through one open transaction.
+fn load_message_ends_on(
+    connection: &Connection,
+    session_id: &SessionId,
+    fits: usize,
+    fetch_limit: usize,
+    head: usize,
+    tail: usize,
+) -> HermesResult<MessageEnds> {
+    let first = load_messages_page_on(
+        connection,
+        session_id,
+        None,
+        0,
+        fetch_limit,
+        Some(MAX_LOAD_MESSAGES_BYTES),
+    )?;
+    // A byte-budget stop and an EOF both leave `has_more` false when the probe
+    // saw no extra row, so only a complete page within the visible ends may
+    // claim the whole transcript fits.
+    if !first.has_more && first.messages.len() <= fits {
+        let total = first.messages.len();
+        return Ok(MessageEnds {
+            messages: first.messages,
+            total,
+        });
+    }
+    let total = count_messages_on(connection, session_id)?;
+    // If the row count fits but the byte budget stopped the prefix early, the
+    // tail read covers the whole transcript so their union can be returned.
+    let tail_limit = if total <= fits { total } else { tail };
+    let last = load_latest_messages_on(
+        connection,
+        session_id,
+        tail_limit,
+        Some(MAX_LOAD_MESSAGES_BYTES),
+    )?;
+    let messages = merge_message_ends(first.messages, last, total, fits, head);
+    Ok(MessageEnds { messages, total })
+}
+
+/// Give the newest tail priority in the shared byte budget, then fill the
+/// remainder with the earliest non-overlapping head messages.
+fn merge_message_ends(
+    mut first: Vec<Message>,
+    last: Vec<Message>,
+    total: usize,
+    fits: usize,
+    head: usize,
+) -> Vec<Message> {
+    let last = bound_tail_to_bytes(last, MAX_LOAD_MESSAGES_BYTES);
+    if total > fits {
+        first.truncate(head);
+    } else {
+        let overlap = first.len().saturating_add(last.len()).saturating_sub(total);
+        first.truncate(first.len().saturating_sub(overlap.min(first.len())));
+    }
+    let tail_ids: BTreeSet<&str> = last
+        .iter()
+        .filter_map(|message| message.uid.as_deref())
+        .collect();
+    first.retain(|message| {
+        message
+            .uid
+            .as_deref()
+            .is_none_or(|uid| !tail_ids.contains(uid))
+    });
+    let head_budget = MAX_LOAD_MESSAGES_BYTES.saturating_sub(approx_messages_bytes(&last));
+    let mut messages = bound_head_to_bytes(first, head_budget);
+    messages.extend(last);
+    messages
+}
+
 /// Read one bounded transcript page through either connection kind.
 fn load_messages_page_on(
     connection: &Connection,
@@ -5056,6 +5191,99 @@ fn load_messages_page_on(
         has_more,
         next_after_seq,
     })
+}
+
+/// Load the last `limit` messages of `session_id`'s transcript in ascending
+/// `(seq, id)` order through `connection`.
+///
+/// With `max_bytes`, the newest messages are kept and the scan stops before
+/// an older row that would push the cumulative approximate payload past the
+/// budget; at least one row is always retained when one exists.
+fn load_latest_messages_on(
+    connection: &Connection,
+    session_id: &SessionId,
+    limit: usize,
+    max_bytes: Option<usize>,
+) -> HermesResult<Vec<Message>> {
+    let fetch_limit = usize_to_i64(limit)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
+                    tool_name, message_uid, display_kind, display_metadata, created_at
+             FROM messages
+             WHERE session_id = ?1
+             ORDER BY seq DESC, id DESC
+             LIMIT ?2",
+        )
+        .storage()?;
+    let rows = statement
+        .query_map(params![session_id.as_str(), fetch_limit], message_from_row)
+        .storage()?;
+    let mut messages = Vec::new();
+    let mut used_bytes = 0_usize;
+    for row in rows {
+        let message = row.storage()?;
+        let message_bytes = approx_message_bytes(&message);
+        if let Some(budget) = max_bytes
+            && !messages.is_empty()
+            && used_bytes.saturating_add(message_bytes) > budget
+        {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(message_bytes);
+        messages.push(message);
+    }
+    // The descending scan is reversed into the transcript order readers use.
+    messages.reverse();
+    Ok(messages)
+}
+
+/// Approximate serialized bytes of `messages`.
+fn approx_messages_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(approx_message_bytes)
+        .fold(0_usize, usize::saturating_add)
+}
+
+/// Keep the earliest messages whose cumulative approximate bytes fit
+/// `budget`, dropping from the inner end.
+fn bound_head_to_bytes(mut messages: Vec<Message>, budget: usize) -> Vec<Message> {
+    let mut used_bytes = approx_messages_bytes(&messages);
+    while used_bytes > budget {
+        let Some(message) = messages.pop() else {
+            break;
+        };
+        used_bytes = used_bytes.saturating_sub(approx_message_bytes(&message));
+    }
+    messages
+}
+
+/// Keep the latest messages whose cumulative approximate bytes fit `budget`,
+/// dropping from the oldest end.
+fn bound_tail_to_bytes(mut messages: Vec<Message>, budget: usize) -> Vec<Message> {
+    let mut used_bytes = approx_messages_bytes(&messages);
+    let mut first_kept = 0_usize;
+    while used_bytes > budget && first_kept < messages.len() {
+        used_bytes = used_bytes.saturating_sub(approx_message_bytes(&messages[first_kept]));
+        first_kept += 1;
+    }
+    if first_kept > 0 {
+        messages = messages.split_off(first_kept);
+    }
+    messages
+}
+
+/// Count `session_id`'s transcript rows through `connection`.
+fn count_messages_on(connection: &Connection, session_id: &SessionId) -> HermesResult<usize> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            params![session_id.as_str()],
+            |row| row.get(0),
+        )
+        .storage()?;
+    count_to_usize(count)
 }
 
 /// Load a session's full transcript through `connection`, bounded by

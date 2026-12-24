@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hermes_core::{HermesError, HermesResult, SessionId, validate_subagent_schema_definition};
+use hermes_core::{
+    HermesError, HermesResult, Message, SecretScope, SessionId, validate_subagent_schema_definition,
+};
 use hermes_security::Redactor;
 use hermes_skills::{
     SkillFrontmatter, SkillLoadOutcome, SkillViewDedup, SkillViewOutcome, serve_skill_file,
@@ -54,6 +56,16 @@ const MAX_DELEGATE_CHILDREN_PER_SESSION: usize = 16;
 const MAX_DELEGATE_SESSIONS: usize = 256;
 const DELEGATE_CAPPED_TTL: Duration = Duration::from_hours(24);
 const MAX_PARENT_WALK_HOPS: usize = 64;
+/// Direct session read shape: the first messages of a long session's
+/// transcript that a read reply carries.
+const READ_HEAD_MESSAGES: usize = 20;
+/// Direct session read shape: the last messages of a long session's
+/// transcript that a read reply carries.
+const READ_TAIL_MESSAGES: usize = 10;
+/// Direct session read shape: per-message content budget, so one archived
+/// tool result stored as a message cannot come back verbatim. Bounding the
+/// message count is not enough when content per message is unbounded.
+const READ_MAX_CONTENT_BYTES: usize = 2_000;
 
 /// One item in the in-memory planning checklist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +635,99 @@ fn session_not_found(session_id: &str) -> ToolResult {
     }
 }
 
+/// Redact `content` whole, then bound it to [`READ_MAX_CONTENT_BYTES`] UTF-8
+/// bytes without splitting a character, returning whether the bound cut it.
+///
+/// The complete text is redacted before the cap so a secret straddling the
+/// truncation boundary cannot leak as a partial value.
+fn redacted_read_content(content: &str, secrets: &SecretScope) -> (String, bool) {
+    let redacted = Redactor::redact_text(content, Some(secrets));
+    let boundary = redacted.floor_char_boundary(redacted.len().min(READ_MAX_CONTENT_BYTES));
+    let truncated = boundary < redacted.len();
+    (redacted[..boundary].to_owned(), truncated)
+}
+
+/// Redact and bound one read field that carries no separate truncation flag.
+fn redacted_read_field(value: &str, secrets: &SecretScope) -> String {
+    redacted_read_content(value, secrets).0
+}
+
+/// Recursively redact every string leaf and object key in `value` before it
+/// is serialized.
+///
+/// Redacting after `to_string` would miss a secret stored in a JSON string
+/// that contains quotes, backslashes, or newlines: serialization escapes
+/// those bytes first, so the raw secret no longer matches. Walking the tree
+/// first redacts the raw value, and the caller still bounds the serialized
+/// and redacted result.
+fn redacted_json_strings(value: &Value, secrets: &SecretScope) -> Value {
+    match value {
+        Value::String(text) => Value::String(Redactor::redact_text(text, Some(secrets))),
+        Value::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| redacted_json_strings(value, secrets))
+                .collect(),
+        ),
+        Value::Object(object) => {
+            let mut redacted = serde_json::Map::new();
+            for (key, value) in object {
+                redacted.insert(
+                    Redactor::redact_text(key, Some(secrets)),
+                    redacted_json_strings(value, secrets),
+                );
+            }
+            Value::Object(redacted)
+        }
+        other => other.clone(),
+    }
+}
+
+/// One direct session read row: role, redacted and bounded content, and the
+/// tool identity the row carries.
+///
+/// Content stays present even when empty, so a tool-call-only turn keeps its
+/// place in the transcript. Stored tool-call arguments are uncapped, so each
+/// call keeps only its redacted identifier, name, and structurally redacted
+/// and bounded arguments.
+fn shape_read_message(message: &Message, secrets: &SecretScope) -> Value {
+    let (content, content_truncated) = redacted_read_content(&message.content, secrets);
+    let mut entry = json!({
+        "role": message.role,
+        "content": content,
+    });
+    if content_truncated {
+        entry["content_truncated"] = json!(true);
+    }
+    if let Some(name) = message.name.as_deref().filter(|name| !name.is_empty()) {
+        entry["name"] = json!(redacted_read_field(name, secrets));
+    }
+    if let Some(call_id) = message
+        .tool_call_id
+        .as_deref()
+        .filter(|call_id| !call_id.is_empty())
+    {
+        entry["tool_call_id"] = json!(redacted_read_field(call_id, secrets));
+    }
+    if !message.tool_calls.is_empty() {
+        entry["tool_calls"] = json!(
+            message
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    let arguments = redacted_json_strings(&call.arguments, secrets).to_string();
+                    json!({
+                        "id": redacted_read_field(&call.id, secrets),
+                        "name": redacted_read_field(&call.name, secrets),
+                        "arguments": redacted_read_field(&arguments, secrets),
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    entry
+}
+
 #[async_trait]
 impl Tool for SessionSearchTool {
     fn name(&self) -> &str {
@@ -675,11 +780,20 @@ impl Tool for SessionSearchTool {
                     "count": hits.len()
                 }));
             }
-            // Read shape: the session's stored summary.
+            // Read shape: the session's stored summary plus the visible ends
+            // of its transcript, so a long session's reply never loads the
+            // middle it drops.
             let Some(session) = ctx.store.get_session(&SessionId(session_id.to_owned()))? else {
                 return Ok(session_not_found(session_id));
             };
-            return json_output(json!({
+            let ends = ctx.store.load_message_ends(
+                &SessionId(session_id.to_owned()),
+                READ_HEAD_MESSAGES,
+                READ_TAIL_MESSAGES,
+            )?;
+            let returned_messages = ends.messages.len();
+            let truncated = returned_messages < ends.total;
+            let mut payload = json!({
                 "action": "get",
                 "session": {
                     "session_id": session.id,
@@ -687,8 +801,22 @@ impl Tool for SessionSearchTool {
                     "platform": session.platform,
                     "message_count": session.message_count,
                     "updated_at": session.updated_at
-                }
-            }));
+                },
+                "message_count": ends.total,
+                "truncated": truncated,
+                "messages": ends
+                    .messages
+                    .iter()
+                    .map(|message| shape_read_message(message, &ctx.secrets))
+                    .collect::<Vec<_>>(),
+            });
+            if truncated {
+                payload["message"] = json!(format!(
+                    "Session has {} messages; showing {} messages.",
+                    ends.total, returned_messages
+                ));
+            }
+            return json_output(payload);
         }
         if let Some(query) = query.as_deref() {
             if scope.is_some() && !session_in_scope(ctx, scope.as_ref(), ctx.session_id.as_str()) {

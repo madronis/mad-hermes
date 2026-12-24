@@ -11,14 +11,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex as SyncMutex, MutexGuard as SyncMutexGuard};
+use std::time::{Duration, Instant};
 
 use hermes_core::{HermesError, HermesResult, ensure_private_dir};
 use hermes_security::Redactor;
@@ -90,6 +90,19 @@ const MAX_GITIGNORE_PARSE_BYTES: usize = 64 * 1024;
 /// larger (or unparseable) ledger is treated as absent, because the ledger
 /// is best-effort bookkeeping and never fails a turn.
 const MAX_AGENT_LEDGER_BYTES: u64 = 4 * 1024 * 1024;
+/// A directory changed this recently may change again within one timestamp
+/// tick (two seconds on the coarsest filesystems), so its listing is never
+/// remembered by the workspace file-count guard.
+const CANDIDATE_SETTLE_WINDOW_NANOS: i128 = 2_000_000_000;
+/// Full re-read of a counted root this often, for filesystems that do not
+/// maintain directory timestamps.
+const CANDIDATE_FULL_READ_INTERVAL: Duration = Duration::from_secs(300);
+/// Remembered roots for the workspace file-count guard; the least recently
+/// counted root is dropped beyond it.
+const MAX_CACHED_CANDIDATE_ROOTS: usize = 8;
+/// Remembered directory paths per counted root; directories past the cap
+/// are simply listed fresh every time.
+const MAX_CACHED_CANDIDATE_PATHS: usize = 20_000;
 
 /// Read-only patch output for one checkpoint and the current working tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,20 +615,28 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
 /// Resolve an agent-written `path` against the workspace root into its
 /// ledger key and the workspace-rooted target to hash.
 ///
-/// The key is strictly workspace-relative: an absolute path is resolved
-/// through its deepest existing prefix (so a workspace reached through a
-/// symlinked alias still lands inside the root), then validated to sit
-/// under the workspace root, and any traversal or otherwise non-normal
-/// component is rejected - ledger keys can never address files outside the
-/// workspace.
+/// The key is strictly workspace-relative: a path is resolved through its
+/// deepest existing prefix (so a workspace reached through a symlinked alias
+/// still lands inside the root), then validated to sit under the workspace
+/// root, and any traversal or otherwise non-normal component is rejected -
+/// ledger keys can never address files outside the workspace.
 fn resolve_workspace_ledger_path(
     workspace_canon: &Path,
     path: &Path,
 ) -> HermesResult<(String, PathBuf)> {
+    if !path.is_absolute()
+        && path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(HermesError::Security(
+            "agent-write path must not contain traversal components".to_owned(),
+        ));
+    }
     let candidate = if path.is_absolute() {
         resolve_existing_prefix(path)
     } else {
-        workspace_canon.join(path)
+        resolve_existing_prefix(&workspace_canon.join(path))
     };
     let relative = candidate.strip_prefix(workspace_canon).map_err(|_| {
         HermesError::Security("agent-write path escapes its workspace root".to_owned())
@@ -990,13 +1011,55 @@ impl CheckpointManager {
         .map_err(|error| HermesError::Tool(format!("checkpoint lock task failed: {error}")))?
     }
 
+    /// Check for an already captured turn without creating a repository,
+    /// project metadata, or any other checkpoint state.
+    async fn checkpoint_exists_for_turn(
+        &self,
+        workspace_canon: &Path,
+        session_id: &str,
+        sanitized_session: &str,
+        turn: u64,
+    ) -> HermesResult<bool> {
+        let Some(shadow_dir) = self.initialized_shadow_dir(workspace_canon)? else {
+            return Ok(false);
+        };
+        let git = resolve_git_binary()?;
+        let existing = list_locked(
+            &git,
+            &shadow_dir,
+            workspace_canon,
+            session_id,
+            sanitized_session,
+        )
+        .await?;
+        Ok(existing.iter().any(|entry| entry.info.turn == turn))
+    }
+
+    async fn oversized_workspace_error(&self, workspace_canon: &Path) -> HermesError {
+        // A size refusal must not register the root as a project: a
+        // registered root claims every write below it, so none would
+        // get a snapshot.
+        tracing::debug!(
+            limit = self.max_workspace_files,
+            workspace = %workspace_canon.display(),
+            "checkpoint skipped: workspace exceeds the checkpoint file limit"
+        );
+        self.forget_refused_project_meta(workspace_canon).await;
+        HermesError::Validation(format!(
+            "workspace contains more than {} checkpoint files",
+            self.max_workspace_files
+        ))
+    }
+
     /// Capture a shadow-git snapshot of `workspace` for `(session_id, turn)`.
     ///
     /// Returns `Ok(None)` when a checkpoint already exists for `(session_id, turn)`
     /// (at most one snapshot per turn), when the staged workspace tree matches the
     /// session's most recent checkpoint, or when exclusions and size limits leave a
     /// first take empty. Enforces the workspace file count ceiling and prunes oldest
-    /// checkpoints beyond `max_checkpoints`.
+    /// checkpoints beyond `max_checkpoints`. The ceiling is pre-checked through a
+    /// directory-stamp cache before any lock is taken. A cached size refusal is
+    /// confirmed by a fresh walk, and an oversized root is never registered.
     pub async fn snapshot(
         &self,
         workspace: &Path,
@@ -1005,9 +1068,31 @@ impl CheckpointManager {
         summary: &str,
     ) -> HermesResult<Option<CheckpointInfo>> {
         let sanitized_session = sanitize_session_id(session_id)?;
-        let _guard = self.lock.lock().await;
         let workspace_canon = validate_workspace(workspace)?;
+        if self
+            .checkpoint_exists_for_turn(&workspace_canon, session_id, &sanitized_session, turn)
+            .await?
+        {
+            return Ok(None);
+        }
+        // Counted before the store lock, which never waits: a slow walk
+        // under it cost every other session its snapshot.
+        let oversized =
+            count_workspace_candidates(&workspace_canon, self.max_workspace_files, false)
+                > self.max_workspace_files
+                && count_workspace_candidates(&workspace_canon, self.max_workspace_files, true)
+                    > self.max_workspace_files;
+        let _guard = self.lock.lock().await;
         let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
+        if oversized {
+            if self
+                .checkpoint_exists_for_turn(&workspace_canon, session_id, &sanitized_session, turn)
+                .await?
+            {
+                return Ok(None);
+            }
+            return Err(self.oversized_workspace_error(&workspace_canon).await);
+        }
         let git = resolve_git_binary()?;
         let shadow_dir = self.ensure_shadow_repo(&git, &workspace_canon).await?;
 
@@ -1067,33 +1152,15 @@ impl CheckpointManager {
             summary: clean_summary.clone(),
         };
         let meta_json = serde_json::to_string(&meta)?;
-
-        let mut commit_args = os_args(&["commit-tree", tree_oid]);
-        if let Some(parent) = &parent {
-            commit_args.push(OsString::from("-p"));
-            commit_args.push(OsString::from(parent.commit.as_str()));
-        }
-        commit_args.push(OsString::from("-m"));
-        commit_args.push(OsString::from(meta_json.as_str()));
-
-        let commit_out = run_git(
-            &GitInvocation {
-                binary: &git,
-                shadow_dir: &shadow_dir,
-                workspace: Some(&workspace_canon),
-                cwd: &workspace_canon,
-                index_file: None,
-                args: commit_args,
-            },
-            "commit-tree",
+        let commit = commit_checkpoint_tree(
+            &git,
+            &shadow_dir,
+            &workspace_canon,
+            tree_oid,
+            parent.as_ref(),
+            &meta_json,
         )
         .await?;
-        let commit = String::from_utf8_lossy(&commit_out).trim().to_owned();
-        if !is_valid_oid(&commit) {
-            return Err(HermesError::Tool(
-                "git commit-tree returned an invalid object identifier".to_owned(),
-            ));
-        }
 
         let _ = run_git(
             &GitInvocation {
@@ -1356,9 +1423,21 @@ impl CheckpointManager {
     ) -> HermesResult<CheckpointInfo> {
         validate_checkpoint_id(checkpoint_id)?;
         let sanitized_session = sanitize_session_id(session_id)?;
-        let _guard = self.lock.lock().await;
         let workspace_canon = validate_workspace(workspace)?;
+        // Counted afresh before the store lock: the tree this restore is
+        // about to replace holds the user's own edits, so a stale
+        // timestamp must never be what refuses it.
+        let oversized =
+            count_workspace_candidates(&workspace_canon, self.max_workspace_files, true)
+                > self.max_workspace_files;
+        let _guard = self.lock.lock().await;
         let _file_guard = self.acquire_workspace_file_lock(&workspace_canon).await?;
+        if oversized {
+            return Err(HermesError::Validation(format!(
+                "workspace contains more than {} checkpoint files",
+                self.max_workspace_files
+            )));
+        }
         let Some(shadow_dir) = self.existing_shadow_dir(&workspace_canon)? else {
             return Err(HermesError::NotFound(format!(
                 "checkpoint '{checkpoint_id}' not found for session"
@@ -1496,7 +1575,9 @@ impl CheckpointManager {
         self.store_root().join(workspace_repo_hash(workspace_canon))
     }
 
-    fn existing_shadow_dir(&self, workspace_canon: &Path) -> HermesResult<Option<PathBuf>> {
+    /// Find an initialized shadow repository without creating or updating
+    /// anything, for idempotence checks that precede workspace size refusal.
+    fn initialized_shadow_dir(&self, workspace_canon: &Path) -> HermesResult<Option<PathBuf>> {
         let checkpoints_root = self.checkpoints_root();
         let store_root = self.store_root();
         let shadow_dir = self.shadow_dir_path(workspace_canon);
@@ -1513,11 +1594,7 @@ impl CheckpointManager {
             Ok(meta) if meta.file_type().is_symlink() => Err(HermesError::Security(
                 "refusing symlink shadow repository HEAD".to_owned(),
             )),
-            Ok(meta) if meta.is_file() => {
-                ensure_shadow_attributes(&shadow_dir)?;
-                ensure_shadow_excludes(&shadow_dir)?;
-                Ok(Some(shadow_dir))
-            }
+            Ok(meta) if meta.is_file() => Ok(Some(shadow_dir)),
             Ok(_) => Err(HermesError::Validation(
                 "shadow repository HEAD is not a regular file".to_owned(),
             )),
@@ -1526,6 +1603,50 @@ impl CheckpointManager {
                 "inspect shadow repository HEAD",
                 error.kind(),
             )),
+        }
+    }
+
+    fn existing_shadow_dir(&self, workspace_canon: &Path) -> HermesResult<Option<PathBuf>> {
+        let Some(shadow_dir) = self.initialized_shadow_dir(workspace_canon)? else {
+            return Ok(None);
+        };
+        ensure_shadow_attributes(&shadow_dir)?;
+        ensure_shadow_excludes(&shadow_dir)?;
+        Ok(Some(shadow_dir))
+    }
+
+    /// Bookkeeping for a root the size check refused.
+    ///
+    /// A refused root that already holds snapshots is still in use, so the
+    /// project identity recorded for it must survive for the pruning that
+    /// reads it. A refused root without any snapshot was registered by a
+    /// build that wrote the metadata before the size check, so the
+    /// registration is dropped: a registered root claims every write below
+    /// it, and none of them would ever get a snapshot. An answer that
+    /// cannot be read keeps the file, the safer side.
+    async fn forget_refused_project_meta(&self, workspace_canon: &Path) {
+        let keeps = match self.existing_shadow_dir(workspace_canon) {
+            Ok(Some(shadow_dir)) => match resolve_git_binary() {
+                Ok(git) => {
+                    workspace_holds_checkpoint_refs(&git, &shadow_dir, workspace_canon).await
+                }
+                Err(_) => true,
+            },
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if keeps {
+            return;
+        }
+        let meta_path =
+            project_meta_path(&self.store_root(), &workspace_repo_hash(workspace_canon));
+        if let Err(error) = fs::remove_file(&meta_path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::debug!(
+                error = %sanitize_io_error("remove checkpoint project metadata", error.kind()),
+                "could not remove the refused root's checkpoint project metadata"
+            );
         }
     }
 
@@ -1647,6 +1768,398 @@ pub fn undo_hint(info: &CheckpointInfo) -> String {
         "/undo to restore checkpoint {} (turn {})",
         info.id, info.turn
     )
+}
+
+/// Identity and timestamps that change when a directory's entry set changes.
+///
+/// On Unix this is the `(dev, ino)` identity plus the modification and change
+/// times: a deletion stays visible after the modification time is restored,
+/// because the change time moves with every metadata update. Elsewhere only
+/// the modification time is exposed, with the creation time standing in for
+/// the change time when the platform reports one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+impl DirectoryStamp {
+    /// Stamp `metadata`, or `None` when the platform exposes no usable time
+    /// for the file.
+    #[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+    #[cfg(unix)]
+    fn of(metadata: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mtime_ns: stamp_nanos(metadata.mtime(), metadata.mtime_nsec()),
+            ctime_ns: stamp_nanos(metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    /// Stamp `metadata`, or `None` when the platform exposes no usable time
+    /// for the file.
+    #[cfg(not(unix))]
+    fn of(metadata: &fs::Metadata) -> Option<Self> {
+        let mtime_ns = metadata.modified().ok().and_then(system_time_nanos)?;
+        let ctime_ns = metadata
+            .created()
+            .ok()
+            .and_then(system_time_nanos)
+            .unwrap_or(mtime_ns);
+        Some(Self { mtime_ns, ctime_ns })
+    }
+
+    /// Whether the directory last changed before `before_ns`, so a change
+    /// inside the settle window is still visible.
+    fn settled_before(&self, before_ns: i128) -> bool {
+        self.mtime_ns.max(self.ctime_ns) < before_ns
+    }
+}
+
+/// Seconds and nanoseconds folded into one nanosecond count.
+#[cfg(unix)]
+fn stamp_nanos(secs: i64, subsec_nanos: i64) -> i128 {
+    i128::from(secs) * 1_000_000_000 + i128::from(subsec_nanos)
+}
+
+/// A `SystemTime` folded into one nanosecond count, or `None` before the
+/// Unix epoch.
+#[cfg(not(unix))]
+fn system_time_nanos(time: std::time::SystemTime) -> Option<i128> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since| i128::from(since.as_secs()) * 1_000_000_000 + i128::from(since.subsec_nanos()))
+}
+
+/// One remembered directory listing for the workspace file-count guard.
+#[derive(Debug, Clone)]
+struct CandidateListing {
+    /// Stamp the listing was read under; `None` when an entry could not be
+    /// classified during the read, so the listing is never reused.
+    stamp: Option<DirectoryStamp>,
+    /// Files the directory contributes to the count.
+    files: usize,
+    /// Filesystem entries examined while reading this directory.
+    entries: usize,
+    /// Directories still to walk; `None` when the read stopped at a file or
+    /// metadata-walk limit, so `files` and `entries` are minima.
+    subdirs: Option<Vec<PathBuf>>,
+}
+
+/// Remembered listings for one counted root.
+#[derive(Debug)]
+struct CandidateRootEntry {
+    /// Canonical root the listings were read under.
+    root: PathBuf,
+    /// Digest of the entry-classification rules, so a rule change can never
+    /// reuse listings remembered under the old rules.
+    signature: String,
+    /// File-count limit the listings were counted under.
+    limit: usize,
+    /// When the root was first read after its last full re-read.
+    first_read: Instant,
+    /// Remembered paths (`1 + subdirs` per listing), bounded by
+    /// [`MAX_CACHED_CANDIDATE_PATHS`].
+    paths: usize,
+    listings: HashMap<PathBuf, CandidateListing>,
+}
+
+/// Process-wide remembered candidate roots, so every session counting the
+/// same workspace between turns shares one guard.
+static CACHED_CANDIDATE_ROOTS: SyncMutex<Vec<CandidateRootEntry>> = SyncMutex::new(Vec::new());
+
+/// Lock the remembered roots, recovering from a panic that poisoned the
+/// mutex: remembered listings are only a cache.
+fn lock_candidate_roots() -> SyncMutexGuard<'static, Vec<CandidateRootEntry>> {
+    match CACHED_CANDIDATE_ROOTS.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Digest of the candidate-classification rules and the workspace's current
+/// top-level ignore rules. Both the ignore file's metadata and bounded content
+/// participate, so an edit invalidates remembered directory listings at once.
+fn candidate_exclude_signature(root: &Path) -> String {
+    static RULES_SIGNATURE: LazyLock<String> = LazyLock::new(|| {
+        let mut rules = String::new();
+        for spec in STAGE_PATHSPECS {
+            rules.push_str(spec);
+            rules.push('\0');
+        }
+        rules.push_str(&MAX_CHECKPOINT_FILE_BYTES.to_string());
+        rules.push('\0');
+        rules.push_str(&MAX_GITIGNORE_PARSE_BYTES.to_string());
+        rules.push('\0');
+        rules.push_str("excluded-checkpoint-directory protected-credential-path nested-git-marker");
+        Redactor::sha256_hex(rules.as_bytes())
+    });
+    let gitignore = root.join(".gitignore");
+    let metadata_fingerprint = fs::symlink_metadata(&gitignore).map_or_else(
+        |error| format!("unavailable: {}", error.kind()),
+        |metadata| format!("{metadata:?}"),
+    );
+    let content_fingerprint =
+        read_bounded_regular_file(&gitignore, MAX_GITIGNORE_PARSE_BYTES as u64)
+            .map_or_else(|| "unreadable".to_owned(), |raw| Redactor::sha256_hex(&raw));
+    Redactor::sha256_hex(
+        format!(
+            "{}\0{metadata_fingerprint}\0{content_fingerprint}",
+            RULES_SIGNATURE.as_str()
+        )
+        .as_bytes(),
+    )
+}
+
+/// Take the remembered root matching `(root, limit)`, or start a fresh one.
+///
+/// The entry is held out of the cache for the whole count, so a concurrent
+/// count of the same root simply walks fresh instead of sharing half-built
+/// state. `fresh` drops the remembered listings, and so does the periodic
+/// full re-read for filesystems that do not maintain directory timestamps.
+fn take_candidate_root(root: &Path, limit: usize, fresh: bool) -> CandidateRootEntry {
+    let now = Instant::now();
+    let signature = candidate_exclude_signature(root);
+    let mut roots = lock_candidate_roots();
+    let position = roots.iter().position(|entry| {
+        entry.root == root && entry.signature == signature && entry.limit == limit
+    });
+    let mut entry = match position {
+        Some(position) => roots.remove(position),
+        None => CandidateRootEntry {
+            root: root.to_path_buf(),
+            signature,
+            limit,
+            first_read: now,
+            paths: 0,
+            listings: HashMap::new(),
+        },
+    };
+    if fresh || now.duration_since(entry.first_read) > CANDIDATE_FULL_READ_INTERVAL {
+        entry.first_read = now;
+        entry.listings.clear();
+        entry.paths = 0;
+    }
+    entry
+}
+
+/// Store a counted root back, keeping at most [`MAX_CACHED_CANDIDATE_ROOTS`]
+/// roots by dropping the least recently counted one.
+fn store_candidate_root(entry: CandidateRootEntry) {
+    let mut roots = lock_candidate_roots();
+    roots.retain(|cached| {
+        cached.root != entry.root
+            || cached.signature != entry.signature
+            || cached.limit != entry.limit
+    });
+    roots.push(entry);
+    while roots.len() > MAX_CACHED_CANDIDATE_ROOTS {
+        roots.remove(0);
+    }
+}
+
+/// List one directory for the file-count guard, stopping at the first file
+/// past `remaining_slots` or entry past `remaining_walk_entries`.
+///
+/// Entries are classified exactly like the bounds walk that follows an
+/// accepted root: nested git markers are skipped, credential directories are
+/// never descended into, credential files and files over the per-file byte
+/// cap are never counted, and a top-level directory ignored by the
+/// workspace's own `.gitignore` counts for nothing. An entry whose type
+/// cannot be read is counted as a file, as the bounds walk treats it, and
+/// the listing is marked unclassifiable so it is never reused.
+///
+/// Returns `None` when the directory cannot be listed at all, so it hides
+/// nothing its siblings still contribute.
+fn read_candidate_listing(
+    directory: &Path,
+    stamp: Option<DirectoryStamp>,
+    root: &Path,
+    ignored_top_level: &HashSet<String>,
+    remaining_slots: usize,
+    remaining_walk_entries: usize,
+) -> Option<CandidateListing> {
+    let Ok(directory_entries) = fs::read_dir(directory) else {
+        return None;
+    };
+    let mut files = 0_usize;
+    let mut entries = 0_usize;
+    let mut subdirs = Vec::new();
+    let mut kept_stamp = stamp;
+    for entry in directory_entries {
+        let Ok(entry) = entry else {
+            return None;
+        };
+        entries = entries.saturating_add(1);
+        if entries > remaining_walk_entries {
+            return Some(CandidateListing {
+                stamp: None,
+                files,
+                entries,
+                subdirs: None,
+            });
+        }
+        let path = entry.path();
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        if is_nested_git_marker(relative) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            // Counted as a file, as the bounds walk treats an entry it
+            // cannot inspect; the error may pass, so the listing is
+            // never reused.
+            kept_stamp = None;
+            files += 1;
+            if files > remaining_slots {
+                return Some(CandidateListing {
+                    stamp: kept_stamp,
+                    files,
+                    entries,
+                    subdirs: None,
+                });
+            }
+            continue;
+        };
+        if file_type.is_dir() {
+            if !is_excluded_checkpoint_directory(relative)
+                && !is_ignored_top_level_directory(relative, ignored_top_level)
+            {
+                subdirs.push(path);
+            }
+            continue;
+        }
+        if is_protected_credential_path(relative) {
+            continue;
+        }
+        if !file_type.is_file() && !file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_file()
+            && entry
+                .metadata()
+                .is_ok_and(|meta| meta.len() > MAX_CHECKPOINT_FILE_BYTES)
+        {
+            // An oversize file is left on disk and excluded from the tree,
+            // so it consumes neither the file-count budget nor this count.
+            continue;
+        }
+        files += 1;
+        if files > remaining_slots {
+            return Some(CandidateListing {
+                stamp: kept_stamp,
+                files,
+                entries,
+                subdirs: None,
+            });
+        }
+    }
+    Some(CandidateListing {
+        stamp: kept_stamp,
+        files,
+        entries,
+        subdirs: Some(subdirs),
+    })
+}
+
+/// Number of candidate files below `entry`'s root, or `limit + 1` as soon as
+/// there are more.
+///
+/// Creating, deleting, or renaming an entry changes its directory's
+/// timestamps, so an unchanged directory costs one `stat` instead of a
+/// listing. A directory changed inside the settle window, and a listing in
+/// which an entry could not be classified, are never remembered; a root
+/// past the remembered-path cap simply lists those directories again. The
+/// walk stops at the first file past `limit` or entry past the metadata-walk
+/// limit, so a counting root never walks the whole tree it is about to refuse.
+fn count_candidates_with_entry(entry: &mut CandidateRootEntry) -> usize {
+    let root = entry.root.clone();
+    let limit = entry.limit;
+    let max_walk_entries = limit.saturating_mul(2).max(1);
+    let ignored_top_level = ignored_top_level_directory_names(&root);
+    let settled_before =
+        OffsetDateTime::now_utc().unix_timestamp_nanos() - CANDIDATE_SETTLE_WINDOW_NANOS;
+    let mut remembered: HashMap<PathBuf, CandidateListing> = HashMap::new();
+    let mut paths = 0_usize;
+    let mut count = 0_usize;
+    let mut visited_entries = 0_usize;
+    let mut pending = vec![root.clone()];
+    while count <= limit
+        && let Some(directory) = pending.pop()
+    {
+        let Ok(metadata) = fs::metadata(&directory) else {
+            // An unreadable directory does not hide its siblings.
+            continue;
+        };
+        let stamp = DirectoryStamp::of(&metadata);
+        let listing = match entry.listings.get(&directory) {
+            // An unclassifiable listing is never reused, so the remembered
+            // stamp must be present and still name this directory.
+            Some(known)
+                if stamp.is_some()
+                    && known.stamp == stamp
+                    && !(known.subdirs.is_none() && count.saturating_add(known.files) <= limit) =>
+            {
+                known.clone()
+            }
+            _ => {
+                match read_candidate_listing(
+                    &directory,
+                    stamp,
+                    &root,
+                    &ignored_top_level,
+                    limit - count,
+                    max_walk_entries.saturating_sub(visited_entries),
+                ) {
+                    Some(listing) => listing,
+                    None => continue,
+                }
+            }
+        };
+        let subdirs = listing.subdirs.clone().unwrap_or_default();
+        let size = 1 + subdirs.len();
+        let settled = stamp.is_some_and(|stamp| stamp.settled_before(settled_before));
+        count = count.saturating_add(listing.files);
+        visited_entries = visited_entries.saturating_add(listing.entries);
+        if visited_entries > max_walk_entries {
+            entry.listings = remembered;
+            entry.paths = paths;
+            return limit.saturating_add(1);
+        }
+        if settled
+            && listing.stamp.is_some()
+            && paths.saturating_add(size) <= MAX_CACHED_CANDIDATE_PATHS
+        {
+            remembered.insert(directory, listing);
+            paths += size;
+        }
+        pending.extend(subdirs);
+    }
+    entry.listings = remembered;
+    entry.paths = paths;
+    count.min(limit.saturating_add(1))
+}
+
+/// Number of candidate files below `root`, or `limit + 1` as soon as there
+/// are more.
+///
+/// The count runs before every snapshot and every rollback, so it is
+/// remembered per root in a process-wide cache (see
+/// [`count_candidates_with_entry`] for the walk). `fresh` lists every
+/// directory again, for a decision a stale timestamp must not make.
+fn count_workspace_candidates(root: &Path, limit: usize, fresh: bool) -> usize {
+    let mut entry = take_candidate_root(root, limit, fresh);
+    let count = count_candidates_with_entry(&mut entry);
+    store_candidate_root(entry);
+    count
 }
 
 /// Enforce the checkpoint bounds over the workspace tree and collect the
@@ -2599,6 +3112,43 @@ async fn stage_workspace_tree_internal(
     })
 }
 
+/// Commit one staged tree with its checkpoint metadata and return its object ID.
+async fn commit_checkpoint_tree(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+    tree_oid: &str,
+    parent: Option<&RefTip>,
+    meta_json: &str,
+) -> HermesResult<String> {
+    let mut commit_args = os_args(&["commit-tree", tree_oid]);
+    if let Some(parent) = parent {
+        commit_args.push(OsString::from("-p"));
+        commit_args.push(OsString::from(parent.commit.as_str()));
+    }
+    commit_args.push(OsString::from("-m"));
+    commit_args.push(OsString::from(meta_json));
+    let commit_out = run_git(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: None,
+            args: commit_args,
+        },
+        "commit-tree",
+    )
+    .await?;
+    let commit = String::from_utf8_lossy(&commit_out).trim().to_owned();
+    if !is_valid_oid(&commit) {
+        return Err(HermesError::Tool(
+            "git commit-tree returned an invalid object identifier".to_owned(),
+        ));
+    }
+    Ok(commit)
+}
+
 /// Plan the path mutations a rollback to `target_commit` must perform.
 ///
 /// Returns the post-checkpoint files the current `tree` added (which the
@@ -2770,6 +3320,34 @@ async fn list_locked(
         session_id,
         workspace_canon,
     ))
+}
+
+/// Whether `workspace`'s shadow repository holds at least one checkpoint
+/// reference, so the project identity recorded for it is still in use.
+///
+/// `true` is also returned when the answer cannot be read, because keeping
+/// the identity of a root that may hold snapshots is the safer side.
+async fn workspace_holds_checkpoint_refs(
+    git: &Path,
+    shadow_dir: &Path,
+    workspace_canon: &Path,
+) -> bool {
+    let Ok(out) = run_git(
+        &GitInvocation {
+            binary: git,
+            shadow_dir,
+            workspace: Some(workspace_canon),
+            cwd: workspace_canon,
+            index_file: None,
+            args: os_args(&["for-each-ref", "--count=1", REF_PREFIX]),
+        },
+        "for-each-ref",
+    )
+    .await
+    else {
+        return true;
+    };
+    !String::from_utf8_lossy(&out).trim().is_empty()
 }
 
 async fn prune_locked(
@@ -5114,6 +5692,422 @@ mod tests {
         validate_workspace_tree_bounds_with_limits(&workspace, 10, 1, 1).unwrap();
     }
 
+    /// A local counted root, so a test observes the listing memory without
+    /// the process-wide cache.
+    fn test_candidate_entry(root: &Path, limit: usize) -> CandidateRootEntry {
+        CandidateRootEntry {
+            root: root.to_path_buf(),
+            signature: candidate_exclude_signature(root),
+            limit,
+            first_read: Instant::now(),
+            paths: 0,
+            listings: HashMap::new(),
+        }
+    }
+
+    /// Serializes the tests that read or plant the process-wide remembered
+    /// roots; the other cache tests run on local entries.
+    static TEST_ROOTS_LOCK: SyncMutex<()> = SyncMutex::new(());
+
+    fn run_async_test(future: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future);
+    }
+
+    #[test]
+    fn count_workspace_candidates_counts_what_the_bounds_walk_counts() {
+        let _roots = TEST_ROOTS_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(workspace.join("sub").join(".git")).unwrap();
+        fs::write(workspace.join("sub").join(".git").join("HEAD"), "ref").unwrap();
+        fs::write(workspace.join("sub").join("c.txt"), "c").unwrap();
+        fs::create_dir_all(workspace.join(".ssh")).unwrap();
+        fs::write(workspace.join(".ssh").join("id_rsa"), "key").unwrap();
+        fs::create_dir_all(workspace.join("target")).unwrap();
+        fs::write(workspace.join("target").join("inner.txt"), "x").unwrap();
+        fs::write(workspace.join(".gitignore"), "target\n").unwrap();
+        for name in ["a.txt", "d.txt", "e.txt"] {
+            fs::write(workspace.join(name), "x").unwrap();
+        }
+        // One byte past the per-file cap, so both the count and the walk
+        // leave it out of the tree a snapshot would stage.
+        fs::write(
+            workspace.join("big.bin"),
+            vec![b'x'; usize::try_from(MAX_CHECKPOINT_FILE_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        let workspace = fs::canonicalize(&workspace).unwrap();
+
+        // `.gitignore`, `a.txt`, `d.txt`, `e.txt`, and `sub/c.txt` count; the
+        // nested git marker, the credential directory, the gitignored tree,
+        // and the oversize file do not.
+        let count = count_workspace_candidates(&workspace, 1_000, false);
+        assert_eq!(count, 5);
+        validate_workspace_tree_bounds_with_limits(
+            &workspace,
+            count,
+            MAX_CHECKPOINT_FILE_BYTES,
+            MAX_CHECKPOINT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert!(
+            validate_workspace_tree_bounds_with_limits(
+                &workspace,
+                count - 1,
+                MAX_CHECKPOINT_FILE_BYTES,
+                MAX_CHECKPOINT_TOTAL_BYTES,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_count_stops_at_the_first_file_past_the_limit() {
+        let _roots = TEST_ROOTS_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        for index in 0..8 {
+            fs::write(workspace.join(format!("f{index}.txt")), "x").unwrap();
+        }
+        let workspace = fs::canonicalize(&workspace).unwrap();
+
+        assert_eq!(count_workspace_candidates(&workspace, 5, false), 6);
+        assert_eq!(count_workspace_candidates(&workspace, 8, false), 8);
+        assert_eq!(count_workspace_candidates(&workspace, 100, false), 8);
+    }
+
+    #[test]
+    fn an_unchanged_directory_reuses_its_remembered_listing() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(workspace.join("sub")).unwrap();
+        fs::write(workspace.join("sub").join("one.txt"), "1").unwrap();
+        fs::write(workspace.join("sub").join("two.txt"), "2").unwrap();
+        let workspace = fs::canonicalize(&workspace).unwrap();
+        let sub = workspace.join("sub");
+
+        // A freshly built tree sits inside the settle window, so its first
+        // count remembers nothing and the tree is listed again each time.
+        let mut entry = test_candidate_entry(&workspace, 1_000);
+        assert_eq!(count_candidates_with_entry(&mut entry), 2);
+        assert!(entry.listings.is_empty());
+
+        // A remembered listing with the wrong count proves the unchanged
+        // directory was not listed again: the planted number is the answer.
+        entry.listings.insert(
+            sub,
+            CandidateListing {
+                stamp: DirectoryStamp::of(&fs::metadata(workspace.join("sub")).unwrap()),
+                files: 999,
+                entries: 2,
+                subdirs: Some(Vec::new()),
+            },
+        );
+        assert_eq!(count_candidates_with_entry(&mut entry), 999);
+    }
+
+    #[test]
+    fn a_newly_modified_directory_invalidates_its_listing() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(workspace.join("sub")).unwrap();
+        fs::write(workspace.join("sub").join("one.txt"), "1").unwrap();
+        fs::write(workspace.join("sub").join("two.txt"), "2").unwrap();
+        let workspace = fs::canonicalize(&workspace).unwrap();
+        let sub = workspace.join("sub");
+
+        let mut entry = test_candidate_entry(&workspace, 1_000);
+        entry.listings.insert(
+            sub.clone(),
+            CandidateListing {
+                stamp: DirectoryStamp::of(&fs::metadata(&sub).unwrap()),
+                files: 999,
+                entries: 2,
+                subdirs: Some(Vec::new()),
+            },
+        );
+        // The planted stamp names the directory before the change, so the
+        // new entry re-lists it: the count is the tree on disk, not 999.
+        fs::write(workspace.join("sub").join("three.txt"), "3").unwrap();
+        // A coarse timestamp may not move across the write above, so make
+        // the directory's mtime explicitly distinct before counting.
+        #[cfg(unix)]
+        {
+            let when = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            fs::File::open(&sub)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(when))
+                .unwrap();
+        }
+        // Directory handles are not portable through `File::open` elsewhere,
+        // so make the planted stamp provably stale instead.
+        #[cfg(not(unix))]
+        {
+            if let Some(listing) = entry.listings.get_mut(&sub)
+                && let Some(stamp) = listing.stamp.as_mut()
+            {
+                stamp.mtime_ns = stamp.mtime_ns.saturating_sub(1);
+                stamp.ctime_ns = stamp.ctime_ns.saturating_sub(1);
+            }
+        }
+        assert_eq!(count_candidates_with_entry(&mut entry), 3);
+    }
+
+    #[test]
+    fn a_fresh_count_bypasses_the_remembered_listings() {
+        let _roots = TEST_ROOTS_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(workspace.join("sub")).unwrap();
+        fs::write(workspace.join("sub").join("one.txt"), "1").unwrap();
+        fs::write(workspace.join("sub").join("two.txt"), "2").unwrap();
+        let workspace = fs::canonicalize(&workspace).unwrap();
+        let limit = 1_000;
+
+        // The remembered listing answers for the unchanged directory.
+        plant_stale_listing(&workspace, limit, &workspace, 999);
+        assert_eq!(count_workspace_candidates(&workspace, limit, false), 999);
+        // Planted again, `fresh` drops it before the walk, so the stale 999
+        // never answers for the tree on disk.
+        plant_stale_listing(&workspace, limit, &workspace, 999);
+        assert_eq!(count_workspace_candidates(&workspace, limit, true), 2);
+    }
+
+    /// Remember a stale listing for `directory` under `(root, limit)`,
+    /// exactly as a settled count would have, with `files` as its count.
+    fn plant_stale_listing(root: &Path, limit: usize, directory: &Path, files: usize) {
+        let mut roots = lock_candidate_roots();
+        roots.retain(|cached| cached.root != root || cached.limit != limit);
+        let mut listings = HashMap::new();
+        listings.insert(
+            directory.to_path_buf(),
+            CandidateListing {
+                stamp: DirectoryStamp::of(&fs::metadata(directory).unwrap()),
+                files,
+                entries: 1,
+                subdirs: Some(Vec::new()),
+            },
+        );
+        roots.push(CandidateRootEntry {
+            root: root.to_path_buf(),
+            signature: candidate_exclude_signature(root),
+            limit,
+            first_read: Instant::now(),
+            paths: 1,
+            listings,
+        });
+    }
+
+    #[test]
+    fn a_count_stops_at_the_metadata_walk_limit_with_only_empty_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let subdir_count = MAX_CACHED_CANDIDATE_PATHS + 1;
+        for index in 0..subdir_count {
+            fs::create_dir_all(workspace.join(format!("d{index}"))).unwrap();
+        }
+        let workspace = fs::canonicalize(&workspace).unwrap();
+
+        // Directories without files still consume the same metadata-walk
+        // budget as the bounds walk, so this root is refused at entry 20_001
+        // without allocating a pending path for every directory.
+        let limit = MAX_CACHED_CANDIDATE_PATHS / 2;
+        let mut entry = test_candidate_entry(&workspace, limit);
+        assert_eq!(count_candidates_with_entry(&mut entry), limit + 1);
+        assert_eq!(entry.listings.len(), 0);
+        assert_eq!(entry.paths, 0);
+    }
+
+    #[test]
+    fn remembered_roots_are_bounded_and_drop_the_oldest_counted() {
+        let _roots = TEST_ROOTS_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = Vec::new();
+        for index in 0..=MAX_CACHED_CANDIDATE_ROOTS {
+            let workspace = temp.path().join(format!("ws{index}"));
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("a.txt"), "x").unwrap();
+            roots.push(fs::canonicalize(&workspace).unwrap());
+        }
+
+        for root in &roots {
+            count_workspace_candidates(root, 10, false);
+        }
+        let cached = lock_candidate_roots();
+        assert!(cached.len() <= MAX_CACHED_CANDIDATE_ROOTS);
+        // The most recently counted root survives, and with more roots
+        // counted than the cache holds, at least one of them was dropped.
+        assert!(
+            cached
+                .iter()
+                .any(|entry| entry.root == roots[MAX_CACHED_CANDIDATE_ROOTS])
+        );
+        let remembered = cached
+            .iter()
+            .filter(|entry| roots.contains(&entry.root))
+            .count();
+        assert!(remembered < roots.len());
+    }
+
+    #[test]
+    fn a_refused_oversized_root_never_registers_as_a_project() {
+        let Ok(_git) = resolve_git_binary() else {
+            return;
+        };
+        let _roots = TEST_ROOTS_LOCK.lock().unwrap();
+        run_async_test(async {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let workspace = temp.path().join("workspace");
+            fs::create_dir_all(&workspace).unwrap();
+            for index in 0..4 {
+                fs::write(workspace.join(format!("f{index}.txt")), "x").unwrap();
+            }
+            let mut manager = CheckpointManager::new(home, DEFAULT_MAX_CHECKPOINTS).unwrap();
+            manager.max_workspace_files = 3;
+            let workspace_canon = fs::canonicalize(&workspace).unwrap();
+
+            let error = manager
+                .snapshot(&workspace, "sess-1", 1, "before edit")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(ref message) if message
+                    == "workspace contains more than 3 checkpoint files"),
+                "refused with the bounds walk's own error: {error:?}"
+            );
+            // Neither the shadow repository nor the project identity was
+            // created for the refused root.
+            assert_eq!(manager.existing_shadow_dir(&workspace_canon).unwrap(), None);
+            assert!(
+                !project_meta_path(
+                    &manager.store_root(),
+                    &workspace_repo_hash(&workspace_canon),
+                )
+                .exists()
+            );
+        });
+    }
+
+    #[test]
+    fn a_refused_root_keeps_a_registered_identity_only_with_snapshots() {
+        let Ok(_git) = resolve_git_binary() else {
+            return;
+        };
+        let _roots = TEST_ROOTS_LOCK.lock().unwrap();
+        run_async_test(async {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let workspace = temp.path().join("workspace");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("a.txt"), "v1\n").unwrap();
+            let workspace_canon = fs::canonicalize(&workspace).unwrap();
+            let mut manager = CheckpointManager::new(home, DEFAULT_MAX_CHECKPOINTS).unwrap();
+
+            // A registration written by a build that preceded the size check,
+            // for a root that never got a snapshot, is dropped by the refusal:
+            // a registered root claims every write below it, so none of them
+            // would ever get a snapshot.
+            let store_root = manager.store_root();
+            let workspace_hash = workspace_repo_hash(&workspace_canon);
+            ensure_project_meta(&store_root, &workspace_hash, &workspace_canon).unwrap();
+            manager.max_workspace_files = 0;
+            assert!(
+                manager
+                    .snapshot(&workspace, "sess-1", 1, "refused")
+                    .await
+                    .is_err()
+            );
+            assert!(!project_meta_path(&store_root, &workspace_hash).exists());
+
+            // A root that outgrew the limit is still in use: the snapshots it
+            // already has must keep their project identity.
+            manager.max_workspace_files = MAX_WORKSPACE_FILES;
+            assert!(
+                manager
+                    .snapshot(&workspace, "sess-1", 1, "first")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(project_meta_path(&store_root, &workspace_hash).exists());
+            manager.max_workspace_files = 0;
+            assert!(
+                manager
+                    .snapshot(&workspace, "sess-1", 2, "refused again")
+                    .await
+                    .is_err()
+            );
+            assert!(project_meta_path(&store_root, &workspace_hash).exists());
+
+            // Retrying the captured turn is idempotent even though its workspace
+            // is now oversized, and it does not rewrite the project identity.
+            assert_eq!(
+                manager
+                    .snapshot(&workspace, "sess-1", 1, "same-turn retry")
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(project_meta_path(&store_root, &workspace_hash).exists());
+        });
+    }
+
+    #[test]
+    fn snapshot_and_rollback_count_afresh_when_a_listing_is_stale() {
+        let Ok(_git) = resolve_git_binary() else {
+            return;
+        };
+        let _roots = TEST_ROOTS_LOCK.lock().unwrap();
+        run_async_test(async {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let workspace = temp.path().join("workspace");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("main.txt"), "v1\n").unwrap();
+            let manager = CheckpointManager::new(home, DEFAULT_MAX_CHECKPOINTS).unwrap();
+            let limit = manager.max_workspace_files;
+            let first = manager
+                .snapshot(&workspace, "sess-1", 1, "initial")
+                .await
+                .unwrap()
+                .unwrap();
+            let workspace_canon = fs::canonicalize(&workspace).unwrap();
+
+            // The user edits the tracked file; a stale remembered listing that
+            // never saw the edit still claims a refused tree.
+            fs::write(workspace.join("main.txt"), "user edit\n").unwrap();
+            plant_stale_listing(&workspace_canon, limit, &workspace_canon, limit + 1);
+
+            // The cached refusal is confirmed with a fresh walk before any error
+            // is returned, so the real one-file tree is captured normally.
+            assert!(
+                manager
+                    .snapshot(&workspace, "sess-1", 2, "fresh after cached refusal")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            // The rollback also counts afresh, so no stale listing can refuse
+            // the restore of the user's own edits.
+            let restored = manager
+                .rollback(&workspace, "sess-1", &first.id)
+                .await
+                .unwrap();
+            assert_eq!(restored.id, first.id);
+            assert_eq!(
+                fs::read_to_string(workspace.join("main.txt")).unwrap(),
+                "v1\n"
+            );
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn git_resolution_rejects_writable_files_and_parents() {
@@ -5540,6 +6534,7 @@ mod tests {
         for bad in [
             workspace.parent().unwrap().join("escape.txt"),
             PathBuf::from("../escape.txt"),
+            PathBuf::from("sub/../notes.txt"),
             PathBuf::from("sub/../../escape.txt"),
             workspace.join("..").join("escape.txt"),
         ] {
@@ -5552,6 +6547,28 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workspace_ledger_path_rejects_directory_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "outside contents").unwrap();
+        symlink(&outside, workspace.join("escape")).unwrap();
+        let workspace_canon = fs::canonicalize(&workspace).unwrap();
+
+        let error = resolve_workspace_ledger_path(&workspace_canon, Path::new("escape/secret.txt"))
+            .unwrap_err();
+        assert!(
+            matches!(error, HermesError::Security(_)),
+            "an interior workspace directory symlink must not escape: {error:?}"
+        );
     }
 
     #[tokio::test]
