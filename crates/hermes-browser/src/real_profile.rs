@@ -3496,9 +3496,23 @@ mod tests {
         fs::write(copy.join(SNAPSHOT_COMPLETE_MARKER), "Default").unwrap();
         let held = copy.join("held-file");
         fs::write(&held, b"held").unwrap();
-        let mut permissions = fs::metadata(&held).unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&held, permissions).unwrap();
+        #[cfg(windows)]
+        let held_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&held)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        {
+            let mut permissions = fs::metadata(&held).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&held, permissions).unwrap();
+        }
 
         assert!(
             delete_in_place(&copy).is_err(),
@@ -3507,9 +3521,14 @@ mod tests {
         assert!(copy.join(SNAPSHOT_PARTIAL_MARKER).exists());
         assert!(held.exists());
 
-        let mut permissions = fs::metadata(&held).unwrap().permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(&held, permissions).unwrap();
+        #[cfg(windows)]
+        drop(held_handle);
+        #[cfg(not(windows))]
+        {
+            let mut permissions = fs::metadata(&held).unwrap().permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&held, permissions).unwrap();
+        }
     }
 
     #[test]
