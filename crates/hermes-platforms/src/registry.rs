@@ -19,8 +19,8 @@
 //! Telegram as the sole native bidirectional transport), followed by the five
 //! core webhook-routed adapters, followed by the remaining native gateway
 //! loops and relay platforms in their published sequence. Native gateway
-//! loops are not required to be contiguous: LINE, BlueBubbles, ntfy, and
-//! Home Assistant keep their later catalog positions.
+//! loops are not required to be contiguous: LINE, BlueBubbles, ntfy,
+//! Weixin, QQ, and Home Assistant keep their later catalog positions.
 //! [`PlatformRegistry::all`] always returns this order so JSON reports and
 //! generated documentation remain byte-stable, and
 //! [`PlatformRegistry::by_tier`] preserves it within each tier.
@@ -48,10 +48,10 @@ pub enum PlatformTransportTier {
     /// Matrix, Mattermost, and Signal).
     CoreWebhook,
     /// Native platform loop supervised by the gateway (DingTalk, Feishu,
-    /// WeCom, SMS, Email, IRC, SimpleX, LINE, BlueBubbles, ntfy, and Home
-    /// Assistant): a vendor socket client or a signed vendor callback feeds
-    /// gateway turns and replies leave through the vendor API, alongside the
-    /// platform's relay webhook route.
+    /// WeCom, SMS, Email, IRC, SimpleX, Google Chat, LINE, BlueBubbles,
+    /// ntfy, Weixin, QQ, and Home Assistant): a vendor socket client or a
+    /// signed vendor callback feeds gateway turns and replies leave through
+    /// the vendor API, alongside the platform's relay webhook route.
     NativeGatewayLoop,
     /// Relay-dispatched platform adapter mounted under `/webhooks`.
     GatewayRelay,
@@ -418,7 +418,7 @@ impl PlatformRegistry {
     /// Every registered platform in deterministic canonical order.
     ///
     /// The order is four built-in gateway adapters, five core webhook-routed
-    /// adapters, eleven native gateway loops, and three gateway relay
+    /// adapters, fourteen native gateway loops, and no gateway relay
     /// adapters.
     #[must_use]
     pub fn all() -> &'static [PlatformDescriptor] {
@@ -694,7 +694,12 @@ const LINE_OUTBOUND: &[&str] = &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECR
 // `HomeAssistantConfig::new` takes its webhook secret as a constructor
 // input, so `HOME_ASSISTANT_WEBHOOK_TOKEN` appears in both its ingress and
 // outbound lists. Optional loop keys (such as `IRC_PORT`, `FEISHU_API_BASE`,
-// or the optional ntfy bearer token) stay off these lists.
+// or the optional ntfy bearer token) stay off these lists. Google Chat's
+// callback credential is shared with its relay route, so
+// `GOOGLE_CHAT_WEBHOOK_TOKEN` appears in both its ingress and outbound lists,
+// while Weixin and QQ carry native-only callback credentials
+// (`WEIXIN_CALLBACK_TOKEN`, `WEIXIN_ENCODING_AES_KEY`, and the Ed25519 seed)
+// beside their relay tokens.
 const DINGTALK_OUTBOUND: &[&str] = &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"];
 const FEISHU_OUTBOUND: &[&str] = &[
     "FEISHU_APP_ID",
@@ -722,12 +727,20 @@ const EMAIL_OUTBOUND: &[&str] = &[
 ];
 const IRC_OUTBOUND: &[&str] = &["IRC_SERVER", "IRC_NICK", "IRC_CHANNEL"];
 const SIMPLEX_OUTBOUND: &[&str] = &["SIMPLEX_WS_URL"];
+const GOOGLE_CHAT_OUTBOUND: &[&str] = &["GOOGLE_CHAT_BEARER_TOKEN", "GOOGLE_CHAT_WEBHOOK_TOKEN"];
 const BLUEBUBBLES_OUTBOUND: &[&str] = &["BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_SERVER_PASSWORD"];
 const HOME_ASSISTANT_OUTBOUND: &[&str] = &[
     "HOME_ASSISTANT_API_BASE",
     "HOME_ASSISTANT_ACCESS_TOKEN",
     "HOME_ASSISTANT_WEBHOOK_TOKEN",
 ];
+const WEIXIN_OUTBOUND: &[&str] = &[
+    "WEIXIN_APP_ID",
+    "WEIXIN_APP_SECRET",
+    "WEIXIN_CALLBACK_TOKEN",
+    "WEIXIN_ENCODING_AES_KEY",
+];
+const QQ_OUTBOUND: &[&str] = &["QQ_BOT_APP_ID", "QQ_BOT_SECRET", "QQ_ED25519_SEED"];
 
 // Platforms whose outbound adapters are constructed from programmatically
 // supplied configuration; no environment keys configure their outbound
@@ -899,11 +912,11 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         slug: "google_chat",
         display_name: "Google Chat",
         webhook_path: Some("/webhooks/google_chat"),
-        tier: PlatformTransportTier::GatewayRelay,
+        tier: PlatformTransportTier::NativeGatewayLoop,
         capabilities: GOOGLE_CHAT_CAPABILITIES,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: GOOGLE_CHAT_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
+        outbound_config_keys: GOOGLE_CHAT_OUTBOUND,
     },
     PlatformDescriptor {
         slug: "line",
@@ -939,21 +952,21 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         slug: "weixin",
         display_name: "Weixin",
         webhook_path: Some("/webhooks/weixin"),
-        tier: PlatformTransportTier::GatewayRelay,
+        tier: PlatformTransportTier::NativeGatewayLoop,
         capabilities: PUSH_ONLY,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: WEIXIN_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
+        outbound_config_keys: WEIXIN_OUTBOUND,
     },
     PlatformDescriptor {
         slug: "qq",
         display_name: "QQ",
         webhook_path: Some("/webhooks/qq"),
-        tier: PlatformTransportTier::GatewayRelay,
+        tier: PlatformTransportTier::NativeGatewayLoop,
         capabilities: PUSH_ONLY,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: QQ_SECRETS,
-        outbound_config_keys: NO_OUTBOUND_KEYS,
+        outbound_config_keys: QQ_OUTBOUND,
     },
     PlatformDescriptor {
         slug: "home_assistant",
@@ -1026,7 +1039,7 @@ mod tests {
         "/webhooks/home_assistant",
     ];
 
-    const EXPECTED_NATIVE_GATEWAY_LOOPS: [&str; 11] = [
+    const EXPECTED_NATIVE_GATEWAY_LOOPS: [&str; 14] = [
         "dingtalk",
         "feishu",
         "wecom",
@@ -1034,9 +1047,12 @@ mod tests {
         "email",
         "irc",
         "simplex",
+        "google_chat",
         "line",
         "bluebubbles",
         "ntfy",
+        "weixin",
+        "qq",
         "home_assistant",
     ];
 
@@ -1078,7 +1094,7 @@ mod tests {
 
     #[test]
     fn tier_counts_match_the_mounted_catalog() {
-        assert_eq!(PlatformRegistry::counts(), (4, 5, 11, 3, 23));
+        assert_eq!(PlatformRegistry::counts(), (4, 5, 14, 0, 23));
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::NativeBidirectional).len(),
             1
@@ -1093,11 +1109,11 @@ mod tests {
         );
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::NativeGatewayLoop).len(),
-            11
+            14
         );
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::GatewayRelay).len(),
-            3
+            0
         );
 
         let total: usize = PlatformTransportTier::ALL
@@ -1314,7 +1330,7 @@ mod tests {
             }
         }
         assert_eq!(ingress_keys.len(), 22);
-        assert_eq!(outbound_keys.len(), 44);
+        assert_eq!(outbound_keys.len(), 53);
     }
 
     /// Exact per-platform ingress and outbound key sets, pinned against the
@@ -1322,7 +1338,7 @@ mod tests {
     /// constructor reads.
     #[test]
     fn ingress_and_outbound_keys_match_the_mounted_routes_and_adapters() {
-        let expected: [(&str, &[&str], &[&str]); 23] = [
+        let expected: [(&str, &[&str], &[&str]); 16] = [
             ("telegram", &["TELEGRAM_BOT_TOKEN"], &["TELEGRAM_BOT_TOKEN"]),
             ("discord", &["HERMES_GATEWAY_WEBHOOK_SECRET"], &[]),
             ("slack", &["HERMES_GATEWAY_WEBHOOK_SECRET"], &[]),
@@ -1412,7 +1428,27 @@ mod tests {
                 &["IRC_SERVER", "IRC_NICK", "IRC_CHANNEL"],
             ),
             ("simplex", &["SIMPLEX_WEBHOOK_TOKEN"], &["SIMPLEX_WS_URL"]),
-            ("google_chat", &["GOOGLE_CHAT_WEBHOOK_TOKEN"], &[]),
+        ];
+        for (slug, ingress, outbound) in expected {
+            let Some(descriptor) = PlatformRegistry::find(slug) else {
+                panic!("{slug} must be registered");
+            };
+            assert_eq!(descriptor.required_secret_keys, ingress, "{slug}");
+            assert_eq!(descriptor.outbound_config_keys, outbound, "{slug}");
+        }
+    }
+
+    /// Exact key sets for the extended native loops beyond the first native
+    /// batch (Google Chat, LINE, BlueBubbles, ntfy, Weixin, QQ, and Home
+    /// Assistant), pinned against the same gateway reads.
+    #[test]
+    fn extended_native_loops_ingress_and_outbound_keys_match_the_mounted_routes_and_adapters() {
+        let expected: [(&str, &[&str], &[&str]); 7] = [
+            (
+                "google_chat",
+                &["GOOGLE_CHAT_WEBHOOK_TOKEN"],
+                &["GOOGLE_CHAT_BEARER_TOKEN", "GOOGLE_CHAT_WEBHOOK_TOKEN"],
+            ),
             (
                 "line",
                 &["LINE_CHANNEL_SECRET"],
@@ -1424,8 +1460,21 @@ mod tests {
                 &["BLUEBUBBLES_SERVER_URL", "BLUEBUBBLES_SERVER_PASSWORD"],
             ),
             ("ntfy", &["NTFY_WEBHOOK_TOKEN"], &["NTFY_SERVER_URL"]),
-            ("weixin", &["WEIXIN_WEBHOOK_TOKEN"], &[]),
-            ("qq", &["QQ_WEBHOOK_TOKEN"], &[]),
+            (
+                "weixin",
+                &["WEIXIN_WEBHOOK_TOKEN"],
+                &[
+                    "WEIXIN_APP_ID",
+                    "WEIXIN_APP_SECRET",
+                    "WEIXIN_CALLBACK_TOKEN",
+                    "WEIXIN_ENCODING_AES_KEY",
+                ],
+            ),
+            (
+                "qq",
+                &["QQ_WEBHOOK_TOKEN"],
+                &["QQ_BOT_APP_ID", "QQ_BOT_SECRET", "QQ_ED25519_SEED"],
+            ),
             (
                 "home_assistant",
                 &["HOME_ASSISTANT_WEBHOOK_TOKEN"],

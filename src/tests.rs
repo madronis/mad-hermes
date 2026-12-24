@@ -4097,7 +4097,7 @@ mod cli_tests {
         assert!(output.contains("native_bidirectional"), "{output}");
         assert!(output.contains("core_webhook"), "{output}");
         assert!(output.contains("native_gateway_loop"), "{output}");
-        assert!(output.contains("gateway_relay"), "{output}");
+        assert!(!output.contains("gateway_relay"), "{output}");
     }
 
     #[tokio::test]

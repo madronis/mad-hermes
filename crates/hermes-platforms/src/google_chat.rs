@@ -161,6 +161,15 @@ impl GoogleChatConfig {
         self.webhook_token.is_some()
     }
 
+    /// Register credentials for exact-match redaction without exposing their values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("GOOGLE_CHAT_BEARER_TOKEN", self.bearer_token.as_str())?;
+        if let Some(token) = self.webhook_token.as_ref() {
+            scope.set("GOOGLE_CHAT_WEBHOOK_TOKEN", token.as_str())?;
+        }
+        Ok(())
+    }
+
     /// Whether private/loopback destinations are allowed.
     pub fn allows_private_targets(&self) -> bool {
         self.allow_private
@@ -982,6 +991,28 @@ mod tests {
         )
         .unwrap();
         assert!(!no_token.verify_webhook_token(&test_secret("webhook")));
+    }
+
+    #[test]
+    fn register_redaction_covers_bearer_and_webhook_credentials() {
+        let config =
+            GoogleChatConfig::new_with_webhook_token(test_secret("bearer"), test_secret("webhook"))
+                .unwrap();
+        let mut scope = hermes_core::SecretScope::in_memory();
+        config.register_redaction(&mut scope).unwrap();
+        let redacted = scope.redact(&format!(
+            "{} {}",
+            test_secret("bearer"),
+            test_secret("webhook")
+        ));
+        assert!(!redacted.contains(&test_secret("bearer")), "{redacted}");
+        assert!(!redacted.contains(&test_secret("webhook")), "{redacted}");
+
+        let bare = GoogleChatConfig::new(test_secret("bearer")).unwrap();
+        let mut scope = hermes_core::SecretScope::in_memory();
+        bare.register_redaction(&mut scope).unwrap();
+        assert!(scope.get("GOOGLE_CHAT_BEARER_TOKEN").is_some());
+        assert!(scope.get("GOOGLE_CHAT_WEBHOOK_TOKEN").is_none());
     }
 
     #[test]

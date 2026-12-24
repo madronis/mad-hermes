@@ -1,23 +1,24 @@
 //! Supervised native platform loops mounted inside the gateway.
 //!
-//! Eleven platforms run a native loop next to their relay webhook route:
+//! Fourteen platforms run a native loop next to their relay webhook route:
 //!
 //! - IRC keeps a registered TLS client connection (plaintext only to a literal
 //!   loopback bouncer) and answers `PRIVMSG` traffic on the same socket.
 //! - SimpleX keeps a WebSocket connection to a loopback SimpleX CLI and
 //!   answers `newChatItem` events with `/s` send commands.
-//! - DingTalk, Feishu, WeCom, SMS (Twilio), Email, LINE, BlueBubbles, ntfy,
-//!   and Home Assistant accept signed or authenticated vendor callbacks on
-//!   `POST /native/webhooks/{platform}` and reply through the vendor REST API.
+//! - DingTalk, Feishu, WeCom, SMS (Twilio), Email, Google Chat, LINE,
+//!   BlueBubbles, ntfy, Weixin, QQ, and Home Assistant accept signed or
+//!   authenticated vendor callbacks on `POST /native/webhooks/{platform}`
+//!   and reply through the vendor REST API.
 //!
 //! Every loop is mounted only when its configuration keys are present. A
 //! partially configured or invalid loop fails gateway startup closed with an
 //! error that names the missing keys but never their values. LINE, BlueBubbles,
-//! ntfy, and Home Assistant keep their outbound-only transports available
-//! when their complete outbound credentials are present without native
-//! ingress. Inbound messages are gated by the gateway pairing registry and
-//! `allow_from`, run through the shared turn controls, and every loop stops
-//! when the gateway shutdown signal flips.
+//! ntfy, Home Assistant, Google Chat, Weixin, and QQ keep their outbound-only
+//! transports available when their complete outbound credentials are present
+//! without native ingress. Inbound messages are gated by the gateway pairing
+//! registry and `allow_from`, run through the shared turn controls, and every
+//! loop stops when the gateway shutdown signal flips.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -46,10 +47,11 @@ use hermes_platforms::simplex::{
 use hermes_platforms::sms::{SMS_SIGNATURE_HEADER, SmsInbound};
 use hermes_platforms::{
     BlueBubblesAdapter, BlueBubblesConfig, DeliveryLedger, DingTalkAdapter, DingTalkConfig,
-    EmailAdapter, EmailConfig, EmailInbound, FeishuAdapter, FeishuConfig, HomeAssistantAdapter,
-    HomeAssistantConfig, InboundMessage, IrcConfig, IrcMessage, LineAdapter, LineConfig,
-    NtfyAdapter, NtfyConfig, SimpleXAdapter, SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter,
-    WecomConfig,
+    EmailAdapter, EmailConfig, EmailInbound, FeishuAdapter, FeishuConfig, GoogleChatAdapter,
+    GoogleChatConfig, HomeAssistantAdapter, HomeAssistantConfig, InboundMessage, IrcConfig,
+    IrcMessage, LineAdapter, LineConfig, NtfyAdapter, NtfyConfig, QqAdapter, QqCallbackReplay,
+    QqConfig, SimpleXAdapter, SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter, WecomConfig,
+    WeixinAdapter, WeixinCallbackReplay, WeixinConfig,
 };
 use hermes_security::{PairingGate, Redactor};
 use serde_json::{Value, json};
@@ -121,7 +123,7 @@ const NATIVE_APPROVER_DENIED_NOTICE: &str =
 const NATIVE_APPROVALS_UNSUPPORTED_NOTICE: &str =
     "Approval policy changes are not available on this platform; no approval state was changed.";
 
-/// One of the eleven platforms served by a native gateway loop.
+/// One of the fourteen platforms served by a native gateway loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeLoopPlatform {
     /// DingTalk robot callbacks with REST replies.
@@ -138,19 +140,25 @@ pub enum NativeLoopPlatform {
     Irc,
     /// Loopback SimpleX CLI WebSocket connection.
     Simplex,
+    /// Google Chat bearer-authenticated callbacks with REST replies.
+    GoogleChat,
     /// LINE Messaging API webhooks with push replies.
     Line,
     /// BlueBubbles message webhooks with REST replies.
     BlueBubbles,
     /// ntfy message callbacks with topic publishes.
     Ntfy,
+    /// Weixin Official Account XML callbacks with custom-service replies.
+    Weixin,
+    /// QQ Bot Ed25519-signed callbacks with v2 REST replies.
+    Qq,
     /// Home Assistant webhook events with notify service replies.
     HomeAssistant,
 }
 
 impl NativeLoopPlatform {
     /// Every native loop platform in canonical registry order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::DingTalk,
         Self::Feishu,
         Self::Wecom,
@@ -158,9 +166,12 @@ impl NativeLoopPlatform {
         Self::Email,
         Self::Irc,
         Self::Simplex,
+        Self::GoogleChat,
         Self::Line,
         Self::BlueBubbles,
         Self::Ntfy,
+        Self::Weixin,
+        Self::Qq,
         Self::HomeAssistant,
     ];
 
@@ -174,9 +185,12 @@ impl NativeLoopPlatform {
             Self::Email => "email",
             Self::Irc => "irc",
             Self::Simplex => "simplex",
+            Self::GoogleChat => "google_chat",
             Self::Line => "line",
             Self::BlueBubbles => "bluebubbles",
             Self::Ntfy => "ntfy",
+            Self::Weixin => "weixin",
+            Self::Qq => "qq",
             Self::HomeAssistant => "home_assistant",
         }
     }
@@ -191,9 +205,12 @@ impl NativeLoopPlatform {
             Self::Email => "Email",
             Self::Irc => "IRC",
             Self::Simplex => "SimpleX",
+            Self::GoogleChat => "Google Chat",
             Self::Line => "LINE",
             Self::BlueBubbles => "BlueBubbles",
             Self::Ntfy => "ntfy",
+            Self::Weixin => "Weixin",
+            Self::Qq => "QQ",
             Self::HomeAssistant => "Home Assistant",
         }
     }
@@ -239,6 +256,7 @@ impl NativeLoopPlatform {
             ],
             Self::Irc => &["IRC_SERVER", "IRC_NICK", "IRC_CHANNEL"],
             Self::Simplex => &["SIMPLEX_WS_URL"],
+            Self::GoogleChat => &["GOOGLE_CHAT_BEARER_TOKEN", "GOOGLE_CHAT_WEBHOOK_TOKEN"],
             Self::Line => &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"],
             Self::BlueBubbles => &[
                 "BLUEBUBBLES_SERVER_URL",
@@ -246,6 +264,13 @@ impl NativeLoopPlatform {
                 "BLUEBUBBLES_WEBHOOK_TOKEN",
             ],
             Self::Ntfy => &["NTFY_SERVER_URL", "NTFY_WEBHOOK_TOKEN"],
+            Self::Weixin => &[
+                "WEIXIN_APP_ID",
+                "WEIXIN_APP_SECRET",
+                "WEIXIN_CALLBACK_TOKEN",
+                "WEIXIN_ENCODING_AES_KEY",
+            ],
+            Self::Qq => &["QQ_BOT_APP_ID", "QQ_BOT_SECRET", "QQ_ED25519_SEED"],
             Self::HomeAssistant => &[
                 "HOME_ASSISTANT_API_BASE",
                 "HOME_ASSISTANT_ACCESS_TOKEN",
@@ -259,8 +284,11 @@ impl NativeLoopPlatform {
         match self {
             Self::Feishu => &["FEISHU_API_BASE"],
             Self::Irc => &["IRC_PORT", "IRC_SERVER_PASSWORD", "IRC_SASL_PASSWORD"],
+            Self::GoogleChat => &["GOOGLE_CHAT_API_BASE"],
             Self::Line => &["LINE_API_BASE"],
             Self::Ntfy => &["NTFY_AUTH_TOKEN"],
+            Self::Weixin => &["WEIXIN_API_BASE", "WEIXIN_ACCOUNT_ID"],
+            Self::Qq => &["QQ_API_BASE", "QQ_TOKEN_URL"],
             Self::DingTalk
             | Self::Wecom
             | Self::Sms
@@ -275,11 +303,11 @@ impl NativeLoopPlatform {
     ///
     /// Keys shared with other features stay off this list: the relay webhook
     /// tokens and the `TWILIO_*` credentials used by the telephony skill do
-    /// not mount a native loop on their own. LINE, BlueBubbles, ntfy, and
-    /// Home Assistant are the exceptions that prove the rule: their shared
-    /// or optional outbound credentials alone are usable without native
-    /// ingress, so [`NativeLoopPlatform::is_requested`] treats a complete
-    /// outbound-only key set as an outbound-only deployment.
+    /// not mount a native loop on their own. LINE, BlueBubbles, ntfy, Home
+    /// Assistant, Google Chat, Weixin, and QQ are the exceptions that prove
+    /// the rule: their shared or optional outbound credentials alone are
+    /// usable without native ingress, so [`NativeLoopPlatform::is_requested`]
+    /// treats a complete outbound-only key set as an outbound-only deployment.
     pub const fn activation_keys(self) -> &'static [&'static str] {
         match self {
             Self::DingTalk => &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"],
@@ -307,6 +335,11 @@ impl NativeLoopPlatform {
                 "IRC_SASL_PASSWORD",
             ],
             Self::Simplex => &["SIMPLEX_WS_URL"],
+            Self::GoogleChat => &[
+                "GOOGLE_CHAT_API_BASE",
+                "GOOGLE_CHAT_BEARER_TOKEN",
+                "GOOGLE_CHAT_WEBHOOK_TOKEN",
+            ],
             Self::Line => &[
                 "LINE_CHANNEL_ACCESS_TOKEN",
                 "LINE_CHANNEL_SECRET",
@@ -318,6 +351,20 @@ impl NativeLoopPlatform {
                 "BLUEBUBBLES_WEBHOOK_TOKEN",
             ],
             Self::Ntfy => &["NTFY_SERVER_URL", "NTFY_WEBHOOK_TOKEN"],
+            Self::Weixin => &[
+                "WEIXIN_API_BASE",
+                "WEIXIN_APP_ID",
+                "WEIXIN_APP_SECRET",
+                "WEIXIN_CALLBACK_TOKEN",
+                "WEIXIN_ENCODING_AES_KEY",
+            ],
+            Self::Qq => &[
+                "QQ_API_BASE",
+                "QQ_TOKEN_URL",
+                "QQ_BOT_APP_ID",
+                "QQ_BOT_SECRET",
+                "QQ_ED25519_SEED",
+            ],
             Self::HomeAssistant => &[
                 "HOME_ASSISTANT_API_BASE",
                 "HOME_ASSISTANT_ACCESS_TOKEN",
@@ -340,7 +387,15 @@ impl NativeLoopPlatform {
     /// unmounted. Home Assistant mounts when its callback token appears with
     /// at least one native-only credential, or when its native-only pair is
     /// only partially configured; relay-only and complete outbound-only
-    /// deployments stay unmounted.
+    /// deployments stay unmounted. Google Chat mounts only when both its
+    /// API bearer credential and its callback token are present, so
+    /// outbound-only and relay-only deployments stay unmounted. Weixin mounts
+    /// when its native-only callback token or API base appears, or when its
+    /// app credentials are only partially configured; a complete app pair
+    /// without the callback token stays outbound-only. QQ mounts when its
+    /// native-only Ed25519 seed, API base, or token URL appears, or when its
+    /// app credentials are only partially configured; a complete app pair
+    /// without the seed stays outbound-only.
     pub fn is_requested(self, secrets: &SecretScope) -> bool {
         match self {
             Self::Line => {
@@ -362,6 +417,25 @@ impl NativeLoopPlatform {
                 let access_token = secrets.get("HOME_ASSISTANT_ACCESS_TOKEN").is_some();
                 let webhook = secrets.get("HOME_ASSISTANT_WEBHOOK_TOKEN").is_some();
                 (webhook && (api_base || access_token)) || (api_base != access_token)
+            }
+            Self::GoogleChat => {
+                secrets.get("GOOGLE_CHAT_API_BASE").is_some()
+                    || (secrets.get("GOOGLE_CHAT_BEARER_TOKEN").is_some()
+                        && secrets.get("GOOGLE_CHAT_WEBHOOK_TOKEN").is_some())
+            }
+            Self::Weixin => {
+                secrets.get("WEIXIN_API_BASE").is_some()
+                    || secrets.get("WEIXIN_CALLBACK_TOKEN").is_some()
+                    || secrets.get("WEIXIN_ENCODING_AES_KEY").is_some()
+                    || (secrets.get("WEIXIN_APP_ID").is_some()
+                        != secrets.get("WEIXIN_APP_SECRET").is_some())
+            }
+            Self::Qq => {
+                secrets.get("QQ_API_BASE").is_some()
+                    || secrets.get("QQ_TOKEN_URL").is_some()
+                    || secrets.get("QQ_ED25519_SEED").is_some()
+                    || (secrets.get("QQ_BOT_APP_ID").is_some()
+                        != secrets.get("QQ_BOT_SECRET").is_some())
             }
             _ => self
                 .activation_keys()
@@ -385,9 +459,16 @@ impl NativeLoopPlatform {
             Self::Email => &["EMAIL_API_KEY", "EMAIL_WEBHOOK_TOKEN"],
             Self::Irc => &["IRC_SERVER_PASSWORD", "IRC_SASL_PASSWORD"],
             Self::Simplex => &[],
+            Self::GoogleChat => &["GOOGLE_CHAT_BEARER_TOKEN", "GOOGLE_CHAT_WEBHOOK_TOKEN"],
             Self::Line => &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"],
             Self::BlueBubbles => &["BLUEBUBBLES_SERVER_PASSWORD", "BLUEBUBBLES_WEBHOOK_TOKEN"],
             Self::Ntfy => &["NTFY_AUTH_TOKEN", "NTFY_WEBHOOK_TOKEN"],
+            Self::Weixin => &[
+                "WEIXIN_APP_SECRET",
+                "WEIXIN_CALLBACK_TOKEN",
+                "WEIXIN_ENCODING_AES_KEY",
+            ],
+            Self::Qq => &["QQ_BOT_SECRET", "QQ_ED25519_SEED"],
             Self::HomeAssistant => &[
                 "HOME_ASSISTANT_ACCESS_TOKEN",
                 "HOME_ASSISTANT_WEBHOOK_TOKEN",
@@ -403,9 +484,12 @@ impl NativeLoopPlatform {
             Self::Wecom => Some("/native/webhooks/wecom"),
             Self::Sms => Some("/native/webhooks/sms"),
             Self::Email => Some("/native/webhooks/email"),
+            Self::GoogleChat => Some("/native/webhooks/google_chat"),
             Self::Line => Some("/native/webhooks/line"),
             Self::BlueBubbles => Some("/native/webhooks/bluebubbles"),
             Self::Ntfy => Some("/native/webhooks/ntfy"),
+            Self::Weixin => Some("/native/webhooks/weixin"),
+            Self::Qq => Some("/native/webhooks/qq"),
             Self::HomeAssistant => Some("/native/webhooks/home_assistant"),
             Self::Irc | Self::Simplex => None,
         }
@@ -420,16 +504,24 @@ impl NativeLoopPlatform {
     ///
     /// DingTalk and Feishu callbacks do not carry a trustworthy direct-chat
     /// marker through the adapters, so they are treated as shared chats.
-    /// LINE group (`C...`) and room (`R...`) targets are shared; BlueBubbles
+    /// Google Chat space names do not encode direct-message status either,
+    /// so the fail-safe default is a shared chat; authenticated callbacks
+    /// re-classify `DIRECT_MESSAGE` spaces before a turn is queued. LINE
+    /// group (`C...`) and room (`R...`) targets are shared; BlueBubbles
     /// chat GUIDs identify direct chats with a `-` kind segment. ntfy topics
     /// are shared broadcast channels, and every Home Assistant conversation
-    /// is a shared chat keyed per entity, never a DM.
+    /// is a shared chat keyed per entity, never a DM. QQ group and channel
+    /// targets are shared, and every Weixin follower converses privately
+    /// with the account.
     pub fn chat_type(self, channel_id: &str) -> &'static str {
         let shared = match self {
             Self::Irc => channel_id.starts_with('#') || channel_id.starts_with('&'),
             Self::Simplex => channel_id.starts_with('#'),
-            Self::DingTalk | Self::Feishu | Self::Ntfy | Self::HomeAssistant => true,
-            Self::Wecom | Self::Sms | Self::Email => false,
+            Self::DingTalk | Self::Feishu | Self::Ntfy | Self::HomeAssistant | Self::GoogleChat => {
+                true
+            }
+            Self::Wecom | Self::Sms | Self::Email | Self::Weixin => false,
+            Self::Qq => channel_id.starts_with("group:") || channel_id.starts_with("channel:"),
             Self::Line => channel_id.starts_with('C') || channel_id.starts_with('R'),
             Self::BlueBubbles => !channel_id.contains(";-;"),
         };
@@ -861,9 +953,12 @@ enum NativePushAdapter {
     Wecom(Box<NativeWecom>),
     Sms(Box<SmsAdapter>),
     Email(Box<EmailAdapter>),
+    GoogleChat(Box<NativeGoogleChat>),
     Line(Box<NativeLine>),
     BlueBubbles(Box<NativeBlueBubbles>),
     Ntfy(Box<NativeNtfy>),
+    Weixin(Box<WeixinAdapter>),
+    Qq(Box<QqAdapter>),
     HomeAssistant(Box<NativeHomeAssistant>),
 }
 
@@ -1060,6 +1155,25 @@ impl NativeHomeAssistant {
     }
 }
 
+/// Google Chat adapter plus the replay guard its message names need.
+///
+/// Google Chat callbacks carry plain provider event ids behind a bearer
+/// credential with no adapter-owned replay guard, so a duplicate callback is
+/// refused before it can occupy the ingress queue.
+struct NativeGoogleChat {
+    adapter: GoogleChatAdapter,
+    replay: NativeEventReplay,
+}
+
+impl NativeGoogleChat {
+    fn new(adapter: GoogleChatAdapter) -> Self {
+        Self {
+            adapter,
+            replay: NativeEventReplay::new(),
+        }
+    }
+}
+
 impl NativePushAdapter {
     fn platform(&self) -> NativeLoopPlatform {
         match self {
@@ -1068,9 +1182,12 @@ impl NativePushAdapter {
             Self::Wecom(_) => NativeLoopPlatform::Wecom,
             Self::Sms(_) => NativeLoopPlatform::Sms,
             Self::Email(_) => NativeLoopPlatform::Email,
+            Self::GoogleChat(_) => NativeLoopPlatform::GoogleChat,
             Self::Line(_) => NativeLoopPlatform::Line,
             Self::BlueBubbles(_) => NativeLoopPlatform::BlueBubbles,
             Self::Ntfy(_) => NativeLoopPlatform::Ntfy,
+            Self::Weixin(_) => NativeLoopPlatform::Weixin,
+            Self::Qq(_) => NativeLoopPlatform::Qq,
             Self::HomeAssistant(_) => NativeLoopPlatform::HomeAssistant,
         }
     }
@@ -1080,6 +1197,7 @@ impl NativePushAdapter {
     /// dispatch-ledger claims return `true`.
     fn claim_ingress_replay(&self, items: &[NativePushItem]) -> bool {
         match self {
+            Self::GoogleChat(google_chat) => google_chat.replay.claim_items(items),
             Self::Line(line) => line.replay.claim_items(items),
             Self::BlueBubbles(bluebubbles) => bluebubbles.replay.claim_items(items),
             Self::Ntfy(ntfy) => ntfy.replay.claim_items(items),
@@ -1088,7 +1206,50 @@ impl NativePushAdapter {
             | Self::Feishu(_)
             | Self::Wecom(_)
             | Self::Sms(_)
-            | Self::Email(_) => true,
+            | Self::Email(_)
+            | Self::Weixin(_)
+            | Self::Qq(_) => true,
+        }
+    }
+
+    /// Answer an idempotent URL-verification GET challenge, when the platform
+    /// has one. The challenge never consumes replay state; POST callbacks do.
+    fn accept_challenge(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> Option<Result<String, NativeRejection>> {
+        let Self::Weixin(weixin) = self else {
+            return None;
+        };
+        let field = |name: &str| query.get(name).map_or("", String::as_str);
+        let Ok(echostr) = hermes_platforms::webhook::validate_echo_token(field("echostr")) else {
+            return Some(Err(NativeRejection::unauthorized()));
+        };
+        let verified =
+            weixin.verify_url_challenge(field("timestamp"), field("nonce"), field("signature"));
+        Some(if verified {
+            Ok(echostr)
+        } else {
+            Err(NativeRejection::unauthorized())
+        })
+    }
+
+    /// Commit the deferred replay key of one verified Weixin or QQ callback
+    /// after its items cleared sender authorization and reserved an
+    /// ingress queue slot. The callback kind always matches the loop that
+    /// verified it, so the unmatched arm stays unreachable in practice.
+    fn commit_callback_replay(&self, replay: NativeCallbackReplay) {
+        match (self, replay) {
+            (Self::Weixin(weixin), NativeCallbackReplay::Weixin(replay)) => {
+                weixin.commit_callback_replay(&replay);
+            }
+            (Self::Qq(qq), NativeCallbackReplay::Qq(replay)) => {
+                qq.commit_callback_replay(&replay);
+            }
+            (adapter, _) => tracing::debug!(
+                platform = adapter.platform().slug(),
+                "dropping a deferred callback replay commit with no matching platform"
+            ),
         }
     }
 }
@@ -1133,9 +1294,10 @@ impl NativeLoopConfig {
     ///
     /// A loop is requested according to [`NativeLoopPlatform::is_requested`],
     /// which for most platforms means any
-    /// [`NativeLoopPlatform::activation_keys`] entry is present. LINE and
-    /// BlueBubbles deliberately leave complete outbound-only credential pairs
-    /// unmounted. A requested loop must have every
+    /// [`NativeLoopPlatform::activation_keys`] entry is present. LINE,
+    /// BlueBubbles, ntfy, Home Assistant, Google Chat, Weixin, and QQ
+    /// deliberately leave complete outbound-only or relay-only credential
+    /// sets unmounted. A requested loop must have every
     /// [`NativeLoopPlatform::required_keys`] entry and valid values; Email
     /// additionally requires `EMAIL_TRUST_FROM_HEADER=true`. Startup fails
     /// closed otherwise, and the error names keys but never values.
@@ -1234,6 +1396,46 @@ impl NativeLoopConfig {
             NativeLoopPlatform::Simplex => {
                 self.simplex = Some(SimplexLoopConfig::new(value("SIMPLEX_WS_URL")?.as_str())?);
                 Ok(())
+            }
+            NativeLoopPlatform::GoogleChat => {
+                let mut google_chat =
+                    GoogleChatConfig::new(value("GOOGLE_CHAT_BEARER_TOKEN")?.as_str())?;
+                if let Some(base) = secrets.get("GOOGLE_CHAT_API_BASE") {
+                    google_chat = google_chat.with_api_base(base.as_str())?;
+                }
+                self.insert_google_chat(
+                    google_chat.with_webhook_token(value("GOOGLE_CHAT_WEBHOOK_TOKEN")?.as_str())?,
+                )
+            }
+            NativeLoopPlatform::Weixin => {
+                let mut weixin = WeixinConfig::new(
+                    value("WEIXIN_APP_ID")?.as_str(),
+                    value("WEIXIN_APP_SECRET")?.as_str(),
+                    value("WEIXIN_CALLBACK_TOKEN")?.as_str(),
+                )?
+                .with_callback_encryption_key(value("WEIXIN_ENCODING_AES_KEY")?.as_str())?;
+                if let Some(base) = secrets.get("WEIXIN_API_BASE") {
+                    weixin = weixin.with_api_base(base.as_str())?;
+                }
+                if let Some(account) = secrets.get("WEIXIN_ACCOUNT_ID") {
+                    weixin = weixin.with_account_id(account.as_str())?;
+                }
+                self.insert_weixin(weixin)
+            }
+            NativeLoopPlatform::Qq => {
+                let mut qq = QqConfig::new(
+                    value("QQ_BOT_APP_ID")?.as_str(),
+                    value("QQ_BOT_SECRET")?.as_str(),
+                    adapter_internal_secret(),
+                )?
+                .with_ed25519_seed_hex(value("QQ_ED25519_SEED")?.as_str())?;
+                if let Some(base) = secrets.get("QQ_API_BASE") {
+                    qq = qq.with_api_base(base.as_str())?;
+                }
+                if let Some(token_url) = secrets.get("QQ_TOKEN_URL") {
+                    qq = qq.with_token_url(token_url.as_str())?;
+                }
+                self.insert_qq(qq)
             }
             NativeLoopPlatform::Line => {
                 let mut line = LineConfig::new(
@@ -1358,6 +1560,57 @@ impl NativeLoopConfig {
         Ok(())
     }
 
+    fn insert_google_chat(&mut self, config: GoogleChatConfig) -> HermesResult<()> {
+        if !config.has_webhook_token() {
+            return Err(HermesError::Config(
+                "the native Google Chat loop requires GOOGLE_CHAT_WEBHOOK_TOKEN to authenticate callbacks"
+                    .to_owned(),
+            ));
+        }
+        config.register_redaction(&mut self.redaction)?;
+        let adapter = GoogleChatAdapter::new(config, adapter_internal_secret())?;
+        self.insert_push(NativePushAdapter::GoogleChat(Box::new(
+            NativeGoogleChat::new(adapter),
+        )));
+        Ok(())
+    }
+
+    /// Mount the Weixin loop with encrypted, `msg_signature`-authenticated
+    /// callbacks only. Plain XML remains a separate legacy adapter opt-in.
+    fn insert_weixin(&mut self, config: WeixinConfig) -> HermesResult<()> {
+        if !config.has_callback_encryption_key() {
+            return Err(HermesError::Config(
+                "the native Weixin loop requires WEIXIN_ENCODING_AES_KEY to decrypt and authenticate callbacks"
+                    .to_owned(),
+            ));
+        }
+        config.register_redaction(&mut self.redaction)?;
+        let adapter = WeixinAdapter::new(config, adapter_internal_secret())?;
+        self.insert_push(NativePushAdapter::Weixin(Box::new(adapter)));
+        Ok(())
+    }
+
+    /// Mount the QQ loop, enabling the Ed25519 challenge signing its opcode
+    /// 13 validation callbacks require. The adapter's HMAC bridge secret is
+    /// a per-process internal value because the loop always configures the
+    /// Ed25519 verification path. A bare Ed25519 public key cannot sign
+    /// challenge responses, so the signing seed itself is required.
+    fn insert_qq(&mut self, config: QqConfig) -> HermesResult<()> {
+        if !config.has_ed25519_seed() {
+            return Err(HermesError::Config(
+                "the native QQ loop requires QQ_ED25519_SEED to verify Ed25519 webhook signatures and answer opcode 13 validation challenges"
+                    .to_owned(),
+            ));
+        }
+        config.register_redaction(&mut self.redaction)?;
+        let adapter = QqAdapter::new(
+            config.with_validation_challenge(true),
+            adapter_internal_secret(),
+        )?;
+        self.insert_push(NativePushAdapter::Qq(Box::new(adapter)));
+        Ok(())
+    }
+
     fn insert_push(&mut self, adapter: NativePushAdapter) {
         self.push.insert(adapter.platform(), adapter);
     }
@@ -1419,6 +1672,27 @@ impl NativeLoopConfig {
     /// Mount the Home Assistant loop with an explicit configuration.
     pub fn with_home_assistant(mut self, config: HomeAssistantConfig) -> HermesResult<Self> {
         self.insert_home_assistant(config)?;
+        Ok(self)
+    }
+
+    /// Mount the Google Chat loop with an explicit configuration; `config`
+    /// must carry the callback verification token.
+    pub fn with_google_chat(mut self, config: GoogleChatConfig) -> HermesResult<Self> {
+        self.insert_google_chat(config)?;
+        Ok(self)
+    }
+
+    /// Mount the Weixin loop with an explicit configuration.
+    pub fn with_weixin(mut self, config: WeixinConfig) -> HermesResult<Self> {
+        self.insert_weixin(config)?;
+        Ok(self)
+    }
+
+    /// Mount the QQ loop with an explicit configuration; `config` must carry
+    /// the Ed25519 signing seed its webhook verification and opcode 13
+    /// validation challenge replies are keyed by, not a bare public key.
+    pub fn with_qq(mut self, config: QqConfig) -> HermesResult<Self> {
+        self.insert_qq(config)?;
         Ok(self)
     }
 
@@ -2474,7 +2748,29 @@ struct NativePushItem {
 
 enum NativeIngress {
     Challenge(String),
+    Validation(Value),
     Items(Vec<NativePushItem>),
+    /// One verified vendor callback plus its deferred replay commit.
+    Callback(NativeCallbackIngress),
+}
+
+/// One verified vendor callback whose items queue behind a deferred replay
+/// commit.
+struct NativeCallbackIngress {
+    items: Vec<NativePushItem>,
+    replay: NativeCallbackReplay,
+}
+
+/// In-flight replay reservation of one verified Weixin or QQ callback.
+///
+/// Signature verification atomically reserves adapter-owned replay state.
+/// The reservation commits only after sender authorization and queue
+/// admission; every early return drops and rolls it back.
+enum NativeCallbackReplay {
+    /// A Weixin `(timestamp, nonce, signature)` replay digest.
+    Weixin(WeixinCallbackReplay),
+    /// A QQ `(timestamp, body, signature)` replay digest.
+    Qq(QqCallbackReplay),
 }
 
 struct NativeRejection {
@@ -2535,10 +2831,10 @@ fn webhook_parse_rejection(error: hermes_platforms::webhook::WebhookParseError) 
 }
 
 fn text_item(platform: NativeLoopPlatform, turn: NativeInboundTurn) -> NativePushItem {
-    let target = if platform == NativeLoopPlatform::Wecom {
-        format!("touser:{}", turn.sender_id)
-    } else {
-        turn.channel_id.clone()
+    let target = match platform {
+        NativeLoopPlatform::Wecom => format!("touser:{}", turn.sender_id),
+        NativeLoopPlatform::Weixin => turn.sender_id.clone(),
+        _ => turn.channel_id.clone(),
     };
     NativePushItem {
         turn,
@@ -2570,6 +2866,68 @@ fn webhook_items(
             ))
         })
         .collect()
+}
+
+/// Convert authenticated Google Chat webhooks, preserving the payload's
+/// `DIRECT_MESSAGE` classification for session isolation and approvals.
+fn google_chat_items(
+    messages: Vec<hermes_platforms::webhook::InboundWebhook>,
+) -> Vec<NativePushItem> {
+    messages
+        .into_iter()
+        .filter_map(|message| {
+            let event_id = message.event_id.clone()?;
+            let chat_type = if message.chat_type.as_deref() == Some("dm") {
+                "dm"
+            } else {
+                "group"
+            };
+            let inbound = message.into_inbound_message(NativeLoopPlatform::GoogleChat.slug())?;
+            let mut turn = NativeInboundTurn::from_inbound(NativeLoopPlatform::GoogleChat, inbound)
+                .with_event_id(event_id);
+            turn.chat_type = chat_type;
+            turn.session_id = webhook_session(
+                turn.platform.slug(),
+                &turn.sender_id,
+                Some(&turn.channel_id),
+                Some(chat_type),
+            );
+            turn.approval_audience = ApprovalAudience::for_chat_type(chat_type)
+                .with_requester(turn.sender_id.clone(), None);
+            let reply = NativeReplyTarget::Text(turn.channel_id.clone());
+            Some(NativePushItem { turn, reply })
+        })
+        .collect()
+}
+
+/// Convert verified Weixin XML messages. `MsgId` scopes the ledger event id;
+/// callbacks without one use the verified callback's deterministic digest.
+fn weixin_items(
+    messages: Vec<InboundMessage>,
+    message_id: Option<&str>,
+    replay_event_id: &str,
+) -> Vec<NativePushItem> {
+    messages
+        .into_iter()
+        .filter_map(|message| {
+            let account = message.channel_id.clone();
+            let event_id = weixin_event_id(&account, message_id.unwrap_or(replay_event_id))?;
+            let turn = NativeInboundTurn::from_inbound(NativeLoopPlatform::Weixin, message)
+                .with_event_id(event_id);
+            let target = turn.sender_id.clone();
+            Some(NativePushItem {
+                turn,
+                reply: NativeReplyTarget::Text(target),
+            })
+        })
+        .collect()
+}
+
+/// Length-prefix a Weixin event id by its account scope so distinct accounts
+/// cannot collide by concatenation.
+fn weixin_event_id(account: &str, message_id: &str) -> Option<String> {
+    let event_id = format!("{}:{account}:{message_id}", account.len());
+    (event_id.len() <= 256 && !event_id.chars().any(char::is_control)).then_some(event_id)
 }
 
 fn sms_items(platform: NativeLoopPlatform, messages: Vec<SmsInbound>) -> Vec<NativePushItem> {
@@ -2666,6 +3024,11 @@ impl NativePushAdapter {
                 return Ok(NativeIngress::Items(sms_items(platform, messages)));
             }
             Self::Email(adapter) => return Self::accept_email(adapter, headers, body),
+            Self::GoogleChat(google_chat) => {
+                return Self::accept_google_chat(google_chat, headers, body);
+            }
+            Self::Weixin(weixin) => return Self::accept_weixin(weixin, query, body),
+            Self::Qq(qq) => return Self::accept_qq(qq, headers, body),
             Self::Line(line) => {
                 if !line
                     .adapter
@@ -2749,6 +3112,82 @@ impl NativePushAdapter {
         ))
     }
 
+    /// Verify a Google Chat bearer credential in constant time before the
+    /// payload is parsed, so unauthenticated callers cannot trigger JSON
+    /// parsing or body deserialization. Authenticated callbacks keep their
+    /// payload's direct-message classification and provider event ids.
+    fn accept_google_chat(
+        google_chat: &NativeGoogleChat,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<NativeIngress, NativeRejection> {
+        let authorized = bearer_token(headers)
+            .is_some_and(|token| google_chat.adapter.verify_webhook_token(token));
+        if !authorized {
+            return Err(NativeRejection::unauthorized());
+        }
+        let payload = parse_json_body(body)?;
+        let messages = hermes_platforms::google_chat::parse_gateway_webhook(&payload)
+            .map_err(webhook_parse_rejection)?;
+        Ok(NativeIngress::Items(google_chat_items(messages)))
+    }
+
+    /// Verify `msg_signature` over `<Encrypt>`, decrypt the inner XML, and
+    /// reserve replay state until sender and queue admission complete.
+    fn accept_weixin(
+        weixin: &WeixinAdapter,
+        query: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Result<NativeIngress, NativeRejection> {
+        let field = |name: &str| query.get(name).map_or("", String::as_str);
+        let signature = field("msg_signature");
+        if signature.is_empty() {
+            return Err(NativeRejection::unauthorized());
+        }
+        let (messages, message_id, replay) = weixin
+            .check_and_parse_encrypted_webhook_xml(
+                body,
+                field("timestamp"),
+                field("nonce"),
+                signature,
+            )
+            .map_err(|error| NativeRejection::from_error(&error))?;
+        let replay_event_id = replay.event_id();
+        Ok(NativeIngress::Callback(NativeCallbackIngress {
+            items: weixin_items(messages, message_id.as_deref(), &replay_event_id),
+            replay: NativeCallbackReplay::Weixin(replay),
+        }))
+    }
+
+    /// Verify a QQ Bot Ed25519 signature over the timestamp and raw body
+    /// before anything is parsed, then answer opcode 13 validation events
+    /// with an Ed25519-signed challenge. The callback's replay commit is
+    /// deferred until its items clear sender authorization and ingress
+    /// admission.
+    fn accept_qq(
+        qq: &QqAdapter,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<NativeIngress, NativeRejection> {
+        let timestamp = header_text(headers, "x-signature-timestamp");
+        let signature = header_text(headers, "x-signature-ed25519");
+        let Some(replay) = qq.check_webhook_signature(timestamp, body, signature) else {
+            return Err(NativeRejection::unauthorized());
+        };
+        let payload = parse_json_body(body)?;
+        match qq.handle_validation_event(&payload) {
+            Ok(Some(challenge)) => return Ok(NativeIngress::Validation(challenge)),
+            Ok(None) => {}
+            Err(error) => return Err(NativeRejection::from_error(&error)),
+        }
+        let messages = hermes_platforms::qq::parse_gateway_webhook(&payload)
+            .map_err(webhook_parse_rejection)?;
+        Ok(NativeIngress::Callback(NativeCallbackIngress {
+            items: webhook_items(NativeLoopPlatform::Qq, messages),
+            replay: NativeCallbackReplay::Qq(replay),
+        }))
+    }
+
     /// Send `text` back to the conversation that produced a turn.
     async fn deliver(&self, target: &NativeReplyTarget, text: &str) -> HermesResult<()> {
         match (self, target) {
@@ -2764,6 +3203,9 @@ impl NativePushAdapter {
             (Self::Sms(adapter), NativeReplyTarget::Text(target)) => {
                 adapter.send_message(target, text).await
             }
+            (Self::GoogleChat(google_chat), NativeReplyTarget::Text(target)) => {
+                google_chat.adapter.send_message(target, text, None).await
+            }
             (Self::Line(line), NativeReplyTarget::Text(target)) => {
                 line.adapter.send_message(target, text).await
             }
@@ -2773,6 +3215,10 @@ impl NativePushAdapter {
             (Self::Ntfy(ntfy), NativeReplyTarget::Text(target)) => {
                 ntfy.adapter.send_message(target, text).await
             }
+            (Self::Weixin(weixin), NativeReplyTarget::Text(target)) => {
+                weixin.send_message(target, text).await
+            }
+            (Self::Qq(qq), NativeReplyTarget::Text(target)) => qq.send_message(target, text).await,
             (Self::HomeAssistant(home_assistant), NativeReplyTarget::Text(target)) => {
                 home_assistant.adapter.send_message(target, text).await
             }
@@ -2806,7 +3252,10 @@ struct NativeIngressState {
 
 fn native_ingress_router(state: NativeIngressState) -> Router {
     Router::new()
-        .route("/native/webhooks/{platform}", post(native_webhook))
+        .route(
+            "/native/webhooks/{platform}",
+            post(native_webhook).get(native_webhook_challenge),
+        )
         .layer(DefaultBodyLimit::max(MAX_NATIVE_WEBHOOK_BODY_BYTES))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -2819,6 +3268,31 @@ fn native_error(status: StatusCode, message: &'static str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
+/// Answer a platform's URL-verification GET challenge. Only the Weixin loop
+/// carries one; every other mounted loop rejects the request.
+async fn native_webhook_challenge(
+    State(state): State<NativeIngressState>,
+    Path(platform): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(endpoint) = state.endpoints.get(platform.as_str()) else {
+        return native_error(StatusCode::NOT_FOUND, "Native platform loop is not mounted");
+    };
+    match endpoint.adapter.accept_challenge(&query) {
+        Some(Ok(echostr)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            echostr,
+        )
+            .into_response(),
+        Some(Err(rejection)) => native_error(rejection.status, rejection.message),
+        None => native_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Native platform loop has no URL-verification challenge",
+        ),
+    }
+}
+
 async fn native_webhook(
     State(state): State<NativeIngressState>,
     Path(platform): Path<String>,
@@ -2829,11 +3303,15 @@ async fn native_webhook(
     let Some(endpoint) = state.endpoints.get(platform.as_str()) else {
         return native_error(StatusCode::NOT_FOUND, "Native platform loop is not mounted");
     };
-    let items = match endpoint.adapter.accept(&headers, &query, &body) {
+    let (items, callback_replay) = match endpoint.adapter.accept(&headers, &query, &body) {
         Ok(NativeIngress::Challenge(challenge)) => {
             return (StatusCode::OK, Json(json!({ "challenge": challenge }))).into_response();
         }
-        Ok(NativeIngress::Items(items)) => items,
+        Ok(NativeIngress::Validation(challenge)) => {
+            return (StatusCode::OK, Json(challenge)).into_response();
+        }
+        Ok(NativeIngress::Items(items)) => (items, None),
+        Ok(NativeIngress::Callback(callback)) => (callback.items, Some(callback.replay)),
         Err(rejection) => return native_error(rejection.status, rejection.message),
     };
     let parsed = items.len();
@@ -2869,6 +3347,13 @@ async fn native_webhook(
                 if !endpoint.adapter.claim_ingress_replay(&replay_items) {
                     let rejection = NativeRejection::unauthorized();
                     return native_error(rejection.status, rejection.message);
+                }
+                // A Weixin or QQ callback's replay key commits only here,
+                // after every item cleared sender authorization and the
+                // queue slots were reserved, so a rejected delivery never
+                // poisons the provider's legitimate retry.
+                if let Some(replay) = callback_replay {
+                    endpoint.adapter.commit_callback_replay(replay);
                 }
                 for (permit, item) in permits.zip(replay_items.into_iter().chain(pairing_items)) {
                     permit.send(item);
@@ -2964,6 +3449,7 @@ mod tests {
 
     use base64::Engine as _;
     use hmac::{Hmac, Mac};
+    use time::OffsetDateTime;
 
     fn native_test_line_body(sender: &str, event_id: &str, text: &str) -> String {
         json!({
@@ -3015,6 +3501,61 @@ mod tests {
             .await
             .unwrap();
         let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn native_test_qq_body(event_id: &str, sender: &str) -> String {
+        json!({
+            "op": 0,
+            "d": {
+                "id": event_id,
+                "content": "hello qq",
+                "author": { "openid": sender },
+                "timestamp": 1_700_000_000_i64,
+            },
+        })
+        .to_string()
+    }
+
+    fn native_test_qq_signature(secret: &str, timestamp: &str, body: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(timestamp.as_bytes());
+        mac.update(body.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    async fn native_test_qq_response(
+        state: &NativeIngressState,
+        body: &str,
+        timestamp: &str,
+        secret: &str,
+    ) -> (StatusCode, Value) {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-signature-timestamp",
+            HeaderValue::from_str(timestamp).unwrap(),
+        );
+        headers.insert(
+            "x-signature-ed25519",
+            HeaderValue::from_str(&native_test_qq_signature(secret, timestamp, body)).unwrap(),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let response = native_webhook(
+            State(state.clone()),
+            Path("qq".to_owned()),
+            Query(HashMap::new()),
+            headers,
+            Bytes::from(body.to_owned()),
+        )
+        .await;
+        let status = response.status();
+        let raw = axum::body::to_bytes(response.into_body(), 8_192)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         (status, value)
     }
 
@@ -3070,8 +3611,9 @@ mod tests {
 
     #[test]
     fn irc_privmsg_maps_channels_and_direct_messages() {
+        let domain = ["example", "invalid"].join(".");
         let channel = hermes_platforms::irc::parse_irc_frame(
-            b":alice!a@example.invalid PRIVMSG #hermes :hello there",
+            format!(":alice!a@{domain} PRIVMSG #hermes :hello there").as_bytes(),
         )
         .unwrap();
         let turn = irc_inbound_turn(&channel, "hermesbot").unwrap();
@@ -3081,7 +3623,7 @@ mod tests {
         assert_eq!(turn.text, "hello there");
 
         let direct = hermes_platforms::irc::parse_irc_frame(
-            b":alice!a@example.invalid PRIVMSG hermesbot :psst",
+            format!(":alice!a@{domain} PRIVMSG hermesbot :psst").as_bytes(),
         )
         .unwrap();
         let turn = irc_inbound_turn(&direct, "hermesbot").unwrap();
@@ -3089,13 +3631,14 @@ mod tests {
         assert_eq!(turn.chat_type, "dm");
 
         let own = hermes_platforms::irc::parse_irc_frame(
-            b":HermesBot!h@example.invalid PRIVMSG #hermes :echo",
+            format!(":HermesBot!h@{domain} PRIVMSG #hermes :echo").as_bytes(),
         )
         .unwrap();
         assert!(irc_inbound_turn(&own, "hermesbot").is_none());
-        let notice =
-            hermes_platforms::irc::parse_irc_frame(b":alice!a@example.invalid NOTICE #hermes :hi")
-                .unwrap();
+        let notice = hermes_platforms::irc::parse_irc_frame(
+            format!(":alice!a@{domain} NOTICE #hermes :hi").as_bytes(),
+        )
+        .unwrap();
         assert!(irc_inbound_turn(&notice, "hermesbot").is_none());
     }
 
@@ -3195,6 +3738,17 @@ mod tests {
             NativeLoopPlatform::HomeAssistant.chat_type("notify.mobile_app_phone"),
             "group"
         );
+        assert_eq!(
+            NativeLoopPlatform::GoogleChat.chat_type("spaces/AAAA"),
+            "group"
+        );
+        assert_eq!(NativeLoopPlatform::Weixin.chat_type("gh_native_loop"), "dm");
+        assert_eq!(NativeLoopPlatform::Qq.chat_type("openid_1"), "dm");
+        assert_eq!(NativeLoopPlatform::Qq.chat_type("group:group_1"), "group");
+        assert_eq!(
+            NativeLoopPlatform::Qq.chat_type("channel:channel_1"),
+            "group"
+        );
         let group = NativeInboundTurn::new(NativeLoopPlatform::Irc, "#hermes", "alice", "hi");
         let direct = NativeInboundTurn::new(NativeLoopPlatform::Irc, "alice", "alice", "hi");
         assert_ne!(group.session_id, direct.session_id);
@@ -3212,6 +3766,107 @@ mod tests {
         );
         assert_ne!(kitchen.session_id, garage.session_id);
         assert_eq!(kitchen.chat_type, "group");
+
+        let google_sender = ["user", "example.invalid"].join("@");
+        let google_room = NativeInboundTurn::new(
+            NativeLoopPlatform::GoogleChat,
+            "spaces/AAAA",
+            &google_sender,
+            "hi",
+        );
+        let google_dm = NativeInboundTurn::new(
+            NativeLoopPlatform::GoogleChat,
+            "spaces/BBBB",
+            &google_sender,
+            "hi",
+        );
+        assert_ne!(google_room.session_id, google_dm.session_id);
+        assert_eq!(google_room.chat_type, "group");
+        let qq_group =
+            NativeInboundTurn::new(NativeLoopPlatform::Qq, "group:group_1", "openid_1", "hi");
+        let qq_direct =
+            NativeInboundTurn::new(NativeLoopPlatform::Qq, "openid_1", "openid_1", "hi");
+        assert_ne!(qq_group.session_id, qq_direct.session_id);
+        assert_eq!(qq_group.chat_type, "group");
+        assert_eq!(qq_direct.chat_type, "dm");
+    }
+
+    #[test]
+    fn google_chat_items_preserve_payload_direct_message_classification() {
+        let sender = ["user", "example.invalid"].join("@");
+        let messages = vec![hermes_platforms::webhook::InboundWebhook {
+            sender_id: Some(sender.clone()),
+            channel_id: Some("spaces/BBBB".to_owned()),
+            chat_type: Some("dm".to_owned()),
+            reported_chat_type: None,
+            event_id: Some("7:spaces/BBBB:gc-1".to_owned()),
+            text: "hello dm".to_owned(),
+            timestamp: OffsetDateTime::UNIX_EPOCH,
+        }];
+        let items = google_chat_items(messages);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].turn.chat_type, "dm");
+        assert_eq!(items[0].turn.channel_id, "spaces/BBBB");
+        assert_eq!(items[0].turn.sender_id, sender);
+        assert_eq!(
+            items[0].turn.event_id.as_deref(),
+            Some("7:spaces/BBBB:gc-1")
+        );
+        let NativeReplyTarget::Text(target) = &items[0].reply else {
+            panic!("google chat replies target the space");
+        };
+        assert_eq!(target, "spaces/BBBB");
+
+        let room = hermes_platforms::webhook::InboundWebhook {
+            sender_id: Some(sender.clone()),
+            channel_id: Some("spaces/AAAA".to_owned()),
+            chat_type: None,
+            reported_chat_type: None,
+            event_id: Some("7:spaces/AAAA:gc-1".to_owned()),
+            text: "hello room".to_owned(),
+            timestamp: OffsetDateTime::UNIX_EPOCH,
+        };
+        let items = google_chat_items(vec![room]);
+        assert_eq!(items[0].turn.chat_type, "group");
+        assert_eq!(items[0].turn.channel_id, "spaces/AAAA");
+        let expected =
+            NativeInboundTurn::new(NativeLoopPlatform::GoogleChat, "spaces/AAAA", &sender, "hi");
+        assert_eq!(items[0].turn.session_id, expected.session_id);
+    }
+
+    #[test]
+    fn weixin_event_ids_use_msgid_or_verified_replay_fallback() {
+        assert_eq!(
+            weixin_event_id("gh_abc", "1001").as_deref(),
+            Some("6:gh_abc:1001")
+        );
+        assert_ne!(
+            weixin_event_id("gh_abc", "1001"),
+            weixin_event_id("gh_def", "1001")
+        );
+        assert_ne!(weixin_event_id("a", "bc"), weixin_event_id("ab", "c"));
+        let message = || {
+            InboundMessage::new(
+                NativeLoopPlatform::Weixin.slug(),
+                "gh_abc",
+                "openid_1",
+                "hello",
+            )
+        };
+        let items = weixin_items(vec![message()], Some("1001"), "verified-digest");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].turn.event_id.as_deref(), Some("6:gh_abc:1001"));
+        let NativeReplyTarget::Text(target) = &items[0].reply else {
+            panic!("weixin replies target the sender openid");
+        };
+        assert_eq!(target, "openid_1");
+
+        let items = weixin_items(vec![message()], None, "verified-digest");
+        assert_eq!(
+            items[0].turn.event_id,
+            weixin_event_id("gh_abc", "verified-digest")
+        );
+        assert!(items[0].turn.event_id.is_some());
     }
 
     #[test]
@@ -3788,6 +4443,77 @@ mod tests {
     }
 
     #[test]
+    fn google_chat_weixin_qq_configs_register_credentials_for_redaction() {
+        let google_bearer = "native-google-chat-bearer-sentinel";
+        let google_webhook = "native-google-chat-webhook-sentinel";
+        let google_chat = NativeLoopConfig::new()
+            .with_google_chat(
+                GoogleChatConfig::new_with_private_access(
+                    "http://127.0.0.1:8085",
+                    google_bearer,
+                    true,
+                )
+                .unwrap()
+                .with_webhook_token(google_webhook)
+                .unwrap(),
+            )
+            .unwrap();
+        let redacted = google_chat
+            .redaction
+            .redact(&format!("{google_bearer} {google_webhook}"));
+        assert!(!redacted.contains(google_bearer), "{redacted}");
+        assert!(!redacted.contains(google_webhook), "{redacted}");
+
+        let weixin_secret = ["native", "weixin", "app", "secret", "sentinel"].join("-");
+        let weixin_callback = ["native", "weixin", "callback", "sentinel"].join("-");
+        let weixin_encryption_key = {
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode((0_u8..32).collect::<Vec<_>>());
+            encoded.trim_end_matches('=').to_owned()
+        };
+        let weixin = NativeLoopConfig::new()
+            .with_weixin(
+                WeixinConfig::new_with_private_access(
+                    "http://127.0.0.1:8086",
+                    "wx_native_loop",
+                    &weixin_secret,
+                    &weixin_callback,
+                    true,
+                )
+                .unwrap()
+                .with_callback_encryption_key(&weixin_encryption_key)
+                .unwrap(),
+            )
+            .unwrap();
+        let redacted = weixin.redaction.redact(&format!(
+            "{weixin_secret} {weixin_callback} {weixin_encryption_key}"
+        ));
+        assert!(!redacted.contains(&weixin_secret), "{redacted}");
+        assert!(!redacted.contains(&weixin_callback), "{redacted}");
+        assert!(!redacted.contains(&weixin_encryption_key), "{redacted}");
+
+        let qq_secret = "native-qq-bot-secret-sentinel";
+        let qq_seed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let qq = NativeLoopConfig::new()
+            .with_qq(
+                QqConfig::new_with_private_access(
+                    "http://127.0.0.1:8087",
+                    "1024",
+                    qq_secret,
+                    "native-qq-hmac-bridge-placeholder",
+                    true,
+                )
+                .unwrap()
+                .with_ed25519_seed_hex(qq_seed)
+                .unwrap(),
+            )
+            .unwrap();
+        let redacted = qq.redaction.redact(&format!("{qq_secret} {qq_seed}"));
+        assert!(!redacted.contains(qq_secret), "{redacted}");
+        assert!(!redacted.contains(qq_seed), "{redacted}");
+    }
+
+    #[test]
     fn ntfy_and_home_assistant_activation_needs_complete_native_keys() {
         let scope = |entries: &[(&str, &str)]| {
             let mut secrets = SecretScope::in_memory();
@@ -3850,6 +4576,108 @@ mod tests {
             assert!(
                 NativeLoopPlatform::HomeAssistant.is_requested(&scope(entries)),
                 "home assistant was not requested by {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn google_chat_weixin_qq_activation_needs_complete_native_keys() {
+        let scope = |entries: &[(&str, &str)]| {
+            let mut secrets = SecretScope::in_memory();
+            for (key, value) in entries {
+                secrets.set(key, *value).unwrap();
+            }
+            secrets
+        };
+        // Outbound-only and relay-only key sets never mount these loops.
+        for entries in [
+            &[("GOOGLE_CHAT_BEARER_TOKEN", "google-bearer")] as &[(&str, &str)],
+            &[("GOOGLE_CHAT_WEBHOOK_TOKEN", "google-webhook")],
+            &[
+                ("WEIXIN_APP_ID", "wx_native_loop"),
+                ("WEIXIN_APP_SECRET", "weixin-secret"),
+            ],
+            &[("WEIXIN_WEBHOOK_TOKEN", "weixin-relay-token")],
+            &[
+                ("QQ_BOT_APP_ID", "1024"),
+                ("QQ_BOT_SECRET", "qq-bot-secret"),
+            ],
+            &[("QQ_WEBHOOK_TOKEN", "qq-relay-token")],
+        ] {
+            let tested: [(&str, NativeLoopPlatform); 3] = [
+                ("google chat", NativeLoopPlatform::GoogleChat),
+                ("weixin", NativeLoopPlatform::Weixin),
+                ("qq", NativeLoopPlatform::Qq),
+            ];
+            for (label, platform) in tested {
+                assert!(
+                    !platform.is_requested(&scope(entries)),
+                    "{label} was requested by {entries:?}"
+                );
+            }
+        }
+        // Complete native key sets mount, and partial native key sets fail
+        // closed by requesting the loop.
+        let google_chat = scope(&[
+            ("GOOGLE_CHAT_BEARER_TOKEN", "google-bearer"),
+            ("GOOGLE_CHAT_WEBHOOK_TOKEN", "google-webhook"),
+        ]);
+        assert!(NativeLoopPlatform::GoogleChat.is_requested(&google_chat));
+        let weixin = scope(&[
+            ("WEIXIN_APP_ID", "wx_native_loop"),
+            ("WEIXIN_APP_SECRET", "weixin-secret"),
+            ("WEIXIN_CALLBACK_TOKEN", "weixin-callback"),
+        ]);
+        assert!(NativeLoopPlatform::Weixin.is_requested(&weixin));
+        let qq_seed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let qq = scope(&[
+            ("QQ_BOT_APP_ID", "1024"),
+            ("QQ_BOT_SECRET", "qq-bot-secret"),
+            ("QQ_ED25519_SEED", qq_seed),
+        ]);
+        assert!(NativeLoopPlatform::Qq.is_requested(&qq));
+        let partial: [(NativeLoopPlatform, &[(&str, &str)]); 9] = [
+            (
+                NativeLoopPlatform::GoogleChat,
+                &[("GOOGLE_CHAT_API_BASE", "https://chat.example.org")],
+            ),
+            (
+                NativeLoopPlatform::GoogleChat,
+                &[
+                    ("GOOGLE_CHAT_BEARER_TOKEN", "google-bearer"),
+                    ("GOOGLE_CHAT_API_BASE", "https://chat.example.org"),
+                ],
+            ),
+            (
+                NativeLoopPlatform::GoogleChat,
+                &[
+                    ("GOOGLE_CHAT_WEBHOOK_TOKEN", "google-webhook"),
+                    ("GOOGLE_CHAT_API_BASE", "https://chat.example.org"),
+                ],
+            ),
+            (
+                NativeLoopPlatform::Weixin,
+                &[("WEIXIN_CALLBACK_TOKEN", "weixin-callback")],
+            ),
+            (
+                NativeLoopPlatform::Weixin,
+                &[("WEIXIN_APP_ID", "wx_native_loop")],
+            ),
+            (
+                NativeLoopPlatform::Weixin,
+                &[("WEIXIN_APP_SECRET", "weixin-secret")],
+            ),
+            (NativeLoopPlatform::Qq, &[("QQ_ED25519_SEED", qq_seed)]),
+            (NativeLoopPlatform::Qq, &[("QQ_BOT_APP_ID", "1024")]),
+            (
+                NativeLoopPlatform::Qq,
+                &[("QQ_TOKEN_URL", "https://bot.example.org/token")],
+            ),
+        ];
+        for (platform, entries) in partial {
+            assert!(
+                platform.is_requested(&scope(entries)),
+                "{platform} was not requested by {entries:?}"
             );
         }
     }
@@ -4140,11 +4968,13 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_callback_batches_are_rejected_as_payload_too_large() {
-        let webhook_secret = "native-email-webhook-sentinel";
+        let webhook_secret = ["native", "email", "webhook", "sentinel"].join("-");
+        let owner = ["owner", "example.invalid"].join("@");
+        let sender = ["sender", "example.invalid"].join("@");
         let config = EmailConfig::new(
-            "owner@example.org",
-            "native-email-key-sentinel",
-            webhook_secret,
+            &owner,
+            ["native", "email", "key", "sentinel"].join("-"),
+            &webhook_secret,
         )
         .unwrap();
         let adapter = EmailAdapter::new(config, adapter_internal_secret()).unwrap();
@@ -4155,10 +4985,10 @@ mod tests {
         let messages: Vec<Value> = (0..=NATIVE_INGRESS_QUEUE_CAPACITY)
             .map(|index| {
                 json!({
-                    "from": "sender@example.org",
-                    "to": "owner@example.org",
+                    "from": sender.clone(),
+                    "to": owner.clone(),
                     "text": format!("message-{index}"),
-                    "message_id": format!("<batch-{index}@example.org>")
+                    "message_id": format!("<batch-{index}@{}>", ["example", "invalid"].join("."))
                 })
             })
             .collect();
@@ -4181,5 +5011,82 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// QQ callbacks rejected by sender authorization or by a full ingress
+    /// queue never consume their replay key, so the provider's legitimate
+    /// retry of the exact same callback stays admissible.
+    #[tokio::test]
+    async fn rejected_qq_callbacks_do_not_consume_their_replay_key() {
+        let webhook_secret = "native-qq-hmac-secret-sentinel";
+        let config =
+            QqConfig::new("1024", "native-qq-app-secret-sentinel", webhook_secret).unwrap();
+        let adapter = Arc::new(NativePushAdapter::Qq(Box::new(
+            QqAdapter::new(config, adapter_internal_secret()).unwrap(),
+        )));
+        let (queue, mut receiver) = mpsc::channel(1);
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert("qq", NativePushEndpoint { adapter, queue });
+        let pairing = Arc::new(Mutex::new(
+            PairingGate::new(b"qq-replay-rejection").unwrap(),
+        ));
+        let state = NativeIngressState {
+            endpoints: Arc::new(endpoints),
+            senders: NativeSenderPolicy::new(pairing, vec!["qq:openid_allowed".to_owned()]),
+        };
+        let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+
+        // An unauthorized sender's callback is dropped before the replay
+        // commit, so repeating the exact tuple is re-verified and dropped
+        // again instead of being answered as a replay.
+        let intruder = native_test_qq_body("qq-unauthorized", "openid_intruder");
+        for _ in 0..2 {
+            let (status, response) =
+                native_test_qq_response(&state, &intruder, &timestamp, webhook_secret).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response, json!({ "accepted": 0 }));
+        }
+
+        // A backpressure-rejected delivery never consumes its replay key
+        // either: the single-slot queue is occupied, the callback is
+        // refused with 429, and the exact same tuple is admitted once the
+        // queue drains.
+        let filler = NativePushItem {
+            turn: NativeInboundTurn::new(
+                NativeLoopPlatform::Qq,
+                "openid_allowed",
+                "openid_allowed",
+                "hi",
+            ),
+            reply: NativeReplyTarget::Text("openid_allowed".to_owned()),
+        };
+        state
+            .endpoints
+            .get("qq")
+            .unwrap()
+            .queue
+            .try_send(filler)
+            .unwrap();
+        let allowed = native_test_qq_body("qq-backpressure", "openid_allowed");
+        let (status, response) =
+            native_test_qq_response(&state, &allowed, &timestamp, webhook_secret).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response, json!({ "error": "Native platform loop is busy" }));
+        assert!(receiver.try_recv().is_ok());
+        let (status, response) =
+            native_test_qq_response(&state, &allowed, &timestamp, webhook_secret).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response, json!({ "accepted": 1 }));
+        assert!(receiver.try_recv().is_ok());
+
+        // Once admitted, the tuple's replay key is committed and the exact
+        // same callback is refused.
+        let (status, response) =
+            native_test_qq_response(&state, &allowed, &timestamp, webhook_secret).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response,
+            json!({ "error": "Native webhook authentication failed" })
+        );
     }
 }

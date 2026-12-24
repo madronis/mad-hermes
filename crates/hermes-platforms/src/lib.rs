@@ -157,7 +157,7 @@ pub use matrix::{MatrixAdapter, MatrixConfig};
 pub use mattermost::{MattermostAdapter, MattermostConfig};
 pub use msgraph::{MsGraphAdapter, MsGraphConfig};
 pub use ntfy::{NtfyAdapter, NtfyConfig};
-pub use qq::{QqAdapter, QqConfig};
+pub use qq::{QqAdapter, QqCallbackReplay, QqConfig};
 pub use registry::{
     MAX_PLATFORM_LOOKUP_BYTES, ParityTier, PlatformCapabilities, PlatformDescriptor,
     PlatformParityTier, PlatformRegistry, PlatformRuntimeStatus, PlatformTransportTier,
@@ -166,7 +166,7 @@ pub use signal::{SignalAdapter, SignalConfig};
 pub use simplex::{SimpleXAdapter, SimpleXConfig};
 pub use sms::{SmsAdapter, SmsConfig};
 pub use wecom::{WecomAdapter, WecomConfig, WecomEncryptedEnvelope};
-pub use weixin::{WeixinAdapter, WeixinConfig};
+pub use weixin::{WeixinAdapter, WeixinCallbackReplay, WeixinConfig};
 pub use whatsapp::{WhatsAppAdapter, WhatsAppCloudTransport, WhatsAppConfig};
 
 /// Crate semantic version string.

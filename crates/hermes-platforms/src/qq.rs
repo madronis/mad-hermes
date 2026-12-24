@@ -7,7 +7,9 @@
 //!   implementation, guarded by strict RFC 8032 canonicality and
 //!   small-order torsion rejection) and an HMAC-SHA256 bridge mode, both
 //!   compared with [`Redactor::constant_time_eq`] after a bounded
-//!   replay-window check backed by a TTL replay cache;
+//!   replay-window check backed by a TTL replay cache, whose keys commit
+//!   either with the verifying call or explicitly through
+//!   [`QqAdapter::commit_callback_replay`];
 //! - opcode 13 validation events are answered with an Ed25519 signature over
 //!   `event_ts + plain_token` only when validation challenge signing is
 //!   explicitly enabled with [`QqConfig::with_validation_challenge`], the
@@ -345,9 +347,34 @@ impl QqConfig {
         self.ed25519_public_key.is_some()
     }
 
+    /// Whether the Ed25519 signing seed is configured.
+    ///
+    /// Only the seed (not the bare public key) can answer the opcode 13
+    /// validation challenges the native QQ loop signs, so callers that need
+    /// challenge responses must require this instead of
+    /// [`QqConfig::has_ed25519`].
+    pub fn has_ed25519_seed(&self) -> bool {
+        self.ed25519_seed.is_some()
+    }
+
     /// Whether an access token was supplied directly.
     pub fn has_access_token(&self) -> bool {
         self.access_token.is_some()
+    }
+
+    /// Register credentials for exact-match redaction without exposing their values.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("QQ_BOT_SECRET", self.app_secret.as_str())?;
+        if !self.webhook_secret.is_empty() {
+            scope.set("QQ_WEBHOOK_SECRET", self.webhook_secret.as_str())?;
+        }
+        if let Some(seed) = self.ed25519_seed.as_ref() {
+            scope.set("QQ_ED25519_SEED", hex::encode(**seed))?;
+        }
+        if let Some(token) = self.access_token.as_ref() {
+            scope.set("QQ_ACCESS_TOKEN", token.as_str())?;
+        }
+        Ok(())
     }
 }
 
@@ -679,6 +706,14 @@ struct ReplayCacheEntry {
     expires_at: i64,
 }
 
+/// Committed entries and in-flight reservations protected by one lock.
+struct ReplayState {
+    /// Committed replay entries in eviction order.
+    entries: Vec<ReplayCacheEntry>,
+    /// Digests reserved while their webhooks undergo admission.
+    in_flight: std::collections::HashSet<[u8; 32]>,
+}
+
 /// Bounded, TTL-evicting replay cache for cryptographically verified webhooks.
 ///
 /// Entries are recorded only after signature verification succeeds, so
@@ -688,7 +723,7 @@ struct ReplayCacheEntry {
 /// lifetime, evicting the oldest entries when full.
 #[derive(Clone)]
 struct ReplayCache {
-    entries: Arc<Mutex<Vec<ReplayCacheEntry>>>,
+    state: Arc<Mutex<ReplayState>>,
     ttl_secs: i64,
     max_entries: usize,
 }
@@ -697,42 +732,87 @@ impl ReplayCache {
     /// Construct an empty cache with the supplied TTL and entry cap.
     fn new(ttl_secs: i64, max_entries: usize) -> Self {
         Self {
-            entries: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(ReplayState {
+                entries: Vec::new(),
+                in_flight: std::collections::HashSet::new(),
+            })),
             ttl_secs,
             max_entries,
         }
     }
 
-    /// Whether a verified webhook tuple is fresh, recording it when it is.
-    ///
-    /// Returns `false` when the exact tuple was recorded previously and has
-    /// not yet expired. Expired entries are pruned on every check and the
-    /// oldest entries are evicted when the cap is reached; lock poisoning is
-    /// recovered from the same way the pairing gate recovers.
-    fn check_and_record(
-        &self,
-        timestamp: &str,
-        body: &[u8],
-        signature: &[u8],
-        now: OffsetDateTime,
-    ) -> bool {
-        let digest = replay_digest(timestamp, body, signature);
-        let now_secs = now.unix_timestamp();
-        let mut entries = match self.entries.lock() {
+    /// Lock committed entries and reservations together.
+    fn locked_state(&self) -> std::sync::MutexGuard<'_, ReplayState> {
+        match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
-        };
-        entries.retain(|entry| entry.expires_at > now_secs);
-        let replayed = entries.iter().any(|entry| entry.digest == digest);
+        }
+    }
+
+    /// Remove expired committed entries.
+    fn prune(state: &mut ReplayState, now_secs: i64) {
+        state.entries.retain(|entry| entry.expires_at > now_secs);
+    }
+
+    /// Whether a digest is fresh, recording it when it is.
+    ///
+    /// Committed and in-flight duplicates are rejected under the same lock.
+    fn check_and_record_digest(&self, digest: [u8; 32], now: OffsetDateTime) -> bool {
+        let now_secs = now.unix_timestamp();
+        let mut state = self.locked_state();
+        Self::prune(&mut state, now_secs);
+        let replayed = state.entries.iter().any(|entry| entry.digest == digest)
+            || state.in_flight.contains(&digest);
         if !replayed {
-            entries.push(ReplayCacheEntry {
-                digest,
-                expires_at: now_secs.saturating_add(self.ttl_secs),
-            });
-            let overflow = entries.len().saturating_sub(self.max_entries);
-            entries.drain(..overflow);
+            self.push_entry(&mut state.entries, digest, now_secs);
         }
         !replayed
+    }
+
+    /// Reserve a fresh digest atomically for deferred commit.
+    fn reserve_digest(&self, digest: [u8; 32], now: OffsetDateTime) -> bool {
+        let now_secs = now.unix_timestamp();
+        let mut state = self.locked_state();
+        Self::prune(&mut state, now_secs);
+        if state.entries.iter().any(|entry| entry.digest == digest)
+            || state.in_flight.contains(&digest)
+            || state.in_flight.len() >= self.max_entries
+        {
+            return false;
+        }
+        state.in_flight.insert(digest)
+    }
+
+    /// Promote an in-flight reservation without a check-then-record gap.
+    fn commit_reserved_digest(&self, digest: [u8; 32], now: OffsetDateTime) {
+        let now_secs = now.unix_timestamp();
+        let mut state = self.locked_state();
+        state.in_flight.remove(&digest);
+        self.record_digest_locked(&mut state, digest, now_secs);
+    }
+
+    /// Release an in-flight reservation after rejected admission.
+    fn rollback_reserved_digest(&self, digest: &[u8; 32]) {
+        self.locked_state().in_flight.remove(digest);
+    }
+
+    /// Record a committed digest while the cache lock is held.
+    fn record_digest_locked(&self, state: &mut ReplayState, digest: [u8; 32], now_secs: i64) {
+        Self::prune(state, now_secs);
+        if state.entries.iter().any(|entry| entry.digest == digest) {
+            return;
+        }
+        self.push_entry(&mut state.entries, digest, now_secs);
+    }
+
+    /// Append one entry and trim the oldest overflow.
+    fn push_entry(&self, entries: &mut Vec<ReplayCacheEntry>, digest: [u8; 32], now_secs: i64) {
+        entries.push(ReplayCacheEntry {
+            digest,
+            expires_at: now_secs.saturating_add(self.ttl_secs),
+        });
+        let overflow = entries.len().saturating_sub(self.max_entries);
+        entries.drain(..overflow);
     }
 }
 
@@ -765,6 +845,48 @@ enum QqTarget {
     Group(String),
     /// Guild channel id.
     Channel(String),
+}
+
+/// Atomic in-flight replay reservation for one verified QQ webhook.
+///
+/// Dropping the guard without calling [`QqCallbackReplay::commit`] releases
+/// the reservation, while concurrent duplicates remain blocked.
+pub struct QqCallbackReplay {
+    /// Shared cache holding this guard's in-flight reservation.
+    replay_cache: ReplayCache,
+    /// SHA-256 digest of the verified `(timestamp, body, signature)` tuple.
+    digest: [u8; 32],
+    /// Whether the reservation has been promoted into the committed cache.
+    committed: std::cell::Cell<bool>,
+}
+
+impl QqCallbackReplay {
+    /// Promote the reservation into the committed replay cache.
+    pub fn commit(&self) {
+        if self.committed.replace(true) {
+            return;
+        }
+        self.replay_cache
+            .commit_reserved_digest(self.digest, OffsetDateTime::now_utc());
+    }
+}
+
+impl fmt::Debug for QqCallbackReplay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("QqCallbackReplay")
+            .field("digest", &"[REDACTED]")
+            .field("committed", &self.committed.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for QqCallbackReplay {
+    fn drop(&mut self) {
+        if !self.committed.get() {
+            self.replay_cache.rollback_reserved_digest(&self.digest);
+        }
+    }
 }
 
 /// QQ Bot adapter implementing [`PlatformAdapter`].
@@ -820,6 +942,76 @@ impl QqAdapter {
         self.config.ed25519_public_key.as_ref().map(public_key_hex)
     }
 
+    /// Digest a statelessly verified Ed25519 webhook signature over
+    /// `timestamp + body`, or `None` when verification fails.
+    ///
+    /// Verification is replay-state-free: the returned digest is only
+    /// recorded when the caller commits it through
+    /// [`QqAdapter::commit_callback_replay`] or the recording
+    /// `verify_ed25519_signature_at` wrapper.
+    fn ed25519_signature_digest(
+        &self,
+        timestamp: &str,
+        body: &[u8],
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> Option<[u8; 32]> {
+        let public_key = self.config.ed25519_public_key.as_ref()?;
+        let decoded = decode_signature(signature)?;
+        let timestamp = timestamp.trim();
+        if !timestamp_is_fresh(timestamp, now) {
+            return None;
+        }
+        let mut message = Vec::with_capacity(timestamp.len().saturating_add(body.len()));
+        message.extend_from_slice(timestamp.as_bytes());
+        message.extend_from_slice(body);
+        ed25519_verify(public_key, &message, &decoded)
+            .then(|| replay_digest(timestamp, body, &decoded))
+    }
+
+    /// Digest a statelessly verified HMAC-SHA256 webhook signature over
+    /// `timestamp + body`, or `None` when verification fails.
+    fn hmac_signature_digest(
+        &self,
+        timestamp: &str,
+        body: &[u8],
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> Option<[u8; 32]> {
+        let signature = signature.trim();
+        if signature.is_empty() || signature.len() > MAX_SIGNATURE_CHARS {
+            return None;
+        }
+        let timestamp = timestamp.trim();
+        if !timestamp_is_fresh(timestamp, now) {
+            return None;
+        }
+        let provided = hex::decode(signature).ok()?;
+        let mut mac =
+            HmacSha256::new_from_slice(self.config.webhook_secret.as_str().as_bytes()).ok()?;
+        mac.update(timestamp.as_bytes());
+        mac.update(body);
+        let expected = mac.finalize().into_bytes();
+        Redactor::constant_time_eq(expected.as_slice(), provided.as_slice())
+            .then(|| replay_digest(timestamp, body, &provided))
+    }
+
+    /// Digest a statelessly verified webhook signature, or `None` when
+    /// verification fails.
+    fn signature_digest(
+        &self,
+        timestamp: &str,
+        body: &[u8],
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> Option<[u8; 32]> {
+        if self.config.ed25519_public_key.is_some() {
+            self.ed25519_signature_digest(timestamp, body, signature, now)
+        } else {
+            self.hmac_signature_digest(timestamp, body, signature, now)
+        }
+    }
+
     /// Verify an Ed25519 webhook signature over `timestamp + body`.
     ///
     /// The verified tuple is recorded in the replay cache, so presenting the
@@ -831,23 +1023,8 @@ impl QqAdapter {
         signature: &str,
         now: OffsetDateTime,
     ) -> bool {
-        let Some(public_key) = self.config.ed25519_public_key.as_ref() else {
-            return false;
-        };
-        let Some(signature) = decode_signature(signature) else {
-            return false;
-        };
-        let timestamp = timestamp.trim();
-        if !timestamp_is_fresh(timestamp, now) {
-            return false;
-        }
-        let mut message = Vec::with_capacity(timestamp.len().saturating_add(body.len()));
-        message.extend_from_slice(timestamp.as_bytes());
-        message.extend_from_slice(body);
-        ed25519_verify(public_key, &message, &signature)
-            && self
-                .replay_cache
-                .check_and_record(timestamp, body, &signature, now)
+        self.ed25519_signature_digest(timestamp, body, signature, now)
+            .is_some_and(|digest| self.replay_cache.check_and_record_digest(digest, now))
     }
 
     /// Verify an HMAC-SHA256 webhook signature over `timestamp + body`.
@@ -861,29 +1038,8 @@ impl QqAdapter {
         signature: &str,
         now: OffsetDateTime,
     ) -> bool {
-        let signature = signature.trim();
-        if signature.is_empty() || signature.len() > MAX_SIGNATURE_CHARS {
-            return false;
-        }
-        let timestamp = timestamp.trim();
-        if !timestamp_is_fresh(timestamp, now) {
-            return false;
-        }
-        let Ok(provided) = hex::decode(signature) else {
-            return false;
-        };
-        let Ok(mut mac) =
-            HmacSha256::new_from_slice(self.config.webhook_secret.as_str().as_bytes())
-        else {
-            return false;
-        };
-        mac.update(timestamp.as_bytes());
-        mac.update(body);
-        let expected = mac.finalize().into_bytes();
-        Redactor::constant_time_eq(expected.as_slice(), provided.as_slice())
-            && self
-                .replay_cache
-                .check_and_record(timestamp, body, &provided, now)
+        self.hmac_signature_digest(timestamp, body, signature, now)
+            .is_some_and(|digest| self.replay_cache.check_and_record_digest(digest, now))
     }
 
     /// Verify a webhook signature using Ed25519 when configured, otherwise
@@ -905,6 +1061,49 @@ impl QqAdapter {
     /// Verify a webhook signature using the current clock.
     pub fn verify_webhook_signature(&self, timestamp: &str, body: &[u8], signature: &str) -> bool {
         self.verify_webhook_signature_at(timestamp, body, signature, OffsetDateTime::now_utc())
+    }
+
+    /// Verify a webhook signature and atomically reserve its replay key.
+    ///
+    /// The guard blocks both committed and concurrently in-flight duplicates.
+    /// Commit it after sender authorization and ingress admission, or drop it
+    /// to release the key for a legitimate retry.
+    pub fn check_webhook_signature_at(
+        &self,
+        timestamp: &str,
+        body: &[u8],
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> Option<QqCallbackReplay> {
+        let digest = self.signature_digest(timestamp, body, signature, now)?;
+        if !self.replay_cache.reserve_digest(digest, now) {
+            return None;
+        }
+        Some(QqCallbackReplay {
+            replay_cache: self.replay_cache.clone(),
+            digest,
+            committed: std::cell::Cell::new(false),
+        })
+    }
+
+    /// Verify and reserve a webhook signature using the current clock.
+    ///
+    /// See [`QqAdapter::check_webhook_signature_at`].
+    pub fn check_webhook_signature(
+        &self,
+        timestamp: &str,
+        body: &[u8],
+        signature: &str,
+    ) -> Option<QqCallbackReplay> {
+        self.check_webhook_signature_at(timestamp, body, signature, OffsetDateTime::now_utc())
+    }
+
+    /// Commit a webhook reservation after authorization and queue admission.
+    ///
+    /// [`QqCallbackReplay::commit`] promotes the reservation and records the
+    /// digest under one cache lock, and repeated calls are no-ops.
+    pub fn commit_callback_replay(&self, replay: &QqCallbackReplay) {
+        replay.commit();
     }
 
     /// Alias for [`QqAdapter::verify_webhook_signature`].
@@ -1764,6 +1963,34 @@ mod tests {
     }
 
     #[test]
+    fn register_redaction_covers_every_qq_credential() {
+        let seed = test_seed();
+        let config = QqConfig::new("1024", test_secret("app-secret"), test_secret("webhook"))
+            .unwrap()
+            .with_access_token(test_secret("access"))
+            .unwrap()
+            .with_ed25519_seed_hex(&seed)
+            .unwrap();
+        let mut scope = hermes_core::SecretScope::in_memory();
+        config.register_redaction(&mut scope).unwrap();
+        let redacted = scope.redact(&format!(
+            "{} {} {} {}",
+            test_secret("app-secret"),
+            test_secret("webhook"),
+            test_secret("access"),
+            seed
+        ));
+        assert!(!redacted.contains(&test_secret("app-secret")), "{redacted}");
+        assert!(!redacted.contains(&test_secret("webhook")), "{redacted}");
+        assert!(!redacted.contains(&test_secret("access")), "{redacted}");
+        assert!(!redacted.contains(&seed), "{redacted}");
+        assert!(scope.get("QQ_BOT_SECRET").is_some());
+        assert!(scope.get("QQ_WEBHOOK_SECRET").is_some());
+        assert!(scope.get("QQ_ED25519_SEED").is_some());
+        assert!(scope.get("QQ_ACCESS_TOKEN").is_some());
+    }
+
+    #[test]
     fn default_config_uses_official_token_and_messaging_endpoints() {
         let config =
             QqConfig::new("1024", test_secret("app-secret"), test_secret("webhook")).unwrap();
@@ -1884,23 +2111,145 @@ mod tests {
         assert!(!adapter.verify_hmac_signature_at(&timestamp, body, &signature, now));
     }
 
+    /// Whether a verified webhook tuple is fresh, recording it when it is.
+    fn cache_check_and_record(
+        cache: &ReplayCache,
+        timestamp: &str,
+        body: &[u8],
+        signature: &[u8],
+        now: OffsetDateTime,
+    ) -> bool {
+        cache.check_and_record_digest(replay_digest(timestamp, body, signature), now)
+    }
+
     #[test]
     fn replay_cache_prunes_expired_entries_and_evicts_oldest() {
         let cache = ReplayCache::new(QQ_REPLAY_TTL_SECS, 2);
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
-        assert!(cache.check_and_record("1000", b"body", b"sig-a", now));
-        assert!(!cache.check_and_record("1000", b"body", b"sig-a", now));
-        assert!(cache.check_and_record("1001", b"body", b"sig-b", now));
+        assert!(cache_check_and_record(
+            &cache, "1000", b"body", b"sig-a", now
+        ));
+        assert!(!cache_check_and_record(
+            &cache, "1000", b"body", b"sig-a", now
+        ));
+        assert!(cache_check_and_record(
+            &cache, "1001", b"body", b"sig-b", now
+        ));
         // Exceeding the cap evicts the oldest entry, which can then be
         // recorded again.
-        assert!(cache.check_and_record("1002", b"body", b"sig-c", now));
-        assert!(cache.check_and_record("1000", b"body", b"sig-a", now));
+        assert!(cache_check_and_record(
+            &cache, "1002", b"body", b"sig-c", now
+        ));
+        assert!(cache_check_and_record(
+            &cache, "1000", b"body", b"sig-a", now
+        ));
         // Entries expire after the TTL and no longer block.
         let later = now + time::Duration::seconds(QQ_REPLAY_TTL_SECS + 1);
-        assert!(cache.check_and_record("1000", b"body", b"sig-a", later));
+        assert!(cache_check_and_record(
+            &cache, "1000", b"body", b"sig-a", later
+        ));
         // Distinct tuples never collide.
-        assert!(cache.check_and_record("1000", b"body", b"sig-d", later));
-        assert!(cache.check_and_record("1000", b"other", b"sig-d", later));
+        assert!(cache_check_and_record(
+            &cache, "1000", b"body", b"sig-d", later
+        ));
+        assert!(cache_check_and_record(
+            &cache, "1000", b"other", b"sig-d", later
+        ));
+    }
+
+    #[test]
+    fn deferred_webhook_replay_keys_commit_or_roll_back_cleanly() {
+        let adapter = default_adapter();
+        let secret = test_secret("webhook");
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let body = br#"{"op":0,"t":"MESSAGE_CREATE"}"#;
+        let timestamp = now.unix_timestamp().to_string();
+        let signature = hmac_signature(secret.as_str(), &timestamp, body);
+
+        let replay = adapter
+            .check_webhook_signature_at(&timestamp, body, &signature, now)
+            .expect("fresh webhook returns a reservation");
+        assert!(format!("{replay:?}").contains("[REDACTED]"));
+        assert!(
+            adapter
+                .check_webhook_signature_at(&timestamp, body, &signature, now)
+                .is_none(),
+            "an in-flight duplicate must be rejected"
+        );
+        drop(replay);
+        let replay = adapter
+            .check_webhook_signature_at(&timestamp, body, &signature, now)
+            .expect("dropping the first guard releases its reservation");
+
+        adapter.commit_callback_replay(&replay);
+        let committed = adapter.replay_cache.locked_state().entries.len();
+        adapter.commit_callback_replay(&replay);
+        assert_eq!(adapter.replay_cache.locked_state().entries.len(), committed);
+        assert!(
+            adapter
+                .check_webhook_signature_at(&timestamp, body, &signature, now)
+                .is_none(),
+            "committed webhook must fail the duplicate check"
+        );
+        assert!(!adapter.verify_hmac_signature_at(&timestamp, body, &signature, now));
+    }
+
+    #[test]
+    fn concurrent_identical_webhooks_share_one_reservation() {
+        let adapter = default_adapter();
+        let secret = test_secret("webhook");
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let body = br#"{"op":0,"t":"MESSAGE_CREATE"}"# as &[u8];
+        let timestamp = now.unix_timestamp().to_string();
+        let signature = hmac_signature(secret.as_str(), &timestamp, body);
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let adapter = adapter.clone();
+            let timestamp = timestamp.clone();
+            let signature = signature.clone();
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                adapter.check_webhook_signature_at(&timestamp, body, &signature, now)
+            }));
+        }
+        let reservations = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("verification thread completes"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reservations.iter().filter(|entry| entry.is_some()).count(),
+            1
+        );
+        drop(reservations);
+        assert!(
+            adapter
+                .check_webhook_signature_at(&timestamp, body, &signature, now)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ed25519_seed_and_public_key_helpers_report_the_configured_material() {
+        let seed = test_seed();
+        let config = QqConfig::new("1024", test_secret("app-secret"), test_secret("webhook"))
+            .unwrap()
+            .with_ed25519_seed_hex(&seed)
+            .unwrap();
+        assert!(config.has_ed25519());
+        assert!(config.has_ed25519_seed());
+        let seed_bytes: [u8; 32] = hex::decode(&seed).unwrap().try_into().unwrap();
+        let public = hex::encode(ed25519_public_key(&seed_bytes).unwrap());
+        let verify_only = QqConfig::new("1024", test_secret("app-secret"), test_secret("webhook"))
+            .unwrap()
+            .with_ed25519_public_key_hex(&public)
+            .unwrap();
+        assert!(verify_only.has_ed25519());
+        assert!(
+            !verify_only.has_ed25519_seed(),
+            "a bare public key cannot sign opcode 13 challenges"
+        );
     }
 
     #[test]
