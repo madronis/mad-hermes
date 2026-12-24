@@ -2707,12 +2707,13 @@ fn scan_tag_token(bytes: &[u8], index: usize) -> (usize, bool) {
 
 /// Reports whether `bytes` starts with a YAML document marker at column 0.
 ///
-/// A marker is `---` or `...` followed by a space, a tab, or end of line.
+/// A marker is `---` or `...` followed by a space, a tab, a line break, or
+/// end of line.
 fn is_document_marker(bytes: &[u8]) -> bool {
     (bytes.starts_with(b"---") || bytes.starts_with(b"..."))
         && bytes
             .get(3)
-            .is_none_or(|byte| matches!(*byte, b' ' | b'\t'))
+            .is_none_or(|byte| matches!(*byte, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 /// Scalar context of the pre-parse alias scanner.
@@ -2863,6 +2864,20 @@ impl AliasScanner {
             }
             return Ok(());
         }
+        let document_marker = self.scalar != ScalarMode::Single
+            && self.scalar != ScalarMode::Double
+            && is_document_marker(bytes);
+        if document_marker {
+            self.scalar = ScalarMode::None;
+            self.escaped = false;
+            self.boundary = Boundary::Whitespace;
+            self.can_start_quote = true;
+            self.flow_depth = 0;
+            self.plain_continuation = None;
+            self.block_scalar = None;
+            self.pending_block_indent = None;
+        }
+        let start_index = if document_marker { 3 } else { 0 };
         let line_indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
         let comment_only = self.scalar != ScalarMode::Single
             && self.scalar != ScalarMode::Double
@@ -2885,10 +2900,11 @@ impl AliasScanner {
         let mut value_base_indent = continuation_base.unwrap_or(line_indent);
         self.plain_continuation = None;
         let mut line_context = LineContext {
-            first_key_col: first_key_column(line),
+            first_key_col: first_key_column(&line[start_index..])
+                .map(|column| column + start_index),
             ..LineContext::default()
         };
-        let mut index = 0;
+        let mut index = start_index;
         while index < bytes.len() {
             if self.advance_quote(bytes, &mut index) {
                 continue;
@@ -5821,6 +5837,56 @@ mod tests {
                 "{unterminated:?}"
             );
         }
+    }
+
+    #[test]
+    fn yaml_document_marker_desync_attacks_are_rejected_before_deserialization() {
+        let alias_attacks = [
+            "--- \"a: |\n  \": &a [\"x\", \"x\"]\n  b: *a\n",
+            "--- 'a: |\n  ': &a [\"x\", \"x\"]\n  b: *a\n",
+            "--- &a val\n",
+            "--- *a\n",
+            "--- !tag \"a: |\n  \": &a [1]\n  b: *a\n",
+            "... &a val\n",
+            "... \"a: |\n  \": &a [1]\n  b: *a\n",
+        ];
+        for attack in alias_attacks {
+            assert_eq!(
+                parse_strict_yaml(attack).err(),
+                Some("YAML anchors and aliases are not allowed"),
+                "{attack:?}"
+            );
+            assert_eq!(mcp_env_secret_count(attack, "mcp.yaml"), 1, "{attack:?}");
+        }
+
+        let merge_attacks = ["--- << : *a\n", "... <<: *a\n"];
+        for attack in merge_attacks {
+            assert_eq!(
+                parse_strict_yaml(attack).err(),
+                Some("YAML merge keys are not allowed"),
+                "{attack:?}"
+            );
+            assert_eq!(mcp_env_secret_count(attack, "mcp.yaml"), 1, "{attack:?}");
+        }
+
+        let benign = "---\nkey: value\n...\n";
+        let parsed = parse_strict_yaml(benign).unwrap();
+        assert_eq!(
+            parsed
+                .as_object()
+                .and_then(|object| object.get("key"))
+                .and_then(Value::as_str),
+            Some("value")
+        );
+        assert_eq!(mcp_env_secret_count(benign, "mcp.yaml"), 0);
+
+        let root_block_scalar = "--- |\n  literal &anchor *alias <<: merge\n";
+        assert!(
+            parse_strict_yaml(root_block_scalar).is_ok(),
+            "root block scalar after document marker must remain literal: {:?}",
+            parse_strict_yaml(root_block_scalar).err()
+        );
+        assert_eq!(mcp_env_secret_count(root_block_scalar, "mcp.yaml"), 0);
     }
 
     #[test]

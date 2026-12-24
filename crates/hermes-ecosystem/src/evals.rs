@@ -1,6 +1,6 @@
 //! JSONL evaluation suite loader, bounded-concurrency batch runner, and metric reporting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,15 +27,61 @@ pub const MAX_EVAL_CASES: usize = 10_000;
 /// Maximum compiled regular expression size in bytes (256 KiB).
 const MAX_EVAL_REGEX_SIZE_BYTES: usize = 256 * 1024;
 
+/// Maximum number of compiled regular expressions retained by a batch cache.
+const MAX_EVAL_REGEX_CACHE_ENTRIES: usize = 64;
+
 fn compile_bounded_regex(pattern: &str, case_id: &str) -> HermesResult<Regex> {
     RegexBuilder::new(pattern)
         .size_limit(MAX_EVAL_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_EVAL_REGEX_SIZE_BYTES)
         .build()
         .map_err(|err| {
             HermesError::Validation(format!(
                 "eval case '{case_id}' has invalid expected_regex '{pattern}': {err}"
             ))
         })
+}
+
+/// FIFO cache of compiled evaluation regular expressions with a hard entry cap.
+#[derive(Default)]
+struct RegexCache {
+    entries: HashMap<String, Arc<Regex>>,
+    order: VecDeque<String>,
+}
+
+impl RegexCache {
+    /// Return a cached regex or compile and insert one, evicting the oldest
+    /// entry before insertion when the cache is full.
+    fn get_or_compile(&mut self, pattern: &str, case_id: &str) -> HermesResult<Arc<Regex>> {
+        if let Some(compiled) = self.entries.get(pattern) {
+            return Ok(Arc::clone(compiled));
+        }
+        let compiled = Arc::new(compile_bounded_regex(pattern, case_id)?);
+        self.evict_oldest_if_full();
+        self.entries
+            .insert(pattern.to_owned(), Arc::clone(&compiled));
+        self.order.push_back(pattern.to_owned());
+        Ok(compiled)
+    }
+
+    fn evict_oldest_if_full(&mut self) {
+        if self.entries.len() < MAX_EVAL_REGEX_CACHE_ENTRIES {
+            return;
+        }
+        if let Some(oldest) = self.order.pop_front() {
+            self.entries.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_pattern(&self, pattern: &str) -> bool {
+        self.entries.contains_key(pattern)
+    }
 }
 
 /// Single evaluation test case loaded from a JSONL evaluation suite.
@@ -453,18 +499,15 @@ impl BatchRunner {
                 "eval batch exceeds maximum case count ({MAX_EVAL_CASES})"
             )));
         }
-        let mut regex_cache: HashMap<String, Arc<Regex>> = HashMap::new();
+        let mut regex_cache = RegexCache::default();
         for case in &cases {
             if case.id.trim().is_empty() {
                 return Err(HermesError::Validation(
                     "eval case 'id' must not be empty".to_owned(),
                 ));
             }
-            if let Some(pattern) = case.expected_regex.as_deref()
-                && !regex_cache.contains_key(pattern)
-            {
-                let compiled = compile_bounded_regex(pattern, &case.id)?;
-                regex_cache.insert(pattern.to_owned(), Arc::new(compiled));
+            if let Some(pattern) = case.expected_regex.as_deref() {
+                let _ = regex_cache.get_or_compile(pattern, &case.id)?;
             }
         }
 
@@ -498,7 +541,8 @@ impl BatchRunner {
             let compiled_regex = case
                 .expected_regex
                 .as_deref()
-                .and_then(|pattern| regex_cache.get(pattern).cloned());
+                .map(|pattern| regex_cache.get_or_compile(pattern, &case.id))
+                .transpose()?;
 
             join_set.spawn(async move {
                 let _permit = permit;
@@ -571,7 +615,10 @@ mod tests {
     use hermes_core::HermesError;
     use tokio::sync::Semaphore;
 
-    use super::{BatchRunner, EvalCase, EvalRunner, MAX_EVAL_CASES};
+    use super::{
+        BatchRunner, EvalCase, EvalRunner, MAX_EVAL_CASES, MAX_EVAL_REGEX_CACHE_ENTRIES,
+        MAX_EVAL_REGEX_SIZE_BYTES, RegexCache, compile_bounded_regex,
+    };
 
     #[test]
     fn parse_jsonl_rejects_more_than_max_eval_cases() {
@@ -634,6 +681,97 @@ mod tests {
             EvalRunner::new().evaluate_output(&case, "a", 1),
             Err(HermesError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn compile_bounded_regex_applies_nfa_and_dfa_limits() {
+        assert_eq!(MAX_EVAL_REGEX_SIZE_BYTES, 256 * 1024);
+        let regex = compile_bounded_regex(r"^ok-\d+$", "regex-limits").unwrap();
+        assert!(regex.is_match("ok-42"));
+        assert!(!regex.is_match("not-ok"));
+        assert!(matches!(
+            compile_bounded_regex("a{1000}{1000}", "regex-limits"),
+            Err(HermesError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn bounded_regex_cache_evicts_fifo_entries() {
+        let mut cache = RegexCache::default();
+        let extra_entries = 8;
+        let total = MAX_EVAL_REGEX_CACHE_ENTRIES + extra_entries;
+        for index in 0..total {
+            let pattern = format!("^value-{index}$");
+            let case_id = format!("case-{index}");
+            let _ = cache.get_or_compile(&pattern, &case_id).unwrap();
+            assert!(cache.entry_count() <= MAX_EVAL_REGEX_CACHE_ENTRIES);
+        }
+        assert_eq!(cache.entry_count(), MAX_EVAL_REGEX_CACHE_ENTRIES);
+        assert!(!cache.contains_pattern("^value-0$"));
+        assert!(
+            cache.contains_pattern(&format!("^value-{}$", total.saturating_sub(1))),
+            "newest cache entry must remain resident"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_runner_handles_more_unique_regexes_than_cache_capacity() {
+        let case_count = MAX_EVAL_REGEX_CACHE_ENTRIES + 32;
+        let cases: Vec<EvalCase> = (0..case_count)
+            .map(|index| EvalCase {
+                id: format!("c{index}"),
+                prompt: format!("ok-{index}"),
+                expected_contains: Vec::new(),
+                expected_regex: Some(format!("^ok-{index}$")),
+                tags: Vec::new(),
+            })
+            .collect();
+        let callback =
+            Arc::new(|case: EvalCase| async move { Ok::<String, HermesError>(case.prompt) });
+        let report = BatchRunner::new(4)
+            .unwrap()
+            .run(cases, callback)
+            .await
+            .unwrap();
+        assert_eq!(report.total, case_count);
+        assert_eq!(report.passed, case_count);
+        assert_eq!(report.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn batch_runner_validates_all_regexes_before_running_callbacks() {
+        let cases = vec![
+            EvalCase {
+                id: "valid".to_owned(),
+                prompt: "hi".to_owned(),
+                expected_contains: Vec::new(),
+                expected_regex: Some("^ok$".to_owned()),
+                tags: Vec::new(),
+            },
+            EvalCase {
+                id: "invalid".to_owned(),
+                prompt: "hi".to_owned(),
+                expected_contains: Vec::new(),
+                expected_regex: Some("a{1000}{1000}".to_owned()),
+                tags: Vec::new(),
+            },
+        ];
+        let executed = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&executed);
+        let callback = Arc::new(move |_case: EvalCase| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok::<String, HermesError>("ok".to_owned())
+            }
+        });
+        let error = BatchRunner::new(2)
+            .unwrap()
+            .run(cases, callback)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Validation(_)), "{error:?}");
+        assert_eq!(executed.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

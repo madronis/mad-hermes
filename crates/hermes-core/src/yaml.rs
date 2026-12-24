@@ -351,6 +351,20 @@ pub fn reject_yaml_aliases(yaml: &str) -> HermesResult<()> {
             index = state.step_quote(bytes, index, delimiter);
             continue;
         }
+        if state.quote.is_none()
+            && !state.comment
+            && state.block_scalar.is_none()
+            && index == state.line_start
+            && is_yaml_document_marker(bytes, index)
+        {
+            state.reset_line(index);
+            state.flow_depth = 0;
+            state.escaped = false;
+            state.last_token = LastToken::ValueStart;
+            state.line_phase = LinePhase::AfterDash;
+            index += 3;
+            continue;
+        }
         if matches!(byte, b'\n' | b'\r') {
             index = skip_ascii_line_break(bytes, index);
             state.finish_line(index);
@@ -408,6 +422,16 @@ fn skip_ascii_line_break(bytes: &[u8], index: usize) -> usize {
 
 fn is_yaml_space_or_eol(byte: Option<u8>) -> bool {
     byte.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+/// Reports whether `bytes[index..]` starts with a YAML document marker at
+/// column 0.
+fn is_yaml_document_marker(bytes: &[u8], index: usize) -> bool {
+    let Some(rest) = bytes.get(index..) else {
+        return false;
+    };
+    (rest.starts_with(b"---") || rest.starts_with(b"..."))
+        && is_yaml_space_or_eol(bytes.get(index.saturating_add(3)).copied())
 }
 
 fn is_yaml_anchor_start(byte: Option<u8>) -> bool {
@@ -516,6 +540,55 @@ mod tests {
             assert!(
                 matches!(reject_yaml_aliases(yaml), Err(HermesError::Security(_))),
                 "must be rejected:\n{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_document_marker_quote_desync_and_anchor_payloads() {
+        let alias_attacks = [
+            "--- \"a: |\n  \": &a [\"x\", \"x\"]\n  b: *a\n",
+            "--- 'a: |\n  ': &a [\"x\", \"x\"]\n  b: *a\n",
+            "--- &a val\n",
+            "--- *a\n",
+            "--- !tag \"a: |\n  \": &a [1]\n  b: *a\n",
+            "... &a val\n",
+            "... \"a: |\n  \": &a [1]\n  b: *a\n",
+        ];
+        for yaml in alias_attacks {
+            assert!(
+                matches!(
+                    reject_yaml_aliases(yaml),
+                    Err(HermesError::Security(message))
+                        if message.contains("anchors and aliases")
+                ),
+                "must reject document-marker alias payload:\n{yaml}"
+            );
+        }
+
+        for yaml in ["--- << : *a\n", "... <<: *a\n"] {
+            assert!(
+                matches!(
+                    reject_yaml_aliases(yaml),
+                    Err(HermesError::Security(message)) if message.contains("merge keys")
+                ),
+                "must reject document-marker merge payload:\n{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_benign_yaml_document_markers_and_root_block_scalars() {
+        let cases = [
+            "---\nkey: value\n...\n",
+            "---\nkey: value\n...",
+            "--- |\n  literal &anchor *alias <<: merge\n",
+            "--- |\n  literal\n...\nnext: ok\n",
+        ];
+        for yaml in cases {
+            assert!(
+                reject_yaml_aliases(yaml).is_ok(),
+                "must allow benign document markers:\n{yaml}"
             );
         }
     }
