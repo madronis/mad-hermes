@@ -29,6 +29,20 @@ memory, Kanban cards, schedules, and configuration are durable and profile-scope
 every tool and network invocation crosses explicit approval, confinement, and fail-closed
 SSRF boundaries.
 
+## Quickstart
+
+**Prerequisites:** Git, [Rust `1.100+`](https://rustup.rs/) (Edition 2024; pinned to `1.100.1` via `rust-toolchain.toml`), and [Node.js `20.19+`](https://nodejs.org/) (`npm`) for the Web Dashboard.
+
+```bash
+git clone https://github.com/madronis/mad-hermes.git && cd mad-hermes
+cargo build --release --locked --bin hermes
+npm --prefix web ci && npm --prefix web run build
+./target/release/hermes web serve --bind 127.0.0.1 --port 8787 >/dev/null 2>&1 &
+./target/release/hermes
+```
+
+This builds the single release binary and React 19 dashboard, starts the Web Dashboard at `http://127.0.0.1:8787` (using an auto-created per-profile gateway token), and opens the Ratatui Terminal UI. Configure a provider API key (see [`docs/site/src/quickstart.md`](docs/site/src/quickstart.md)) and run `./target/release/hermes setup` to initialize your profile before chatting.
+
 ## Verified comparison with upstream
 
 ![Mad Hermes vs Upstream Hermes Agent - Verified Comparison](docs/assets/comparison-histogram.svg)
@@ -298,7 +312,7 @@ strips TUI color without losing visual hierarchy.
 | `F1` | Open keyboard shortcut help. |
 | `Esc` | Cancel an active turn or dismiss the active overlay. |
 
-## Quickstart
+## Build, verify, and container
 
 Hermes requires Rust `1.100+` (Edition 2024; the repository pins `1.100.1` via
 `rust-toolchain.toml`). Building the optional React 19 Web Dashboard requires Node.js
