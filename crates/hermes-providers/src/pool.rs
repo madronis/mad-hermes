@@ -610,11 +610,14 @@ impl CredentialPool {
     ///
     /// This mirrors the optimistic API-key fallback path: the cursor row is
     /// tried first, followed by the remaining rows. Dead rows, opted-out rows,
-    /// blank values, and rows using a non-API-key authentication scheme (OAuth
-    /// grants and bearer tokens) are skipped. A cooling-down row is still
+    /// blank values, rows using a non-API-key authentication scheme (OAuth
+    /// grants and bearer tokens), and rows constrained to a specific endpoint
+    /// are skipped: an endpoint-constrained key may only serve that endpoint,
+    /// so it must never leak to the provider's default or unrelated endpoints
+    /// through an unconstrained candidate list. A cooling-down row is still
     /// returned because API-key fallback selection does not treat a rate limit
-    /// as a signed-out credential; callers that need a request-ready key should
-    /// use [`Self::next_key`] instead.
+    /// as a signed-out credential; callers that need a request-ready key
+    /// should use [`Self::next_key`] instead.
     #[must_use]
     pub fn api_key_candidates(&self) -> Vec<Zeroizing<String>> {
         let state = self.lock_state();
@@ -628,6 +631,7 @@ impl CredentialPool {
             if entry.dead
                 || entry.opted_out
                 || entry.key.trim().is_empty()
+                || entry.base_url.is_some()
                 || entry.auth_type != CredentialAuthType::ApiKey
             {
                 continue;
@@ -2018,6 +2022,38 @@ mod tests {
             pool.next_key().as_deref().map(String::as_str),
             Some("oauth-grant")
         );
+    }
+
+    /// An endpoint-constrained row is never returned by the unconstrained
+    /// candidate list: its key may only serve its own endpoint, so leaking it
+    /// to the provider default or an unrelated endpoint would expose the
+    /// credential outside its bound scope.
+    #[test]
+    fn api_key_candidates_skip_endpoint_constrained_rows() {
+        let pool = CredentialPool::from_credentials(vec![
+            azure("key-az"),
+            PooledCredential::new(key("unscoped-key")),
+        ]);
+        assert_eq!(
+            pool.api_key_candidates()
+                .iter()
+                .map(|key| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["unscoped-key"]
+        );
+
+        // The scoped row is still served for the endpoint it is bound to.
+        assert_eq!(
+            pool.next_key_for_endpoint(SESSION)
+                .as_deref()
+                .map(String::as_str),
+            Some("key-az")
+        );
+
+        // A pool of only endpoint-constrained rows has no unconstrained
+        // candidate for the provider default.
+        let scoped = CredentialPool::from_credentials(vec![azure("scoped-only")]);
+        assert_eq!(scoped.api_key_candidates().len(), 0);
     }
 
     #[test]

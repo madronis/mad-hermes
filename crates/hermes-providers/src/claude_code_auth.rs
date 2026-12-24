@@ -121,6 +121,9 @@ const MIN_REDACTED_RUN_CHARS: usize = 24;
 #[cfg_attr(all(not(target_os = "macos"), not(test)), allow(dead_code))]
 const MAX_SECURITY_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Largest `config.yaml` read while resolving the adoption policy.
+const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Wall-clock ceiling for one `security` subprocess invocation.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SECURITY_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -330,35 +333,87 @@ impl ClaudeCodeAdoptionPolicy {
 }
 
 /// Reads a bounded `config.yaml` for the adoption key.
+///
+/// Symlinks and non-regular files are refused, and the read never exceeds
+/// [`MAX_CONFIG_BYTES`] even when the file grows between the metadata check and
+/// the read: a swapped or oversized configuration reads as absent, leaving the
+/// environment override and the upstream default to decide the policy.
 fn read_config_text(path: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
+    let link_metadata = std::fs::symlink_metadata(path).ok()?;
+    if link_metadata.file_type().is_symlink() || !link_metadata.is_file() {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    let file = std::fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > MAX_CONFIG_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Strips a trailing YAML comment from one configuration line.
+///
+/// A `#` starts a comment only outside single- or double-quoted spans, and only
+/// when it is preceded by whitespace or starts the line, matching the YAML
+/// plain-scalar rule: a `#` glued to a value (`false#keep`) is part of it. A `#`
+/// inside quotes never truncates the value, and inside double quotes a
+/// backslash escapes the following character so an escaped quote cannot end the
+/// quoted span early.
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single_quotes = false;
+    let mut in_double_quotes = false;
+    let mut escaped = false;
+    let mut previous_was_space = true;
+    for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            previous_was_space = false;
+            continue;
+        }
+        match character {
+            '\'' if !in_double_quotes => in_single_quotes = !in_single_quotes,
+            '"' if !in_single_quotes => in_double_quotes = !in_double_quotes,
+            '\\' if in_double_quotes => escaped = true,
+            '#' if !in_single_quotes && !in_double_quotes && previous_was_space => {
+                return &line[..index];
+            }
+            _ => {}
+        }
+        previous_was_space = character.is_whitespace();
+    }
+    line
 }
 
 /// Finds `auth.adopt_external_logins` in a configuration document.
 ///
 /// A full YAML parse would pull in the whole configuration schema for one
-/// boolean, so this scans only the `auth:` block mapping: the key at the
-/// indentation of the block's direct children (`adopt_external_logins: no`).
-/// Comments, nested blocks, and non-boolean values are ignored so a malformed
-/// entry leaves the upstream default (enabled) in place.
+/// boolean, so this scans only the top-level `auth:` block mapping: the key at
+/// the indentation of the block's direct children (`adopt_external_logins: no`).
+/// Only a column-zero `auth:` opens the block, so an `auth:` mapping nested
+/// inside another section never applies. Comments, nested blocks, and
+/// non-boolean values are ignored so a malformed entry leaves the upstream
+/// default (enabled) in place.
 #[must_use]
 pub fn declared_adopt_external_logins(config: &str) -> Option<bool> {
     const KEY: &str = "adopt_external_logins";
     let mut in_auth = false;
     let mut child_indent: Option<usize> = None;
     for raw_line in config.lines() {
-        let line = raw_line.trim_end();
+        let line = strip_yaml_comment(raw_line).trim_end();
         let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
         let indent = line.len().saturating_sub(trimmed.len());
         if !in_auth {
-            if trimmed == "auth:" {
+            if indent == 0 && trimmed == "auth:" {
                 in_auth = true;
                 child_indent = None;
             }
@@ -728,14 +783,20 @@ impl KeychainItem {
     ///
     /// The command line hex-encodes the compact JSON payload, so every payload
     /// byte costs two line bytes. A serialization failure reads as unbounded,
-    /// the fail-closed direction for the size guard.
+    /// and an argument that cannot be quoted in one line (a control character
+    /// in the account or service) reads the same way: both are the fail-closed
+    /// direction for the size guard.
     #[must_use]
     pub fn mirror_line_bytes(&self) -> usize {
         let Ok(serialized) = serde_json::to_string(&self.payload) else {
             return usize::MAX;
         };
-        let account_quoted = quote_security_i_argument(&self.account);
-        let service_quoted = quote_security_i_argument(CLAUDE_CODE_KEYCHAIN_SERVICE);
+        let (Some(account_quoted), Some(service_quoted)) = (
+            quote_security_i_argument(&self.account),
+            quote_security_i_argument(CLAUDE_CODE_KEYCHAIN_SERVICE),
+        ) else {
+            return usize::MAX;
+        };
         let prefix = "add-generic-password -U -a ".len()
             + " -s ".len()
             + " -X ".len()
@@ -763,8 +824,16 @@ impl KeychainItem {
 ///
 /// The tokenizer reads double quotes with backslash escapes; the account and
 /// service names appear in the line so their byte length must match what the
-/// tool would read.
-fn quote_security_i_argument(value: &str) -> String {
+/// tool would read. An argument containing a control character (newline,
+/// carriage return, NUL, or any other control code) cannot stay inside one
+/// command line: `security -i` splits its input on lines, so a control
+/// character would break the single-line command framing and run a truncated
+/// fragment as its own command. Quoting therefore refuses such an argument
+/// and returns `None`, the fail-closed result.
+fn quote_security_i_argument(value: &str) -> Option<String> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('"');
     for character in value.chars() {
@@ -774,7 +843,7 @@ fn quote_security_i_argument(value: &str) -> String {
         quoted.push(character);
     }
     quoted.push('"');
-    quoted
+    Some(quoted)
 }
 
 /// The Keychain item exists, or may exist, but could not be read.
@@ -1563,12 +1632,16 @@ pub fn refresh_claude_code_token(
             return ClaudeCodeRefreshOutcome::LoginChanged;
         }
         // Adopt only a DIFFERENT token with a real future expiry; a managed
-        // key (absent expiry) never counts as a committed rotation.
+        // key (absent expiry) never counts as a committed rotation. A token
+        // the store already recorded as spent by an uncommitted rotation is
+        // never re-adopted: the spent-rotation verdict is authoritative, so
+        // the refresh path continues instead of serving a dead bearer.
         let current_token = current.access_token();
         if !current_token.is_empty()
             && current_token != selected.access_token()
             && current.expires_at_ms() > 0
             && current.is_token_valid_at(now_ms)
+            && !store.is_rotation_consumed_uncommitted(current_token)
         {
             return ClaudeCodeRefreshOutcome::Adopted(Zeroizing::new(current_token.to_owned()));
         }
@@ -3257,8 +3330,21 @@ fn security_i_add_line(item: &KeychainItem) -> Result<Zeroizing<String>, ClaudeC
     let payload = Zeroizing::new(serde_json::to_vec(&item.payload).map_err(|error| {
         ClaudeCodeCommitError::new(format!("Keychain payload serialization failed: {error}"))
     })?);
-    let account = quote_security_i_argument(item.account());
-    let service = quote_security_i_argument(CLAUDE_CODE_KEYCHAIN_SERVICE);
+    // A control character in an argument would split the `security -i` input
+    // into a truncated command plus trailing fragments, so an unquotable
+    // argument refuses the write before the tool starts.
+    let account = quote_security_i_argument(item.account()).ok_or_else(|| {
+        ClaudeCodeCommitError::keychain_refused(
+            "the Claude Code Keychain item account contains a control character; refusing to \
+             break security -i command framing",
+        )
+    })?;
+    let service = quote_security_i_argument(CLAUDE_CODE_KEYCHAIN_SERVICE).ok_or_else(|| {
+        ClaudeCodeCommitError::keychain_refused(
+            "the Claude Code Keychain service name contains a control character; refusing to \
+             break security -i command framing",
+        )
+    })?;
     let encoded = Zeroizing::new(hex_encode(payload.as_slice()));
     let encoded_str = encoded.as_str();
     let line = Zeroizing::new(format!(
@@ -5374,8 +5460,14 @@ mod tests {
         assert!(padded.too_large_for_rotation());
 
         assert!(KeychainItem::new("bob", json!([])).is_none());
-        assert_eq!(quote_security_i_argument("a\"b"), "\"a\\\"b\"");
-        assert_eq!(quote_security_i_argument("a\\b"), "\"a\\\\b\"");
+        assert_eq!(
+            quote_security_i_argument("a\"b").as_deref(),
+            Some("\"a\\\"b\"")
+        );
+        assert_eq!(
+            quote_security_i_argument("a\\b").as_deref(),
+            Some("\"a\\\\b\"")
+        );
     }
 
     #[test]
@@ -6080,6 +6172,38 @@ mod tests {
                 assert!(!serialized.contains("org-A"), "path {path}");
             }
         }
+    }
+
+    /// A current bearer the store already recorded as spent by an uncommitted
+    /// rotation is never re-adopted: the spent-rotation verdict is
+    /// authoritative, so the refresh continues to the grant path instead of
+    /// serving a dead bearer.
+    #[test]
+    fn refresh_never_adopts_a_consumed_uncommitted_rotation_token() {
+        let old = oauth_login("A0", Some("R0"), 1, Some("acct-A"), None);
+        let fresh = oauth_login("A1", Some("R1"), FUTURE, Some("acct-A"), None);
+        let selected = record_of(&old, ClaudeCodeSource::MacosKeychain);
+
+        // Control: an unspent sibling rotation is adopted under the lock.
+        let store = FakeStore::new(vec![item(plain_item(&fresh))], vec![None]);
+        let ops = FakeOps::empty();
+        match refresh_claude_code_token(&selected, &store, &ops, NOW) {
+            ClaudeCodeRefreshOutcome::Adopted(token) => assert_eq!(token.as_str(), "A1"),
+            other => panic!("expected an adopted rotation, got {other:?}"),
+        }
+        assert_eq!(ops.posted_tokens(), Vec::<String>::new());
+
+        // A current token marked spent by an uncommitted rotation is refused:
+        // no adoption, and its equally spent refresh grant never replays.
+        let spent =
+            FakeStore::new(vec![item(plain_item(&fresh))], vec![None]).with_spent(&["A1", "R1"]);
+        let ops = FakeOps::empty();
+        match refresh_claude_code_token(&selected, &spent, &ops, NOW) {
+            ClaudeCodeRefreshOutcome::Failed { terminal: false } => {}
+            other => panic!("expected a failed refresh, got {other:?}"),
+        }
+        assert_eq!(ops.posted_tokens(), Vec::<String>::new());
+        assert_eq!(ops.commits.get(), 0);
     }
 
     #[test]
@@ -6876,6 +7000,111 @@ mod tests {
                 .with_adoption(false)
                 .write_back_enabled()
         );
+    }
+
+    /// F2: only a top-level `auth:` section applies, and an inline YAML
+    /// comment never hides a declared key: without comment stripping,
+    /// `adopt_external_logins: false # keep disabled` would fail open to the
+    /// upstream default (adoption enabled, write-back enabled).
+    #[test]
+    fn adopt_key_requires_a_top_level_auth_section_and_strips_inline_comments() {
+        // An inline comment on the section header or the value never hides
+        // the declared key.
+        assert_eq!(
+            declared_adopt_external_logins(
+                "auth: # login borrowing\n  adopt_external_logins: false # keep disabled\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            declared_adopt_external_logins(
+                "auth:\n  adopt_external_logins: false # keep disabled\n"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            declared_adopt_external_logins("auth:\n  adopt_external_logins: true # re-enable\n"),
+            Some(true)
+        );
+        // A `#` inside quotes is part of the value, not a comment.
+        assert_eq!(
+            declared_adopt_external_logins("auth:\n  adopt_external_logins: \"false\" # off\n"),
+            Some(false)
+        );
+        // A `#` glued to the value is part of it, so the value stays unknown.
+        assert_eq!(
+            declared_adopt_external_logins("auth:\n  adopt_external_logins: false#keep\n"),
+            None
+        );
+
+        // A nested `auth:` mapping belongs to another section and never
+        // applies, whether or not it carries an inline comment.
+        assert_eq!(
+            declared_adopt_external_logins("mcp:\n  auth:\n    adopt_external_logins: false\n"),
+            None
+        );
+        assert_eq!(
+            declared_adopt_external_logins(
+                "gateway:\n  auth: # nested\n    adopt_external_logins: false\n"
+            ),
+            None
+        );
+        // A deeper `auth:` inside the top-level block stays a nested mapping
+        // of another child, not a second `auth` block.
+        assert_eq!(
+            declared_adopt_external_logins(
+                "auth:\n  mcp:\n    auth:\n      adopt_external_logins: false\n"
+            ),
+            None
+        );
+        // The comment stripping is proven load-bearing: without it the
+        // disabled key would be missed and the policy would fail open.
+        let disabled = ClaudeCodeAdoptionPolicy::from_config_text(
+            "auth:\n  adopt_external_logins: false # keep disabled\n",
+            None,
+        );
+        assert!(!disabled.adoption_enabled());
+        assert!(!disabled.write_back_enabled());
+    }
+
+    /// The configuration read refuses symlinks and non-regular files, and
+    /// never reads past the byte cap: a swapped or oversized file reads as
+    /// absent so the environment override and the upstream default decide.
+    #[test]
+    fn config_reads_refuse_symlinks_and_bound_the_read() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config = directory.path().join("config.yaml");
+
+        std::fs::write(&config, "auth:\n  adopt_external_logins: false\n")
+            .expect("regular config write");
+        assert_eq!(
+            read_config_text(&config).as_deref(),
+            Some("auth:\n  adopt_external_logins: false\n")
+        );
+
+        // A symlink to the same regular file is refused.
+        #[cfg(unix)]
+        {
+            let link = directory.path().join("config-link.yaml");
+            std::os::unix::fs::symlink(&config, &link).expect("config symlink");
+            assert_eq!(read_config_text(&link), None);
+        }
+
+        // A directory is not a regular file.
+        assert_eq!(read_config_text(directory.path()), None);
+
+        // A file over the cap is refused.
+        let oversized = usize::try_from(MAX_CONFIG_BYTES).expect("config cap fits usize") + 1;
+        std::fs::write(&config, vec![b'x'; oversized]).expect("oversized config write");
+        assert_eq!(read_config_text(&config), None);
+
+        // Invalid UTF-8 is refused.
+        std::fs::write(&config, [0xff, 0xfe]).expect("invalid UTF-8 config write");
+        assert_eq!(read_config_text(&config), None);
+
+        // A missing file reads as absent.
+        let missing = directory.path().join("missing.yaml");
+        assert_eq!(read_config_text(&missing), None);
     }
 
     /// F2: a disabled or write-back-less store never spends a refresh token.
@@ -7720,6 +7949,44 @@ mod tests {
         let error = security_i_add_line(&padded).unwrap_err();
         assert!(error.is_keychain_refusal(), "{error}");
         assert!(error.detail().contains("security -i limit"), "{error}");
+    }
+
+    /// A control character in a `security -i` argument (newline, carriage
+    /// return, NUL, or any other control code) refuses the write before the
+    /// tool runs: `security -i` splits its input on lines, so such an account
+    /// would break the single-line command framing and run a truncated
+    /// fragment as its own command.
+    #[test]
+    fn keychain_arguments_with_control_characters_fail_closed() {
+        for account in [
+            "with\nnewline",
+            "with\rreturn",
+            "with\0nul",
+            "with\u{1}control",
+            "with\ttab",
+        ] {
+            let item = KeychainItem::new(
+                account,
+                plain_item(&oauth_login("A0", Some("R0"), FUTURE, Some("acct-A"), None)),
+            )
+            .unwrap();
+            // The size guard reads an unquotable argument as unbounded.
+            assert_eq!(item.mirror_line_bytes(), usize::MAX, "{account:?}");
+            assert!(item.too_large_for_rotation(), "{account:?}");
+            // The line builder refuses before the tool starts.
+            let error = security_i_add_line(&item).unwrap_err();
+            assert!(error.is_keychain_refusal(), "{error}");
+            assert!(error.detail().contains("control character"), "{error}");
+        }
+        // Quoting refuses control characters outright.
+        assert_eq!(quote_security_i_argument("a\nb"), None);
+        assert_eq!(quote_security_i_argument("a\rb"), None);
+        assert_eq!(quote_security_i_argument("a\0b"), None);
+        // An ordinary account still quotes.
+        assert_eq!(
+            quote_security_i_argument("alice").as_deref(),
+            Some("\"alice\"")
+        );
     }
 
     #[test]

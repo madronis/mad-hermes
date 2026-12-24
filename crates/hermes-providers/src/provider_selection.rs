@@ -138,6 +138,10 @@ pub trait CredentialPoolView {
 /// Credential-pool surface that can expose API-key fallback candidates.
 pub trait ApiKeyCredentialPool: CredentialPoolView {
     /// Return non-dead API-key candidates in pool preference order.
+    ///
+    /// The list is unconstrained: implementations skip rows bound to a
+    /// specific endpoint, because such a key may only serve that endpoint and
+    /// must never leak to the provider's default or unrelated endpoints.
     fn api_key_candidates(&self) -> Vec<Zeroizing<String>> {
         Vec::new()
     }
@@ -318,9 +322,11 @@ pub fn credential_pool_is_usable_at(
 /// the credential pool.
 ///
 /// Declared variables are checked in order first. The pool is a fallback;
-/// DEAD, opted-out, and blank rows are skipped, and a declared provider prefix
-/// is enforced when one is known. An exhausted row remains a candidate because
-/// only a permanent DEAD verdict proves the credential unusable.
+/// DEAD, opted-out, and blank rows are skipped, rows constrained to a specific
+/// endpoint are skipped because their key may only serve that endpoint, and a
+/// declared provider prefix is enforced when one is known. An exhausted row
+/// remains a candidate because only a permanent DEAD verdict proves the
+/// credential unusable.
 #[must_use]
 pub fn resolve_api_key_provider_secret<F>(
     provider_id: &str,
