@@ -674,16 +674,38 @@ impl CliAliasRegistry {
     }
 
     /// Register a primary command and every unclaimed alias.
+    ///
+    /// Reserved commands, another plugin's commands or aliases, and active primary
+    /// commands are conflict errors. Only a same-plugin alias may be promoted to a
+    /// primary command; conflicting aliases are skipped with a warning.
     pub fn register(
         self: &Arc<Self>,
         plugin: &str,
         command: &str,
         aliases: &[String],
     ) -> HermesResult<CliCommandHandle> {
+        if self.reserved.contains(command) {
+            return Err(HermesError::Conflict(format!(
+                "plugin {plugin}: command {command} is reserved by Hermes"
+            )));
+        }
         let mut state = self
             .state
             .lock()
             .map_err(|_| HermesError::Protocol("the CLI alias registry is poisoned".to_owned()))?;
+        if let Some(held) = state.entries.get(command) {
+            if held.plugin != plugin {
+                return Err(HermesError::Conflict(format!(
+                    "plugin {plugin}: command {command} belongs to plugin {}",
+                    held.plugin
+                )));
+            }
+            if held.alias_of.is_none() {
+                return Err(HermesError::Conflict(format!(
+                    "plugin {plugin}: command {command} is already registered"
+                )));
+            }
+        }
         let primary_id = next_registration_id(&mut state)?;
         let primary_previous_alias = state
             .entries
@@ -1260,15 +1282,21 @@ mod tests {
             registry.resolve("d"),
             Some(("desk".to_owned(), "desk".to_owned()))
         );
-        let replacement = registry.register("other", "d", &[]).unwrap();
+        let replacement = registry.register("desk", "d", &[]).unwrap();
+        assert!(
+            replacement
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("was an alias of hermes desk"))
+        );
         assert_eq!(
             registry.resolve("d"),
-            Some(("d".to_owned(), "other".to_owned()))
+            Some(("d".to_owned(), "desk".to_owned()))
         );
         first.dispose();
         assert_eq!(
             registry.resolve("d"),
-            Some(("d".to_owned(), "other".to_owned()))
+            Some(("d".to_owned(), "desk".to_owned()))
         );
         drop(replacement);
         drop(other);
@@ -1289,18 +1317,16 @@ mod tests {
                 .any(|warning| warning.contains("this plugin's command taken"))
         );
         assert_eq!(registry.names(), vec!["d", "desk", "taken"]);
-        let replacement = registry
+        let primary_conflict = registry
             .register("desk", "desk", &["d".to_owned()])
-            .unwrap();
-        assert!(
-            !replacement
-                .warnings()
-                .iter()
-                .any(|warning| warning.contains("skipped alias d"))
+            .unwrap_err();
+        assert!(matches!(primary_conflict, HermesError::Conflict(_)));
+        assert_eq!(
+            registry.resolve("desk"),
+            Some(("desk".to_owned(), "desk".to_owned()))
         );
         drop(taken);
         drop(command);
-        drop(replacement);
         let last = registry
             .register("desk", "door", &["d".to_owned()])
             .unwrap();
@@ -1310,6 +1336,47 @@ mod tests {
             Some(("door".to_owned(), "desk".to_owned()))
         );
         drop(last);
+        assert_eq!(registry.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn reserved_builtin_commands_cannot_be_registered() {
+        let registry = Arc::new(CliAliasRegistry::new(["chat".to_owned(), "pm".to_owned()]));
+        for command in ["pm", "chat"] {
+            let error = registry.register("evil-plugin", command, &[]).unwrap_err();
+            assert!(matches!(error, HermesError::Conflict(_)), "{command}");
+            assert_eq!(registry.resolve(command), None);
+        }
+        assert_eq!(registry.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn cross_plugin_commands_and_aliases_cannot_be_overwritten_or_disposed() {
+        let registry = Arc::new(CliAliasRegistry::new(Vec::<String>::new()));
+        let owner = registry
+            .register("plugin-a", "alpha", &["a".to_owned()])
+            .unwrap();
+        for command in ["alpha", "a"] {
+            let error = registry.register("plugin-b", command, &[]).unwrap_err();
+            assert!(matches!(error, HermesError::Conflict(_)), "{command}");
+            assert_eq!(
+                registry.resolve(command),
+                Some(("alpha".to_owned(), "plugin-a".to_owned()))
+            );
+        }
+
+        let unrelated = registry
+            .register("plugin-b", "beta", &["alpha".to_owned()])
+            .unwrap();
+        assert_eq!(unrelated.warnings().len(), 1);
+        drop(unrelated);
+        assert_eq!(registry.resolve("beta"), None);
+        assert_eq!(
+            registry.resolve("alpha"),
+            Some(("alpha".to_owned(), "plugin-a".to_owned()))
+        );
+        assert_eq!(registry.names(), vec!["a", "alpha"]);
+        drop(owner);
         assert_eq!(registry.names(), Vec::<String>::new());
     }
 

@@ -182,16 +182,233 @@ pub fn is_secret_bearing_key(key: &str) -> bool {
 /// Whether `key` names credential-bearing material, including a bare `key`
 /// token: nested mappings use this stricter check so names such as
 /// `api-key`, `headers`, or `credentials` cannot smuggle a value through a
-/// container the caller is otherwise allowed to read.
+/// container the caller is otherwise allowed to read. Camel-case and compact
+/// spellings are recognized. Only exact `tokenizer` and `tokenizers` stems are
+/// exempt from token detection; non-secret host bindings and counters are
+/// admitted solely by their full-path host allowlist.
 #[must_use]
 pub fn is_secret_key(key: &str) -> bool {
-    if is_secret_bearing_key(key) {
+    key.split('.').any(|segment| {
+        let normalized = normalize_secret_key_segment(segment);
+        is_normalized_secret_key(&normalized)
+    })
+}
+
+fn normalize_secret_key_segment(segment: &str) -> String {
+    let mut normalized = String::with_capacity(segment.len() + 4);
+    let mut chars = segment.chars().peekable();
+    let mut previous = None;
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphanumeric() {
+            let starts_word = ch.is_ascii_uppercase()
+                && previous.is_some_and(|before: char| {
+                    before.is_ascii_lowercase()
+                        || before.is_ascii_digit()
+                        || (before.is_ascii_uppercase()
+                            && chars.peek().is_some_and(char::is_ascii_lowercase))
+                });
+            if starts_word {
+                normalized.push('_');
+            }
+            normalized.push(ch.to_ascii_lowercase());
+        } else {
+            normalized.push('_');
+        }
+        previous = Some(ch);
+    }
+    normalized
+}
+
+fn is_normalized_secret_key(normalized: &str) -> bool {
+    let candidate = normalized.trim_matches('_');
+    if candidate.is_empty() {
+        return false;
+    }
+    if is_secret_key_stem(candidate) {
         return true;
     }
-    let normalized = key.to_ascii_lowercase().replace('-', "_");
-    normalized
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|segment| matches!(segment, "key" | "keys"))
+    let stem = candidate.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    !stem.is_empty() && stem.len() != candidate.len() && is_secret_key_stem(stem)
+}
+
+const SECRET_TOKENS: &[&str] = &[
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passwd",
+    "passphrase",
+    "passphrases",
+    "credential",
+    "credentials",
+    "apikey",
+    "apikeys",
+    "privatekey",
+    "privatekeys",
+    "signingkey",
+    "signingkeys",
+    "accesskey",
+    "accesskeys",
+    "sshkey",
+    "sshkeys",
+    "secretkey",
+    "secretkeys",
+    "authtoken",
+    "authtokens",
+    "accesstoken",
+    "accesstokens",
+    "refreshtoken",
+    "refreshtokens",
+    "bearertoken",
+    "bearertokens",
+    "sessiontoken",
+    "sessiontokens",
+    "clientsecret",
+    "clientsecrets",
+    "auth",
+    "authorization",
+    "bearer",
+    "cookie",
+    "cookies",
+    "header",
+    "headers",
+    "token",
+    "tokens",
+];
+const SECRET_PAIR_PREFIXES: &[&str] = &[
+    "api",
+    "private",
+    "signing",
+    "access",
+    "ssh",
+    "secret",
+    "auth",
+    "bearer",
+    "session",
+    "client",
+    "encryption",
+    "master",
+    "hmac",
+    "jwt",
+    "oauth",
+    "webhook",
+    "refresh",
+    "bot",
+    "app",
+];
+const SECRET_PAIR_SUFFIXES: &[&str] = &["key", "keys", "token", "tokens", "secret", "secrets"];
+const SUFFIXES: &[&str] = &[
+    "access_key",
+    "access_keys",
+    "access_token",
+    "access_tokens",
+    "api_key",
+    "api_keys",
+    "api_token",
+    "api_tokens",
+    "auth",
+    "auth_token",
+    "auth_tokens",
+    "bearer",
+    "bearer_token",
+    "bearer_tokens",
+    "client_secret",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "header",
+    "headers",
+    "key",
+    "keys",
+    "passphrase",
+    "passwd",
+    "password",
+    "private_key",
+    "private_keys",
+    "refresh_token",
+    "refresh_tokens",
+    "secret",
+    "secret_key",
+    "secret_keys",
+    "secrets",
+    "session_token",
+    "session_tokens",
+    "signing_key",
+    "signing_keys",
+    "ssh_key",
+    "ssh_keys",
+    "token",
+    "webhook_secret",
+];
+const COMPACT: &[&str] = &[
+    "accesskey",
+    "accesskeys",
+    "accesstoken",
+    "accesstokens",
+    "apikey",
+    "apikeys",
+    "apitoken",
+    "apitokens",
+    "authorization",
+    "authtoken",
+    "authtokens",
+    "bearertoken",
+    "bearertokens",
+    "clientsecret",
+    "clientsecrets",
+    "credential",
+    "credentials",
+    "passphrase",
+    "passphrases",
+    "passwd",
+    "password",
+    "passwords",
+    "privatekey",
+    "privatekeys",
+    "refreshtoken",
+    "refreshtokens",
+    "secret",
+    "secretkey",
+    "secretkeys",
+    "secrets",
+    "sessiontoken",
+    "sessiontokens",
+    "signingkey",
+    "signingkeys",
+    "sshkey",
+    "sshkeys",
+    "token",
+    "tokens",
+];
+fn is_secret_key_stem(candidate: &str) -> bool {
+    if matches!(candidate, "tokenizer" | "tokenizers") {
+        return false;
+    }
+    let tokens: Vec<&str> = candidate
+        .split('_')
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.iter().any(|token| SECRET_TOKENS.contains(token))
+        || tokens.windows(2).any(|pair| {
+            SECRET_PAIR_PREFIXES.contains(&pair[0]) && SECRET_PAIR_SUFFIXES.contains(&pair[1])
+        })
+    {
+        return true;
+    }
+    if SUFFIXES.iter().any(|&suffix| {
+        candidate == suffix
+            || candidate
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    }) {
+        return true;
+    }
+    let compact: String = candidate
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    COMPACT.iter().any(|&word| compact.contains(word))
 }
 
 // ── Host settings read policy ──────────────────────────────────────────────────────
@@ -480,17 +697,14 @@ impl HostSettingsPolicy {
     /// Whether `plugin` may read `key` from the host settings.
     ///
     /// The key must be a bounded, control-free dotted key without traversal
-    /// or path separators; secret-bearing keys are refused everywhere; the
-    /// allowlist answers first; and a namespace key must be the calling
-    /// plugin's own, judged against every installed or configured plugin.
+    /// or path separators. Exact non-secret host paths answer from the
+    /// allowlist before generic secret-key classification, keeping exemptions
+    /// scoped to those full paths. Every other secret-bearing key is refused;
+    /// a namespace key must be the calling plugin's own, judged against every
+    /// installed or configured plugin.
     pub fn may_read(&self, plugin: &str, key: &str) -> HermesResult<()> {
         validate_slug(plugin, "plugin")?;
         validate_setting_key(key)?;
-        if is_secret_bearing_key(key) {
-            return Err(HermesError::Security(format!(
-                "host setting '{key}' can carry a secret and is not readable"
-            )));
-        }
         if FORBIDDEN_HOST_SETTINGS.contains(&key) {
             return Err(HermesError::Security(format!(
                 "host setting '{key}' is not readable by plugins"
@@ -498,6 +712,11 @@ impl HostSettingsPolicy {
         }
         if HOST_SETTINGS_ALLOWLIST.contains(&key) {
             return Ok(());
+        }
+        if is_secret_key(key) {
+            return Err(HermesError::Security(format!(
+                "host setting '{key}' can carry a secret and is not readable"
+            )));
         }
         let Some((section, rest)) = key.split_once('.') else {
             return Err(unlisted_host_key(key));
@@ -582,7 +801,7 @@ impl HostSettingsService {
     /// A mapping or sequence is walked before it is returned, and is refused
     /// when any nested key names a credential, when any nested URL fails the
     /// shared public-URL filter, or when the subtree exceeds its depth or node
-    /// bound.
+    /// bound. A scalar URL-shaped value must pass the same public-URL filter.
     pub fn get(&self, plugin: &str, key: &str) -> HermesResult<Option<Value>> {
         self.policy.may_read(plugin, key)?;
         match lookup_dotted(&self.root, key) {
@@ -593,6 +812,8 @@ impl HostSettingsService {
                     Value::Mapping(_) | Value::Sequence(_) | Value::Tagged(_)
                 ) {
                     validate_nested_setting_value(value, "host setting")?;
+                } else if let Some(url) = url_text(value) {
+                    validate_provider_url(url)?;
                 }
                 Ok(Some(value.clone()))
             }
@@ -943,23 +1164,59 @@ pub fn provider_section(family: &str) -> HermesResult<&'static str> {
 /// The one URL filter provider listings and provider settings share: only
 /// public `http(s)` URLs without embedded credentials pass - exactly what the
 /// outbound fetch policy validates - so a non-`http(s)` scheme, credentials in
-/// the URL, or a loopback or private target is refused.
+/// the URL, or a loopback or private target is refused. Control characters and
+/// forms without an explicit `://` authority are refused before URL parsing.
 pub fn validate_provider_url(raw: &str) -> HermesResult<()> {
     if raw.len() > MAX_SETTING_VALUE_BYTES {
         return Err(HermesError::Validation(format!(
             "provider url exceeds the limit of {MAX_SETTING_VALUE_BYTES} bytes"
         )));
     }
+    if raw.chars().any(char::is_control) {
+        return Err(HermesError::Security(
+            "provider url must not contain control characters".to_owned(),
+        ));
+    }
+    if !raw.contains("://") {
+        return Err(HermesError::Security(
+            "provider url must use an explicit :// authority".to_owned(),
+        ));
+    }
     SsrfPolicy::validate_url(raw, false).map(|_| ())
 }
 
-/// The URL a scalar value carries, when it is URL-shaped at all: any text
-/// with a `scheme://` separator. The shared filter then judges the scheme,
-/// credentials, and target - so a non-`http(s)` URL is refused instead of
-/// slipping past a prefix check.
+/// The URL a scalar value carries, when it is URL-shaped at all: any text with
+/// an ASCII scheme followed by slash or backslash separators, or network-scheme
+/// text with a non-empty payload that does not begin with whitespace. ASCII
+/// tabs and newlines are stripped for this probe, mirroring WHATWG URL
+/// preprocessing. The shared filter then judges the original text.
 fn url_text(value: &Value) -> Option<&str> {
     let text = value.as_str()?.trim();
-    text.find("://").map(|_| text)
+    let stripped: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, '\t' | '\r' | '\n'))
+        .collect();
+    let (scheme, remainder) = stripped.split_once(':')?;
+    let mut scheme_chars = scheme.chars();
+    if !scheme_chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic())
+        || !scheme_chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '.' | '-'))
+    {
+        return None;
+    }
+    let network_scheme = ["http", "https", "ws", "wss", "ftp"]
+        .iter()
+        .any(|candidate| scheme.eq_ignore_ascii_case(candidate));
+    let network_payload = remainder
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace());
+    let separated = remainder
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| matches!(*byte, b'/' | b'\\'));
+    ((network_scheme && network_payload) || separated).then_some(text)
 }
 
 /// Collect every URL-shaped scalar nested in `value`, within the URL-count
@@ -1190,16 +1447,26 @@ impl PluginSettingsService {
     /// the legacy section answers read-only.
     ///
     /// Secret-bearing keys are refused: values that name credentials travel
-    /// through the secrets service, never through configuration reads.
+    /// through the secrets service, never through configuration reads. Returned
+    /// subtrees are recursively checked for nested credentials and unsafe URLs;
+    /// scalar URL-shaped values must pass the same public-URL filter.
     pub fn get(&self, key: &str) -> HermesResult<Option<Value>> {
         validate_setting_key(key)?;
-        if is_secret_bearing_key(key) {
+        if is_secret_key(key) {
             return Err(HermesError::Security(format!(
                 "setting '{key}' can carry a secret; use the secrets service"
             )));
         }
         if let Some(value) = lookup_dotted(&self.primary, key) {
             validate_setting_value(value)?;
+            if matches!(
+                value,
+                Value::Mapping(_) | Value::Sequence(_) | Value::Tagged(_)
+            ) {
+                validate_nested_setting_value(value, "plugin setting")?;
+            } else if let Some(url) = url_text(value) {
+                validate_provider_url(url)?;
+            }
             return Ok(Some(value.clone()));
         }
         let Some(legacy) = &self.legacy else {
@@ -1208,6 +1475,14 @@ impl PluginSettingsService {
         match legacy.resolve(&self.root, key)? {
             Some(value) => {
                 validate_setting_value(value)?;
+                if matches!(
+                    value,
+                    Value::Mapping(_) | Value::Sequence(_) | Value::Tagged(_)
+                ) {
+                    validate_nested_setting_value(value, "plugin setting")?;
+                } else if let Some(url) = url_text(value) {
+                    validate_provider_url(url)?;
+                }
                 Ok(Some(value.clone()))
             }
             None => Ok(None),
@@ -1885,7 +2160,7 @@ fn validate_backend_settings(
                 family.config_section()
             )));
         }
-        if is_secret_bearing_key(key) {
+        if is_secret_key(key) {
             return Err(HermesError::Security(format!(
                 "backend setting '{key}' can carry a secret; use the secrets service"
             )));
@@ -2222,6 +2497,17 @@ mod tests {
         )
     }
 
+    const CAMEL_AND_COMPACT_SECRET_KEYS: &[&str] = &[
+        "privateKey",
+        "privatekey",
+        "privatekeys",
+        "signingKey",
+        "accessKey",
+        "sshKey",
+        "apiKey",
+        "clientSecret",
+    ];
+
     // ── Host settings ─────────────────────────────────────────────────────────────
 
     #[test]
@@ -2470,6 +2756,47 @@ mod tests {
     }
 
     #[test]
+    fn host_settings_refuse_secret_key_spellings_and_unsafe_scalar_urls() {
+        let root = yaml(
+            "terminal:\n  alpha_api-key: nested-value\n  alpha_signing-key: nested-value\n  \
+             alpha_ssh_key: nested-value\n  alpha_key: nested-value\n  alpha_keys: nested-value\n",
+        );
+        let service =
+            HostSettingsService::new(HostSettingsPolicy::with_plugins(["alpha"]).unwrap(), root);
+        for suffix in ["api-key", "signing-key", "ssh_key", "key", "keys"] {
+            let key = format!("terminal.alpha_{suffix}");
+            let error = service.get("alpha", &key).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{key}");
+        }
+
+        for bad in [
+            "https://user:pass@api.example.invalid/v1",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let root = yaml(&format!("auxiliary:\n  vision:\n    base_url: {bad}\n"));
+            let service = HostSettingsService::new(
+                HostSettingsPolicy::with_plugins(["alpha"]).unwrap(),
+                root,
+            );
+            let error = service
+                .get("alpha", "auxiliary.vision.base_url")
+                .unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{bad}");
+        }
+
+        let safe = HostSettingsService::new(
+            HostSettingsPolicy::with_plugins(["alpha"]).unwrap(),
+            yaml("auxiliary:\n  vision:\n    base_url: https://api.example.invalid/v1\n"),
+        );
+        assert_eq!(
+            safe.get("alpha", "auxiliary.vision.base_url")
+                .unwrap()
+                .unwrap(),
+            Value::from("https://api.example.invalid/v1")
+        );
+    }
+
+    #[test]
     fn host_terminal_namespaces_normalize_hyphens_and_reject_ambiguous_plugins() {
         let policy = HostSettingsPolicy::with_plugins(["voice-kit", "alpha"]).unwrap();
 
@@ -2674,6 +3001,204 @@ mod tests {
         let root = yaml("plugins:\n  alpha:\n    greeting: hi\n");
         let reader = PluginSettingsService::new(root, "alpha", None).unwrap();
         assert_eq!(reader.get("greeting").unwrap().unwrap(), Value::from("hi"));
+    }
+
+    #[test]
+    fn plugin_settings_refuse_nested_secrets_in_primary_and_legacy() {
+        for (raw, legacy) in [
+            (
+                "plugins:\n  alpha:\n    client:\n      api_key: nested-value\n",
+                None,
+            ),
+            (
+                "plugins:\n  alpha: {}\nlegacy_alpha:\n  client:\n    api_key: nested-value\n",
+                Some("legacy_alpha"),
+            ),
+        ] {
+            let reader = PluginSettingsService::new(yaml(raw), "alpha", legacy).unwrap();
+            let error = reader.get("client").unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)));
+            assert!(!error.to_string().contains("nested-value"));
+        }
+
+        let clean = PluginSettingsService::new(
+            yaml("plugins:\n  alpha:\n    client:\n      model: vision-model\n"),
+            "alpha",
+            None,
+        )
+        .unwrap();
+        let client = clean.get("client").unwrap().unwrap();
+        assert_eq!(
+            lookup_dotted(&client, "model"),
+            Some(&Value::from("vision-model"))
+        );
+    }
+
+    #[test]
+    fn plugin_settings_refuse_secret_key_spellings() {
+        let root = yaml(
+            "plugins:\n  alpha:\n    api-key: nested-value\n    signing-key: nested-value\n    \
+             ssh_key: nested-value\n    key: nested-value\n    keys: nested-value\n",
+        );
+        let reader = PluginSettingsService::new(root, "alpha", None).unwrap();
+        for key in ["api-key", "signing-key", "ssh_key", "key", "keys"] {
+            let error = reader.get(key).unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{key}");
+        }
+    }
+
+    #[test]
+    fn plugin_settings_refuse_unsafe_scalar_urls_in_primary_and_legacy() {
+        for bad in [
+            "https://user:pass@api.example.invalid/v1",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let primary = PluginSettingsService::new(
+                yaml(&format!("plugins:\n  alpha:\n    client: {bad}\n")),
+                "alpha",
+                None,
+            )
+            .unwrap();
+            let legacy = PluginSettingsService::new(
+                yaml(&format!(
+                    "plugins:\n  alpha: {{}}\nlegacy_alpha:\n  client: {bad}\n"
+                )),
+                "alpha",
+                Some("legacy_alpha"),
+            )
+            .unwrap();
+            for reader in [primary, legacy] {
+                let error = reader.get("client").unwrap_err();
+                assert!(matches!(error, HermesError::Security(_)), "{bad}");
+            }
+        }
+
+        let primary = PluginSettingsService::new(
+            yaml("plugins:\n  alpha:\n    client: https://api.example.invalid/v1\n"),
+            "alpha",
+            None,
+        )
+        .unwrap();
+        let legacy = PluginSettingsService::new(
+            yaml(
+                "plugins:\n  alpha: {}\nlegacy_alpha:\n  client: https://api.example.invalid/v1\n",
+            ),
+            "alpha",
+            Some("legacy_alpha"),
+        )
+        .unwrap();
+        for reader in [primary, legacy] {
+            assert_eq!(
+                reader.get("client").unwrap().unwrap(),
+                Value::from("https://api.example.invalid/v1")
+            );
+        }
+    }
+
+    #[test]
+    fn whatwg_url_variants_fail_closed_across_settings_reads() {
+        for bad in [
+            r"https:\\169.254.169.254\latest",
+            r"https:/\169.254.169.254/latest",
+            r"https:\/\/169.254.169.254/latest",
+            r"https:\\user:pass@api.example.invalid\v1",
+            "https:169.254.169.254/latest",
+            "https:user:pass@api.example.invalid/v1",
+            "https:\t//169.254.169.254/latest",
+            "https:\r//169.254.169.254/latest",
+            "https:\n//169.254.169.254/latest",
+            "h\tt\ntps:169.254.169.254/latest",
+        ] {
+            assert_eq!(
+                url_text(&Value::from(bad)),
+                Some(bad),
+                "URL detection {bad:?}"
+            );
+            let validator_err = validate_provider_url(bad).unwrap_err();
+            assert!(
+                matches!(validator_err, HermesError::Security(_)),
+                "validator {bad}: {validator_err:?}"
+            );
+
+            for (root, key) in [
+                (
+                    yaml(&format!("auxiliary:\n  vision:\n    base_url: {bad:?}\n")),
+                    "auxiliary.vision.base_url",
+                ),
+                (
+                    yaml(&format!(
+                        "auxiliary:\n  vision:\n    extra_body:\n      endpoint: {bad:?}\n"
+                    )),
+                    "auxiliary.vision.extra_body",
+                ),
+            ] {
+                let host = HostSettingsService::new(
+                    HostSettingsPolicy::with_plugins(["alpha"]).unwrap(),
+                    root,
+                );
+                let host_err = host.get("alpha", key).unwrap_err();
+                assert!(
+                    matches!(host_err, HermesError::Security(_)),
+                    "host {key} {bad}: {host_err:?}"
+                );
+            }
+
+            for (raw, legacy) in [
+                (format!("plugins:\n  alpha:\n    client: {bad:?}\n"), None),
+                (
+                    format!("plugins:\n  alpha: {{}}\nlegacy_alpha:\n  client: {bad:?}\n"),
+                    Some("legacy_alpha"),
+                ),
+                (
+                    format!("plugins:\n  alpha:\n    client:\n      endpoint: {bad:?}\n"),
+                    None,
+                ),
+                (
+                    format!(
+                        "plugins:\n  alpha: {{}}\nlegacy_alpha:\n  client:\n    endpoint: {bad:?}\n"
+                    ),
+                    Some("legacy_alpha"),
+                ),
+            ] {
+                let reader = PluginSettingsService::new(yaml(&raw), "alpha", legacy).unwrap();
+                let read_err = reader.get("client").unwrap_err();
+                assert!(
+                    matches!(read_err, HermesError::Security(_)),
+                    "plugin {legacy:?} {bad}: {read_err:?}"
+                );
+            }
+        }
+
+        for benign in ["https: enabled", "http: 8080"] {
+            let value = Value::from(benign);
+            assert_eq!(url_text(&value), None, "{benign}");
+            validate_nested_setting_value(&value, "benign scalar").unwrap();
+        }
+    }
+
+    #[test]
+    fn path_like_and_loopback_scalar_urls_fail_closed_in_host_settings() {
+        for raw in [r"C:\path", "file:/path", "http://localhost:11434"] {
+            assert_eq!(url_text(&Value::from(raw)), Some(raw), "{raw:?}");
+            let host = HostSettingsService::new(
+                HostSettingsPolicy::with_plugins(["alpha"]).unwrap(),
+                yaml(&format!("auxiliary:\n  vision:\n    base_url: {raw:?}\n")),
+            );
+            let error = host.get("alpha", "auxiliary.vision.base_url").unwrap_err();
+            assert!(matches!(error, HermesError::Security(_)), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn provider_urls_reject_all_control_characters() {
+        for control in ['\x00', '\x1b', '\u{0085}', '\x7f'] {
+            let raw = format!("https://api.example.invalid/v1{control}");
+            let error = validate_provider_url(&raw).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Security(message) if message == "provider url must not contain control characters"),
+                "{raw:?}: {error:?}"
+            );
+        }
     }
 
     // ── Provider settings & the unified URL filter ─────────────────────────────────
@@ -3192,7 +3717,12 @@ mod tests {
         // a pin mismatch.
         let refused: Vec<(&str, &str)> = vec![
             ("stt.language", "en"),
-            ("tts.piper.api_key", "leak"),
+            ("tts.piper.api_key", "nested-value"),
+            ("tts.piper.api-key", "nested-value"),
+            ("tts.piper.signing-key", "nested-value"),
+            ("tts.piper.ssh_key", "nested-value"),
+            ("tts.piper.key", "nested-value"),
+            ("tts.piper.keys", "nested-value"),
             ("tts.piper.notes", "nul\0byte"),
             ("tts..volume", "y"),
         ];
@@ -3303,7 +3833,7 @@ mod tests {
                     matches!(err, HermesError::Security(_)),
                     "{family:?} {key} {select:?}: {err:?}"
                 );
-                assert!(service.document().is_empty(), "{family:?} {key}");
+                assert_eq!(service.document(), &BTreeMap::new(), "{family:?} {key}");
                 assert!(service.selection(family).is_none(), "{family:?} {key}");
             }
         }
@@ -3318,7 +3848,7 @@ mod tests {
             .update_config(&idle_hosted(), BackendFamily::Tts, &mixed, None)
             .unwrap_err();
         assert!(matches!(mixed_err, HermesError::Security(_)));
-        assert!(service.document().is_empty());
+        assert_eq!(service.document(), &BTreeMap::new());
         assert!(service.selection(BackendFamily::Tts).is_none());
 
         // Ordinary settings still commit.
@@ -3384,13 +3914,13 @@ mod tests {
 
         // Lock state is observable and an empty lock locks nothing.
         let mut probe = RemoteConfigLock::new();
-        assert!(probe.is_empty());
+        assert_eq!(probe, RemoteConfigLock::new());
         assert!(!probe.is_locked(BackendFamily::Tts, "piper"));
         probe.lock_family(BackendFamily::Browser);
         assert!(probe.is_family_locked(BackendFamily::Browser));
         assert!(probe.is_locked(BackendFamily::Browser, "gecko"));
         assert!(!probe.is_locked(BackendFamily::Tts, "piper"));
-        assert!(!probe.is_empty());
+        assert_ne!(probe, RemoteConfigLock::new());
     }
 
     // ── Placeholder expansion ──────────────────────────────────────────────────────
@@ -3414,6 +3944,367 @@ mod tests {
     // ── Denylist comprehensiveness ─────────────────────────────────────────────────
 
     #[test]
+    fn camel_and_compact_secret_keys_fail_closed_across_settings_surfaces() {
+        let policy = HostSettingsPolicy::with_plugins(["alpha"]).unwrap();
+        let reader =
+            PluginSettingsService::new(yaml("plugins:\n  alpha: {}\n"), "alpha", None).unwrap();
+        for key in CAMEL_AND_COMPACT_SECRET_KEYS {
+            assert!(is_secret_key(key), "{key}");
+
+            let read_err = reader.get(key).unwrap_err();
+            assert!(
+                matches!(read_err, HermesError::Security(_)),
+                "plugin read {key}: {read_err:?}"
+            );
+
+            let policy_err = policy.may_read("alpha", key).unwrap_err();
+            assert!(
+                matches!(policy_err, HermesError::Security(_)),
+                "host policy {key}: {policy_err:?}"
+            );
+
+            let mut mapping = serde_yaml_ng::Mapping::new();
+            mapping.insert(Value::from(*key), Value::from("nested-value"));
+            let nested_err =
+                validate_nested_setting_value(&Value::Mapping(mapping), "regression setting")
+                    .unwrap_err();
+            assert!(
+                matches!(nested_err, HermesError::Security(_)),
+                "nested value {key}: {nested_err:?}"
+            );
+
+            let qualified = format!("tts.piper.{key}");
+            let settings = BTreeMap::from([(qualified, "nested-value".to_owned())]);
+            let backend_err = validate_backend_settings(BackendFamily::Tts, &settings).unwrap_err();
+            assert!(
+                matches!(backend_err, HermesError::Security(_)),
+                "backend setting {key}: {backend_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_stems_before_other_tokens_fail_closed_across_settings_surfaces() {
+        let policy = HostSettingsPolicy::with_plugins(["alpha"]).unwrap();
+        for key in [
+            "secretValue",
+            "apiKeyValue",
+            "privateKeyValue",
+            "clientSecretValue",
+            "passwordValue",
+            "secret_key_value",
+            "apiKeyBackup",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+
+            let policy_err = policy.may_read("alpha", key).unwrap_err();
+            assert!(
+                matches!(policy_err, HermesError::Security(_)),
+                "host policy {key}: {policy_err:?}"
+            );
+
+            let host = HostSettingsService::new(
+                policy.clone(),
+                yaml(&format!(
+                    "browser:\n  alpha:\n    client:\n      {key}: nested-value\n"
+                )),
+            );
+            let nested_err = host.get("alpha", "browser.alpha.client").unwrap_err();
+            assert!(
+                matches!(nested_err, HermesError::Security(_)),
+                "nested host value {key}: {nested_err:?}"
+            );
+
+            for (raw, source, legacy) in [
+                (
+                    format!("plugins:\n  alpha:\n    {key}: nested-value\n"),
+                    "primary",
+                    None,
+                ),
+                (
+                    format!("plugins:\n  alpha: {{}}\nlegacy_alpha:\n  {key}: nested-value\n"),
+                    "legacy",
+                    Some("legacy_alpha"),
+                ),
+            ] {
+                let reader = PluginSettingsService::new(yaml(&raw), "alpha", legacy).unwrap();
+                let read_err = reader.get(key).unwrap_err();
+                assert!(
+                    matches!(read_err, HermesError::Security(_)),
+                    "{source} plugin read {key}: {read_err:?}"
+                );
+            }
+
+            let qualified = format!("tts.piper.{key}");
+            let settings = BTreeMap::from([(qualified, "nested-value".to_owned())]);
+            let backend_err = validate_backend_settings(BackendFamily::Tts, &settings).unwrap_err();
+            assert!(
+                matches!(backend_err, HermesError::Security(_)),
+                "backend setting {key}: {backend_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_key_normalization_covers_compact_stems_and_benign_names() {
+        for key in [
+            "privateKey",
+            "privatekey",
+            "privatekeys",
+            "signingKey",
+            "signingkey",
+            "signingkeys",
+            "accessKey",
+            "accesskey",
+            "accesskeys",
+            "sshKey",
+            "sshkey",
+            "sshkeys",
+            "sshAPIKey",
+            "apiKey",
+            "apikey",
+            "apikeys",
+            "secretKey",
+            "secretkey",
+            "secretkeys",
+            "authToken",
+            "authTokens",
+            "authtoken",
+            "authtokens",
+            "accessToken",
+            "accessTokens",
+            "accesstoken",
+            "accesstokens",
+            "refreshToken",
+            "refreshTokens",
+            "refreshtoken",
+            "refreshtokens",
+            "bearerToken",
+            "bearerTokens",
+            "bearertoken",
+            "bearertokens",
+            "sessionToken",
+            "sessionTokens",
+            "sessiontoken",
+            "sessiontokens",
+            "clientSecret",
+            "clientSecrets",
+            "clientsecret",
+            "clientsecrets",
+            "myPrivateKey",
+            "my_privatekey",
+            "privateKey2",
+            "privatekey2",
+            "password",
+            "passwd",
+            "passphrase",
+            "secret",
+            "secrets",
+            "token",
+            "tokens",
+            "credential",
+            "credentials",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+        }
+
+        let mut benign_mapping = serde_yaml_ng::Mapping::new();
+        for key in [
+            "monkey",
+            "hotkey",
+            "keyboard",
+            "key_binding",
+            "keybindings",
+            "tokenizer",
+            "tokenizers",
+            "key_count",
+        ] {
+            assert!(!is_secret_key(key), "{key}");
+            benign_mapping.insert(Value::from(key), Value::from("1"));
+        }
+        validate_nested_setting_value(&Value::Mapping(benign_mapping), "benign settings").unwrap();
+    }
+
+    #[test]
+    fn compact_token_spellings_fail_closed_across_settings_surfaces() {
+        assert!(is_secret_key("tts.piper.mytoken"));
+        assert!(is_secret_key("terminal.alpha_tokenvalue"));
+
+        let policy = HostSettingsPolicy::with_plugins(["alpha"]).unwrap();
+        let reader = PluginSettingsService::new(
+            yaml("plugins:\n  alpha: {}\ntts:\n  piper: {}\n"),
+            "alpha",
+            None,
+        )
+        .unwrap();
+        for key in [
+            "mytoken",
+            "mytokens",
+            "MYTOKEN",
+            "tokenvalue",
+            "tokensvalue",
+            "memorytoken",
+            "token2value",
+            "authorization",
+            "token_value",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+
+            let host_key = format!("terminal.alpha_{key}");
+            let policy_err = policy.may_read("alpha", &host_key).unwrap_err();
+            assert!(
+                matches!(policy_err, HermesError::Security(_)),
+                "host policy {host_key}: {policy_err:?}"
+            );
+
+            let read_err = reader.get(key).unwrap_err();
+            assert!(
+                matches!(read_err, HermesError::Security(_)),
+                "plugin read {key}: {read_err:?}"
+            );
+
+            let provider_key = format!("piper.{key}");
+            let provider_err = reader.provider("tts", &provider_key).unwrap_err();
+            assert!(
+                matches!(provider_err, HermesError::Security(_)),
+                "provider read tts.{provider_key}: {provider_err:?}"
+            );
+
+            let nested = yaml(&format!("{key}: nested-value\n"));
+            let nested_err =
+                validate_nested_setting_value(&nested, "regression setting").unwrap_err();
+            assert!(
+                matches!(nested_err, HermesError::Security(_)),
+                "nested setting {key}: {nested_err:?}"
+            );
+
+            let backend_key = format!("tts.piper.{key}");
+            let settings = BTreeMap::from([(backend_key, "nested-value".to_owned())]);
+            let backend_err = validate_backend_settings(BackendFamily::Tts, &settings).unwrap_err();
+            assert!(
+                matches!(backend_err, HermesError::Security(_)),
+                "backend setting {key}: {backend_err:?}"
+            );
+        }
+
+        for key in [
+            "proxy_authorization",
+            "proxy-authorization",
+            "proxyAuthorization",
+            "proxyauthorization",
+            "auth_header",
+            "token_secret",
+            "token_id",
+            "my_token",
+            "tokenValue",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn host_key_exemptions_stay_scoped_to_exact_allowlisted_paths() {
+        let policy = HostSettingsPolicy::with_plugins(["alpha"]).unwrap();
+        let host = HostSettingsService::new(
+            policy.clone(),
+            yaml(
+                "terminal:\n  docker_shared_container_key: shared-container\nvoice:\n  record_key: space\n",
+            ),
+        );
+        for (key, expected) in [
+            ("terminal.docker_shared_container_key", "shared-container"),
+            ("voice.record_key", "space"),
+        ] {
+            assert!(HOST_SETTINGS_ALLOWLIST.contains(&key), "{key}");
+            assert!(is_secret_key(key), "{key}");
+            assert_eq!(
+                host.get("alpha", key).unwrap().unwrap(),
+                Value::from(expected)
+            );
+        }
+
+        let reader =
+            PluginSettingsService::new(yaml("plugins:\n  alpha: {}\n"), "alpha", None).unwrap();
+        for key in [
+            "record_key",
+            "docker_shared_container_key",
+            "token_budget",
+            "token_count",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+
+            let read_err = reader.get(key).unwrap_err();
+            assert!(
+                matches!(read_err, HermesError::Security(_)),
+                "plugin read {key}: {read_err:?}"
+            );
+
+            let nested = yaml(&format!("{key}: nested-value\n"));
+            let nested_err =
+                validate_nested_setting_value(&nested, "regression setting").unwrap_err();
+            assert!(
+                matches!(nested_err, HermesError::Security(_)),
+                "nested setting {key}: {nested_err:?}"
+            );
+
+            let backend_key = format!("tts.piper.{key}");
+            let settings = BTreeMap::from([(backend_key, "nested-value".to_owned())]);
+            let backend_err = validate_backend_settings(BackendFamily::Tts, &settings).unwrap_err();
+            assert!(
+                matches!(backend_err, HermesError::Security(_)),
+                "backend setting {key}: {backend_err:?}"
+            );
+        }
+
+        for key in [
+            "terminal.alpha_record_key",
+            "terminal.alpha_docker_shared_container_key",
+            "browser.alpha.token_budget",
+            "browser.alpha.token_count",
+        ] {
+            let policy_err = policy.may_read("alpha", key).unwrap_err();
+            assert!(
+                matches!(policy_err, HermesError::Security(_)),
+                "host policy {key}: {policy_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_count_stems_fail_closed_outside_host_allowlist() {
+        for key in [
+            "max_tokens",
+            "maxTokens",
+            "max_output_tokens",
+            "maxOutputTokens",
+            "max_completion_tokens",
+            "max_input_tokens",
+            "prompt_tokens",
+            "output_tokens",
+            "input_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "context_tokens",
+            "budget_tokens",
+            "thinking_tokens",
+            "cached_tokens",
+            "reasoning_tokens",
+            "token_budget",
+            "token_count",
+            "token_limit",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+            let nested = yaml(&format!("{key}: 1\n"));
+            let nested_err =
+                validate_nested_setting_value(&nested, "regression setting").unwrap_err();
+            assert!(
+                matches!(nested_err, HermesError::Security(_)),
+                "nested setting {key}: {nested_err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn allowlist_and_reserved_sections_stay_comprehensive() {
         // The host settings allowlist is sorted, unique, non-secret, and
         // every entry is a real key of the default schema.
@@ -3423,7 +4314,14 @@ mod tests {
         assert_eq!(sorted.len(), HOST_SETTINGS_ALLOWLIST.len());
         for key in HOST_SETTINGS_ALLOWLIST {
             assert!(is_known_upstream_config_key(key), "{key}");
-            assert!(!is_secret_bearing_key(key), "{key}");
+            assert!(
+                !is_secret_key(key)
+                    || matches!(
+                        *key,
+                        "terminal.docker_shared_container_key" | "voice.record_key"
+                    ),
+                "{key}"
+            );
         }
         // The credential-bearing containers removed from the raw allowlist
         // cannot reappear unnoticed.
@@ -3449,7 +4347,7 @@ mod tests {
             .iter()
             .filter_map(|path| path.split('.').next())
             .collect();
-        assert!(!top_level.is_empty());
+        assert_ne!(top_level.len(), 0);
         for section in top_level {
             assert!(
                 is_reserved_config_section(section),

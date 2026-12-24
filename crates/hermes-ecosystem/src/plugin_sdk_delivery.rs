@@ -874,7 +874,7 @@ impl OutputSurface {
 
 /// Final notice that replaces an output a policy hook could not inspect.
 ///
-/// The original output is dropped when a notice is created. The notice is immutable and
+/// Installing the notice drops the original output. The notice is immutable and
 /// [`OutputWithholdPipeline`] never invokes a later transform on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WithheldNotice {
@@ -967,14 +967,15 @@ enum OutputState {
 /// Stateful pipeline that makes withheld output final.
 ///
 /// A withheld pipeline never invokes a later transform and never replaces its notice.
-/// A reply explicitly marked `hold_stream` keeps its streaming hold rule: its output is
-/// held until [`OutputWithholdPipeline::release_stream`] and delivery failures do not
-/// install a withheld notice over it.
+/// A reply explicitly marked `hold_stream` keeps its streaming hold rule until
+/// [`OutputWithholdPipeline::release_stream`]. A policy failure during the hold is
+/// latched and installed on release instead of exposing uninspected output.
 #[derive(Debug, Clone)]
 pub struct OutputWithholdPipeline {
     surface: OutputSurface,
     hold_stream: bool,
     stream_released: bool,
+    pending_withhold: Option<WithheldNotice>,
     state: OutputState,
     transforms: usize,
 }
@@ -986,6 +987,7 @@ impl OutputWithholdPipeline {
             surface,
             hold_stream: false,
             stream_released: false,
+            pending_withhold: None,
             state: OutputState::Active(text.into()),
             transforms: 0,
         }
@@ -1012,9 +1014,13 @@ impl OutputWithholdPipeline {
         self.hold_stream && !self.stream_released
     }
 
-    /// Release a streaming hold so its held transforms may run.
+    /// Release a streaming hold so its held transforms may run, or install a
+    /// policy failure latched while the hold was active.
     pub fn release_stream(&mut self) {
         self.stream_released = true;
+        if let Some(notice) = self.pending_withhold.take() {
+            self.state = OutputState::Withheld(notice);
+        }
     }
 
     /// Number of transforms invoked by this pipeline.
@@ -1050,13 +1056,17 @@ impl OutputWithholdPipeline {
 
     /// Withhold the output because a policy hook could not inspect it.
     ///
-    /// The first notice is final. A later request cannot replace it. A reply marked
-    /// `hold_stream` keeps its own streaming rule instead of installing a notice.
+    /// The first notice is final. A later request cannot replace it. An unreleased
+    /// reply marked `hold_stream` keeps its streaming rule and latches the notice,
+    /// which release installs before any transform or delivery can occur.
     pub fn withhold(&mut self, plugin_id: Option<&str>, reason: &str) -> OutputDisposition {
         if let OutputState::Withheld(notice) = &self.state {
             return OutputDisposition::Withheld(WithheldNotice::clone(notice));
         }
-        if self.surface == OutputSurface::Reply && self.hold_stream {
+        if self.surface == OutputSurface::Reply && self.is_holding_stream() {
+            if self.pending_withhold.is_none() {
+                self.pending_withhold = Some(WithheldNotice::new(self.surface, plugin_id, reason));
+            }
             return self.current();
         }
         let notice = WithheldNotice::new(self.surface, plugin_id, reason);
@@ -1067,9 +1077,9 @@ impl OutputWithholdPipeline {
     /// Run one policy transform, unless output is withheld, or a streaming hold applies.
     ///
     /// The closure is not called for withheld output or while a streaming hold is active.
-    /// A transform failure withholds normal output fail closed. A reply marked
-    /// `hold_stream` keeps its independent streaming behavior and is not replaced by a
-    /// withheld notice.
+    /// A transform failure withholds normal output fail closed. An unreleased reply
+    /// marked `hold_stream` keeps its independent streaming behavior; after release,
+    /// a failed transform installs a withheld notice.
     pub fn apply_transform<F>(&mut self, plugin_id: Option<&str>, transform: F) -> OutputDisposition
     where
         F: FnOnce(&str) -> DeliveryResult<Option<String>>,
@@ -1095,7 +1105,7 @@ impl OutputWithholdPipeline {
             }
             Ok(None) => OutputDisposition::Deliver(current),
             Err(error) => {
-                if self.surface == OutputSurface::Reply && self.hold_stream {
+                if self.surface == OutputSurface::Reply && self.is_holding_stream() {
                     self.current()
                 } else {
                     self.withhold(plugin_id, &error.to_string())
@@ -2812,8 +2822,6 @@ mod tests {
     fn held_stream_reply_keeps_its_own_behavior() {
         let mut held =
             OutputWithholdPipeline::new(OutputSurface::Reply, "SECRET").with_hold_stream(true);
-        let withheld = held.withhold(Some("reply"), "event delivery timed out");
-        assert!(matches!(withheld, OutputDisposition::HeldForStream(_)));
         assert!(!held.is_withheld());
         assert!(held.is_holding_stream());
 
@@ -2840,6 +2848,82 @@ mod tests {
             held.current(),
             OutputDisposition::Deliver("SECRET-transformed".to_owned())
         );
+    }
+
+    #[test]
+    fn held_stream_withhold_is_latched_on_release_and_never_delivered() {
+        let original = "uninspected reply text";
+        let mut held =
+            OutputWithholdPipeline::new(OutputSurface::Reply, original).with_hold_stream(true);
+        let before_release = held.withhold(Some("policy"), "first policy failure");
+        assert_eq!(
+            before_release,
+            OutputDisposition::HeldForStream(original.to_owned())
+        );
+        assert!(!held.is_withheld());
+        let first_notice_is_kept = held.withhold(Some("later"), "later policy failure");
+        assert_eq!(
+            first_notice_is_kept,
+            OutputDisposition::HeldForStream(original.to_owned())
+        );
+
+        held.release_stream();
+        assert!(!held.is_holding_stream());
+        assert!(held.is_withheld());
+        let current = held.current();
+        assert_ne!(current, OutputDisposition::Deliver(original.to_owned()));
+        match &current {
+            OutputDisposition::Withheld(notice) => {
+                assert_eq!(notice.plugin_id(), Some("policy"));
+                assert_eq!(notice.reason(), "first policy failure");
+                assert!(!notice.message().contains(original));
+            }
+            other => panic!("latched policy failure was not withheld: {other:?}"),
+        }
+
+        let mut invoked = false;
+        let after = held.apply_transform(Some("later"), |_| {
+            invoked = true;
+            Ok(Some("replacement".to_owned()))
+        });
+        assert!(!invoked);
+        assert_eq!(after, current);
+        assert_eq!(held.transform_count(), 0);
+    }
+
+    #[test]
+    fn released_stream_reply_withholds_direct_and_policy_transform_failures() {
+        let unscrubbed = "unscrubbed reply text";
+        let mut direct =
+            OutputWithholdPipeline::new(OutputSurface::Reply, unscrubbed).with_hold_stream(true);
+        direct.release_stream();
+        let direct_result = direct.withhold(Some("policy"), "policy inspection failed");
+        match direct_result {
+            OutputDisposition::Withheld(notice) => {
+                assert!(!notice.message().contains(unscrubbed));
+            }
+            other => panic!("released reply was not withheld: {other:?}"),
+        }
+        assert!(direct.is_withheld());
+        assert!(!direct.is_holding_stream());
+
+        assert_eq!(HookKind::TransformReply.authority(), HookAuthority::Policy);
+        let mut transformed =
+            OutputWithholdPipeline::new(OutputSurface::Reply, unscrubbed).with_hold_stream(true);
+        transformed.release_stream();
+        let failed = transformed.apply_transform(Some("policy"), |_| {
+            Err(DeliveryError::EventDeliveryTimedOut {
+                reason: "policy transform failed".to_owned(),
+            })
+        });
+        match failed {
+            OutputDisposition::Withheld(notice) => {
+                assert!(!notice.message().contains(unscrubbed));
+            }
+            other => panic!("failed policy transform released unscrubbed output: {other:?}"),
+        }
+        assert!(transformed.is_withheld());
+        assert_eq!(transformed.transform_count(), 1);
     }
 
     #[test]
