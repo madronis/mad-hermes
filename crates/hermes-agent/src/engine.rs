@@ -18735,8 +18735,9 @@ mod tests {
         let mut checkpoint: Option<super::CheckpointInfo> = None;
         for call_id in ["checkpoint-retry-1", "checkpoint-retry-2"] {
             if call_id == "checkpoint-retry-2" {
-                // Repair the workspace so the retry can succeed.
-                for index in 0..10_001 {
+                // Repair the workspace so the retry can succeed; keep one file
+                // staged so the retry's checkpoint has a non-empty workspace.
+                for index in 1..10_001 {
                     std::fs::remove_file(workspace.join(format!("f{index}"))).unwrap();
                 }
             }

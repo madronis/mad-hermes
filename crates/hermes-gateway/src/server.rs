@@ -2399,6 +2399,7 @@ pub(crate) struct RuntimeState {
     /// Explicit workspace root override used by the dashboard files API.
     ///
     /// When absent, the files API falls back to [`GatewayAgent::workspace_root`].
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) config: GatewayConfig,
     pub(crate) controls: Arc<TurnControls>,

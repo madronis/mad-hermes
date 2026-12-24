@@ -586,7 +586,7 @@ impl ClipReplayState {
         if !already_registered || !regular_file {
             hermes_core::ensure_private_dir(&root)?;
             let policy = PathPolicy::new(&root)?;
-            policy.write_atomic(&path, bytes, true)?;
+            policy.write_atomic(path_for_policy(&root, &policy, &path), bytes, true)?;
         }
         let clip = match kind {
             ClipKind::Video => RetainedClip::video(&path, &digest, media_type, frames),
@@ -622,8 +622,11 @@ impl ClipReplayState {
             return None;
         }
         let root = self.root.as_deref()?;
+        ensure_plain_root_dir(root).ok()?;
         let policy = PathPolicy::new(root).ok()?;
-        let (file, _resolved) = policy.open_read_resolved(&path).ok()?;
+        let (file, _resolved) = policy
+            .open_read_resolved(path_for_policy(root, &policy, &path))
+            .ok()?;
         let metadata = file.metadata().ok()?;
         if !metadata.is_file() {
             return None;
@@ -649,18 +652,56 @@ impl ClipReplayState {
     }
 
     /// Remove a retained clip together with its cached re-encode.
+    ///
+    /// The clip is verified through the policy first, then unlinked relative
+    /// to a pinned parent directory on Unix, so a symlink swapped in after
+    /// the check is never followed to the removal.
     pub fn remove_retained_clip(&self, clip: &RetainedClip) -> HermesResult<()> {
         let root = self.root.as_deref().ok_or_else(|| {
             HermesError::Security("clip replay has no retained-media root".to_owned())
         })?;
+        ensure_plain_root_dir(root)?;
         let policy = PathPolicy::new(root)?;
-        let (_, resolved) = policy.open_read_resolved(&clip.path)?;
-        std::fs::remove_file(&resolved)?;
-        if let Some(kept) = self.kept_encode_path(clip) {
-            match std::fs::remove_file(kept) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        let (_, resolved) =
+            policy.open_read_resolved(path_for_policy(root, &policy, &clip.path))?;
+        #[cfg(unix)]
+        {
+            let rel_clip = resolved.strip_prefix(policy.root()).map_err(|_| {
+                HermesError::Security("retained clip resolves outside its root".to_owned())
+            })?;
+            let parent = rel_clip
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let file_name = rel_clip
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    HermesError::Security("retained clip has no unlinkable file name".to_owned())
+                })?;
+            let (parent_fd, _) = policy.open_dir(parent)?;
+            PathPolicy::unlink_regular_in_dir(&parent_fd, file_name)?;
+            if is_sha256_hex(&clip.sha256) {
+                match policy.open_dir(Path::new(&clip.sha256.to_ascii_lowercase())) {
+                    Ok((digest_fd, _)) => {
+                        PathPolicy::unlink_regular_in_dir(&digest_fd, KEPT_ENCODE_NAME)?;
+                    }
+                    Err(error) if hermes_error_is_not_found(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_file(&resolved)?;
+            if let Some(kept) = self.kept_encode_path(clip) {
+                match policy.open_read_resolved(path_for_policy(root, &policy, &kept)) {
+                    Ok((_, kept_resolved)) => {
+                        std::fs::remove_file(&kept_resolved)?;
+                    }
+                    Err(error) if hermes_error_is_not_found(&error) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(())
@@ -986,6 +1027,44 @@ where
     Some(PreparedClip::Video(video))
 }
 
+/// Re-anchor an absolute retained-media path onto the policy's root.
+///
+/// The policy canonicalizes its root, so when the raw retained-media root
+/// aliases a real directory through a symlinked component (macOS `/var` is a
+/// symlink to `/private/var`), a path built from the raw root names the same
+/// file yet fails the policy's prefix check. Stripping either root yields a
+/// relative path the policy resolves under its canonical root; a path under
+/// neither root stays absolute and is still refused as an escape.
+fn path_for_policy<'a>(root: &Path, policy: &PathPolicy, path: &'a Path) -> &'a Path {
+    path.strip_prefix(policy.root())
+        .or_else(|_| path.strip_prefix(root))
+        .unwrap_or(path)
+}
+
+/// Reject a retained-media root that is itself a link or not a directory.
+///
+/// Only the leaf is inspected, so an OS-level symlink ancestor above the
+/// root (macOS `/var` is a symlink to `/private/var`) still works. A leaf
+/// symlink is refused so a saved root can never redirect policy-checked
+/// retained media toward a directory the caller never chose.
+fn ensure_plain_root_dir(root: &Path) -> HermesResult<()> {
+    let meta = std::fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(HermesError::Security(
+            "retained-media root must be a plain directory".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a policy error reports its target as already absent.
+fn hermes_error_is_not_found(error: &HermesError) -> bool {
+    matches!(
+        error,
+        HermesError::Io(io) if io.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 fn store_kept_encode_at(
     root: Option<&Path>,
     clip: &RetainedClip,
@@ -1003,8 +1082,9 @@ fn store_kept_encode_at(
     let path = kept_encode_path_from(root, clip).ok_or_else(|| {
         HermesError::Security("clip replay digest is not a SHA-256 hex value".to_owned())
     })?;
+    ensure_plain_root_dir(root)?;
     let policy = PathPolicy::new(root)?;
-    policy.write_atomic(&path, bytes, true)?;
+    policy.write_atomic(path_for_policy(root, &policy, &path), bytes, true)?;
     Ok(path)
 }
 
@@ -1017,8 +1097,10 @@ fn read_verified_bytes(root: Option<&Path>, clip: &RetainedClip) -> HermesResult
             "clip replay digest is not a SHA-256 hex value".to_owned(),
         ));
     }
+    ensure_plain_root_dir(root)?;
     let policy = PathPolicy::new(root)?;
-    let (file, _resolved) = policy.open_read_resolved(&clip.path)?;
+    let (file, _resolved) =
+        policy.open_read_resolved(path_for_policy(root, &policy, &clip.path))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(HermesError::Security(
@@ -1053,12 +1135,16 @@ fn read_verified_bytes(root: Option<&Path>, clip: &RetainedClip) -> HermesResult
 }
 
 fn read_kept_encode_from(root: Option<&Path>, clip: &RetainedClip, cap: usize) -> Option<Vec<u8>> {
-    let path = kept_encode_path_from(root?, clip)?;
+    let root = root?;
+    let path = kept_encode_path_from(root, clip)?;
     if cap == 0 {
         return None;
     }
-    let policy = PathPolicy::new(root?).ok()?;
-    let (file, _resolved) = policy.open_read_resolved(&path).ok()?;
+    ensure_plain_root_dir(root).ok()?;
+    let policy = PathPolicy::new(root).ok()?;
+    let (file, _resolved) = policy
+        .open_read_resolved(path_for_policy(root, &policy, &path))
+        .ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
@@ -2016,5 +2102,84 @@ mod tests {
         );
         assert_eq!(messages[0].videos, vec![video_input(MP4)]);
         assert_eq!(state.retained(&SessionId("other-turn".to_owned())), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_retained_media_root_still_replays_and_refuses_escapes() {
+        use std::os::unix::fs::symlink;
+
+        // Reproduces macOS `/var` -> `/private/var` on any Unix: the
+        // retained-media root is a real directory reached through a
+        // symlinked ancestor, while the policy anchors at the canonicalized
+        // path.
+        let directory = tempfile::tempdir().unwrap();
+        let real_parent = directory.path().join("real-parent");
+        let real_root = real_parent.join("native-inputs");
+        fs::create_dir_all(&real_root).unwrap();
+        let alias_parent = directory.path().join("alias-parent");
+        symlink(&real_parent, &alias_parent).unwrap();
+        let alias_root = alias_parent.join("native-inputs");
+        let fixture = fixture_at(&alias_root, "clip.mp4", MP4);
+        let mut state = ClipReplayState::new(&alias_root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mp4", 0);
+        state.admit_path(&session(), &fixture.path);
+        state.retain(&session(), clip.clone());
+
+        let route = ReplayRoute::new("custom", "sees-video", "https://api.example.invalid");
+        let mut messages = vec![Message::user(clip.saved.clone())];
+        assert_eq!(
+            state
+                .replay_newest_clips(&session(), &mut messages, &route, true, true, VIDEO_CAP)
+                .restored,
+            1
+        );
+        assert_eq!(messages[0].videos, vec![video_input(MP4)]);
+
+        let encoded = b"\x00\x00\x00\x18ftypmp42encoded".to_vec();
+        let kept = state
+            .store_kept_encode(&clip, &encoded, 4_096)
+            .expect("kept encode under the aliased root");
+        assert_eq!(state.read_kept_encode(&clip, 4_096), Some(encoded.clone()));
+
+        // A symlink inside the root is still refused by the policy walk, and
+        // an absolute path outside both root spellings is still an escape.
+        let outside = directory.path().join("outside.mp4");
+        fs::write(&outside, MP4).unwrap();
+        symlink(&outside, real_root.join("escape.mp4")).unwrap();
+        let through_alias = RetainedClip::video(
+            alias_root.join("escape.mp4"),
+            &fixture.digest,
+            "video/mp4",
+            0,
+        );
+        assert!(state.read_verified_bytes(&through_alias).is_err());
+        let outside_clip = RetainedClip::video(&outside, &fixture.digest, "video/mp4", 0);
+        assert!(state.read_verified_bytes(&outside_clip).is_err());
+
+        // A leaf symlink at the root itself is refused everywhere, even when
+        // it names the very same directory the symlinked ancestor reaches.
+        let leaf_link = directory.path().join("leaf-link");
+        symlink(&real_root, &leaf_link).unwrap();
+        let leaf_state = ClipReplayState::new(&leaf_link);
+        let leaf_clip = RetainedClip::video(
+            real_root.join(&fixture.digest).join("clip.mp4"),
+            &fixture.digest,
+            "video/mp4",
+            0,
+        );
+        assert!(
+            leaf_state
+                .store_kept_encode(&leaf_clip, &encoded, 4_096)
+                .is_err()
+        );
+        assert!(leaf_state.read_verified_bytes(&leaf_clip).is_err());
+        assert_eq!(leaf_state.read_kept_encode(&leaf_clip, 4_096), None);
+        assert!(leaf_state.remove_retained_clip(&leaf_clip).is_err());
+        assert!(fixture.path.exists());
+
+        state.remove_retained_clip(&clip).unwrap();
+        assert!(!fixture.path.exists());
+        assert!(!kept.exists());
     }
 }

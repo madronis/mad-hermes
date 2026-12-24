@@ -49,12 +49,15 @@ const SKILL_CONTENT_BODY_LIMIT_BYTES: usize =
 #[cfg(unix)]
 const DASHBOARD_FILES_UPLOAD_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum raw file size accepted or returned by the dashboard files API.
+#[cfg(unix)]
 const DASHBOARD_FILES_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum directory entries returned by one `GET /api/files` page.
+#[cfg(unix)]
 const DASHBOARD_FILES_MAX_ENTRIES: usize = 1_000;
 /// Maximum accepted workspace path length, in bytes, for a files API request.
 const DASHBOARD_FILES_MAX_PATH_BYTES: usize = 4_096;
 /// Maximum direct sibling profiles inspected beneath one Hermes root.
+#[cfg(unix)]
 const DASHBOARD_FILES_MAX_PROFILES: usize = 256;
 /// Default number of sessions returned by `GET /api/sessions`.
 const DEFAULT_SESSION_LIMIT: usize = 50;

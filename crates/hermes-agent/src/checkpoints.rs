@@ -6683,6 +6683,31 @@ mod tests {
         ));
     }
 
+    /// Whether an error means the filesystem itself refuses non-UTF-8 names,
+    /// as APFS does with `EILSEQ` or `EINVAL`.
+    #[cfg(unix)]
+    fn rejects_non_utf8_names(error: &std::io::Error) -> bool {
+        error.kind() == ErrorKind::InvalidInput || rejects_non_utf8_os_error(error)
+    }
+
+    /// macOS reports `EILSEQ` as 92 beside `EINVAL` as 22.
+    #[cfg(all(unix, target_os = "macos"))]
+    fn rejects_non_utf8_os_error(error: &std::io::Error) -> bool {
+        matches!(error.raw_os_error(), Some(22 | 92))
+    }
+
+    /// Linux reports `EILSEQ` as 84 beside `EINVAL` as 22.
+    #[cfg(all(unix, target_os = "linux"))]
+    fn rejects_non_utf8_os_error(error: &std::io::Error) -> bool {
+        matches!(error.raw_os_error(), Some(22 | 84))
+    }
+
+    /// Other hosts refuse the name with `EINVAL` alone.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    fn rejects_non_utf8_os_error(error: &std::io::Error) -> bool {
+        error.raw_os_error() == Some(22)
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn non_utf8_workspace_path_is_never_staged_into_a_checkpoint_tree() {
@@ -6702,7 +6727,12 @@ mod tests {
             .unwrap()
             .unwrap();
         let raw_name = OsString::from_vec(b"secret-\xff.bin".to_vec());
-        fs::write(workspace.join(&raw_name), "must-not-be-captured").unwrap();
+        match fs::write(workspace.join(&raw_name), "must-not-be-captured") {
+            Ok(()) => {}
+            // Another UTF-8-enforcing filesystem cannot host this fixture.
+            Err(error) if rejects_non_utf8_names(&error) => return,
+            Err(error) => panic!("writing a non-UTF-8 workspace name: {error}"),
+        }
         fs::write(workspace.join("ok.txt"), "two\n").unwrap();
         let checkpoint = manager
             .snapshot(&workspace, "sess-nonutf8", 2, "nonutf8")
@@ -6752,7 +6782,12 @@ mod tests {
         let workspace = temp
             .path()
             .join(OsString::from_vec(b"workspace-\xff".to_vec()));
-        fs::create_dir_all(&workspace).unwrap();
+        match fs::create_dir_all(&workspace) {
+            Ok(()) => {}
+            // Another UTF-8-enforcing filesystem cannot host this fixture.
+            Err(error) if rejects_non_utf8_names(&error) => return,
+            Err(error) => panic!("creating a non-UTF-8 workspace root: {error}"),
+        }
         let workspace_canon = fs::canonicalize(&workspace).unwrap();
         assert!(workspace_canon.to_str().is_none());
         let store_root = temp.path().join("store");

@@ -923,7 +923,7 @@ fn is_plain_executable(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
-    if is_link_file_type(metadata.file_type()) || !metadata.is_file() {
+    if is_link_metadata(&metadata) || !metadata.is_file() {
         return false;
     }
     #[cfg(unix)]
@@ -951,7 +951,7 @@ fn inspect_directory(path: &Path) -> DirectoryStatus {
         Err(error) if error.kind() == ErrorKind::NotFound => return DirectoryStatus::Missing,
         Err(_) => return DirectoryStatus::AccessDenied,
     };
-    if is_link_file_type(metadata.file_type()) || !metadata.is_dir() {
+    if is_link_metadata(&metadata) || !metadata.is_dir() {
         return DirectoryStatus::Rejected;
     }
     match fs::read_dir(path) {
@@ -1412,7 +1412,7 @@ impl ProfileCopyStore {
     /// Read and validate a completed marker and its populated `Default/` tree.
     pub fn snapshot_source(&self, copy_dir: &Path) -> HermesResult<Option<String>> {
         match fs::symlink_metadata(&self.root) {
-            Ok(metadata) if is_link_file_type(metadata.file_type()) || !metadata.is_dir() => {
+            Ok(metadata) if is_link_metadata(&metadata) || !metadata.is_dir() => {
                 return Err(HermesError::Security(
                     "saved profile store is not a plain directory".to_owned(),
                 ));
@@ -1423,7 +1423,7 @@ impl ProfileCopyStore {
         }
         self.validate_copy_path(copy_dir)?;
         match fs::symlink_metadata(copy_dir) {
-            Ok(metadata) if is_link_file_type(metadata.file_type()) || !metadata.is_dir() => {
+            Ok(metadata) if is_link_metadata(&metadata) || !metadata.is_dir() => {
                 return Err(HermesError::Security(
                     "saved profile copy is not a plain directory".to_owned(),
                 ));
@@ -1714,6 +1714,11 @@ fn discover_managed_copies(
     root: &Path,
 ) -> HermesResult<(Vec<ManagedCopy>, Vec<PreservedProfileCopy>)> {
     match fs::symlink_metadata(root) {
+        Ok(metadata) if is_link_metadata(&metadata) || !metadata.is_dir() => {
+            return Err(HermesError::Security(
+                "saved profile store is not a plain directory".to_owned(),
+            ));
+        }
         Ok(_) => ensure_private_dir(root)?,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok((Vec::new(), Vec::new()));
@@ -1743,8 +1748,8 @@ fn discover_managed_copies(
             continue;
         }
         let selection = managed_copy_name(name);
-        let file_type = entry.file_type()?;
-        if is_link_file_type(file_type) {
+        let metadata = fs::symlink_metadata(&path)?;
+        if is_link_metadata(&metadata) {
             managed.push(ManagedCopy {
                 path,
                 kind: ManagedCopyKind::Link,
@@ -1752,7 +1757,7 @@ fn discover_managed_copies(
             });
             continue;
         }
-        if file_type.is_dir() {
+        if metadata.is_dir() {
             managed.push(ManagedCopy {
                 path,
                 kind: ManagedCopyKind::Directory,
@@ -1760,7 +1765,7 @@ fn discover_managed_copies(
             });
             continue;
         }
-        if file_type.is_file() {
+        if metadata.is_file() {
             managed.push(ManagedCopy {
                 path,
                 kind: ManagedCopyKind::File,
@@ -1850,7 +1855,7 @@ fn acquire_copy_lock(copy: &ManagedCopy) -> HermesResult<fs::File> {
         .ok_or_else(|| HermesError::Security("saved copy name must be valid UTF-8".to_owned()))?;
     let lock_path = root.join(copy_lock_name(name));
     match fs::symlink_metadata(&lock_path) {
-        Ok(metadata) if is_link_file_type(metadata.file_type()) || !metadata.is_file() => {
+        Ok(metadata) if is_link_metadata(&metadata) || !metadata.is_file() => {
             return Err(HermesError::Security(
                 "saved-copy lock is not a plain file".to_owned(),
             ));
@@ -1882,30 +1887,31 @@ fn delete_saved_copy(copy: &ManagedCopy) -> HermesResult<()> {
     }
 }
 
-/// Whether a saved-copy store entry is a link: a symbolic link on every
+/// Whether saved-copy metadata describes a link: a symbolic link on every
 /// platform, or a Windows junction or directory reparse point as well.
 #[cfg(unix)]
-fn is_link_file_type(file_type: fs::FileType) -> bool {
-    file_type.is_symlink()
-}
-
-#[cfg(not(unix))]
-fn is_link_file_type(file_type: fs::FileType) -> bool {
-    if file_type.is_symlink() {
-        return true;
-    }
-    is_junction_file_type(&file_type)
+fn is_link_metadata(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
 }
 
 #[cfg(all(not(unix), windows))]
-fn is_junction_file_type(file_type: &fs::FileType) -> bool {
-    use std::os::windows::fs::FileTypeExt as _;
-    file_type.is_reparse_point()
+fn is_link_metadata(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    metadata.file_type().is_symlink() || windows_attributes_are_reparse(metadata.file_attributes())
 }
 
 #[cfg(all(not(unix), not(windows)))]
-fn is_junction_file_type(_file_type: &fs::FileType) -> bool {
-    false
+fn is_link_metadata(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(any(windows, test))]
+const fn windows_attributes_are_reparse(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 /// Remove a linked saved copy: only the link itself goes, never what it
@@ -1914,7 +1920,7 @@ fn is_junction_file_type(_file_type: &fs::FileType) -> bool {
 #[cfg(not(unix))]
 fn remove_link_entry(path: &Path) -> HermesResult<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if !is_link_file_type(metadata.file_type()) {
+    if !is_link_metadata(&metadata) {
         return Err(HermesError::Security(
             "saved-copy entry is not a link".to_owned(),
         ));
@@ -1937,7 +1943,7 @@ fn record_cleanup_failure(failure: &mut Option<HermesError>, error: impl Into<He
 #[cfg(not(unix))]
 fn ensure_plain_directory(path: &Path) -> HermesResult<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if is_link_file_type(metadata.file_type()) || !metadata.is_dir() {
+    if is_link_metadata(&metadata) || !metadata.is_dir() {
         return Err(HermesError::Security(
             "saved-copy path is not a plain directory".to_owned(),
         ));
@@ -1970,14 +1976,13 @@ fn remove_tree_entry_tracking(path: &Path, depth: usize, failure: &mut Option<He
             return;
         }
     };
-    let file_type = metadata.file_type();
-    if is_link_file_type(file_type) {
+    if is_link_metadata(&metadata) {
         if let Err(error) = remove_link_entry(path) {
             record_cleanup_failure(failure, error);
         }
         return;
     }
-    if !file_type.is_dir() {
+    if !metadata.is_dir() {
         if let Err(error) = fs::remove_file(path) {
             record_cleanup_failure(failure, error);
         }
@@ -1993,7 +1998,7 @@ fn remove_tree_entry_tracking(path: &Path, depth: usize, failure: &mut Option<He
         return;
     }
     match fs::symlink_metadata(path) {
-        Ok(metadata) if is_link_file_type(metadata.file_type()) => {
+        Ok(metadata) if is_link_metadata(&metadata) => {
             if let Err(error) = remove_link_entry(path) {
                 record_cleanup_failure(failure, error);
             }
@@ -2028,7 +2033,7 @@ fn remove_tree_entry_tracking(path: &Path, depth: usize, failure: &mut Option<He
         Err(error) => record_cleanup_failure(failure, error),
     }
     match fs::symlink_metadata(path) {
-        Ok(metadata) if is_link_file_type(metadata.file_type()) => {
+        Ok(metadata) if is_link_metadata(&metadata) => {
             if let Err(error) = remove_link_entry(path) {
                 record_cleanup_failure(failure, error);
             }
@@ -2165,7 +2170,7 @@ fn delete_in_place(copy_dir: &Path) -> HermesResult<()> {
         return Err(HermesError::from(error));
     }
     let metadata = fs::symlink_metadata(copy_dir)?;
-    if is_link_file_type(metadata.file_type()) {
+    if is_link_metadata(&metadata) {
         return remove_link_entry(copy_dir);
     }
     if !metadata.is_dir() {
@@ -2186,7 +2191,7 @@ fn delete_in_place(copy_dir: &Path) -> HermesResult<()> {
 fn delete_copy_directory(copy: &ManagedCopy) -> HermesResult<()> {
     let path = &copy.path;
     let metadata = fs::symlink_metadata(path)?;
-    if is_link_file_type(metadata.file_type()) || !metadata.is_dir() {
+    if is_link_metadata(&metadata) || !metadata.is_dir() {
         return Err(HermesError::Security(
             "refusing to delete a saved copy that is not a plain directory".to_owned(),
         ));
@@ -2230,7 +2235,7 @@ fn retire_empty_store(snapshot_root: &Path) {
     let Ok(metadata) = fs::symlink_metadata(snapshot_root) else {
         return;
     };
-    if is_link_file_type(metadata.file_type()) || !metadata.is_dir() {
+    if is_link_metadata(&metadata) || !metadata.is_dir() {
         return;
     }
     let Ok(entries) = fs::read_dir(snapshot_root) else {
@@ -2711,6 +2716,13 @@ mod tests {
     #[cfg(unix)]
     fn running_as_root() -> bool {
         rustix::process::geteuid().as_raw() == 0
+    }
+
+    #[test]
+    fn windows_reparse_attribute_bits_are_detected() {
+        assert!(windows_attributes_are_reparse(0x0400));
+        assert!(windows_attributes_are_reparse(0x0400 | 0x0010));
+        assert!(!windows_attributes_are_reparse(0x0200));
     }
 
     #[cfg(unix)]

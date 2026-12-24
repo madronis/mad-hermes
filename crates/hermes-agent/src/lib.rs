@@ -2644,6 +2644,11 @@ mod tests {
         );
         let checkpoints = use_checkpoints(&mut harness);
         let session = harness.agent.new_session("Two writes", "cli").unwrap();
+        fs::write(
+            harness.agent.agent_config().workspace_root.join("seed.txt"),
+            "before",
+        )
+        .unwrap();
 
         let outcome = harness
             .agent
@@ -3008,6 +3013,11 @@ mod tests {
             );
             let checkpoints = use_checkpoints(&mut harness);
             let session = harness.agent.new_session(tool_name, "cli").unwrap();
+            fs::write(
+                harness.agent.agent_config().workspace_root.join("seed.txt"),
+                "before",
+            )
+            .unwrap();
             let outcome = harness
                 .agent
                 .run_turn(&session.id, "run", watch::channel(false).1)
