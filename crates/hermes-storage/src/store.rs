@@ -139,7 +139,9 @@ const MAX_LOAD_MESSAGES_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LOAD_MESSAGES_ROWS: usize = 1_000_000;
 /// Conservative row ceiling for list queries so oversized tables cannot exhaust
 /// process memory while materializing results.
-const MAX_LIST_ROWS: i64 = 10_000;
+const MAX_LIST_ROWS: usize = 10_000;
+/// Maximum durable lost-turn admissions waiting for terminal settlement.
+const MAX_UNSETTLED_LOST_TURN_ADMISSIONS: usize = MAX_LIST_ROWS;
 /// Maximum compact removed-identity tombstones retained per session for
 /// display reads.
 ///
@@ -151,8 +153,7 @@ const MAX_LIST_ROWS: i64 = 10_000;
 const MAX_REMOVED_IDENTITIES_PER_SESSION: usize = 4096;
 /// Maximum ancestor sessions a display read resolves tombstones through.
 ///
-/// The chain is walked with a visited set, so a cyclic lineage terminates at
-/// this bound instead of looping.
+/// Longer chains fail closed, while a visited set stops cyclic walks.
 const MAX_DISPLAY_ANCESTOR_CHAIN: usize = 64;
 /// Maximum retained bytes of one durable lost-turn admission payload.
 const MAX_LOST_TURN_TEXT_BYTES: usize = 64 * 1024;
@@ -1602,11 +1603,6 @@ impl StateStore {
         } else {
             BTreeSet::new()
         };
-        let hidden_rows: BTreeSet<i64> = if history.is_none() {
-            hidden_removed_row_ids(&transaction, source_id)?
-        } else {
-            BTreeSet::new()
-        };
         let message_count = if let Some(history) = history {
             history
                 .iter()
@@ -1618,7 +1614,17 @@ impl StateStore {
                 })
                 .count()
         } else {
-            validate_fork_source_rows(&transaction, source_id)?.saturating_sub(hidden_rows.len())
+            validate_fork_source_rows(&transaction, source_id)?
+        };
+        let hidden_rows: BTreeSet<i64> = if history.is_none() {
+            hidden_removed_row_ids(&transaction, source_id)?
+        } else {
+            BTreeSet::new()
+        };
+        let message_count = if history.is_none() {
+            message_count.saturating_sub(hidden_rows.len())
+        } else {
+            message_count
         };
         let title = fork_title(&source.title, title);
         let now = OffsetDateTime::now_utc();
@@ -3067,13 +3073,14 @@ impl StateStore {
     /// rows never take a display slot. Visibility is resolved over the page's
     /// rows together with the session's and its parent's removed-identity
     /// ledgers, so paging never re-runs resolution for rows outside the
-    /// window.
+    /// window. The row limit is clamped to `MAX_LOAD_MESSAGES_ROWS`, and the
+    /// raw scan stops at the smaller of `max_bytes` and
+    /// `MAX_LOAD_MESSAGES_BYTES`.
     ///
     /// # Errors
     ///
     /// Returns storage errors for a failed read, and
-    /// [`HermesError::Validation`] when `offset` or `limit` exceed SQLite's
-    /// integer range.
+    /// [`HermesError::Validation`] when `offset` exceeds SQLite's integer range.
     pub fn load_display_history_page_bounded(
         &self,
         session_id: &SessionId,
@@ -3603,8 +3610,8 @@ impl StateStore {
     /// # Errors
     ///
     /// Returns [`HermesError::NotFound`] for an unknown session, validation
-    /// errors for an empty session id or text over the retained byte cap, and
-    /// storage errors for a failed write.
+    /// errors for an empty session id, text over the retained byte cap, or a
+    /// full unsettled queue, and storage errors for a failed write.
     pub fn record_lost_turn_admission(
         &self,
         session_id: &SessionId,
@@ -3633,6 +3640,18 @@ impl StateStore {
             .storage()?;
         if !exists {
             return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        let unsettled: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM lost_turn_admissions WHERE state <> 'settled'",
+                [],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if count_to_usize(unsettled)? >= MAX_UNSETTLED_LOST_TURN_ADMISSIONS {
+            return Err(HermesError::Validation(format!(
+                "lost-turn admission would exceed the {MAX_UNSETTLED_LOST_TURN_ADMISSIONS} unsettled row limit"
+            )));
         }
         let admission_id = format!("lost-{}", Uuid::new_v4().simple());
         let now = wall_unix_millis(OffsetDateTime::now_utc())?;
@@ -3690,20 +3709,21 @@ impl StateStore {
         Ok(changed > 0)
     }
 
-    /// Every durable lost-turn admission that has not settled terminally,
-    /// oldest first, for boot recovery to rehydrate.
+    /// Up to 10,000 durable lost-turn admissions that have not settled
+    /// terminally, oldest first, for boot recovery to rehydrate. The cumulative
+    /// payload is bounded by `MAX_LOAD_MESSAGES_BYTES`.
     pub fn list_unsettled_lost_turn_admissions(
         &self,
     ) -> HermesResult<Vec<LostTurnAdmissionRecord>> {
         let connection = self.lock()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT session_id, admission_id, text, state, created_at, updated_at \
-                 FROM lost_turn_admissions \
-                 WHERE state <> 'settled' \
-                 ORDER BY created_at ASC, rowid ASC, session_id ASC, admission_id ASC",
-            )
-            .storage()?;
+        let query = format!(
+            "SELECT session_id, admission_id, text, state, created_at, updated_at \
+             FROM lost_turn_admissions \
+             WHERE state <> 'settled' \
+             ORDER BY created_at ASC, rowid ASC, session_id ASC, admission_id ASC \
+             LIMIT {MAX_LIST_ROWS}"
+        );
+        let mut statement = connection.prepare(&query).storage()?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -3717,8 +3737,21 @@ impl StateStore {
             })
             .storage()?;
         let mut records = Vec::new();
+        let mut used_bytes = 0_usize;
         for row in rows {
             let (session_id, admission_id, text, state, created_at, updated_at) = row.storage()?;
+            let row_bytes = session_id
+                .len()
+                .saturating_add(admission_id.len())
+                .saturating_add(text.len())
+                .saturating_add(state.len());
+            if used_bytes.saturating_add(row_bytes) > MAX_LOAD_MESSAGES_BYTES {
+                return Err(HermesError::Storage(
+                    "unsettled lost-turn admissions exceed maximum in-memory load budget"
+                        .to_owned(),
+                ));
+            }
+            used_bytes = used_bytes.saturating_add(row_bytes);
             records.push(LostTurnAdmissionRecord {
                 session_id: SessionId(session_id),
                 admission_id,
@@ -5066,8 +5099,12 @@ fn display_history_page_on(
 ) -> HermesResult<MessagePage> {
     let cursor = after_seq.unwrap_or(i64::MIN);
     let offset_i64 = usize_to_i64(offset)?;
-    let fetch_limit = usize_to_i64(limit.saturating_add(1))?;
+    let clamped_limit = limit.min(MAX_LOAD_MESSAGES_ROWS);
+    let byte_budget = max_bytes.min(MAX_LOAD_MESSAGES_BYTES);
+    let fetch_limit = usize_to_i64(clamped_limit.saturating_add(1))?;
     let mut raw: Vec<DisplayHistoryRow> = Vec::new();
+    let mut fetched_bytes = 0_usize;
+    let mut byte_overflow = false;
     {
         let mut statement = connection
             .prepare(
@@ -5090,6 +5127,12 @@ fn display_history_page_on(
             .storage()?;
         while let Some(row) = rows.next().storage()? {
             let message = message_from_row(row).storage()?;
+            let message_bytes = approx_message_bytes(&message);
+            if !raw.is_empty() && fetched_bytes.saturating_add(message_bytes) > byte_budget {
+                byte_overflow = true;
+                break;
+            }
+            fetched_bytes = fetched_bytes.saturating_add(message_bytes);
             let role: String = row.get(0).storage()?;
             let content: String = row.get(1).storage()?;
             let tool_calls_json: Option<String> = row.get(3).storage()?;
@@ -5112,8 +5155,8 @@ fn display_history_page_on(
             });
         }
     }
-    let overflow = raw.len() > limit;
-    raw.truncate(limit);
+    let overflow = raw.len() > clamped_limit || byte_overflow;
+    raw.truncate(clamped_limit);
     let visible = resolve_display_history(connection, session_id, &raw)?;
     let mut messages = Vec::new();
     let mut has_more = overflow;
@@ -5125,7 +5168,7 @@ fn display_history_page_on(
             continue;
         }
         let message_bytes = approx_message_bytes(&row.message);
-        if !messages.is_empty() && used_bytes.saturating_add(message_bytes) > max_bytes {
+        if !messages.is_empty() && used_bytes.saturating_add(message_bytes) > byte_budget {
             has_more = true;
             break;
         }
@@ -5180,7 +5223,7 @@ fn resolve_display_history(
     Ok(resolve_history(&copies).visible_ids.into_iter().collect())
 }
 
-/// The session itself plus its complete ancestor chain, bounded by
+/// The session itself plus its complete ancestor chain, failing closed above
 /// [`MAX_DISPLAY_ANCESTOR_CHAIN`] and cut short by a visited set so a cyclic
 /// lineage terminates instead of looping.
 fn session_lineage_on(
@@ -5191,7 +5234,12 @@ fn session_lineage_on(
     let mut visited = BTreeSet::from([session_id.as_str().to_owned()]);
     let mut current = parent_session_id_on(connection, session_id)?;
     while let Some(id) = current {
-        if lineage.len() > MAX_DISPLAY_ANCESTOR_CHAIN || !visited.insert(id.as_str().to_owned()) {
+        if lineage.len() > MAX_DISPLAY_ANCESTOR_CHAIN {
+            return Err(HermesError::Storage(format!(
+                "session ancestor chain exceeds maximum depth of {MAX_DISPLAY_ANCESTOR_CHAIN}"
+            )));
+        }
+        if !visited.insert(id.as_str().to_owned()) {
             break;
         }
         lineage.push(id.clone());
@@ -5233,6 +5281,7 @@ fn hidden_removed_row_ids(
     let mut copies: Vec<HistoryCopy> = Vec::new();
     let mut model_only_ids: BTreeSet<i64> = BTreeSet::new();
     let mut live_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut used_bytes = 0_usize;
     {
         let mut statement = connection
             .prepare(
@@ -5243,6 +5292,11 @@ fn hidden_removed_row_ids(
             .storage()?;
         let mut rows = statement.query(params![session_id.as_str()]).storage()?;
         while let Some(row) = rows.next().storage()? {
+            if copies.len() >= MAX_LOAD_MESSAGES_ROWS {
+                return Err(HermesError::Storage(
+                    "hidden-row history exceeds maximum in-memory load budget".to_owned(),
+                ));
+            }
             let id: i64 = row.get(0).storage()?;
             let role: String = row.get(1).storage()?;
             let content: String = row.get(2).storage()?;
@@ -5251,6 +5305,21 @@ fn hidden_removed_row_ids(
             let tool_name: Option<String> = row.get(5).storage()?;
             let uid: Option<String> = row.get(6).storage()?;
             let display_kind: Option<String> = row.get(7).storage()?;
+            let row_bytes = segment
+                .len()
+                .saturating_add(role.len())
+                .saturating_add(content.len())
+                .saturating_add(tool_calls_json.as_deref().map_or(0, str::len))
+                .saturating_add(tool_call_id.as_deref().map_or(0, str::len))
+                .saturating_add(tool_name.as_deref().map_or(0, str::len))
+                .saturating_add(uid.as_deref().map_or(0, str::len))
+                .saturating_add(display_kind.as_deref().map_or(0, str::len));
+            if used_bytes.saturating_add(row_bytes) > MAX_LOAD_MESSAGES_BYTES {
+                return Err(HermesError::Storage(
+                    "hidden-row history exceeds maximum in-memory load budget".to_owned(),
+                ));
+            }
+            used_bytes = used_bytes.saturating_add(row_bytes);
             let created_at = column_time(row, 8).storage()?;
             let mut copy = HistoryCopy::display(
                 id,
@@ -6032,6 +6101,8 @@ fn starts_structural_markdown(line: &str) -> bool {
         || trimmed.starts_with("+\t")
         || trimmed.starts_with('>')
         || trimmed.starts_with("---")
+        || trimmed.starts_with("***")
+        || trimmed.starts_with("___")
         || trimmed.starts_with("===")
         || trimmed.starts_with("```")
         || trimmed.starts_with("~~~")
@@ -6388,7 +6459,7 @@ fn usize_to_i64(value: usize) -> HermesResult<i64> {
 }
 
 fn bounded_list_limit(limit: usize) -> i64 {
-    i64::try_from(limit).unwrap_or(i64::MAX).min(MAX_LIST_ROWS)
+    i64::try_from(limit.min(MAX_LIST_ROWS)).unwrap_or(i64::MAX)
 }
 
 fn count_to_usize(value: i64) -> HermesResult<usize> {
@@ -14727,7 +14798,177 @@ mod isolation_bounds_tests {
     fn list_limits_are_clamped_without_integer_errors() {
         assert_eq!(bounded_list_limit(0), 0);
         assert_eq!(bounded_list_limit(25), 25);
-        assert_eq!(bounded_list_limit(usize::MAX), MAX_LIST_ROWS);
+        assert_eq!(
+            bounded_list_limit(usize::MAX),
+            i64::try_from(MAX_LIST_ROWS).unwrap_or(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn lost_turn_admissions_enforce_the_unsettled_cap_and_list_limit() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("lost-turn-row-bounds".to_owned());
+        store.create_session(&session("lost-turn-row-bounds", None))?;
+        let seeded_rows = usize_to_i64(MAX_LIST_ROWS + 1)?;
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "WITH RECURSIVE ids(value) AS (
+                         SELECT 1
+                         UNION ALL
+                         SELECT value + 1 FROM ids WHERE value < ?2
+                     )
+                     INSERT INTO lost_turn_admissions (
+                         session_id, admission_id, text, state, created_at, updated_at
+                     )
+                     SELECT ?1, printf('admission-%d', value), 'payload', 'queued', value, value
+                     FROM ids",
+                    params![session_id.as_str(), seeded_rows],
+                )
+                .storage()?;
+        }
+
+        assert!(matches!(
+            store.record_lost_turn_admission(&session_id, "one admission too many"),
+            Err(HermesError::Validation(_))
+        ));
+        assert_eq!(
+            store.list_unsettled_lost_turn_admissions()?.len(),
+            MAX_UNSETTLED_LOST_TURN_ADMISSIONS
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsettled_lost_turn_admissions_fail_closed_at_the_byte_budget() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("lost-turn-byte-bounds".to_owned());
+        store.create_session(&session("lost-turn-byte-bounds", None))?;
+        let large_text = "x".repeat(MAX_LOAD_MESSAGES_BYTES / 2 + 1);
+        {
+            let connection = store.lock()?;
+            for (admission_id, created_at) in [("large-a", 1), ("large-b", 2)] {
+                connection
+                    .execute(
+                        "INSERT INTO lost_turn_admissions (
+                             session_id, admission_id, text, state, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, 'queued', ?4, ?4)",
+                        params![
+                            session_id.as_str(),
+                            admission_id,
+                            large_text.as_str(),
+                            created_at
+                        ],
+                    )
+                    .storage()?;
+            }
+        }
+
+        assert!(matches!(
+            store.list_unsettled_lost_turn_admissions(),
+            Err(HermesError::Storage(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn display_history_clamps_extreme_limits_and_bounds_the_raw_scan() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("display-history-bounds".to_owned());
+        store.create_session(&session("display-history-bounds", None))?;
+        for content in ["aa", "bb", "cc"] {
+            store.append_message(&session_id, &Message::user(content))?;
+        }
+
+        let all = store.load_messages(&session_id)?;
+        assert_eq!(all.len(), 3);
+        let two_msg_budget = approx_message_bytes(&all[0]) + approx_message_bytes(&all[1]);
+        let three_msg_budget = two_msg_budget + approx_message_bytes(&all[2]);
+
+        let first = store.load_display_history_page_bounded(
+            &session_id,
+            None,
+            0,
+            usize::MAX,
+            two_msg_budget,
+        )?;
+        assert_eq!(first.messages.len(), 2);
+        assert_eq!(first.messages[0].content, "aa");
+        assert_eq!(first.messages[1].content, "bb");
+        assert!(first.has_more);
+        let cursor = first.next_after_seq.ok_or_else(|| {
+            HermesError::Storage("byte-bounded display page must advance its cursor".to_owned())
+        })?;
+        let second = store.load_display_history_page_bounded(
+            &session_id,
+            Some(cursor),
+            0,
+            usize::MAX,
+            two_msg_budget,
+        )?;
+        assert_eq!(second.messages.len(), 1);
+        assert_eq!(second.messages[0].content, "cc");
+        assert!(!second.has_more);
+
+        let complete = store.load_display_history_page_bounded(
+            &session_id,
+            None,
+            0,
+            usize::MAX,
+            three_msg_budget,
+        )?;
+        assert_eq!(complete.messages.len(), 3);
+        assert!(!complete.has_more);
+        Ok(())
+    }
+
+    #[test]
+    fn excessive_session_ancestry_fails_closed() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let mut leaf = None;
+        for depth in 0..=(MAX_DISPLAY_ANCESTOR_CHAIN + 1) {
+            let id = SessionId(format!("deep-display-lineage-{depth}"));
+            store.create_session(&session(id.as_str(), leaf.as_ref()))?;
+            leaf = Some(id);
+        }
+        let leaf = leaf.ok_or_else(|| {
+            HermesError::Storage("deep lineage fixture requires a leaf".to_owned())
+        })?;
+        let connection = store.lock()?;
+        assert!(matches!(
+            session_lineage_on(&connection, &leaf),
+            Err(HermesError::Storage(message))
+                if message == format!(
+                    "session ancestor chain exceeds maximum depth of {MAX_DISPLAY_ANCESTOR_CHAIN}"
+                )
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_removed_rows_enforce_the_cumulative_byte_budget() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("hidden-row-byte-bounds".to_owned());
+        store.create_session(&session("hidden-row-byte-bounds", None))?;
+        let half = MAX_LOAD_MESSAGES_BYTES / 2 + 1;
+        store.append_message(&session_id, &Message::user("x".repeat(half)))?;
+        store.append_message(&session_id, &Message::user("y".repeat(half)))?;
+
+        let connection = store.lock()?;
+        assert!(matches!(
+            hidden_removed_row_ids(&connection, &session_id),
+            Err(HermesError::Storage(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn structural_markdown_escapes_star_and_underscore_thematic_breaks() {
+        assert!(starts_structural_markdown("***"));
+        assert!(starts_structural_markdown("___"));
+        assert_eq!(sanitize_memory_content("***"), "  \\***");
+        assert_eq!(sanitize_memory_content("before\n___"), "before\n  \\___");
     }
 
     #[test]
