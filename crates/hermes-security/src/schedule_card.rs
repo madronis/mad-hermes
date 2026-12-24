@@ -4,6 +4,13 @@
 //! typing a new message. A command card, a job that acts outward, and a job edit
 //! are required approvals: new input never dismisses them, and a typed
 //! `/approve` meant for a suggestion can never authorize one by accident.
+//!
+//! The queue enforces that contract structurally: a `(session_key,
+//! request_id)` pair names at most one waiting approval, command and
+//! unknown-kind cards never carry job rows, and every row reaches a terminal
+//! as a single sanitized line.
+
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +37,18 @@ pub const NO_SCHEDULE_CARD_SOURCES: &[&str] = &["kanban", "oneshot"];
 pub const NO_SCHEDULE_CARD_PLATFORMS: &[&str] =
     &["cron", "batch", "webhook", "msgraph_webhook", "api_server"];
 
+/// Longest job name a card row keeps.
+pub const MAX_JOB_NAME_CHARS: usize = 256;
+
+/// Longest job summary a card row keeps.
+pub const MAX_JOB_SUMMARY_CHARS: usize = 1024;
+
+/// Most approvals one queue holds before further enqueues are refused.
+pub const MAX_QUEUE_ENTRIES: usize = 512;
+
+/// Most withdrawn optional cards remembered; older records are dropped.
+pub const MAX_DISMISSED_HISTORY: usize = 256;
+
 /// Kind of card an approval request asks a surface to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +60,10 @@ pub enum ApprovalKind {
     /// A change to an existing scheduled job.
     ScheduleEdit,
     /// A kind this build does not know; always treated as required.
+    ///
+    /// Wire spellings this build does not recognize deserialize here instead
+    /// of failing.
+    #[serde(other)]
     Other,
 }
 
@@ -57,15 +80,96 @@ impl ApprovalKind {
     }
 
     /// Parse a card-kind spelling; unknown values become [`Self::Other`].
+    ///
+    /// The spelling is matched after trimming and ASCII-lowercasing, so
+    /// casing cannot smuggle a kind past the parser.
     #[must_use]
     pub fn from_wire(value: &str) -> Self {
-        match value.trim() {
+        match value.trim().to_ascii_lowercase().as_str() {
             "command" => Self::Command,
             "schedule" => Self::Schedule,
             "schedule_edit" => Self::ScheduleEdit,
             _ => Self::Other,
         }
     }
+}
+
+/// Bound a card string to one line of safe terminal text.
+///
+/// CSI (`ESC [ ...`), OSC (`ESC ] ... BEL` and `ESC ] ... ST`), and other
+/// two- or three-byte escape sequences are stripped so a job row cannot
+/// recolor, relabel, or clear the card drawn around it. Bidirectional marks,
+/// zero-width characters, invisible format characters, and stray C0/C1 controls
+/// are dropped. Every horizontal tab or line break (`\t`, `\n`, `\r`, `\x0b`,
+/// `\x0c`, NEL, LS, PS) collapses to a single space so a row can never smuggle
+/// a second line. The result is trimmed and truncated to at most `max_chars`
+/// characters.
+#[must_use]
+pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
+    let mut clean = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut line_break = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.next() {
+                Some('[') => {
+                    // CSI: parameter and intermediate bytes up to the final byte.
+                    for final_byte in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&final_byte) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC: terminated by BEL, or by ST (`ESC \`).
+                    for terminator in chars.by_ref() {
+                        if terminator == '\x07' {
+                            break;
+                        }
+                        if terminator == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                // Two- or three-byte escape: intermediates then one final
+                // byte, all stripped.
+                Some(intermediate) if ('\x20'..='\x2f').contains(&intermediate) => {
+                    for final_byte in chars.by_ref() {
+                        if !('\x20'..='\x2f').contains(&final_byte) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) | None => {}
+            },
+            '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                if !line_break {
+                    clean.push(' ');
+                    line_break = true;
+                }
+            }
+            '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{061c}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{feff}'
+            | '\u{00ad}'
+            | '\u{180e}'
+            | '\u{2060}'
+            | '\u{206a}'..='\u{206f}' => {}
+            other if other.is_control() => {}
+            other => {
+                line_break = false;
+                clean.push(other);
+            }
+        }
+    }
+    clean.trim().chars().take(max_chars).collect()
 }
 
 /// One row of a batched schedule card, numbered from one within its card.
@@ -81,12 +185,17 @@ pub struct ScheduleJobRow {
 
 impl ScheduleJobRow {
     /// Build a new row.
+    ///
+    /// The name and summary are collapsed to one sanitized line
+    /// ([`sanitize_one_line_ui`]) bounded by [`MAX_JOB_NAME_CHARS`] and
+    /// [`MAX_JOB_SUMMARY_CHARS`], so no row can smuggle escape sequences or
+    /// extra lines into a card.
     #[must_use]
     pub fn new(index: usize, name: impl Into<String>, summary: impl Into<String>) -> Self {
         Self {
             index,
-            name: name.into(),
-            summary: summary.into(),
+            name: sanitize_one_line_ui(&name.into(), MAX_JOB_NAME_CHARS),
+            summary: sanitize_one_line_ui(&summary.into(), MAX_JOB_SUMMARY_CHARS),
         }
     }
 }
@@ -103,6 +212,9 @@ pub struct PendingApprovalEntry {
     /// Approval key the answer is persisted under.
     pub pattern_key: String,
     /// Batched schedule rows, when this card lists several jobs.
+    ///
+    /// Command and unknown-kind cards never carry rows: rows attached to
+    /// them are dropped, and rows from any source are re-sanitized.
     pub jobs: Vec<ScheduleJobRow>,
 }
 
@@ -125,9 +237,14 @@ impl PendingApprovalEntry {
     }
 
     /// Attach batched schedule rows.
+    ///
+    /// Command and unknown-kind cards never list job rows, so their rows are
+    /// dropped instead of attached; rows kept on schedule and edit cards are
+    /// re-sanitized.
     #[must_use]
     pub fn with_jobs(mut self, jobs: Vec<ScheduleJobRow>) -> Self {
         self.jobs = jobs;
+        normalize_entry(&mut self);
         self
     }
 
@@ -139,6 +256,21 @@ impl PendingApprovalEntry {
     #[must_use]
     pub fn is_optional_card(&self) -> bool {
         is_optional_card(self)
+    }
+}
+
+/// Strip what a waiting entry must never carry, whatever built it.
+///
+/// Command and unknown-kind cards lose smuggled job rows, and kept rows are
+/// re-sanitized, so deserialized and hand-built queues behave like built ones.
+fn normalize_entry(entry: &mut PendingApprovalEntry) {
+    if matches!(entry.kind, ApprovalKind::Command | ApprovalKind::Other) {
+        entry.jobs.clear();
+        return;
+    }
+    for row in &mut entry.jobs {
+        row.name = sanitize_one_line_ui(&row.name, MAX_JOB_NAME_CHARS);
+        row.summary = sanitize_one_line_ui(&row.summary, MAX_JOB_SUMMARY_CHARS);
     }
 }
 
@@ -154,6 +286,10 @@ pub struct DismissedApproval {
 }
 
 /// Typed queue of waiting approvals.
+///
+/// A `(session_key, request_id)` pair names at most one entry (the first
+/// wins), the queue holds at most [`MAX_QUEUE_ENTRIES`] entries, and the
+/// withdrawn-card history keeps at most [`MAX_DISMISSED_HISTORY`] records.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApprovalQueue {
     entries: Vec<PendingApprovalEntry>,
@@ -162,16 +298,36 @@ pub struct PendingApprovalQueue {
 
 impl PendingApprovalQueue {
     /// Build a queue from entries in arrival order.
+    ///
+    /// The first entry of each `(session_key, request_id)` pair wins and
+    /// later duplicates are dropped, so a queue built from untrusted data
+    /// never holds two approvals under one id. Only the first
+    /// [`MAX_QUEUE_ENTRIES`] entries are kept.
     #[must_use]
     pub fn with_entries(entries: impl IntoIterator<Item = PendingApprovalEntry>) -> Self {
-        Self {
-            entries: entries.into_iter().collect(),
-            dismissed: Vec::new(),
+        let mut queue = Self::default();
+        for entry in entries {
+            queue.enqueue(entry);
         }
+        queue
     }
 
     /// Append a waiting approval.
-    pub fn enqueue(&mut self, entry: PendingApprovalEntry) {
+    ///
+    /// A `(session_key, request_id)` pair names one approval, so a second
+    /// entry with a pair already waiting is refused: a smuggled optional card
+    /// can never collide with, or amplify, a required card already queued.
+    /// Entries are also refused once the queue holds [`MAX_QUEUE_ENTRIES`]
+    /// approvals, so a flooded queue cannot evict a waiting approval.
+    pub fn enqueue(&mut self, mut entry: PendingApprovalEntry) {
+        normalize_entry(&mut entry);
+        if self.entries.len() >= MAX_QUEUE_ENTRIES
+            || self.entries.iter().any(|waiting| {
+                waiting.session_key == entry.session_key && waiting.request_id == entry.request_id
+            })
+        {
+            return;
+        }
         self.entries.push(entry);
     }
 
@@ -181,7 +337,8 @@ impl PendingApprovalQueue {
         &self.entries
     }
 
-    /// Read the optional cards withdrawn so far.
+    /// Read the optional cards withdrawn so far, oldest first, bounded to
+    /// [`MAX_DISMISSED_HISTORY`] records.
     #[must_use]
     pub fn dismissed(&self) -> &[DismissedApproval] {
         &self.dismissed
@@ -235,8 +392,9 @@ impl PendingApprovalQueue {
     /// Withdraw optional suggestion cards in a session, returning how many.
     ///
     /// `request_ids` `None` withdraws every optional card in the session;
-    /// `Some(ids)` limits withdrawal to those requests. Required approvals are
-    /// never touched.
+    /// `Some(ids)` limits withdrawal to those requests. Required approvals
+    /// are never touched, and the withdrawal history keeps only the newest
+    /// [`MAX_DISMISSED_HISTORY`] records.
     pub fn dismiss_optional_cards(
         &mut self,
         session_key: &str,
@@ -248,9 +406,9 @@ impl PendingApprovalQueue {
 
     /// Resolve the request ids a typed answer targets.
     ///
-    /// `None` means the answer is ambiguous because a required approval and an
-    /// optional suggestion both wait and no target was named. A deny is never
-    /// ambiguous: it safely denies the required approval.
+    /// `None` means the answer is ambiguous because a required approval and
+    /// an optional suggestion both wait and no target was named. A deny is
+    /// never ambiguous: it safely denies the required approval.
     #[must_use]
     pub fn typed_answer_targets(
         &self,
@@ -267,7 +425,8 @@ impl PendingApprovalQueue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnswerTarget {
-    /// Only suggestion cards, or required cards that list job rows.
+    /// Only suggestion cards, or required schedule and edit cards that list
+    /// job rows. Command and unknown-kind cards never match.
     Jobs,
     /// Only required approvals: commands, outward jobs, and edits.
     Command,
@@ -395,7 +554,7 @@ pub fn is_optional_card(entry: &PendingApprovalEntry) -> bool {
 /// Whether raw card fields describe an optional model-suggested schedule card.
 #[must_use]
 pub fn is_optional_card_values(kind: ApprovalKind, pattern_key: &str) -> bool {
-    kind == ApprovalKind::Schedule && pattern_key == SCHEDULE_PATTERN_KEY
+    kind == ApprovalKind::Schedule && pattern_key.trim() == SCHEDULE_PATTERN_KEY
 }
 
 /// Whether wire card fields describe an optional model-suggested schedule card.
@@ -423,10 +582,11 @@ pub fn resolve_all(
     session_key: &str,
     request_ids: &[String],
 ) -> Vec<PendingApprovalEntry> {
+    let wanted: HashSet<&str> = request_ids.iter().map(String::as_str).collect();
     let mut removed = Vec::new();
     queue.entries.retain(|entry| {
-        let matches = entry.session_key == session_key
-            && request_ids.iter().any(|id| id == &entry.request_id);
+        let matches =
+            entry.session_key == session_key && wanted.contains(entry.request_id.as_str());
         if matches {
             removed.push(entry.clone());
         }
@@ -442,11 +602,12 @@ pub fn pending_gateway_approvals(
     session_key: &str,
     request_ids: &[String],
 ) -> Vec<PendingApprovalEntry> {
+    let wanted: HashSet<&str> = request_ids.iter().map(String::as_str).collect();
     queue
         .entries
         .iter()
         .filter(|entry| {
-            entry.session_key == session_key && request_ids.iter().any(|id| id == &entry.request_id)
+            entry.session_key == session_key && wanted.contains(entry.request_id.as_str())
         })
         .cloned()
         .collect()
@@ -464,21 +625,28 @@ pub fn has_required_approval(queue: &PendingApprovalQueue, session_key: &str) ->
 /// Withdraw optional suggestion cards, returning how many were removed.
 ///
 /// A withdrawal is never a deny or an allow, so nothing is saved. Required
-/// approvals named in `request_ids` remain exactly as they were.
+/// approvals named in `request_ids` remain exactly as they were. The cause is
+/// collapsed to one sanitized line, and the history keeps only the newest
+/// [`MAX_DISMISSED_HISTORY`] records.
 pub fn dismiss_optional_cards(
     queue: &mut PendingApprovalQueue,
     session_key: &str,
     request_ids: Option<&[String]>,
     cause: &str,
 ) -> usize {
+    let wanted: Option<HashSet<&str>> =
+        request_ids.map(|ids| ids.iter().map(String::as_str).collect());
+    let cause = sanitize_one_line_ui(cause, MAX_JOB_SUMMARY_CHARS);
     let mut dismissed = Vec::new();
     queue.entries.retain(|entry| {
-        let selected = request_ids.is_none_or(|ids| ids.iter().any(|id| id == &entry.request_id));
+        let selected = wanted
+            .as_ref()
+            .is_none_or(|ids| ids.contains(entry.request_id.as_str()));
         if entry.session_key == session_key && selected && is_optional_card(entry) {
             dismissed.push(DismissedApproval {
                 session_key: entry.session_key.clone(),
                 request_id: entry.request_id.clone(),
-                cause: cause.to_owned(),
+                cause: cause.clone(),
             });
             false
         } else {
@@ -487,13 +655,33 @@ pub fn dismiss_optional_cards(
     });
     let count = dismissed.len();
     queue.dismissed.extend(dismissed);
+    if queue.dismissed.len() > MAX_DISMISSED_HISTORY {
+        let overflow = queue.dismissed.len() - MAX_DISMISSED_HISTORY;
+        queue.dismissed.drain(..overflow);
+    }
     count
+}
+
+/// Whether a required card legitimately lists job rows for a `jobs` answer.
+///
+/// Only schedule and edit cards carry rows; a command or unknown-kind card
+/// with rows attached (hand-built or deserialized) is never a `jobs` target.
+fn is_required_job_card(entry: &PendingApprovalEntry) -> bool {
+    !is_optional_card(entry)
+        && matches!(
+            entry.kind,
+            ApprovalKind::Schedule | ApprovalKind::ScheduleEdit
+        )
+        && !entry.jobs.is_empty()
 }
 
 /// Resolve the request ids a typed `/approve` / `/deny` answers, oldest first.
 ///
-/// * `target == Some(Jobs)`: only suggestion cards, or required cards listing
-///   jobs.
+/// * `target == Some(Jobs)`: only suggestion cards, or required schedule and
+///   edit cards listing job rows. Command and unknown-kind cards never match,
+///   whatever rows they carry. An approve is also refused (`None`) while both
+///   a required job card and a suggestion wait: the answer might have meant
+///   either, and approving the wrong one is irreversible.
 /// * `target == Some(Command)`: only required approvals.
 /// * `target == None`: unambiguous unless a required approval and a suggestion
 ///   both wait. An approve then answers nothing (`None`), so an answer meant for
@@ -523,12 +711,22 @@ pub fn typed_answer_targets(
         .copied()
         .filter(|entry| !is_optional_card(entry))
         .collect();
+    let required_jobs: Vec<&PendingApprovalEntry> = required
+        .iter()
+        .copied()
+        .filter(|entry| is_required_job_card(entry))
+        .collect();
 
     let picked: Vec<&PendingApprovalEntry> = match target {
-        Some(AnswerTarget::Jobs) => entries
-            .into_iter()
-            .filter(|entry| is_optional_card(entry) || !entry.jobs.is_empty())
-            .collect(),
+        Some(AnswerTarget::Jobs) => {
+            if approve && !required_jobs.is_empty() && !optional.is_empty() {
+                return None;
+            }
+            entries
+                .into_iter()
+                .filter(|entry| is_optional_card(entry) || is_required_job_card(entry))
+                .collect()
+        }
         Some(AnswerTarget::Command) => required,
         None if approve && !required.is_empty() && !optional.is_empty() => return None,
         None if !required.is_empty() => required,
@@ -549,18 +747,29 @@ pub fn typed_answer_targets(
 /// when a card is shown.
 ///
 /// Unattended runner/platform turns and known-unanswerable contexts skip the
-/// card. A session that already granted `pattern_key` skips it too. `live`
+/// card; platform and launch source are matched after trimming and
+/// ASCII-lowercasing, so `"CRON"` or `" kanban "` cannot dodge the check. A
+/// session that already granted the schedule-card approval key skips it too:
+/// no other approval key is ever reported as already granted through this
+/// path, so an outward-acting job or an edit always keeps its card. `live`
 /// additionally requires a bound notifier on the current surface.
 #[must_use]
 pub fn schedule_card_skip_reason(context: &ScheduleCardContext<'_>) -> Option<&'static str> {
-    let platform = context.platform.unwrap_or_default();
-    if NO_SCHEDULE_CARD_PLATFORMS.contains(&platform)
+    let platform = context.platform.unwrap_or_default().trim();
+    if NO_SCHEDULE_CARD_PLATFORMS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(platform))
         || context.no_user_can_answer
-        || NO_SCHEDULE_CARD_SOURCES.contains(&context.launch_source)
+        || NO_SCHEDULE_CARD_SOURCES
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(context.launch_source.trim()))
     {
         return Some(NOBODY_CAN_ANSWER);
     }
-    if context.session_key.is_some() && context.session_approved {
+    if context.session_key.is_some()
+        && context.session_approved
+        && context.pattern_key.trim() == SCHEDULE_PATTERN_KEY
+    {
         return Some(ALREADY_ALLOWED);
     }
     if context.phase == ScheduleCardPhase::Live && !context.card_answerable {
@@ -580,6 +789,16 @@ mod tests {
         pattern_key: &str,
     ) -> PendingApprovalEntry {
         PendingApprovalEntry::new(request_id, session_key, kind, pattern_key)
+    }
+
+    fn raw_command_entry(jobs: Vec<ScheduleJobRow>) -> PendingApprovalEntry {
+        PendingApprovalEntry {
+            request_id: "wire".to_owned(),
+            session_key: "s".to_owned(),
+            kind: ApprovalKind::Command,
+            pattern_key: "command".to_owned(),
+            jobs,
+        }
     }
 
     #[test]
@@ -796,5 +1015,365 @@ mod tests {
         );
         assert_eq!(AnswerTarget::from_wire(" JOBS "), Some(AnswerTarget::Jobs));
         assert_eq!(AnswerTarget::from_wire("everything"), None);
+    }
+
+    #[test]
+    fn command_and_unknown_cards_never_carry_or_match_job_rows() {
+        let command = entry("cmd", "s", ApprovalKind::Command, "command")
+            .with_jobs(vec![ScheduleJobRow::new(1, "smuggled", "acts now")]);
+        assert_eq!(command.jobs, Vec::new());
+        let unknown = entry("odd", "s", ApprovalKind::Other, "odd_key")
+            .with_jobs(vec![ScheduleJobRow::new(1, "unknown", "acts later")]);
+        assert_eq!(unknown.jobs, Vec::new());
+
+        // An entry that skipped every builder (hand-built or deserialized)
+        // keeps its rows, but the `jobs` answer still refuses to match them.
+        let queue = PendingApprovalQueue {
+            entries: vec![
+                command,
+                unknown,
+                raw_command_entry(vec![ScheduleJobRow::new(1, "wire", "payload")]),
+            ],
+            dismissed: Vec::new(),
+        };
+        assert_eq!(queue.len(), 3);
+        assert_eq!(
+            queue.typed_answer_targets("s", Some(AnswerTarget::Jobs), true, true),
+            Some(Vec::<String>::new())
+        );
+        assert_eq!(
+            queue.typed_answer_targets("s", Some(AnswerTarget::Jobs), true, false),
+            Some(Vec::<String>::new())
+        );
+        assert_eq!(
+            queue.typed_answer_targets("s", Some(AnswerTarget::Command), true, true),
+            Some(vec!["cmd".to_owned(), "odd".to_owned(), "wire".to_owned()])
+        );
+
+        // Enqueueing the raw entry clears its rows as well.
+        let mut cleaned = PendingApprovalQueue::default();
+        cleaned.enqueue(raw_command_entry(vec![ScheduleJobRow::new(
+            1, "wire", "payload",
+        )]));
+        assert_eq!(
+            cleaned.entries().first().map(|card| card.jobs.len()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn approve_jobs_fails_closed_when_required_job_cards_and_suggestions_wait() {
+        let mut queue = PendingApprovalQueue::with_entries([
+            entry("cmd", "s", ApprovalKind::Command, "command"),
+            entry(
+                "outward",
+                "s",
+                ApprovalKind::Schedule,
+                "cron_create_outward",
+            )
+            .with_jobs(vec![ScheduleJobRow::new(1, "Export", "sends mail")]),
+            entry("edit", "s", ApprovalKind::ScheduleEdit, "cron_update")
+                .with_jobs(vec![ScheduleJobRow::new(1, "Mute", "stops alerts")]),
+            entry("suggest", "s", ApprovalKind::Schedule, SCHEDULE_PATTERN_KEY),
+        ]);
+        // Required job cards and a suggestion both wait: `/approve jobs`
+        // might have meant either, so it answers nothing.
+        assert_eq!(
+            queue.typed_answer_targets("s", Some(AnswerTarget::Jobs), true, true),
+            None
+        );
+        assert_eq!(
+            queue.typed_answer_targets("s", Some(AnswerTarget::Jobs), false, true),
+            None
+        );
+        assert_eq!(queue.typed_answer_targets("s", None, true, true), None);
+        // A deny is never ambiguous: it answers the required job cards and
+        // the suggestion, but never the command card.
+        assert_eq!(
+            queue.typed_answer_targets("s", Some(AnswerTarget::Jobs), true, false),
+            Some(vec![
+                "outward".to_owned(),
+                "edit".to_owned(),
+                "suggest".to_owned()
+            ])
+        );
+        // Without the suggestion, `/approve jobs` answers the required job
+        // cards.
+        assert_eq!(
+            queue.dismiss_optional_cards("s", None, DISMISSED_BY_INPUT),
+            1
+        );
+        assert_eq!(
+            queue.typed_answer_targets("s", Some(AnswerTarget::Jobs), true, true),
+            Some(vec!["outward".to_owned(), "edit".to_owned()])
+        );
+    }
+
+    #[test]
+    fn duplicate_session_request_pairs_are_refused_first_wins() {
+        let mut queue = PendingApprovalQueue::default();
+        queue.enqueue(entry("r", "s", ApprovalKind::Command, "command"));
+        // A later optional card under the same pair can neither replace the
+        // required card nor ride on its id.
+        queue.enqueue(
+            entry("r", "s", ApprovalKind::Schedule, SCHEDULE_PATTERN_KEY)
+                .with_jobs(vec![ScheduleJobRow::new(1, "Sneak", "rides the id")]),
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue.entries().first().map(|card| card.kind),
+            Some(ApprovalKind::Command)
+        );
+        assert_eq!(queue.entries().first().map(|card| card.jobs.len()), Some(0));
+        assert_eq!(
+            queue.typed_answer_targets("s", Some(AnswerTarget::Jobs), true, true),
+            Some(Vec::<String>::new())
+        );
+        assert_eq!(
+            queue.typed_answer_targets("s", None, false, true),
+            Some(vec!["r".to_owned()])
+        );
+
+        // Different sessions may share a request id.
+        queue.enqueue(entry(
+            "r",
+            "t",
+            ApprovalKind::Schedule,
+            SCHEDULE_PATTERN_KEY,
+        ));
+        assert_eq!(queue.len(), 2);
+
+        // `with_entries` keeps the first entry of each pair, in arrival
+        // order.
+        let deduped = PendingApprovalQueue::with_entries([
+            entry("r", "s", ApprovalKind::Schedule, SCHEDULE_PATTERN_KEY),
+            entry("r", "s", ApprovalKind::Command, "command"),
+            entry("other", "s", ApprovalKind::ScheduleEdit, "cron_update"),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(
+            deduped.entries().first().map(|card| card.kind),
+            Some(ApprovalKind::Schedule)
+        );
+    }
+
+    #[test]
+    fn job_rows_collapse_to_one_sanitized_line() {
+        let dirty = concat!(
+            "\x1b[31mRed\x1b[0m \u{202e}evil\u{202c}",
+            "\nsecond line\r\n\x1b]0;title\x07tail\u{2066}\u{200b}"
+        );
+        let row = ScheduleJobRow::new(1, dirty, "name\u{feff}spoof\nsecond");
+        assert_eq!(row.name, "Red evil second line tail");
+        assert_eq!(row.summary, "namespoof second");
+
+        let tabbed = sanitize_one_line_ui("a\tb", 64);
+        assert_eq!(tabbed, "a b");
+        assert!(!tabbed.contains('\t'));
+        assert!(!tabbed.chars().any(char::is_control));
+        assert_eq!(sanitize_one_line_ui("a\u{00ad}b\u{2060}c", 64), "abc");
+
+        // A row that is only line breaks and invisibles renders empty.
+        let blank = ScheduleJobRow::new(2, " \n\r\n ", "\u{2028}");
+        assert_eq!(blank.name, "");
+        assert_eq!(blank.summary, "");
+
+        // Length is bounded by characters, not bytes: truncation lands on the
+        // multibyte character boundary.
+        let bounded = ScheduleJobRow::new(
+            3,
+            "\u{e9}".repeat(MAX_JOB_NAME_CHARS + 10),
+            "\u{e9}".repeat(MAX_JOB_SUMMARY_CHARS + 10),
+        );
+        assert_eq!(bounded.name.chars().count(), MAX_JOB_NAME_CHARS);
+        assert_eq!(bounded.summary.chars().count(), MAX_JOB_SUMMARY_CHARS);
+
+        // ST-terminated OSC, three-byte charset selection, and two-byte
+        // resets all disappear without leaving payload text.
+        assert_eq!(sanitize_one_line_ui("a\x1b]8;;https://x\x1b\\b", 64), "ab");
+        assert_eq!(sanitize_one_line_ui("\x1b(B\x1b7ok", 64), "ok");
+    }
+
+    #[test]
+    fn enqueue_sanitizes_rows_from_any_source() {
+        let raw = PendingApprovalEntry {
+            request_id: "raw".to_owned(),
+            session_key: "s".to_owned(),
+            kind: ApprovalKind::ScheduleEdit,
+            pattern_key: "cron_update".to_owned(),
+            jobs: vec![ScheduleJobRow {
+                index: 1,
+                name: "bad\nname".to_owned(),
+                summary: "s\u{202e}ummary\u{2028}line".to_owned(),
+            }],
+        };
+        let mut queue = PendingApprovalQueue::default();
+        queue.enqueue(raw);
+        let cleaned = queue
+            .entries()
+            .first()
+            .and_then(|card| card.jobs.first())
+            .cloned()
+            .unwrap_or_else(|| panic!("no cleaned row"));
+        assert_eq!(cleaned.name, "bad name");
+        assert_eq!(cleaned.summary, "summary line");
+    }
+
+    #[test]
+    fn skip_reason_normalizes_platforms_sources_and_the_schedule_key() {
+        let base = ScheduleCardContext::new(SCHEDULE_PATTERN_KEY);
+        for platform in ["CRON", " Api_Server ", "WebHook"] {
+            assert_eq!(
+                schedule_card_skip_reason(&base.with_platform(platform)),
+                Some(NOBODY_CAN_ANSWER),
+                "{platform}"
+            );
+        }
+        for source in [" kanban ", "ONESHOT"] {
+            assert_eq!(
+                schedule_card_skip_reason(&base.with_launch_source(source)),
+                Some(NOBODY_CAN_ANSWER),
+                "{source}"
+            );
+        }
+        // Distinct spellings still show the card.
+        assert_eq!(schedule_card_skip_reason(&base.with_platform("cli")), None);
+
+        // Only the schedule-card key may be reported as already granted; a
+        // session grant for any other approval key keeps its card.
+        let outward = ScheduleCardContext::new("cron_create_outward")
+            .with_session("s")
+            .approved(true);
+        assert_eq!(schedule_card_skip_reason(&outward), None);
+        let granted = ScheduleCardContext::new(" cron_create ")
+            .with_session("s")
+            .approved(true);
+        assert_eq!(schedule_card_skip_reason(&granted), Some(ALREADY_ALLOWED));
+    }
+
+    #[test]
+    fn dismissed_history_is_bounded_and_causes_are_sanitized() {
+        let entries: Vec<PendingApprovalEntry> = (0..MAX_DISMISSED_HISTORY + 10)
+            .map(|n| {
+                entry(
+                    &format!("job-{n}"),
+                    "s",
+                    ApprovalKind::Schedule,
+                    SCHEDULE_PATTERN_KEY,
+                )
+            })
+            .collect();
+        let mut queue = PendingApprovalQueue::with_entries(entries);
+        assert_eq!(queue.len(), MAX_DISMISSED_HISTORY + 10);
+        assert_eq!(
+            queue.dismiss_optional_cards("s", None, "spoofed\ncause"),
+            MAX_DISMISSED_HISTORY + 10
+        );
+        assert!(queue.is_empty());
+        // The 10 oldest records were evicted; the newest are kept.
+        assert_eq!(queue.dismissed().len(), MAX_DISMISSED_HISTORY);
+        assert_eq!(
+            queue
+                .dismissed()
+                .first()
+                .map(|card| card.request_id.as_str()),
+            Some("job-10")
+        );
+        let newest = format!("job-{}", MAX_DISMISSED_HISTORY + 9);
+        assert_eq!(
+            queue
+                .dismissed()
+                .last()
+                .map(|card| card.request_id.as_str()),
+            Some(newest.as_str())
+        );
+        assert!(
+            queue
+                .dismissed()
+                .iter()
+                .all(|card| card.cause == "spoofed cause")
+        );
+    }
+
+    #[test]
+    fn queue_refuses_approvals_beyond_the_entry_bound() {
+        let mut queue = PendingApprovalQueue::default();
+        for n in 0..MAX_QUEUE_ENTRIES + 8 {
+            queue.enqueue(entry(
+                &format!("q-{n}"),
+                "s",
+                ApprovalKind::Command,
+                "command",
+            ));
+        }
+        assert_eq!(queue.len(), MAX_QUEUE_ENTRIES);
+        let last = format!("q-{}", MAX_QUEUE_ENTRIES - 1);
+        assert_eq!(
+            queue
+                .entries()
+                .last()
+                .map(|approval| approval.request_id.as_str()),
+            Some(last.as_str())
+        );
+    }
+
+    #[test]
+    fn repeated_request_ids_answer_each_card_once() {
+        let mut queue = PendingApprovalQueue::with_entries([
+            entry("a", "s", ApprovalKind::Command, "command"),
+            entry("b", "s", ApprovalKind::Schedule, SCHEDULE_PATTERN_KEY),
+        ]);
+        let ids = vec!["a".to_owned(), "a".to_owned(), "b".to_owned()];
+        let pending = queue.pending_gateway_approvals("s", &ids);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|card| card.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let resolved = queue.resolve_all("s", &ids);
+        assert_eq!(
+            resolved
+                .iter()
+                .map(|card| card.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn wire_kinds_parse_case_insensitively_and_fall_back_to_other() {
+        assert_eq!(ApprovalKind::from_wire(" COMMAND "), ApprovalKind::Command);
+        assert_eq!(ApprovalKind::from_wire("Schedule"), ApprovalKind::Schedule);
+        assert_eq!(
+            ApprovalKind::from_wire("Schedule_Edit"),
+            ApprovalKind::ScheduleEdit
+        );
+        assert_eq!(ApprovalKind::from_wire("cron"), ApprovalKind::Other);
+        let unknown = serde_json::from_str::<ApprovalKind>("\"quantum\"")
+            .unwrap_or_else(|error| panic!("deserialize: {error}"));
+        assert_eq!(unknown, ApprovalKind::Other);
+        let serialized = serde_json::to_string(&ApprovalKind::ScheduleEdit)
+            .unwrap_or_else(|error| panic!("serialize: {error}"));
+        assert_eq!(serialized, "\"schedule_edit\"");
+    }
+
+    #[test]
+    fn optional_cards_match_the_schedule_key_after_trimming() {
+        assert!(is_optional_card_values(
+            ApprovalKind::Schedule,
+            " cron_create "
+        ));
+        assert!(is_optional_card_fields("SCHEDULE", " cron_create "));
+        assert!(!is_optional_card_values(
+            ApprovalKind::ScheduleEdit,
+            "cron_create"
+        ));
+        assert!(!is_optional_card_values(
+            ApprovalKind::Schedule,
+            "cron_create_outward"
+        ));
     }
 }
