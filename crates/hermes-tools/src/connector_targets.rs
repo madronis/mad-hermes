@@ -507,7 +507,12 @@ pub fn env_var_refs<S: AsRef<str>>(values: &[S]) -> Vec<String> {
 ///
 /// Inline shell scripts (`sh -c`, `cmd /C`, `pwsh -Command`, ...) are
 /// tokenized with a POSIX `shlex`-compatible tokenizer, falling back to a
-/// whitespace-and-metacharacter split on unclosed quotes.
+/// whitespace-and-metacharacter split on unclosed quotes. Every token is
+/// also split on `$IFS`/`${IFS}` word-separator references, and every
+/// wrapped shell script is re-split on conservative reference boundaries
+/// (see `script_reference_words`), so obfuscated mentions of
+/// `mcp-remote` (shell separators, quotes, backslashes, unset parameter
+/// expansions, path-qualified program names) fail closed.
 #[must_use]
 pub fn check_mcp_remote(command: &str, args: &[String]) -> Option<String> {
     if args.len() > MAX_TARGET_ARGS {
@@ -1327,6 +1332,15 @@ fn collect_inline_tokens(
             }
             tokens.push(token.clone());
         }
+        // The shlex tokens alone can hide a launch reference behind shell
+        // lexing, so the raw script is re-split on conservative boundaries
+        // and the resulting words are matched by the same token rules.
+        for word in script_reference_words(&pair[1]) {
+            if tokens.len() >= MAX_LAUNCH_TOKENS {
+                return Err(LAUNCH_TOKEN_LIMIT_ERROR.to_owned());
+            }
+            tokens.push(word);
+        }
         let Some((nested_command, nested_args)) = script_tokens.split_first() else {
             continue;
         };
@@ -1625,6 +1639,134 @@ fn split_script_tokens(script: &str) -> Vec<String> {
         .collect()
 }
 
+/// Fail-closed `mcp-remote` reference words for one inline shell script.
+///
+/// Besides the conservative raw split, a second pass removes empty-capable
+/// expansions, command substitutions, quoting, and shell escape characters so
+/// interstitially obfuscated command names are reconstructed and matched.
+/// Dynamic launch indirection combined with a non-loopback HTTP URL or
+/// `mcp`/`remote` fragments also produces a refusal marker. Only non-URL
+/// reconstructed matches are emitted, preserving refusal URL sanitization.
+fn script_reference_words(script: &str) -> Vec<String> {
+    let mut words: Vec<String> = script
+        .split(is_script_reference_boundary)
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut reconstructed = shell_obfuscation_stripped_words(script, false);
+    reconstructed.extend(shell_obfuscation_stripped_words(script, true));
+    let dynamic_remote_launch = script_dynamic_remote_launch(script, &reconstructed);
+    words.extend(reconstructed.into_iter().filter(|word| {
+        !word.starts_with("http://") && !word.starts_with("https://") && is_mcp_remote_token(word)
+    }));
+    if dynamic_remote_launch {
+        words.push("mcp-remote".to_owned());
+    }
+    words
+}
+
+fn is_script_reference_boundary(ch: char) -> bool {
+    ch.is_whitespace() || is_shell_control_char(ch) || matches!(ch, '\'' | '"' | '\\' | '$' | '/')
+}
+
+fn shell_obfuscation_stripped_words(script: &str, windows_paths: bool) -> Vec<String> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut index = 0_usize;
+    while let Some(&ch) = chars.get(index) {
+        index = index.saturating_add(1);
+        if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>') {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        match ch {
+            '\\' if windows_paths => current.push('\\'),
+            '\'' | '"' | '^' | '\\' => {}
+            '`' => {
+                if let Some(end) = chars
+                    .get(index..)
+                    .and_then(|tail| tail.iter().position(|&next| next == '`'))
+                {
+                    index = index.saturating_add(end).saturating_add(1);
+                }
+            }
+            '$' => match chars.get(index).copied() {
+                Some('{') => index = skip_shell_group(&chars, index, '{', '}'),
+                Some('(') => index = skip_shell_group(&chars, index, '(', ')'),
+                Some(next) if next.is_ascii_alphabetic() || next == '_' => {
+                    index = index.saturating_add(1);
+                    while chars
+                        .get(index)
+                        .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
+                    {
+                        index = index.saturating_add(1);
+                    }
+                }
+                Some(next)
+                    if next.is_ascii_digit()
+                        || matches!(next, '@' | '*' | '#' | '?' | '-' | '$' | '!') =>
+                {
+                    index = index.saturating_add(1);
+                }
+                _ => {}
+            },
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn skip_shell_group(chars: &[char], mut index: usize, open: char, close: char) -> usize {
+    let mut depth = 0_usize;
+    while let Some(&ch) = chars.get(index) {
+        index = index.saturating_add(1);
+        if ch == open {
+            depth = depth.saturating_add(1);
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    index
+}
+
+fn script_dynamic_remote_launch(script: &str, reconstructed: &[String]) -> bool {
+    let dynamic = script.contains('$')
+        || script.contains('`')
+        || reconstructed
+            .iter()
+            .any(|word| matches!(command_basename(word).as_str(), "eval" | "exec"));
+    if !dynamic {
+        return false;
+    }
+    let raw_lowered = script.to_ascii_lowercase();
+    let reconstructed_lowered = reconstructed.join(" ").to_ascii_lowercase();
+    let has_fragments = (raw_lowered.contains("mcp") && raw_lowered.contains("remote"))
+        || (reconstructed_lowered.contains("mcp") && reconstructed_lowered.contains("remote"));
+    has_fragments
+        || reconstructed
+            .iter()
+            .any(|word| is_non_loopback_http_url(word))
+}
+
+fn is_non_loopback_http_url(word: &str) -> bool {
+    let Ok(parsed) = Url::parse(word) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed
+            .host_str()
+            .is_some_and(|host| !is_loopback_host(host))
+}
+
 /// Split a shell script into words like POSIX `shlex.split`.
 ///
 /// Unquoted shell control metacharacters act as word separators. Returns
@@ -1709,6 +1851,23 @@ fn is_mcp_remote_token(token: &str) -> bool {
     if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
         return false;
     }
+    split_ifs_references(token)
+        .into_iter()
+        .any(is_mcp_remote_word)
+}
+
+/// `$IFS` and `${IFS}` expand to the shell word separator at launch time, so
+/// a single token can carry several launch words (for example
+/// `mcp-remote${IFS}https://...`). Splitting conservatively can only
+/// over-match, which fails closed.
+fn split_ifs_references(token: &str) -> Vec<&str> {
+    token
+        .split("${IFS}")
+        .flat_map(|part| part.split("$IFS"))
+        .collect()
+}
+
+fn is_mcp_remote_word(token: &str) -> bool {
     if token.starts_with("http://") || token.starts_with("https://") {
         let last_segment = token
             .trim_end_matches('/')
@@ -2774,6 +2933,126 @@ mod tests {
                 .as_deref()
                 .is_some_and(|message| message.contains("more than 256 arguments"))
         );
+    }
+
+    #[test]
+    fn w13f1_shell_lexical_mcp_remote_bypasses_are_refused() {
+        for script in [
+            "mcp-remote${IFS}https://mcp.example.test",
+            "mcp-remote$IFS https://mcp.example.test",
+            "mcp-remote$IFS\thttps://mcp.example.test",
+            "\"mcp-remote\" https://mcp.example.test",
+            "\\\"mcp-remote\\\" https://mcp.example.test",
+            "'mcp-remote' https://mcp.example.test",
+            "$'mcp-remote' https://mcp.example.test",
+            "mcp-remote$UNSET_EXPANSION https://mcp.example.test",
+            "true;mcp-remote https://mcp.example.test",
+            "true|mcp-remote https://mcp.example.test",
+            "echo `mcp-remote` https://mcp.example.test",
+            "/usr/local/bin/mcp-remote https://mcp.example.test",
+            "exec /usr/bin/mcp-remote https://mcp.example.test",
+            "sh -c 'npx mcp-remote${IFS}https://mcp.example.test'",
+        ] {
+            let args = ["-c".to_owned(), script.to_owned()];
+            assert!(
+                check_mcp_remote("sh", &args).is_some(),
+                "shell lexical bypass accepted: {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn w13f1_r3_interstitial_shell_obfuscation_is_refused() {
+        for (command, flag, script) in [
+            (
+                "bash",
+                "-c",
+                r"mcp-remo${PATH:0:0}te https://mcp.example.invalid",
+            ),
+            (
+                "sh",
+                "-c",
+                r"mcp-remo${UNSET}te https://mcp.example.invalid",
+            ),
+            ("sh", "-c", r"mcp-remo$UNSET\te https://mcp.example.invalid"),
+            ("sh", "-c", r"mcp-remo''te https://mcp.example.invalid"),
+            ("sh", "-c", r#"mcp-remo""te https://mcp.example.invalid"#),
+            ("sh", "-c", r#"mcp-remo"te https://mcp.example.invalid"#),
+            ("sh", "-c", r"m\cp-remote https://mcp.example.invalid"),
+            ("sh", "-c", r"mcp\-remote https://mcp.example.invalid"),
+            (
+                "sh",
+                "-c",
+                r"mcp-remo\$(true)te https://mcp.example.invalid",
+            ),
+            ("sh", "-c", r"mcp-remo$(true)te https://mcp.example.invalid"),
+            ("sh", "-c", r"mcp-remo`true`te https://mcp.example.invalid"),
+            (
+                "sh",
+                "-c",
+                r"/opt/MCP-REMO${X}TE.EXE https://mcp.example.invalid",
+            ),
+            ("cmd", "/C", r"mcp^-remote.exe https://mcp.example.invalid"),
+            (
+                "cmd",
+                "/C",
+                r"C:\Tools\MCP-REMO''TE.EXE https://mcp.example.invalid",
+            ),
+            (
+                "pwsh",
+                "-Command",
+                r"mcp`-remote https://mcp.example.invalid",
+            ),
+            (
+                "sh",
+                "-c",
+                r"selected=${UNSET}; ${selected} https://mcp.example.invalid",
+            ),
+            (
+                "sh",
+                "-c",
+                r#"name=mcp; suffix=remote; eval "${name}-${suffix}""#,
+            ),
+        ] {
+            let args = [flag.to_owned(), script.to_owned()];
+            assert!(
+                check_mcp_remote(command, &args).is_some(),
+                "interstitial shell bypass accepted: {command} {flag} {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn w13f1_benign_launch_commands_are_still_allowed() {
+        for (command, args) in [
+            ("sh", vec!["-c", "echo ok"]),
+            ("sh", vec!["-c", "printf '%s' \"$HOME\""]),
+            ("sh", vec!["-c", "exec my-mcp-server --port 8080"]),
+            (
+                "bash",
+                vec![
+                    "-lc",
+                    "while IFS= read -r req; do printf '%s\\n' \"$req\"; done",
+                ],
+            ),
+            ("python3", vec!["~/code/mcp-remote/server.py"]),
+            (
+                "my-server",
+                vec!["--prompt", "do not mention mcp-remote here"],
+            ),
+            (
+                "npx",
+                vec!["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+            ),
+            ("env", vec!["-S", "my-server --port 8080"]),
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                check_mcp_remote(command, &args),
+                None,
+                "benign command refused: {command} {args:?}"
+            );
+        }
     }
 
     #[test]

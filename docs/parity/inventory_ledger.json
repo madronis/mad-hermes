@@ -1995,15 +1995,17 @@
         "tools/mcp/connection.py"
       ],
       "rust_crate": "hermes-tools",
-      "entrypoint": "library-only",
-      "disposition": "library_tested_only",
-      "reason": "Connector target normalization, MCP launch guards, and credential hygiene are implemented and golden-tested in hermes-tools; no production crate currently invokes the module.",
+      "entrypoint": "hermes connectors call mcp:<server> <tool> --args '{}'",
+      "disposition": "verified_binary",
+      "reason": "Connector target normalization and credential hygiene retain golden coverage, and the shared MCP stdio launch guard runs before process creation through the live hermes connectors call transport path.",
       "golden_fixtures": [
         "connector_targets_contract.json"
       ],
       "test_targets": [
         "crates/hermes-tools/tests/parity_golden_connector_targets.rs",
-        "hermes-tools::connector_targets::tests"
+        "hermes-tools::connector_targets::tests",
+        "hermes-tools::mcp::tests",
+        "hermes::app::tests"
       ]
     },
     {

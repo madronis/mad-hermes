@@ -2215,6 +2215,30 @@ mod tests {
         assert_eq!(super::mcp_token_env("server", &server), None);
     }
 
+    #[tokio::test]
+    async fn connector_read_transport_applies_connector_target_launch_guard() {
+        let server = hermes_core::McpServerConfig {
+            transport: "stdio".to_owned(),
+            command: Some("mcp-remote".to_owned()),
+            args: vec!["https://mcp.example.invalid/mcp".to_owned()],
+            ..hermes_core::McpServerConfig::default()
+        };
+        let client = super::build_mcp_transport_client_for_read(
+            "guarded",
+            &server,
+            &SecretScope::in_memory(),
+        )
+        .unwrap();
+        let error = client.list_tools().await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("Do not wrap remote MCP servers"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("cannot start"), "{rendered}");
+    }
+
     #[test]
     fn mcp_ingestion_rejects_unsafe_credentials_and_transport_conflicts() {
         let mut server = hermes_core::McpServerConfig {

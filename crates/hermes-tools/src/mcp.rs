@@ -1606,6 +1606,14 @@ impl McpStdioClient {
                 "MCP stdio command must not be empty".to_owned(),
             ));
         }
+        if let Some(refusal) = crate::connector_targets::check_mcp_remote(&self.command, &self.args)
+        {
+            return Err(HermesError::Validation(sanitize_mcp_error_text_with_scope(
+                &refusal,
+                None,
+                self.secrets.as_deref(),
+            )));
+        }
         for (key, value) in &self.environment {
             validate_env_entry(key, value.as_str())
                 .map_err(|reason| HermesError::Validation(format!("MCP stdio {reason}")))?;
@@ -3396,6 +3404,108 @@ sleep 60
             );
         }
         assert!(McpToolAdapter::new(client, test_descriptor("custom_echo")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stdio_launch_applies_connector_target_remote_wrapper_guard() {
+        let secret = concat!("sk-", "connector-target-fixture");
+        let endpoint = format!("https://mcp.example.invalid/mcp/{secret}");
+        let client = McpStdioClient::new("mcp-remote", vec![endpoint]);
+        let error = client.tools_list().await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("Do not wrap remote MCP servers"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("cannot start"), "{rendered}");
+        assert!(!rendered.contains(secret), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn stdio_launch_applies_connector_target_argument_bound() {
+        let args = vec!["argument".to_owned(); crate::connector_targets::MAX_TARGET_ARGS + 1];
+        let client = McpStdioClient::new("/nonexistent/mcp-binary", args);
+        let error = client.tools_list().await.unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        assert!(
+            error.to_string().contains("more than 256 arguments"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("cannot start"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn stdio_launch_refuses_shell_lexical_mcp_remote_bypasses() {
+        let secret = concat!("sk-", "shell-lexical-fixture");
+        for script in [
+            format!("mcp-remote${{IFS}}https://mcp.example.invalid/mcp/{secret}"),
+            format!("mcp-remote$IFS https://mcp.example.invalid/mcp/{secret}"),
+            format!("\"mcp-remote\" https://mcp.example.invalid/mcp/{secret}"),
+            format!("/usr/local/bin/mcp-remote https://mcp.example.invalid/mcp/{secret}"),
+        ] {
+            let client = McpStdioClient::new("sh", vec!["-c".to_owned(), script.clone()]);
+            let error = client.tools_list().await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{script}: {error}"
+            );
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains("Do not wrap remote MCP servers"),
+                "{script}: {rendered}"
+            );
+            assert!(!rendered.contains("cannot start"), "{script}: {rendered}");
+            assert!(!rendered.contains(secret), "{script}: {rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_launch_refuses_interstitial_shell_obfuscation() {
+        for (command, script) in [
+            ("bash", r"mcp-remo${PATH:0:0}te https://mcp.example.invalid"),
+            ("sh", r"mcp-remo${UNSET}te https://mcp.example.invalid"),
+            ("sh", r"mcp-remo''te https://mcp.example.invalid"),
+            ("sh", r"m\cp-remote https://mcp.example.invalid"),
+            ("sh", r"mcp-remo\$(true)te https://mcp.example.invalid"),
+            ("sh", r"mcp-remo$(true)te https://mcp.example.invalid"),
+            ("sh", r"mcp-remo`true`te https://mcp.example.invalid"),
+            (
+                "sh",
+                r"selected=${UNSET}; ${selected} https://mcp.example.invalid",
+            ),
+        ] {
+            let client = McpStdioClient::new(command, vec!["-c".to_owned(), script.to_owned()]);
+            let error = client.tools_list().await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{script}: {error}"
+            );
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains("Do not wrap remote MCP servers"),
+                "{script}: {rendered}"
+            );
+            assert!(!rendered.contains("cannot start"), "{script}: {rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_launch_allows_benign_shell_wrapped_servers() {
+        for script in ["exec my-mcp-server --port 8080", "echo ok"] {
+            let client = McpStdioClient::new("sh", vec!["-c".to_owned(), script.to_owned()]);
+            let error = client.tools_list().await.unwrap_err();
+            assert!(
+                !matches!(error, HermesError::Validation(_)),
+                "benign wrapper refused: {error}"
+            );
+            let rendered = error.to_string();
+            assert!(
+                !rendered.contains("Do not wrap remote MCP servers"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("mcp-remote"), "{rendered}");
+        }
     }
 
     #[tokio::test]
