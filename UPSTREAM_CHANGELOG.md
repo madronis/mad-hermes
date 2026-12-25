@@ -6,13 +6,13 @@ port first; the upstream side is limited to commits reachable from the
 `SYNC_STATE` merge-base.
 
 - Upstream: the upstream Hermes repository
-- Baseline merge-base (`SYNC_STATE`): `d6d2733c845b74513821d58835bef2212cc6fff5`
+- Baseline merge-base (`SYNC_STATE`): `09d19b2c11b406b687b1516b237030960ea52fa8`
 - Regenerate with `scripts/update-upstream-changelog.sh --write`
   (or use `--check` to fail on drift).
 
 | Upstream PR / Commit | Rust Port Commit | Summary |
 |---|---|---|
-| `d6d2733c845b` (baseline per `SYNC_STATE`) | `da1e59b66d87` | chore(sync): merge upstream snapshot d6d2733c845b |
+| `09d19b2c11b4` (baseline per `SYNC_STATE`) | `84c1ee22cbe3` | chore(sync): merge upstream snapshot 09d19b2c11b4 |
 | `#174334` `85a83eb2e976` Merge pull request #174334 from upstream/fix/hermes-agent-main-02a2e7bf-remove | `49f8f0993752` | merge(upstream): record sync to upstream/hermes-agent@05c4b8c8030 |
 | `#174336` `8b49bf576dc1` Merge pull request #174336 from upstream/fix/hermes-agent-main-02a2e7bf-strip | `49f8f0993752` | merge(upstream): record sync to upstream/hermes-agent@05c4b8c8030 |
 | `#174349` `fc64a5dfb5fe` Merge pull request #174349 from upstream/fix/plugin-manifest-source | `49f8f0993752` | merge(upstream): record sync to upstream/hermes-agent@05c4b8c8030 |
