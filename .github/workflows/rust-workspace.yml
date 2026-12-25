@@ -116,6 +116,8 @@ jobs:
     # is set.
     runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26-intel' }}
     timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -153,7 +155,9 @@ jobs:
           npx vite build
 
       - name: Run workspace test suite
-        run: cargo test --workspace --locked --no-fail-fast
+        # Bounding build jobs and test threads keeps this hosted Intel macOS
+        # runner clear of CPU and memory starvation, yet every test still runs.
+        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=3
 
   rust-windows:
     name: Rust (Windows)
