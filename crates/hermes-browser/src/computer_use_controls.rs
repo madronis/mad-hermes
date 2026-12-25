@@ -294,16 +294,40 @@ impl<'a> CaptureView<'a> {
 
     /// Recovery file a result built from this view names, or `None`.
     ///
-    /// A file is written when the result left detail out: controls or label
-    /// text missing from the data list, or from the preview of a screenshot
-    /// the model receives as an image. An unwritable store leaves the result
+    /// A file is written when the result left detail out. Controls or label
+    /// text missing from the data list are lost whichever route the result
+    /// takes. A clipped preview is lost only where the preview is the model's
+    /// one list of controls, the route that carries the screenshot as an
+    /// image: a text result lists every control it shows, so a file for it
+    /// would only repeat the result. An unwritable store leaves the result
     /// without a file instead of failing it.
     #[must_use]
-    pub fn recovery_file(&self, has_image: bool, store: &RecoveryStore) -> Option<PathBuf> {
-        let clipped_preview = has_image && self.preview_is_clipped();
+    pub fn recovery_file(&self, route: CaptureRoute, store: &RecoveryStore) -> Option<PathBuf> {
+        let clipped_preview = route.preview_is_the_only_control_list() && self.preview_is_clipped();
         (self.lost_detail() || clipped_preview)
             .then(|| store.spill(self.controls))
             .flatten()
+    }
+}
+
+/// Where a capture's result sends what it saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureRoute {
+    /// The pixels go to the model as an image, with the controls listed as
+    /// preview text below it.
+    NativeImage,
+    /// The pixels were left out because the frame repeats one this session
+    /// was already shown. The result is text.
+    UnchangedScreen,
+    /// No image is delivered. The result is text that lists its controls.
+    TextOnly,
+}
+
+impl CaptureRoute {
+    /// Whether the preview text is the model's only list of controls.
+    #[must_use]
+    pub const fn preview_is_the_only_control_list(self) -> bool {
+        matches!(self, Self::NativeImage)
     }
 }
 
@@ -810,7 +834,9 @@ mod tests {
                 "{rows} rows, extra '{extra}'"
             );
             if extra == "x" || rows > 40 {
-                let path = view.recovery_file(true, &store).unwrap();
+                let path = view
+                    .recovery_file(CaptureRoute::NativeImage, &store)
+                    .unwrap();
                 let saved: Value =
                     serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
                 let saved_labels: Vec<&str> = saved["controls"]
@@ -823,14 +849,14 @@ mod tests {
                 assert_eq!(saved["total_controls"], controls.len());
             } else {
                 assert_eq!(
-                    view.recovery_file(true, &store),
+                    view.recovery_file(CaptureRoute::NativeImage, &store),
                     None,
                     "{rows} rows, extra '{extra}': nothing was left out"
                 );
             }
 
             // A result that lists its controls as data loses nothing here.
-            assert_eq!(view.recovery_file(false, &store), None);
+            assert_eq!(view.recovery_file(CaptureRoute::TextOnly, &store), None);
         }
     }
 
@@ -845,13 +871,22 @@ mod tests {
         assert_eq!(view.total(), 101);
         assert!(view.lost_detail());
 
-        // The preview fits, yet rows are missing from the data list.
-        let path = view.recovery_file(false, &store).unwrap();
-        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["total_controls"], 101);
-        let last = saved["controls"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["index"], 101);
-        assert_eq!(last["label"], "choice 101");
+        // The preview fits, yet rows are missing from the data list, whichever
+        // route the result takes.
+        for route in [
+            CaptureRoute::NativeImage,
+            CaptureRoute::UnchangedScreen,
+            CaptureRoute::TextOnly,
+        ] {
+            let path = view.recovery_file(route, &store).unwrap();
+            let saved: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["total_controls"], 101);
+            let last = saved["controls"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["index"], 101);
+            assert_eq!(last["label"], "choice 101");
+        }
+        assert_eq!(store.len(), 3);
 
         let long = [labelled(1, "L".repeat(121), None)];
         assert!(CaptureView::new(&long, DEFAULT_MAX_CONTROLS).lost_detail());
@@ -865,7 +900,9 @@ mod tests {
         controls[40].enabled = false;
         let view = CaptureView::new(&controls, DEFAULT_MAX_CONTROLS);
 
-        let path = view.recovery_file(true, &store).unwrap();
+        let path = view
+            .recovery_file(CaptureRoute::NativeImage, &store)
+            .unwrap();
 
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let last = saved["controls"].as_array().unwrap().last().unwrap();
@@ -874,6 +911,70 @@ mod tests {
         assert_eq!(last["enabled"], false);
         assert_eq!(store.len(), 1);
         assert!(!store.is_empty());
+    }
+
+    #[test]
+    fn repeated_dense_captures_keep_an_older_recovery_file() {
+        use crate::screenshot_dedup::{FrameKey, ScreenshotDelivery, ScreenshotLedger};
+
+        let directory = TempDir::new().unwrap();
+        let store = RecoveryStore::new(directory.path());
+        let capped = dense_controls(101, "");
+        let older = CaptureView::new(&capped, DEFAULT_MAX_CONTROLS)
+            .recovery_file(CaptureRoute::TextOnly, &store)
+            .unwrap();
+        let mut dense = dense_controls(41, "");
+        dense[40].enabled = false;
+
+        // Twenty captures of a screen whose preview is clipped. The frame is
+        // delivered as an image, then noted as unchanged twice, then delivered
+        // again for as long as the session asks for it.
+        let ledger = ScreenshotLedger::new();
+        let frame = FrameKey::new("pixels", "viewport");
+        let (mut images, mut texts) = (0, 0);
+        for _ in 0..20 {
+            let view = CaptureView::new(&dense, DEFAULT_MAX_CONTROLS);
+            let route = match ledger.observe("dense", frame.clone()) {
+                ScreenshotDelivery::Deliver(ticket) => {
+                    assert!(ledger.commit(&ticket));
+                    images += 1;
+                    CaptureRoute::NativeImage
+                }
+                ScreenshotDelivery::Omit { .. } => CaptureRoute::UnchangedScreen,
+            };
+            let recovery_file = view.recovery_file(route, &store);
+            match route {
+                CaptureRoute::NativeImage => {
+                    // The row past the preview, with its state, is in the file
+                    // the result names.
+                    let path = recovery_file.unwrap();
+                    let saved: Value =
+                        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                    let last = saved["controls"].as_array().unwrap().last().unwrap();
+                    assert_eq!(last["label"], "choice 41");
+                    assert_eq!(last["enabled"], false);
+                }
+                CaptureRoute::UnchangedScreen | CaptureRoute::TextOnly => {
+                    assert_eq!(recovery_file, None, "a text result lists every control");
+                    texts += 1;
+                }
+            }
+        }
+        assert_eq!(images, 7, "a frame is delivered every third capture");
+        assert_eq!(texts, 13);
+        assert!(older.exists(), "repeats never push an older file out");
+        assert_eq!(store.len(), 1 + images);
+
+        // A result without an image writes nothing either, however often the
+        // same dense screen comes back.
+        for _ in 0..20 {
+            assert_eq!(
+                CaptureView::new(&dense, DEFAULT_MAX_CONTROLS)
+                    .recovery_file(CaptureRoute::TextOnly, &store),
+                None
+            );
+        }
+        assert_eq!(store.len(), 1 + images);
     }
 
     #[test]
@@ -959,7 +1060,10 @@ mod tests {
         let view = CaptureView::new(&controls, DEFAULT_MAX_CONTROLS);
 
         assert_eq!(blocked.spill(&controls), None);
-        assert_eq!(view.recovery_file(true, &blocked), None);
+        assert_eq!(
+            view.recovery_file(CaptureRoute::NativeImage, &blocked),
+            None
+        );
         assert!(blocking.is_file());
     }
 }

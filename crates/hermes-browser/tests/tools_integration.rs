@@ -528,8 +528,10 @@ async fn computer_use_mouse_keyboard_and_scroll_actions_execute() {
     assert_eq!(tool.toolset(), "computer_use");
     let schema = tool.parameters_schema();
     let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-    assert_eq!(actions.len(), 10);
+    assert_eq!(actions.len(), 12);
     assert!(actions.contains(&json!("run_steps")));
+    assert!(actions.contains(&json!("controls")));
+    assert!(actions.contains(&json!("set_value")));
 
     for (args, action) in [
         (
@@ -549,6 +551,7 @@ async fn computer_use_mouse_keyboard_and_scroll_actions_execute() {
             "double_click",
         ),
         (json!({"action": "type", "text": "hé"}), "type"),
+        (json!({"action": "set_value", "text": "hé"}), "set_value"),
         (json!({"action": "key", "key": "Enter"}), "key"),
         (
             json!({"action": "scroll", "x": 10.0, "y": 20.0, "delta_y": -120.0}),

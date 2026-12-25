@@ -19,6 +19,10 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
+use crate::computer_use_controls::{
+    CaptureRoute, CaptureSize, CaptureView, CapturedControls, Control, DEFAULT_MAX_CONTROLS,
+    MAX_REMEMBERED_CONTROLS, RecoveryStore, control_rows,
+};
 use crate::computer_use_followup::{InputDelivery, MissingObservation, missing_observation};
 use crate::cua_driver::{
     CuaDaemonProbeBudget, CuaDriverContractStatus, CuaDriverPlatform, CuaDriverProcessRunner,
@@ -709,6 +713,7 @@ impl BrowserTool {
             image_base64,
             full_page,
             None,
+            Map::new(),
             &self.redactor,
             ctx,
         )
@@ -1021,6 +1026,15 @@ pub trait DesktopBackend: Send + Sync {
 
     /// Capture a PNG screenshot as base64 without a data-URL prefix.
     async fn screenshot(&self, full_page: bool) -> HermesResult<String>;
+
+    /// Controls and pixel size reported for a capture.
+    ///
+    /// Backends that expose a control list override this. The default returns
+    /// an empty capture, so existing backends keep their screenshot results
+    /// without control rows or preview text.
+    async fn capture_controls(&self, _full_page: bool) -> HermesResult<CapturedControls> {
+        Ok(CapturedControls::default())
+    }
 
     /// Capture a PNG preview with a temporary textual annotation.
     async fn annotate_preview(&self, annotation: &str, full_page: bool) -> HermesResult<String>;
@@ -2116,6 +2130,7 @@ impl ComputerUseTool {
         if image.is_empty() {
             return Ok(FollowUpObservation::Missing(MissingObservation::Empty));
         }
+        let (controls, size) = self.capture_controls(false, ctx).await;
         let mut fields = Map::new();
         let mut ticket = None;
         match self
@@ -2128,6 +2143,12 @@ impl ComputerUseTool {
                     "note".to_owned(),
                     Value::String(SCREEN_UNCHANGED_NOTE.to_owned()),
                 );
+                fields.extend(self.capture_control_fields(
+                    &controls,
+                    size,
+                    CaptureRoute::UnchangedScreen,
+                    ctx,
+                ));
             }
             ScreenshotDelivery::Deliver(delivery) => {
                 if delivery.is_tracked() {
@@ -2145,6 +2166,12 @@ impl ComputerUseTool {
                     Value::String("image/png".to_owned()),
                 );
                 fields.insert("image_base64".to_owned(), Value::String(image));
+                fields.extend(self.capture_control_fields(
+                    &controls,
+                    size,
+                    CaptureRoute::NativeImage,
+                    ctx,
+                ));
                 ticket = Some(delivery);
             }
         }
@@ -2302,10 +2329,11 @@ impl ComputerUseTool {
             "key" => self.key_action(args, ctx).await,
             "scroll" => self.scroll_action(args, ctx).await,
             "screenshot" => self.screenshot_action(args, ctx).await,
+            "controls" => self.controls_action(args, ctx).await,
             "annotate_preview" => self.annotate_action(args, ctx).await,
             "run_steps" => self.run_steps_action(args, ctx).await,
             other => Err(HermesError::Validation(format!(
-                "unknown computer_use action '{other}'; expected mouse_move, left_click, right_click, double_click, type, set_value, key, scroll, screenshot, annotate_preview, or run_steps"
+                "unknown computer_use action '{other}'; expected mouse_move, left_click, right_click, double_click, type, set_value, key, scroll, screenshot, controls, annotate_preview, or run_steps"
             ))),
         }
     }
@@ -2422,6 +2450,20 @@ impl ComputerUseTool {
         self.redacted_output(value, ctx)
     }
 
+    async fn controls_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_fields(args, &["action"])?;
+        let (controls, size) = self.capture_controls(false, ctx).await;
+        let mut value = json!({
+            "action": "controls",
+            "total_controls": controls.len(),
+        });
+        let fields = self.capture_control_fields(&controls, size, CaptureRoute::TextOnly, ctx);
+        if let Value::Object(object) = &mut value {
+            object.extend(fields);
+        }
+        self.redacted_output(value, ctx)
+    }
+
     async fn key_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         ensure_fields(args, &["action", "key", CAPTURE_AFTER_FIELD])?;
         let raw = args.get("key").and_then(Value::as_str).ok_or_else(|| {
@@ -2468,32 +2510,45 @@ impl ComputerUseTool {
         // Fail closed on an oversized payload before it is hashed or cloned
         // into the output JSON.
         ensure_bounded_screenshot(&image)?;
+        let (controls, size) = self.capture_controls(full_page, ctx).await;
         let target = if full_page { "page" } else { "viewport" };
         match self
             .screenshots
             .observe(ctx.session_id.as_str(), FrameKey::new(&image, target))
         {
-            ScreenshotDelivery::Omit { .. } => self.redacted_output(
-                json!({
+            ScreenshotDelivery::Omit { .. } => {
+                let mut value = json!({
                     "action": "screenshot",
                     "full_page": full_page,
                     "screen_unchanged": true,
                     "note": SCREEN_UNCHANGED_NOTE,
-                }),
-                ctx,
-            ),
+                });
+                let fields = self.capture_control_fields(
+                    &controls,
+                    size,
+                    CaptureRoute::UnchangedScreen,
+                    ctx,
+                );
+                if let Value::Object(object) = &mut value {
+                    object.extend(fields);
+                }
+                self.redacted_output(value, ctx)
+            }
             ScreenshotDelivery::Deliver(ticket) => {
                 let ticket_id = if ticket.is_tracked() {
                     Some(ticket.id().to_owned())
                 } else {
                     None
                 };
+                let controls_fields =
+                    self.capture_control_fields(&controls, size, CaptureRoute::NativeImage, ctx);
                 match screenshot_output(
                     "screenshot",
                     None,
                     image,
                     full_page,
                     ticket_id.as_deref(),
+                    controls_fields,
                     &self.redactor,
                     ctx,
                 ) {
@@ -2546,6 +2601,65 @@ impl ComputerUseTool {
         let y = required_f64(args, "y")?;
         ensure_in_viewport(self.viewport, x, y)?;
         Ok((x, y))
+    }
+
+    async fn capture_controls(
+        &self,
+        full_page: bool,
+        ctx: &ToolContext,
+    ) -> (Vec<Control>, CaptureSize) {
+        match self.backend.capture_controls(full_page).await {
+            Ok(captured) => (
+                captured
+                    .controls
+                    .into_iter()
+                    .take(MAX_REMEMBERED_CONTROLS)
+                    .map(|control| Control {
+                        index: control.index,
+                        role: self.redactor.redact_with_scope(&control.role, &ctx.secrets),
+                        label: self
+                            .redactor
+                            .redact_with_scope(&control.label, &ctx.secrets),
+                        frame: control.frame,
+                        enabled: control.enabled,
+                    })
+                    .collect(),
+                captured.size,
+            ),
+            Err(_) => (Vec::new(), CaptureSize::default()),
+        }
+    }
+
+    fn capture_control_fields(
+        &self,
+        controls: &[Control],
+        size: CaptureSize,
+        route: CaptureRoute,
+        ctx: &ToolContext,
+    ) -> Map<String, Value> {
+        let mut fields = Map::new();
+        if controls.is_empty() {
+            return fields;
+        }
+        let view = CaptureView::new(controls, DEFAULT_MAX_CONTROLS);
+        fields.insert(
+            "controls".to_owned(),
+            Value::Array(control_rows(view.visible(), size)),
+        );
+        if route.preview_is_the_only_control_list() {
+            fields.insert(
+                "controls_preview".to_owned(),
+                Value::String(view.preview().join("\n")),
+            );
+        }
+        let store = RecoveryStore::new(ctx.hermes_home.cache_dir().join("computer_use_controls"));
+        if let Some(path) = view.recovery_file(route, &store) {
+            fields.insert(
+                "recovery_file".to_owned(),
+                Value::String(path.to_string_lossy().into_owned()),
+            );
+        }
+        fields
     }
 
     fn redacted_output(&self, value: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -2672,7 +2786,7 @@ impl Tool for ComputerUseTool {
     }
 
     fn description(&self) -> &str {
-        "Perform bounded mouse, keyboard, scroll, screenshot, and annotated-preview actions through an isolated desktop backend."
+        "Perform bounded mouse, keyboard, scroll, screenshot, and annotated-preview actions through an isolated desktop backend. For pixels use click(...row.center) only if present; otherwise scroll and recapture. Bounds may be native/absolute."
     }
 
     fn toolset(&self) -> &str {
@@ -2682,11 +2796,12 @@ impl Tool for ComputerUseTool {
     fn parameters_schema(&self) -> Value {
         json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "description": "For pixels use click(...row.center) only if present; otherwise scroll and recapture. Bounds may be native/absolute.",
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["mouse_move", "left_click", "right_click", "double_click", "type", "key", "scroll", "screenshot", "annotate_preview", "run_steps"]
+                    "enum": ["mouse_move", "left_click", "right_click", "double_click", "type", "set_value", "key", "scroll", "screenshot", "controls", "annotate_preview", "run_steps"]
                 },
                 "x": {"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.width},
                 "y": {"type": "number", "minimum": 0, "exclusiveMaximum": self.viewport.height},
@@ -2839,6 +2954,7 @@ fn screenshot_output(
     image_base64: String,
     full_page: bool,
     delivery_ticket: Option<&str>,
+    extra: Map<String, Value>,
     redactor: &VaultPreviewRedactor,
     ctx: &ToolContext,
 ) -> HermesResult<ToolResult> {
@@ -2852,17 +2968,18 @@ fn screenshot_output(
         "image_base64": image_base64,
         "full_page": full_page,
     });
-    if let Some(ticket) = delivery_ticket
-        && let Value::Object(fields) = &mut value
-    {
-        fields.insert(
-            SCREENSHOT_DELIVERY_PENDING_FIELD.to_owned(),
-            Value::Bool(true),
-        );
-        fields.insert(
-            SCREENSHOT_DELIVERY_TICKET_FIELD.to_owned(),
-            Value::String(ticket.to_owned()),
-        );
+    if let Value::Object(fields) = &mut value {
+        if let Some(ticket) = delivery_ticket {
+            fields.insert(
+                SCREENSHOT_DELIVERY_PENDING_FIELD.to_owned(),
+                Value::Bool(true),
+            );
+            fields.insert(
+                SCREENSHOT_DELIVERY_TICKET_FIELD.to_owned(),
+                Value::String(ticket.to_owned()),
+            );
+        }
+        fields.extend(extra);
     }
     redacted_screenshot_output(value, redactor, &ctx.secrets)
 }
@@ -3214,13 +3331,14 @@ fn normalized_action(args: &Value) -> HermesResult<String> {
             | "key"
             | "scroll"
             | "screenshot"
+            | "controls"
             | "annotate_preview"
             | "run_steps"
     ) {
         return Ok(action);
     }
     Err(HermesError::Validation(format!(
-        "unknown computer_use action '{action}'; expected mouse_move, left_click, right_click, double_click, type, set_value, key, scroll, screenshot, annotate_preview, or run_steps"
+        "unknown computer_use action '{action}'; expected mouse_move, left_click, right_click, double_click, type, set_value, key, scroll, screenshot, controls, annotate_preview, or run_steps"
     )))
 }
 
@@ -3401,6 +3519,7 @@ mod tests {
     use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
     use tempfile::TempDir;
 
+    use crate::computer_use_controls::Frame;
     use crate::computer_use_followup::{MISSING_OBSERVATION_HINT, NOTHING_DELIVERED_HINT};
     use crate::run_steps::{AllowAllLease, StepAbort};
 
@@ -3824,6 +3943,108 @@ mod tests {
         ) -> HermesResult<String> {
             Ok(self.data.clone())
         }
+    }
+
+    /// Desktop backend exposing a control list, capture size and delivery count.
+    struct ControlsBackend {
+        frame: String,
+        controls: Vec<Control>,
+        size: CaptureSize,
+        delivered_chars: Option<usize>,
+    }
+
+    impl ControlsBackend {
+        fn new(frame: &str, controls: Vec<Control>, size: CaptureSize) -> Self {
+            Self {
+                frame: frame.to_owned(),
+                controls,
+                size,
+                delivered_chars: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DesktopBackend for ControlsBackend {
+        async fn mouse_move(&self, _x: f64, _y: f64) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn click(
+            &self,
+            _x: f64,
+            _y: f64,
+            _button: MouseButton,
+            _click_count: u8,
+        ) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn type_text(&self, _text: &str) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn type_text_delivery(&self, text: &str) -> HermesResult<TextDelivery> {
+            let requested = text.chars().count();
+            Ok(TextDelivery::new(
+                self.delivered_chars.unwrap_or(requested),
+                requested,
+            ))
+        }
+
+        async fn key(&self, _key: &str) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn scroll(&self, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> HermesResult<()> {
+            Ok(())
+        }
+
+        async fn screenshot(&self, _full_page: bool) -> HermesResult<String> {
+            Ok(self.frame.clone())
+        }
+
+        async fn capture_controls(&self, _full_page: bool) -> HermesResult<CapturedControls> {
+            Ok(CapturedControls {
+                controls: self.controls.clone(),
+                size: self.size,
+            })
+        }
+
+        async fn annotate_preview(
+            &self,
+            _annotation: &str,
+            _full_page: bool,
+        ) -> HermesResult<String> {
+            Ok(self.frame.clone())
+        }
+    }
+
+    fn control_row_for_tests(index: u32, label: &str, frame: Option<Frame>) -> Control {
+        Control {
+            index,
+            role: "button".to_owned(),
+            label: label.to_owned(),
+            frame,
+            enabled: true,
+        }
+    }
+
+    fn dense_controls_for_tests(rows: usize, extra: &str) -> Vec<Control> {
+        let mut labels = vec![format!("{}{extra}", "A".repeat(60)), "A".repeat(60)];
+        labels.extend((3..=rows).map(|row| format!("choice {row}")));
+        labels
+            .into_iter()
+            .enumerate()
+            .map(|(offset, label)| {
+                let row = i64::try_from(offset).unwrap() + 1;
+                control_row_for_tests(
+                    u32::try_from(offset + 1).unwrap(),
+                    &label,
+                    Some(Frame::new(1, row, 9, 9)),
+                )
+            })
+            .collect()
     }
 
     /// One complete 1x1 PNG payload used as a captured frame.
@@ -4843,6 +5064,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn off_window_control_centers_are_guarded_in_production_results() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let controls = vec![
+            control_row_for_tests(1, "inside", Some(Frame::new(0, 0, 200, 100))),
+            control_row_for_tests(2, "clipped", Some(Frame::new(180, 10, 100, 20))),
+            control_row_for_tests(3, "left", Some(Frame::new(-90, 40, 100, 20))),
+            control_row_for_tests(4, "below", Some(Frame::new(20, 160, 50, 20))),
+        ];
+        let backend = Arc::new(ControlsBackend::new(
+            PNG_FRAME_A,
+            controls,
+            CaptureSize::new(200, 100),
+        ));
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+
+        let screenshot = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        let rows = screenshot.metadata["controls"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["center"], json!([100, 50]));
+        for row in &rows[1..] {
+            assert_eq!(row.get("center"), None, "{row}");
+            assert!(row["frame"].is_object(), "{row}");
+        }
+
+        let listed = tool
+            .execute(json!({"action": "controls"}), &ctx)
+            .await
+            .unwrap();
+        let listed_rows = listed.metadata["controls"].as_array().unwrap();
+        assert_eq!(listed_rows[0]["center"], json!([100, 50]));
+        assert_eq!(listed_rows[1].get("center"), None);
+
+        let phrase = "only if present; otherwise scroll and recapture";
+        assert!(tool.description().contains(phrase));
+        let schema = tool.parameters_schema();
+        assert!(schema["description"].as_str().unwrap().contains(phrase));
+    }
+
+    #[tokio::test]
     async fn zero_landed_type_keeps_set_value_advice_when_capture_is_missing() {
         let directory = TempDir::new().unwrap();
         let ctx = test_context(directory.path(), SecretScope::in_memory());
@@ -4888,6 +5155,85 @@ mod tests {
         assert_eq!(replaced.metadata["action"], "set_value");
         assert_eq!(replaced.metadata["requested_chars"], 3);
         assert_eq!(replaced.metadata["delivered_chars"], 3);
+    }
+
+    #[tokio::test]
+    async fn clipped_screenshot_preview_recovers_only_on_the_image_route() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let controls = dense_controls_for_tests(41, "x");
+        let labels: Vec<String> = controls
+            .iter()
+            .map(|control| control.label.clone())
+            .collect();
+        let backend = Arc::new(ControlsBackend::new(
+            PNG_FRAME_A,
+            controls,
+            CaptureSize::new(400, 300),
+        ));
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+
+        let image = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        let preview = image.metadata["controls_preview"].as_str().unwrap();
+        assert_eq!(preview.matches("[label cut]").count(), 1);
+        assert!(preview.contains("... +1 more"), "{preview}");
+        assert_eq!(image.metadata["controls"].as_array().unwrap().len(), 41);
+        let recovery = PathBuf::from(image.metadata["recovery_file"].as_str().unwrap());
+        assert!(recovery.exists());
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&recovery).unwrap()).unwrap();
+        assert_eq!(saved["total_controls"], 41);
+        let saved_controls = saved["controls"].as_array().unwrap();
+        assert_eq!(saved_controls[0]["label"], labels[0]);
+        assert_eq!(saved_controls[40]["label"], labels[40]);
+
+        assert!(
+            tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &delivery_ticket(&image))
+        );
+        let unchanged = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(unchanged.metadata["screen_unchanged"], true);
+        assert_eq!(unchanged.metadata.get("controls_preview"), None);
+        assert_eq!(unchanged.metadata.get("recovery_file"), None);
+        assert_eq!(unchanged.metadata["controls"].as_array().unwrap().len(), 41);
+
+        let listed = tool
+            .execute(json!({"action": "controls"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(listed.metadata.get("controls_preview"), None);
+        assert_eq!(listed.metadata.get("recovery_file"), None);
+
+        let fitting = Arc::new(ControlsBackend::new(
+            PNG_FRAME_B,
+            dense_controls_for_tests(40, ""),
+            CaptureSize::new(400, 300),
+        ));
+        let fitting_tool = ComputerUseTool::new(
+            Arc::clone(&fitting) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        );
+        let plain = fitting_tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            plain.metadata["controls_preview"]
+                .as_str()
+                .unwrap()
+                .matches("[label cut]")
+                .count(),
+            0
+        );
+        assert_eq!(plain.metadata.get("recovery_file"), None);
     }
 
     #[tokio::test]
