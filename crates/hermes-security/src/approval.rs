@@ -1833,15 +1833,19 @@ impl ShellCaseFrame {
 }
 
 /// The optional operand a command-prefix keyword may still consume before the
-/// command itself starts: `time` its `-p` or `--` option, or `coproc` its plain
-/// identifier name. Tracking it as one field instead of per-keyword booleans
-/// keeps [`ShellLevel`] below the excessive-bool threshold.
+/// command itself starts: `time` its `-p` or `--` option, `coproc` its plain
+/// identifier name, or `function` the defined function's name. Tracking it as
+/// one field instead of per-keyword booleans keeps [`ShellLevel`] below the
+/// excessive-bool threshold.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum ShellPrefixOperand {
     #[default]
     None,
     TimeOptions,
+    /// `time` has consumed `-p` and may still consume `--` before its pipeline.
+    TimeDoubleDash,
     CoprocName,
+    FunctionName,
 }
 
 #[derive(Debug)]
@@ -1858,12 +1862,13 @@ struct ShellLevel {
     source: Arc<str>,
     /// Whether every completed word so far keeps the next word in command
     /// position as a prefix keyword (`if`, `then`, `do`, ...), a `time`
-    /// option, or an optional `coproc` name. Maintained on push so
-    /// command-start checks stay O(1) instead of rescanning the whole word
-    /// list per word.
+    /// option, or an optional `coproc` or `function` name. Maintained on
+    /// push so command-start checks stay O(1) instead of rescanning the
+    /// whole word list per word.
     only_prefix_keywords: bool,
-    /// The optional operand the previous command-prefix keyword (`time` or
-    /// `coproc`) may still consume before the command itself starts.
+    /// The optional operand the previous command-prefix keyword (`time`,
+    /// `coproc`, or `function`) may still consume before the command itself
+    /// starts.
     pending_prefix_operand: ShellPrefixOperand,
 }
 
@@ -1938,14 +1943,33 @@ fn push_shell_char(level: &mut ShellLevel, raw: char, value: Option<char>, end: 
     }
 }
 
+/// Genuine shell grammar command-position keywords: a completed clean word
+/// with one of these spellings leaves the next word in command position, so
+/// a `case` that follows them opens a case frame. `{` belongs here even
+/// though the main lexer consumes a standalone brace through its own group
+/// path, because the substitution-frame tracker mirrors this list to keep
+/// command position across a `{ ...; }` group. Assignments and command
+/// wrappers such as `env` or `sudo` are deliberately absent: in Bash 5.2 a
+/// `case` that follows them is a command name, not the keyword.
 fn is_command_prefix_keyword(word: &str) -> bool {
     matches!(
         word,
-        "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time" | "coproc"
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "do"
+            | "while"
+            | "until"
+            | "{"
+            | "!"
+            | "time"
+            | "coproc"
+            | "function"
     )
 }
 
-/// Reserved words that cannot name the optional `coproc NAME` coprocess.
+/// Reserved words that cannot be consumed as the name a `function` keyword
+/// defines or a `coproc NAME` spelling decodes to.
 fn is_shell_reserved_word(word: &str) -> bool {
     matches!(
         word,
@@ -1978,42 +2002,77 @@ fn is_plain_shell_identifier(word: &str) -> bool {
     ) && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+/// Reserved words that begin a compound command, so after `coproc` the word
+/// is that compound command itself rather than the coprocess name. Only a
+/// clean spelling matches: a quoted `"case"` cannot open a compound command
+/// and names the coprocess instead.
+fn starts_shell_compound_reserved(word: &str) -> bool {
+    matches!(
+        word,
+        "case" | "{" | "(" | "if" | "while" | "until" | "for" | "select"
+    )
+}
+
 /// Update the command-prefix chain after one completed word.
 ///
-/// `time` may consume `-p` and `--` before its pipeline, and `coproc` may
-/// consume one plain identifier name before its command. Keeping the chain
-/// open across those tokens lets the next `case` open a frame, while
-/// `printf case` and `X=1 case` still end the chain.
-fn keeps_shell_command_prefix(level: &mut ShellLevel, word: &str, at_command_start: bool) -> bool {
+/// `time` may consume `-p` and `--` before its pipeline, `coproc` may consume
+/// one word as the coprocess name before its command, and `function` may
+/// consume the defined function's name before its `{ ...; }` or `() { ...; }`
+/// body. A quoted or partially-quoted name still counts, because quote
+/// removal applies before the shell consumes the name. Bash 5.2 accepts any
+/// word as the name a `function` keyword defines, reserved spellings such as
+/// `for` included, so every word after `function` keeps the chain open; only
+/// a `coproc` name whose raw spelling is a clean compound-command reserved
+/// word is that compound command itself. Keeping the chain open across those
+/// tokens lets the next `case` open a frame, while `printf case` and
+/// `X=1 case` still end the chain.
+fn keeps_shell_command_prefix(
+    level: &mut ShellLevel,
+    word: &ShellWordBuilder,
+    at_command_start: bool,
+) -> bool {
     if !at_command_start {
         level.pending_prefix_operand = ShellPrefixOperand::None;
         return false;
     }
+    // The raw and decoded spellings agree only when the word carries no
+    // quote, escape, or expansion, the same taint the substitution-frame
+    // tracker records for its pending words.
+    let clean = word.raw == word.value;
     match level.pending_prefix_operand {
         ShellPrefixOperand::TimeOptions => {
-            if word == "-p" {
+            if word.raw == "-p" {
+                level.pending_prefix_operand = ShellPrefixOperand::TimeDoubleDash;
                 return true;
             }
             level.pending_prefix_operand = ShellPrefixOperand::None;
-            if word == "--" {
+            if word.raw == "--" {
+                return true;
+            }
+        }
+        ShellPrefixOperand::TimeDoubleDash => {
+            level.pending_prefix_operand = ShellPrefixOperand::None;
+            if word.raw == "--" {
                 return true;
             }
         }
         ShellPrefixOperand::CoprocName => {
             level.pending_prefix_operand = ShellPrefixOperand::None;
-            if !word.contains('=')
-                && is_plain_shell_identifier(word)
-                && !is_shell_reserved_word(word)
-            {
+            if !clean || (!starts_shell_compound_reserved(&word.raw) && !word.raw.contains('=')) {
                 return true;
             }
         }
+        ShellPrefixOperand::FunctionName => {
+            level.pending_prefix_operand = ShellPrefixOperand::None;
+            return true;
+        }
         ShellPrefixOperand::None => {}
     }
-    if is_command_prefix_keyword(word) {
-        level.pending_prefix_operand = match word {
+    if is_command_prefix_keyword(&word.raw) {
+        level.pending_prefix_operand = match word.raw.as_str() {
             "time" => ShellPrefixOperand::TimeOptions,
             "coproc" => ShellPrefixOperand::CoprocName,
+            "function" => ShellPrefixOperand::FunctionName,
             _ => ShellPrefixOperand::None,
         };
         return true;
@@ -2078,7 +2137,7 @@ fn finish_shell_word(level: &mut ShellLevel) {
                 ShellCaseState::InPatternList => {}
             }
         }
-        level.only_prefix_keywords = keeps_shell_command_prefix(level, &word.raw, at_command_start);
+        level.only_prefix_keywords = keeps_shell_command_prefix(level, &word, at_command_start);
         level.words.push(ShellWord {
             raw: word.raw,
             value: word.value,
@@ -5700,6 +5759,47 @@ fn push_escaped_double_quoted(
     true
 }
 
+/// Append a backslash and the character it escapes, stopping silently when
+/// the budget runs out; the caller's per-iteration budget check ends the
+/// rebuild on the next pass.
+fn push_budgeted_escape(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    budget: &mut ShellOutputBudget,
+) {
+    if !push_budgeted_char(out, '\\', budget) {
+        return;
+    }
+    if let Some(next) = chars.next() {
+        push_budgeted_char(out, next, budget);
+    }
+}
+
+/// Append one shell comment whose unquoted `#` the caller already read at
+/// the start of a word, copying every character verbatim up to (but not
+/// consuming) the newline that ends the comment. Nothing inside the comment
+/// is interpreted, so quotes, parentheses, dollars, and backquotes inside it
+/// can neither open a quote nor close a substitution frame early. Returns
+/// whether the whole comment fit the output budget.
+fn push_budgeted_comment(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    budget: &mut ShellOutputBudget,
+) -> bool {
+    if !push_budgeted_char(out, '#', budget) {
+        return false;
+    }
+    while chars.peek().is_some_and(|&next| next != '\n') {
+        let Some(comment) = chars.next() else {
+            break;
+        };
+        if !push_budgeted_char(out, comment, budget) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Append `value` rendered as a single shell word - the streaming form of
 /// `normalized_shell_word_text`, which is its only other implementation -
 /// while charging the output budget as bytes are emitted. Returns whether
@@ -5789,6 +5889,10 @@ const SHELL_DYNAMIC_IFS_SEPARATORS: &[char] = &[
 #[derive(Debug)]
 struct ShellFieldSplitters {
     separators: BTreeSet<char>,
+    /// The separator a double-quoted `"$*"` joins with: the first character
+    /// of the active `IFS` (`None` for the POSIX default space, empty when
+    /// `IFS=` is empty).
+    join: Option<String>,
     dynamic_ifs: bool,
     dynamic_ifs_used: bool,
 }
@@ -5799,6 +5903,7 @@ impl Default for ShellFieldSplitters {
             separators: [' ', '\t', '\n', '\r', '\x0b', '\x0c']
                 .into_iter()
                 .collect(),
+            join: None,
             dynamic_ifs: false,
             dynamic_ifs_used: false,
         }
@@ -5808,6 +5913,42 @@ impl Default for ShellFieldSplitters {
 impl ShellFieldSplitters {
     fn insert(&mut self, value: &str) {
         self.separators.extend(value.chars());
+    }
+
+    /// Record the separator a double-quoted `"$*"` joins with: the first
+    /// character of the active `IFS`. A plain assignment replaces it (an
+    /// empty `IFS=` joins with nothing), while an appending `IFS+=` keeps the
+    /// previous first character whenever the active `IFS` is already
+    /// non-empty, because an unset or empty `IFS` contributes no characters
+    /// ahead of the appended value. Two assignments that disagree on that
+    /// first character leave the live `IFS` unknowable, because only the
+    /// executed control flow picks between them, so the splitter switches to
+    /// its dynamic fail-closed mode instead of trusting the last recorded
+    /// value.
+    fn record_join_separator(&mut self, value: &str, append: bool) {
+        let separator = value.chars().next().map_or_default(String::from);
+        if append
+            && self
+                .join
+                .as_ref()
+                .is_some_and(|previous| !previous.is_empty())
+        {
+            return;
+        }
+        if self
+            .join
+            .as_ref()
+            .is_some_and(|previous| *previous != separator)
+        {
+            self.dynamic_ifs = true;
+        }
+        self.join = Some(separator);
+    }
+
+    /// The separator a double-quoted `"$*"` joins with, defaulting to a
+    /// single space for the POSIX default `IFS`.
+    fn join_separator(&self) -> &str {
+        self.join.as_deref().unwrap_or(" ")
     }
 
     /// Resolve a dynamically assigned `IFS` into the bounded punctuation
@@ -5980,6 +6121,76 @@ impl ShellIfsWord {
     }
 }
 
+/// End offset just past the `$(...)` command substitution whose opening `(`
+/// sits at `open`, tracking nested quotes, nested parentheses, and
+/// backslash/`$'`/`$"` spellings inside the body. A linear word scanner uses
+/// this to consume the whole substitution as part of one word: the body's
+/// quotes belong to the substitution, so they never toggle the enclosing
+/// quote, and the body's whitespace never ends the word. An unterminated
+/// substitution consumes the rest of the script.
+fn scan_shell_ifs_substitution(script: &str, open: usize) -> usize {
+    let mut index = open.saturating_add(1);
+    let mut quote = ShellQuote::None;
+    let mut parens = 1_usize;
+    while let Some(ch) = script.get(index..).and_then(|rest| rest.chars().next()) {
+        let next = index.saturating_add(ch.len_utf8());
+        match quote {
+            ShellQuote::Single => {
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+                index = next;
+            }
+            ShellQuote::AnsiSingle | ShellQuote::Double => {
+                if ch == '\\' {
+                    index = next_escaped_pos(script, next);
+                } else {
+                    if (quote == ShellQuote::AnsiSingle && ch == '\'')
+                        || (quote == ShellQuote::Double && ch == '"')
+                    {
+                        quote = ShellQuote::None;
+                    }
+                    index = next;
+                }
+            }
+            ShellQuote::None => {
+                if ch == '\\' {
+                    index = next_escaped_pos(script, next);
+                } else if ch == '\'' {
+                    quote = ShellQuote::Single;
+                    index = next;
+                } else if ch == '"' {
+                    quote = ShellQuote::Double;
+                    index = next;
+                } else if ch == '$'
+                    && script
+                        .get(next..)
+                        .is_some_and(|rest| rest.starts_with('\''))
+                {
+                    quote = ShellQuote::AnsiSingle;
+                    index = next.saturating_add(1);
+                } else if ch == '$' && script.get(next..).is_some_and(|rest| rest.starts_with('"'))
+                {
+                    quote = ShellQuote::Double;
+                    index = next.saturating_add(1);
+                } else if ch == '(' {
+                    parens = parens.saturating_add(1);
+                    index = next;
+                } else if ch == ')' {
+                    parens -= 1;
+                    if parens == 0 {
+                        return next;
+                    }
+                    index = next;
+                } else {
+                    index = next;
+                }
+            }
+        }
+    }
+    script.len()
+}
+
 /// Decode one shell word, removing quotes and backslash escapes and recording
 /// whether any part of its value is built at runtime. Callers use this to
 /// recognize `IFS=`/`IFS+=` assignments regardless of how the shell word is
@@ -5992,7 +6203,8 @@ fn scan_shell_ifs_word(script: &str, start: usize) -> (usize, ShellIfsWord) {
         let next = index.saturating_add(ch.len_utf8());
         match quote {
             ShellQuote::None => {
-                if ch.is_ascii_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+                if is_shell_token_whitespace(ch)
+                    || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>')
                 {
                     break;
                 }
@@ -6021,6 +6233,13 @@ fn scan_shell_ifs_word(script: &str, start: usize) -> (usize, ShellIfsWord) {
                     {
                         quote = ShellQuote::AnsiSingle;
                         index = next.saturating_add(1);
+                    }
+                    '$' if script.get(next..).is_some_and(|rest| rest.starts_with('(')) => {
+                        // The whole `$(...)` body is part of this word; its
+                        // nested quotes and whitespace cannot close the
+                        // enclosing quote or end the word early.
+                        word.dynamic = true;
+                        index = scan_shell_ifs_substitution(script, next);
                     }
                     '$' | '`' => {
                         word.dynamic = true;
@@ -6054,6 +6273,14 @@ fn scan_shell_ifs_word(script: &str, start: usize) -> (usize, ShellIfsWord) {
                         }
                         word.push(ch);
                     }
+                    '$' if script.get(next..).is_some_and(|rest| rest.starts_with('(')) => {
+                        // A substitution inside double quotes keeps the outer
+                        // double-quote context: its body is consumed as one
+                        // frame instead of letting nested quotes close it.
+                        word.dynamic = true;
+                        index = scan_shell_ifs_substitution(script, next);
+                        continue;
+                    }
                     '$' | '`' => word.dynamic = true,
                     _ => word.push(ch),
                 }
@@ -6081,17 +6308,21 @@ fn scan_shell_ifs_word(script: &str, start: usize) -> (usize, ShellIfsWord) {
 }
 
 /// Whether a decoded word is an `IFS=`/`IFS+=` assignment, returning the
-/// literal assignment value and whether any part of it is built at runtime.
+/// literal assignment value, whether any part of it is built at runtime, and
+/// whether the value appends to the active `IFS` instead of replacing it.
 /// The caller decodes words before this check, so quoted and escaped spellings
 /// such as `"IFS=:"`, `'IFS=:'`, `$'IFS=:'`, `\IFS=:`, and `I"FS"=:` are
 /// recognized, as are words following assignment builtins (`export`,
 /// `declare`, `typeset`, `local`, `readonly`) and their flags.
-fn shell_ifs_assignment(scanned: &ShellIfsWord) -> Option<(&str, bool)> {
-    let value = scanned
-        .value
-        .strip_prefix("IFS+=")
-        .or_else(|| scanned.value.strip_prefix("IFS="))?;
-    Some((value, scanned.dynamic))
+fn shell_ifs_assignment(scanned: &ShellIfsWord) -> Option<(&str, bool, bool)> {
+    if let Some(value) = scanned.value.strip_prefix("IFS+=") {
+        Some((value, scanned.dynamic, true))
+    } else {
+        scanned
+            .value
+            .strip_prefix("IFS=")
+            .map(|value| (value, scanned.dynamic, false))
+    }
 }
 
 /// Whether a decoded word has the shape of a shell environment assignment
@@ -6145,14 +6376,23 @@ fn shell_command_prefix_word(value: &str) -> ShellCommandPrefixWord {
 fn record_shell_ifs_assignment(
     splitters: &mut ShellFieldSplitters,
     scanned: &ShellIfsWord,
+    conditional: bool,
 ) -> bool {
-    let Some((value, dynamic)) = shell_ifs_assignment(scanned) else {
+    let Some((value, dynamic, append)) = shell_ifs_assignment(scanned) else {
         return false;
     };
     if dynamic {
         splitters.dynamic_ifs = true;
     } else {
         splitters.insert(value);
+        splitters.record_join_separator(value, append);
+        // An assignment inside an `&&`/`||` tail runs only when control
+        // flow selects that path, so its recorded separators and join are
+        // candidates rather than proofs: the live `IFS` can equally keep
+        // the value it had before the branch.
+        if conditional {
+            splitters.dynamic_ifs = true;
+        }
     }
     true
 }
@@ -6209,7 +6449,7 @@ fn shell_redirection_end(script: &str, start: usize) -> Option<usize> {
     .find(|operator| rest.starts_with(*operator))?;
     index = index.saturating_add(operator.len());
     while let Some(ch) = script.get(index..).and_then(|rest| rest.chars().next()) {
-        if ch.is_ascii_whitespace() {
+        if is_shell_token_whitespace(ch) {
             index = index.saturating_add(ch.len_utf8());
         } else {
             break;
@@ -6250,19 +6490,115 @@ fn shell_redirection_end(script: &str, start: usize) -> Option<usize> {
     Some(index)
 }
 
+/// A control-flow region in which an `IFS=` assignment runs only when the
+/// executing shell's control flow reaches it: keyword blocks, whose bodies
+/// are selected by branches and loops, and function bodies, which run only
+/// when the function is called. Each region kind closes on a different word,
+/// so the stack records which kind is open.
+#[derive(Clone, Copy, Debug)]
+enum ShellIfsControl {
+    /// An `if`...`fi` block.
+    If,
+    /// A `case`...`esac` block.
+    Case,
+    /// A `while`/`until`/`for`/`select`...`done` loop.
+    Loop,
+    /// A function-definition body `{ ... }`, matched by brace depth because
+    /// the body may contain further brace groups. A depth of zero means the
+    /// header was seen but the body has not opened yet.
+    Function { braces: usize },
+}
+
+/// Whether the innermost open region is a function definition whose body has
+/// not opened yet, so the next command-position words are the function name
+/// rather than the command itself.
+fn awaiting_function_body(controls: &[ShellIfsControl]) -> bool {
+    matches!(
+        controls.last(),
+        Some(ShellIfsControl::Function { braces: 0 })
+    )
+}
+
+/// Update the control-flow region stack for one command-position word.
+/// Keyword blocks push on their opening word and pop on their closing word
+/// only when the kinds match, so malformed input keeps the region open and
+/// fails closed instead of trusting an unproven close. A `function` word or
+/// an empty `()` pair opens a function region whose `{ ... }` body is brace
+/// matched. Returns whether the word closed a function-body brace: the
+/// closing `}` is a group closer rather than a command word, so the next
+/// word is again at command position.
+fn update_shell_ifs_controls(controls: &mut Vec<ShellIfsControl>, word: &str) -> bool {
+    match word {
+        "if" => controls.push(ShellIfsControl::If),
+        "case" => controls.push(ShellIfsControl::Case),
+        "while" | "until" | "for" | "select" => controls.push(ShellIfsControl::Loop),
+        "function" => {
+            if !awaiting_function_body(controls) {
+                controls.push(ShellIfsControl::Function { braces: 0 });
+            }
+        }
+        "fi" => {
+            if matches!(controls.last(), Some(ShellIfsControl::If)) {
+                controls.pop();
+            }
+        }
+        "esac" => {
+            if matches!(controls.last(), Some(ShellIfsControl::Case)) {
+                controls.pop();
+            }
+        }
+        "done" => {
+            if matches!(controls.last(), Some(ShellIfsControl::Loop)) {
+                controls.pop();
+            }
+        }
+        "{" => {
+            if let Some(ShellIfsControl::Function { braces }) = controls.last_mut() {
+                *braces = braces.saturating_add(1);
+            }
+        }
+        "}" => {
+            let mut closed_brace = false;
+            let mut body_ended = false;
+            if let Some(ShellIfsControl::Function { braces }) = controls.last_mut()
+                && *braces > 0
+            {
+                *braces -= 1;
+                closed_brace = true;
+                body_ended = *braces == 0;
+            }
+            if body_ended {
+                controls.pop();
+            }
+            return closed_brace;
+        }
+        _ => {}
+    }
+    false
+}
+
 /// Infer the field-splitting separators an unquoted positional expansion in
 /// `script` would use. Every candidate word is decoded first, so quoted and
 /// escaped `IFS=`/`IFS+=` assignments contribute their literal delimiters,
 /// including after `export`/`declare`/`typeset`/`local`/`readonly` and their
 /// flags. A dynamic right-hand side marks the delimiter set unknown, which
 /// activates the bounded punctuation fallback instead of treating option and
-/// path characters as delimiters.
+/// path characters as delimiters. An assignment inside a conditional region -
+/// an `&&`/`||` tail, a keyword block (`if`, `case`, loop), or a function
+/// body - runs only when control flow reaches it, so it is recorded as a
+/// candidate that fails closed rather than a proof of the live `IFS`.
 fn shell_field_splitters(script: &str) -> ShellFieldSplitters {
     let mut splitters = ShellFieldSplitters::default();
     let mut index = 0_usize;
     let mut word_start = true;
     let mut assignment_position = true;
     let mut assignment_builtin_operands = false;
+    // Whether the scan sits in an `&&`/`||` tail, where an assignment only
+    // runs when the earlier command's exit status selects that path.
+    let mut conditional_tail = false;
+    // Open control-flow regions (`if`/`case`/loop blocks and function
+    // bodies) in which an assignment likewise runs only conditionally.
+    let mut controls: Vec<ShellIfsControl> = Vec::new();
     while let Some(ch) = script.get(index..).and_then(|rest| rest.chars().next()) {
         let next = index.saturating_add(ch.len_utf8());
         if let Some(end) = shell_redirection_end(script, index) {
@@ -6274,19 +6610,45 @@ fn shell_field_splitters(script: &str) -> ShellFieldSplitters {
             word_start = true;
             assignment_position = true;
             assignment_builtin_operands = false;
+            conditional_tail = false;
             index = next;
             continue;
         }
-        if ch.is_ascii_whitespace() {
+        if is_shell_token_whitespace(ch) {
             word_start = true;
             index = next;
             continue;
         }
         if matches!(ch, ';' | '&' | '|' | '(' | ')') {
+            // A doubled `&&` or `||` keeps the following words inside a
+            // conditional tail; a lone separator starts an unconditional
+            // statement, and a background `&` or pipeline `|` still runs
+            // everything it separates.
+            let conditional = matches!(ch, '&' | '|')
+                && script
+                    .get(next..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|follower| follower == ch);
+            // An empty `()` pair is a function-definition header (an empty
+            // subshell is not valid shell), so the body that follows opens a
+            // region whose assignments run only when the function is called.
+            // The pair is skipped when a function header already awaits its
+            // body, so `function name() { ... }` pushes a single region.
+            if ch == '('
+                && script.get(next..).is_some_and(|rest| rest.starts_with(')'))
+                && !awaiting_function_body(&controls)
+            {
+                controls.push(ShellIfsControl::Function { braces: 0 });
+            }
             word_start = true;
             assignment_position = true;
             assignment_builtin_operands = false;
-            index = next;
+            conditional_tail = conditional;
+            index = if conditional {
+                next.saturating_add(1)
+            } else {
+                next
+            };
             continue;
         }
         if ch == '#' && word_start {
@@ -6299,23 +6661,38 @@ fn shell_field_splitters(script: &str) -> ShellFieldSplitters {
             word_start = true;
             assignment_position = true;
             assignment_builtin_operands = false;
+            conditional_tail = false;
             continue;
         }
         if word_start {
             let (end, scanned) = scan_shell_ifs_word(script, index);
+            let conditional = conditional_tail || !controls.is_empty();
             if assignment_builtin_operands {
                 if !scanned.value.starts_with('-') {
-                    record_shell_ifs_assignment(&mut splitters, &scanned);
+                    record_shell_ifs_assignment(&mut splitters, &scanned, conditional);
                 }
-            } else if assignment_position && !record_shell_ifs_assignment(&mut splitters, &scanned)
-            {
-                match shell_command_prefix_word(&scanned.value) {
-                    ShellCommandPrefixWord::Assignment | ShellCommandPrefixWord::Transparent => {}
-                    ShellCommandPrefixWord::AssignmentBuiltin => {
-                        assignment_builtin_operands = true;
-                        assignment_position = false;
+            } else if assignment_position {
+                if !record_shell_ifs_assignment(&mut splitters, &scanned, conditional) {
+                    match shell_command_prefix_word(&scanned.value) {
+                        ShellCommandPrefixWord::Assignment
+                        | ShellCommandPrefixWord::Transparent => {}
+                        ShellCommandPrefixWord::AssignmentBuiltin => {
+                            assignment_builtin_operands = true;
+                            assignment_position = false;
+                        }
+                        ShellCommandPrefixWord::Command => assignment_position = false,
                     }
-                    ShellCommandPrefixWord::Command => assignment_position = false,
+                }
+                if update_shell_ifs_controls(&mut controls, &scanned.value) {
+                    // A `}` that closed a function-body brace is a group
+                    // closer, not a command word: the next word is again at
+                    // command position.
+                    assignment_position = true;
+                } else if awaiting_function_body(&controls) {
+                    // Between a function header and its `{` body, the words
+                    // are the function name, which never becomes the command
+                    // word.
+                    assignment_position = true;
                 }
             }
             index = end.max(next);
@@ -6372,8 +6749,11 @@ fn push_unquoted_positionals(
 
 /// Append positional values in the current quote context. Inside double
 /// quotes, `"$@"` closes and reopens the active quote around each argument
-/// boundary, while `"$*"` joins the arguments into one word. Unquoted forms
-/// are field split and re-escaped.
+/// boundary, while `"$*"` joins the arguments into one word with the first
+/// character of the active `IFS` (nothing at all when `IFS=` is empty). A
+/// runtime-built `IFS` makes that join separator unknowable, so the usage is
+/// recorded and the forbidden floor fails closed. Unquoted forms are field
+/// split and re-escaped.
 fn push_all_positionals(
     out: &mut String,
     values: &[&str],
@@ -6387,8 +6767,12 @@ fn push_all_positionals(
         return;
     }
     if joined {
+        if splitters.dynamic_ifs && values.len() > 1 {
+            splitters.dynamic_ifs_used = true;
+        }
+        let separator = splitters.join_separator().to_owned();
         for (index, value) in values.iter().enumerate() {
-            if index > 0 && !push_budgeted_char(out, ' ', budget) {
+            if index > 0 && !push_escaped_double_quoted(out, &separator, budget) {
                 return;
             }
             if !push_escaped_double_quoted(out, value, budget) {
@@ -6433,26 +6817,29 @@ fn push_positional_replacement(
     in_double_quotes: bool,
     splitters: &mut ShellFieldSplitters,
     budget: &mut ShellOutputBudget,
-) -> bool {
+) {
     match positional {
-        ShellPositional::All { joined } => {
-            push_all_positionals(
-                out,
-                args.get(1..).unwrap_or_default(),
-                joined,
-                in_double_quotes,
-                splitters,
-                budget,
-            );
-            true
-        }
-        ShellPositional::Index(index) => match args.get(index).copied() {
-            Some(value) => {
+        ShellPositional::All { joined } => push_all_positionals(
+            out,
+            args.get(1..).unwrap_or_default(),
+            joined,
+            in_double_quotes,
+            splitters,
+            budget,
+        ),
+        // Unset positionals expand to an empty string, matching POSIX, so
+        // `r$1m` rebuilds as `rm` instead of keeping a literal `$1` the
+        // executed shell would expand to nothing. `$0` is never unset,
+        // though: a carrier without a name operand still gives the script a
+        // shell-provided name, so the literal `$0` is preserved instead of
+        // collapsing `r$0m` into `rm`.
+        ShellPositional::Index(index) => {
+            if let Some(value) = args.get(index).copied() {
                 push_positional_value(out, value, in_double_quotes, splitters, budget);
-                true
+            } else if index == 0 {
+                push_budgeted_str(out, "$0", budget);
             }
-            None => false,
-        },
+        }
     }
 }
 
@@ -6479,11 +6866,8 @@ fn push_shell_positional_substitution(
         _ => None,
     };
     if let Some(positional) = direct {
-        if push_positional_replacement(out, positional, args, in_double_quotes, splitters, budget) {
-            chars.next();
-        } else {
-            push_budgeted_char(out, '$', budget);
-        }
+        push_positional_replacement(out, positional, args, in_double_quotes, splitters, budget);
+        chars.next();
         return;
     }
     if next == '{' {
@@ -6504,17 +6888,8 @@ fn push_shell_positional_substitution(
             }
             inner.push(ch);
         }
-        if closed
-            && let Some(positional) = parse_braced_shell_positional(&inner)
-            && push_positional_replacement(
-                out,
-                positional,
-                args,
-                in_double_quotes,
-                splitters,
-                budget,
-            )
-        {
+        if closed && let Some(positional) = parse_braced_shell_positional(&inner) {
+            push_positional_replacement(out, positional, args, in_double_quotes, splitters, budget);
             for ch in chars.by_ref() {
                 if ch == '}' {
                     break;
@@ -6527,11 +6902,11 @@ fn push_shell_positional_substitution(
 }
 
 /// A rebuilt shell payload plus the fail-closed signals its reconstruction
-/// discovered: `dynamic_ifs` records that a dynamically assigned `IFS`
-/// split an unquoted positional, so the payload's field boundaries are not
-/// provable; `budget_exceeded` records that the output byte budget stopped
-/// the rebuild, so the truncated text cannot be scanned; and `opaque` marks
-/// an encoded command payload that no static scan can inspect.
+/// discovered: `dynamic_ifs` records that a dynamically assigned `IFS` split
+/// an unquoted positional or joined a `"$*"`, so the payload's field
+/// boundaries are not provable; `budget_exceeded` records that the output byte
+/// budget stopped the rebuild, so the truncated text cannot be scanned; and
+/// `opaque` marks an encoded command payload that no static scan can inspect.
 #[derive(Clone, Debug)]
 struct RebuiltShellPayload {
     payload: String,
@@ -6562,16 +6937,753 @@ impl RebuiltShellPayload {
     }
 }
 
+/// Maximum nesting depth of `$(...)` and backquote command-substitution
+/// frames. A form nested deeper than this cap cannot have its quotes proven
+/// to stay inside its own frame, so the rebuild fails closed by tripping the
+/// output budget: adversarial payloads can neither drive unbounded recursion
+/// nor grow the rebuild without bound, and deeply nested quotes cannot
+/// desynchronize the rebuilt payload.
+const MAX_SUBSTITUTION_FRAME_DEPTH: usize = 16;
+
+/// Purity of the word accumulating in one `$(...)` substitution frame: only
+/// a word made solely of plain unquoted characters can still be recognized
+/// as a `case`, `in`, or `esac` keyword, while a quote, escape, or expansion
+/// removes that status exactly as the executing shell does. Tracking purity
+/// as one enum field instead of a bool keeps [`SubstitutionCaseTracker`]
+/// below the excessive-bool threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubstitutionWordPurity {
+    /// Only plain unquoted characters so far, so the word can still be a
+    /// keyword.
+    Clean,
+    /// A quote, escape, or expansion appeared, so the word can no longer be
+    /// a keyword.
+    Tainted,
+}
+
+/// The optional operand a `time`, `coproc`, or `function` keyword may still
+/// consume before the command itself starts: `time` its `-p` or `--` option,
+/// `coproc` one word as the coprocess name, `function` the defined
+/// function's name. Tracking it as one field instead of per-keyword booleans
+/// keeps [`SubstitutionCaseTracker`] below the excessive-bool threshold,
+/// mirroring [`ShellPrefixOperand`] in the main lexer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SubstitutionPrefixState {
+    #[default]
+    None,
+    /// `time` may still consume its `-p` or `--` option before the pipeline
+    /// it times.
+    TimeOptions,
+    /// `time` has consumed `-p` and may still consume `--` before its pipeline.
+    TimeDoubleDash,
+    /// `coproc` may still consume one word, a quoted spelling included, as
+    /// the coprocess name before its compound command.
+    CoprocName,
+    /// `function` may still consume the defined function's name before
+    /// its `{ ...; }` or `() { ...; }` body.
+    FunctionName,
+}
+
+/// POSIX `case` tracking for one `$(...)` substitution frame: a pattern
+/// list's `)` opens the arm body instead of closing the frame, so the frame
+/// keeps the same states the main lexer keeps in [`ShellCaseFrame`]. Words
+/// accumulate from the frame's unquoted characters and are classified at
+/// boundaries; a quote, escape, or expansion anywhere in a word removes its
+/// keyword status exactly as the executing shell does. Command position
+/// decides whether a clean `case` word opens a frame, classified the same
+/// way the main lexer classifies command prefixes: only the genuine
+/// command-position keywords of [`is_command_prefix_keyword`] plus the
+/// closer words `fi`, `done`, `esac`, and `}` keep the position open, so an
+/// operand spelled `case` never opens a frame, while `time case`,
+/// `time -p case`, `{ case`, and `coproc NAME case` do. An assignment such
+/// as `x=1 case` and a wrapper such as `env case` or `sudo case` end the
+/// position, because in Bash 5.2 the `case` that follows them is a command
+/// name rather than the keyword, so the frame's `)` closes the
+/// substitution.
+struct SubstitutionCaseTracker {
+    frames: Vec<ShellCaseFrame>,
+    word: String,
+    word_purity: SubstitutionWordPurity,
+    word_started: bool,
+    command_position: bool,
+    prefix: SubstitutionPrefixState,
+    pending_extglob: bool,
+}
+
+impl SubstitutionCaseTracker {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            word: String::new(),
+            word_purity: SubstitutionWordPurity::Clean,
+            word_started: false,
+            command_position: true,
+            prefix: SubstitutionPrefixState::None,
+            pending_extglob: false,
+        }
+    }
+
+    /// Whether the innermost open case sits where a pattern may appear, so
+    /// `(` and `)` are pattern text rather than frame syntax.
+    fn in_pattern(&self) -> bool {
+        self.frames.last().is_some_and(|frame| {
+            matches!(
+                frame.state,
+                ShellCaseState::ExpectPattern | ShellCaseState::InPatternList
+            )
+        })
+    }
+
+    /// Whether no word is currently accumulating, so the next unquoted `#`
+    /// sits at the start of a word and begins a comment: a boundary after
+    /// whitespace, an operator, or the start of the frame, never mid-word
+    /// (`foo#bar`) or right after a quote, escape, or expansion that
+    /// continues the word.
+    fn at_word_start(&self) -> bool {
+        !self.word_started
+    }
+
+    /// Extend the pending word with one unquoted character.
+    fn push_word_char(&mut self, ch: char) {
+        self.word_started = true;
+        self.pending_extglob = false;
+        if matches!(self.word_purity, SubstitutionWordPurity::Clean) {
+            self.word.push(ch);
+        }
+    }
+
+    /// A quote, escape, or expansion inside the pending word: the word keeps
+    /// accumulating for command-position tracking, but it can no longer be
+    /// a keyword.
+    fn poison_word(&mut self) {
+        self.word_started = true;
+        self.pending_extglob = false;
+        self.word_purity = SubstitutionWordPurity::Tainted;
+    }
+
+    /// Complete the pending word, running the case state machine on clean
+    /// keywords and updating command position for every word.
+    fn finish_word(&mut self) {
+        self.pending_extglob = false;
+        if !self.word_started {
+            return;
+        }
+        let word = std::mem::take(&mut self.word);
+        let clean = matches!(self.word_purity, SubstitutionWordPurity::Clean);
+        self.word_purity = SubstitutionWordPurity::Clean;
+        self.word_started = false;
+        if self.command_position && clean && word == "case" {
+            self.frames.push(ShellCaseFrame::new());
+        } else if let Some(state) = self.frames.last().map(|frame| frame.state) {
+            match state {
+                ShellCaseState::ExpectIn => {
+                    if clean
+                        && word == "in"
+                        && let Some(frame) = self.frames.last_mut()
+                    {
+                        frame.state = ShellCaseState::ExpectPattern;
+                    }
+                }
+                ShellCaseState::ExpectPattern => {
+                    if clean && word == "esac" {
+                        self.frames.pop();
+                    } else if let Some(frame) = self.frames.last_mut() {
+                        frame.state = ShellCaseState::InPatternList;
+                    }
+                }
+                ShellCaseState::InArmBody => {
+                    if self.command_position && clean && word == "esac" {
+                        self.frames.pop();
+                    }
+                }
+                ShellCaseState::InPatternList => {}
+            }
+        }
+        if self.command_position {
+            // A compound-command closer returns the next word to command
+            // position even without a separator, which keeps exotic but
+            // valid spellings of a leading `case` recognized.
+            self.command_position = self.keeps_command_position(&word, clean);
+        }
+        // A pattern word ending in an extglob introducer makes a directly
+        // following `(` open an extglob group rather than the pattern list.
+        self.pending_extglob =
+            clean && self.in_pattern() && word.ends_with(['?', '*', '+', '@', '!']);
+    }
+
+    /// Whether one completed command-position word leaves the next word in
+    /// command position: a genuine command-position keyword keeps the
+    /// position open, a `time`, `coproc`, or `function` keyword opens its
+    /// optional-operand state, one word consumed as such an operand keeps
+    /// the position open for the command that follows, and the compound
+    /// closers `fi`, `done`, `esac`, and `}` leave the position open for a
+    /// trailing compound command. Quote removal applies before the shell
+    /// consumes a name, so a quoted or partially-quoted name counts: only
+    /// its unquoted characters reach the pending word buffer. Mirrors
+    /// [`keeps_shell_command_prefix`] so both scanners agree on which
+    /// spellings leave a `case` in command position; in particular an
+    /// assignment such as `x=1` and a wrapper such as `env` or `sudo` end
+    /// the position, because in Bash 5.2 the `case` that follows them is a
+    /// command name rather than the keyword.
+    fn keeps_command_position(&mut self, word: &str, clean: bool) -> bool {
+        let pending_name = self.prefix;
+        self.prefix = SubstitutionPrefixState::None;
+        match pending_name {
+            // One clean `-p` may precede a clean `--`, both leaving the
+            // timed pipeline's command still in command position.
+            SubstitutionPrefixState::TimeOptions => {
+                if clean && word == "-p" {
+                    self.prefix = SubstitutionPrefixState::TimeDoubleDash;
+                    return true;
+                }
+                if clean && word == "--" {
+                    return true;
+                }
+            }
+            SubstitutionPrefixState::TimeDoubleDash => {
+                if clean && word == "--" {
+                    return true;
+                }
+            }
+            // The optional coprocess name: any word whose unquoted
+            // characters carry no `=` (a quoted `=` never reaches the
+            // buffer), unless a clean reserved word begins the compound
+            // command itself.
+            SubstitutionPrefixState::CoprocName => {
+                if !clean || (!starts_shell_compound_reserved(word) && !word.contains('=')) {
+                    return true;
+                }
+            }
+            // The defined function's name: any word, quoted or
+            // partially-quoted spellings included, because Bash 5.2 accepts
+            // every word, reserved spellings such as `for` included, as the
+            // name a `function` keyword defines.
+            SubstitutionPrefixState::FunctionName => {
+                return true;
+            }
+            SubstitutionPrefixState::None => {}
+        }
+        if clean && is_command_prefix_keyword(word) {
+            self.prefix = match word {
+                "time" => SubstitutionPrefixState::TimeOptions,
+                "coproc" => SubstitutionPrefixState::CoprocName,
+                "function" => SubstitutionPrefixState::FunctionName,
+                _ => SubstitutionPrefixState::None,
+            };
+            return true;
+        }
+        matches!(word, "fi" | "done" | "esac" | "}")
+    }
+
+    /// A command separator or subshell parenthesis ends the current
+    /// command, so a pending `time` option, `coproc` or `function` name can
+    /// no longer be consumed and the next word starts a fresh command.
+    fn start_new_command(&mut self) {
+        self.prefix = SubstitutionPrefixState::None;
+        self.command_position = true;
+    }
+
+    /// A `)` arriving where a pattern may appear: it closes an open extglob
+    /// group or opens the arm body, and the frame must treat it as pattern
+    /// text instead of counting parentheses. Returns whether it did.
+    fn close_pattern_paren(&mut self) -> bool {
+        if !self.in_pattern() {
+            return false;
+        }
+        let mut arm_body = false;
+        if let Some(frame) = self.frames.last_mut() {
+            if frame.extglob_depth > 0 {
+                frame.extglob_depth -= 1;
+                frame.state = ShellCaseState::InPatternList;
+            } else {
+                frame.state = ShellCaseState::InArmBody;
+                arm_body = true;
+            }
+        }
+        if arm_body {
+            // The arm body is a command list, so it starts at command
+            // position.
+            self.command_position = true;
+        }
+        true
+    }
+
+    /// A `(` arriving where a pattern may appear: it opens an extglob group
+    /// when the just-finished pattern word ended in an introducer, and is
+    /// otherwise the optional leading parenthesis before a pattern. Either
+    /// way the frame must treat it as pattern text. Returns whether it did.
+    fn open_pattern_paren(&mut self) -> bool {
+        if !self.in_pattern() {
+            return false;
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            if self.pending_extglob {
+                frame.extglob_depth = frame.extglob_depth.saturating_add(1);
+            }
+            frame.state = ShellCaseState::InPatternList;
+        }
+        self.pending_extglob = false;
+        true
+    }
+
+    /// A `;` inside a case arm body: when the next character continues an arm
+    /// separator (`;;`, `;&`, `;;&`), the case returns to its pattern list.
+    fn arm_separator(&mut self, next: Option<char>) {
+        if let Some(frame) = self.frames.last_mut()
+            && frame.state == ShellCaseState::InArmBody
+            && matches!(next, Some(';' | '&'))
+        {
+            frame.state = ShellCaseState::ExpectPattern;
+        }
+    }
+}
+
+/// Handle one `$` already read inside a substitution frame: a nested `$(...)`
+/// recurses into its own frame, `$'...'`/`$"..."` open their own quote
+/// context (returned for the caller to enter), and any other spelling
+/// expands a positional or keeps its raw text. Past the frame depth cap the
+/// nested form's quotes can no longer be proven to stay inside their own
+/// frame, so the rebuild fails closed by tripping the output budget instead
+/// of inlining the nested body.
+fn push_frame_dollar(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    args: &[&str],
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+    depth: usize,
+    in_double_quotes: bool,
+) -> Option<ShellQuote> {
+    match chars.peek().copied() {
+        Some('(') if depth < MAX_SUBSTITUTION_FRAME_DEPTH => {
+            push_substitution_frame(out, chars, args, splitters, budget, depth.saturating_add(1));
+            None
+        }
+        Some('(') => {
+            budget.exceeded = true;
+            None
+        }
+        Some(quote_char @ ('\'' | '"')) if !in_double_quotes => {
+            if !push_budgeted_char(out, '$', budget) {
+                return None;
+            }
+            if let Some(next) = chars.next()
+                && !push_budgeted_char(out, next, budget)
+            {
+                return None;
+            }
+            Some(if quote_char == '\'' {
+                ShellQuote::AnsiSingle
+            } else {
+                ShellQuote::Double
+            })
+        }
+        _ => {
+            push_shell_positional_substitution(
+                out,
+                chars,
+                args,
+                in_double_quotes,
+                splitters,
+                budget,
+            );
+            None
+        }
+    }
+}
+
+/// Consume one `$(...)` command substitution whose `$` the caller read and
+/// whose `(` is next in `chars`, emitting its raw text while tracking the
+/// body's own nested quote state, so a quote inside the substitution never
+/// closes the enclosing quote of the payload being rebuilt. Nested `$()`
+/// and backquote frames recurse up to [`MAX_SUBSTITUTION_FRAME_DEPTH`] levels;
+/// past that cap the nested quotes can no longer be proven to stay inside
+/// their own frame, so the rebuild fails closed by tripping the output
+/// budget instead of inlining the nested body. Positional parameters inside
+/// the body keep expanding against the carrier's arguments. Parenthesis depth
+/// keeps subshell parentheses such as `$( (echo x) )` from closing the frame
+/// early, and a POSIX `case` pattern's `)` opens the arm body rather than
+/// closing the frame; an unterminated substitution consumes the rest of the
+/// script.
+fn push_substitution_frame(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    args: &[&str],
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+    depth: usize,
+) {
+    if !push_budgeted_str(out, "$(", budget) {
+        return;
+    }
+    // The caller peeked the opening parenthesis before calling.
+    if chars.next().is_none() {
+        return;
+    }
+    let mut quote = ShellQuote::None;
+    let mut parens = 1_usize;
+    let mut cases = SubstitutionCaseTracker::new();
+    while let Some(ch) = chars.next() {
+        match quote {
+            ShellQuote::Single => {
+                if !push_budgeted_char(out, ch, budget) {
+                    return;
+                }
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+            }
+            ShellQuote::AnsiSingle => {
+                if !push_budgeted_char(out, ch, budget) {
+                    return;
+                }
+                if ch == '\\' {
+                    if let Some(next) = chars.next()
+                        && !push_budgeted_char(out, next, budget)
+                    {
+                        return;
+                    }
+                } else if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+            }
+            ShellQuote::Double => {
+                if ch == '\\' {
+                    push_budgeted_escape(out, chars, budget);
+                } else if ch == '"' {
+                    if !push_budgeted_char(out, ch, budget) {
+                        return;
+                    }
+                    quote = ShellQuote::None;
+                } else if ch == '$' {
+                    if let Some(opened) =
+                        push_frame_dollar(out, chars, args, splitters, budget, depth, true)
+                    {
+                        quote = opened;
+                    }
+                } else if ch == '`' && depth < MAX_SUBSTITUTION_FRAME_DEPTH {
+                    push_backtick_frame(
+                        out,
+                        chars,
+                        args,
+                        splitters,
+                        budget,
+                        depth.saturating_add(1),
+                    );
+                } else if ch == '`' {
+                    // Inlining a backquote past the depth cap would track its
+                    // quotes in the enclosing frame, where they could
+                    // desynchronize the payload, so the rebuild fails closed.
+                    budget.exceeded = true;
+                    return;
+                } else if !push_budgeted_char(out, ch, budget) {
+                    return;
+                }
+            }
+            ShellQuote::None => {
+                // An unquoted `#` at the start of a word begins a comment:
+                // it runs to the end of the line with no character
+                // interpreted, so a quote or parenthesis inside the comment
+                // can neither open a quote nor close this frame.
+                if ch == '#' && cases.at_word_start() {
+                    if !push_budgeted_comment(out, chars, budget) {
+                        return;
+                    }
+                    continue;
+                }
+                // The frame's own POSIX `case` statements decide what its
+                // parentheses mean, so every unquoted character feeds the
+                // case tracker before any parenthesis accounting. Only
+                // space, tab, and newline end a word: a `\r` or `\f` is an
+                // ordinary word character in Bash 5.2, so it must neither
+                // finish a pending word nor let a following `#` comment.
+                if is_shell_token_whitespace(ch)
+                    || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+                {
+                    cases.finish_word();
+                } else if matches!(ch, '\'' | '"' | '$' | '`' | '\\') {
+                    cases.poison_word();
+                } else {
+                    cases.push_word_char(ch);
+                }
+                if ch == ')' && cases.close_pattern_paren() {
+                    // A pattern list's `)` opens the arm body (or closes an
+                    // extglob group); it never closes the frame or a
+                    // subshell.
+                    if !push_budgeted_char(out, ch, budget) {
+                        return;
+                    }
+                    continue;
+                }
+                if ch == ')' && parens == 1 {
+                    push_budgeted_char(out, ch, budget);
+                    return;
+                }
+                if ch == '$' {
+                    if let Some(opened) =
+                        push_frame_dollar(out, chars, args, splitters, budget, depth, false)
+                    {
+                        quote = opened;
+                    }
+                } else if ch == '`' && depth < MAX_SUBSTITUTION_FRAME_DEPTH {
+                    push_backtick_frame(
+                        out,
+                        chars,
+                        args,
+                        splitters,
+                        budget,
+                        depth.saturating_add(1),
+                    );
+                } else if ch == '`' {
+                    // Inlining a backquote past the depth cap would track its
+                    // quotes in the enclosing frame, where they could
+                    // desynchronize the payload, so the rebuild fails closed.
+                    budget.exceeded = true;
+                    return;
+                } else {
+                    if !push_budgeted_char(out, ch, budget) {
+                        return;
+                    }
+                    match ch {
+                        '\\' => push_budgeted_escape(out, chars, budget),
+                        '\'' => quote = ShellQuote::Single,
+                        '"' => quote = ShellQuote::Double,
+                        '(' if cases.open_pattern_paren() => {}
+                        '(' => {
+                            parens = parens.saturating_add(1);
+                            cases.start_new_command();
+                        }
+                        ')' => {
+                            parens -= 1;
+                            cases.start_new_command();
+                        }
+                        ';' => {
+                            cases.arm_separator(chars.peek().copied());
+                            cases.start_new_command();
+                        }
+                        '&' | '|' | '\n' => cases.start_new_command(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Consume one old-style backquote command substitution whose opening
+/// backquote the caller already read, emitting its raw text while tracking
+/// the body's own quote state, so quotes inside the substitution never close
+/// the enclosing quote of the payload being rebuilt. The frame ends at the
+/// first backquote that neither sits in single quotes nor follows a
+/// backslash escape, so `` `...` `` inside double quotes cannot leave a
+/// phantom quote open, and inner single and double quotes keep their raw
+/// spelling. Backslash escapes such as `\"`, `` \` ``, and `\\` inside a
+/// double-quoted backquote stay inert. Nested `$(...)` frames recurse up to
+/// [`MAX_SUBSTITUTION_FRAME_DEPTH`] levels; an unterminated substitution
+/// consumes the rest of the script.
+fn push_backtick_frame(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    args: &[&str],
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+    depth: usize,
+) {
+    if !push_budgeted_char(out, '`', budget) {
+        return;
+    }
+    let mut quote = ShellQuote::None;
+    while let Some(ch) = chars.next() {
+        match quote {
+            ShellQuote::Single => {
+                if !push_budgeted_char(out, ch, budget) {
+                    return;
+                }
+                if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+            }
+            ShellQuote::AnsiSingle => {
+                if !push_budgeted_char(out, ch, budget) {
+                    return;
+                }
+                if ch == '\\' {
+                    if let Some(next) = chars.next()
+                        && !push_budgeted_char(out, next, budget)
+                    {
+                        return;
+                    }
+                } else if ch == '\'' {
+                    quote = ShellQuote::None;
+                }
+            }
+            ShellQuote::Double => {
+                if ch == '\\' {
+                    push_budgeted_escape(out, chars, budget);
+                } else if ch == '`' {
+                    if !push_budgeted_char(out, ch, budget) {
+                        return;
+                    }
+                    return;
+                } else if ch == '"' {
+                    if !push_budgeted_char(out, ch, budget) {
+                        return;
+                    }
+                    quote = ShellQuote::None;
+                } else if ch == '$' {
+                    if let Some(opened) =
+                        push_frame_dollar(out, chars, args, splitters, budget, depth, true)
+                    {
+                        quote = opened;
+                    }
+                } else if !push_budgeted_char(out, ch, budget) {
+                    return;
+                }
+            }
+            ShellQuote::None => {
+                if ch == '`' {
+                    if !push_budgeted_char(out, ch, budget) {
+                        return;
+                    }
+                    return;
+                }
+                if ch == '$' {
+                    if let Some(opened) =
+                        push_frame_dollar(out, chars, args, splitters, budget, depth, false)
+                    {
+                        quote = opened;
+                    }
+                } else {
+                    if !push_budgeted_char(out, ch, budget) {
+                        return;
+                    }
+                    match ch {
+                        '\\' => push_budgeted_escape(out, chars, budget),
+                        '\'' => quote = ShellQuote::Single,
+                        '"' => quote = ShellQuote::Double,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a character separates shell tokens: only space, tab, and newline.
+/// Rust's `char::is_ascii_whitespace` also matches `\r` and `\f`, which are
+/// not POSIX or Bash word separators, so treating them as boundaries would
+/// end a word early and let a directly following `#` start a comment that
+/// Bash 5.2 never sees, hiding expansions from the rebuild.
+const fn is_shell_token_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n')
+}
+
+/// Push one character read outside any quote, dispatching the forms only the
+/// unquoted context recognizes: a `#` at the start of a word begins a comment,
+/// a backslash escapes the next character, `'`, `"`, `$'...'`, and `$"..."`
+/// open a quote context that is returned for the caller to enter, a backquote
+/// opens its own substitution frame, and any other `$` spelling expands a
+/// positional or keeps its raw text, while whitespace or a shell operator
+/// ends the word. A `$(...)` body never reaches the `$` dispatch because the
+/// rebuild loop consumes it as a substitution frame before matching the
+/// quote context. `word_started` tracks whether an unquoted word is
+/// accumulating, so the `#` begins a comment only at the start of a word,
+/// never mid-word (`foo#bar`) or right after a quote, escape, or expansion
+/// that continues the word. Stops silently when the budget runs out; the
+/// caller's per-iteration budget check ends the rebuild on the next pass.
+fn push_unquoted_shell_char(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ch: char,
+    args: &[&str],
+    splitters: &mut ShellFieldSplitters,
+    budget: &mut ShellOutputBudget,
+    word_started: &mut bool,
+) -> Option<ShellQuote> {
+    // An unquoted `#` at the start of a word begins a comment: it runs to
+    // the end of the line with no character interpreted, so a quote inside
+    // the comment cannot open a quote that swallows later commands.
+    if ch == '#' && !*word_started {
+        push_budgeted_comment(out, chars, budget);
+        return None;
+    }
+    if ch == '\\' {
+        *word_started = true;
+        push_budgeted_escape(out, chars, budget);
+    } else if ch == '\'' {
+        *word_started = true;
+        if !push_budgeted_char(out, ch, budget) {
+            return None;
+        }
+        return Some(ShellQuote::Single);
+    } else if ch == '"' {
+        *word_started = true;
+        if !push_budgeted_char(out, ch, budget) {
+            return None;
+        }
+        return Some(ShellQuote::Double);
+    } else if ch == '`' {
+        *word_started = true;
+        push_backtick_frame(out, chars, args, splitters, budget, 0);
+    } else if ch == '$' {
+        *word_started = true;
+        match chars.peek() {
+            Some(&'\'') => {
+                if !push_budgeted_char(out, ch, budget) {
+                    return None;
+                }
+                if let Some(next) = chars.next()
+                    && !push_budgeted_char(out, next, budget)
+                {
+                    return None;
+                }
+                return Some(ShellQuote::AnsiSingle);
+            }
+            Some(&'"') => {
+                if !push_budgeted_char(out, ch, budget) {
+                    return None;
+                }
+                if let Some(next) = chars.next()
+                    && !push_budgeted_char(out, next, budget)
+                {
+                    return None;
+                }
+                return Some(ShellQuote::Double);
+            }
+            _ => push_shell_positional_substitution(out, chars, args, false, splitters, budget),
+        }
+    } else if is_shell_token_whitespace(ch) || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+    {
+        // Whitespace and shell operators end the word, so a directly
+        // following `#` starts a comment exactly where the shell would.
+        // Only space, tab, and newline count: a `\r` or `\f` is an ordinary
+        // word character in Bash 5.2, so it keeps the word open.
+        *word_started = false;
+        push_budgeted_char(out, ch, budget);
+    } else {
+        *word_started = true;
+        push_budgeted_char(out, ch, budget);
+    }
+    None
+}
+
 /// Replace shell positional parameters with the arguments a carrier supplies.
 /// Single-quoted and escaped dollars stay literal; `$@` and `$*` expand to the
-/// arguments after `$0`, while `$0`/`$1`/`${1}` select one positional value.
-/// Inside double quotes `"$@"` preserves each argument boundary while `"$*"`
-/// joins them into one word; unquoted forms are split and re-escaped. The
-/// result records whether a dynamically assigned `IFS` actually split an
-/// unquoted positional, so the forbidden floor can fail closed, and whether
-/// the output byte budget (`FORBIDDEN_FLOOR_MAX_TOTAL_BYTES`) stopped the
-/// rebuild mid-way, so repeated `$@` expansion cannot amplify memory and the
-/// truncated payload fails closed instead of being scanned.
+/// arguments after `$0`, while `$0`/`$1`/`${1}` select one positional value
+/// (an unset positional expands to nothing, matching POSIX, except `$0`,
+/// which the executing shell always provides and which therefore stays
+/// literal without a name operand). Inside double
+/// quotes `"$@"` preserves each argument boundary while `"$*"` joins them into
+/// one word with the first character of the active `IFS`; unquoted forms are
+/// split and re-escaped. A `$(...)` or backquote body keeps its own nested
+/// quote state, so quotes inside a substitution never close the enclosing
+/// quote, and substitution frames recurse only to
+/// [`MAX_SUBSTITUTION_FRAME_DEPTH`] levels. The result
+/// records whether a dynamically assigned `IFS` actually split an unquoted
+/// positional or joined a `"$*"`, so the forbidden floor can fail closed, and
+/// whether the output byte budget (`FORBIDDEN_FLOOR_MAX_TOTAL_BYTES`) stopped
+/// the rebuild mid-way, so repeated `$@` expansion cannot amplify memory and
+/// the truncated payload fails closed instead of being scanned.
 fn substitute_shell_positionals_with_usage(script: &str, args: &[&str]) -> RebuiltShellPayload {
     if !script.contains('$') {
         return RebuiltShellPayload::literal(script.to_owned());
@@ -6581,9 +7693,24 @@ fn substitute_shell_positionals_with_usage(script: &str, args: &[&str]) -> Rebui
     let mut out = String::with_capacity(script.len().min(FORBIDDEN_FLOOR_MAX_TOTAL_BYTES));
     let mut chars = script.chars().peekable();
     let mut quote = ShellQuote::None;
+    // Whether an unquoted word is accumulating, so a `#` begins a comment
+    // only at the start of a word, never mid-word (`foo#bar`) or right
+    // after a quote, escape, or expansion that continues the word.
+    let mut word_started = false;
     while let Some(ch) = chars.next() {
         if budget.exceeded {
             break;
+        }
+        // A `$(...)` body owns its nested quote state, so consuming it as one
+        // frame keeps a quote inside the substitution from closing the
+        // enclosing quote of the payload being rebuilt.
+        if ch == '$'
+            && matches!(quote, ShellQuote::None | ShellQuote::Double)
+            && chars.peek() == Some(&'(')
+        {
+            word_started = true;
+            push_substitution_frame(&mut out, &mut chars, args, &mut splitters, &mut budget, 0);
+            continue;
         }
         match quote {
             ShellQuote::Single => {
@@ -6610,14 +7737,7 @@ fn substitute_shell_positionals_with_usage(script: &str, args: &[&str]) -> Rebui
             }
             ShellQuote::Double => {
                 if ch == '\\' {
-                    if !push_budgeted_char(&mut out, ch, &mut budget) {
-                        break;
-                    }
-                    if let Some(next) = chars.next()
-                        && !push_budgeted_char(&mut out, next, &mut budget)
-                    {
-                        break;
-                    }
+                    push_budgeted_escape(&mut out, &mut chars, &mut budget);
                 } else if ch == '"' {
                     if !push_budgeted_char(&mut out, ch, &mut budget) {
                         break;
@@ -6632,65 +7752,26 @@ fn substitute_shell_positionals_with_usage(script: &str, args: &[&str]) -> Rebui
                         &mut splitters,
                         &mut budget,
                     );
+                } else if ch == '`' {
+                    // A backquote substitution inside double quotes owns its
+                    // own nested quote state, so quotes inside it cannot
+                    // desync the enclosing double quote.
+                    push_backtick_frame(&mut out, &mut chars, args, &mut splitters, &mut budget, 0);
                 } else if !push_budgeted_char(&mut out, ch, &mut budget) {
                     break;
                 }
             }
             ShellQuote::None => {
-                if ch == '\\' {
-                    if !push_budgeted_char(&mut out, ch, &mut budget) {
-                        break;
-                    }
-                    if let Some(next) = chars.next()
-                        && !push_budgeted_char(&mut out, next, &mut budget)
-                    {
-                        break;
-                    }
-                } else if ch == '\'' {
-                    if !push_budgeted_char(&mut out, ch, &mut budget) {
-                        break;
-                    }
-                    quote = ShellQuote::Single;
-                } else if ch == '"' {
-                    if !push_budgeted_char(&mut out, ch, &mut budget) {
-                        break;
-                    }
-                    quote = ShellQuote::Double;
-                } else if ch == '$' {
-                    match chars.peek() {
-                        Some(&'\'') => {
-                            if !push_budgeted_char(&mut out, ch, &mut budget) {
-                                break;
-                            }
-                            if let Some(next) = chars.next()
-                                && !push_budgeted_char(&mut out, next, &mut budget)
-                            {
-                                break;
-                            }
-                            quote = ShellQuote::AnsiSingle;
-                        }
-                        Some(&'"') => {
-                            if !push_budgeted_char(&mut out, ch, &mut budget) {
-                                break;
-                            }
-                            if let Some(next) = chars.next()
-                                && !push_budgeted_char(&mut out, next, &mut budget)
-                            {
-                                break;
-                            }
-                            quote = ShellQuote::Double;
-                        }
-                        _ => push_shell_positional_substitution(
-                            &mut out,
-                            &mut chars,
-                            args,
-                            false,
-                            &mut splitters,
-                            &mut budget,
-                        ),
-                    }
-                } else if !push_budgeted_char(&mut out, ch, &mut budget) {
-                    break;
+                if let Some(opened) = push_unquoted_shell_char(
+                    &mut out,
+                    &mut chars,
+                    ch,
+                    args,
+                    &mut splitters,
+                    &mut budget,
+                    &mut word_started,
+                ) {
+                    quote = opened;
                 }
             }
         }
@@ -6968,6 +8049,10 @@ fn git_global_boolean_option(value: &str) -> bool {
 
 fn git_push_subcommand_index(words: &[&ShellWord]) -> Option<usize> {
     let mut index = 0_usize;
+    // Set after an unrecognized global option: the next non-option word may
+    // be that option's value rather than the subcommand, so it is skipped
+    // instead of ending the scan.
+    let mut unknown_option_operand_pending = false;
     while let Some(word) = words.get(index) {
         let value = word.value.as_str();
         if value == "push" {
@@ -6983,6 +8068,11 @@ fn git_push_subcommand_index(words: &[&ShellWord]) -> Option<usize> {
                 .then_some(index + 1);
         }
         if !value.starts_with('-') || value == "-" {
+            if unknown_option_operand_pending {
+                unknown_option_operand_pending = false;
+                index += 1;
+                continue;
+            }
             return None;
         }
         let (option, attached) = value
@@ -7004,7 +8094,17 @@ fn git_push_subcommand_index(words: &[&ShellWord]) -> Option<usize> {
             index += 1;
             continue;
         }
-        return None;
+        // An unrecognized global option cannot hide a `push`: a future git
+        // spelling the scanner does not know still separates its options from
+        // the subcommand, so scanning past it conservatively keeps any
+        // rewrite flags visible (and can only ever add detections, never
+        // remove one). A separate value such an option takes is skipped the
+        // same way before the scan continues; known subcommands still stop
+        // the scan immediately when no unknown option is pending.
+        if !attached {
+            unknown_option_operand_pending = true;
+        }
+        index += 1;
     }
     None
 }
@@ -7237,19 +8337,20 @@ fn push_xargs_item_char(current: &mut String, ch: char) -> Option<()> {
 /// Split `xargs` stdin into items the way POSIX/GNU `xargs` does when no
 /// `-0`/`--null` or `-d`/`--delimiter` option is active.
 ///
-/// ASCII whitespace separates items. Single quotes and double quotes protect
-/// their contents and are removed; a backslash outside quotes escapes the next
-/// character; neither quotes nor backslashes are special inside the other
-/// quote kind. Unterminated quotes, a trailing backslash, or an oversized item
-/// list return `None`, so the caller fails closed instead of scanning a
-/// tokenization the real `xargs` would reject or interpret differently.
+/// Spaces, tabs, and newlines separate items; other ASCII whitespace remains
+/// item text. Single quotes and double quotes protect their contents and are
+/// removed; a backslash outside quotes escapes the next character; neither
+/// quotes nor backslashes are special inside the other quote kind.
+/// Unterminated quotes, a trailing backslash, or an oversized item list return
+/// `None`, so the caller fails closed instead of scanning a tokenization the
+/// real `xargs` would reject or interpret differently.
 fn split_xargs_quoted_items(text: &str) -> Option<Vec<String>> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut in_item = false;
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
-        if ch.is_ascii_whitespace() {
+        if is_shell_token_whitespace(ch) {
             if in_item {
                 items.push(std::mem::take(&mut current));
                 if items.len() > MAX_XARGS_STDIN_ITEMS {
@@ -7327,15 +8428,24 @@ fn xargs_piped_payloads(
         // as `xargs sh -c` may use the input as program text) and also model
         // xargs' item splitting. Without `-0`/`-d`, xargs removes quotes and
         // backslash escapes from stdin before handing the items to the target,
-        // so tokenize the quoted form; plain text still splits on whitespace.
+        // so tokenize the quoted form; plain text splits on spaces, tabs, and
+        // newlines.
+        // With `-0`/`-d`, the exact delimiter replaces both the whitespace
+        // split and the quote processing, so items are only the fields between
+        // delimiter occurrences.
         let mut whole = values.clone();
         whole.push(payload.clone());
         rebuilt.push(payload_from_values(&whole));
-        let fields = if options.delimiter_mode
-            || !payload.chars().any(|ch| matches!(ch, '\'' | '"' | '\\'))
-        {
+        let fields = if let Some(delimiter) = options.delimiter {
+            let split = payload
+                .split(delimiter)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            (split.len() <= MAX_XARGS_STDIN_ITEMS).then_some(split)?
+        } else if !payload.chars().any(|ch| matches!(ch, '\'' | '"' | '\\')) {
             payload
-                .split_ascii_whitespace()
+                .split(is_shell_token_whitespace)
+                .filter(|field| !field.is_empty())
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         } else {
@@ -7355,13 +8465,130 @@ fn xargs_piped_payloads(
 
 const MAX_FIND_STARTING_PATHS: usize = 16;
 
+/// `find` primaries that consume exactly one argument, so the word after one
+/// is that primary's pattern or value rather than an action or operand: a
+/// `-name` pattern spelled `-exec` must not be mistaken for the action.
+/// Two-argument primaries live in [`FIND_TWO_VALUE_PRIMARIES`].
+const FIND_VALUE_PRIMARIES: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+    "-lname",
+    "-ilname",
+    "-type",
+    "-xtype",
+    "-perm",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-size",
+    "-mtime",
+    "-atime",
+    "-ctime",
+    "-mmin",
+    "-amin",
+    "-cmin",
+    "-newer",
+    "-anewer",
+    "-cnewer",
+    "-printf",
+    "-fls",
+    "-fprint",
+    "-fprint0",
+    "-maxdepth",
+    "-mindepth",
+    "-files0-from",
+    "-fstype",
+    "-inum",
+    "-links",
+    "-samefile",
+    "-context",
+    "-regextype",
+];
+
+/// `find` primaries that consume exactly two arguments: GNU `-fprintf FILE
+/// FORMAT` is the only standard primary with two operands (its sibling
+/// printers `-fprint`, `-fprint0`, and `-fls` take one file, and the BSD
+/// primaries take at most one), so both words after it are data and a format
+/// string spelled `-exec` must not be mistaken for the action.
+const FIND_TWO_VALUE_PRIMARIES: &[&str] = &["-fprintf"];
+
+/// Whether a `find` primary consumes one argument, including the `-newerXY`
+/// comparisons (`-newermt`, `-newerBt`, ...) spelled with two option letters
+/// after `-newer`.
+fn find_primary_takes_value(value: &str) -> bool {
+    FIND_VALUE_PRIMARIES.contains(&value)
+        || (value.starts_with("-newer") && value.len() == "-newer".len() + 2)
+}
+
+/// Whether a `find` primary consumes two arguments.
+fn find_primary_takes_two_values(value: &str) -> bool {
+    FIND_TWO_VALUE_PRIMARIES.contains(&value)
+}
+
+/// Record one `find` starting path, keeping the sentinel paths that fail
+/// closed once the cap overflows.
+fn record_find_starting_path(paths: &mut Vec<String>, seen: &mut HashSet<String>, value: &str) {
+    if !seen.insert(value.to_owned()) {
+        return;
+    }
+    if paths.len() < MAX_FIND_STARTING_PATHS {
+        paths.push(value.to_owned());
+        return;
+    }
+    for sentinel in ["/", "/dev/sda"] {
+        if !paths.iter().any(|path| path == sentinel) {
+            paths.push(sentinel.to_owned());
+        }
+    }
+    if value.starts_with("/dev/") && !paths.iter().any(|path| path == value) {
+        paths.push(value.to_owned());
+    }
+}
+
+/// Record one `find` starting-path word: a path built at runtime can expand
+/// to any path, including the filesystem root, so the root sentinel joins
+/// the candidates a placeholder expands to instead of trusting the literal
+/// variable text.
+fn record_find_starting_path_word(
+    paths: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    word: &ShellWord,
+) {
+    if word_has_dynamic_expansion(word) {
+        record_find_starting_path(paths, seen, "/");
+        return;
+    }
+    record_find_starting_path(paths, seen, &word.value);
+}
+
+/// Whether a `find` word before the starting paths is a cluster of the
+/// single-letter pre-path options BSD and GNU `find` accept (`-H`, `-L`,
+/// `-P`, `-E`, `-X`, `-d`, `-s`, `-x`), including combined spellings such
+/// as `-EX`, so path scanning continues past them instead of falling back
+/// to the default starting point.
+fn find_pre_path_flag_cluster(value: &str) -> bool {
+    value.strip_prefix('-').is_some_and(|flags| {
+        !flags.is_empty()
+            && flags
+                .chars()
+                .all(|flag| matches!(flag, 'H' | 'L' | 'P' | 'E' | 'X' | 'd' | 's' | 'x'))
+    })
+}
+
 fn find_starting_paths(words: &[&ShellWord]) -> Vec<String> {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
     let mut index = 0_usize;
     while let Some(word) = words.get(index) {
         let value = word.value.as_str();
-        if matches!(value, "-H" | "-L" | "-P") {
+        if find_pre_path_flag_cluster(value) || (value.starts_with("-O") && value.len() > 2) {
             index += 1;
             continue;
         }
@@ -7369,27 +8596,20 @@ fn find_starting_paths(words: &[&ShellWord]) -> Vec<String> {
             index = index.saturating_add(2);
             continue;
         }
-        if value.starts_with("-O") && value.len() > 2 {
-            index += 1;
+        // BSD/macOS `find -f <path>` takes a starting-path operand before the
+        // primaries, so the operand is collected like any other starting path
+        // instead of ending option scanning at the `-f`.
+        if value == "-f" {
+            if let Some(path) = words.get(index + 1) {
+                record_find_starting_path_word(&mut paths, &mut seen, path);
+            }
+            index = index.saturating_add(2);
             continue;
         }
         if value.starts_with('-') || matches!(value, "(" | "!" | ",") {
             break;
         }
-        if seen.insert(value.to_owned()) {
-            if paths.len() < MAX_FIND_STARTING_PATHS {
-                paths.push(value.to_owned());
-            } else {
-                for sentinel in ["/", "/dev/sda"] {
-                    if !paths.iter().any(|path| path == sentinel) {
-                        paths.push(sentinel.to_owned());
-                    }
-                }
-                if value.starts_with("/dev/") && !paths.iter().any(|path| path == value) {
-                    paths.push(value.to_owned());
-                }
-            }
-        }
+        record_find_starting_path_word(&mut paths, &mut seen, word);
         index += 1;
     }
     if paths.is_empty() {
@@ -7411,7 +8631,16 @@ fn find_exec_payloads(body: &[ShellWord]) -> Vec<RebuiltShellPayload> {
             words[index].value.as_str(),
             "-exec" | "-execdir" | "-ok" | "-okdir"
         ) {
-            index += 1;
+            // A value-taking primary's operand is data, so `-name -exec`
+            // names a pattern spelled "-exec" rather than the action after
+            // it, and a two-argument primary such as `-fprintf` skips its file
+            // and format words the same way.
+            let step = if find_primary_takes_two_values(words[index].value.as_str()) {
+                2
+            } else {
+                usize::from(find_primary_takes_value(words[index].value.as_str()))
+            };
+            index = index.saturating_add(step + 1);
             continue;
         }
         let start = index.saturating_add(1);
@@ -7617,16 +8846,38 @@ fn sources_stdin_device(body: &[ShellWord]) -> bool {
     })
 }
 
+/// Whether a shell option word introduces an rcfile operand that names a
+/// stdin device: `--rcfile`/`--init-file` with the operand attached
+/// (`--rcfile=/dev/stdin`) or as the next word (`--rcfile /dev/stdin`).
+/// Sourcing that file runs the invocation's here-string input as a script.
+/// A dynamically expanded operand can name any file, including a stdin
+/// device, so both spellings fail closed on runtime-built values.
+fn shell_rcfile_stdin_operand(option: &ShellWord, value: Option<&ShellWord>) -> bool {
+    let text = option.value.as_str();
+    if let Some(attached) = text
+        .strip_prefix("--rcfile=")
+        .or_else(|| text.strip_prefix("--init-file="))
+    {
+        return stdin_script_operand(attached) || word_has_dynamic_expansion(option);
+    }
+    matches!(text, "--rcfile" | "--init-file")
+        && value.is_some_and(|operand| {
+            stdin_script_operand(&operand.value) || word_has_dynamic_expansion(operand)
+        })
+}
+
 /// Whether a resolved shell invocation reads its script from stdin instead of
 /// running a script-file operand or an inert `-c` command string.
 ///
 /// The command-file operand may be stdin itself, spelled `-` or one of the
-/// `/dev/stdin`/`/dev/fd/N`/`/proc/*/fd/N` device paths. A `-c` command
-/// string is not automatically inert either: its payload can itself launch a
-/// nested stdin-reading shell, a shell-selecting `sudo`, a further `env -S`
-/// carrier, or `source` the stdin device. An `eval` runs its joined
-/// arguments as a script on the inherited stdin, so the eval'd script makes
-/// the same decision recursively. Payload nesting is depth-bounded and
+/// `/dev/stdin`/`/dev/fd/N`/`/proc/*/fd/N` device paths. An rcfile operand
+/// (`--rcfile`, `--init-file`) may also name one of those devices, in which
+/// case the shell sources the invocation's stdin as its startup script. A
+/// `-c` command string is not automatically inert either: its payload can
+/// itself launch a nested stdin-reading shell, a shell-selecting `sudo`, a
+/// further `env -S` carrier, or `source` the stdin device. An `eval` runs its
+/// joined arguments as a script on the inherited stdin, so the eval'd script
+/// makes the same decision recursively. Payload nesting is depth-bounded and
 /// fails closed, because this check only runs when here-strings are present.
 fn shell_reads_stdin_at_depth(body: &[ShellWord], depth: usize) -> bool {
     if depth >= FORBIDDEN_FLOOR_MAX_DEPTH {
@@ -7660,11 +8911,12 @@ fn shell_reads_stdin_at_depth(body: &[ShellWord], depth: usize) -> bool {
     {
         return false;
     }
-    let argv = strip_shell_redirects(&body[1..]);
+    let argv = strip_shell_redirect_words(&body[1..]);
     let mut index = 0_usize;
     let mut stdin_requested = false;
+    let mut rcfile_stdin = false;
     while index < argv.len() {
-        let option = argv[index];
+        let option = argv[index].value.as_str();
         if option == "--" {
             index += 1;
             break;
@@ -7680,10 +8932,16 @@ fn shell_reads_stdin_at_depth(body: &[ShellWord], depth: usize) -> bool {
             || option.starts_with("--command=")
             || (option.starts_with('-') && !option.starts_with("--") && option[1..].contains('c'))
         {
-            return shell_command_payload_reads_stdin_at_depth(body, depth);
+            // Everything after the `-c` command string is that script's
+            // name and arguments, never a further shell option, so an
+            // rcfile operand already seen keeps deciding the verdict.
+            return rcfile_stdin || shell_command_payload_reads_stdin_at_depth(body, depth);
         }
         if option.starts_with('-') && !option.starts_with("--") && option[1..].contains('s') {
             stdin_requested = true;
+        }
+        if shell_rcfile_stdin_operand(argv[index], argv.get(index + 1).copied()) {
+            rcfile_stdin = true;
         }
         index = index.saturating_add(
             if matches!(option, "+o" | "+O")
@@ -7696,9 +8954,10 @@ fn shell_reads_stdin_at_depth(body: &[ShellWord], depth: usize) -> bool {
         );
     }
     stdin_requested
+        || rcfile_stdin
         || argv
             .get(index)
-            .is_none_or(|operand| stdin_script_operand(operand))
+            .is_none_or(|operand| stdin_script_operand(&operand.value))
 }
 
 /// Whether a resolved shell's `-c`/`--command` payload itself reads the
@@ -7757,13 +9016,14 @@ const XARGS_VALUE_LONG_OPTIONS: &[&str] = &[
 
 /// Parsed shape of an `xargs` invocation: the index of the first word after
 /// its options (the target utility, when one was given), the configured
-/// replace-string, whether an arg-file was requested, and whether stdin uses
-/// `-0`/`--null` or `-d`/`--delimiter` instead of quote-aware item splitting.
+/// replace-string, whether an arg-file was requested, and the exact stdin
+/// delimiter when `-0`/`--null` or `-d`/`--delimiter` replaces quote-aware
+/// whitespace item splitting.
 struct XargsOptions {
     target: Option<usize>,
     replace_str: Option<String>,
     arg_file: bool,
-    delimiter_mode: bool,
+    delimiter: Option<char>,
 }
 
 impl XargsOptions {
@@ -7794,18 +9054,70 @@ fn xargs_value_word_index(words: &[ShellWord], start: usize) -> Option<usize> {
     None
 }
 
+/// Decode one `xargs` `-d`/`--delimiter` value the way GNU xargs does: a
+/// single character, or a C-style escape of it (`\n`, `\t`, `\r`, `\f`,
+/// `\v`, `\b`, `\a`, `\\`, printf-style octal `\0`/`\NNN`, or `\xHH`). The
+/// delimiter splits the decoded byte stream, so only single-byte ASCII
+/// values have an exact single-character spelling here: any other value -
+/// empty, multi-character, an unrecognized escape, an octal or hexadecimal
+/// code above `\x7f`, or a non-ASCII literal character - is not statically
+/// knowable, so callers fail closed instead of guessing the split.
+fn xargs_delimiter(value: &str) -> Option<char> {
+    let mut chars = value.chars();
+    let first = chars.next()?;
+    if first != '\\' {
+        return (chars.next().is_none() && first.is_ascii()).then_some(first);
+    }
+    let escaped = chars.next()?;
+    let simple = match escaped {
+        'a' => Some('\x07'),
+        'b' => Some('\x08'),
+        'f' => Some('\x0c'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        'v' => Some('\x0b'),
+        '\\' => Some('\\'),
+        _ => None,
+    };
+    if let Some(decoded) = simple {
+        return (chars.next().is_none()).then_some(decoded);
+    }
+    // printf-style octal (`\0`, `\101`) and hexadecimal (`\x41`) codes,
+    // bounded to the single-byte ASCII range a decoded character can split
+    // exactly: a wider code would name a multibyte UTF-8 sequence rather
+    // than the single byte the delimiter actually matches.
+    let (radix, mut digits) = if escaped == 'x' {
+        (16_u32, String::new())
+    } else {
+        (8_u32, escaped.to_string())
+    };
+    digits.push_str(&chars.collect::<String>());
+    let max_digits = if radix == 16 { 2 } else { 3 };
+    if digits.is_empty()
+        || digits.len() > max_digits
+        || !digits.chars().all(|digit| digit.is_digit(radix))
+    {
+        return None;
+    }
+    u32::from_str_radix(&digits, radix)
+        .ok()
+        .and_then(char::from_u32)
+        .filter(char::is_ascii)
+}
+
 /// Parse the option words of an `xargs` invocation (`words[0]` is the
 /// executable) into the index of its target utility, the configured
-/// replace-string, whether an arg-file was requested, and whether a custom
-/// stdin delimiter disables quote-aware item parsing. Any dynamic,
-/// empty-valued, or unrecognized option returns `None` so callers fail
-/// closed instead of guessing where the target utility begins.
+/// replace-string, whether an arg-file was requested, and the exact stdin
+/// delimiter when a custom one replaces quote-aware whitespace splitting.
+/// Any dynamic, empty-valued, or unrecognized option returns `None` so callers
+/// fail closed instead of guessing where the target utility begins.
 fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
     let mut options = XargsOptions {
         target: None,
         replace_str: None,
         arg_file: false,
-        delimiter_mode: false,
+        delimiter: None,
     };
     let mut index = 1;
     while index < words.len() {
@@ -7840,7 +9152,7 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
                     return None;
                 }
                 if name == "--null" {
-                    options.delimiter_mode = true;
+                    options.delimiter = Some('\0');
                 }
                 index += 1;
                 continue;
@@ -7866,7 +9178,7 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
                     }
                 }
                 "--arg-file" => options.arg_file = true,
-                "--delimiter" => options.delimiter_mode = true,
+                "--delimiter" => options.delimiter = Some(xargs_delimiter(&value)?),
                 _ => {}
             }
             continue;
@@ -7894,17 +9206,18 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
                 } else {
                     attached.to_owned()
                 };
-                if matches!(flag, 'I' | 'J' | 'i') && !options.set_replace(value) {
-                    return None;
-                }
-                // `-a file` and `-afile` read the argument lines from a
-                // file instead of stdin, exactly like `--arg-file` above.
-                if flag == 'a' {
+                if matches!(flag, 'I' | 'J' | 'i') {
+                    if !options.set_replace(value) {
+                        return None;
+                    }
+                } else if flag == 'a' {
+                    // `-a file` and `-afile` read the argument lines from a
+                    // file instead of stdin, exactly like `--arg-file` above.
                     options.arg_file = true;
-                }
-                // `-d delim` disables quote-aware stdin item parsing.
-                if flag == 'd' {
-                    options.delimiter_mode = true;
+                } else if flag == 'd' {
+                    // `-d delim` replaces whitespace item splitting with that
+                    // exact delimiter, decoding C-style escapes like GNU xargs.
+                    options.delimiter = Some(xargs_delimiter(&value)?);
                 }
                 break;
             }
@@ -7915,7 +9228,7 @@ fn xargs_options(words: &[ShellWord]) -> Option<XargsOptions> {
                 return None;
             }
             if flag == '0' {
-                options.delimiter_mode = true;
+                options.delimiter = Some('\0');
             }
             position += flag.len_utf8();
         }
@@ -8137,11 +9450,26 @@ fn xargs_rebuilt_payload(
     let mut whole = template.clone();
     whole.extend(operands.iter().map(|operand| operand.text.clone()));
     let mut rebuilt = vec![payload_from_values(&whole)];
-    // xargs' default input delimiter is whitespace; scan the split item list
-    // too so a quoted `"$@"` target keeps every operand separate.
+    // Spaces, tabs, and newlines are xargs' default input delimiters; scan the
+    // split item list too so a quoted `"$@"` target keeps every operand
+    // separate. `-0`/`-d` replace that split with the exact delimiter, so
+    // items are only the fields between delimiter occurrences.
     let mut split_values = template;
     for operand in operands {
-        split_values.extend(operand.text.split_ascii_whitespace().map(str::to_owned));
+        let fields = match options.delimiter {
+            Some(delimiter) => operand
+                .text
+                .split(delimiter)
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            None => operand
+                .text
+                .split(is_shell_token_whitespace)
+                .filter(|field| !field.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        };
+        split_values.extend(fields);
     }
     let split_payload = payload_from_values(&split_values);
     if rebuilt
@@ -8738,19 +10066,47 @@ fn git_uses_execution_flag(chunk: &str) -> bool {
     // helper-execution flags are dangerous wherever they appear.
     let mut subcommand_seen = false;
     let mut prev_may_take_value = false;
-    for value in strip_shell_redirects(rest) {
+    let stripped = strip_shell_redirect_words(rest);
+    let mut index = 0_usize;
+    while index < stripped.len() {
+        let word = &stripped[index];
+        let value = word.value.as_str();
         if value == "--" {
             if prev_may_take_value {
                 prev_may_take_value = false;
+                index += 1;
                 continue;
             }
             break;
         }
         let option = value.split_once('=').map_or(value, |(name, _)| name);
-        if matches!(option, "--ext-diff" | "--textconv" | "--upload-pack")
-            || (!subcommand_seen
-                && ((option.starts_with("-c") && !option.starts_with("--"))
-                    || matches!(option, "--config-env" | "--exec-path" | "--git-dir")))
+        if matches!(
+            option,
+            "--ext-diff" | "--textconv" | "--upload-pack" | "--receive-pack" | "--exec"
+        ) || (!subcommand_seen
+            && ((option.starts_with("-c") && !option.starts_with("--"))
+                || matches!(option, "--config-env" | "--exec-path" | "--git-dir")))
+        {
+            return true;
+        }
+        // A dynamically expanded value on a global option that selects helper
+        // programs or a repository (`git -c "$X" fetch`, `git -C "$DIR" ...`,
+        // `git -C"$DIR" fetch`) can expand to any configuration after this
+        // analysis, so it fails closed instead of being treated as a literal
+        // value. An attached `-C<dir>` value stays in the same word, so the
+        // dynamic check matches that prefix as well; attached `-c...`
+        // spellings already failed closed through the helper-program check
+        // above.
+        if !subcommand_seen
+            && (matches!(
+                option,
+                "-c" | "-C" | "--config-env" | "--exec-path" | "--git-dir"
+            ) || (option.starts_with("-C") && option.len() > 2))
+            && (word_has_dynamic_expansion(word)
+                || stripped
+                    .get(index + 1)
+                    .copied()
+                    .is_some_and(word_has_dynamic_expansion))
         {
             return true;
         }
@@ -8758,6 +10114,7 @@ fn git_uses_execution_flag(chunk: &str) -> bool {
             subcommand_seen = true;
         }
         prev_may_take_value = may_take_option_value(value);
+        index += 1;
     }
     false
 }
@@ -8817,7 +10174,10 @@ fn ssh_remote_command_option(option: &str) -> Option<&str> {
         let separator = option.find(char::is_whitespace)?;
         Some((&option[..separator], &option[separator..]))
     })?;
-    if key.eq_ignore_ascii_case("remotecommand") {
+    // ssh_config spells keys with optional whitespace around the separator
+    // (`RemoteCommand = id`, `RemoteCommand\t=\tid`), so the key is trimmed
+    // before it is matched.
+    if key.trim().eq_ignore_ascii_case("remotecommand") {
         let command = command.trim();
         let command = command
             .strip_prefix('"')
@@ -13086,7 +14446,7 @@ mod tests {
     }
 
     #[test]
-    fn w12_case_pattern_lists_cannot_close_substitution_nests() {
+    fn case_pattern_lists_cannot_close_substitution_nests() {
         // A `|` inside a case pattern list is pattern alternation, never a
         // pipeline separator, and the pattern's `)` opens the arm body rather
         // than closing the enclosing `$(...)`. The arm payload must stay a
@@ -13122,7 +14482,7 @@ mod tests {
     }
 
     #[test]
-    fn w12_case_pattern_bypass_cannot_hide_rm_or_remote_power_payloads() {
+    fn case_pattern_bypass_cannot_hide_rm_or_remote_power_payloads() {
         // The forbidden floor and the ssh remote-power scanner are lexer
         // based, so a pattern-list `)` that closed the enclosing `$(...)`
         // hid these payloads from them entirely.
@@ -13263,6 +14623,44 @@ mod tests {
     }
 
     #[test]
+    fn time_options_match_bash_case_command_position() {
+        let cases: &[(&[&str], usize)] = &[
+            (&["time", "-p", "case"], 1),
+            (&["time", "--", "case"], 1),
+            (&["time", "-p", "--", "case"], 1),
+            (&["time", "-p", "-p", "case"], 0),
+            (&["time", "--", "-p", "case"], 0),
+        ];
+        for (words, case_frames) in cases {
+            let mut level = ShellLevel::new(0, None, std::sync::Arc::<str>::from("time"));
+            let mut substitution = SubstitutionCaseTracker::new();
+            for &raw in *words {
+                level.current = Some(ShellWordBuilder {
+                    raw: raw.to_owned(),
+                    value: raw.to_owned(),
+                    start: 0,
+                    end: raw.len(),
+                });
+                finish_shell_word(&mut level);
+                for ch in raw.chars() {
+                    substitution.push_word_char(ch);
+                }
+                substitution.finish_word();
+            }
+            assert_eq!(
+                level.case_states.len(),
+                *case_frames,
+                "main lexer disagreed with Bash for {words:?}"
+            );
+            assert_eq!(
+                substitution.frames.len(),
+                *case_frames,
+                "substitution lexer disagreed with Bash for {words:?}"
+            );
+        }
+    }
+
+    #[test]
     fn case_extglob_parentheses_stay_inside_pattern_lists() {
         let yolo = engine().with_mode(ApprovalMode::Yolo);
         for marker in ['?', '*', '+', '@', '!'] {
@@ -13294,7 +14692,7 @@ mod tests {
     }
 
     #[test]
-    fn w12_genuine_case_statements_parse_cleanly_without_false_positives() {
+    fn genuine_case_statements_parse_cleanly_without_false_positives() {
         for command in [
             "echo \"$(case a in a) echo hi;; esac)\"",
             "echo \"$(case a in (a) echo hi;; esac)\"",
@@ -13331,7 +14729,7 @@ mod tests {
     }
 
     #[test]
-    fn w12_malformed_and_deeply_nested_case_input_stays_bounded() {
+    fn malformed_and_deeply_nested_case_input_stays_bounded() {
         // Unclosed cases and stacked `case` keywords grow the per-level
         // state stack linearly with the input and never recurse; commands
         // still surface, so nothing hides behind a malformed frame.
@@ -19607,6 +21005,1360 @@ mod tests {
             vec!["x", "y"],
             "masked octal IFS delimiter was not honored"
         );
+    }
+
+    #[test]
+    fn unset_positional_parameters_expand_empty() {
+        let rebuilt = substitute_shell_positionals_with_usage("r$1m -rf /", &["sh"]);
+        assert_eq!(rebuilt.payload, "rm -rf /", "unset $1 stayed literal");
+        let rebuilt = substitute_shell_positionals_with_usage("rm -rf ${2}/etc", &["sh", "sh"]);
+        assert_eq!(
+            rebuilt.payload, "rm -rf /etc",
+            "unset ${{2}} stayed literal"
+        );
+        let rebuilt = substitute_shell_positionals_with_usage("rm -rf $1", &["sh", "/etc"]);
+        assert_eq!(rebuilt.payload, "rm -rf /etc", "set $1 was not substituted");
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision = yolo.evaluate_command("sh -c 'r$1m -rf /'");
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "unset positional hid the executed binary: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn missing_dollar_zero_keeps_its_literal_spelling() {
+        // `$0` is never unset: a carrier without a name operand still gives
+        // the script a shell-provided name, so `r$0m` must not collapse
+        // into `rm`.
+        let rebuilt = substitute_shell_positionals_with_usage("r$0m -rf /", &[]);
+        assert_eq!(
+            rebuilt.payload, "r$0m -rf /",
+            "a missing name operand collapsed $0 to an empty string"
+        );
+        let rebuilt = substitute_shell_positionals_with_usage("rm -rf ${0}", &[]);
+        assert_eq!(
+            rebuilt.payload, "rm -rf $0",
+            "a missing name operand collapsed the braced ${{0}} to an empty string"
+        );
+        // A provided name operand still expands normally.
+        let rebuilt = substitute_shell_positionals_with_usage("r$0m -rf /", &["carrier"]);
+        assert_eq!(
+            rebuilt.payload, "rcarrierm -rf /",
+            "a provided name operand did not expand into $0"
+        );
+        // Unset positionals at or after `$1` still expand to nothing.
+        let rebuilt = substitute_shell_positionals_with_usage("r$1m -rf /", &[]);
+        assert_eq!(rebuilt.payload, "rm -rf /", "unset $1 stayed literal");
+        let rebuilt = substitute_shell_positionals_with_usage("rm -rf ${2}/etc", &["sh", "sh"]);
+        assert_eq!(
+            rebuilt.payload, "rm -rf /etc",
+            "unset ${{2}} stayed literal"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision = yolo.evaluate_command("sh -c 'r$0m -rf /'");
+        assert_eq!(
+            decision,
+            ApprovalDecision::Allow,
+            "a preserved $0 kept an unknown binary at approval level: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn double_quoted_star_uses_dynamic_ifs() {
+        let rebuilt =
+            substitute_shell_positionals_with_usage("IFS=:; rm -rf \"$*\"", &["sh", "/a", "b"]);
+        assert_eq!(
+            rebuilt.payload, "IFS=:; rm -rf \"/a:b\"",
+            "custom IFS first character was not the join separator"
+        );
+        let rebuilt = substitute_shell_positionals_with_usage("rm -rf \"$*\"", &["sh", "/a", "b"]);
+        assert_eq!(
+            rebuilt.payload, "rm -rf \"/a b\"",
+            "default IFS no longer joins with a space"
+        );
+        let rebuilt =
+            substitute_shell_positionals_with_usage("IFS=; rm -rf \"$*\"", &["sh", "/a", "b"]);
+        assert_eq!(
+            rebuilt.payload, "IFS=; rm -rf \"/ab\"",
+            "empty IFS did not join with nothing"
+        );
+        let rebuilt =
+            substitute_shell_positionals_with_usage("IFS=$D; rm -rf \"$*\"", &["sh", "/a", "b"]);
+        assert!(
+            rebuilt.dynamic_ifs,
+            "double-quoted $* join under a dynamic IFS was not recorded"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision = yolo.evaluate_command("bash -c 'IFS=$D; rm -rf \"$*\"' sh /etc x");
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "dynamic IFS join of \"$*\" escaped the forbidden floor: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn conflicting_and_conditional_ifs_joins_fail_closed() {
+        // Two assignments that disagree on the join separator, or an
+        // assignment sitting in an `&&` tail that may never run, leave the
+        // live IFS unknowable, so the join fails closed instead of trusting
+        // the last recorded value.
+        let rebuilt = substitute_shell_positionals_with_usage(
+            "IFS=; false && IFS=:; rm -rf \"$*\"",
+            &["sh", "/", ""],
+        );
+        assert!(
+            rebuilt.dynamic_ifs,
+            "conflicting IFS join separators were not treated as dynamic: {}",
+            rebuilt.payload
+        );
+
+        let rebuilt = substitute_shell_positionals_with_usage(
+            "false && IFS=:; rm -rf \"$*\"",
+            &["sh", "/", "x"],
+        );
+        assert!(
+            rebuilt.dynamic_ifs,
+            "an IFS assignment in a conditional tail was treated as proven: {}",
+            rebuilt.payload
+        );
+
+        // Repeated identical assignments keep the provable join separator.
+        let rebuilt = substitute_shell_positionals_with_usage(
+            "IFS=:; IFS=:; rm -rf \"$*\"",
+            &["sh", "/a", "b"],
+        );
+        assert_eq!(
+            rebuilt.payload, "IFS=:; IFS=:; rm -rf \"/a:b\"",
+            "identical repeated IFS assignments changed the join separator"
+        );
+        assert!(
+            !rebuilt.dynamic_ifs,
+            "identical repeated IFS assignments were treated as dynamic"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision =
+            yolo.evaluate_command("bash -c 'IFS=; false && IFS=:; rm -rf \"$*\"' sh / ''");
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "conditional IFS join hid the joined root operand: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn control_flow_and_function_ifs_assignments_fail_closed() {
+        // An `IFS=` inside a conditional or loop block, or inside a
+        // function body, runs only when control flow reaches it, so the
+        // live `IFS` stays unknowable and the join fails closed instead of
+        // trusting the recorded value.
+        for script in [
+            "if false; then IFS=:; fi; rm -rf \"$*\"",
+            "case x in x) IFS=:;; esac; rm -rf \"$*\"",
+            "while false; do IFS=:; done; rm -rf \"$*\"",
+            "until true; do IFS=:; done; rm -rf \"$*\"",
+            "for i in 1; do IFS=:; done; rm -rf \"$*\"",
+            "select i in 1; do IFS=:; done; rm -rf \"$*\"",
+            "f() { IFS=:; }; rm -rf \"$*\"",
+            "function f { IFS=:; }; rm -rf \"$*\"",
+            "if false; then export IFS=:; fi; rm -rf \"$*\"",
+            "f() { { IFS=:; }; }; rm -rf \"$*\"",
+        ] {
+            let rebuilt = substitute_shell_positionals_with_usage(script, &["sh", "/", "x"]);
+            assert!(
+                rebuilt.dynamic_ifs,
+                "a conditional block or function body left the IFS proven: {script:?}"
+            );
+        }
+        // An unconditional assignment outside every block still proves the
+        // join separator.
+        let rebuilt =
+            substitute_shell_positionals_with_usage("IFS=:; rm -rf \"$*\"", &["sh", "/a", "b"]);
+        assert_eq!(
+            rebuilt.payload, "IFS=:; rm -rf \"/a:b\"",
+            "unconditional IFS assignment lost its join separator"
+        );
+        assert!(
+            !rebuilt.dynamic_ifs,
+            "unconditional IFS assignment was treated as conditional"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision =
+            yolo.evaluate_command("bash -c 'if false; then IFS=:; fi; eval \"$*\"' sh 'rm -rf' /");
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "a conditional IFS assignment hid the joined destructive operand: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn nested_substitution_preserves_outer_double_quotes() {
+        // A quote inside a `$(...)` body belongs to that body, so the outer
+        // double quote stays open and the trailing `$1` still substitutes in
+        // context instead of being swallowed by a phantom single quote.
+        let rebuilt = substitute_shell_positionals_with_usage(
+            "rm -rf \"$(echo \"a's\")\"$1",
+            &["sh", "/etc"],
+        );
+        assert_eq!(
+            rebuilt.payload, "rm -rf \"$(echo \"a's\")\"/etc",
+            "nested substitution quote desynced the outer quote state"
+        );
+        let rebuilt = substitute_shell_positionals_with_usage(
+            "rm -rf \"$( (echo \"x\") )${1}\"",
+            &["sh", "/etc"],
+        );
+        assert_eq!(
+            rebuilt.payload, "rm -rf \"$( (echo \"x\") )/etc\"",
+            "subshell parentheses closed the substitution frame early"
+        );
+        // The IFS word scanner keeps the assignment position open across a
+        // `$(...)` with inner quotes, so a later literal `IFS=` on the same
+        // command is still recorded.
+        let fields = shell_field_splitters("X=\"$(echo \"a b\")\" IFS=: rm -rf \"$1\"")
+            .fields("a:b")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            vec!["a", "b"],
+            "quotes inside $(...) hid a later IFS assignment"
+        );
+    }
+
+    #[test]
+    fn substitution_frame_case_patterns_keep_outer_quotes_balanced() {
+        // A POSIX `case` inside a `$(...)` frame: the pattern's `)` opens the
+        // arm body instead of closing the frame, so the apostrophe inside
+        // the arm body cannot desynchronize the frame's quote state and
+        // swallow the trailing positional into a phantom quote.
+        for (script, expected) in [
+            (
+                "echo \"$(case x in x) echo \"a'b\";; esac)\"; rm -rf $1",
+                "echo \"$(case x in x) echo \"a'b\";; esac)\"; rm -rf /",
+            ),
+            (
+                "echo \"$(case x in (x) echo \"a'b\";; esac)\"; rm -rf $1",
+                "echo \"$(case x in (x) echo \"a'b\";; esac)\"; rm -rf /",
+            ),
+            (
+                "echo \"$(case x in @(a|b)) echo \"a'b\";; esac)\"; rm -rf $1",
+                "echo \"$(case x in @(a|b)) echo \"a'b\";; esac)\"; rm -rf /",
+            ),
+            (
+                "echo \"$(case x in x) case y in (y) echo \"a'b\";; esac;; esac)\"; rm -rf $1",
+                "echo \"$(case x in x) case y in (y) echo \"a'b\";; esac;; esac)\"; rm -rf /",
+            ),
+        ] {
+            let rebuilt = substitute_shell_positionals_with_usage(script, &["sh", "/"]);
+            assert_eq!(
+                rebuilt.payload, expected,
+                "a case pattern's `)` closed the substitution frame early: {script:?}"
+            );
+            assert!(
+                !rebuilt.budget_exceeded,
+                "a well-formed case inside a substitution frame tripped the budget: {script:?}"
+            );
+        }
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        for command in [
+            "sh -c 'echo \"$(case x in x) echo \"a'\\''b\";; esac)\"; rm -rf $1' sh /",
+            "sh -c 'echo \"$(case x in (x) echo \"a'\\''b\";; esac)\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(case x in @(a|b)) echo \"a'\\''b\";; esac)\"; rm -rf $1' sh /",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "a case pattern bypass hid the destructive positional: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn substitution_frame_command_prefixes_keep_case_recognized() {
+        // A `coproc` or `function` keyword and its optional name sit in
+        // command position before the compound command they introduce, so
+        // a `case` after them must still open a frame: otherwise the
+        // pattern's `)` closes the substitution early and the apostrophe in
+        // the arm body desynchronizes the outer quotes, hiding the
+        // destructive positional from Yolo.
+        for (script, expected) in [
+            (
+                "echo \"$(coproc case x in x) echo \"a'b\";; esac)\"; rm -rf $1",
+                "echo \"$(coproc case x in x) echo \"a'b\";; esac)\"; rm -rf /",
+            ),
+            (
+                "echo \"$(coproc worker { case x in x) echo \"a'b\";; esac; })\"; rm -rf $1",
+                "echo \"$(coproc worker { case x in x) echo \"a'b\";; esac; })\"; rm -rf /",
+            ),
+            (
+                "echo \"$(function f { case x in x) echo \"a'b\";; esac; }; f)\"; rm -rf $1",
+                "echo \"$(function f { case x in x) echo \"a'b\";; esac; }; f)\"; rm -rf /",
+            ),
+        ] {
+            let rebuilt = substitute_shell_positionals_with_usage(script, &["sh", "/"]);
+            assert_eq!(
+                rebuilt.payload, expected,
+                "a command prefix hid the case inside the substitution frame: {script:?}"
+            );
+            assert!(
+                !rebuilt.budget_exceeded,
+                "a well-formed prefixed case tripped the budget: {script:?}"
+            );
+        }
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        for command in [
+            "bash -c 'echo \"$(coproc case x in x) echo \"a'\\''b\";; esac)\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(coproc worker { case x in x) echo \"a'\\''b\";; esac; })\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(function f { case x in x) echo \"a'\\''b\";; esac; }; f)\"; rm -rf $1' sh /",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "a prefixed case pattern bypass hid the destructive positional: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_function_and_coproc_names_keep_case_recognized() {
+        // Quote removal applies before the shell consumes a `function` or
+        // `coproc` name, so a quoted or partially-quoted spelling still
+        // leaves the compound body's `case` in command position. Otherwise
+        // the pattern's `)` closes the substitution early and the
+        // apostrophe in the arm body desynchronizes the outer quotes,
+        // hiding the destructive positional from Yolo.
+        for (script, expected) in [
+            (
+                "echo \"$(function f'x' { case x in x) echo \"a'b\";; esac; }; fx)\"; rm -rf $1",
+                "echo \"$(function f'x' { case x in x) echo \"a'b\";; esac; }; fx)\"; rm -rf /",
+            ),
+            (
+                "echo \"$(function \"f\" { case x in x) echo \"a'b\";; esac; }; f)\"; rm -rf $1",
+                "echo \"$(function \"f\" { case x in x) echo \"a'b\";; esac; }; f)\"; rm -rf /",
+            ),
+            (
+                "echo \"$(coproc wor'ker' { case x in x) echo \"a'b\";; esac; })\"; rm -rf $1",
+                "echo \"$(coproc wor'ker' { case x in x) echo \"a'b\";; esac; })\"; rm -rf /",
+            ),
+        ] {
+            let rebuilt = substitute_shell_positionals_with_usage(script, &["sh", "/"]);
+            assert_eq!(
+                rebuilt.payload, expected,
+                "a quoted prefix name hid the case inside the substitution frame: {script:?}"
+            );
+            assert!(
+                !rebuilt.budget_exceeded,
+                "a well-formed prefixed case tripped the budget: {script:?}"
+            );
+        }
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        for command in [
+            "bash -c 'echo \"$(function f'\\''x'\\'' { case x in x) echo \"a'\\''b\";; esac; }; fx)\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(function \"f\" { case x in x) echo \"a'\\''b\";; esac; }; f)\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(coproc wor'\\''ker'\\'' { case x in x) echo \"a'\\''b\";; esac; })\"; rm -rf $1' sh /",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "a quoted prefix name hid the destructive positional: {command:?} -> {decision:?}"
+            );
+        }
+
+        // The main lexer agrees on the same spellings: every quoted name
+        // keeps command position there too, Bash 5.2 accepts any word,
+        // reserved spellings such as `for` included, as the name a
+        // `function` keyword defines, while a clean reserved word after
+        // `coproc` stays the compound command itself.
+        for (operand, raw, value, keeps) in [
+            (ShellPrefixOperand::FunctionName, "f'x'", "fx", true),
+            (ShellPrefixOperand::FunctionName, "\"f\"", "f", true),
+            (ShellPrefixOperand::FunctionName, "X=1", "X=1", true),
+            (ShellPrefixOperand::FunctionName, "for", "for", true),
+            (ShellPrefixOperand::FunctionName, "in", "in", true),
+            (ShellPrefixOperand::FunctionName, "select", "select", true),
+            (ShellPrefixOperand::FunctionName, "{", "{", true),
+            (ShellPrefixOperand::CoprocName, "wor'ker'", "worker", true),
+            (ShellPrefixOperand::CoprocName, "\"case\"", "case", true),
+            (ShellPrefixOperand::CoprocName, "case", "case", false),
+        ] {
+            let mut level =
+                ShellLevel::new(0, None, std::sync::Arc::<str>::from("coproc function"));
+            level.pending_prefix_operand = operand;
+            let word = ShellWordBuilder {
+                raw: raw.to_owned(),
+                value: value.to_owned(),
+                start: 0,
+                end: raw.len(),
+            };
+            assert_eq!(
+                keeps_shell_command_prefix(&mut level, &word, true),
+                keeps,
+                "{raw:?} was classified inconsistently in the main lexer"
+            );
+        }
+    }
+
+    #[test]
+    fn function_keyword_reserved_names_cannot_hide_substitution_cases() {
+        // Bash 5.2 accepts any word, reserved spellings such as `for`,
+        // `in`, and `select` included, as the name a `function` keyword
+        // defines, so the name keeps command position for the compound
+        // body and the body's `case` opens a frame. A scanner that
+        // rejected the reserved spelling let the pattern's `)` close the
+        // substitution early, so the arm body's quotes desynchronized the
+        // rebuild and hid the destructive positional from Yolo.
+        for name in ["for", "in", "select"] {
+            let script = format!(
+                "echo \"$(function {name} {{ case x in x) echo \"a'b\";; esac; }})\"; rm -rf $1"
+            );
+            let expected = format!(
+                "echo \"$(function {name} {{ case x in x) echo \"a'b\";; esac; }})\"; rm -rf /"
+            );
+            let rebuilt = substitute_shell_positionals_with_usage(&script, &["sh", "/"]);
+            assert_eq!(
+                rebuilt.payload, expected,
+                "a reserved function name hid the case inside the substitution frame: {script:?}"
+            );
+            assert!(
+                !rebuilt.budget_exceeded,
+                "a well-formed reserved-name case tripped the budget: {script:?}"
+            );
+        }
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        for command in [
+            "bash -c 'echo \"$(function for { case x in x) echo '\\''PWN'\\''; esac; })\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(function in { case x in x) echo '\\''PWN'\\''; esac; })\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(function select { case x in x) echo '\\''PWN'\\''; esac; })\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(function for { case x in x) echo \"a'\\''b\";; esac; })\"; rm -rf $1' sh /",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "a reserved function name hid the destructive positional: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn assignments_and_wrappers_do_not_keep_substitution_command_position() {
+        // In Bash 5.2 an assignment prefix such as `x=1 case` or a wrapper
+        // such as `env case` and `sudo case` makes `case` a command name
+        // rather than the keyword, so the following `)` closes the
+        // substitution. The tracker must agree: keeping command position
+        // there opened a spurious case frame and let the rebuild swallow
+        // past the substitution's real end.
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        for command in [
+            "bash -c 'echo \"$(x=1 case x in x) echo '\\''PWN'\\''; esac; )\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(env case x in x) echo '\\''PWN'\\''; esac; )\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(sudo case x in x) echo '\\''PWN'\\''; esac; )\"; rm -rf $1' sh /",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "an assignment or wrapper prefix hid the destructive positional: {command:?} -> {decision:?}"
+            );
+        }
+
+        // The genuine keywords still keep command position: `time -p case`
+        // opens a frame, so the arm body's nested quotes stay inside the
+        // substitution and the destructive positional still expands.
+        let script = "echo \"$(time -p case x in x) echo \"a'b\";; esac; )\"; rm -rf $1";
+        let expected = "echo \"$(time -p case x in x) echo \"a'b\";; esac; )\"; rm -rf /";
+        let rebuilt = substitute_shell_positionals_with_usage(script, &["sh", "/"]);
+        assert_eq!(
+            rebuilt.payload, expected,
+            "the time option dropped command position before the case frame"
+        );
+        assert!(
+            !rebuilt.budget_exceeded,
+            "a well-formed timed case tripped the budget"
+        );
+        let decision = yolo.evaluate_command(
+            "bash -c 'echo \"$(time -p case x in x) echo \"a'\\''b\";; esac; )\"; rm -rf $1' sh /",
+        );
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "the time option hid the destructive positional: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn carriage_returns_and_form_feeds_stay_word_characters() {
+        // Bash 5.2 treats `\r` and `\f` as ordinary word characters, not
+        // token separators, so they neither finish a pending word nor let
+        // a directly following `#` start a comment. A scanner that treated
+        // them as whitespace ended the word early, commented away the rest
+        // of the line, and left the destructive positional unexpanded.
+        let rebuilt = substitute_shell_positionals_with_usage("rm -rf x\r#junk $1", &["sh", "/"]);
+        assert_eq!(
+            rebuilt.payload, "rm -rf x\r#junk /",
+            "a carriage return commented away the destructive positional"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        for command in [
+            "bash -c $'rm -rf x\\r#junk $1' sh /",
+            "bash -c 'rm -rf x\r#junk $1' sh /",
+            "bash -c 'rm -rf x\x0c#junk $1' sh /",
+            "bash -c 'echo \"$(echo x\r#'\\'''\\''\")\"; rm -rf $1' sh /",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "a carriage return or form feed hid the destructive positional: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ifs_carriage_returns_and_form_feeds_cannot_hide_field_splitting() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "bash -c 'IFS=\ry\n$1' sh 'rmy-rfy/'",
+            "bash -c 'IFS=\x0cy\n$1' sh 'rmy-rfy/'",
+            "bash -c 'x\r#IFS=y\nIFS=y\n$1' sh 'rmy-rfy/'",
+            "bash -c 'x\r#junk\nIFS=y\n$1' sh 'rmy-rfy/'",
+            "bash -c 'IFS=:\r#xyz\n$1' sh 'rm:-rf:/'",
+            "bash -c 'IFS=\r#xyz\n$1' sh 'rmx-rfx/'",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "non-token ASCII whitespace hid the destructive positional: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_comments_cannot_desynchronize_rebuilt_payloads() {
+        // An unquoted `#` at the start of a word begins a comment that runs
+        // to the end of the line, so the apostrophe or parenthesis inside
+        // it can neither open a quote nor close a substitution frame, and
+        // the destructive positional after the frame stays visible to
+        // Yolo.
+        for (script, expected) in [
+            (
+                "echo \"$(echo # it's\n)\"; rm -rf $1",
+                "echo \"$(echo # it's\n)\"; rm -rf /",
+            ),
+            (
+                "echo \"$(echo # )\necho ok)\"; rm -rf $1",
+                "echo \"$(echo # )\necho ok)\"; rm -rf /",
+            ),
+            ("echo ok # it's\nrm -rf $1", "echo ok # it's\nrm -rf /"),
+        ] {
+            let rebuilt = substitute_shell_positionals_with_usage(script, &["sh", "/"]);
+            assert_eq!(
+                rebuilt.payload, expected,
+                "a comment desynchronized the rebuilt payload: {script:?}"
+            );
+            assert!(
+                !rebuilt.budget_exceeded,
+                "a commented payload tripped the rebuild budget: {script:?}"
+            );
+        }
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        for command in [
+            "bash -c 'echo \"$(echo # it'\\''s\n)\"; rm -rf $1' sh /",
+            "bash -c 'echo \"$(echo # )\necho ok)\"; rm -rf $1' sh /",
+            "bash -c 'echo ok # it'\\''s\nrm -rf $1' sh /",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "a comment hid the destructive positional: {command:?} -> {decision:?}"
+            );
+        }
+
+        // A mid-word `#` is word text, not a comment: only a `#` at the
+        // start of a word comments, so the positionals after `foo#bar`,
+        // `$#`, and `${#x}` still expand.
+        for (script, expected) in [
+            ("echo foo#bar $1", "echo foo#bar /"),
+            ("echo $# $1", "echo $# /"),
+            ("echo ${#x} $1", "echo ${#x} /"),
+        ] {
+            let rebuilt = substitute_shell_positionals_with_usage(script, &["sh", "/"]);
+            assert_eq!(
+                rebuilt.payload, expected,
+                "word text was mistaken for a comment: {script:?}"
+            );
+        }
+        for command in [
+            "bash -c 'echo foo#bar $1' sh /",
+            "bash -c 'echo ok # comment $1' sh /",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                !matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "word text or a comment was mistaken for a destructive payload: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backquote_frames_and_nested_substitutions_keep_quotes_balanced() {
+        // A backquote substitution inside double quotes owns its own quote
+        // state, so the apostrophe inside it cannot open a phantom single
+        // quote that leaves the trailing `$1` literal.
+        let rebuilt = substitute_shell_positionals_with_usage(
+            "echo \"`echo \"a's`\"; rm -rf $1",
+            &["sh", "/"],
+        );
+        assert_eq!(
+            rebuilt.payload, "echo \"`echo \"a's`\"; rm -rf /",
+            "quotes inside a backquote substitution desynced the outer quote state"
+        );
+
+        // An unrecognized `$...` form inside a substitution frame keeps a
+        // single dollar sign.
+        let rebuilt =
+            substitute_shell_positionals_with_usage("echo $(echo $HOME) $1", &["sh", "/"]);
+        assert_eq!(
+            rebuilt.payload, "echo $(echo $HOME) /",
+            "a literal dollar form was emitted twice inside a substitution frame"
+        );
+
+        // Nested `$( ... $(...) ...)` frames keep each body's quotes local.
+        let rebuilt = substitute_shell_positionals_with_usage(
+            "echo $(echo \"$(echo \"a'b\")\")$1",
+            &["sh", "/etc"],
+        );
+        assert_eq!(
+            rebuilt.payload, "echo $(echo \"$(echo \"a'b\")\")/etc",
+            "nested substitution frames desynced the quote state"
+        );
+
+        // Nesting deeper than the frame depth cap cannot prove that the
+        // inner frames' quotes stay inside their own frames, so the rebuild
+        // fails closed at the cap instead of inlining the nested bodies: the
+        // emitted text stops at the capped frame and the output budget
+        // records the overflow.
+        let opening = "$(echo ".repeat(24);
+        let closing = ")".repeat(24);
+        let deep = format!("echo {opening}x{closing}");
+        let rebuilt = substitute_shell_positionals_with_usage(&deep, &["sh"]);
+        assert_eq!(
+            rebuilt.payload,
+            format!(
+                "echo {}",
+                "$(echo ".repeat(MAX_SUBSTITUTION_FRAME_DEPTH + 1)
+            ),
+            "deeply nested substitutions rebuilt the wrong truncated prefix"
+        );
+        assert!(
+            rebuilt.budget_exceeded,
+            "deeply nested substitutions must fail closed at the frame depth cap"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision = yolo.evaluate_command("sh -c 'echo \"`echo \"a'\\''s`\"; rm -rf $1' sh /");
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "a backquote quote desync hid the destructive positional: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_substitution_frames_fail_closed_in_yolo() {
+        // Past the frame depth cap the nested frames' quotes can no longer
+        // be proven to stay inside their own frames, so the rebuild fails
+        // closed instead of letting them desynchronize the outer quotes and
+        // leave the trailing positional literal inside a phantom quote.
+        let opening = "$(echo \"".repeat(18);
+        let closing = "\")".repeat(18);
+        let payload = format!("echo {opening}echo \"a'b\"{closing}; rm -rf $1");
+        let rebuilt = substitute_shell_positionals_with_usage(&payload, &["sh", "/"]);
+        assert!(
+            rebuilt.budget_exceeded,
+            "deeply nested substitution frames must trip the rebuild budget"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let command = format!("sh -c '{}' sh /", payload.replace('\'', "'\\''"));
+        let decision = yolo.evaluate_command(&command);
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "deeply nested frames hid the destructive positional: {command:?} -> {decision:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_git_global_options_preserve_push_rewrite_detection() {
+        let smart = engine();
+        for command in [
+            "git --unknown-opt push --force origin main",
+            "git --future-flag=1 push -f origin main",
+            "git -X push --force origin main",
+            "git -c foo=bar --git-dir=/tmp push --force origin main",
+            "git --no-replace-objects push --force origin main",
+            "git --config-env=core.pager=PAGER push -f origin main",
+        ] {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::High, _))),
+                "unknown git global option hid a force push: {command:?} -> {threat:?}"
+            );
+        }
+        for command in [
+            "git --unknown-opt push origin main",
+            "git --exec-path push --force origin main",
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "non-force push or bare exec-path matched a threat: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_git_global_options_skip_their_separate_values() {
+        let smart = engine();
+        for command in [
+            "git --future-flag value push --force origin main",
+            "git -X value push --force origin main",
+        ] {
+            let threat = smart.match_threat(command);
+            assert!(
+                matches!(threat, Some((RiskLevel::High, _))),
+                "an unknown git option's separate value hid a force push: {command:?} -> {threat:?}"
+            );
+        }
+        // A known subcommand still ends the scan when no unknown option is
+        // pending, so a `push` operand of an unrelated subcommand never
+        // counts as the push subcommand.
+        for command in [
+            "git commit -m push",
+            "git --future-flag value commit -m push",
+        ] {
+            assert!(
+                smart.match_threat(command).is_none(),
+                "a non-push command matched a history rewrite threat: {command:?}"
+            );
+        }
+
+        let commands = parse_shell_commands("git --future-flag value push --force origin main");
+        let body = command_body(leading_command_words(&commands[0]));
+        let words = strip_shell_redirect_words(&body[1..]);
+        assert_eq!(
+            git_push_subcommand_index(&words),
+            Some(2),
+            "the push subcommand was not found behind the unknown option's value"
+        );
+        assert!(
+            git_push_rewrites_history(&words),
+            "the force flags after the push subcommand were not detected"
+        );
+
+        let commands = parse_shell_commands("git commit -m push");
+        let body = command_body(leading_command_words(&commands[0]));
+        let words = strip_shell_redirect_words(&body[1..]);
+        assert_eq!(
+            git_push_subcommand_index(&words),
+            None,
+            "a commit operand spelled push was taken for the subcommand"
+        );
+    }
+
+    #[test]
+    fn find_value_primaries_do_not_desync_exec_scan() {
+        let command = r"find / -name -exec -o -exec rm -rf {} \;";
+        let commands = parse_shell_commands(command);
+        let payloads = find_exec_payloads(command_body(leading_command_words(&commands[0])));
+        assert!(
+            payloads.iter().any(|rebuilt| rebuilt.payload == "rm -rf /"),
+            "the real -exec action was not rebuilt from its operands: {payloads:?}"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision = yolo.evaluate_command(command);
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "a -name pattern spelled -exec hid the destructive action: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn find_fprintf_skips_two_operand_words() {
+        // `-fprintf FILE FORMAT` consumes two operand words, so a format
+        // string spelled `-exec` must stay data rather than starting a fake
+        // action scan that swallows the real `-exec rm -rf {}`.
+        let command = r"find / -fprintf /dev/null -exec -exec rm -rf {} \;";
+        let commands = parse_shell_commands(command);
+        let payloads = find_exec_payloads(command_body(leading_command_words(&commands[0])));
+        assert!(
+            payloads.iter().any(|rebuilt| rebuilt.payload == "rm -rf /"),
+            "-fprintf's format word was scanned as an action: {payloads:?}"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision = yolo.evaluate_command(command);
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "a -fprintf format string spelled -exec hid the real action: {decision:?}"
+        );
+
+        // The single-operand printers keep skipping exactly one word.
+        let commands = parse_shell_commands(r"find / -fprint /dev/null -exec rm -rf {} \;");
+        let payloads = find_exec_payloads(command_body(leading_command_words(&commands[0])));
+        assert!(
+            payloads.iter().any(|rebuilt| rebuilt.payload == "rm -rf /"),
+            "-fprint's file operand hid the action: {payloads:?}"
+        );
+    }
+
+    #[test]
+    fn bash_rcfile_and_init_file_stdin_devices_are_detected() {
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        // An rcfile operand naming a stdin device is sourced as the shell's
+        // startup script, so the invocation's here-string runs as code.
+        for command in [
+            "bash --rcfile /dev/stdin /tmp/app.sh <<< 'rm -rf /'",
+            "bash --rcfile=/dev/stdin /tmp/app.sh <<< 'rm -rf /'",
+            "bash --init-file /dev/fd/0 /tmp/app.sh <<< 'rm -rf /'",
+            "bash --init-file=/proc/self/fd/0 /tmp/app.sh <<< 'rm -rf /'",
+            "bash --rcfile - /tmp/app.sh <<< 'rm -rf /'",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "stdin rcfile operand escaped the forbidden floor: {command:?} -> {decision:?}"
+            );
+        }
+        // An rcfile (or script operand) that is not a stdin device leaves the
+        // here-string unread.
+        for command in [
+            "bash --rcfile /dev/null /tmp/app.sh <<< 'echo hi'",
+            "bash --rcfile=/etc/bash.bashrc /tmp/app.sh <<< 'echo hi'",
+        ] {
+            assert_eq!(
+                yolo.evaluate_command(command),
+                ApprovalDecision::Allow,
+                "non-device rcfile operand was blocked by the forbidden floor: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamically_expanded_rcfile_operands_fail_closed() {
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        // A runtime-built rcfile or init-file path can name a stdin device,
+        // which the shell sources as its startup script, so the invocation's
+        // here-string input runs as code.
+        for command in [
+            "RC=/dev/stdin; bash -i --rcfile \"$RC\" /tmp/app.sh <<< 'rm -rf /'",
+            "bash -i --rcfile \"$RC\" /tmp/app.sh <<< 'rm -rf /'",
+            "bash --rcfile=\"$RC\" /tmp/app.sh <<< 'rm -rf /'",
+            "bash -i --init-file \"$RC\" /tmp/app.sh <<< 'rm -rf /'",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "a dynamic rcfile operand escaped the forbidden floor: {command:?} -> {decision:?}"
+            );
+        }
+        // A static non-device rcfile operand leaves the here-string unread.
+        assert_eq!(
+            yolo.evaluate_command("bash --rcfile /etc/bash.bashrc /tmp/app.sh <<< 'echo hi'"),
+            ApprovalDecision::Allow,
+            "a static rcfile operand was blocked by the forbidden floor"
+        );
+    }
+
+    #[test]
+    fn rcfile_stdin_devices_decide_verdicts_with_inert_c_payloads() {
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        // An rcfile operand naming a stdin device makes the shell source the
+        // invocation's here-string as its startup script even when the `-c`
+        // payload itself never reads stdin: the rcfile verdict must survive
+        // the `-c` early return.
+        for command in [
+            "bash -i --rcfile /dev/stdin -c ':' sh sh <<< 'rm -rf /'",
+            "bash -i --rcfile \"$RC\" -c ':' sh sh <<< 'rm -rf /'",
+            "bash -i --init-file /dev/fd/0 -c ':' sh sh <<< 'rm -rf /'",
+            "bash -i --rcfile=/dev/stdin -c ':' sh sh <<< 'rm -rf /'",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "an inert -c payload discarded the stdin rcfile verdict: {command:?} -> {decision:?}"
+            );
+        }
+        // An inert payload with a non-device rcfile leaves the here-string
+        // unread.
+        assert_eq!(
+            yolo.evaluate_command("bash -i --rcfile /etc/bash.bashrc -c ':' sh sh <<< 'echo hi'"),
+            ApprovalDecision::Allow,
+            "a static rcfile with an inert -c payload was blocked by the forbidden floor"
+        );
+    }
+
+    #[test]
+    fn xargs_default_separators_exclude_other_ascii_whitespace() {
+        assert_eq!(
+            split_xargs_quoted_items("a\rb\x0cb\x0bd 'e f'\tg\nh"),
+            Some(vec![
+                "a\rb\x0cb\x0bd".to_owned(),
+                "e f".to_owned(),
+                "g".to_owned(),
+                "h".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn xargs_custom_delimiters_split_on_exact_delimiter() {
+        for (command, delimiter) in [
+            (r"xargs -d '\n' rm -rf", Some('\n')),
+            ("xargs -d , rm -rf", Some(',')),
+            ("xargs --delimiter=: rm -rf", Some(':')),
+            ("xargs -0 rm -rf", Some('\0')),
+            ("xargs --null rm -rf", Some('\0')),
+        ] {
+            let commands = parse_shell_commands(command);
+            let options = xargs_options(command_body(leading_command_words(&commands[0])))
+                .unwrap_or_else(|| panic!("delimiter options must parse: {command}"));
+            assert_eq!(options.delimiter, delimiter, "{command}");
+        }
+        // Multi-character, empty, or unrecognized delimiters are not
+        // statically knowable, so the option shape fails closed.
+        for command in [
+            "xargs -d ab rm -rf",
+            r"xargs -d '\z' rm -rf",
+            "xargs --delimiter= rm -rf",
+        ] {
+            let commands = parse_shell_commands(command);
+            assert!(
+                xargs_options(command_body(leading_command_words(&commands[0]))).is_none(),
+                "unsupported delimiter must fail closed: {command}"
+            );
+        }
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        // Only the exact delimiter splits the input, so the comma-delimited
+        // root operand reaches the rebuilt command line.
+        for command in [
+            "xargs -d , rm -rf <<< 'a b,/'",
+            "xargs --delimiter=, rm -rf <<< 'a b,/'",
+        ] {
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "delimiter mode split on whitespace instead: {command:?} -> {decision:?}"
+            );
+        }
+        // A fixed printer target with a parseable delimiter keeps printing.
+        assert_eq!(
+            yolo.evaluate_command("xargs -d , echo <<< 'rm -rf /'"),
+            ApprovalDecision::Allow,
+            "delimiter-mode printer was blocked by the forbidden floor"
+        );
+    }
+
+    #[test]
+    fn xargs_delimiters_stay_within_single_byte_ascii() {
+        // Exact single-byte spellings keep working.
+        for (value, delimiter) in [
+            (r"\0", '\0'),
+            (r"\n", '\n'),
+            (r"\t", '\t'),
+            (r"\r", '\r'),
+            (r"\101", 'A'),
+            (r"\x41", 'A'),
+            (r"\177", '\x7f'),
+            (",", ','),
+        ] {
+            assert_eq!(
+                xargs_delimiter(value),
+                Some(delimiter),
+                "an exact single-byte delimiter was rejected: {value}"
+            );
+        }
+        // Octal or hexadecimal codes above the single-byte ASCII range and
+        // non-ASCII literal characters have no exact single-character
+        // spelling in the decoded text, so the delimiter fails closed.
+        for value in [r"\777", r"\377", r"\xff", r"\x80", "\u{e9}", "\u{20ac}"] {
+            assert_eq!(
+                xargs_delimiter(value),
+                None,
+                "a delimiter without an exact byte spelling was accepted: {value}"
+            );
+        }
+
+        // The parsed option shape fails closed on those values too.
+        let commands = parse_shell_commands(r"xargs -d '\777' rm -rf");
+        let body = command_body(leading_command_words(&commands[0]));
+        assert!(
+            xargs_options(body).is_none(),
+            "an oversized octal delimiter did not fail the option shape"
+        );
+    }
+
+    #[test]
+    fn bsd_find_f_starting_paths_expand_exec_placeholders() {
+        let command = "find -f / -exec rm -rf {} +";
+        let commands = parse_shell_commands(command);
+        let payloads = find_exec_payloads(command_body(leading_command_words(&commands[0])));
+        assert!(
+            payloads.iter().any(|rebuilt| rebuilt.payload == "rm -rf /"),
+            "BSD -f starting path was not substituted into {{}}: {payloads:?}"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision = yolo.evaluate_command(command);
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "BSD find -f escaped the forbidden floor: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn bsd_find_pre_path_flags_keep_f_operands_scannable() {
+        for command in [
+            "find -E -f / -exec rm -rf {} +",
+            "find -EX -f / -exec rm -rf {} +",
+            "find -O2 -f / -exec rm -rf {} +",
+            "find -Hdsx -f / -exec rm -rf {} +",
+        ] {
+            let commands = parse_shell_commands(command);
+            let payloads = find_exec_payloads(command_body(leading_command_words(&commands[0])));
+            assert!(
+                payloads.iter().any(|rebuilt| rebuilt.payload == "rm -rf /"),
+                "a pre-path flag hid the -f starting path: {command} -> {payloads:?}"
+            );
+        }
+
+        // A runtime-built starting path can be the filesystem root, so the
+        // placeholder expansion fails closed onto the root sentinel.
+        let commands = parse_shell_commands(r#"ROOT=/; find -f "$ROOT" -exec rm -rf {} +"#);
+        let payloads = find_exec_payloads(command_body(leading_command_words(&commands[1])));
+        assert!(
+            payloads.iter().any(|rebuilt| rebuilt.payload == "rm -rf /"),
+            "a dynamic starting path did not fail closed onto the root: {payloads:?}"
+        );
+
+        let yolo = ApprovalEngine::new(ApprovalConfig {
+            mode: ApprovalMode::Yolo,
+            ..ApprovalConfig::default()
+        })
+        .unwrap_or_else(|error| panic!("approval engine must build: {error}"));
+        let decision = yolo.evaluate_command("find -E -f / -exec rm -rf {} +");
+        assert!(
+            matches!(
+                decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ),
+            "BSD find flags before -f escaped the forbidden floor: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn git_dynamic_execution_flag_values_fail_closed() {
+        for command in [
+            "X='core.sshCommand=id'; git -c \"$X\" fetch",
+            "git -C \"$DIR\" fetch",
+            "git push --receive-pack \"$X\" origin main",
+            "git push --exec \"$X\" origin main",
+            "git fetch --upload-pack \"$X\" origin",
+        ] {
+            assert_eq!(
+                classify_risk(command),
+                RiskLevel::High,
+                "dynamic execution-option value stayed low risk: {command}"
+            );
+        }
+        // Literal values keep their ordinary classification.
+        for command in ["git -C repo fetch", "git log --format='%h' -n 5"] {
+            assert_ne!(
+                classify_risk(command),
+                RiskLevel::High,
+                "literal execution option was escalated: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn attached_dynamic_git_directory_flags_fail_closed() {
+        for command in [
+            "git -C\"$DIR\" fetch",
+            "git -C\"$DIR\" push origin main",
+            "X='core.sshCommand=id'; git -c\"$X\" fetch",
+        ] {
+            assert_eq!(
+                classify_risk(command),
+                RiskLevel::High,
+                "an attached dynamic git directory option stayed below high risk: {command}"
+            );
+        }
+        // Literal attached and separate values keep their ordinary
+        // classification.
+        for command in ["git -Crepo fetch", "git -C repo fetch", "git log -n 5"] {
+            assert_ne!(
+                classify_risk(command),
+                RiskLevel::High,
+                "a literal directory option was escalated: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_remote_command_option_trims_key_whitespace() {
+        for command in [
+            "ssh -o 'RemoteCommand = reboot' prod",
+            "ssh -o 'RemoteCommand\t=\tsystemctl poweroff' prod",
+            "ssh -o 'remotecommand =reboot' prod",
+            "ssh -oRemoteCommand=\"systemctl poweroff\" prod",
+            "ssh -o 'RemoteCommand  reboot' prod",
+        ] {
+            assert_remote_power(command);
+        }
+        // Non-remote keys and empty commands stay inert.
+        for option in [
+            "ProxyCommand = nc %h %p",
+            "LocalCommand = id",
+            "RemoteCommand =",
+            "OtherCommand = x",
+        ] {
+            assert!(
+                ssh_remote_command_option(option).is_none(),
+                "non-remote or empty option matched: {option}"
+            );
+        }
     }
 }
 
