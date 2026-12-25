@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "d6d2733c845b74513821d58835bef2212cc6fff5",
+  "upstream_commit": "09d19b2c11b406b687b1516b237030960ea52fa8",
   "items": [
     {
       "id": "platform-bluebubbles",
@@ -603,15 +603,16 @@
         "tools/computer_use/cua_backend_session.py"
       ],
       "rust_crate": "hermes-browser",
-      "entrypoint": "none",
-      "disposition": "todo",
-      "reason": "OS-specific macOS CuaDriver.app daemon lifecycle has library-level contract fixtures, but production macOS host integration remains pending.",
+      "entrypoint": "src/app.rs ComputerUseTool (CuaDriverRuntime lifecycle); crates/hermes-browser/src/cua_driver.rs",
+      "disposition": "verified_binary",
+      "reason": "macOS CuaDriver.app daemon lifecycle is implemented in pure Rust and wired into ComputerUseTool through CuaDriverHost, CuaDriverRuntime, and CuaDriverToolConfig: pre-codesign executable fingerprint bracketing, pinned codesign verify and display binding before the manifest is trusted, strict 0o700 owner-only runtime directory, symlink and hostile-socket rejection, marker-retained retryable termination, and redacted tool-boundary errors; verified by the 36-case golden contract evaluated twice byte-identically plus tools and cua_driver unit tests.",
       "golden_fixtures": [
         "cua_driver_contract.json"
       ],
       "test_targets": [
         "crates/hermes-browser/tests/parity_golden_cua_driver.rs",
-        "hermes-browser::cua_driver::tests"
+        "hermes-browser::cua_driver::tests",
+        "hermes-browser::tools::tests"
       ]
     },
     {
@@ -1404,14 +1405,15 @@
         "plugin-catalog/weixin.yaml"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "hermes gateway serve; POST /webhooks/{dingtalk,feishu,wecom,weixin,qq,home_assistant}",
-      "disposition": "diverged",
-      "reason": "DingTalk, Feishu, WeCom, Weixin, QQ, and Home Assistant PlatformAdapters are implemented and unit-tested in hermes-platforms and each is now mounted as a gateway_relay webhook route (POST /webhooks/{dingtalk,feishu,wecom,weixin,qq,home_assistant}) with live TCP E2E coverage; Home Assistant classifies all events as shared group chats keyed per entity; DingTalk, Feishu, and WeCom also run supervised native callback loops on POST /native/webhooks/{dingtalk,feishu,wecom} with loopback coverage, while other native vendor handshakes and streaming transports remain tracked follow-up work rather than claimed native parity.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/{dingtalk,feishu,wecom,weixin,qq,home_assistant}; POST /native/webhooks/{dingtalk,feishu,wecom,weixin,qq,home_assistant}",
+      "disposition": "verified_binary",
+      "reason": "DingTalk, Feishu, WeCom, Weixin, QQ, and Home Assistant PlatformAdapters are implemented and unit-tested in hermes-platforms; each has a mounted relay webhook route and a supervised native callback loop on POST /native/webhooks/{dingtalk,feishu,wecom,weixin,qq,home_assistant} that verifies the vendor signature and rejects replays; Feishu and WeCom AES-256-CBC encrypted callbacks are decrypted through crates/hermes-platforms/src/aes_cbc.rs (auth-before-decrypt with constant-time signature comparison, strict PKCS#7 unpadding, Zeroizing key buffers, and atomic replay rollback on 429 or delivery failure), and Home Assistant classifies all events as shared group chats keyed per entity; loopback TCP E2E coverage lives in crates/hermes-gateway/tests/native_loops.rs, while live vendor service verification remains Telegram-only.",
       "golden_fixtures": [
         "extended_platforms_contract.json",
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
+        "crates/hermes-gateway/tests/native_loops.rs",
         "crates/hermes-gateway/tests/platform_webhooks.rs",
         "crates/hermes-platforms/tests/parity_golden_extended_platforms.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
@@ -1434,14 +1436,15 @@
         "plugins/platforms/signal/adapter.py"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "hermes gateway serve; POST /webhooks/{signal,google_chat,line,bluebubbles}",
-      "disposition": "diverged",
-      "reason": "Signal, Google Chat, LINE, and BlueBubbles PlatformAdapters are implemented and unit-tested in hermes-platforms and each has a mounted webhook route (POST /webhooks/{signal,google_chat,line,bluebubbles}): Signal is core routed, while Google Chat, LINE, and BlueBubbles are gateway_relay routes with live TCP E2E coverage; native signal-cli SSE and vendor handshakes/streaming transports remain tracked follow-up work rather than claimed native parity.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/{signal,google_chat,line,bluebubbles}; POST /native/webhooks/{google_chat,line,bluebubbles}; Signal SSE /v1/events native loop",
+      "disposition": "verified_binary",
+      "reason": "Signal, Google Chat, LINE, and BlueBubbles PlatformAdapters are implemented and unit-tested in hermes-platforms; each has a mounted relay webhook route (POST /webhooks/{signal,google_chat,line,bluebubbles}) and supervised native gateway loops: Signal polls signal-cli over SSE /v1/events with frame-atomic Last-Event-ID cursor resume, permit-first replay handling, and conflict rejection against SIGNAL_WEBHOOK_TOKEN; Google Chat adds RS256 PKCS#8 service-account JWT OAuth2 with Google origin pinning and a single-flight token cache alongside conflict-rejected static bearer auth; LINE and BlueBubbles keep native callback loops on POST /native/webhooks/{google_chat,line,bluebubbles}; loopback TCP E2E coverage lives in crates/hermes-gateway/tests/native_loops.rs, while live vendor service verification remains Telegram-only.",
       "golden_fixtures": [
         "extended_platforms_contract.json",
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
+        "crates/hermes-gateway/tests/native_loops.rs",
         "crates/hermes-gateway/tests/platform_webhooks.rs",
         "crates/hermes-platforms/tests/parity_golden_extended_platforms.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",
@@ -1462,14 +1465,15 @@
         "plugins/platforms/sms/adapter.py"
       ],
       "rust_crate": "hermes-platforms",
-      "entrypoint": "hermes gateway serve; POST /webhooks/{sms,email,irc,simplex}",
-      "disposition": "diverged",
-      "reason": "SMS, Email, IRC, and SimpleX PlatformAdapters are implemented and unit-tested in hermes-platforms and each is mounted as a gateway_relay webhook route (POST /webhooks/{sms,email,irc,simplex}) with live TCP E2E coverage; the Email route fails closed with HTTP 403 unless EMAIL_TRUST_FROM_HEADER=true is explicitly opted in, and all four also run supervised native gateway loops (Twilio and email callbacks on POST /native/webhooks/{sms,email}, an IRC client socket, and a loopback SimpleX WebSocket) with loopback coverage, not yet verified against live vendor services.",
+      "entrypoint": "hermes gateway serve; POST /webhooks/{sms,email,irc,simplex}; POST /native/webhooks/{sms,email}; Email IMAP/SMTP mailbox loop; IRC client socket; SimpleX loopback WebSocket",
+      "disposition": "verified_binary",
+      "reason": "SMS, Email, IRC, and SimpleX PlatformAdapters are implemented and unit-tested in hermes-platforms; each has a mounted relay webhook route (POST /webhooks/{sms,email,irc,simplex}) and supervised native gateway loops: Twilio form HMAC-SHA1 callbacks on POST /native/webhooks/sms, HTTP email callbacks on POST /native/webhooks/email (fail-closed 403 unless EMAIL_TRUST_FROM_HEADER=true), a registered TLS IRC client socket, and a loopback SimpleX CLI WebSocket. Email also runs a pure-Rust TLS IMAP4rev1 plus SMTP mailbox loop that verifies the topmost RFC 8601 Authentication-Results field (dmarc=pass with the exact authserv-id and a matching header.from) or requires the explicit isolated-mailbox opt-in, tracks deferred \\Seen flags and skipped UIDs scoped by UIDVALIDITY, and refuses to mount together with the HTTP email mode; loopback TCP IMAP/SMTP E2E coverage lives in crates/hermes-gateway/tests/native_loops.rs, while live vendor service verification remains Telegram-only.",
       "golden_fixtures": [
         "extended_platforms_contract.json",
         "platform_media_markers_contract.json"
       ],
       "test_targets": [
+        "crates/hermes-gateway/tests/native_loops.rs",
         "crates/hermes-gateway/tests/platform_webhooks.rs",
         "crates/hermes-platforms/tests/parity_golden_extended_platforms.rs",
         "crates/hermes-platforms/tests/parity_golden_media_markers.rs",

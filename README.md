@@ -101,7 +101,7 @@ flowchart TB
     subgraph Ingress["Ingress"]
         TUI["hermes-tui<br/>ratatui 0.30 · 4 themes · NO_COLOR"]
         GATEWAY["hermes-gateway<br/>axum 0.8 · WS JSON-RPC · webhooks · ACP"]
-        PLATFORMS["hermes-platforms<br/>23 mounted platforms: 4 built-in, 5 core, 7 native loops, 7 relay + DeliveryLedger"]
+        PLATFORMS["hermes-platforms<br/>23 mounted platforms: 4 built-in, 4 core, 15 native loops + DeliveryLedger"]
     end
     subgraph Runtime["Runtime"]
         AGENT["hermes-agent<br/>turn engine · compression · subagents"]
@@ -252,7 +252,7 @@ flowchart LR
 |---|---|---|
 | **Native tools** | `read_file`, `write_file`, `patch_file`, `search_files`, `terminal`, `process_manage`, `web_fetch`, `web_search`, `todo`, `memory`, `session_search`, `skills`, `skill_view`, `cronjob`, `clarify`, `delegate_task`, `browser`, `browser_exec`, `computer_use`, `speak`, `transcribe`, `image_generation`, `video_generation`, `code_execution`, `kanban` - the set `hermes tools list` prints | Per-toolset enable/disable filtering; `PathPolicy` confinement; fail-closed SSRF; redacted outputs; whole-skill loading without premature previews. |
 | **7 terminal & cloud sandbox backends** | `Local`, `Docker`, `SSH`, `Kubernetes`, `Modal`, `Daytona`, `Vercel Sandbox` | Clean env filtering (`LD_PRELOAD`/`PATH` hygiene); hard timeouts; bounded head-and-tail capture; DNS-pinned cloud APIs. |
-| **Chat platforms** | 23 mounted gateway webhook routes - 4 built-in adapters (`telegram`, `slack`, `discord`, `webhook`), 5 core routed `hermes-platforms` routes (`whatsapp`, `msgraph`, `matrix`, `mattermost`, `signal`), 7 relay routes for platforms that also run supervised native gateway loops (`dingtalk`, `feishu`, `wecom`, `sms`, `email`, `irc`, `simplex`), and 7 `gateway_relay` routes (`google_chat`, `line`, `bluebubbles`, `ntfy`, `weixin`, `qq`, `home_assistant`) - plus 19 pure-Rust `PlatformAdapter` implementations in `crates/hermes-platforms` | Constant-time HMAC/token verification; native-loop callbacks on `POST /native/webhooks/{platform}` verify each vendor's own signature and reject replays; `GET /webhooks/whatsapp` challenge; `POST /webhooks/msgraph?validationToken=...`; per-platform `PairingGate`; bounded `DeliveryLedger`; `email` fails closed (`403`) unless `EMAIL_TRUST_FROM_HEADER=true`; `home_assistant` uses shared `group` classification with per-entity sessions. Native vendor handshakes/streaming transports remain tracked follow-up work (see [Platform status](#platform-status-mounted-routes-vs-native-vendor-transports)). |
+| **Chat platforms** | 23 mounted gateway webhook routes - 4 built-in adapters (`telegram`, `slack`, `discord`, `webhook`), 4 core routed `hermes-platforms` routes (`whatsapp`, `msgraph`, `matrix`, `mattermost`), and 15 relay routes for platforms that also run supervised native gateway loops (`dingtalk`, `feishu`, `wecom`, `sms`, `email`, `irc`, `simplex`, `signal`, `google_chat`, `line`, `bluebubbles`, `ntfy`, `weixin`, `qq`, `home_assistant`) with **0 relay-only routes** - plus 19 pure-Rust `PlatformAdapter` implementations in `crates/hermes-platforms` | Constant-time HMAC/token verification; native-loop callbacks on `POST /native/webhooks/{platform}` verify each vendor's own signature and reject replays; Signal SSE `Last-Event-ID` cursor resume, Google Chat RS256 service-account JWT OAuth2, Email TLS IMAP/SMTP with DMARC (`Authentication-Results`) verification, and Feishu/WeCom AES-256-CBC callback decryption; `GET /webhooks/whatsapp` challenge; `POST /webhooks/msgraph?validationToken=...`; per-platform `PairingGate`; bounded `DeliveryLedger`; `email` fails closed (`403`) unless `EMAIL_TRUST_FROM_HEADER=true`; `home_assistant` uses shared `group` classification with per-entity sessions. Only Telegram is verified against its live vendor service; Discord Gateway WS, Matrix `/sync`, Mattermost WS, and Weixin iLink remain tracked follow-up work (see [Platform status](#platform-status-mounted-routes-vs-native-vendor-transports)). |
 | **Network & editor protocols** | OpenAI `/v1/chat/completions` (SSE), WebSocket JSON-RPC 2.0 (`/ws`, `/api/ws` - **73** live methods), stdio ACP, **MCP clients (HTTP & stdio - client-only, no MCP server)** | Constant-time bearer auth; race-free pre-booked cancellation; SHA-256 MCP descriptor rug-pull pinning. See [MCP scope](#mcp-scope-client-only). |
 | **Ecosystem & developer workflows** | OAuth 2.0 PKCE/Device (`hermes auth`), Remote Skills Hub (`hermes skills hub`), Local Plugins (`hermes plugins`), Kanban (`hermes kanban`), Git Worktrees (`hermes worktree`), Evals (`hermes eval`), Self-Update Guard (`hermes update`) | Static 14+-rule skill security scanner; capability-guarded plugin lockfile; strict SemVer downgrade blocking; argv-only Git worktrees; bounded-concurrency JSONL evals. |
 | **Browser, media & voice** | CDP WebSocket client, Vault Preview Redactor, OpenAI/ElevenLabs/Command TTS, Whisper/Command STT, VAD & Wake-Word Controller, OpenAI/FAL Image & Video Gen | Session-scoped browser tabs; `about:blank` + public-HTTP(S) URL policy; sentence-aware TTS streaming chunks; bounded audio/media downloads. |
@@ -281,7 +281,7 @@ the companion `web/` React 19 dashboard. Every first-party workspace crate compi
 | **`hermes-ecosystem`** | Remote Skills Hub + scanner, OAuth PKCE/Device flow, plugin manager, `KanbanStore`/`KanbanTool`, Git worktrees, eval runner, update checker, and the read-only home importer. | 14+-rule static security scanner; symlink-refusing `0600` atomic persistence; strict SemVer downgrade guard; dry-run-by-default imports. |
 | **`hermes-agent`** | Prompt-stable turn engine, context compression, depth-capped subagent delegation, and redacted trajectory persistence. | Byte-stable index-0 system prompt; strict role alternation; single tools-disabled grace turn; deterministic compression fallback. |
 | **`hermes-cron`** | Persistent job runner with standard 5-field cron, `@macro`, interval, and natural-language schedule parsing. | `Semaphore`-bounded concurrency; explicit `MissedRunPolicy`; redacted run summaries; graceful watch shutdown. |
-| **`hermes-gateway`** | `axum 0.8` OpenAI-compatible API, WebSocket JSON-RPC (`/ws`, `/api/ws`), 23 mounted platform webhook routes (4 built-in, 5 core routed `hermes-platforms`, 7 with supervised native loops, 7 `gateway_relay`), hardened SPA static serving, and stdio ACP. | Constant-time bearer & HMAC-SHA256 verification; the `DASHBOARD_CSP` policy defined at `crates/hermes-gateway/src/server.rs:75` and applied by `router_from_runtime` at `crates/hermes-gateway/src/server.rs:4654-4658` to the dashboard SPA fallback (`web/dist` static assets plus the `index.html` fallback), with the other hardened security headers on the API, WebSocket, webhook, and dashboard routes; race-free cancellation. |
+| **`hermes-gateway`** | `axum 0.8` OpenAI-compatible API, WebSocket JSON-RPC (`/ws`, `/api/ws`), 23 mounted platform webhook routes (4 built-in, 4 core routed `hermes-platforms`, 15 with supervised native loops, 0 relay-only), hardened SPA static serving, and stdio ACP. | Constant-time bearer & HMAC-SHA256 verification; the `DASHBOARD_CSP` policy defined at `crates/hermes-gateway/src/server.rs:75` and applied by `router_from_runtime` at `crates/hermes-gateway/src/server.rs:4654-4658` to the dashboard SPA fallback (`web/dist` static assets plus the `index.html` fallback), with the other hardened security headers on the API, WebSocket, webhook, and dashboard routes; race-free cancellation. |
 | **`hermes-platforms`** | WhatsApp Cloud API (`v21.0`) adapter, Microsoft Graph/Teams adapter, bounded `DeliveryLedger`, polyglot-rejecting media sniffer, and 19 pure-Rust `PlatformAdapter` implementations in total. | Layered above `hermes-gateway` (acyclic); DNS-pinned clients with redirects disabled; constant-time webhook/clientState checks. |
 | **`hermes-tui`** | Ratatui terminal interface with Markdown rendering, streaming caret, tool cards, and modals. | `ratatui 0.30`; four semantic themes plus `NO_COLOR`; panic-safe `TerminalGuard`; `TestBackend` snapshot coverage. |
 | **`web/`** | React 19 Web Dashboard (`@hermes/web`) built with Vite 8, Tailwind v4, Biome, and Vitest. | Live WebSocket JSON-RPC client; chat/sessions/tools/approvals/Kanban/telemetry views; WCAG AA theme parity and axe-core tests. |
@@ -519,40 +519,53 @@ with hosted services. The precise status:
   - **4 built-in routes:** `POST /webhooks/{telegram,discord,slack,webhook}`; the binary
     also supervises the Telegram `getUpdates` long-poller and the Slack Socket Mode
     runner.
-  - **5 core routed `hermes-platforms` routes:** `GET`+`POST /webhooks/whatsapp`,
-    `POST /webhooks/msgraph`, `POST /webhooks/matrix`, `POST /webhooks/mattermost`, and
-    `POST /webhooks/signal`.
-  - **14 relay routes:**
-    `POST /webhooks/{google_chat,line,bluebubbles,ntfy,dingtalk,feishu,wecom,weixin,qq,sms,email,irc,simplex,home_assistant}`,
+  - **4 core routed `hermes-platforms` routes:** `GET`+`POST /webhooks/whatsapp`,
+    `POST /webhooks/msgraph`, `POST /webhooks/matrix`, and `POST /webhooks/mattermost`.
+  - **15 relay routes for platforms that also run supervised native loops:**
+    `POST /webhooks/{signal,google_chat,line,bluebubbles,ntfy,dingtalk,feishu,wecom,weixin,qq,sms,email,irc,simplex,home_assistant}`,
     each dispatched through its `hermes_platforms` parser with live TCP E2E coverage in
     `crates/hermes-gateway/tests/platform_webhooks.rs`. Relay ingress accepts bearer or
     Hermes HMAC signatures; `email` fails closed with HTTP `403` unless
     `EMAIL_TRUST_FROM_HEADER=true` is explicitly opted in, and `home_assistant`
     classifies every event as a shared `group` chat keyed per entity with isolated
     per-entity sessions. `hermes gateway platforms` reports configuration status for
-    WhatsApp, MS Graph, ntfy, Matrix, and Mattermost.
-- **7 platforms also run supervised native gateway loops** (registry tier
+    WhatsApp, MS Graph, ntfy, Matrix, and Mattermost. There are **0 relay-only routes**.
+- **15 platforms also run supervised native gateway loops** (registry tier
   `native_gateway_loop`), mounted by `crates/hermes-gateway/src/native_loops.rs` only
   when their keys are configured:
-  - DingTalk, Feishu, WeCom, SMS (Twilio), and Email accept vendor-signed callbacks on
-    `POST /native/webhooks/{dingtalk,feishu,wecom,sms,email}` (DingTalk HMAC-SHA256,
-    Feishu `X-Lark-Signature` plus the URL challenge, WeCom `msg_signature` over
-    plaintext JSON, Twilio form HMAC-SHA1, email gateway bearer token) and reply through
-    the vendor REST APIs.
+  - DingTalk, Feishu, WeCom, SMS (Twilio), Email, Google Chat, LINE, BlueBubbles, ntfy,
+    Weixin, QQ, and Home Assistant accept vendor-signed or bearer-authenticated
+    callbacks on `POST /native/webhooks/{platform}` (DingTalk HMAC-SHA256, Feishu
+    `X-Lark-Signature` plus the URL challenge with AES-256-CBC encrypted event bodies,
+    WeCom `msg_signature` over plaintext JSON or AES-encrypted XML envelopes, Twilio
+    form HMAC-SHA1, email gateway bearer token, Google Chat constant-time bearer with
+    direct-message re-classification, LINE `X-Line-Signature`, BlueBubbles password,
+    ntfy bearer, Weixin `msg_signature` over AES-256-CBC encrypted XML, and QQ
+    RFC 8032 Ed25519 over the raw body plus challenge signing) and reply through the
+    vendor REST APIs.
+  - Signal runs a supervised SSE `/v1/events` polling loop against signal-cli with
+    frame-atomic `Last-Event-ID` cursor resume, permit-first replay handling, and
+    conflict rejection against `SIGNAL_WEBHOOK_TOKEN`; Google Chat can authenticate
+    outbound REST calls with RS256 PKCS#8 service-account JWT OAuth2 (Google origin
+    pinning and a single-flight token cache) alongside its static bearer mode.
+  - Email also gains a pure-Rust TLS IMAP4rev1 plus SMTP mailbox loop that verifies the
+    topmost RFC 8601 `Authentication-Results` field (`dmarc=pass` with the exact
+    `authserv-id` and a matching `header.from`) or requires the explicit
+    isolated-mailbox opt-in, tracks deferred `\Seen` flags and skipped UIDs scoped by
+    `UIDVALIDITY`, and refuses to mount together with the HTTP email mode.
   - IRC keeps a registered TLS client socket (plaintext only to a literal loopback
     bouncer; optional server password and IRCv3 SASL PLAIN) and SimpleX keeps a
     loopback WebSocket to the SimpleX CLI; both answer on the same connection.
   - Every message passes gateway pairing, `allow_from`, and turn controls. A partially
     configured or invalid loop fails gateway startup closed, naming the missing keys
     but never their values, and every loop stops on the gateway shutdown signal.
-    `GET /api/platforms` reports mounted loops with `native_loop_active`. Loopback
-    coverage lives in `crates/hermes-gateway/tests/native_loops.rs`; the loops have not
-    been verified against live vendor services, encrypted Feishu bodies and WeCom AES
-    XML envelopes are not decrypted, and Email has no IMAP/SMTP mailbox access.
+    `GET /api/platforms` reports mounted loops with `native_loop_active`. Deterministic
+    loopback TCP/HTTP/SSE/IMAP/SMTP/WS E2E coverage lives in
+    `crates/hermes-gateway/tests/native_loops.rs` (54 passing tests); only Telegram has
+    been verified against its live vendor service.
 - **Native vendor handshakes and streaming transports remain tracked follow-up work**
   rather than claimed native parity for the other platforms: Discord Gateway WebSocket,
-  Matrix `/sync`, Mattermost WebSocket, signal-cli SSE, Google Chat JWT verification,
-  WeCom XML/AES encryption, Weixin iLink, and QQ Ed25519 verification. Row-by-row
+  Matrix `/sync`, Mattermost WebSocket, and Weixin iLink. Row-by-row
   status is in [`PARITY.md`](PARITY.md).
 
 ### Release & benchmark status
@@ -586,9 +599,8 @@ until taken at a tagged release.
   hosted-portal or Electron desktop counterpart.
 - `config.yaml` compatibility is partial; not every upstream key has a counterpart here.
 - Bundled skills that call Python need an interpreter the release image does not ship.
-- The upstream Python `pm/` virtual-environment manager, the macOS `CuaDriver.app`
-  daemon, and hosted-portal/free-tier experiments are tracked as `todo` rows in
-  [`PARITY.md`](PARITY.md), not implemented.
+- The upstream Python `pm/` virtual-environment manager and hosted-portal/free-tier
+  experiments are tracked as `todo` rows in [`PARITY.md`](PARITY.md), not implemented.
 
 ## Documentation map
 

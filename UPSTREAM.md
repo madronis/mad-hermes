@@ -2,15 +2,15 @@
 
 This repository is a Rust port of [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent).
 The `upstream/main` remote carries the original implementation this port tracks.
-The current recorded upstream snapshot is `d6d2733c845b`
-(`d6d2733c845b74513821d58835bef2212cc6fff5`, `2026-12-25`). The previous recorded snapshot was
-`789b19489a7006db4804c1f92ba24b3995e10291` (`789b19489a70`).
+The current recorded upstream snapshot is `09d19b2c11b4`
+(`09d19b2c11b406b687b1516b237030960ea52fa8`, `2026-12-25`). The previous recorded snapshot was
+`d6d2733c845b74513821d58835bef2212cc6fff5` (`d6d2733c845b`).
 
 ## How this branch relates to upstream
 
 - The branch shares history with upstream. `SYNC_STATE` records the upstream repository and the
   recorded upstream snapshot this branch tracks. `git merge-base HEAD upstream/main` is
-  `d6d2733c845b74513821d58835bef2212cc6fff5`; there are zero Python files and zero unreviewed
+  `09d19b2c11b406b687b1516b237030960ea52fa8`; there are zero Python files and zero unreviewed
   commits behind `upstream/main`.
 - Upstream changes reach this branch through reviewed merges of `upstream/main` or through reviewed
   port commits when the range is carried without a merge. The recorded snapshot in `SYNC_STATE` is
@@ -21,12 +21,14 @@ The current recorded upstream snapshot is `d6d2733c845b`
   already enforced or the upstream surface has no Rust runtime counterpart (noted per commit),
   `n/a-electron` for the Electron/React desktop tree and the eval documentation that describes its
   removed harness, and `N/A` for Python-only, contributor-map, and other edits with no runtime
-  surface.
+  surface (`n/a-python-rpc` and `n/a-python-linter` note Python-only edits whose behavior the Rust
+  workspace already runs directly).
 
 ## Recent upstream disposition log
 
 | Upstream range | Commits / files | Disposition | Summary and Rust exposure note |
 |---|---|---|---|
+| `d6d2733c845b..09d19b2c11b4` | 31 commits: 17 Electron desktop updater/theme commits (`apps/desktop/*`) (`apps/desktop/*`); 2 security hardening commits (`#176098`, `#176099`); 6 Python `code_execution_rpc.py` surrogate and unbounded `readline()` commits; 1 Python shell-out post-write linter commit (`#176130`); 1 doc edit; 4 merge commits | `n/a-electron` / `already-covered` / `n/a-python-rpc` / `n/a-python-linter` / `N/A` | The 11 Electron desktop Linux AppImage auto-updater commits are `n/a-electron` with no Rust or web runtime counterpart. The 2 security hardening commits are `already-covered`: `#176098` child-environment credential filtering is enforced by the `.env_clear()` child-spawn environment stripping in `crates/hermes-terminal`, and `#176099` no-redirect HTTP clients are already enforced with `reqwest::redirect::Policy::none()` in the DNS-pinned platform and provider clients. The 6 Python `code_execution_rpc.py` commits (surrogate handling and unbounded `readline()`) are `n/a-python-rpc` because `crates/hermes-sandbox/src/kernel.rs` runs bounded UTF-8 execution directly with no RPC surrogate, and the 1 Python shell-out post-write linter commit (`#176130`) is `n/a-python-linter` because the Rust `fs_tools.rs` performs pure-Rust in-process edits; the doc edit and 4 merge commits add no runtime surface. Landed alongside this sync: native Signal SSE, Google Chat RS256 service-account JWT, DMARC-verified pure-Rust TLS IMAP/SMTP Email, encrypted Feishu/WeCom AES-256-CBC callbacks, the macOS `CuaDriver.app` daemon lifecycle in `ComputerUseTool`, and shell/IFS/xargs approval hardening. Zero Python runtime files added. |
 | `789b19489a70..d6d2733c845b` | 1 commit, 2 files (`tests/_fixtures/pooled_state_reset.py`, `tests/scripts/test_pooled_state_reset.py`) | `N/A` | Python pooled-pytest signal-handler reset fixture (`d6d2733c845b`). No Rust runtime counterpart (Cargo runs isolated Rust test binaries without a shared Python worker pool); synced alongside the macOS dot-symlink chain test canonicalization fix (`13530dd4d629`). Zero Python runtime files added. |
 | `66406086c0b4..789b19489a70` | 1 commit, 2 files (`apps/desktop/src/api/{client.ts,canonical-attach-admission.test.ts}`, `#176045`) | `n/a-electron` | Electron desktop client fix rewriting segment parent IDs to the resumed owner before canonical mutations (`789b19489a70`, `#176045`). No Rust or web runtime counterpart in this workspace (gateway segment-owner resolution already lives in `crates/hermes-gateway/src/{server.rs,ws_rpc.rs}`); landed native gateway loops for Google Chat, Weixin, and QQ (14 native loops, 0 relay-only routes), shell approval and CLI export/redaction hardening, direct installer SBOM cosign verification, macOS CI concurrency bounds, `CHANGELOG.md` and `.github/release.yml`, and JSON-RPC frame validation tests alongside this sync. Zero Python runtime files added. |
 | `4f19896848cf..66406086c0b4` | 19 commits (`07204bfcd5e..66406086c0b4`): bounded session transcript visible-ends reads and writer fallback (`07204bfcd5e`, `6c89b3078f5`, `455729aa70a`, `b3884a82cf6`), checkpoint directory-listing cache, bounds walk, and pre-rollback fresh count (`ae2dfea29aa`, `66af28172a1`, `240d7ec8203`, `f88a8e811c8`, `b2152c5d99c`, `234ec858237`), CLI lost-stdout clean exit (`9dd4f051ee8`), Electron pinned-chat sidebar and ghost-pruning fix (`393773ea0e6`), upstream Python plugin YAML parse cache (`1e7c8b2fe37`), Python compaction timeout-streak DB column (`52d9205af38`), Python git-tag stable-channel update retries (`56fa9251156`), and Python git-clone `scripts/install.sh` progress updates (`c88f10c15f8..66406086c0b4`) | `ported` / `n/a-electron` / `N/A` | Bounded transactional session visible-ends reads with newest-tail byte priority, snapshot/writer fallback, and secret-before-cap redaction (`crates/hermes-storage/src/{lib.rs,models.rs,store.rs}`, `crates/hermes-tools/src/state_tools.rs`, `crates/hermes-tools/tests/session_search_read_shape.rs`), bounded checkpoint listing cache with `.gitignore` cache keys, raw `..` and interior-symlink ledger rejection, and fresh pre-rollback recounts (`crates/hermes-agent/src/checkpoints.rs`), and clean exit on `BrokenPipe` / Unix `EIO` (`src/main.rs`) are ported in pure Rust alongside smart-approval case parsing, path fallback, structured redaction, and fanout outcome hardening (`crates/hermes-security/src/{path.rs,smart_approval.rs}`, `crates/hermes-agent/src/{redact_structured.rs,fanout_outcomes.rs}`); the Electron sidebar/ghost-pruning edit (`393773ea0e6`), Python git-clone installer progress (`c88f10c..6640608`), Python R2/git-tag channel resolver (`56fa925`), Python YAML parse cache (`1e7c8b2`), and Python `commit_fence_cancelled` DB column (`52d9205`) have no Rust runtime counterpart (`n/a-electron` / `N/A`). Zero Python runtime files added. |
