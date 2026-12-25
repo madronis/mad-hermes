@@ -325,7 +325,7 @@ impl StepBatch {
         }
         if object
             .keys()
-            .any(|key| !matches!(key.as_str(), "action" | "steps"))
+            .any(|key| !matches!(key.as_str(), "action" | "steps" | "capture_after"))
         {
             return Err(BatchValidationError::batch(
                 BatchValidationErrorKind::UnsupportedField,
@@ -767,6 +767,19 @@ impl BatchReceipt {
     #[must_use]
     pub const fn succeeded(&self) -> bool {
         self.failed_step.is_none()
+    }
+
+    /// Whether the last step sent its input and got an answer for it.
+    ///
+    /// A capture taken now shows the effect of that input. A step that failed
+    /// sent nothing to observe, and one whose reply was lost cannot be
+    /// described by a screen captured after it.
+    #[must_use]
+    pub fn last_input_delivered(&self) -> bool {
+        self.error_kind.is_none()
+            && self.steps.last().is_some_and(|last| {
+                last.step == self.total && last.verdict != StepVerdict::Uncertain
+            })
     }
 
     /// Convert the receipt to a compact tool-facing JSON object.
@@ -1377,6 +1390,87 @@ mod tests {
         assert_eq!(output["verdict"], "uncertain");
         assert_eq!(output["next_step"], "fresh_state");
         assert_eq!(output["note"], UNCERTAIN_OUTCOME_NOTE);
+    }
+
+    #[tokio::test]
+    async fn only_the_last_step_of_a_delivered_batch_can_be_observed() {
+        let batch = valid_batch(&json!([
+            {"action": "key", "key": "Enter"},
+            {"action": "key", "key": "Space"}
+        ]));
+
+        // Every step answered, so the screen now shows the last input's effect.
+        let receipt = run_steps(&batch, &RecordingDispatcher::default(), &AllowAllLease)
+            .await
+            .unwrap();
+        assert!(receipt.last_input_delivered());
+
+        // A last step that did not land still sent its input.
+        let dispatcher = RecordingDispatcher::with_outcomes([
+            Ok(StepVerdict::Ok),
+            Ok(StepVerdict::SuspectedNoop),
+        ]);
+        let receipt = run_steps(&batch, &dispatcher, &AllowAllLease)
+            .await
+            .unwrap();
+        assert!(!receipt.succeeded());
+        assert!(receipt.last_input_delivered());
+
+        // A failed last step sent nothing there is to observe.
+        let dispatcher =
+            RecordingDispatcher::with_outcomes([Ok(StepVerdict::Ok), Err(StepErrorKind::Backend)]);
+        let receipt = run_steps(&batch, &dispatcher, &AllowAllLease)
+            .await
+            .unwrap();
+        assert!(!receipt.last_input_delivered());
+
+        // A batch that stopped before its last step never sent that input.
+        let dispatcher = RecordingDispatcher::with_outcomes([Ok(StepVerdict::SuspectedNoop)]);
+        let receipt = run_steps(&batch, &dispatcher, &AllowAllLease)
+            .await
+            .unwrap();
+        assert_eq!(receipt.completed, 0);
+        assert!(!receipt.last_input_delivered());
+
+        // A lost reply is not described by a screen captured afterwards.
+        let dispatcher =
+            RecordingDispatcher::with_outcomes([Ok(StepVerdict::Ok), Ok(StepVerdict::Uncertain)]);
+        let receipt = run_steps(&batch, &dispatcher, &AllowAllLease)
+            .await
+            .unwrap();
+        assert_eq!(receipt.verdict, Some(StepVerdict::Uncertain));
+        assert!(!receipt.last_input_delivered());
+
+        // A batch that ran out of time before its last step.
+        let receipt = run_steps_with_deadlines(
+            &batch,
+            &RecordingDispatcher::default(),
+            &AllowAllLease,
+            Duration::from_secs(30),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.error_kind, Some(StepErrorKind::Timeout));
+        assert!(!receipt.last_input_delivered());
+    }
+
+    #[test]
+    fn a_batch_may_ask_for_a_capture_after_its_last_step() {
+        let args = json!({
+            "action": "run_steps",
+            "steps": [{"action": "key", "key": "Enter"}],
+            "capture_after": true
+        });
+        let batch = StepBatch::preflight(&args, viewport()).unwrap();
+        assert_eq!(batch.steps().len(), 1);
+
+        let error = StepBatch::preflight(
+            &json!({"action": "run_steps", "steps": [{"action": "key", "key": "Enter"}], "capture": true}),
+            viewport(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), BatchValidationErrorKind::UnsupportedField);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 pub mod cdp;
 pub mod computer_use_controls;
+pub mod computer_use_followup;
 pub mod cua_driver;
 pub mod dialog;
 pub mod exec_harness;

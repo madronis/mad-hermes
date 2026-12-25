@@ -15,10 +15,11 @@ use hermes_tools::{Tool, ToolContext, ToolResult};
 // fields stays stable now that the contract lives in `hermes-tools`.
 pub use hermes_tools::{SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
+use crate::computer_use_followup::{MissingObservation, missing_observation};
 use crate::cua_driver::{
     CuaDaemonProbeBudget, CuaDriverContractStatus, CuaDriverPlatform, CuaDriverProcessRunner,
     CuaOrphanReaperReport, EmbeddedCuaDaemon, EmbeddedCuaDaemonConfig, EmbeddedCuaDaemonController,
@@ -32,7 +33,7 @@ use crate::run_steps::{
     BatchStep, LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepBatch,
     StepDispatcher, StepErrorKind, StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps as execute_steps,
 };
-use crate::screenshot_dedup::{FrameKey, ScreenshotDelivery, ScreenshotLedger};
+use crate::screenshot_dedup::{DeliveryTicket, FrameKey, ScreenshotDelivery, ScreenshotLedger};
 use crate::{
     BrowserSessionManager, BrowserUrlPolicy, CdpConfig, CdpTransport, DEFAULT_MAX_PAYLOAD_BYTES,
     DialogState, MAX_DOM_SNAPSHOT_CHARS, VaultPreviewRedactor, Viewport,
@@ -63,6 +64,10 @@ const SCREEN_UNCHANGED_NOTE: &str = "Screen unchanged since the previous capture
 
 /// Longest redacted failure detail carried by an uncertain input outcome.
 const MAX_UNCERTAIN_DETAIL_CHARS: usize = 512;
+
+/// Argument asking an input action for a capture of the screen once its input
+/// is on its way.
+const CAPTURE_AFTER_FIELD: &str = "capture_after";
 
 /// Hard pre-redaction read cap, in bytes, for the raw DOM HTML behind one
 /// snapshot of at most `max_chars` characters.
@@ -1709,6 +1714,19 @@ fn process_environment() -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Screen state observed after an input was delivered.
+enum FollowUpObservation {
+    /// A frame the model can look at, or one this session was already shown.
+    Seen {
+        /// Result fields describing the frame.
+        fields: Map<String, Value>,
+        /// Delivery ticket of a carried frame, pending confirmation.
+        ticket: Option<DeliveryTicket>,
+    },
+    /// Nothing the model can look at reached the result.
+    Missing(MissingObservation),
+}
+
 /// Coordinate-bounded, secret-safe desktop and browser computer-use tool.
 ///
 /// An optional [`CuaDriverHost`] can be attached with
@@ -1981,6 +1999,126 @@ impl ComputerUseTool {
             .map_err(|error| HermesError::Cancelled(error.to_string()))
     }
 
+    /// Attach the follow-up observation an input action asked for.
+    ///
+    /// The capture runs while the input lock held by `execute_action` is
+    /// still held, so no later input can change the screen between the input
+    /// and the capture that shows its effect.
+    async fn follow_up(
+        &self,
+        capture_after: bool,
+        result: ToolResult,
+        ctx: &ToolContext,
+    ) -> HermesResult<ToolResult> {
+        if !capture_after {
+            return Ok(result);
+        }
+        let observation = self.observe_after_input(ctx).await?;
+        let (metadata, has_image, ticket) = match observation {
+            FollowUpObservation::Seen { fields, ticket } => {
+                let mut metadata = match result.metadata {
+                    Value::Object(metadata) => metadata,
+                    _ => Map::new(),
+                };
+                let has_image = fields.contains_key("image_base64");
+                metadata.extend(fields);
+                (Value::Object(metadata), has_image, ticket)
+            }
+            FollowUpObservation::Missing(missing) => {
+                (missing_observation(result.metadata, &missing), false, None)
+            }
+        };
+        match self.render_follow_up(metadata, has_image, ctx) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                // A result that could not be built never reaches the model,
+                // so its frame must not count as delivered.
+                if let Some(ticket) = ticket {
+                    ticket.abandon();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Capture the screen after an input was delivered.
+    ///
+    /// A frame is evidence only when it reaches the model or repeats one this
+    /// session was already shown. A frame taken after a takeover reaches
+    /// neither the model nor the ledger.
+    async fn observe_after_input(&self, ctx: &ToolContext) -> HermesResult<FollowUpObservation> {
+        let image = match self.backend.screenshot(false).await {
+            Ok(image) => image,
+            Err(error) => {
+                return Ok(FollowUpObservation::Missing(
+                    MissingObservation::capture_failed(&error),
+                ));
+            }
+        };
+        if let Err(error) = ensure_bounded_screenshot(&image) {
+            return Ok(FollowUpObservation::Missing(
+                MissingObservation::capture_failed(&error),
+            ));
+        }
+        if let Err(error) = self.check_lease() {
+            self.screenshots.forget(ctx.session_id.as_str());
+            return Err(error);
+        }
+        if image.is_empty() {
+            return Ok(FollowUpObservation::Missing(MissingObservation::Empty));
+        }
+        let mut fields = Map::new();
+        let mut ticket = None;
+        match self
+            .screenshots
+            .observe(ctx.session_id.as_str(), FrameKey::new(&image, "viewport"))
+        {
+            ScreenshotDelivery::Omit { .. } => {
+                fields.insert("screen_unchanged".to_owned(), Value::Bool(true));
+                fields.insert(
+                    "note".to_owned(),
+                    Value::String(SCREEN_UNCHANGED_NOTE.to_owned()),
+                );
+            }
+            ScreenshotDelivery::Deliver(delivery) => {
+                if delivery.is_tracked() {
+                    fields.insert(
+                        SCREENSHOT_DELIVERY_PENDING_FIELD.to_owned(),
+                        Value::Bool(true),
+                    );
+                    fields.insert(
+                        SCREENSHOT_DELIVERY_TICKET_FIELD.to_owned(),
+                        Value::String(delivery.id().to_owned()),
+                    );
+                }
+                fields.insert(
+                    "mime_type".to_owned(),
+                    Value::String("image/png".to_owned()),
+                );
+                fields.insert("image_base64".to_owned(), Value::String(image));
+                ticket = Some(delivery);
+            }
+        }
+        Ok(FollowUpObservation::Seen { fields, ticket })
+    }
+
+    /// Redact a result carrying a follow-up observation.
+    ///
+    /// The pixels of a carried frame stay exempt from redaction, exactly as
+    /// for a plain screenshot.
+    fn render_follow_up(
+        &self,
+        metadata: Value,
+        has_image: bool,
+        ctx: &ToolContext,
+    ) -> HermesResult<ToolResult> {
+        if has_image {
+            redacted_screenshot_output(metadata, &self.redactor, &ctx.secrets)
+        } else {
+            self.redacted_output(metadata, ctx)
+        }
+    }
+
     async fn execute_action(
         &self,
         action: &str,
@@ -1997,6 +2135,13 @@ impl ComputerUseTool {
                 | "key"
                 | "scroll"
         );
+        // Checked before any input leaves, so a malformed request never
+        // delivers input it cannot then observe.
+        let capture_after = if input_action {
+            optional_bool(args, CAPTURE_AFTER_FIELD)?.unwrap_or(false)
+        } else {
+            false
+        };
         // Hold the exclusive input lock across the lease check, backend dispatch,
         // and verdict drain so a single input can never interleave with a batch
         // or another single input. `run_steps` acquires the same lock inside
@@ -2020,7 +2165,9 @@ impl ComputerUseTool {
         // later action or batch, then report a lost reply in this result.
         let verdict = self.backend.take_last_verdict();
         match result {
-            Ok(result) if verdict != StepVerdict::Uncertain => Ok(result),
+            Ok(result) if verdict != StepVerdict::Uncertain => {
+                self.follow_up(capture_after, result, ctx).await
+            }
             Ok(result) => self.uncertain_input_result(result, None, ctx),
             Err(error) if verdict == StepVerdict::Uncertain => {
                 // The call could not answer and cannot say whether the input
@@ -2121,18 +2268,25 @@ impl ComputerUseTool {
         let _ = self.backend.take_last_verdict();
         let batch = StepBatch::preflight(args, self.viewport)
             .map_err(|error| HermesError::Validation(error.to_string()))?;
+        let capture_after = optional_bool(args, CAPTURE_AFTER_FIELD)?.unwrap_or(false);
         let dispatcher = ComputerUseStepDispatcher { tool: self, ctx };
         let receipt = execute_steps(&batch, &dispatcher, self.lease_fence.as_ref())
             .await
             .map_err(|error| HermesError::Cancelled(error.to_string()))?;
         let failed = !receipt.succeeded();
         let mut result = self.redacted_output(receipt.to_json(), ctx)?;
+        // Only the last step takes the batch's capture, and only once its
+        // input was delivered: a screen captured after input that did not
+        // land would look like the effect of that input.
+        if capture_after && receipt.last_input_delivered() {
+            result = self.follow_up(capture_after, result, ctx).await?;
+        }
         result.is_error = failed;
         Ok(result)
     }
 
     async fn mouse_move(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
-        ensure_fields(args, &["action", "x", "y"])?;
+        ensure_fields(args, &["action", "x", "y", CAPTURE_AFTER_FIELD])?;
         let (x, y) = self.coordinates(args)?;
         self.backend.mouse_move(x, y).await?;
         self.redacted_output(json!({"action": "mouse_move", "x": x, "y": y}), ctx)
@@ -2146,7 +2300,7 @@ impl ComputerUseTool {
         click_count: u8,
         action: &str,
     ) -> HermesResult<ToolResult> {
-        ensure_fields(args, &["action", "x", "y"])?;
+        ensure_fields(args, &["action", "x", "y", CAPTURE_AFTER_FIELD])?;
         let (x, y) = self.coordinates(args)?;
         self.backend.click(x, y, button, click_count).await?;
         self.redacted_output(
@@ -2162,7 +2316,7 @@ impl ComputerUseTool {
     }
 
     async fn type_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
-        ensure_fields(args, &["action", "text"])?;
+        ensure_fields(args, &["action", "text", CAPTURE_AFTER_FIELD])?;
         let text = required_text(args, "text", MAX_DOM_SNAPSHOT_CHARS)?;
         self.backend.type_text(text).await?;
         self.redacted_output(
@@ -2172,7 +2326,7 @@ impl ComputerUseTool {
     }
 
     async fn key_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
-        ensure_fields(args, &["action", "key"])?;
+        ensure_fields(args, &["action", "key", CAPTURE_AFTER_FIELD])?;
         let raw = args.get("key").and_then(Value::as_str).ok_or_else(|| {
             HermesError::Validation("'key' must be a non-empty string".to_owned())
         })?;
@@ -2182,7 +2336,17 @@ impl ComputerUseTool {
     }
 
     async fn scroll_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
-        ensure_fields(args, &["action", "x", "y", "delta_x", "delta_y"])?;
+        ensure_fields(
+            args,
+            &[
+                "action",
+                "x",
+                "y",
+                "delta_x",
+                "delta_y",
+                CAPTURE_AFTER_FIELD,
+            ],
+        )?;
         let (x, y) = self.coordinates(args)?;
         let delta_x = optional_f64(args, "delta_x")?.unwrap_or(0.0);
         let delta_y = optional_f64(args, "delta_y")?.unwrap_or(0.0);
@@ -2435,6 +2599,10 @@ impl Tool for ComputerUseTool {
                 "delta_y": {"type": "number", "minimum": -MAX_SCROLL_DELTA, "maximum": MAX_SCROLL_DELTA},
                 "full_page": {"type": "boolean"},
                 "annotation": {"type": "string", "maxLength": MAX_ANNOTATION_CHARS},
+                "capture_after": {
+                    "type": "boolean",
+                    "description": "Capture the screen once the input is on its way, or after the last step of a batch, and report it next to the delivery facts."
+                },
                 "steps": {
                     "type": "array",
                     "items": {
@@ -3135,6 +3303,9 @@ mod tests {
     use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
     use tempfile::TempDir;
 
+    use crate::computer_use_followup::MISSING_OBSERVATION_HINT;
+    use crate::run_steps::{AllowAllLease, StepAbort};
+
     #[test]
     fn browser_contract_exposes_every_action() {
         let tool = BrowserTool::new(
@@ -3641,6 +3812,112 @@ mod tests {
         }
     }
 
+    /// Follow-up capture a [`FollowUpBackend`] hands back.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Capture {
+        /// A complete frame.
+        Frame(&'static str),
+        /// No pixels at all.
+        Empty,
+        /// A failure carrying detail that must stay out of a result.
+        Fails,
+    }
+
+    impl Default for Capture {
+        fn default() -> Self {
+            Self::Frame(PNG_FRAME_A)
+        }
+    }
+
+    /// Desktop backend with a scripted follow-up capture and input verdicts.
+    #[derive(Default)]
+    struct FollowUpBackend {
+        inputs: AtomicUsize,
+        captures: AtomicUsize,
+        verdicts: std::sync::Mutex<std::collections::VecDeque<StepVerdict>>,
+        capture: std::sync::Mutex<Capture>,
+    }
+
+    impl FollowUpBackend {
+        fn set_capture(&self, capture: Capture) {
+            *self.capture.lock().unwrap() = capture;
+        }
+
+        fn inputs(&self) -> usize {
+            self.inputs.load(Ordering::SeqCst)
+        }
+
+        fn captures(&self) -> usize {
+            self.captures.load(Ordering::SeqCst)
+        }
+
+        fn queue_verdicts(&self, verdicts: impl IntoIterator<Item = StepVerdict>) {
+            self.verdicts.lock().unwrap().extend(verdicts);
+        }
+    }
+
+    #[async_trait]
+    impl DesktopBackend for FollowUpBackend {
+        async fn mouse_move(&self, _x: f64, _y: f64) -> HermesResult<()> {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn click(
+            &self,
+            _x: f64,
+            _y: f64,
+            _button: MouseButton,
+            _click_count: u8,
+        ) -> HermesResult<()> {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn type_text(&self, _text: &str) -> HermesResult<()> {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn key(&self, _key: &str) -> HermesResult<()> {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn scroll(&self, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> HermesResult<()> {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn screenshot(&self, _full_page: bool) -> HermesResult<String> {
+            self.captures.fetch_add(1, Ordering::SeqCst);
+            let capture = *self.capture.lock().unwrap();
+            match capture {
+                Capture::Frame(frame) => Ok(frame.to_owned()),
+                Capture::Empty => Ok(String::new()),
+                Capture::Fails => Err(HermesError::Provider(
+                    "capture failed for driver-secret-7788 at a private window".to_owned(),
+                )),
+            }
+        }
+
+        async fn annotate_preview(
+            &self,
+            _annotation: &str,
+            _full_page: bool,
+        ) -> HermesResult<String> {
+            Ok(String::new())
+        }
+
+        fn take_last_verdict(&self) -> StepVerdict {
+            self.verdicts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(StepVerdict::Ok)
+        }
+    }
+
     /// Desktop backend whose input fails after the driver may have run it.
     struct LostReplyThenFailure;
 
@@ -4036,6 +4313,333 @@ mod tests {
         assert_eq!(omitted.metadata["screen_unchanged"], true);
         assert_eq!(omitted.metadata.get("image_base64"), None);
         assert_eq!(omitted.metadata.get(SCREENSHOT_DELIVERY_TICKET_FIELD), None);
+    }
+
+    fn follow_up_tool(backend: &Arc<FollowUpBackend>) -> ComputerUseTool {
+        ComputerUseTool::new(
+            Arc::clone(backend) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        )
+    }
+
+    fn delivery_ticket(result: &ToolResult) -> String {
+        result.metadata[SCREENSHOT_DELIVERY_TICKET_FIELD]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_capture_is_reported_next_to_the_delivery_facts() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        let tool = follow_up_tool(&backend);
+        let click = json!({"action": "left_click", "x": 4, "y": 5, "capture_after": true});
+
+        // An input that did not ask for a capture never takes one.
+        let plain = tool
+            .execute(json!({"action": "left_click", "x": 4, "y": 5}), &ctx)
+            .await
+            .unwrap();
+        assert!(!plain.is_error);
+        assert_eq!(plain.metadata["action"], "left_click");
+        assert_eq!(backend.inputs(), 1);
+        assert_eq!(backend.captures(), 0);
+
+        // One capture is taken after the input, and its frame rides along with
+        // a delivery ticket the caller confirms once the model receives it.
+        let seen = tool.execute(click.clone(), &ctx).await.unwrap();
+        assert!(!seen.is_error);
+        assert_eq!(seen.metadata["action"], "left_click");
+        assert_eq!(seen.metadata["x"], 4.0);
+        assert_eq!(seen.metadata["y"], 5.0);
+        assert_eq!(seen.metadata["image_base64"], PNG_FRAME_A);
+        assert_eq!(seen.metadata["mime_type"], "image/png");
+        assert_eq!(seen.metadata[SCREENSHOT_DELIVERY_PENDING_FIELD], true);
+        assert_eq!(backend.inputs(), 2);
+        assert_eq!(backend.captures(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&seen.output).unwrap(),
+            seen.metadata
+        );
+        let ticket = delivery_ticket(&seen);
+        assert!(tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &ticket));
+
+        // A frame this session was already shown is evidence as well: the
+        // delivery facts stay, the unchanged screen is named and no image is
+        // sent again.
+        let unchanged = tool.execute(click, &ctx).await.unwrap();
+        assert!(!unchanged.is_error);
+        assert_eq!(unchanged.metadata["action"], "left_click");
+        assert_eq!(unchanged.metadata["x"], 4.0);
+        assert_eq!(unchanged.metadata["screen_unchanged"], true);
+        assert_eq!(unchanged.metadata["note"], SCREEN_UNCHANGED_NOTE);
+        assert_eq!(unchanged.metadata.get("image_base64"), None);
+        assert_eq!(unchanged.metadata.get("observation_error"), None);
+        assert_eq!(
+            serde_json::from_str::<Value>(&unchanged.output).unwrap(),
+            unchanged.metadata
+        );
+        assert_eq!(backend.inputs(), 3);
+        assert_eq!(backend.captures(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_missing_follow_up_capture_is_reported_without_its_detail() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        let tool = follow_up_tool(&backend);
+        let click = json!({"action": "left_click", "x": 4, "y": 5, "capture_after": true});
+
+        // The capture failed after the input was delivered. The result is not
+        // an error, keeps every delivery fact and names only the category of
+        // the failure, never its detail.
+        backend.set_capture(Capture::Fails);
+        let failed = tool.execute(click.clone(), &ctx).await.unwrap();
+        assert!(!failed.is_error);
+        assert_eq!(failed.metadata["action"], "left_click");
+        assert_eq!(failed.metadata["x"], 4.0);
+        assert_eq!(failed.metadata["button"], "left");
+        assert_eq!(
+            failed.metadata["observation_error"],
+            "Follow-up capture failed (Provider)"
+        );
+        assert_eq!(failed.metadata["hint"], MISSING_OBSERVATION_HINT);
+        assert_eq!(failed.metadata.get("image_base64"), None);
+        assert!(
+            !failed.output.contains("driver-secret-7788"),
+            "{}",
+            failed.output
+        );
+        assert!(
+            !failed.output.contains("private window"),
+            "{}",
+            failed.output
+        );
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+
+        // The capture came back with nothing to look at.
+        backend.set_capture(Capture::Empty);
+        let empty = tool.execute(click, &ctx).await.unwrap();
+        assert!(!empty.is_error);
+        assert_eq!(empty.metadata["action"], "left_click");
+        assert_eq!(
+            empty.metadata["observation_error"],
+            "Follow-up capture showed no image or controls"
+        );
+        assert_eq!(empty.metadata["hint"], MISSING_OBSERVATION_HINT);
+        assert_eq!(empty.metadata.get("screen_unchanged"), None);
+        assert_eq!(empty.metadata.get("image_base64"), None);
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+        assert_eq!(backend.inputs(), 2);
+        assert_eq!(backend.captures(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_missing_follow_up_keeps_a_stopped_batch_outcome() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        // The batch drains one verdict before its first step.
+        backend.queue_verdicts([StepVerdict::SuspectedNoop, StepVerdict::SuspectedNoop]);
+        backend.set_capture(Capture::Fails);
+        let tool = follow_up_tool(&backend);
+
+        // The input was delivered but did not land, and its capture failed.
+        // The batch still reports where it stopped and why the step stopped it.
+        let result = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [{"action": "left_click", "x": 4, "y": 5}],
+                    "capture_after": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.metadata["completed"], 0);
+        assert_eq!(result.metadata["failed_step"], 1);
+        assert_eq!(result.metadata["verdict"], "suspected_noop");
+        assert_eq!(result.metadata["steps"][0]["verdict"], "suspected_noop");
+        assert_eq!(
+            result.metadata["observation_error"],
+            "Follow-up capture failed (Provider)"
+        );
+        assert_eq!(result.metadata["hint"], MISSING_OBSERVATION_HINT);
+        assert!(
+            !result.output.contains("driver-secret-7788"),
+            "{}",
+            result.output
+        );
+        assert_eq!(backend.inputs(), 1);
+        assert_eq!(backend.captures(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_takes_its_capture_after_the_last_delivered_step() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        let tool = follow_up_tool(&backend);
+        let batch = json!({
+            "action": "run_steps",
+            "steps": [{"action": "left_click", "x": 4, "y": 5}, {"action": "key", "key": "Enter"}],
+            "capture_after": true
+        });
+
+        // Both inputs were delivered, and one capture reports the final screen.
+        let seen = tool.execute(batch.clone(), &ctx).await.unwrap();
+        assert!(!seen.is_error);
+        assert_eq!(seen.metadata["completed"], 2);
+        assert_eq!(seen.metadata["image_base64"], PNG_FRAME_A);
+        assert_eq!(backend.inputs(), 2);
+        assert_eq!(backend.captures(), 1);
+        assert!(
+            tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &delivery_ticket(&seen))
+        );
+
+        // A step that did not land ends the batch at its last step. That input
+        // was delivered, so its capture is taken: the screen repeats the frame
+        // this session was shown, which is reported instead of the pixels.
+        backend.queue_verdicts([StepVerdict::Ok, StepVerdict::Ok, StepVerdict::SuspectedNoop]);
+        let stopped = tool.execute(batch, &ctx).await.unwrap();
+        assert!(stopped.is_error);
+        assert_eq!(stopped.metadata["completed"], 1);
+        assert_eq!(stopped.metadata["failed_step"], 2);
+        assert_eq!(stopped.metadata["verdict"], "suspected_noop");
+        assert_eq!(stopped.metadata["screen_unchanged"], true);
+        assert_eq!(stopped.metadata.get("image_base64"), None);
+        assert_eq!(backend.captures(), 2);
+        assert_eq!(backend.inputs(), 4);
+    }
+
+    #[tokio::test]
+    async fn capture_after_must_be_a_boolean_and_only_follows_input() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        let tool = follow_up_tool(&backend);
+
+        let schema = tool.parameters_schema();
+        assert_eq!(schema["properties"]["capture_after"]["type"], "boolean");
+        assert_eq!(schema["additionalProperties"], false);
+
+        // A malformed request is refused before any input leaves.
+        for args in [
+            json!({"action": "left_click", "x": 1, "y": 2, "capture_after": "yes"}),
+            json!({"action": "type", "text": "abc", "capture_after": "yes"}),
+            json!({"action": "scroll", "x": 1, "y": 2, "delta_y": 10.0, "capture_after": "yes"}),
+            json!({"action": "screenshot", "capture_after": true}),
+            json!({"action": "annotate_preview", "annotation": "note", "capture_after": true}),
+            json!({"action": "run_steps", "steps": [{"action": "key", "key": "Enter"}], "capture_after": "yes"}),
+        ] {
+            let error = tool.execute(args.clone(), &ctx).await.unwrap_err();
+            assert!(
+                matches!(error, HermesError::Validation(_)),
+                "{args}: {error}"
+            );
+        }
+        assert_eq!(backend.inputs(), 0);
+        assert_eq!(backend.captures(), 0);
+
+        // An absent or null value asks for no capture.
+        for args in [
+            json!({"action": "key", "key": "Enter"}),
+            json!({"action": "key", "key": "Enter", "capture_after": null}),
+            json!({"action": "key", "key": "Enter", "capture_after": false}),
+        ] {
+            let plain = tool.execute(args, &ctx).await.unwrap();
+            assert!(!plain.is_error);
+            assert_eq!(plain.metadata.get("image_base64"), None);
+        }
+        assert_eq!(backend.inputs(), 3);
+        assert_eq!(backend.captures(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_input_whose_reply_was_lost_gets_no_follow_up_capture() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        // One verdict for the single action, then the batch's drain and steps.
+        backend.queue_verdicts([
+            StepVerdict::Uncertain,
+            StepVerdict::Ok,
+            StepVerdict::Ok,
+            StepVerdict::Uncertain,
+        ]);
+        let tool = follow_up_tool(&backend);
+
+        // The input may have landed, but its outcome is unknown and a screen
+        // captured now would be read as a description of that outcome.
+        let result = tool
+            .execute(
+                json!({"action": "left_click", "x": 4, "y": 5, "capture_after": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.metadata["outcome"], "unknown");
+        assert_eq!(result.metadata["next_step"], "fresh_state");
+        assert_eq!(result.metadata.get("observation_error"), None);
+        assert_eq!(backend.captures(), 0);
+
+        // The same holds for a batch whose last step lost its reply.
+        let batch = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [{"action": "key", "key": "Enter"}, {"action": "key", "key": "Space"}],
+                    "capture_after": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(batch.is_error);
+        assert_eq!(batch.metadata["verdict"], "uncertain");
+        assert_eq!(batch.metadata.get("image_base64"), None);
+        assert_eq!(backend.captures(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_frame_captured_after_a_takeover_reaches_neither_the_model_nor_the_ledger() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        // The lease holds for the input and is lost by the time the capture
+        // returns.
+        let checks = Arc::new(AtomicUsize::new(0));
+        let fence = {
+            let checks = Arc::clone(&checks);
+            move || {
+                if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(StepAbort::HumanHasControl { completed: 0 })
+                }
+            }
+        };
+        let tool = follow_up_tool(&backend).with_lease_fence(Arc::new(fence));
+        let click = json!({"action": "left_click", "x": 4, "y": 5, "capture_after": true});
+
+        let error = tool.execute(click.clone(), &ctx).await.unwrap_err();
+        assert!(matches!(error, HermesError::Cancelled(_)), "{error}");
+        assert_eq!(backend.captures(), 1, "the input left before the takeover");
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+
+        // The dropped frame left nothing behind: once control is back, the
+        // same pixels are delivered instead of noted as already shown.
+        let resumed = tool.clone().with_lease_fence(Arc::new(AllowAllLease));
+        let seen = resumed.execute(click, &ctx).await.unwrap();
+        assert_eq!(seen.metadata["image_base64"], PNG_FRAME_A);
+        assert_eq!(seen.metadata.get("screen_unchanged"), None);
     }
 
     #[tokio::test]
