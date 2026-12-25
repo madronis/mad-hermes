@@ -24,6 +24,9 @@
 //!   headers, refuses obsolete folding, and fails closed unless
 //!   `EMAIL_TRUST_FROM_HEADER_ENV` is exactly `true`.
 
+mod email_mailbox;
+pub use email_mailbox::*;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Mutex, RwLock};
