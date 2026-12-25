@@ -7356,7 +7356,11 @@ impl AIAgent {
         checkpoint_state: &mut TurnCheckpointState<'_>,
     ) -> HermesResult<(Message, bool)> {
         let started = Instant::now();
+        let registry = self.tool_registry_for_session(session_id);
         let mut preview_value = call.arguments.clone();
+        if let Some(tool) = registry.get(&call.name) {
+            tool.redact_preview_arguments(&mut preview_value);
+        }
         redact_json_value(&mut preview_value, Some(self.secrets.as_ref()));
         let summary = self.redacted_preview(&preview_value.to_string(), 240);
         self.emit_for_session(
@@ -7372,7 +7376,6 @@ impl AIAgent {
         // (for example read-only plan mode) evaluate upstream aliases such as
         // `execute_code` under their canonical target while avoiding a clone
         // when no interceptors are installed or the name is unchanged.
-        let registry = self.tool_registry_for_session(session_id);
         let policy = registry.policy_name(&call.name);
         let plan_gate = self
             .plan_mode

@@ -242,6 +242,13 @@ pub trait Tool: Send + Sync {
         ToolOutputClass::GeneralOutput
     }
 
+    /// Remove input secrets from a cloned argument preview before it is shown.
+    ///
+    /// This hook never changes the arguments used for execution. Implementations
+    /// should redact only tool-specific typed input or source text that generic
+    /// credential matching cannot recognize; the default leaves previews intact.
+    fn redact_preview_arguments(&self, _arguments: &mut serde_json::Value) {}
+
     /// JSON Schema describing the accepted argument object.
     fn parameters_schema(&self) -> serde_json::Value;
 
