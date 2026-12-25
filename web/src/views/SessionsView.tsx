@@ -11,7 +11,11 @@ import {
 } from "lucide-react";
 import type React from "react";
 import { useEffect, useId, useRef, useState } from "react";
-import { MAX_MODEL_NAME_BYTES, validateModelName } from "@/api/gatewayClient";
+import {
+  type LocalRoomsClient,
+  MAX_MODEL_NAME_BYTES,
+  validateModelName,
+} from "@/api/gatewayClient";
 import type {
   CompactSessionResponse,
   ConnectionState,
@@ -20,6 +24,7 @@ import type {
   SetSessionModelResponse,
   UndoSessionResponse,
 } from "@/api/types";
+import { LocalRoomsPanel } from "@/components/LocalRoomsPanel";
 import { SafeMarkdown } from "@/components/SafeMarkdown";
 import { safeErrorMessage } from "@/lib/errorText";
 import { Alert, Badge, Button, Card, CardContent, CardHeader, CardTitle } from "../ui";
@@ -52,6 +57,8 @@ export interface SessionsViewProps {
   onUndoSession?: (sessionId: string) => Promise<UndoSessionResponse | null>;
   onForkSession?: (sessionId: string) => Promise<unknown>;
   onDeleteSession?: (sessionId: string) => Promise<unknown>;
+  /** When provided, the view shows the local workspace rooms panel. */
+  roomsClient?: LocalRoomsClient | null;
 }
 
 export function SessionsView({
@@ -79,6 +86,7 @@ export function SessionsView({
   onUndoSession,
   onForkSession,
   onDeleteSession,
+  roomsClient = null,
 }: SessionsViewProps): React.JSX.Element {
   const activeModel = selectedModel || availableModels[0] || "";
   const [query, setQuery] = useState("");
@@ -365,7 +373,11 @@ export function SessionsView({
         <Alert description={error} onDismiss={onDismissError} tone="danger" />
       ) : null}
 
-      <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[340px_minmax(0,1fr)]">
+      <div
+        className={`grid min-h-0 flex-1 gap-4 lg:grid-cols-[340px_minmax(0,1fr)] ${
+          roomsClient ? "lg:grid-rows-[minmax(0,1fr)_auto]" : ""
+        }`}
+      >
         <Card className="flex min-h-0 flex-col" surface="surface">
           <CardHeader className="space-y-3 pb-3">
             <div className="flex items-center justify-between gap-2">
@@ -536,7 +548,21 @@ export function SessionsView({
           </CardContent>
         </Card>
 
-        <Card className="flex min-h-0 flex-col" surface="surface">
+        {roomsClient ? (
+          <div className="hermes-scroll max-h-[45%] min-h-0 shrink overflow-y-auto">
+            <LocalRoomsPanel
+              client={roomsClient}
+              connectionState={connectionState}
+              disabled={managedLocked}
+              sessions={sessions}
+            />
+          </div>
+        ) : null}
+
+        <Card
+          className={`flex min-h-0 flex-col${roomsClient ? " lg:row-span-2" : ""}`}
+          surface="surface"
+        >
           <CardHeader className="flex flex-row items-center justify-between gap-3 border-b border-line-subtle pb-3">
             <div className="min-w-0">
               <CardTitle className="truncate text-base">

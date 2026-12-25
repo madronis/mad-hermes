@@ -5,6 +5,7 @@ import {
   clearSessionBearerToken,
   GatewayApiError,
   HermesGatewayClient,
+  type LocalRoomsClient,
   normalizeCronJob,
   normalizeDashboardMemoryEntry,
   normalizeGatewayBaseUrl,
@@ -91,6 +92,8 @@ export interface GatewayDashboardState {
   lastError: string | null;
 
   sessions: SessionMetadata[];
+  /** The live client for the local workspace rooms panel, or none before it exists. */
+  localRoomsClient: LocalRoomsClient | null;
   activeSessionId: string | null;
   messages: Message[];
   loadingSessions: boolean;
@@ -2234,6 +2237,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     latencyMs,
     lastError,
     sessions,
+    localRoomsClient: clientRef.current,
     activeSessionId,
     messages,
     loadingSessions,

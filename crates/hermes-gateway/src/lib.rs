@@ -27,6 +27,7 @@ pub mod prompt_cache_miss;
 pub mod protocol;
 pub mod public_status;
 pub(crate) mod responses_api;
+pub mod rooms;
 pub mod server;
 pub mod session_notifications;
 pub mod slack_socket;
@@ -2517,6 +2518,9 @@ mod tests {
         // `ws:`/`wss:` schemes are permitted in `connect-src`.
         assert!(csp.contains("connect-src 'self'"), "{csp}");
         assert!(csp.contains("style-src 'self'"), "{csp}");
+        // The installable manifest is fetched by the browser itself and may
+        // only come from this origin.
+        assert!(csp.contains("manifest-src 'self'"), "{csp}");
         assert!(csp.contains("img-src 'self' data: blob:"), "{csp}");
         assert!(csp.contains("object-src 'none'"), "{csp}");
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
@@ -2529,6 +2533,7 @@ mod tests {
         // Exactly one directive each, so a second permissive copy cannot hide.
         assert_eq!(csp.matches("connect-src").count(), 1, "{csp}");
         assert_eq!(csp.matches("style-src").count(), 1, "{csp}");
+        assert_eq!(csp.matches("manifest-src").count(), 1, "{csp}");
     }
 
     #[tokio::test]

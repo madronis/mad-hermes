@@ -710,7 +710,11 @@ fn is_nofollow_errno(code: Option<i32>) -> bool {
     code.is_some_and(|raw| CODES.contains(&raw))
 }
 
-/// Open `path` read-only with `O_NOFOLLOW | O_NONBLOCK` on Unix.
+/// Open `path` read-only without following a final symbolic link.
+///
+/// On Unix this is `O_NOFOLLOW | O_NONBLOCK`. On Windows the reparse point
+/// itself is opened instead of being followed, so a caller judges the opened
+/// handle rather than a lookup of the path made before the open.
 pub(crate) fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -721,10 +725,37 @@ pub(crate) fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::Fi
             .custom_flags(unix_nofollow_nonblock_flags())
             .open(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         std::fs::File::open(path)
     }
+}
+
+/// Whether a Windows entry is a symbolic link or another reparse point.
+///
+/// Reparse points are refused as a class: the attribute is carried by the
+/// handle that `open_readonly_nofollow` returns when the path names a link,
+/// so it holds for the opened file itself and cannot be outraced by a later
+/// lookup of the path.
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.file_type().is_symlink()
 }
 
 /// Open `path` as a regular file without following symlinks or blocking on FIFOs.
@@ -732,6 +763,11 @@ pub(crate) fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::Fi
 /// Returns `Ok(None)` when `path` does not exist, and `Err(HermesError::Security)` if
 /// `path` is a symlink, non-regular file (unless `skip_dir` is true and it is a directory),
 /// or swapped between `symlink_metadata` and `open`.
+///
+/// On Unix the swap is detected by comparing the device and inode of the opened
+/// handle with the earlier lookup. On Windows the handle is the reparse point
+/// itself when `path` names one, so the attributes of the opened handle settle
+/// whether `path` is a link, whatever the path was when it was looked up.
 pub fn open_regular_nofollow(
     path: &Path,
     label: &str,
@@ -745,6 +781,13 @@ pub fn open_regular_nofollow(
         Err(err) => return Err(err.into()),
     };
     if lmeta.file_type().is_symlink() {
+        return Err(HermesError::Security(format!(
+            "refusing symlink {label}: {}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    if is_reparse_point(&lmeta) {
         return Err(HermesError::Security(format!(
             "refusing symlink {label}: {}",
             path.display()
@@ -775,6 +818,13 @@ pub fn open_regular_nofollow(
     if !fmeta.is_file() {
         return Err(HermesError::Security(format!(
             "refusing non-regular {label}: {}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    if is_reparse_point(&fmeta) {
+        return Err(HermesError::Security(format!(
+            "refusing symlink {label}: {}",
             path.display()
         )));
     }
@@ -955,6 +1005,43 @@ mod tests {
         assert!(!target.join("child").exists());
         assert!(matches!(
             ensure_private_dir(&root.path().join("level1").join("..").join("escape")),
+            Err(HermesError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn open_regular_nofollow_opens_regular_files_and_refuses_links() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("state.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let (opened, metadata) = super::open_regular_nofollow(&file, "test file", false)
+            .unwrap()
+            .unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(opened.metadata().unwrap().len(), 2);
+        assert!(
+            super::open_regular_nofollow(&root.path().join("absent"), "absent file", false)
+                .unwrap()
+                .is_none()
+        );
+
+        let link = root.path().join("link.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(matches!(
+            super::open_regular_nofollow(&link, "test file", false),
+            Err(HermesError::Security(_))
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+
+        let directory = root.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(
+            super::open_regular_nofollow(&directory, "test directory", true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            super::open_regular_nofollow(&directory, "test directory", false),
             Err(HermesError::Security(_))
         ));
     }
@@ -1209,5 +1296,52 @@ mod tests {
                 "{ordinary:?} must not be reserved"
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod windows_tests {
+    use super::{is_reparse_point, open_readonly_nofollow, open_regular_nofollow};
+    use crate::HermesError;
+
+    #[test]
+    fn open_regular_nofollow_opens_regular_files_and_reports_missing_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("state.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let (opened, metadata) = open_regular_nofollow(&file, "test file", false)
+            .unwrap()
+            .unwrap();
+        assert!(metadata.is_file());
+        assert!(!is_reparse_point(&metadata));
+        assert_eq!(opened.metadata().unwrap().len(), 2);
+        assert!(
+            open_regular_nofollow(&root.path().join("absent"), "absent file", false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn open_regular_nofollow_refuses_a_link_by_the_handle_it_opens() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.json");
+        std::fs::write(&target, b"target").unwrap();
+        let link = root.path().join("link.json");
+        // Creating a file link needs a privilege that the test user may not hold.
+        if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
+            eprintln!("not exercised: this user cannot create file links: {error}");
+            return;
+        }
+
+        // The link itself is opened, never its target.
+        let opened = open_readonly_nofollow(&link).unwrap();
+        assert!(is_reparse_point(&opened.metadata().unwrap()));
+        assert!(matches!(
+            open_regular_nofollow(&link, "test file", false),
+            Err(HermesError::Security(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
     }
 }

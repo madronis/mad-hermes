@@ -21,7 +21,7 @@ use crate::server::{
 };
 
 pub(crate) const INVALID_PARAMS: i64 = -32602;
-const INTERNAL_ERROR: i64 = -32603;
+pub(crate) const INTERNAL_ERROR: i64 = -32603;
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const NOT_FOUND: i64 = -32004;
 const MAX_CATALOG_ENTRIES: usize = 512;
@@ -89,6 +89,7 @@ const READ_METHODS: &[&str] = &[
     "rollback.diff",
     "rollback.list",
     "rollback.session_diff",
+    "room.list",
     "session.context_breakdown",
     "session.control.read",
     "session.events.since",
@@ -114,6 +115,10 @@ const WRITE_METHODS: &[&str] = &[
     "process.kill",
     "process.stop",
     "rollback.restore",
+    "room.create",
+    "room.delete",
+    "room.join",
+    "room.leave",
     "session.resume",
     "skills.manage",
     "skills.reload",
@@ -2124,6 +2129,7 @@ fn dispatch_ws_rpc_read_sessions(
         }
         "usage.bars" => usage_bars(state, conn_id, object),
         "insights.get" => insights(state, conn_id),
+        "room.list" => crate::rooms::room_list(state, conn_id),
         _ => crate::ws_rpc_ops::dispatch_read(method, object, state, conn_id)
             .unwrap_or(Ok(Value::Null)),
     }
@@ -2206,6 +2212,9 @@ pub(crate) async fn handle_ws_rpc_write(
             "skills.reload" => skills_manage(state, object, true).await,
             "session.resume" => resume_session(state, connection, required_session(object)?).await,
             "cron.manage" => cron_manage(state, object, connection.conn_id).await,
+            "room.create" | "room.join" | "room.leave" | "room.delete" => {
+                crate::rooms::handle_room_write(method, state, connection.conn_id, object).await
+            }
             _ => crate::ws_rpc_ops::dispatch_write(method, object, state, connection.conn_id)
                 .await
                 .unwrap_or_else(|| Err((METHOD_NOT_FOUND, "Method not found".to_owned()))),
