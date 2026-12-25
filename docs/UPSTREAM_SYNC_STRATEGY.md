@@ -133,8 +133,9 @@ below is checked in the repository or in CI.
 - **Contributor funnel and documentation.** Issue and pull-request templates route
   security reports to private disclosure; `CONTRIBUTING.md` defines the build,
   verification, and commit expectations; the mdBook site under `docs/site/` mirrors
-  the canonical documentation; and `docs/llms.txt` provides a machine-readable
-  repository map kept current with every documentation change.
+  the canonical documentation; and the repository-root `llms.txt` provides a
+  machine-readable repository map whose live tree totals come from
+  `docs/generated/stats.json`.
 - **Reproducible benchmarks.** `docs/BENCHMARKS.md` defines the methodology and reporting
   rules. `benchmarks/bench_hermes.sh` and the benchmark harness record reproducible
   single-host and multi-implementation measurements (binary size, cold startup, peak

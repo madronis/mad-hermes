@@ -119,7 +119,7 @@ When porting or changing a tracked surface:
 See [`docs/AUDIT.md`](../AUDIT.md) for the claim-by-claim audit of the 43-fixture,
 1,673-case baseline snapshot. Current totals are recorded in
 [`docs/generated/stats.json`](../generated/stats.json), with fixture details in
-[`tests/parity/README.md`](../../tests/parity/README.md); see [`docs/llms.txt`](../llms.txt)
+[`tests/parity/README.md`](../../tests/parity/README.md); see [`llms.txt`](../../llms.txt)
 for the full documentation map.
 
 ## Generated parity row views
