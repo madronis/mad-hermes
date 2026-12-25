@@ -143,6 +143,8 @@ flowchart TB
 
     GATEWAY --> AGENT
     GATEWAY --> CRON
+    GATEWAY --> PROVIDERS
+    GATEWAY --> SKILLS
     GATEWAY --> STORAGE
     GATEWAY --> SECURITY
     GATEWAY --> CORE
@@ -159,6 +161,7 @@ flowchart TB
     AGENT --> STORAGE
     AGENT --> SECURITY
     AGENT --> CORE
+    CRON --> TERMINAL
     CRON --> STORAGE
     CRON --> SECURITY
     CRON --> CORE
