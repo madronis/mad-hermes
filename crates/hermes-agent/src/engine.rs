@@ -67,8 +67,8 @@ use crate::compaction_state::{
 };
 use crate::compressor::{
     AutomationCarryBundle, AutomationCarryKind, COMPRESSION_TASK_ID, CompressionOutcome,
-    ContextCompressor, collect_automation_carry_records_with_secrets, prune_old_tool_results,
-    tag_compression_task_note,
+    ContextCompressor, collect_automation_carry_records_with_secrets,
+    prune_old_tool_results_with_pressure, tag_compression_task_note,
 };
 use crate::deferred_send::{
     DeferredRoute, deferred_send_decision, is_request_deferred_error, request_deferred_error,
@@ -2338,11 +2338,18 @@ impl AIAgent {
             .keep_recent_turns
             .max(1)
             .saturating_mul(2);
-        let candidate = prune_old_tool_results(
+        let protect_tail_tokens = compressor.tail_token_budget(self.config.context_window);
+        let effective_input_window = ContextCompressor::effective_input_window(
+            self.config.context_window,
+            self.config.config.max_tokens,
+        );
+        let candidate = prune_old_tool_results_with_pressure(
             &snapshot,
             keep_recent_messages,
             MAX_PRUNABLE_TOOL_RESULT_BYTES,
             None,
+            protect_tail_tokens,
+            effective_input_window,
         )?
         .messages;
         Self::ensure_not_cancelled(&cancel)?;
@@ -2579,8 +2586,11 @@ impl AIAgent {
                 )
                 .await?;
         }
-        self.store
-            .delete_messages_after(session_id, keep_through_seq)
+        let removed = self
+            .store
+            .delete_messages_after(session_id, keep_through_seq)?;
+        self.note_transcript_rewound(session_id);
+        Ok(removed)
     }
 
     /// Take back the last real user turn so its prompt can run again.
@@ -2601,7 +2611,11 @@ impl AIAgent {
         session_id: &SessionId,
     ) -> HermesResult<Option<RetryTakeback>> {
         let _rollback_guard = SessionRollbackGuard::acquire(&self.session_activity, session_id)?;
-        self.store.retry_last_user_turn(session_id)
+        let takeback = self.store.retry_last_user_turn(session_id)?;
+        if takeback.is_some() {
+            self.note_transcript_rewound(session_id);
+        }
+        Ok(takeback)
     }
 
     /// Restore the exact exchange a failed retry took back.
@@ -2623,7 +2637,9 @@ impl AIAgent {
         takeback: &RetryTakeback,
     ) -> HermesResult<()> {
         let _rollback_guard = SessionRollbackGuard::acquire(&self.session_activity, session_id)?;
-        self.store.restore_retry_takeback(session_id, takeback)
+        self.store.restore_retry_takeback(session_id, takeback)?;
+        self.note_transcript_rewound(session_id);
+        Ok(())
     }
 
     /// Restore the agent workspace to a checkpoint owned by `session_id`.
@@ -5787,6 +5803,22 @@ impl AIAgent {
         states.get_or_default(session_id)
     }
 
+    /// The session's transcript was cut back in place while this agent keeps
+    /// serving it (`/undo`, `/retry`, `/rewind`): its held prepared summary or
+    /// running pass is checked against the cut transcript at the next pass hook.
+    fn note_transcript_rewound(&self, session_id: &SessionId) {
+        let prepared = {
+            let mut states = match self.prepared_compactions.lock() {
+                Ok(states) => states,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            states.existing(session_id)
+        };
+        if let Some(prepared) = prepared {
+            prepared.revalidate();
+        }
+    }
+
     /// Start one background summary near the threshold, never duplicating live work.
     pub(crate) fn maybe_prepare_compaction(
         &self,
@@ -5941,11 +5973,18 @@ impl AIAgent {
             .keep_recent_turns
             .max(1)
             .saturating_mul(2);
-        let prune_report = prune_old_tool_results(
+        let protect_tail_tokens = compressor.tail_token_budget(self.config.context_window);
+        let effective_input_window = ContextCompressor::effective_input_window(
+            self.config.context_window,
+            self.config.config.max_tokens,
+        );
+        let prune_report = prune_old_tool_results_with_pressure(
             &snapshot,
             keep_recent_messages,
             MAX_PRUNABLE_TOOL_RESULT_BYTES,
             None,
+            protect_tail_tokens,
+            effective_input_window,
         )?;
         let pruned_count = prune_report.pruned_count;
         let bytes_saved = prune_report.bytes_saved;

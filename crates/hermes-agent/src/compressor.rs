@@ -6,7 +6,9 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
+use std::hash::BuildHasher;
 use std::io::{ErrorKind, Write};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -165,6 +167,36 @@ const TAIL_SOFT_CEILING_DENOMINATOR: usize = 2;
 
 /// Maximum share of the context window the optional tail may claim.
 const TAIL_MAX_CONTEXT_PERCENT: usize = 20;
+
+/// Newest rows the pressure pass keeps verbatim while reclaiming the
+/// protected tail.
+const PRESSURE_KEEP_RECENT_MESSAGES: usize = 3;
+
+/// Minimum rows kept by the token-tail boundary even when the configured
+/// recent-message count is larger (upstream `_MAX_TAIL_MESSAGE_FLOOR`).
+const PRESSURE_MIN_PROTECT_MESSAGES: usize = 8;
+
+/// Head and tail characters an unread tool result keeps when the pressure
+/// pass must still demote it.
+const UNREAD_STUB_EXCERPT_CHARS: usize = 600;
+
+/// Bounded context estimate for one raster image part, matching the provider
+/// route guidance for a large image.
+const IMAGE_CONTEXT_TOKEN_ESTIMATE: usize = 1_600;
+
+/// Maximum tool-name characters rendered in a one-line demotion stub. Bounding
+/// the name keeps every generated stub recognizable by `is_summary_stub` and
+/// prevents a hostile tool name from making a stub larger than the original.
+const MAX_STUB_TOOL_NAME_CHARS: usize = 64;
+
+/// Display metadata key marking a tool row the pressure pass replaced with a
+/// head/tail excerpt. The flag, never the row text, identifies the row as
+/// already demoted on a later pass.
+const UNREAD_EXCERPT_METADATA_KEY: &str = "unread_excerpt";
+
+/// Minimum body characters the pressure pass may shorten. Matches the upstream
+/// proactive-prune floor.
+const PRESSURE_MIN_PRUNE_CHARS: usize = 200;
 
 /// Heading for the detailed session log folded into the single summary request.
 const LEAN_SESSION_LOG_HEADING: &str = "## Detailed Session Log (oldest first)";
@@ -1677,6 +1709,28 @@ impl ContextCompressor {
         &self.config
     }
 
+    /// Token budget for the protected tail under the active trigger.
+    ///
+    /// A forced compaction uses a zero threshold, so the floor alone applies.
+    #[must_use]
+    pub fn tail_token_budget(&self, context_window: usize) -> usize {
+        let threshold = context_window.saturating_mul(usize::from(self.config.threshold_pct)) / 100;
+        lean_tail_budget(context_window, threshold)
+    }
+
+    /// Usable input budget: the window minus the output reservation, or the
+    /// whole window when the reservation is unset or leaves nothing.
+    #[must_use]
+    pub fn effective_input_window(context_length: usize, max_tokens: Option<u32>) -> usize {
+        let reserved = max_tokens.map_or(0, |tokens| usize::try_from(tokens).unwrap_or(usize::MAX));
+        let effective = context_length.saturating_sub(reserved);
+        if effective > 0 {
+            effective
+        } else {
+            context_length
+        }
+    }
+
     /// Estimate prompt tokens as UTF-8 characters divided by four.
     ///
     /// Tool-call arguments are sized with the bounded iterative estimator
@@ -2529,6 +2583,12 @@ fn message_tokens(message: &Message) -> usize {
                 .len()
                 .saturating_mul(crate::image_replay::AUDIO_CONTEXT_TOKEN_ESTIMATE),
         )
+        .saturating_add(
+            message
+                .images
+                .len()
+                .saturating_mul(IMAGE_CONTEXT_TOKEN_ESTIMATE),
+        )
 }
 
 /// Estimate the minimum token cost of one empty message.
@@ -2542,6 +2602,412 @@ pub(crate) fn transcript_tokens(messages: &[Message]) -> usize {
         .iter()
         .map(message_tokens)
         .fold(0_usize, usize::saturating_add)
+}
+
+/// Reclaim tool-result bodies inside one protected tail when it alone
+/// exceeds the tail's soft ceiling.
+///
+/// The pass prices the protected region once and then adjusts the running
+/// total only for rows it actually rewrote: repricing every row after each
+/// visit is quadratic in the tail length. A `spared` row stays byte-identical,
+/// as do tool-call arguments. Returns the number of tool results demoted.
+pub fn pressure_demote_tail<S>(
+    result: &mut [Message],
+    prune_boundary: usize,
+    protect_tail_tokens: usize,
+    context_length: usize,
+    call_id_to_tool: &HashMap<String, (String, String), S>,
+    min_prune_chars: usize,
+    spared: Range<usize>,
+) -> usize
+where
+    S: BuildHasher,
+{
+    let Range { start, end } = spared;
+    let spared_range = start..end;
+    let price: fn(&Message) -> usize = message_tokens;
+    pressure_demote_tail_with_price(
+        result,
+        prune_boundary,
+        protect_tail_tokens,
+        context_length,
+        call_id_to_tool,
+        min_prune_chars,
+        &spared_range,
+        &price,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pressure_demote_tail_with_price<P, S>(
+    result: &mut [Message],
+    prune_boundary: usize,
+    protect_tail_tokens: usize,
+    context_length: usize,
+    call_id_to_tool: &HashMap<String, (String, String), S>,
+    min_prune_chars: usize,
+    spared: &Range<usize>,
+    price: &P,
+) -> usize
+where
+    P: Fn(&Message) -> usize,
+    S: BuildHasher,
+{
+    if result.is_empty() {
+        return 0;
+    }
+    let demote_end = result
+        .len()
+        .saturating_sub(PRESSURE_KEEP_RECENT_MESSAGES.min(result.len()));
+    let start = prune_boundary;
+    if start >= result.len() || demote_end <= prune_boundary {
+        return 0;
+    }
+    let soft_ceiling = tail_soft_ceiling(protect_tail_tokens, context_length);
+    let pending_round = pending_tool_round(result);
+    let mut region_tokens = 0_usize;
+    for message in &result[start..] {
+        region_tokens = region_tokens.saturating_add(price(message));
+    }
+    if region_tokens <= soft_ceiling {
+        return 0;
+    }
+    let mut demoted = 0_usize;
+    let mut demoted_indices = HashSet::new();
+    let shrink_at = |result: &mut [Message], index: usize| -> Option<(usize, usize)> {
+        if spared.contains(&index) {
+            return None;
+        }
+        let before = price(&result[index]);
+        let unread = pending_round.contains(&index);
+        if !demote_tool_result_at(&mut result[index], call_id_to_tool, min_prune_chars, unread) {
+            return None;
+        }
+        Some((before, price(&result[index])))
+    };
+    for index in start..demote_end {
+        if demoted_indices.contains(&index) {
+            continue;
+        }
+        if let Some((before, after)) = shrink_at(result, index) {
+            demoted_indices.insert(index);
+            demoted = demoted.saturating_add(1);
+            region_tokens = if after >= before {
+                region_tokens.saturating_add(after - before)
+            } else {
+                region_tokens.saturating_sub(before - after)
+            };
+        }
+        if region_tokens <= soft_ceiling {
+            break;
+        }
+    }
+    if region_tokens > soft_ceiling {
+        let last_tool = result
+            .iter()
+            .rposition(|message| message.role == Role::Tool);
+        for index in start..result.len() {
+            if Some(index) == last_tool || demoted_indices.contains(&index) {
+                continue;
+            }
+            if let Some((before, after)) = shrink_at(result, index) {
+                demoted_indices.insert(index);
+                demoted = demoted.saturating_add(1);
+                region_tokens = if after >= before {
+                    region_tokens.saturating_add(after - before)
+                } else {
+                    region_tokens.saturating_sub(before - after)
+                };
+            }
+        }
+        if let Some(last_tool) = last_tool
+            && last_tool >= prune_boundary
+            && !spared.contains(&last_tool)
+            && !demoted_indices.contains(&last_tool)
+            && region_tokens > soft_ceiling
+            && shrink_at(result, last_tool).is_some()
+        {
+            demoted = demoted.saturating_add(1);
+        }
+    }
+    demoted
+}
+
+/// Indices of the tool results the transcript still ends with: a round the
+/// model has not answered yet. Rows appended after the round that are not the
+/// model's answer are walked over.
+fn pending_tool_round(messages: &[Message]) -> Range<usize> {
+    let mut end = messages.len();
+    while end > 0 && !matches!(messages[end - 1].role, Role::Assistant | Role::Tool) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && messages[start - 1].role == Role::Tool {
+        start -= 1;
+    }
+    start..end
+}
+
+/// Return the pending round, owning assistant tool-call row included, only
+/// when it fits the effective input window's hard share.
+///
+/// The call arguments are part of the unread round: the model reads its
+/// result next to them. A round above the hard share must still give way so a
+/// single oversized read cannot pin the whole input window.
+fn spared_pending_tool_round(
+    messages: &[Message],
+    effective_input_window: usize,
+) -> Option<Range<usize>> {
+    let mut round = pending_tool_round(messages);
+    if round.is_empty() {
+        return None;
+    }
+    if round.start > 0 && !messages[round.start - 1].tool_calls.is_empty() {
+        round.start -= 1;
+    }
+    let hard_share = effective_input_window.saturating_mul(TAIL_MAX_CONTEXT_PERCENT) / 100;
+    let round_cost = messages[round.start..round.end]
+        .iter()
+        .map(message_tokens)
+        .fold(0_usize, usize::saturating_add);
+    (round_cost <= hard_share).then_some(round)
+}
+
+/// Whether `content` already carries a generated one-line summary stub.
+///
+/// Mirrors upstream `_is_summary_stub`: only a short, bracket-led body naming
+/// its character count is trusted as a stub. A raw tool body that merely
+/// contains an excerpt marker is not a stub and must remain demotable.
+fn is_summary_stub(content: &str) -> bool {
+    content.starts_with('[')
+        && (content.contains(" chars)") || content.contains(" chars result)"))
+        && content.chars().count() < 400
+}
+
+/// Whether `content` is already one of the trusted compact stub shapes this
+/// port emits, or a generated summary stub.
+fn is_stub_content(content: &str) -> bool {
+    content.starts_with("[tool result pruned:")
+        || content.starts_with("[screenshot removed")
+        || content.starts_with("[Duplicate tool output")
+        || is_summary_stub(content)
+}
+
+/// Whether `content` is a tool body the pressure pass may still shorten.
+fn is_demotable_text(content: &str, min_prune_chars: usize) -> bool {
+    content.chars().count() > min_prune_chars
+        && !content.trim().is_empty()
+        && !is_stub_content(content)
+}
+
+/// First `count` characters of `text` as a borrowed slice.
+fn head_chars(text: &str, count: usize) -> &str {
+    text.char_indices()
+        .nth(count)
+        .map_or(text, |(index, _)| &text[..index])
+}
+
+/// Last `count` characters of `text` as a borrowed slice.
+fn tail_chars(text: &str, count: usize) -> &str {
+    if count == 0 {
+        return "";
+    }
+    text.char_indices()
+        .rev()
+        .nth(count.saturating_sub(1))
+        .map_or(text, |(index, _)| &text[index..])
+}
+
+/// Tool name recorded for `message`, or `unknown` when no call matches.
+fn stub_tool_name<'a, S>(
+    message: &'a Message,
+    call_id_to_tool: &'a HashMap<String, (String, String), S>,
+) -> &'a str
+where
+    S: BuildHasher,
+{
+    message
+        .tool_call_id
+        .as_deref()
+        .and_then(|id| call_id_to_tool.get(id))
+        .map_or("unknown", |target| target.0.as_str())
+}
+
+/// Bound a tool name so every generated stub stays a small, recognizable row.
+fn bounded_tool_name(tool_name: &str) -> &str {
+    head_chars(tool_name, MAX_STUB_TOOL_NAME_CHARS)
+}
+
+/// Whether this row was already replaced by a head/tail unread excerpt.
+fn is_unread_excerpt(message: &Message) -> bool {
+    message
+        .display_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(UNREAD_EXCERPT_METADATA_KEY))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Mark a row as already carrying a head/tail unread excerpt.
+fn mark_unread_excerpt(message: &mut Message) {
+    message
+        .display_metadata
+        .get_or_insert_with(serde_json::Map::new)
+        .insert(
+            UNREAD_EXCERPT_METADATA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+}
+
+/// Whether a tool result carries media that a compact stub must discard.
+fn has_tool_media(message: &Message) -> bool {
+    !message.images.is_empty() || !message.videos.is_empty() || !message.audio.is_empty()
+}
+
+/// Decode the text a tool result actually shows the model.
+///
+/// `terminal` and `execute_code` wrap their output in a JSON envelope whose
+/// escaped newlines hide the real line count. Slice the payload fields instead
+/// of the envelope padding when one is present; unparseable content is its own
+/// text, matching upstream `tool_output_text`.
+fn decoded_tool_output(tool_name: &str, content: &str) -> String {
+    const JSON_ENVELOPE_TOOLS: [&str; 2] = ["terminal", "execute_code"];
+    if !JSON_ENVELOPE_TOOLS.contains(&tool_name) || !content.trim_start().starts_with('{') {
+        return content.to_owned();
+    }
+    let Ok(serde_json::Value::Object(envelope)) =
+        serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return content.to_owned();
+    };
+    let mut parts = Vec::new();
+    for key in ["output", "stdout", "result", "text"] {
+        if let Some(text) = envelope.get(key).and_then(serde_json::Value::as_str) {
+            parts.push(text);
+        }
+    }
+    if parts.is_empty() {
+        content.to_owned()
+    } else {
+        parts.join("\n")
+    }
+}
+
+/// One-line summary for a tool result that must give way under pressure.
+fn summary_stub<S>(
+    message: &Message,
+    call_id_to_tool: &HashMap<String, (String, String), S>,
+) -> String
+where
+    S: BuildHasher,
+{
+    let tool_name = bounded_tool_name(stub_tool_name(message, call_id_to_tool));
+    let original_chars = message.content.chars().count();
+    format!("[{tool_name}] ({original_chars} chars result)")
+}
+
+/// One-line stub for a tool result that must give way under pressure.
+fn tool_result_stub<S>(
+    message: &Message,
+    call_id_to_tool: &HashMap<String, (String, String), S>,
+    min_prune_chars: usize,
+) -> Option<String>
+where
+    S: BuildHasher,
+{
+    if message.role != Role::Tool || is_unread_excerpt(message) {
+        return None;
+    }
+    let stub = summary_stub(message, call_id_to_tool);
+    let original_chars = message.content.chars().count();
+    if (is_demotable_text(&message.content, min_prune_chars)
+        && stub.chars().count() < original_chars)
+        || has_tool_media(message)
+    {
+        Some(stub)
+    } else {
+        None
+    }
+}
+
+/// Replace one demotable tool result with a compact stub and drop any media
+/// payload. Returns whether the row changed.
+fn demote_tool_result_at<S>(
+    message: &mut Message,
+    call_id_to_tool: &HashMap<String, (String, String), S>,
+    min_prune_chars: usize,
+    unread: bool,
+) -> bool
+where
+    S: BuildHasher,
+{
+    if message.role != Role::Tool || is_unread_excerpt(message) || is_stub_content(&message.content)
+    {
+        return false;
+    }
+    let content_was_demotable = is_demotable_text(&message.content, min_prune_chars);
+    let replacement = if unread {
+        unread_excerpt_stub(message, call_id_to_tool, min_prune_chars)
+    } else {
+        tool_result_stub(message, call_id_to_tool, min_prune_chars)
+    };
+    let had_media = has_tool_media(message);
+    if replacement.is_none() && !had_media {
+        return false;
+    }
+    if let Some(content) = replacement {
+        message.content = content;
+        if unread && content_was_demotable {
+            mark_unread_excerpt(message);
+        }
+    }
+    if had_media {
+        message.images.clear();
+        message.videos.clear();
+        message.audio.clear();
+    }
+    true
+}
+
+/// Excerpt stub for an unread tool result: a one-line summary would invite a
+/// blind answer or the same side-effecting call again.
+fn unread_excerpt_stub<S>(
+    message: &Message,
+    call_id_to_tool: &HashMap<String, (String, String), S>,
+    min_prune_chars: usize,
+) -> Option<String>
+where
+    S: BuildHasher,
+{
+    if message.role != Role::Tool || is_unread_excerpt(message) {
+        return None;
+    }
+    let original_chars = message.content.chars().count();
+    let summary = summary_stub(message, call_id_to_tool);
+    if !is_demotable_text(&message.content, min_prune_chars) {
+        return has_tool_media(message).then_some(summary);
+    }
+    let output_text =
+        decoded_tool_output(stub_tool_name(message, call_id_to_tool), &message.content);
+    let output_chars = output_text.chars().count();
+    let excerpt = if output_chars > UNREAD_STUB_EXCERPT_CHARS.saturating_mul(2) {
+        let head = head_chars(&output_text, UNREAD_STUB_EXCERPT_CHARS);
+        let tail = tail_chars(&output_text, UNREAD_STUB_EXCERPT_CHARS);
+        let excerpt_chars = UNREAD_STUB_EXCERPT_CHARS;
+        format!(
+            "{summary} - the full output was demoted unread; its first {excerpt_chars} and last \
+             {excerpt_chars} chars follow. Re-read the rest from the source (or page it with a \
+             narrower command) rather than re-running this call.\n--- begin excerpt ---\n{head}\n\
+             --- end of head / start of tail ---\n{tail}\n--- end excerpt ---"
+        )
+    } else {
+        summary
+    };
+    if excerpt.chars().count() < original_chars || has_tool_media(message) {
+        Some(excerpt)
+    } else {
+        tool_result_stub(message, call_id_to_tool, min_prune_chars)
+    }
 }
 
 /// Scale the local summary target with content size and context window.
@@ -4665,6 +5131,59 @@ pub fn prune_old_tool_results_with_secrets(
     )
 }
 
+/// Proactively replace oversized older tool results and then reclaim the
+/// protected tail when it exceeds `protect_tail_tokens`.
+///
+/// This is the production entry point corresponding to upstream
+/// `_prune_old_tool_results` with a token tail budget: the ordinary oversized
+/// pass runs first, then [`pressure_demote_tail`] shortens protected-tail rows
+/// while preserving the newest three rows. `effective_input_window` is the
+/// provider window net of the output reservation; it bounds the pending tool
+/// round the ordinary and pressure passes must leave verbatim.
+pub fn prune_old_tool_results_with_pressure(
+    messages: &[Message],
+    keep_recent_messages: usize,
+    max_tool_result_bytes: usize,
+    archive_dir: Option<&Path>,
+    protect_tail_tokens: usize,
+    effective_input_window: usize,
+) -> HermesResult<PruneReport> {
+    prune_old_tool_results_with_pressure_and_secrets(
+        messages,
+        keep_recent_messages,
+        max_tool_result_bytes,
+        archive_dir,
+        protect_tail_tokens,
+        effective_input_window,
+        None,
+    )
+}
+
+/// Pressure-aware prune that also redacts archived spills against `secrets`.
+pub fn prune_old_tool_results_with_pressure_and_secrets(
+    messages: &[Message],
+    keep_recent_messages: usize,
+    max_tool_result_bytes: usize,
+    archive_dir: Option<&Path>,
+    protect_tail_tokens: usize,
+    effective_input_window: usize,
+    secrets: Option<&SecretScope>,
+) -> HermesResult<PruneReport> {
+    prune_tool_results_with_cap(
+        messages,
+        keep_recent_messages,
+        max_tool_result_bytes,
+        None,
+        archive_dir,
+        MAX_TOOL_ARCHIVE_BYTES,
+        Some(TailPressure {
+            protect_tail_tokens,
+            effective_input_window,
+        }),
+        secrets,
+    )
+}
+
 /// Replace oversized older tool results, then prune oldest-first to an aggregate byte budget.
 ///
 /// The first pass is identical to [`prune_old_tool_results`]. The second pass sums the retained
@@ -4736,6 +5255,7 @@ fn prune_old_tool_results_with_cap(
         None,
         archive_dir,
         max_archive_bytes,
+        None,
         secrets,
     )
 }
@@ -4756,10 +5276,18 @@ fn prune_tool_results_to_budget_with_cap(
         Some(max_total_tool_bytes),
         archive_dir,
         max_archive_bytes,
+        None,
         secrets,
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TailPressure {
+    protect_tail_tokens: usize,
+    effective_input_window: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prune_tool_results_with_cap(
     messages: &[Message],
     keep_recent_messages: usize,
@@ -4767,18 +5295,122 @@ fn prune_tool_results_with_cap(
     max_total_tool_bytes: Option<usize>,
     archive_dir: Option<&Path>,
     max_archive_bytes: usize,
+    pressure: Option<TailPressure>,
     secrets: Option<&SecretScope>,
 ) -> HermesResult<PruneReport> {
     let mut pruner = ToolResultPruner::new(messages, archive_dir, max_archive_bytes, secrets)?;
-    let oversized_mask = pruner.prune_oversized(keep_recent_messages, max_tool_result_bytes)?;
+    // Decide the spared round before any pass rewrites rows so ordinary and
+    // pressure pruning share one protected start.
+    let spared = pressure.as_ref().and_then(|tail| {
+        spared_pending_tool_round(&pruner.report.messages, tail.effective_input_window)
+    });
+    let protected_start = spared.as_ref().map(|round| round.start);
+    let oversized_mask =
+        pruner.prune_oversized(keep_recent_messages, max_tool_result_bytes, protected_start)?;
     if let Some(max_total_tool_bytes) = max_total_tool_bytes {
         pruner.prune_to_total_budget(
             keep_recent_messages,
             max_total_tool_bytes,
             &oversized_mask,
+            protected_start,
         )?;
     }
-    Ok(pruner.report)
+    let mut report = pruner.report;
+    if let Some(pressure) = pressure {
+        apply_tail_pressure(&mut report, keep_recent_messages, pressure, spared);
+    }
+    Ok(report)
+}
+
+/// Run the pressure pass after ordinary pruning and fold its changes into the report.
+fn apply_tail_pressure(
+    report: &mut PruneReport,
+    keep_recent_messages: usize,
+    pressure: TailPressure,
+    spared: Option<Range<usize>>,
+) {
+    let boundary = pressure_prune_boundary(
+        &report.messages,
+        keep_recent_messages,
+        pressure.protect_tail_tokens,
+    );
+    let boundary = spared
+        .as_ref()
+        .map_or(boundary, |round| boundary.min(round.start));
+    let call_id_to_tool = index_tool_calls(&report.messages);
+    let before: Vec<usize> = report.messages.iter().map(media_payload_bytes).collect();
+    let demoted = pressure_demote_tail(
+        &mut report.messages,
+        boundary,
+        pressure.protect_tail_tokens,
+        pressure.effective_input_window,
+        &call_id_to_tool,
+        PRESSURE_MIN_PRUNE_CHARS,
+        spared.unwrap_or(0..0),
+    );
+    if demoted == 0 {
+        return;
+    }
+    let saved = report
+        .messages
+        .iter()
+        .zip(before)
+        .fold(0_usize, |total, (message, previous)| {
+            total.saturating_add(previous.saturating_sub(media_payload_bytes(message)))
+        });
+    report.pruned_count = report.pruned_count.saturating_add(demoted);
+    report.bytes_saved = report.bytes_saved.saturating_add(saved);
+}
+
+/// First protected-tail index for the pressure pass.
+///
+/// A token budget beats the configured recent-message floor; the floor only
+/// guarantees a minimum number of newest rows stay outside the demotion walk.
+fn pressure_prune_boundary(
+    messages: &[Message],
+    keep_recent_messages: usize,
+    protect_tail_tokens: usize,
+) -> usize {
+    let len = messages.len();
+    if protect_tail_tokens == 0 {
+        return len.saturating_sub(keep_recent_messages);
+    }
+    let min_protect = keep_recent_messages
+        .min(len)
+        .min(PRESSURE_MIN_PROTECT_MESSAGES);
+    let head_end = usize::from(
+        messages
+            .first()
+            .is_some_and(|message| message.role == Role::System),
+    );
+    let (tail_start, _) = walk_tail_budget(messages, head_end, protect_tail_tokens);
+    tail_start.min(len.saturating_sub(min_protect))
+}
+
+/// Map every assistant tool-call id to its name and serialized arguments.
+fn index_tool_calls(messages: &[Message]) -> HashMap<String, (String, String)> {
+    let mut targets = HashMap::new();
+    for message in messages {
+        for call in &message.tool_calls {
+            targets.insert(
+                call.id.clone(),
+                (call.name.clone(), call.arguments.to_string()),
+            );
+        }
+    }
+    targets
+}
+
+/// UTF-8 bytes carried by one message's text and media payloads.
+fn media_payload_bytes(message: &Message) -> usize {
+    let media_bytes = message
+        .images
+        .iter()
+        .map(|image| image.data_base64.len())
+        .chain(message.videos.iter().map(|video| video.data_base64.len()))
+        .chain(message.audio.iter().map(|audio| audio.data_base64.len()))
+        .fold(0_usize, usize::saturating_add);
+    message.content.len().saturating_add(media_bytes)
 }
 
 struct ToolResultPruner<'a> {
@@ -4818,12 +5450,16 @@ impl<'a> ToolResultPruner<'a> {
         &mut self,
         keep_recent_messages: usize,
         max_tool_result_bytes: usize,
+        protect_start: Option<usize>,
     ) -> HermesResult<Vec<bool>> {
-        let prune_end = self
+        let mut prune_end = self
             .report
             .messages
             .len()
             .saturating_sub(keep_recent_messages);
+        if let Some(start) = protect_start {
+            prune_end = prune_end.min(start);
+        }
         let mut pruned = vec![false; self.report.messages.len()];
         for index in 1..prune_end {
             let should_prune = self.report.messages.get(index).is_some_and(|message| {
@@ -4844,12 +5480,16 @@ impl<'a> ToolResultPruner<'a> {
         keep_recent_messages: usize,
         max_total_tool_bytes: usize,
         pruned: &[bool],
+        protect_start: Option<usize>,
     ) -> HermesResult<()> {
-        let prune_end = self
+        let mut prune_end = self
             .report
             .messages
             .len()
             .saturating_sub(keep_recent_messages);
+        if let Some(start) = protect_start {
+            prune_end = prune_end.min(start);
+        }
         let mut total = self
             .report
             .messages
@@ -4937,6 +5577,9 @@ impl<'a> ToolResultPruner<'a> {
             .bytes_saved
             .saturating_add(original_bytes.saturating_sub(stub.len()));
         message.content = stub;
+        message.images.clear();
+        message.videos.clear();
+        message.audio.clear();
         self.report.pruned_count = self.report.pruned_count.saturating_add(1);
         Ok(true)
     }
@@ -5223,6 +5866,8 @@ const fn unix_nofollow_flag() -> i32 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::unnecessary_literal_bound)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use hermes_core::{TokenUsage, ToolCall, VideoInput};
     use hermes_providers::types::{ChatResponse, ChunkSender};
 
@@ -5361,6 +6006,340 @@ mod tests {
         assert_eq!(lean_tail_budget(128_000, 0), LEAN_TAIL_FLOOR_TOKENS);
         assert_eq!(tail_soft_ceiling(6_000, 128_000), 9_000);
         assert_eq!(tail_soft_ceiling(6_000, 1_000), 6_000);
+    }
+
+    fn pressure_call(index: usize) -> ToolCall {
+        ToolCall {
+            id: format!("c{index}"),
+            name: "terminal".to_owned(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    fn pressure_result(index: usize, size: usize) -> Message {
+        Message::tool_result(
+            format!("c{index}"),
+            "terminal",
+            format!("{index} {}", "x".repeat(size)),
+        )
+    }
+
+    fn pressure_targets(messages: &[Message]) -> HashMap<String, (String, String)> {
+        let mut targets = HashMap::new();
+        for message in messages {
+            for call in &message.tool_calls {
+                targets.insert(
+                    call.id.clone(),
+                    (call.name.clone(), call.arguments.to_string()),
+                );
+            }
+        }
+        targets
+    }
+
+    fn stale_thinking_tail() -> (Vec<Message>, std::ops::Range<usize>) {
+        let mut rows = vec![Message::user("go")];
+        for index in 0..60 {
+            rows.push(Message::assistant(
+                "",
+                Some("think ".repeat(400)),
+                vec![pressure_call(index)],
+            ));
+            rows.push(pressure_result(index, 420));
+        }
+        (rows, 0..0)
+    }
+
+    fn spared_parallel_round() -> (Vec<Message>, std::ops::Range<usize>) {
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, (0..120).map(pressure_call).collect()),
+        ];
+        rows.extend((0..120).map(|index| pressure_result(index, 1_000)));
+        let spared = 1..rows.len();
+        (rows, spared)
+    }
+
+    fn assert_pressure_pricing_linear(
+        rows: &[Message],
+        spared: std::ops::Range<usize>,
+        expected: usize,
+    ) {
+        let std::ops::Range { start, end } = spared;
+        let spared_range = start..end;
+        let mut result = rows.to_vec();
+        let targets = pressure_targets(rows);
+        let pricing = AtomicUsize::new(0);
+        let price = |message: &Message| {
+            pricing.fetch_add(1, Ordering::Relaxed);
+            message_tokens(message)
+        };
+        let demoted = pressure_demote_tail_with_price(
+            &mut result,
+            1,
+            10_000,
+            200_000,
+            &targets,
+            200,
+            &spared_range,
+            &price,
+        );
+        assert_eq!(demoted, expected);
+        let priced = pricing.load(Ordering::Relaxed);
+        assert!(
+            priced <= 4 * rows.len(),
+            "priced {priced} times for {} rows",
+            rows.len()
+        );
+    }
+
+    #[test]
+    fn pressure_pass_row_pricing_stays_linear_for_a_stale_thinking_tail() {
+        let (rows, spared) = stale_thinking_tail();
+        assert_pressure_pricing_linear(&rows, spared, 60);
+    }
+
+    #[test]
+    fn pressure_pass_row_pricing_stays_linear_for_a_spared_parallel_round() {
+        let (rows, spared) = spared_parallel_round();
+        assert_pressure_pricing_linear(&rows, spared, 0);
+    }
+
+    #[test]
+    fn pressure_pass_stops_at_the_first_row_that_fits() {
+        let mut rows = vec![Message::user("go")];
+        for index in 0..12 {
+            rows.push(Message::assistant("", None, vec![pressure_call(index)]));
+            rows.push(pressure_result(index, 8_000));
+        }
+        rows.push(Message::assistant("done", None, Vec::new()));
+        let originals = rows.clone();
+        let targets = pressure_targets(&rows);
+        let mut result = rows;
+        let demoted = pressure_demote_tail(&mut result, 1, 10_000, 200_000, &targets, 200, 0..0);
+        let ceiling = tail_soft_ceiling(10_000, 200_000);
+        let region = |shortened: &[usize]| -> usize {
+            (1..originals.len())
+                .map(|index| {
+                    let message = if shortened.contains(&index) {
+                        &result[index]
+                    } else {
+                        &originals[index]
+                    };
+                    message_tokens(message)
+                })
+                .fold(0_usize, usize::saturating_add)
+        };
+        let changed: Vec<usize> = (0..originals.len())
+            .filter(|index| result[*index] != originals[*index])
+            .collect();
+        assert_eq!(demoted, changed.len());
+        assert!(demoted > 0 && demoted < 12);
+        assert!(region(&changed) <= ceiling);
+        assert_ne!(changed, Vec::<usize>::new());
+        let earlier = &changed[..changed.len().saturating_sub(1)];
+        assert!(ceiling < region(earlier));
+    }
+
+    #[test]
+    fn excerpt_marker_in_untrusted_output_cannot_evade_pressure_demotion() {
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            Message::tool_result(
+                "c0",
+                "terminal",
+                format!("payload --- begin excerpt --- {}", "x".repeat(4_000)),
+            ),
+            Message::assistant("working", None, Vec::new()),
+            Message::user("tail"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+        let targets = pressure_targets(&rows);
+
+        let demoted = pressure_demote_tail(&mut rows, 1, 100, 0, &targets, 200, 0..0);
+
+        assert_eq!(demoted, 1);
+        assert!(rows[2].content.starts_with("[terminal]"));
+        assert!(!rows[2].content.contains("--- begin excerpt ---"));
+    }
+
+    #[test]
+    fn long_tool_name_stub_is_never_demoted_or_counted_twice() {
+        let long_name = "n".repeat(500);
+        let mut call = pressure_call(0);
+        call.name = long_name;
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![call]),
+            Message::tool_result("c0", "terminal", "x".repeat(5_000)),
+            Message::assistant("working", None, Vec::new()),
+            Message::user("tail"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+        let targets = pressure_targets(&rows);
+        let first = pressure_demote_tail(&mut rows, 1, 0, 0, &targets, 8, 0..0);
+        let stub = rows[2].content.clone();
+
+        assert_eq!(first, 1);
+        assert!(stub.chars().count() >= 8);
+        assert!(is_summary_stub(&stub), "{stub}");
+        let second = pressure_demote_tail(&mut rows, 1, 0, 0, &targets, 8, 0..0);
+        assert_eq!(second, 0);
+        assert_eq!(rows[2].content, stub);
+    }
+
+    #[test]
+    fn unread_excerpt_metadata_blocks_a_second_demotion() {
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant("working", None, Vec::new()),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            Message::tool_result("c0", "terminal", "x".repeat(5_000)),
+        ];
+        let targets = pressure_targets(&rows);
+
+        let first = pressure_demote_tail(&mut rows, 0, 0, 0, &targets, 200, 0..0);
+
+        assert_eq!(first, 1);
+        assert!(is_unread_excerpt(&rows[3]));
+        let second = pressure_demote_tail(&mut rows, 0, 0, 0, &targets, 200, 0..0);
+        assert_eq!(second, 0);
+    }
+
+    #[test]
+    fn short_tool_text_with_large_image_payload_is_demoted_and_cleared() {
+        let mut tool = Message::tool_result("c0", "terminal", "ok");
+        tool.images.push(hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(64),
+            detail: None,
+        });
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            tool,
+            Message::assistant("working", None, Vec::new()),
+            Message::user("tail"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+        let targets = pressure_targets(&rows);
+
+        let demoted = pressure_demote_tail(&mut rows, 1, 100, 0, &targets, 200, 0..0);
+
+        assert_eq!(demoted, 1);
+        assert_eq!(rows[2].images.len(), 0);
+        assert!(rows[2].content.starts_with("[terminal]"));
+    }
+
+    #[test]
+    fn unread_excerpt_slices_decoded_json_envelope_output() {
+        let output = format!("HEAD-MARKER {} TAIL-MARKER", "y".repeat(2_000));
+        let content = serde_json::json!({
+            "output": output,
+            "exit_code": 0,
+            "padding": "z".repeat(4_000),
+        })
+        .to_string();
+        let call = pressure_call(0);
+        let rows = vec![Message::assistant("", None, vec![call])];
+        let targets = pressure_targets(&rows);
+        let message = Message::tool_result("c0", "terminal", content);
+
+        let Some(stub) = unread_excerpt_stub(&message, &targets, 200) else {
+            panic!("decoded excerpt");
+        };
+
+        assert!(stub.contains("HEAD-MARKER"));
+        assert!(stub.contains("TAIL-MARKER"));
+        assert!(!stub.contains("exit_code"));
+    }
+
+    #[test]
+    fn pressure_aware_prune_reclaims_a_protected_tail_row() {
+        let rows = vec![
+            Message::user("go"),
+            Message::assistant("context", None, Vec::new()),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            Message::tool_result("c0", "terminal", "x".repeat(5_000)),
+            Message::assistant("working", None, Vec::new()),
+            Message::user("tail"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+
+        let report =
+            prune_old_tool_results_with_pressure(&rows, 4, usize::MAX, None, 100, 0).unwrap();
+
+        assert_eq!(report.pruned_count, 1);
+        assert!(report.messages[3].content.starts_with("[terminal]"));
+    }
+
+    #[test]
+    fn pressure_prune_spares_a_pending_round_within_the_hard_share() {
+        let pending = "x".repeat(120_000);
+        let rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            Message::tool_result("c0", "terminal", "y".repeat(80_000)),
+            Message::assistant("", None, vec![pressure_call(1)]),
+            Message::tool_result("c1", "terminal", pending.clone()),
+        ];
+
+        let report =
+            prune_old_tool_results_with_pressure(&rows, 4, usize::MAX, None, 10_000, 200_000)
+                .unwrap();
+
+        assert_eq!(report.messages[4].content, pending);
+        assert!(report.messages[2].content.starts_with("[terminal]"));
+        assert_eq!(report.pruned_count, 1);
+    }
+
+    #[test]
+    fn pressure_prune_demotes_a_pending_round_over_the_hard_share() {
+        let pending = "x".repeat(200_000);
+        let rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            Message::tool_result("c0", "terminal", "y".repeat(80_000)),
+            Message::assistant("", None, vec![pressure_call(1)]),
+            Message::tool_result("c1", "terminal", pending.clone()),
+        ];
+
+        let report =
+            prune_old_tool_results_with_pressure(&rows, 4, usize::MAX, None, 10_000, 200_000)
+                .unwrap();
+
+        let demoted = &report.messages[4].content;
+        assert_ne!(demoted, &pending);
+        assert!(demoted.starts_with("[terminal]"));
+        assert!(demoted.contains("demoted unread"));
+        assert_eq!(report.pruned_count, 2);
+    }
+
+    #[test]
+    fn pressure_prune_keeps_ordinary_pruning_out_of_a_spared_pending_round() {
+        let first = "x".repeat(120_000);
+        let second = "z".repeat(4_000);
+        let rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            Message::tool_result("c0", "terminal", "y".repeat(80_000)),
+            Message::assistant("", None, vec![pressure_call(1), pressure_call(2)]),
+            Message::tool_result("c1", "terminal", first.clone()),
+            Message::tool_result("c2", "terminal", second.clone()),
+        ];
+
+        let report =
+            prune_old_tool_results_with_pressure(&rows, 1, 16_384, None, 10_000, 200_000).unwrap();
+
+        assert_eq!(report.messages[4].content, first);
+        assert_eq!(report.messages[5].content, second);
+        assert!(
+            report.messages[2]
+                .content
+                .starts_with("[tool result pruned:")
+        );
+        assert_eq!(report.pruned_count, 1);
     }
 
     #[test]
