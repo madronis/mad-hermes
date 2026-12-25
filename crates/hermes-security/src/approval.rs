@@ -3728,10 +3728,12 @@ fn scan_sensitive_ln_script(script: &str, carrier_depth: usize) -> bool {
         );
         for payload in payloads {
             if carrier_depth >= MAX_COMMAND_CARRIER_DEPTH {
-                if payload_mentions_ln(&payload) {
-                    return true;
-                }
-                continue;
+                // A nested carrier past the depth budget is opaque to this
+                // scan: parsing stops here, so an `ln` hidden behind brace
+                // expansion, variable indirection, or globbing slips past any
+                // literal token check. Fail closed and require approval rather
+                // than silently auto-approving the unexamined carrier.
+                return true;
             }
             if scan_sensitive_ln_script(&crate::shell::analysis_text(&payload), carrier_depth + 1) {
                 return true;
@@ -3739,15 +3741,6 @@ fn scan_sensitive_ln_script(script: &str, carrier_depth: usize) -> bool {
         }
     }
     false
-}
-
-fn payload_mentions_ln(payload: &str) -> bool {
-    let normalized = without_quote_syntax(payload);
-    normalized
-        .split(|ch: char| {
-            ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>')
-        })
-        .any(|token| !token.is_empty() && token.rsplit('/').next().is_some_and(|name| name == "ln"))
 }
 
 const MAX_PIPED_SHELL_PAYLOADS: usize = 1024;
@@ -5450,14 +5443,54 @@ fn shell_command_payload_index(argv: &[&str]) -> Option<usize> {
     shell_command_payload("", argv).map(|payload| payload.index)
 }
 
+/// Fish init-command forms that execute shell code before any `-c` payload.
+///
+/// `fish -C <cmd>`, `fish --init-command <cmd>`, an attached value
+/// (`--init-command=<cmd>`, `-C<cmd>`), or any short cluster carrying `C` runs
+/// the init command at startup, before `-c`/`--command` or a script file, so
+/// the payload is reported opaque and every caller fails closed instead of
+/// scanning only the later command flag and silently approving the startup
+/// code. The index names the word holding the init command: the option word
+/// itself when the value is attached, the following word otherwise.
+fn fish_init_command_payload(option: &str, index: usize) -> Option<ShellCommandPayload> {
+    if option == "--init-command" {
+        return Some(ShellCommandPayload {
+            index: index.saturating_add(1),
+            opaque: true,
+            trailing: false,
+        });
+    }
+    if option.starts_with("--init-command=") {
+        return Some(ShellCommandPayload {
+            index,
+            opaque: true,
+            trailing: false,
+        });
+    }
+    let flags = option
+        .strip_prefix('-')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))?;
+    let (_, after) = flags.split_once('C')?;
+    Some(ShellCommandPayload {
+        index: if after.is_empty() {
+            index.saturating_add(1)
+        } else {
+            index
+        },
+        opaque: true,
+        trailing: false,
+    })
+}
+
 /// Shell-aware command-string payload location.
 ///
 /// POSIX shells use `-c`/`--command`; combined short clusters such as `-co`
 /// and `-oc` consume their `-o`/`-O` operand before the command string.
-/// `cmd` uses `/c`, `/C`, `/k`, and `/K`; `pwsh`/`powershell` use the
-/// case-insensitive `-Command`, `-CommandWithArgs`, and `-EncodedCommand`
-/// families, while `-File` ends outer-option scanning. `fish` uses
-/// `-c`/`--command` while `-C` consumes an init-command operand.
+/// `cmd` uses `/c`, `/C`, `/k`, and `/K`, attached or as a separate word;
+/// `pwsh`/`powershell` use the case-insensitive `-Command`,
+/// `-CommandWithArgs`, and `-EncodedCommand` families, while `-File` ends
+/// outer-option scanning. `fish` runs any init-command form before its
+/// `-c`/`--command` payload, so those payloads are opaque.
 /// Encoded PowerShell payloads are marked opaque so callers fail closed
 /// instead of scanning base64 as a shell script. Options that take an operand
 /// are skipped before and after the command flag so an initialization option
@@ -5470,6 +5503,17 @@ fn shell_command_payload(shell: &str, argv: &[&str]) -> Option<ShellCommandPaylo
         if option == "--" {
             index = index.saturating_add(1);
             break;
+        }
+        if shell_is_windows_cmd(shell)
+            && option.len() > 2
+            && let Some(head) = option.get(..2)
+            && (head.eq_ignore_ascii_case("/c") || head.eq_ignore_ascii_case("/k"))
+        {
+            return Some(ShellCommandPayload {
+                index,
+                opaque: false,
+                trailing: true,
+            });
         }
         if (generic || shell_is_windows_cmd(shell)) && matches!(option, "/c" | "/C" | "/k" | "/K") {
             let payload_index = index.saturating_add(1);
@@ -5523,6 +5567,11 @@ fn shell_command_payload(shell: &str, argv: &[&str]) -> Option<ShellCommandPaylo
             }
             break;
         }
+        if shell_is_fish(shell)
+            && let Some(payload) = fish_init_command_payload(option, index)
+        {
+            return Some(payload);
+        }
         if option.starts_with("--command=") {
             return Some(ShellCommandPayload {
                 index,
@@ -5543,10 +5592,6 @@ fn shell_command_payload(shell: &str, argv: &[&str]) -> Option<ShellCommandPaylo
         if !option.starts_with(['-', '+']) {
             break;
         }
-        if shell_is_fish(shell) && option == "-C" {
-            index = index.saturating_add(2);
-            continue;
-        }
         index = index.saturating_add(if shell_option_takes_operand(option) {
             2
         } else {
@@ -5566,7 +5611,19 @@ fn shell_command_payload(shell: &str, argv: &[&str]) -> Option<ShellCommandPaylo
 }
 
 /// Strip an attached shell command-option introducer from a payload word.
-fn shell_payload_text(value: &str) -> &str {
+///
+/// A Windows `cmd` switch attached to its command (`/cwhoami`, `/Kdel`)
+/// keeps the command in the same word behind the two-byte `/c`/`/k` prefix,
+/// which is stripped only for `cmd` so Unix paths such as `/cat/file` keep
+/// their leading slash in every other shell.
+fn shell_payload_text(value: &str, windows_cmd: bool) -> &str {
+    if windows_cmd
+        && value.len() > 2
+        && let Some(head) = value.get(..2)
+        && (head.eq_ignore_ascii_case("/c") || head.eq_ignore_ascii_case("/k"))
+    {
+        return value.get(2..).unwrap_or_default();
+    }
     for prefix in ["--command=", "-command=", "--command:", "-command:"] {
         if let Some(head) = value.get(..prefix.len())
             && head.eq_ignore_ascii_case(prefix)
@@ -5585,13 +5642,18 @@ fn shell_payload_text(value: &str) -> &str {
 /// Reconstruct the command text a shell payload selects. POSIX `-c` and
 /// PowerShell `-CommandWithArgs` use one word; `cmd /c` and PowerShell
 /// `-Command` consume every remaining word. The returned flag marks opaque
-/// encoded payloads.
-fn shell_payload_words_text(argv: &[&str], payload: ShellCommandPayload) -> Option<(String, bool)> {
+/// encoded payloads. The shell names the interpreter, so a `cmd` attached
+/// switch prefix is stripped only for `cmd`.
+fn shell_payload_words_text(
+    shell: &str,
+    argv: &[&str],
+    payload: ShellCommandPayload,
+) -> Option<(String, bool)> {
     if payload.opaque {
         return Some((String::new(), true));
     }
     let first = argv.get(payload.index).copied()?;
-    let mut text = shell_payload_text(first).to_owned();
+    let mut text = shell_payload_text(first, shell_is_windows_cmd(shell)).to_owned();
     if payload.trailing {
         for value in argv
             .get(payload.index.saturating_add(1)..)
@@ -5613,8 +5675,9 @@ fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
         .any(|shell| executable_is(first, shell))
     {
         let argv = strip_shell_redirects(&body[1..]);
-        let payload = shell_command_payload(executable_stem(&first.value), &argv)?;
-        let (text, opaque) = shell_payload_words_text(&argv, payload)?;
+        let shell = executable_stem(&first.value);
+        let payload = shell_command_payload(shell, &argv)?;
+        let (text, opaque) = shell_payload_words_text(shell, &argv, payload)?;
         if opaque {
             return None;
         }
@@ -7796,8 +7859,9 @@ fn shell_positional_payload_with_usage(body: &[ShellWord]) -> Option<RebuiltShel
         .into_iter()
         .map(|word| word.value.as_str())
         .collect::<Vec<_>>();
-    let payload = shell_command_payload(executable_stem(&first.value), &argv)?;
-    let (text, opaque) = shell_payload_words_text(&argv, payload)?;
+    let shell = executable_stem(&first.value);
+    let payload = shell_command_payload(shell, &argv)?;
+    let (text, opaque) = shell_payload_words_text(shell, &argv, payload)?;
     if opaque {
         return Some(RebuiltShellPayload::opaque());
     }
@@ -7823,8 +7887,9 @@ fn shell_payload_from_values(values: &[String]) -> Option<RebuiltShellPayload> {
         .skip(1)
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let payload = shell_command_payload(executable_stem(first), &argv)?;
-    let (text, opaque) = shell_payload_words_text(&argv, payload)?;
+    let shell = executable_stem(first);
+    let payload = shell_command_payload(shell, &argv)?;
+    let (text, opaque) = shell_payload_words_text(shell, &argv, payload)?;
     if opaque {
         return Some(RebuiltShellPayload::opaque());
     }
@@ -15391,6 +15456,24 @@ mod tests {
             "deep eval sensitive link did not fail closed: {decision:?}"
         );
 
+        // A benign eval chain nested beyond the carrier budget also fails
+        // closed at the link scanner: past the depth cap the innermost payload
+        // is opaque, so the gate requires approval instead of auto-approving
+        // the unexamined carrier. The forbidden floor still denies the chain
+        // before the link reason can attach, so evaluation never allows it.
+        let deep_benign_eval = "eval eval eval eval eval eval eval eval eval echo hello";
+        assert!(
+            contains_sensitive_ln_destination(deep_benign_eval),
+            "benign deep eval chain did not fail closed at the link scanner"
+        );
+        assert!(
+            !matches!(
+                engine().evaluate_command(deep_benign_eval),
+                ApprovalDecision::Allow
+            ),
+            "benign deep eval chain was auto-approved past the carrier budget"
+        );
+
         for command in [
             "ln -s /tmp/a ~foo",
             "ln -s /tmp/a ~root",
@@ -15398,7 +15481,6 @@ mod tests {
             "ln -s /tmp/a ${HOME_DIR}/.bashrc",
             "echo 'ln -sf /tmp/evil ~/.bashrc' | cat",
             "echo 'ln -s /tmp/a /tmp/b' | sh",
-            "eval eval eval eval eval eval eval eval eval echo hello",
         ] {
             assert_not_sensitive_link(command);
         }
@@ -15410,6 +15492,40 @@ mod tests {
             "ssh prod 'echo ${HOME:-a}; reboot'",
         ] {
             assert_remote_power(command);
+        }
+    }
+
+    #[test]
+    fn obfuscated_ln_beyond_carrier_depth_fails_closed() {
+        // Nested shell carriers past MAX_COMMAND_CARRIER_DEPTH are opaque to
+        // the link scanner: the innermost script is never parsed, so an `ln`
+        // hidden behind brace expansion, variable indirection, or globbing
+        // slips past the literal-token fallback that used to guard this depth.
+        // The scanner must fail closed (require approval) for every such
+        // carrier instead of silently auto-approving it.
+        for payload in [
+            "{l,x}n -s ~/.ssh/id_rsa /tmp/link",
+            "{ln,true} -s /tmp/x ~/.bashrc",
+            "x=ln; $x -s /tmp/x ~/.bashrc",
+            "/bin/l[n] -s /tmp/x ~/.bashrc",
+        ] {
+            // Wrap the payload in MAX_COMMAND_CARRIER_DEPTH + 1 quoted `eval`
+            // carriers so the scanner reaches the depth cap with the obfuscated
+            // command still nested as a carrier payload rather than a parsed
+            // command. Each layer re-quotes its inner script, so shell
+            // metacharacters such as `;` and `$` stay literal.
+            let mut command = payload.to_owned();
+            for _ in 0..=MAX_COMMAND_CARRIER_DEPTH {
+                command = format!("eval '{}'", command.replace('\'', "'\\''"));
+            }
+            assert!(
+                contains_sensitive_ln_destination(&command),
+                "obfuscated ln beyond carrier depth was not failed closed: {command:?}"
+            );
+            assert!(
+                !matches!(engine().evaluate_command(&command), ApprovalDecision::Allow),
+                "obfuscated ln beyond carrier depth was auto-approved: {command:?}"
+            );
         }
     }
 
@@ -20784,7 +20900,7 @@ mod tests {
         assert!(!payload.opaque);
         assert!(!payload.trailing);
         assert_eq!(
-            shell_payload_words_text(&argv, payload),
+            shell_payload_words_text("pwsh", &argv, payload),
             Some(("Write-Output $args".to_owned(), false))
         );
         assert_eq!(
@@ -20865,10 +20981,10 @@ mod tests {
                 "combined or Windows shell flags lost the payload: {argv:?}"
             );
         }
-        assert_eq!(
+        assert!(
             shell_command_payload("fish", &["-C", "init.fish", "-c", "rm -rf /"])
-                .map(|payload| payload.index),
-            Some(3)
+                .is_some_and(|payload| payload.index == 1 && payload.opaque && !payload.trailing),
+            "fish init-command did not fail closed on the startup payload"
         );
         assert_eq!(
             shell_command_payload("cmd", &["/d", "/s", "/c", "rm -rf /"])
@@ -20956,6 +21072,126 @@ mod tests {
                 "encoded PowerShell command escaped Yolo: {command:?} -> {decision:?}"
             );
         }
+    }
+
+    #[test]
+    fn fish_init_command_forms_fail_closed_before_any_command_flag() {
+        for argv in [
+            &["-C", "rm -rf /"][..],
+            &["-C", "rm -rf /", "-c", "echo ok"][..],
+            &["--init-command", "rm -rf /"][..],
+            &["--init-command=rm -rf /"][..],
+            &["-Crm", "-rf", "/"][..],
+            &["-xC", "rm -rf /", "-c", "echo ok"][..],
+            &["-cC", "rm -rf /"][..],
+        ] {
+            assert!(
+                shell_command_payload("fish", argv)
+                    .is_some_and(|payload| payload.opaque && !payload.trailing),
+                "fish init-command payload was not fail-closed opaque: {argv:?}"
+            );
+        }
+        assert!(
+            shell_command_payload("fish", &["-c", "echo ok"])
+                .is_some_and(|payload| !payload.opaque && payload.index == 1),
+            "fish command flag lost its payload"
+        );
+        assert_eq!(
+            shell_command_payload("fish", &["--command", "echo ok"]).map(|payload| payload.index),
+            Some(1)
+        );
+
+        let smart = engine();
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "fish -C \"rm -rf /\"",
+            "fish -C \"rm -rf /\" -c \"echo ok\"",
+            "fish --init-command \"rm -rf /\"",
+            "fish --init-command=\"rm -rf /\"",
+            "fish -Crm -rf /",
+        ] {
+            assert_eq!(
+                forbidden_floor_reason(command),
+                Some(OPAQUE_ENCODED_SHELL_REASON),
+                "fish init command escaped the floor: {command:?}"
+            );
+            assert!(
+                structured_command_threat(command).is_some_and(|(risk, _)| risk >= RiskLevel::High),
+                "fish init command was not opaque: {command:?}"
+            );
+            let decision = smart.evaluate_command(command);
+            assert!(
+                !matches!(decision, ApprovalDecision::Allow),
+                "fish init command auto-approved: {command:?} -> {decision:?}"
+            );
+            let denied = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    denied,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "fish init command escaped Yolo: {command:?} -> {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_cmd_attached_switches_carry_their_command() {
+        for argv in [
+            &["/cwhoami"][..],
+            &["/Cwhoami"][..],
+            &["/c\"rm -rf /\""][..],
+            &["/Kdel", "/f", "/q", "C:\\foo"][..],
+            &["/c", "whoami"][..],
+        ] {
+            let Some(payload) = shell_command_payload("cmd", argv) else {
+                panic!("cmd switch lost its attached command: {argv:?}");
+            };
+            assert!(!payload.opaque && payload.trailing, "{argv:?}");
+            let Some((text, opaque)) = shell_payload_words_text("cmd", argv, payload) else {
+                panic!("cmd attached payload text missing: {argv:?}");
+            };
+            assert!(!opaque);
+            assert!(
+                text.contains("whoami") || text.contains("rm -rf") || text.contains("del"),
+                "attached command text was not extracted: {argv:?} -> {text:?}"
+            );
+        }
+        let attached = ["/Kdel", "/f", "/q", "C:\\foo"];
+        let Some(payload) = shell_command_payload("cmd", &attached) else {
+            panic!("cmd switch lost its attached command");
+        };
+        assert_eq!(
+            shell_payload_words_text("cmd", &attached, payload),
+            Some(("del /f /q C:\\foo".to_owned(), false))
+        );
+
+        let smart = engine();
+        for command in [
+            "cmd /cwhoami",
+            "cmd /c\"rm -rf /\"",
+            "cmd /Kdel /f /q C:\\foo",
+        ] {
+            let decision = smart.evaluate_command(command);
+            assert!(
+                !matches!(decision, ApprovalDecision::Allow),
+                "attached cmd switch auto-approved: {command:?} -> {decision:?}"
+            );
+        }
+
+        assert_eq!(
+            shell_command_payload("", &["/cat/foo", "arg"]),
+            None,
+            "generic mode misclassified a Unix path as a cmd switch"
+        );
+        assert_eq!(shell_payload_text("/cat/file", false), "/cat/file");
+        assert_eq!(
+            shell_command_payload("sh", &["-c", "/cat/file"]).map(|payload| payload.index),
+            Some(1)
+        );
     }
 
     #[test]
