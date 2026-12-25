@@ -12,17 +12,27 @@
 //! - an optional bearer or basic credential is held in [`zeroize::Zeroizing`] buffers
 //!   and never appears in [`Debug`] output or bounded error previews;
 //! - long bodies are chunked at 8000 characters, bounded to 32 chunks, and
-//!   accepted senders are admitted only through a [`hermes_security::PairingGate`].
+//!   accepted senders are admitted only through a [`hermes_security::PairingGate`];
+//! - bounded REST receive batches and incremental SSE polling reuse the same
+//!   validated, address-pinned destination and pairing-gated envelope parser,
+//!   deduplicate deliveries through a bounded replay cache keyed on the same
+//!   deterministic event id the webhook parser derives, and resume a poll
+//!   from a validated `Last-Event-ID` cursor without dropping messages that
+//!   were already parsed when the duration limit expired.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
 use base64::Engine as _;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use url::Url;
 use zeroize::Zeroizing;
@@ -54,6 +64,495 @@ const MAX_SECRET_CHARS: usize = 1_024;
 
 /// Maximum accepted sender-identity length, in characters.
 const MAX_SENDER_CHARS: usize = 256;
+
+/// Maximum bytes returned by one REST receive response.
+const SIGNAL_MAX_RECEIVE_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum envelopes accepted from one REST receive response or SSE poll.
+const SIGNAL_MAX_RECEIVE_BATCH: usize = 128;
+
+/// Maximum bytes in one SSE line, excluding its line ending.
+pub const SIGNAL_SSE_MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes in the joined data payload of one SSE event.
+pub const SIGNAL_SSE_MAX_EVENT_BYTES: usize = 256 * 1024;
+
+/// Maximum unconsumed bytes retained by the SSE parser.
+pub const SIGNAL_SSE_MAX_BUFFERED_BYTES: usize = 512 * 1024;
+
+/// Maximum raw bytes read during one bounded SSE poll.
+const SIGNAL_SSE_MAX_READ_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum duration of one bounded SSE poll.
+const SIGNAL_SSE_MAX_DURATION: Duration = Duration::from_secs(30);
+
+/// Maximum length of one `Last-Event-ID` cursor value, in bytes.
+pub const SIGNAL_SSE_MAX_ID_BYTES: usize = 256;
+
+/// Replay-cache entry lifetime, in seconds: the redelivery window a
+/// reconnecting or retrying bridge can span before a repeated event id is
+/// treated as fresh again.
+const SIGNAL_REPLAY_TTL_SECS: i64 = 600;
+
+/// Maximum replay-cache entries before the oldest are evicted.
+const SIGNAL_MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
+
+/// One complete event produced by [`SignalSseParser`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignalSseEvent {
+    /// Optional value supplied by the last `event` field.
+    pub event_type: Option<String>,
+    /// Data lines joined with a single newline, without a trailing newline.
+    pub data: String,
+    /// Optional value supplied by the last `id` field.
+    pub id: Option<String>,
+    /// Optional integer reconnection delay supplied by the last `retry` field.
+    pub retry: Option<u64>,
+}
+
+/// Incremental, allocation-bounded parser for signal-cli Server-Sent Events.
+///
+/// Lines may end with `\n`, `\r\n`, or a standalone `\r`; a trailing `\r`
+/// waits for one more byte so it can pair with a `\n` that opens the next
+/// chunk, and a single leading UTF-8 BOM is stripped once at stream start.
+/// Complete events are buffered as soon as their terminating blank line is
+/// observed and can be taken one at a time with
+/// [`SignalSseParser::next_event`], so a bounded consumer never has to
+/// accept more events than it asked for. Consumed bytes are dropped by an
+/// internal cursor that compacts only once it holds back half the buffer, so
+/// line-dense chunks cost O(n) work instead of one shift per line. Invalid
+/// UTF-8, oversized lines, oversized event data, and excess buffering fail
+/// closed and poison the parser against subsequent input. An incomplete
+/// event at EOF is discarded as required by the SSE protocol.
+pub struct SignalSseParser {
+    /// Buffered bytes, including those already consumed by `read_pos`.
+    buffer: Vec<u8>,
+    /// Index of the first unconsumed byte in `buffer`.
+    read_pos: usize,
+    /// Completed events not yet taken with [`SignalSseParser::next_event`].
+    pending_events: VecDeque<SignalSseEvent>,
+    event_type: Option<String>,
+    data: String,
+    has_data: bool,
+    id: Option<String>,
+    retry: Option<u64>,
+    failed: bool,
+    /// Whether the stream may still open with a UTF-8 BOM.
+    at_stream_start: bool,
+}
+
+impl Default for SignalSseParser {
+    fn default() -> Self {
+        Self {
+            buffer: Vec::new(),
+            read_pos: 0,
+            pending_events: VecDeque::new(),
+            event_type: None,
+            data: String::new(),
+            has_data: false,
+            id: None,
+            retry: None,
+            failed: false,
+            at_stream_start: true,
+        }
+    }
+}
+
+impl SignalSseParser {
+    /// Construct an empty incremental parser.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed an arbitrary byte fragment and return every newly completed event.
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> HermesResult<Vec<SignalSseEvent>> {
+        self.push_chunk_bounded(chunk, usize::MAX)?;
+        Ok(self.pending_events.drain(..).collect())
+    }
+
+    /// Feed one byte fragment, completing at most `max_pending` events.
+    ///
+    /// Parsing halts once `max_pending` events sit in the buffer; the
+    /// unprocessed remainder stays buffered and resumes on the next feed once
+    /// events have been taken with [`SignalSseParser::next_event`].
+    pub fn push_chunk_bounded(&mut self, chunk: &[u8], max_pending: usize) -> HermesResult<()> {
+        if self.failed {
+            return Err(HermesError::Protocol(
+                "signal SSE parser is in a failed state".to_owned(),
+            ));
+        }
+        if let Err(error) = self.push_chunk_inner(chunk, max_pending) {
+            self.failed = true;
+            self.buffer.clear();
+            self.read_pos = 0;
+            self.pending_events.clear();
+            self.reset_event();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Take the oldest completed event, when one is buffered.
+    pub fn next_event(&mut self) -> Option<SignalSseEvent> {
+        self.pending_events.pop_front()
+    }
+
+    /// Number of completed events buffered but not yet taken.
+    #[must_use]
+    pub fn pending_event_count(&self) -> usize {
+        self.pending_events.len()
+    }
+
+    /// Finish the stream and discard any event without its terminating blank line.
+    pub fn finish(&mut self) -> HermesResult<()> {
+        if self.failed {
+            return Err(HermesError::Protocol(
+                "signal SSE parser is in a failed state".to_owned(),
+            ));
+        }
+        let unconsumed = self.buffer.len() - self.read_pos;
+        if unconsumed > SIGNAL_SSE_MAX_LINE_BYTES {
+            self.failed = true;
+            self.buffer.clear();
+            self.read_pos = 0;
+            self.pending_events.clear();
+            self.reset_event();
+            return Err(HermesError::Validation(format!(
+                "signal SSE line exceeds {SIGNAL_SSE_MAX_LINE_BYTES} bytes"
+            )));
+        }
+        self.buffer.clear();
+        self.read_pos = 0;
+        self.reset_event();
+        Ok(())
+    }
+
+    fn push_chunk_inner(&mut self, chunk: &[u8], max_pending: usize) -> HermesResult<()> {
+        let mut offset = 0_usize;
+        loop {
+            self.process_complete_lines(max_pending)?;
+            if offset >= chunk.len() {
+                return Ok(());
+            }
+            self.compact();
+            let capacity = SIGNAL_SSE_MAX_BUFFERED_BYTES.saturating_sub(self.buffer.len());
+            if capacity == 0 {
+                return Err(HermesError::Validation(format!(
+                    "signal SSE buffer exceeds {SIGNAL_SSE_MAX_BUFFERED_BYTES} bytes"
+                )));
+            }
+            let take = capacity.min(chunk.len() - offset);
+            self.buffer.extend_from_slice(&chunk[offset..offset + take]);
+            offset += take;
+            self.trim_stream_start_bom();
+        }
+    }
+
+    /// Discard consumed bytes once they hold back half the buffer.
+    ///
+    /// Compaction runs only when the cursor passes half the buffer or the
+    /// buffer is fully consumed, so a line-dense stream shifts each byte O(1)
+    /// times instead of once per completed line.
+    fn compact(&mut self) {
+        if self.read_pos == 0 {
+            return;
+        }
+        if self.read_pos == self.buffer.len() || self.read_pos >= self.buffer.len() / 2 {
+            self.buffer.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
+    /// Strip a single leading UTF-8 BOM at stream start.
+    ///
+    /// While the first bytes are a strict prefix of the BOM the parser waits
+    /// for more input; any other leading byte ends the stream-start window.
+    fn trim_stream_start_bom(&mut self) {
+        const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+        if !self.at_stream_start {
+            return;
+        }
+        if self.buffer.len() >= BOM.len() {
+            if self.buffer.starts_with(&BOM) {
+                self.buffer.drain(..BOM.len());
+            }
+            self.at_stream_start = false;
+        } else if self.buffer[..] != BOM[..self.buffer.len()] {
+            self.at_stream_start = false;
+        }
+    }
+
+    /// Process complete buffered lines until `max_pending` events are buffered.
+    fn process_complete_lines(&mut self, max_pending: usize) -> HermesResult<()> {
+        while self.pending_events.len() < max_pending {
+            let Some((line_end, next_pos)) = self.next_line_bounds()? else {
+                return Ok(());
+            };
+            let line_start = self.read_pos;
+            self.read_pos = next_pos;
+            self.process_line(line_start, line_end)?;
+        }
+        Ok(())
+    }
+
+    /// Locate the next line plus the position after its terminator.
+    ///
+    /// Returns `Ok(None)` while no complete line is buffered; a trailing `\r`
+    /// waits for one more byte so it can pair with a `\n` that opens the next
+    /// chunk. Scanning fails closed once an unterminated line exceeds
+    /// [`SIGNAL_SSE_MAX_LINE_BYTES`].
+    fn next_line_bounds(&self) -> HermesResult<Option<(usize, usize)>> {
+        let data = &self.buffer[self.read_pos..];
+        for (index, byte) in data.iter().enumerate() {
+            if index > SIGNAL_SSE_MAX_LINE_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "signal SSE line exceeds {SIGNAL_SSE_MAX_LINE_BYTES} bytes"
+                )));
+            }
+            match *byte {
+                b'\n' => return Ok(Some((self.read_pos + index, self.read_pos + index + 1))),
+                b'\r' => {
+                    let absolute = self.read_pos + index;
+                    if absolute + 1 == self.buffer.len() {
+                        return Ok(None);
+                    }
+                    let after = if self.buffer[absolute + 1] == b'\n' {
+                        absolute + 2
+                    } else {
+                        absolute + 1
+                    };
+                    return Ok(Some((absolute, after)));
+                }
+                _ => {}
+            }
+        }
+        if data.len() > SIGNAL_SSE_MAX_LINE_BYTES {
+            return Err(HermesError::Validation(format!(
+                "signal SSE line exceeds {SIGNAL_SSE_MAX_LINE_BYTES} bytes"
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Handle one buffered line spanning `[start, end)`, terminator excluded.
+    fn process_line(&mut self, start: usize, end: usize) -> HermesResult<()> {
+        if start == end {
+            self.dispatch_event();
+            return Ok(());
+        }
+        if self.buffer[start] == b':' {
+            return Ok(());
+        }
+        let colon = self.buffer[start..end]
+            .iter()
+            .position(|byte| *byte == b':')
+            .map(|colon| start + colon);
+        let (field_end, value_start) = match colon {
+            Some(colon) => {
+                let mut value_start = colon + 1;
+                if value_start < end && self.buffer[value_start] == b' ' {
+                    value_start += 1;
+                }
+                (colon, value_start)
+            }
+            None => (end, end),
+        };
+        let field = std::str::from_utf8(&self.buffer[start..field_end]).map_err(|_| {
+            HermesError::Protocol("signal SSE field name is not valid UTF-8".to_owned())
+        })?;
+        match field {
+            "data" => {
+                let value = std::str::from_utf8(&self.buffer[value_start..end]).map_err(|_| {
+                    HermesError::Protocol("signal SSE data is not valid UTF-8".to_owned())
+                })?;
+                let separator = usize::from(self.has_data);
+                let next_len = self
+                    .data
+                    .len()
+                    .saturating_add(separator)
+                    .saturating_add(value.len());
+                if next_len > SIGNAL_SSE_MAX_EVENT_BYTES {
+                    return Err(HermesError::Validation(format!(
+                        "signal SSE event data exceeds {SIGNAL_SSE_MAX_EVENT_BYTES} bytes"
+                    )));
+                }
+                if self.has_data {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+                self.has_data = true;
+            }
+            "event" => {
+                let value = std::str::from_utf8(&self.buffer[value_start..end]).map_err(|_| {
+                    HermesError::Protocol("signal SSE event name is not valid UTF-8".to_owned())
+                })?;
+                self.event_type = Some(value.to_owned());
+            }
+            "id" => {
+                let value = std::str::from_utf8(&self.buffer[value_start..end]).map_err(|_| {
+                    HermesError::Protocol("signal SSE event id is not valid UTF-8".to_owned())
+                })?;
+                if !value.contains('\0') {
+                    self.id = Some(value.to_owned());
+                }
+            }
+            "retry" => {
+                let digits = &self.buffer[value_start..end];
+                if !digits.is_empty()
+                    && digits.iter().all(u8::is_ascii_digit)
+                    && let Ok(value) = std::str::from_utf8(digits)
+                    && let Ok(retry) = value.parse::<u64>()
+                {
+                    self.retry = Some(retry);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn dispatch_event(&mut self) {
+        if self.has_data {
+            self.pending_events.push_back(SignalSseEvent {
+                event_type: self.event_type.take(),
+                data: std::mem::take(&mut self.data),
+                id: self.id.take(),
+                retry: self.retry.take(),
+            });
+        }
+        self.reset_event();
+    }
+
+    fn reset_event(&mut self) {
+        self.event_type = None;
+        self.data.clear();
+        self.has_data = false;
+        self.id = None;
+        self.retry = None;
+    }
+}
+
+/// One authorized inbound Signal message with its replay identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignalReceivedEnvelope {
+    /// Deterministic replay-safe event id
+    /// (`<sender>:<scope>:<kind>:<timestamp>`) shared with the module-level
+    /// webhook parser.
+    pub event_id: String,
+    /// `id` field of the SSE frame that delivered the message, when present.
+    pub sse_id: Option<String>,
+    /// The authorized inbound message.
+    pub message: InboundMessage,
+}
+
+/// One bounded receive or SSE poll batch.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SignalSseBatch {
+    /// Deduplicated, authorized inbound envelopes in delivery order.
+    pub envelopes: Vec<SignalReceivedEnvelope>,
+    /// `id` field of the last fully processed SSE event, for the
+    /// `Last-Event-ID` header of a later reconnecting poll.
+    pub last_event_id: Option<String>,
+}
+
+/// Validate a caller-supplied `Last-Event-ID` cursor.
+///
+/// The value must be non-empty, at most [`SIGNAL_SSE_MAX_ID_BYTES`] bytes,
+/// and free of control characters, so it can never inject header framing.
+fn validate_last_event_id(raw: &str) -> HermesResult<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HermesError::Validation(
+            "signal SSE last event id must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > SIGNAL_SSE_MAX_ID_BYTES {
+        return Err(HermesError::Validation(format!(
+            "signal SSE last event id must be at most {SIGNAL_SSE_MAX_ID_BYTES} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(HermesError::Validation(
+            "signal SSE last event id must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+// Delivered-event replay cache.
+// ---------------------------------------------------------------------------
+
+/// One recorded Signal replay-cache entry.
+struct SignalReplayEntry {
+    /// SHA-256 digest of one delivered event id.
+    digest: [u8; 32],
+    /// Unix second after which the entry expires.
+    expires_at: i64,
+}
+
+/// Bounded, TTL-evicting replay cache for delivered Signal event ids.
+///
+/// Entries are recorded only after a message passes the pairing gate, so
+/// unauthorized senders cannot fill the cache. The cache is shared through
+/// an [`Arc`] so [`SignalAdapter`] stays [`Clone`], it is bounded to
+/// [`SIGNAL_MAX_REPLAY_CACHE_ENTRIES`] entries with a
+/// [`SIGNAL_REPLAY_TTL_SECS`] lifetime, and it is keyed by the digest of the
+/// deterministic event id, so a reconnecting or retrying receive against a
+/// replaying bridge never delivers one paired-sender message twice.
+#[derive(Clone)]
+struct SignalReplayCache {
+    state: Arc<Mutex<Vec<SignalReplayEntry>>>,
+    ttl_secs: i64,
+    max_entries: usize,
+}
+
+impl SignalReplayCache {
+    /// Construct an empty cache with the shared TTL and entry cap.
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(Vec::new())),
+            ttl_secs: SIGNAL_REPLAY_TTL_SECS,
+            max_entries: SIGNAL_MAX_REPLAY_CACHE_ENTRIES,
+        }
+    }
+
+    /// Lock the entries, recovering from lock poisoning.
+    fn locked_entries(&self) -> std::sync::MutexGuard<'_, Vec<SignalReplayEntry>> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Whether an event id is fresh, recording it when it is.
+    fn check_and_record(&self, event_id: &str) -> bool {
+        let digest = replay_event_digest(event_id);
+        let now_secs = OffsetDateTime::now_utc().unix_timestamp();
+        let mut entries = self.locked_entries();
+        entries.retain(|entry| entry.expires_at > now_secs);
+        if entries.iter().any(|entry| entry.digest == digest) {
+            return false;
+        }
+        entries.push(SignalReplayEntry {
+            digest,
+            expires_at: now_secs.saturating_add(self.ttl_secs),
+        });
+        let overflow = entries.len().saturating_sub(self.max_entries);
+        entries.drain(..overflow);
+        true
+    }
+}
+
+/// Digest one deterministic event id for replay recording.
+fn replay_event_digest(event_id: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(event_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut output = [0_u8; 32];
+    output.copy_from_slice(digest.as_slice());
+    output
+}
 
 /// Optional authentication for a signal-cli REST bridge.
 #[derive(Clone)]
@@ -506,6 +1005,8 @@ pub struct SignalAdapter {
     config: SignalConfig,
     /// Inbound sender authorization.
     auth: PairingAuth,
+    /// Delivered-event replay cache shared with every clone of this adapter.
+    replay_cache: SignalReplayCache,
 }
 
 impl SignalAdapter {
@@ -518,6 +1019,7 @@ impl SignalAdapter {
         Ok(Self {
             config,
             auth: PairingAuth::new(pairing)?,
+            replay_cache: SignalReplayCache::new(),
         })
     }
 
@@ -526,28 +1028,299 @@ impl SignalAdapter {
         &self.config
     }
 
+    /// Receive and authorize one bounded batch of signal-cli REST envelopes.
+    ///
+    /// The bridge account is appended as a URL path segment, credentials are
+    /// sent only to the pinned destination, and a response larger than 2 MiB
+    /// or a batch larger than 128 envelopes is rejected rather than
+    /// truncated: the envelope array is counted during deserialization, so
+    /// excess elements are never allocated. Each envelope is admitted only
+    /// through the pairing gate and deduplicated by its deterministic event
+    /// id, so a retrying receive never delivers one message twice.
+    pub async fn receive_envelopes(&self) -> HermesResult<SignalSseBatch> {
+        let base = normalize_api_base(&self.config.api_base, self.config.allow_private)?;
+        self.config.auth.validate()?;
+        let endpoint = build_receive_url(&base, &self.config.account)?;
+        let (url, addrs) =
+            resolve_and_validate(endpoint.as_str(), self.config.allow_private).await?;
+        let client = pinned_http_client(url.domain(), &addrs)?;
+        let mut request = client.get(url.as_str());
+        if let Some(authorization) = self.config.auth.header_value()? {
+            request = request.header(AUTHORIZATION, authorization);
+        }
+        let response = request.send().await.map_err(|error| {
+            signal_request_error("signal receive transport failure", error, &self.config.auth)
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body =
+                Zeroizing::new(read_error_body_bounded(response, MAX_ERROR_BODY_BYTES).await);
+            let preview = scrub_signal_error(body.as_str(), &self.config.auth);
+            return Err(HermesError::Provider(format!(
+                "signal receive returned HTTP {status}: {preview}"
+            )));
+        }
+        let body = read_signal_body_bounded(
+            response,
+            SIGNAL_MAX_RECEIVE_BODY_BYTES,
+            "signal receive",
+            &self.config.auth,
+        )
+        .await?;
+        let payload = serde_json::from_slice::<SignalReceiveBody>(&body).map_err(|_| {
+            HermesError::Protocol(
+                "signal receive response was not a bounded envelope array".to_owned(),
+            )
+        })?;
+        if payload.overflowed {
+            return Err(HermesError::Validation(format!(
+                "signal receive batch exceeds {SIGNAL_MAX_RECEIVE_BATCH} envelopes"
+            )));
+        }
+        let mut batch = SignalSseBatch::default();
+        for item in &payload.envelopes {
+            for (event_id, message) in self.parse_paired_events(item) {
+                if self.authorize_inbound(&message).is_err() {
+                    continue;
+                }
+                if self.replay_cache.check_and_record(&event_id) {
+                    batch.envelopes.push(SignalReceivedEnvelope {
+                        event_id,
+                        sse_id: None,
+                        message,
+                    });
+                }
+            }
+        }
+        Ok(batch)
+    }
+
+    /// Poll one bounded batch from the signal-cli Server-Sent Events stream.
+    ///
+    /// At most 128 frames, 4 MiB, and 30 seconds are consumed; the caller's
+    /// limits further reduce those caps. A supplied `last_event_id` cursor is
+    /// validated and sent as the `Last-Event-ID` header so a reconnecting poll
+    /// resumes after the last accepted event. Only the request and its
+    /// response headers are bounded by the duration limit; once the stream is
+    /// open, every parsed message is preserved, and a deadline that expires
+    /// mid-stream returns the partial batch instead of dropping it.
+    /// Unauthorized envelopes and keepalive events with empty data are
+    /// ignored; malformed event payloads and all transport, HTTP, UTF-8, and
+    /// size failures fail closed with credentials scrubbed. Delivered
+    /// messages are deduplicated through the adapter replay cache, and
+    /// `last_event_id` in the returned batch names the last fully processed
+    /// frame, never one left unread when the event budget runs out.
+    pub async fn poll_sse_batch(
+        &self,
+        max_events: usize,
+        max_duration: Duration,
+        last_event_id: Option<&str>,
+    ) -> HermesResult<SignalSseBatch> {
+        if max_events == 0 || max_duration.is_zero() {
+            return Ok(SignalSseBatch::default());
+        }
+        let max_events = max_events.min(SIGNAL_MAX_RECEIVE_BATCH);
+        let max_duration = max_duration.min(SIGNAL_SSE_MAX_DURATION);
+        let cursor = match last_event_id {
+            Some(raw) => Some(validate_last_event_id(raw)?),
+            None => None,
+        };
+        let deadline = tokio::time::Instant::now() + max_duration;
+        self.poll_sse_batch_inner(max_events, deadline, cursor)
+            .await
+    }
+
+    async fn poll_sse_batch_inner(
+        &self,
+        max_events: usize,
+        deadline: tokio::time::Instant,
+        last_event_id: Option<&str>,
+    ) -> HermesResult<SignalSseBatch> {
+        let base = normalize_api_base(&self.config.api_base, self.config.allow_private)?;
+        self.config.auth.validate()?;
+        let endpoint = build_events_url(&base, &self.config.account)?;
+        let (url, addrs) = match tokio::time::timeout_at(
+            deadline,
+            resolve_and_validate(endpoint.as_str(), self.config.allow_private),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_elapsed) => {
+                return Err(HermesError::Timeout(
+                    "signal SSE connection exceeded its duration limit".to_owned(),
+                ));
+            }
+        };
+        let client = pinned_http_client(url.domain(), &addrs)?;
+        let mut request = client
+            .get(url.as_str())
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        if let Some(cursor) = last_event_id {
+            let header = HeaderValue::from_str(cursor).map_err(|_| {
+                HermesError::Validation(
+                    "signal SSE last event id is not valid HTTP header text".to_owned(),
+                )
+            })?;
+            request = request.header(HeaderName::from_static("last-event-id"), header);
+        }
+        if let Some(authorization) = self.config.auth.header_value()? {
+            request = request.header(AUTHORIZATION, authorization);
+        }
+        // Only the request and its response headers are bounded by the
+        // deadline before the stream opens; past this point every parsed
+        // message is preserved and a later expiry returns the partial batch.
+        let response = match tokio::time::timeout_at(deadline, request.send()).await {
+            Ok(result) => result.map_err(|error| {
+                signal_request_error("signal SSE transport failure", error, &self.config.auth)
+            })?,
+            Err(_elapsed) => {
+                return Err(HermesError::Timeout(
+                    "signal SSE response headers exceeded its duration limit".to_owned(),
+                ));
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let body =
+                Zeroizing::new(read_error_body_bounded(response, MAX_ERROR_BODY_BYTES).await);
+            let preview = scrub_signal_error(body.as_str(), &self.config.auth);
+            return Err(HermesError::Provider(format!(
+                "signal SSE returned HTTP {status}: {preview}"
+            )));
+        }
+        if response.content_length().is_some_and(|length| {
+            length > u64::try_from(SIGNAL_SSE_MAX_READ_BYTES).unwrap_or(u64::MAX)
+        }) {
+            return Err(HermesError::Validation(format!(
+                "signal SSE response exceeds {SIGNAL_SSE_MAX_READ_BYTES} bytes"
+            )));
+        }
+
+        let mut response = response;
+        let mut parser = SignalSseParser::new();
+        let mut batch = SignalSseBatch::default();
+        let mut cursor = last_event_id.map(str::to_owned);
+        let mut read_bytes = 0_usize;
+        let mut seen_events = 0_usize;
+        let mut clean_eof = false;
+        'poll: while seen_events < max_events {
+            // Take every buffered event before waiting for more input so the
+            // cursor never advances past an undelivered frame.
+            while seen_events < max_events {
+                let Some(event) = parser.next_event() else {
+                    break;
+                };
+                seen_events += 1;
+                if !event.data.trim().is_empty() {
+                    let payload = serde_json::from_str::<Value>(&event.data).map_err(|_| {
+                        HermesError::Protocol("signal SSE event data was not valid JSON".to_owned())
+                    })?;
+                    for (event_id, message) in self.parse_inbound_pairs(&payload) {
+                        if self.authorize_inbound(&message).is_err() {
+                            continue;
+                        }
+                        if self.replay_cache.check_and_record(&event_id) {
+                            batch.envelopes.push(SignalReceivedEnvelope {
+                                event_id,
+                                sse_id: event.id.clone(),
+                                message,
+                            });
+                        }
+                    }
+                }
+                if let Some(id) = event.id {
+                    cursor = Some(id);
+                }
+            }
+            if seen_events >= max_events {
+                break 'poll;
+            }
+            let chunk = match tokio::time::timeout_at(deadline, response.chunk()).await {
+                // A mid-stream expiry preserves every parsed message.
+                Err(_elapsed) => break 'poll,
+                Ok(Err(error)) if error.is_timeout() => break 'poll,
+                Ok(Err(error)) => {
+                    return Err(signal_request_error(
+                        "signal SSE read failure",
+                        error,
+                        &self.config.auth,
+                    ));
+                }
+                Ok(Ok(None)) => {
+                    clean_eof = true;
+                    break 'poll;
+                }
+                Ok(Ok(Some(chunk))) => chunk,
+            };
+            read_bytes = read_bytes.saturating_add(chunk.len());
+            if read_bytes > SIGNAL_SSE_MAX_READ_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "signal SSE response exceeds {SIGNAL_SSE_MAX_READ_BYTES} bytes"
+                )));
+            }
+            parser.push_chunk_bounded(&chunk, max_events - seen_events)?;
+        }
+        if clean_eof {
+            parser.finish()?;
+        }
+        batch.last_event_id = cursor;
+        Ok(batch)
+    }
+
+    /// Unwrap JSON-RPC style containers into their envelope payload.
+    fn parse_inbound_pairs(&self, payload: &Value) -> Vec<(String, InboundMessage)> {
+        let mut payload = payload;
+        for _ in 0..2 {
+            let Some(nested) = ["params", "result"].iter().find_map(|key| {
+                payload
+                    .get(*key)
+                    .filter(|value| value.is_object() || value.is_array())
+            }) else {
+                break;
+            };
+            payload = nested;
+        }
+        self.parse_paired_events(payload)
+    }
+
     /// Parse signal-cli REST envelopes into inbound text messages.
     ///
     /// The payload may be one envelope object, an array of envelopes, or an
-    /// object with an `envelopes` array. Sync messages, self echoes, malformed
-    /// senders or groups, empty bodies, and envelopes without a data message
-    /// are skipped. Attachment-only envelopes are skipped rather than fetching
+    /// object with an `envelopes` array. Sync messages, self echo, malformed
+    /// senders or groups, empty bodies, envelopes with a missing, invalid, or
+    /// negative `timestamp`, and envelopes without a data message are
+    /// skipped. Attachment-only envelopes are skipped rather than fetching
     /// sender-chosen content. Batch arrays are bounded exactly like the
     /// module-level webhook parser: at most
     /// [`crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS`] elements are inspected
     /// and at most [`crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES`] + 1
     /// messages are returned.
     pub fn parse_inbound_events(&self, payload: &Value) -> HermesResult<Vec<InboundMessage>> {
-        let mut messages = Vec::new();
+        Ok(self
+            .parse_paired_events(payload)
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect())
+    }
+
+    /// Parse a payload into inbound messages paired with replay event ids.
+    ///
+    /// Traverses exactly like [`SignalAdapter::parse_inbound_events`], but
+    /// every returned message carries the deterministic event id shared with
+    /// the module-level webhook parser, so the receive paths can deduplicate
+    /// redeliveries. The pairing gate is not applied here.
+    fn parse_paired_events(&self, payload: &Value) -> Vec<(String, InboundMessage)> {
+        let mut pairs = Vec::new();
         let mut inspected = 0_usize;
         if let Some(items) = payload.as_array() {
-            self.parse_bounded_events(items, &mut inspected, &mut messages);
+            self.parse_bounded_pairs(items, &mut inspected, &mut pairs);
         } else if let Some(items) = payload.get("envelopes").and_then(Value::as_array) {
-            self.parse_bounded_events(items, &mut inspected, &mut messages);
+            self.parse_bounded_pairs(items, &mut inspected, &mut pairs);
         } else {
-            self.parse_one_event(payload, &mut messages);
+            self.parse_one_pair(payload, &mut pairs);
         }
-        Ok(messages)
+        pairs
     }
 
     /// Parse one bounded run of adapter payload elements.
@@ -556,21 +1329,44 @@ impl SignalAdapter {
     /// shared inspected-item budget is spent or the batch-message cap is
     /// exceeded, so a hostile payload cannot drive unbounded work through
     /// the adapter path.
-    fn parse_bounded_events(
+    fn parse_bounded_pairs(
         &self,
         items: &[Value],
         inspected: &mut usize,
-        messages: &mut Vec<InboundMessage>,
+        pairs: &mut Vec<(String, InboundMessage)>,
     ) {
         for item in items {
             if *inspected >= crate::webhook::MAX_WEBHOOK_INSPECTED_ITEMS
-                || messages.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES
+                || pairs.len() > crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES
             {
                 return;
             }
             *inspected += 1;
-            self.parse_one_event(item, messages);
+            self.parse_one_pair(item, pairs);
         }
+    }
+
+    /// Parse one envelope into zero or one message and its replay event id.
+    fn parse_one_pair(&self, candidate: &Value, pairs: &mut Vec<(String, InboundMessage)>) {
+        let envelope = candidate
+            .get("envelope")
+            .filter(|value| value.is_object())
+            .unwrap_or(candidate);
+        let Some(parts) = parse_signal_envelope_parts(envelope) else {
+            return;
+        };
+        // The bridge account's own echo never re-enters the inbound path.
+        if parts.sender_id == self.config.account.as_str() {
+            return;
+        }
+        let message = InboundMessage {
+            platform: SIGNAL_PLATFORM.to_owned(),
+            channel_id: parts.channel_id,
+            sender_id: parts.sender_id,
+            text: parts.text,
+            timestamp: parts.timestamp,
+        };
+        pairs.push((parts.event_id, message));
     }
 
     /// Alias for [`SignalAdapter::parse_inbound_events`].
@@ -586,57 +1382,6 @@ impl SignalAdapter {
     /// Alias for [`SignalAdapter::parse_inbound_events`].
     pub fn parse_inbound_messages(&self, payload: &Value) -> HermesResult<Vec<InboundMessage>> {
         self.parse_inbound_events(payload)
-    }
-
-    /// Parse one envelope into zero or one inbound message.
-    fn parse_one_event(&self, candidate: &Value, messages: &mut Vec<InboundMessage>) {
-        let envelope = candidate
-            .get("envelope")
-            .filter(|value| value.is_object())
-            .unwrap_or(candidate);
-        // Sync traffic can contain our own outbound echo; never feed it back
-        // into the inbound path.
-        if envelope.get("syncMessage").is_some() {
-            return;
-        }
-        let Some(sender) = signal_envelope_sender(envelope) else {
-            return;
-        };
-        if sender == self.config.account.as_str() {
-            return;
-        }
-        let data_message = envelope
-            .get("dataMessage")
-            .or_else(|| envelope.pointer("/editMessage/dataMessage"));
-        let Some(data_message) = data_message else {
-            return;
-        };
-        let Some(text) = crate::webhook::bounded_text(data_message.get("message")) else {
-            return;
-        };
-        let channel_id = if let Some(group_info) = data_message.get("groupInfo") {
-            let Some(group_id) = group_info.get("groupId").and_then(Value::as_str) else {
-                return;
-            };
-            let Ok(group_id) = validate_signal_group_id(group_id) else {
-                return;
-            };
-            format!("group:{group_id}")
-        } else {
-            sender.clone()
-        };
-        let timestamp = signal_timestamp(
-            envelope
-                .get("timestamp")
-                .or_else(|| data_message.get("timestamp")),
-        );
-        messages.push(InboundMessage {
-            platform: SIGNAL_PLATFORM.to_owned(),
-            channel_id,
-            sender_id: sender,
-            text: text.to_owned(),
-            timestamp,
-        });
     }
 
     /// Authorize an inbound Signal message through the pairing gate.
@@ -717,8 +1462,9 @@ impl SignalAdapter {
                 .map_err(|error| signal_transport_error(error, &self.config.auth))?;
             let status = response.status();
             if !status.is_success() {
-                let body = read_error_body_bounded(response, MAX_ERROR_BODY_BYTES).await;
-                let preview = scrub_signal_error(&body, &self.config.auth);
+                let body =
+                    Zeroizing::new(read_error_body_bounded(response, MAX_ERROR_BODY_BYTES).await);
+                let preview = scrub_signal_error(body.as_str(), &self.config.auth);
                 return Err(HermesError::Provider(format!(
                     "signal send returned HTTP {status}: {preview}"
                 )));
@@ -900,27 +1646,40 @@ fn signal_envelope_sender(envelope: &Value) -> Option<String> {
         })
 }
 
-/// Parse one signal-cli envelope into zero or one inbound webhook message.
+/// Validated fields of one signal-cli envelope.
+struct SignalEnvelopeParts {
+    /// Canonical sender identity.
+    sender_id: String,
+    /// Reply channel (`group:<id>` or the sender for a direct message).
+    channel_id: String,
+    /// Session chat kind (`dm` or `group`).
+    chat_type: &'static str,
+    /// Plain text body.
+    text: String,
+    /// Strictly parsed delivery instant.
+    timestamp: OffsetDateTime,
+    /// Deterministic replay-safe event id.
+    event_id: String,
+}
+
+/// Parse one signal-cli envelope into its validated fields and replay id.
 ///
-/// The derived event id is
-/// `<sender>:<scope>:<kind>:<timestamp>`, where `<scope>` is `dm` or
-/// `group:<group-id>`, `<kind>` is `msg` or `edit:<target-timestamp>`, and
-/// `<timestamp>` is the canonical decimal rendering of the strictly parsed
-/// non-negative millisecond timestamp. Group identifiers cannot contain `:`
-/// under [`validate_signal_group_id`], so the four segments stay
-/// unambiguous. Edits must carry a parsable
-/// `editMessage.targetMessageTimestamp`, and an envelope carrying both
-/// `dataMessage` and `editMessage` is delivered as a plain `msg` so a
-/// varying edit target cannot mint fresh replay ids for the same content.
-fn parse_signal_envelope(envelope: &Value, messages: &mut Vec<crate::webhook::InboundWebhook>) {
+/// Shared by the module-level webhook parser and the adapter's REST and SSE
+/// receive paths, so every delivery of one envelope derives the same
+/// `<sender>:<scope>:<kind>:<timestamp>` event id. Sync traffic, malformed
+/// senders, groups, or timestamps, empty bodies, and envelopes without a data
+/// message yield `None`; a missing, invalid, or negative `timestamp` is
+/// rejected rather than rewritten to the current time, and edits must carry
+/// a parsable `editMessage.targetMessageTimestamp`. An envelope carrying both
+/// `dataMessage` and `editMessage` is delivered as a plain message so a
+/// varying edit target cannot mint fresh replay ids.
+fn parse_signal_envelope_parts(envelope: &Value) -> Option<SignalEnvelopeParts> {
     // Sync traffic can contain our own outbound echo; never feed it back into
     // the inbound path.
     if envelope.get("syncMessage").is_some() {
-        return;
+        return None;
     }
-    let Some(sender) = signal_envelope_sender(envelope) else {
-        return;
-    };
+    let sender = signal_envelope_sender(envelope)?;
     // An envelope carrying both `dataMessage` and `editMessage` is ambiguous:
     // it is parsed as a plain data delivery, because keying it as an edit
     // would let a replay vary `editMessage.targetMessageTimestamp` and mint
@@ -931,31 +1690,18 @@ fn parse_signal_envelope(envelope: &Value, messages: &mut Vec<crate::webhook::In
         .filter(|_| envelope.get("dataMessage").is_none());
     let data_message = envelope
         .get("dataMessage")
-        .or_else(|| edit_message.and_then(|edit| edit.get("dataMessage")));
-    let Some(data_message) = data_message else {
-        return;
-    };
-    let Some(text) = crate::webhook::bounded_text(data_message.get("message")) else {
-        return;
-    };
+        .or_else(|| edit_message.and_then(|edit| edit.get("dataMessage")))?;
+    let text = crate::webhook::bounded_text(data_message.get("message"))?;
     let raw_timestamp = envelope
         .get("timestamp")
         .or_else(|| data_message.get("timestamp"));
-    let Some(timestamp) = raw_timestamp.and_then(signal_timestamp_millis) else {
-        return;
-    };
+    let timestamp = raw_timestamp.and_then(signal_timestamp_millis)?;
     // A parseable millisecond count that still cannot name a real instant is
     // rejected rather than silently rewritten to the current time.
-    let Some(occurred_at) = signal_timestamp_datetime(timestamp) else {
-        return;
-    };
+    let occurred_at = signal_timestamp_datetime(timestamp)?;
     let (channel_id, scope, chat_type) = if let Some(group_info) = data_message.get("groupInfo") {
-        let Some(group_id) = group_info.get("groupId").and_then(Value::as_str) else {
-            return;
-        };
-        let Ok(group_id) = validate_signal_group_id(group_id) else {
-            return;
-        };
+        let group_id = group_info.get("groupId").and_then(Value::as_str)?;
+        let group_id = validate_signal_group_id(group_id).ok()?;
         let scope = format!("group:{group_id}");
         (scope.clone(), scope, "group")
     } else {
@@ -965,13 +1711,10 @@ fn parse_signal_envelope(envelope: &Value, messages: &mut Vec<crate::webhook::In
         // An edit must name the message it replaces; without a parsable
         // `targetMessageTimestamp` the envelope is skipped rather than keyed
         // on a substituted value.
-        let Some(target) = envelope
+        let target = envelope
             .get("editMessage")
             .and_then(|edit| edit.get("targetMessageTimestamp"))
-            .and_then(signal_timestamp_millis)
-        else {
-            return;
-        };
+            .and_then(signal_timestamp_millis)?;
         format!("edit:{target}")
     } else {
         "msg".to_owned()
@@ -980,16 +1723,38 @@ fn parse_signal_envelope(envelope: &Value, messages: &mut Vec<crate::webhook::In
     if event_id.len() > crate::webhook::MAX_WEBHOOK_EVENT_ID_BYTES
         || event_id.chars().any(char::is_control)
     {
-        return;
+        return None;
     }
-    messages.push(crate::webhook::InboundWebhook {
-        sender_id: Some(sender),
-        channel_id: Some(channel_id),
-        chat_type: Some(chat_type.to_owned()),
-        reported_chat_type: crate::webhook::reported_chat_type(Some(chat_type)),
-        event_id: Some(event_id),
+    Some(SignalEnvelopeParts {
+        sender_id: sender,
+        channel_id,
+        chat_type,
         text: text.to_owned(),
         timestamp: occurred_at,
+        event_id,
+    })
+}
+
+/// Parse one signal-cli envelope into zero or one inbound webhook message.
+///
+/// The derived event id is
+/// `<sender>:<scope>:<kind>:<timestamp>`, where `<scope>` is `dm` or
+/// `group:<group-id>`, `<kind>` is `msg` or `edit:<target-timestamp>`, and
+/// `<timestamp>` is the canonical decimal rendering of the strictly parsed
+/// non-negative millisecond timestamp. Group identifiers cannot contain `:`
+/// under [`validate_signal_group_id`], so the four segments stay unambiguous.
+fn parse_signal_envelope(envelope: &Value, messages: &mut Vec<crate::webhook::InboundWebhook>) {
+    let Some(parts) = parse_signal_envelope_parts(envelope) else {
+        return;
+    };
+    messages.push(crate::webhook::InboundWebhook {
+        sender_id: Some(parts.sender_id),
+        channel_id: Some(parts.channel_id),
+        chat_type: Some(parts.chat_type.to_owned()),
+        reported_chat_type: crate::webhook::reported_chat_type(Some(parts.chat_type)),
+        event_id: Some(parts.event_id),
+        text: parts.text,
+        timestamp: parts.timestamp,
     });
 }
 
@@ -1025,8 +1790,7 @@ fn signal_timestamp_datetime(millis: i64) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(millis.checked_div(1_000)?).ok()
 }
 
-/// Build the `/v2/send` endpoint below a validated bridge base URL.
-fn build_send_url(api_base: &str) -> HermesResult<Url> {
+fn build_signal_endpoint(api_base: &str, path: &[&str]) -> HermesResult<Url> {
     let Ok(mut url) = Url::parse(api_base) else {
         return Err(HermesError::Validation(
             "signal API base URL is invalid".to_owned(),
@@ -1037,17 +1801,71 @@ fn build_send_url(api_base: &str) -> HermesResult<Url> {
             "signal API base URL cannot be a base".to_owned(),
         ));
     };
-    segments.pop_if_empty().extend(["v2", "send"]);
+    segments.pop_if_empty().extend(path.iter().copied());
     drop(segments);
     Ok(url)
 }
 
+/// Build the `/v2/send` endpoint below a validated bridge base URL.
+fn build_send_url(api_base: &str) -> HermesResult<Url> {
+    build_signal_endpoint(api_base, &["v2", "send"])
+}
+
+fn build_receive_url(api_base: &str, account: &str) -> HermesResult<Url> {
+    let account = validate_signal_account(account)?;
+    let mut url = build_signal_endpoint(api_base, &["v1", "receive", account])?;
+    let encoded_path = url.path().replace('+', "%2B");
+    url.set_path(&encoded_path);
+    Ok(url)
+}
+
+fn build_events_url(api_base: &str, account: &str) -> HermesResult<Url> {
+    let account = validate_signal_account(account)?;
+    let mut url = build_signal_endpoint(api_base, &["v1", "events"])?;
+    url.query_pairs_mut().append_pair("account", account);
+    Ok(url)
+}
+
+async fn read_signal_body_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    operation: &str,
+    auth: &SignalAuth,
+) -> HermesResult<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > u64::try_from(max_bytes).unwrap_or(u64::MAX))
+    {
+        return Err(HermesError::Validation(format!(
+            "{operation} response exceeds {max_bytes} bytes"
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| signal_request_error(&format!("{operation} read failure"), error, auth))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HermesError::Validation(format!(
+                "{operation} response exceeds {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Map a transport failure to a bounded, credential-free provider error.
 fn signal_transport_error(error: reqwest::Error, auth: &SignalAuth) -> HermesError {
+    signal_request_error("signal send transport failure", error, auth)
+}
+
+fn signal_request_error(operation: &str, error: reqwest::Error, auth: &SignalAuth) -> HermesError {
     let raw = error.without_url().to_string();
     let detail = auth.scrub(&raw);
     let detail = scrub_error_preview(&detail, "");
-    HermesError::Provider(format!("signal send transport failure: {detail}"))
+    HermesError::Provider(format!("{operation}: {detail}"))
 }
 
 /// Scrub every configured credential, generic secret shape, and length cap
@@ -1058,35 +1876,291 @@ fn scrub_signal_error(raw: &str, auth: &SignalAuth) -> String {
     redacted.chars().take(crate::MAX_ERROR_BODY_CHARS).collect()
 }
 
-/// Parse a signal-cli timestamp expressed in milliseconds.
-fn signal_timestamp(raw: Option<&Value>) -> OffsetDateTime {
-    let millis = raw.and_then(|value| {
-        value
-            .as_i64()
-            .or_else(|| value.as_str().and_then(|text| text.parse::<i64>().ok()))
-    });
-    millis
-        .and_then(|millis| {
-            let seconds = millis.checked_div(1_000)?;
-            OffsetDateTime::from_unix_timestamp(seconds).ok()
-        })
-        .unwrap_or_else(OffsetDateTime::now_utc)
+/// A deserialized envelope array bounded to the receive batch cap.
+///
+/// The visitor stops storing elements at [`SIGNAL_MAX_RECEIVE_BATCH`] and
+/// drains the remainder without allocating, so a hostile 2 MiB body cannot
+/// build an unbounded in-memory array before the count is checked.
+struct SignalEnvelopes {
+    /// At most [`SIGNAL_MAX_RECEIVE_BATCH`] envelope elements.
+    envelopes: Vec<Value>,
+    /// Whether the source array exceeded the batch cap.
+    overflowed: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for SignalEnvelopes {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EnvelopesVisitor;
+        impl<'de> serde::de::Visitor<'de> for EnvelopesVisitor {
+            type Value = SignalEnvelopes;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a signal envelope array")
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut envelopes = Vec::new();
+                while let Some(item) = seq.next_element::<Value>()? {
+                    if envelopes.len() >= SIGNAL_MAX_RECEIVE_BATCH {
+                        // Consume the remainder without allocating so the
+                        // deserializer reaches the end of the body.
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        return Ok(SignalEnvelopes {
+                            envelopes,
+                            overflowed: true,
+                        });
+                    }
+                    envelopes.push(item);
+                }
+                Ok(SignalEnvelopes {
+                    envelopes,
+                    overflowed: false,
+                })
+            }
+        }
+        deserializer.deserialize_seq(EnvelopesVisitor)
+    }
+}
+
+/// One REST receive body: a bare bounded envelope array or a wrapper object
+/// carrying one `envelopes` array.
+struct SignalReceiveBody {
+    /// Envelope elements of the receiving batch.
+    envelopes: Vec<Value>,
+    /// Whether the source array exceeded the batch cap.
+    overflowed: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for SignalReceiveBody {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BodyVisitor;
+        impl<'de> serde::de::Visitor<'de> for BodyVisitor {
+            type Value = SignalReceiveBody;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a signal envelope array or an envelopes object")
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut envelopes = Vec::new();
+                while let Some(item) = seq.next_element::<Value>()? {
+                    if envelopes.len() >= SIGNAL_MAX_RECEIVE_BATCH {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        return Ok(SignalReceiveBody {
+                            envelopes,
+                            overflowed: true,
+                        });
+                    }
+                    envelopes.push(item);
+                }
+                Ok(SignalReceiveBody {
+                    envelopes,
+                    overflowed: false,
+                })
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut bounded: Option<SignalEnvelopes> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "envelopes" {
+                        bounded = Some(map.next_value()?);
+                    } else {
+                        let _ignored = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                match bounded {
+                    Some(bounded) => Ok(SignalReceiveBody {
+                        envelopes: bounded.envelopes,
+                        overflowed: bounded.overflowed,
+                    }),
+                    None => Err(serde::de::Error::custom(
+                        "signal receive response must be an envelope array",
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_any(BodyVisitor)
+    }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex, MutexGuard};
 
     use axum::Router;
     use axum::body::Bytes;
     use axum::http::{HeaderMap, StatusCode, Uri};
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use serde_json::Value;
     use tokio::net::TcpListener;
 
     use super::*;
     use crate::testutil::MockServer;
+
+    /// Lock a shared mock log, recovering from lock poisoning.
+    fn lock_log<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+        match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedGet {
+        path: String,
+        query: Option<String>,
+        authorization: Option<String>,
+        accept: Option<String>,
+        last_event_id: Option<String>,
+    }
+
+    async fn spawn_get_mock(
+        status: StatusCode,
+        content_type: &'static str,
+        body: String,
+    ) -> Result<(SocketAddr, Arc<Mutex<Vec<CapturedGet>>>), Box<dyn std::error::Error>> {
+        let captured: Arc<Mutex<Vec<CapturedGet>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_handler = captured.clone();
+        let app = Router::new().route(
+            "/{*path}",
+            get(move |uri: Uri, headers: HeaderMap| {
+                let log = captured_for_handler.clone();
+                let body = body.clone();
+                async move {
+                    log.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(CapturedGet {
+                            path: uri.path().to_owned(),
+                            query: uri.query().map(str::to_owned),
+                            authorization: headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                            accept: headers
+                                .get("accept")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                            last_event_id: headers
+                                .get("last-event-id")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                        });
+                    (status, [("content-type", content_type)], body)
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        tokio::spawn(async move {
+            let Ok(_served) = axum::serve(listener, app).await else {
+                panic!("mock server failed to serve");
+            };
+        });
+        Ok((address, captured))
+    }
+
+    /// Serve one SSE frame, then hold the connection open without more data.
+    ///
+    /// The stream never reaches EOF, so a poll must return its partial batch
+    /// when its duration limit expires mid-stream.
+    async fn spawn_hanging_sse_server(
+        frame: String,
+    ) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let frame = frame.clone();
+                tokio::spawn(async move {
+                    let mut scratch = [0_u8; 8_192];
+                    // Read the request head so the client is never blocked.
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(10), socket.read(&mut scratch))
+                            .await;
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if socket.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Hold the connection open without further data.
+                    let _ = socket.read(&mut scratch).await;
+                });
+            }
+        });
+        Ok(address)
+    }
+
+    /// Accept a connection and never answer it.
+    async fn spawn_silent_server() -> Result<SocketAddr, Box<dyn std::error::Error>> {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut scratch = [0_u8; 8_192];
+                    let _ = socket.read(&mut scratch).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        Ok(address)
+    }
+
+    fn loopback_adapter_at(
+        address: SocketAddr,
+    ) -> Result<SignalAdapter, Box<dyn std::error::Error>> {
+        let config = SignalConfig::new_with_bearer_token(
+            format!("http://{address}"),
+            "+15551234567",
+            test_secret("bearer"),
+            true,
+        )?;
+        Ok(SignalAdapter::new(config, test_secret("pairing"))?)
+    }
+
+    fn receive_envelope_at(sender: &str, text: &str, timestamp: i64) -> Value {
+        serde_json::json!({
+            "envelope": {
+                "sourceNumber": sender,
+                "timestamp": timestamp,
+                "dataMessage": { "message": text }
+            }
+        })
+    }
+
+    fn receive_envelope(sender: &str, text: &str) -> Value {
+        receive_envelope_at(sender, text, 1_700_000_000_000_i64)
+    }
+
+    fn pair_sender(
+        adapter: &SignalAdapter,
+        sender: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let code = adapter.issue_pairing_code()?;
+        adapter.pair(sender, &code)?;
+        Ok(())
+    }
 
     /// Build a synthetic credential without embedding a literal that resembles
     /// a production key.
@@ -1100,54 +2174,52 @@ mod tests {
     }
 
     /// Adapter with valid public defaults for parsing and pairing tests.
-    fn default_adapter() -> SignalAdapter {
-        let config = SignalConfig::new("https://signal.example.org", "+15551234567").unwrap();
-        SignalAdapter::new(config, test_secret("pairing")).unwrap()
+    fn default_adapter() -> Result<SignalAdapter, Box<dyn std::error::Error>> {
+        let config = SignalConfig::new("https://signal.example.org", "+15551234567")?;
+        Ok(SignalAdapter::new(config, test_secret("pairing"))?)
     }
 
     /// Loopback adapter with a bearer credential.
-    fn loopback_adapter(server: &MockServer) -> SignalAdapter {
+    fn loopback_adapter(server: &MockServer) -> Result<SignalAdapter, Box<dyn std::error::Error>> {
         let config = SignalConfig::new_with_bearer_token(
             format!("http://127.0.0.1:{}", server.address.port()),
             "+15551234567",
             test_secret("bearer"),
             true,
-        )
-        .unwrap();
-        SignalAdapter::new(config, test_secret("pairing")).unwrap()
+        )?;
+        Ok(SignalAdapter::new(config, test_secret("pairing"))?)
     }
 
     /// Spawn a loopback server with a fixed response body.
-    async fn spawn_error_mock(status: StatusCode, body: &'static str) -> SocketAddr {
+    async fn spawn_error_mock(
+        status: StatusCode,
+        body: &'static str,
+    ) -> Result<SocketAddr, Box<dyn std::error::Error>> {
         let app = Router::new().route(
             "/{*path}",
             post(move |_uri: Uri| async move { (status, body) }),
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            let Ok(_served) = axum::serve(listener, app).await else {
+                panic!("mock server failed to serve");
+            };
         });
-        address
+        Ok(address)
     }
 
     /// One captured request from the local mock.
     #[derive(Debug, Clone)]
     struct CapturedPost {
-        #[allow(dead_code)]
-        authorization: Option<String>,
-        #[allow(dead_code)]
-        body: Value,
+        _authorization: Option<String>,
+        _body: Value,
     }
 
     /// Spawn a mock that records POST bodies and answers with `status`.
     async fn spawn_capture_mock(
         status: StatusCode,
-    ) -> (
-        SocketAddr,
-        std::sync::Arc<std::sync::Mutex<Vec<CapturedPost>>>,
-    ) {
-        use std::sync::{Arc, Mutex};
+    ) -> Result<(SocketAddr, Arc<Mutex<Vec<CapturedPost>>>), Box<dyn std::error::Error>> {
         let captured: Arc<Mutex<Vec<CapturedPost>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_for_handler = captured.clone();
         let app = Router::new().route(
@@ -1156,32 +2228,32 @@ mod tests {
                 let log = captured_for_handler.clone();
                 async move {
                     log.lock()
-                        .expect("mock log is available")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(CapturedPost {
-                            authorization: headers
+                            _authorization: headers
                                 .get("authorization")
                                 .and_then(|value| value.to_str().ok())
                                 .map(str::to_owned),
-                            body: serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                            _body: serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
                         });
                     (status, "{}")
                 }
             }),
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            let Ok(_served) = axum::serve(listener, app).await else {
+                panic!("mock server failed to serve");
+            };
         });
-        (address, captured)
+        Ok((address, captured))
     }
 
     #[test]
-    fn account_group_and_recipient_validation_fail_closed() {
-        assert_eq!(
-            validate_signal_account(" +15551234567 ").unwrap(),
-            "+15551234567"
-        );
+    fn account_group_and_recipient_validation_fail_closed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert_eq!(validate_signal_account(" +15551234567 ")?, "+15551234567");
         for bad in [
             "",
             " + ",
@@ -1199,10 +2271,7 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            validate_signal_group_id("group.AAAA+/==").unwrap(),
-            "AAAA+/=="
-        );
+        assert_eq!(validate_signal_group_id("group.AAAA+/==")?, "AAAA+/==");
         let oversized_group = "A".repeat(SIGNAL_MAX_GROUP_ID_BYTES + 1);
         for bad in [
             "",
@@ -1220,22 +2289,17 @@ mod tests {
             );
         }
 
+        assert_eq!(validate_signal_recipient("+15551234567")?, "+15551234567");
         assert_eq!(
-            validate_signal_recipient("+15551234567").unwrap(),
-            "+15551234567"
-        );
-        assert_eq!(
-            validate_signal_recipient("group:AAAA+/==").unwrap(),
+            validate_signal_recipient("group:AAAA+/==")?,
             "group.AAAA+/=="
         );
-        assert_eq!(
-            validate_signal_channel_id("group.AAAA").unwrap(),
-            "group.AAAA"
-        );
+        assert_eq!(validate_signal_channel_id("group.AAAA")?, "group.AAAA");
         assert!(validate_signal_recipient("group./../x").is_err());
         assert!(validate_signal_service_id("PNI:1234-abcd").is_ok());
         assert!(validate_signal_service_id("123e4567-e89b-12d3-a456-426614174000").is_ok());
         assert!(validate_signal_service_id("not a service id").is_err());
+        Ok(())
     }
 
     #[test]
@@ -1255,24 +2319,28 @@ mod tests {
             userinfo_url.as_str(),
             "https://signal.example.org?token=1",
             "https://signal.example.org#fragment",
+            "https://signal.example.org/\u{1}path",
         ] {
             assert!(
                 SignalConfig::new(bad, "+15551234567").is_err(),
                 "URL accepted: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn loopback_private_access_round_trips() -> Result<(), Box<dyn std::error::Error>> {
         let error = SignalConfig::new("https://signal.example.org/\u{1}path", "+15551234567")
-            .unwrap_err()
-            .to_string();
+            .err()
+            .map_or_default(|error| error.to_string());
         assert!(error.contains("control characters"), "{error}");
         assert!(!error.contains("signal.example.org"), "{error}");
 
         let config =
-            SignalConfig::new_with_private_access("http://127.0.0.1:8080/", "+15551234567", true)
-                .unwrap();
+            SignalConfig::new_with_private_access("http://127.0.0.1:8080/", "+15551234567", true)?;
         assert_eq!(config.api_base(), "http://127.0.0.1:8080");
         assert!(config.allows_private_targets());
-        let adapter = SignalAdapter::new(config.clone(), test_secret("pairing")).unwrap();
+        let adapter = SignalAdapter::new(config.clone(), test_secret("pairing"))?;
         assert!(
             SignalAdapter::new(
                 adapter.config().clone().with_private_access(false),
@@ -1280,53 +2348,51 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
     }
 
     #[test]
-    fn credentials_are_validated_and_redacted_in_debug() {
+    fn credentials_are_validated_and_redacted_in_debug() -> Result<(), Box<dyn std::error::Error>> {
         let bearer = test_secret("bearer");
         let password = test_secret("password");
-        let config = SignalConfig::new("https://signal.example.org", "+15551234567")
-            .unwrap()
-            .with_basic_auth("bridge-user", &password)
-            .unwrap();
+        let config = SignalConfig::new("https://signal.example.org", "+15551234567")?
+            .with_basic_auth("bridge-user", &password)?;
         let rendered = format!("{config:?}");
         assert!(!rendered.contains(&bearer), "{rendered}");
         assert!(!rendered.contains(&password), "{rendered}");
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
 
-        let config = config.with_bearer_token(&bearer).unwrap();
+        let config = config.with_bearer_token(&bearer)?;
         assert!(config.has_auth());
         let rendered = format!("{config:?}");
         assert!(!rendered.contains(&bearer), "{rendered}");
-        let adapter = SignalAdapter::new(config, test_secret("pairing")).unwrap();
+        let adapter = SignalAdapter::new(config, test_secret("pairing"))?;
         let rendered = format!("{adapter:?}");
         assert!(!rendered.contains(&bearer), "{rendered}");
         assert!(!rendered.contains(&password), "{rendered}");
 
         assert!(
-            SignalConfig::new("https://signal.example.org", "+15551234567")
-                .unwrap()
+            SignalConfig::new("https://signal.example.org", "+15551234567")?
                 .with_bearer_token("bad\r\ntoken")
                 .is_err()
         );
         assert!(
-            SignalConfig::new("https://signal.example.org", "+15551234567")
-                .unwrap()
+            SignalConfig::new("https://signal.example.org", "+15551234567")?
                 .with_bearer_token("tok-é")
                 .is_err()
         );
         assert!(
-            SignalConfig::new("https://signal.example.org", "+15551234567")
-                .unwrap()
+            SignalConfig::new("https://signal.example.org", "+15551234567")?
                 .with_basic_auth("bad:user", &password)
                 .is_err()
         );
+        Ok(())
     }
 
     #[test]
-    fn inbound_parser_handles_direct_group_sync_and_malformed_envelopes() {
-        let adapter = default_adapter();
+    fn inbound_parser_handles_direct_group_sync_and_malformed_envelopes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = default_adapter()?;
         let direct = serde_json::json!({
             "envelope": {
                 "sourceNumber": "+15557654321",
@@ -1356,20 +2422,19 @@ mod tests {
         });
         let malformed_group = serde_json::json!({
             "sourceNumber": "+15557654321",
+            "timestamp": 1_700_000_002_000_i64,
             "dataMessage": {
                 "message": "bad group",
                 "groupInfo": { "groupId": "../bad" }
             }
         });
-        let messages = adapter
-            .parse_inbound_events(&serde_json::json!([
-                direct,
-                group,
-                sync,
-                attachment_only,
-                malformed_group
-            ]))
-            .unwrap();
+        let messages = adapter.parse_inbound_events(&serde_json::json!([
+            direct,
+            group,
+            sync,
+            attachment_only,
+            malformed_group
+        ]))?;
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].platform, SIGNAL_PLATFORM);
         assert_eq!(messages[0].sender_id, "+15557654321");
@@ -1379,25 +2444,27 @@ mod tests {
         assert_eq!(messages[1].channel_id, "group:AAAA+/==");
         assert_eq!(messages[1].text, "group hello");
 
-        assert!(
+        assert_eq!(
             adapter
                 .parse_webhook_messages(
                     &serde_json::json!({ "envelope": { "source": "+15557654321" } })
-                )
-                .unwrap()
-                .is_empty()
+                )?
+                .len(),
+            0
         );
-        assert!(
+        assert_eq!(
             adapter
-                .parse_inbound_messages(&serde_json::json!({ "envelopes": [] }))
-                .unwrap()
-                .is_empty()
+                .parse_inbound_messages(&serde_json::json!({ "envelopes": [] }))?
+                .len(),
+            0
         );
+        Ok(())
     }
 
     #[test]
-    fn inbound_event_batches_and_message_texts_are_bounded() {
-        let adapter = default_adapter();
+    fn inbound_event_batches_and_message_texts_are_bounded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = default_adapter()?;
         let envelope = |index: usize| {
             serde_json::json!({
                 "sourceNumber": "+15557654321",
@@ -1414,31 +2481,29 @@ mod tests {
             Value::Array(oversized.clone()),
             serde_json::json!({ "envelopes": oversized }),
         ] {
-            let bounded = adapter.parse_inbound_events(&payload).unwrap();
+            let bounded = adapter.parse_inbound_events(&payload)?;
             assert!(
                 bounded.len() <= crate::webhook::MAX_WEBHOOK_BATCH_MESSAGES + 1,
                 "adapter batch not bounded: {}",
                 bounded.len()
             );
         }
-        let messages = adapter
-            .parse_inbound_events(&serde_json::json!([envelope(0), envelope(1)]))
-            .unwrap();
+        let messages =
+            adapter.parse_inbound_events(&serde_json::json!([envelope(0), envelope(1)]))?;
         assert_eq!(messages.len(), 2);
 
         // Message text flows through the shared bounded gate: oversized and
         // non-string bodies are skipped exactly like the webhook parser.
         let oversized_text = "a".repeat(crate::webhook::MAX_WEBHOOK_TEXT_BYTES + 1);
         for message in [Value::String(oversized_text), serde_json::json!(42)] {
-            let parsed = adapter
-                .parse_inbound_events(&serde_json::json!({
-                    "sourceNumber": "+15557654321",
-                    "timestamp": 1_700_000_000_000_i64,
-                    "dataMessage": { "message": message }
-                }))
-                .unwrap();
-            assert!(parsed.is_empty(), "unbounded text accepted: {message:?}");
+            let parsed = adapter.parse_inbound_events(&serde_json::json!({
+                "sourceNumber": "+15557654321",
+                "timestamp": 1_700_000_000_000_i64,
+                "dataMessage": { "message": message }
+            }))?;
+            assert_eq!(parsed.len(), 0, "unbounded text accepted: {message:?}");
         }
+        Ok(())
     }
 
     #[test]
@@ -1515,8 +2580,9 @@ mod tests {
             serde_json::json!(1_700_000_000_000.5_f64),
             serde_json::json!("99999999999999999999"),
         ] {
-            assert!(
-                parse_webhook_events(&base(bad.clone())).is_empty(),
+            assert_eq!(
+                parse_webhook_events(&base(bad.clone())).len(),
+                0,
                 "timestamp accepted: {bad}"
             );
         }
@@ -1581,15 +2647,17 @@ mod tests {
                     }
                 }
             });
-            assert!(
-                parse_webhook_events(&edit).is_empty(),
+            assert_eq!(
+                parse_webhook_events(&edit).len(),
+                0,
                 "edit without target accepted: {target}"
             );
         }
     }
 
     #[test]
-    fn service_id_senders_normalize_to_one_lowercase_identity() {
+    fn service_id_senders_normalize_to_one_lowercase_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
         // Mixed-case spellings of one service identifier derive one sender
         // identity and one replay event id.
         let envelope = |source: &str| {
@@ -1618,17 +2686,16 @@ mod tests {
 
         // Service-id spellings canonicalize the same way through the
         // adapter path, so one sender pairs under one identity.
-        let adapter = default_adapter();
-        let messages = adapter
-            .parse_inbound_events(&serde_json::json!({
-                "source": "PNI:ABCD-2345",
-                "timestamp": 1_700_000_000_000_i64,
-                "dataMessage": { "message": "hello" }
-            }))
-            .unwrap();
+        let adapter = default_adapter()?;
+        let messages = adapter.parse_inbound_events(&serde_json::json!({
+            "source": "PNI:ABCD-2345",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": { "message": "hello" }
+        }))?;
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].sender_id, "pni:abcd-2345");
         assert_eq!(messages[0].channel_id, "pni:abcd-2345");
+        Ok(())
     }
 
     #[test]
@@ -1696,31 +2763,90 @@ mod tests {
     }
 
     #[test]
-    fn pairing_gate_rejects_and_admits_senders() {
-        let adapter = default_adapter();
+    fn adapter_envelopes_share_webhook_event_ids() -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = default_adapter()?;
+        let envelope = serde_json::json!({
+            "sourceNumber": "+15557654321",
+            "timestamp": 1_700_000_000_000_i64,
+            "dataMessage": { "message": "hello", "timestamp": 1_700_000_000_000_i64 }
+        });
+        let webhook = parse_webhook_events(&envelope);
+        assert_eq!(webhook.len(), 1);
+        let messages = adapter.parse_inbound_events(&envelope)?;
+        assert_eq!(messages.len(), 1);
+        // The receive paths derive the same replay id as the webhook parser.
+        let paired = adapter.parse_paired_events(&envelope);
+        assert_eq!(paired.len(), 1);
+        let expected_id = webhook[0]
+            .event_id
+            .clone()
+            .unwrap_or_else(|| "missing-event-id".to_owned());
+        assert_eq!(paired[0].0, expected_id);
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_paths_reject_missing_and_negative_timestamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = default_adapter()?;
+        let base = |timestamp: Option<Value>| {
+            let mut envelope = serde_json::json!({
+                "sourceNumber": "+15557654321",
+                "dataMessage": { "message": "hello" }
+            });
+            if let Some(timestamp) = timestamp {
+                envelope["timestamp"] = timestamp;
+            }
+            envelope
+        };
+        // A missing, negative, non-numeric, or fractional timestamp is
+        // rejected rather than rewritten to the current time.
+        for bad in [
+            None,
+            Some(serde_json::json!(-1_i64)),
+            Some(serde_json::json!("not-a-timestamp")),
+            Some(serde_json::json!(1_700_000_000_000.5_f64)),
+        ] {
+            assert_eq!(
+                adapter.parse_inbound_events(&base(bad.clone()))?.len(),
+                0,
+                "timestamp accepted: {bad:?}"
+            );
+        }
+        let messages =
+            adapter.parse_inbound_events(&base(Some(serde_json::json!(1_700_000_000_000_i64))))?;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].timestamp.unix_timestamp(), 1_700_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_gate_rejects_and_admits_senders() -> Result<(), Box<dyn std::error::Error>> {
+        let adapter = default_adapter()?;
         let message = InboundMessage::new(SIGNAL_PLATFORM, "group:AAAA", "+15557654321", "hello");
         assert!(adapter.authorize_inbound(&message).is_err());
         assert!(!adapter.is_authorized("+15557654321"));
-        let code = adapter.issue_pairing_code().unwrap();
-        adapter.pair("+15557654321", &code).unwrap();
+        let code = adapter.issue_pairing_code()?;
+        adapter.pair("+15557654321", &code)?;
         assert!(adapter.is_authorized("+15557654321"));
-        adapter.authorize_inbound(&message).unwrap();
+        adapter.authorize_inbound(&message)?;
         assert!(adapter.pair("+15557654322", &code).is_err());
         let foreign = InboundMessage::new("telegram", "chat", "sender", "hi");
         assert!(adapter.authorize_inbound(&foreign).is_err());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn send_rejects_bad_targets_and_media_without_network_io() {
-        let (address, captured) = spawn_capture_mock(StatusCode::OK).await;
+    async fn send_rejects_bad_targets_and_media_without_network_io()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (address, captured) = spawn_capture_mock(StatusCode::OK).await?;
         let config = SignalConfig::new_with_bearer_token(
             format!("http://127.0.0.1:{}", address.port()),
             "+15551234567",
             test_secret("bearer"),
             true,
-        )
-        .unwrap();
-        let adapter = SignalAdapter::new(config, test_secret("pairing")).unwrap();
+        )?;
+        let adapter = SignalAdapter::new(config, test_secret("pairing"))?;
 
         for target in ["", "  ", "15551234567", "group..", "group/x"] {
             assert!(
@@ -1736,7 +2862,9 @@ mod tests {
         let mut media_only = OutboundMessage::new(SIGNAL_PLATFORM, "+15557654321", "");
         media_only.media.push("/tmp/secret-chart.png".to_owned());
         for message in [text_and_media, media_only] {
-            let error = adapter.send(message).await.unwrap_err();
+            let Err(error) = adapter.send(message).await else {
+                panic!("media send unexpectedly succeeded");
+            };
             assert!(matches!(error, HermesError::Validation(_)), "{error}");
             assert!(
                 error
@@ -1745,19 +2873,20 @@ mod tests {
                 "{error}"
             );
         }
-        assert!(captured.lock().unwrap().is_empty());
+        assert_eq!(lock_log(&captured).len(), 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn send_posts_chunked_payloads_with_bearer_auth() {
+    async fn send_posts_chunked_payloads_with_bearer_auth() -> Result<(), Box<dyn std::error::Error>>
+    {
         let server = MockServer::spawn(StatusCode::OK).await;
-        let adapter = loopback_adapter(&server);
+        let adapter = loopback_adapter(&server)?;
         let text = "a".repeat(9_000);
 
         adapter
             .send(OutboundMessage::new(SIGNAL_PLATFORM, "+15557654321", &text))
-            .await
-            .unwrap();
+            .await?;
 
         let calls = server.captured();
         assert_eq!(calls.len(), 2);
@@ -1773,45 +2902,47 @@ mod tests {
             assert_eq!(call.body["recipients"][0], "+15557654321");
         }
         assert_eq!(
-            calls[0].body["message"].as_str().unwrap().chars().count(),
+            calls[0].body["message"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .count(),
             SIGNAL_MAX_MESSAGE_CHARS
         );
         let joined: String = calls
             .iter()
-            .map(|call| call.body["message"].as_str().unwrap())
+            .map(|call| call.body["message"].as_str().unwrap_or(""))
             .collect();
         assert_eq!(joined, text);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn send_posts_group_targets_and_basic_auth() {
+    async fn send_posts_group_targets_and_basic_auth() -> Result<(), Box<dyn std::error::Error>> {
         let server = MockServer::spawn(StatusCode::OK).await;
         let password = test_secret("password");
         let config = SignalConfig::new_with_private_access(
             format!("http://127.0.0.1:{}", server.address.port()),
             "+15551234567",
             true,
-        )
-        .unwrap()
-        .with_basic_auth("bridge-user", &password)
-        .unwrap();
-        let adapter = SignalAdapter::new(config, test_secret("pairing")).unwrap();
+        )?
+        .with_basic_auth("bridge-user", &password)?;
+        let adapter = SignalAdapter::new(config, test_secret("pairing"))?;
 
-        adapter
-            .send_message("group:AAAA+/==", "group body")
-            .await
-            .unwrap();
+        adapter.send_message("group:AAAA+/==", "group body").await?;
 
         let calls = server.captured();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].body["recipients"][0], "group.AAAA+/==");
-        let authorization = calls[0].authorization.as_deref().unwrap();
+        let authorization = calls[0].authorization.as_deref().unwrap_or("");
         assert!(authorization.starts_with("Basic "), "{authorization}");
         assert!(!authorization.contains(&password), "{authorization}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn send_surfaces_bounded_redacted_error_bodies() {
+    async fn send_surfaces_bounded_redacted_error_bodies() -> Result<(), Box<dyn std::error::Error>>
+    {
         let password = test_secret("password");
         let body: &'static str = Box::leak(
             format!(
@@ -1820,26 +2951,24 @@ mod tests {
             )
             .into_boxed_str(),
         );
-        let address = spawn_error_mock(StatusCode::BAD_GATEWAY, body).await;
+        let address = spawn_error_mock(StatusCode::BAD_GATEWAY, body).await?;
         let config = SignalConfig::new_with_private_access(
             format!("http://127.0.0.1:{}", address.port()),
             "+15551234567",
             true,
-        )
-        .unwrap()
-        .with_basic_auth("bridge-user", &password)
-        .unwrap();
-        let adapter = SignalAdapter::new(config, test_secret("pairing")).unwrap();
+        )?
+        .with_basic_auth("bridge-user", &password)?;
+        let adapter = SignalAdapter::new(config, test_secret("pairing"))?;
 
-        let error = adapter
-            .send_message("+15557654321", "hello")
-            .await
-            .unwrap_err();
+        let Err(error) = adapter.send_message("+15557654321", "hello").await else {
+            panic!("upstream failure unexpectedly succeeded");
+        };
         assert!(matches!(error, HermesError::Provider(_)), "{error}");
         let rendered = error.to_string();
         assert!(rendered.contains("502"), "{rendered}");
         assert!(!rendered.contains(&password), "{rendered}");
         assert!(rendered.chars().count() <= crate::MAX_ERROR_BODY_CHARS + 128);
+        Ok(())
     }
 
     #[test]
@@ -1874,9 +3003,485 @@ mod tests {
     }
 
     #[test]
-    fn send_url_preserves_base_path() {
-        let url = build_send_url("https://example.org/bridge/").unwrap();
+    fn sse_parser_handles_fragmented_crlf_multiline_data_and_comments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let stream = b": comment\r\nid: 42\r\nretry: 2500\r\nevent: receive\r\ndata: first\r\ndata: second\r\n\r\ndata: done\n\n";
+        let mut parser = SignalSseParser::new();
+        let mut events = Vec::new();
+        for chunk in stream.chunks(3) {
+            events.extend(parser.push_chunk(chunk)?);
+        }
+        parser.finish()?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type.as_deref(), Some("receive"));
+        assert_eq!(events[0].id.as_deref(), Some("42"));
+        assert_eq!(events[0].retry, Some(2_500));
+        assert_eq!(events[0].data, "first\nsecond");
+        assert_eq!(events[1].data, "done");
+        assert_eq!(events[1].event_type, None);
+        Ok(())
+    }
+
+    #[test]
+    fn sse_parser_handles_bom_cr_only_and_split_crlf_terminators()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut parser = SignalSseParser::new();
+        // A BOM split across chunks is stripped once before field parsing.
+        assert_eq!(parser.push_chunk(&[0xEF, 0xBB])?.len(), 0);
+        assert_eq!(parser.push_chunk(&[0xBF])?.len(), 0);
+        // A trailing `\r` pairs with the `\n` that opens the next chunk, so
+        // the CRLF split across the chunk boundary still ends one line.
+        assert_eq!(parser.push_chunk(b"data: one\r")?.len(), 0);
+        let events = parser.push_chunk(b"\n\rdata: two\n\r\n")?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "one");
+        assert_eq!(events[1].data, "two");
+        // A lone `\r` at the very end of a chunk is not treated as a
+        // terminator until the pairing byte (or EOF) resolves it.
+        assert_eq!(parser.push_chunk(b"data: three\r")?.len(), 0);
+        assert_eq!(parser.push_chunk(b"data: four\r\r")?.len(), 0);
+        let events = parser.push_chunk(b"\r")?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "three\nfour");
+        Ok(())
+    }
+
+    #[test]
+    fn sse_parser_emits_empty_data_keepalive_frames() -> Result<(), Box<dyn std::error::Error>> {
+        // `data:` keepalives are emitted as events with empty or blank data;
+        // the poll loop decides to skip them instead of failing to parse JSON.
+        let mut parser = SignalSseParser::new();
+        let events = parser.push_chunk(b"data:\n\ndata:   \n\n")?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data.len(), 0);
+        assert_eq!(events[1].data.trim().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sse_parser_bounded_extraction_stops_at_the_pending_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut parser = SignalSseParser::new();
+        let mut stream = Vec::new();
+        for index in 0..24 {
+            stream.extend_from_slice(format!("id: {index}\ndata: x\n\n").as_bytes());
+        }
+        // One dense chunk completes no more events than the pending cap.
+        parser.push_chunk_bounded(&stream, 4)?;
+        assert_eq!(parser.pending_event_count(), 4);
+        // Taking one event frees capacity; an empty feed resumes the halted
+        // parse of the unprocessed remainder.
+        let mut delivered = Vec::new();
+        let Some(first) = parser.next_event() else {
+            panic!("expected first event");
+        };
+        delivered.push(first.id);
+        parser.push_chunk_bounded(b"", 4)?;
+        assert_eq!(parser.pending_event_count(), 4);
+        // Repeated bounded draining loses and duplicates nothing: every event
+        // of the dense chunk is delivered exactly once, in order.
+        for _ in 0..10 {
+            while let Some(event) = parser.next_event() {
+                delivered.push(event.id);
+            }
+            parser.push_chunk_bounded(b"", 4)?;
+        }
+        assert_eq!(delivered.len(), 24);
+        assert_eq!(delivered[0].as_deref(), Some("0"));
+        assert_eq!(delivered[23].as_deref(), Some("23"));
+        Ok(())
+    }
+
+    #[test]
+    fn sse_parser_compacts_line_dense_streams_without_loss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut parser = SignalSseParser::new();
+        let mut stream = String::new();
+        for index in 0..200 {
+            stream.push_str("id: ");
+            stream.push_str(&index.to_string());
+            stream.push('\n');
+            stream.push_str("data: ");
+            stream.push_str(&"x".repeat(32));
+            stream.push_str("\n\n");
+        }
+        let mut events = Vec::new();
+        for chunk in stream.as_bytes().chunks(7) {
+            events.extend(parser.push_chunk(chunk)?);
+        }
+        parser.finish()?;
+        assert_eq!(events.len(), 200);
+        assert_eq!(events[0].id.as_deref(), Some("0"));
+        assert_eq!(events[199].id.as_deref(), Some("199"));
+        Ok(())
+    }
+
+    #[test]
+    fn sse_parser_rejects_oversized_and_invalid_input_fail_closed() {
+        let mut parser = SignalSseParser::new();
+        let oversized_line = "x".repeat(SIGNAL_SSE_MAX_LINE_BYTES + 1);
+        let Err(error) = parser.push_chunk(oversized_line.as_bytes()) else {
+            panic!("oversized line accepted");
+        };
+        assert!(error.to_string().contains("line exceeds"), "{error}");
+        assert!(parser.push_chunk(b"data: later\n\n").is_err());
+
+        let mut parser = SignalSseParser::new();
+        let mut oversized_event = String::new();
+        for _ in 0..5 {
+            oversized_event.push_str("data: ");
+            oversized_event.push_str(&"x".repeat(60_000));
+            oversized_event.push('\n');
+        }
+        oversized_event.push('\n');
+        let Err(error) = parser.push_chunk(oversized_event.as_bytes()) else {
+            panic!("oversized event accepted");
+        };
+        assert!(error.to_string().contains("event data exceeds"), "{error}");
+
+        let mut parser = SignalSseParser::new();
+        assert!(parser.push_chunk(b"data: \xff\n\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn receive_envelopes_authenticates_and_filters_unpaired_senders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = serde_json::json!([
+            receive_envelope("+15557654321", "paired hello"),
+            receive_envelope_at("+15557654322", "unpaired hello", 1_700_000_001_000_i64)
+        ]);
+        let (address, captured) = spawn_get_mock(
+            StatusCode::OK,
+            "application/json",
+            serde_json::to_string(&payload)?,
+        )
+        .await?;
+        let adapter = loopback_adapter_at(address)?;
+        pair_sender(&adapter, "+15557654321")?;
+
+        let batch = adapter.receive_envelopes().await?;
+
+        assert_eq!(batch.envelopes.len(), 1);
+        assert_eq!(batch.envelopes[0].message.sender_id, "+15557654321");
+        assert_eq!(batch.envelopes[0].message.text, "paired hello");
+        assert_eq!(
+            batch.envelopes[0].event_id,
+            "+15557654321:dm:msg:1700000000000"
+        );
+        assert_eq!(batch.envelopes[0].sse_id, None);
+        let calls = lock_log(&captured).clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].path, "/v1/receive/%2B15551234567");
+        assert_eq!(calls[0].query, None);
+        assert_eq!(
+            calls[0].authorization.as_deref(),
+            Some(format!("Bearer {}", test_secret("bearer")).as_str())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn receive_envelopes_rejects_oversized_bodies_and_redacts_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (address, _) = spawn_get_mock(
+            StatusCode::OK,
+            "application/json",
+            "x".repeat(SIGNAL_MAX_RECEIVE_BODY_BYTES + 1),
+        )
+        .await?;
+        let adapter = loopback_adapter_at(address)?;
+        let Err(error) = adapter.receive_envelopes().await else {
+            panic!("oversized receive body accepted");
+        };
+        assert!(error.to_string().contains("response exceeds"), "{error}");
+
+        let bearer = test_secret("bearer");
+        let (address, _) = spawn_get_mock(
+            StatusCode::UNAUTHORIZED,
+            "text/plain",
+            format!("upstream echoed {bearer}"),
+        )
+        .await?;
+        let adapter = loopback_adapter_at(address)?;
+        let Err(error) = adapter.receive_envelopes().await else {
+            panic!("unauthorized receive accepted");
+        };
+        let rendered = error.to_string();
+        assert!(rendered.contains("401"), "{rendered}");
+        assert!(!rendered.contains(&bearer), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn receive_envelopes_bounds_batch_during_deserialization()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // One more envelope than the batch cap is rejected while the array is
+        // still being deserialized, before unbounded elements are allocated.
+        let oversized: Vec<Value> = (0..=SIGNAL_MAX_RECEIVE_BATCH)
+            .map(|_| serde_json::json!({}))
+            .collect();
+        for payload in [
+            Value::Array(oversized.clone()),
+            serde_json::json!({ "envelopes": oversized }),
+        ] {
+            let (address, _) = spawn_get_mock(
+                StatusCode::OK,
+                "application/json",
+                serde_json::to_string(&payload)?,
+            )
+            .await?;
+            let adapter = loopback_adapter_at(address)?;
+            let Err(error) = adapter.receive_envelopes().await else {
+                panic!("oversized receive batch accepted");
+            };
+            assert!(
+                error.to_string().contains("exceeds"),
+                "wrong rejection: {error}"
+            );
+            assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        }
+        // A batch at exactly the cap is accepted and parses to no messages,
+        // because an empty object is not a signal envelope.
+        let exact: Vec<Value> = (0..SIGNAL_MAX_RECEIVE_BATCH)
+            .map(|_| serde_json::json!({}))
+            .collect();
+        let (address, _) = spawn_get_mock(
+            StatusCode::OK,
+            "application/json",
+            serde_json::to_string(&Value::Array(exact))?,
+        )
+        .await?;
+        let adapter = loopback_adapter_at(address)?;
+        let batch = adapter.receive_envelopes().await?;
+        assert_eq!(batch.envelopes.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn receive_envelopes_deduplicates_replayed_deliveries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = serde_json::to_string(&serde_json::json!([
+            receive_envelope_at("+15557654321", "first", 1_700_000_000_000_i64),
+            receive_envelope_at("+15557654321", "second", 1_700_000_001_000_i64),
+        ]))?;
+        let (address, _) = spawn_get_mock(StatusCode::OK, "application/json", payload).await?;
+        let adapter = loopback_adapter_at(address)?;
+        pair_sender(&adapter, "+15557654321")?;
+
+        let first = adapter.receive_envelopes().await?;
+        assert_eq!(first.envelopes.len(), 2);
+        // A retrying receive against a replaying bridge delivers nothing new.
+        let second = adapter.receive_envelopes().await?;
+        assert_eq!(second.envelopes.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sse_poll_yields_authorized_messages_and_resumes_from_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let first = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "receive",
+            "params": receive_envelope("+15557654321", "first paired")
+        });
+        let second = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "receive",
+            "params": receive_envelope_at("+15557654322", "unpaired", 1_700_000_001_000_i64)
+        });
+        let third = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "receive",
+            "params": receive_envelope_at("+15557654321", "last paired", 1_700_000_002_000_i64)
+        });
+        let stream = format!(
+            ": keepalive\n\nevent: receive\nid: 9\ndata: {first}\n\ndata: {second}\n\ndata: {third}\n\n"
+        );
+        let (address, captured) =
+            spawn_get_mock(StatusCode::OK, "text/event-stream", stream).await?;
+        let adapter = loopback_adapter_at(address)?;
+        pair_sender(&adapter, "+15557654321")?;
+
+        let limited = adapter
+            .poll_sse_batch(1, Duration::from_secs(2), None)
+            .await?;
+        assert_eq!(limited.envelopes.len(), 1);
+        assert_eq!(limited.envelopes[0].message.text, "first paired");
+        assert_eq!(
+            limited.envelopes[0].event_id,
+            "+15557654321:dm:msg:1700000000000"
+        );
+        assert_eq!(limited.envelopes[0].sse_id.as_deref(), Some("9"));
+        // The cursor names the last fully processed frame, never a later one.
+        assert_eq!(limited.last_event_id.as_deref(), Some("9"));
+
+        let resumed = adapter
+            .poll_sse_batch(8, Duration::from_secs(2), limited.last_event_id.as_deref())
+            .await?;
+        // The replayed first frame is deduplicated; only the new paired
+        // message carried by the third frame is delivered. The cursor keeps
+        // the last id the stream supplied, which is still the first frame.
+        assert_eq!(resumed.envelopes.len(), 1);
+        assert_eq!(resumed.envelopes[0].message.text, "last paired");
+        assert_eq!(resumed.last_event_id.as_deref(), Some("9"));
+
+        let calls = lock_log(&captured).clone();
+        assert_eq!(calls.len(), 2);
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(call.path, "/v1/events");
+            assert!(
+                call.query
+                    .as_deref()
+                    .is_some_and(|query| query.contains("account=%2B15551234567")),
+                "{call:?}"
+            );
+            assert_eq!(call.accept.as_deref(), Some("text/event-stream"));
+            assert_eq!(
+                call.authorization.as_deref(),
+                Some(format!("Bearer {}", test_secret("bearer")).as_str())
+            );
+            assert_eq!(
+                call.last_event_id,
+                if index == 0 {
+                    None
+                } else {
+                    Some("9".to_owned())
+                }
+            );
+        }
+
+        let empty = adapter
+            .poll_sse_batch(0, Duration::from_secs(2), None)
+            .await?;
+        assert_eq!(empty.envelopes.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sse_poll_returns_partial_batch_when_deadline_expires_mid_stream()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = receive_envelope("+15557654321", "slow hello");
+        let frame = format!("id: 41\ndata: {payload}\n\n");
+        let address = spawn_hanging_sse_server(frame).await?;
+        let adapter = loopback_adapter_at(address)?;
+        pair_sender(&adapter, "+15557654321")?;
+
+        let batch = adapter
+            .poll_sse_batch(8, Duration::from_millis(400), None)
+            .await?;
+
+        // Every message parsed before the deadline expired is preserved and
+        // the poll returns the partial batch instead of a timeout error.
+        assert_eq!(batch.envelopes.len(), 1);
+        assert_eq!(batch.envelopes[0].message.text, "slow hello");
+        assert_eq!(
+            batch.envelopes[0].event_id,
+            "+15557654321:dm:msg:1700000000000"
+        );
+        assert_eq!(batch.envelopes[0].sse_id.as_deref(), Some("41"));
+        assert_eq!(batch.last_event_id.as_deref(), Some("41"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sse_poll_times_out_before_the_stream_opens() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let address = spawn_silent_server().await?;
+        let adapter = loopback_adapter_at(address)?;
+        let Err(error) = adapter
+            .poll_sse_batch(8, Duration::from_millis(300), None)
+            .await
+        else {
+            panic!("silent server unexpectedly produced a stream");
+        };
+        // Only the connection and response headers time out; a stream that
+        // never opens surfaces a timeout error.
+        assert!(matches!(error, HermesError::Timeout(_)), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sse_poll_rejects_invalid_last_event_id_cursors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (address, _) =
+            spawn_get_mock(StatusCode::OK, "text/event-stream", String::new()).await?;
+        let adapter = loopback_adapter_at(address)?;
+        let oversized = "x".repeat(SIGNAL_SSE_MAX_ID_BYTES + 1);
+        for bad in [
+            "",
+            "  ",
+            "id\nwith framing",
+            "id\rwith framing",
+            oversized.as_str(),
+        ] {
+            let Err(error) = adapter
+                .poll_sse_batch(1, Duration::from_secs(2), Some(bad))
+                .await
+            else {
+                panic!("invalid cursor accepted: {bad:?}");
+            };
+            assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sse_poll_skips_keepalive_events_without_aborting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = receive_envelope("+15557654321", "after keepalives");
+        let stream = format!("data:\n\ndata:   \n\n: comment\n\ndata: {payload}\n\n");
+        let (address, _) = spawn_get_mock(StatusCode::OK, "text/event-stream", stream).await?;
+        let adapter = loopback_adapter_at(address)?;
+        pair_sender(&adapter, "+15557654321")?;
+
+        let batch = adapter
+            .poll_sse_batch(8, Duration::from_secs(2), None)
+            .await?;
+
+        // Empty and whitespace-only data frames are skipped cleanly instead
+        // of aborting the poll with a JSON parse failure.
+        assert_eq!(batch.envelopes.len(), 1);
+        assert_eq!(batch.envelopes[0].message.text, "after keepalives");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sse_poll_rejects_oversized_event_frames() -> Result<(), Box<dyn std::error::Error>> {
+        let mut stream = String::new();
+        for _ in 0..5 {
+            stream.push_str("data: ");
+            stream.push_str(&"x".repeat(60_000));
+            stream.push('\n');
+        }
+        stream.push('\n');
+        let (address, _) = spawn_get_mock(StatusCode::OK, "text/event-stream", stream).await?;
+        let adapter = loopback_adapter_at(address)?;
+        let Err(error) = adapter
+            .poll_sse_batch(1, Duration::from_secs(2), None)
+            .await
+        else {
+            panic!("oversized SSE event accepted");
+        };
+        assert!(error.to_string().contains("event data exceeds"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn receive_and_event_urls_preserve_base_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let receive = build_receive_url("https://example.org/bridge/", "+15551234567")?;
+        assert_eq!(receive.path(), "/bridge/v1/receive/%2B15551234567");
+        let events = build_events_url("https://example.org/bridge/", "+15551234567")?;
+        assert_eq!(events.path(), "/bridge/v1/events");
+        assert_eq!(events.query(), Some("account=%2B15551234567"));
+        Ok(())
+    }
+
+    #[test]
+    fn send_url_preserves_base_path() -> Result<(), Box<dyn std::error::Error>> {
+        let url = build_send_url("https://example.org/bridge/")?;
         assert_eq!(url.path(), "/bridge/v2/send");
         assert_eq!(url.scheme(), "https");
+        Ok(())
     }
 }
