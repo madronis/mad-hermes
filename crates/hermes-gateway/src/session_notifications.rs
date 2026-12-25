@@ -13,6 +13,14 @@
 //! Routing already-dequeued events keeps only successful lookups, closes each
 //! store immediately, and retries a failed lookup at the next ownership gate.
 //! No store handle survives a routing pass, so turn dispatch cannot hold one.
+//!
+//! A store that cannot answer leaves a key's lineage unknown, which is never
+//! read as a confirmed absence of a continuation: answering with the raw key
+//! would hand the results of a live continuation tab to a stale parent tab.
+//! While a store cannot answer, the tabs' in-process rotation records decide
+//! ownership first, then the raw key when no other live tab rotated away from
+//! it. On a readable store, a tab never owns the raw key of a continuation
+//! that another live tab holds.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -52,6 +60,12 @@ pub const MAX_PARKED_EVENTS: usize = MAX_PARKED_KEYS * MAX_PARKED_PER_KEY;
 
 /// Maximum number of continuation edges read for one lineage resolution.
 pub const MAX_LINEAGE_DEPTH: usize = 64;
+
+/// Maximum number of superseded keys one live tab remembers.
+///
+/// The record is first-in first-out, so a tab that compresses any number of
+/// times keeps only its most recent [`MAX_ROTATED_KEYS`] superseded keys.
+pub const MAX_ROTATED_KEYS: usize = 64;
 
 /// The kind of work whose notification is being routed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,6 +191,10 @@ impl PartialEq for NotificationEvent {
 impl Eq for NotificationEvent {}
 
 /// A live tab's current ownership and admission state.
+///
+/// A tab that compresses remembers the keys it left behind, bounded by
+/// [`MAX_ROTATED_KEYS`], so routing can attribute results still keyed on them
+/// while the profile store cannot answer.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveSession {
@@ -184,6 +202,7 @@ pub struct LiveSession {
     profile: String,
     session_key: String,
     lookup_key: Option<String>,
+    rotated_from: VecDeque<String>,
     running: bool,
     turn_cancel_requested: bool,
     live_transport: bool,
@@ -201,6 +220,7 @@ impl LiveSession {
             profile: profile.into(),
             session_key: session_key.into(),
             lookup_key: None,
+            rotated_from: VecDeque::new(),
             running: false,
             turn_cancel_requested: false,
             live_transport: false,
@@ -231,12 +251,50 @@ impl LiveSession {
         self
     }
 
+    /// Seed the superseded keys this tab compressed away from, oldest first.
+    ///
+    /// Empty and repeated keys are ignored, and only the most recent
+    /// [`MAX_ROTATED_KEYS`] are kept.
+    pub fn with_rotated_from<I, K>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = K>,
+        K: Into<String>,
+    {
+        self.rotated_from.clear();
+        for key in keys {
+            self.remember_rotated_key(key.into());
+        }
+        self
+    }
+
+    /// Anchor this tab on its compression continuation `new_key`.
+    ///
+    /// The key the tab leaves behind joins its rotation record, so results
+    /// still keyed on it stay with this tab even while the profile store
+    /// cannot answer. Adopting the current key again changes nothing.
+    pub fn adopt_continuation_key(&mut self, new_key: impl Into<String>) {
+        let new_key = new_key.into();
+        if new_key == self.session_key {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.session_key, new_key);
+        self.remember_rotated_key(previous);
+    }
+
+    /// Whether this tab compressed away from `key` in this process.
+    pub fn rotated_away_from(&self, key: &str) -> bool {
+        self.rotated_from.iter().any(|known| known.as_str() == key)
+    }
+
     /// Unique UI tab identity.
     pub fn id(&self) -> &str {
         &self.id
     }
 
     /// Profile whose store contains this session's compression lineage.
+    ///
+    /// It is also the store identity: every other tab on the same profile
+    /// reads the same store.
     pub fn profile(&self) -> &str {
         &self.profile
     }
@@ -263,6 +321,16 @@ impl LiveSession {
 
     fn matches_key(&self, key: &str) -> bool {
         self.session_key == key || self.lookup_key() == key
+    }
+
+    fn remember_rotated_key(&mut self, key: String) {
+        if key.is_empty() || self.rotated_away_from(key.as_str()) {
+            return;
+        }
+        self.rotated_from.push_back(key);
+        while self.rotated_from.len() > MAX_ROTATED_KEYS {
+            self.rotated_from.pop_front();
+        }
     }
 
     fn current_keys(&self) -> BTreeSet<String> {
@@ -301,6 +369,10 @@ impl Error for LineageStoreError {}
 /// terminal or unknown key. An implementation may return an already-resolved
 /// tip; the walker then performs one successful read. Returning direct edges
 /// lets the shared walker enforce both cycle and depth limits.
+///
+/// A store that cannot read must answer `Err`. A failed read reported as
+/// `None` would pass for a confirmed absence of continuation and let a stale
+/// parent tab take results meant for its live continuation.
 pub trait LineageStore {
     /// Read one continuation edge without retaining the caller's key.
     fn continuation_key(&mut self, key: &str) -> Result<Option<String>, LineageStoreError>;
@@ -319,7 +391,9 @@ pub trait LineageStoreProvider: Send + Sync {
 ///
 /// Empty continuation values terminate the walk. Cycles and chains needing
 /// more than [`MAX_LINEAGE_DEPTH`] reads are errors rather than ownership
-/// evidence. The caller decides the short retry policy for those failures.
+/// evidence, as is any store that cannot answer: a failed read is never a
+/// confirmed absence of continuation. The caller decides the short retry policy
+/// for those failures.
 pub fn resolve_resume_target(
     store: &mut dyn LineageStore,
     key: &str,
@@ -511,16 +585,30 @@ impl PassedVerdicts {
     }
 }
 
-#[derive(Clone, Debug)]
-struct CachedTip {
-    tip: String,
-    failed: bool,
+/// Outcome of one lineage lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LineageResolution {
+    /// The continuation tip confirmed by a successful read.
+    ///
+    /// A tip equal to the looked-up key is a confirmed absence of continuation.
+    Tip(String),
+    /// The store could not answer. Unknown is never read as "no continuation".
+    Unreadable,
 }
 
+/// Lineage lookups for one judging or routing pass.
+///
+/// One lazy store per profile and one lookup per profile and key serve however
+/// many queued or parked events share them. `failed` turns true once a lookup
+/// this pass used could not read its store, so the caller does not
+/// remember a verdict that rests on it. A judging pass keeps its handles and
+/// caches unreadable lookups too; a routing pass holds none and never caches an
+/// unreadable lookup, because its events are already off the queue and one
+/// unreadable store must not leave every one of them unowned.
 struct LineagePass<'a> {
     provider: &'a dyn LineageStoreProvider,
     stores: BTreeMap<String, Option<Box<dyn LineageStore>>>,
-    tips: BTreeMap<(String, String), CachedTip>,
+    tips: BTreeMap<(String, String), LineageResolution>,
     retain_handles: bool,
     failed: bool,
 }
@@ -543,11 +631,11 @@ impl<'a> LineagePass<'a> {
         }
     }
 
-    fn resolve(&mut self, session: &LiveSession, key: &str) -> String {
+    fn resolve(&mut self, session: &LiveSession, key: &str) -> LineageResolution {
         let cache_key = (session.profile.clone(), key.to_owned());
-        if let Some(cached) = self.tips.get(&cache_key) {
-            self.failed |= cached.failed;
-            return cached.tip.clone();
+        if let Some(cached) = self.tips.get(&cache_key).cloned() {
+            self.failed |= matches!(cached, LineageResolution::Unreadable);
+            return cached;
         }
 
         let resolved = if self.retain_handles {
@@ -555,19 +643,15 @@ impl<'a> LineagePass<'a> {
         } else {
             self.resolve_with_temporary_handle(session, key)
         };
-        let failed = resolved.is_err();
-        let tip = resolved.unwrap_or_else(|_| key.to_owned());
-        self.failed |= failed;
-        if self.retain_handles || !failed {
-            self.tips.insert(
-                cache_key,
-                CachedTip {
-                    tip: tip.clone(),
-                    failed,
-                },
-            );
+        let resolved = match resolved {
+            Ok(tip) => LineageResolution::Tip(tip),
+            Err(_) => LineageResolution::Unreadable,
+        };
+        if self.retain_handles || matches!(resolved, LineageResolution::Tip(_)) {
+            self.tips.insert(cache_key, resolved.clone());
         }
-        tip
+        self.failed |= matches!(resolved, LineageResolution::Unreadable);
+        resolved
     }
 
     fn resolve_with_retained_handle(
@@ -677,6 +761,10 @@ impl NotificationRouter {
     }
 
     /// Rotate a tab's primary key and invalidate every remembered verdict.
+    ///
+    /// A compression continuation must arrive through
+    /// [`Self::adopt_continuation_key`] instead: this rotation moves a tab
+    /// without recording the key it left behind.
     pub fn rotate_session_key(&mut self, session_id: &str, key: impl Into<String>) -> bool {
         let key = key.into();
         let Some(session) = self.sessions.get_mut(session_id) else {
@@ -686,6 +774,26 @@ impl NotificationRouter {
             return false;
         }
         session.session_key = key;
+        self.bump_ownership_epoch();
+        true
+    }
+
+    /// Anchor a live tab on its compression continuation.
+    ///
+    /// The key the tab leaves behind joins its rotation record (see
+    /// [`LiveSession::adopt_continuation_key`]), so results still keyed on it
+    /// stay with the tab while its profile store cannot answer, and every
+    /// remembered verdict is invalidated. Returns whether the tab's key
+    /// changed.
+    pub fn adopt_continuation_key(&mut self, session_id: &str, new_key: impl Into<String>) -> bool {
+        let new_key = new_key.into();
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        if session.session_key == new_key {
+            return false;
+        }
+        session.adopt_continuation_key(new_key);
         self.bump_ownership_epoch();
         true
     }
@@ -904,11 +1012,12 @@ impl NotificationRouter {
 
     /// Route an already-dequeued ready snapshot through both ownership gates.
     ///
-    /// Only successful lineage resolutions are reused across this pass. Every
-    /// failed lookup falls back to the raw key, is never cached, and is read
-    /// again at the next gate. `routed` events in the returned [`RoutingOutcome`]
-    /// can be dispatched immediately because all temporary store handles closed
-    /// before their dispositions were applied.
+    /// Only successful lineage resolutions are reused across this pass. A lookup
+    /// whose store cannot answer is never cached and is read again at the next
+    /// gate, where the tab's rotation record decides ownership before the raw
+    /// key. `routed` events in the returned [`RoutingOutcome`] can be dispatched
+    /// immediately because all temporary store handles closed before their
+    /// dispositions were applied.
     pub fn route_ready(
         &mut self,
         session_id: &str,
@@ -977,6 +1086,25 @@ impl NotificationRouter {
             self.release_queue_hold(&event);
         }
         outcome
+    }
+
+    /// Whether the live tab `session_id` provably owns `event`.
+    ///
+    /// This is the fail-closed ownership gate for addressed notifications,
+    /// without the orphan-adoption fallback, for callers that drain queued
+    /// results into a running turn. A tab never owns the raw key of a
+    /// continuation that another live tab holds. No store handle survives the
+    /// call.
+    pub fn session_owns_notification_event(
+        &self,
+        session_id: &str,
+        event: &NotificationEvent,
+    ) -> bool {
+        let Some(session) = self.sessions.get(session_id) else {
+            return false;
+        };
+        let mut resolve = LineagePass::routing(self.provider.as_ref());
+        session_owns_notification(&self.sessions, session, event, &mut resolve)
     }
 
     /// Whether any named spawning owner has a queued or dequeued-unrouted event.
@@ -1195,12 +1323,39 @@ fn notification_belongs_elsewhere(
     if event_key.is_empty() {
         return false;
     }
-    let resolved_key = resolve.resolve(session, event_key);
-    if resolved_key != event_key {
-        if session.matches_key(&resolved_key) {
+    match resolve.resolve(session, event_key) {
+        LineageResolution::Tip(tip) => {
+            resolved_key_belongs_elsewhere(sessions, session, event, Some(tip), resolve)
+        }
+        LineageResolution::Unreadable => {
+            if owns_while_unreadable(sessions, session, event_key) {
+                return false;
+            }
+            if rotated_elsewhere(sessions, session, event_key) {
+                return true;
+            }
+            resolved_key_belongs_elsewhere(sessions, session, event, None, resolve)
+        }
+    }
+}
+
+/// Whether `event` belongs to a live tab other than `session` once its key is
+/// resolved: `tip` is the continuation a store confirmed for the key, and
+/// `None` means no continuation was confirmed.
+fn resolved_key_belongs_elsewhere(
+    sessions: &BTreeMap<String, LiveSession>,
+    session: &LiveSession,
+    event: &NotificationEvent,
+    tip: Option<String>,
+    resolve: &mut LineagePass<'_>,
+) -> bool {
+    let event_key = event.session_key.as_str();
+    let continuation = tip.filter(|tip| tip.as_str() != event_key);
+    if let Some(tip) = continuation.as_deref() {
+        if session.matches_key(tip) {
             return false;
         }
-        if live_session_matches(sessions, &resolved_key, None) {
+        if live_session_matches(sessions, tip, None) {
             return true;
         }
     }
@@ -1208,20 +1363,18 @@ fn notification_belongs_elsewhere(
         return false;
     }
     if live_session_matches(sessions, event_key, Some(&session.id))
-        || (resolved_key != event_key
-            && live_session_matches(sessions, &resolved_key, Some(&session.id)))
+        || continuation
+            .as_deref()
+            .is_some_and(|tip| live_session_matches(sessions, tip, Some(&session.id)))
     {
         return true;
     }
-    if resolved_key != event_key {
-        return false;
-    }
-
-    sessions.values().any(|candidate| {
-        candidate.id != session.id
-            && candidate.profile != session.profile
-            && session_owns_notification(sessions, candidate, event, resolve)
-    })
+    continuation.is_none()
+        && sessions.values().any(|candidate| {
+            candidate.id != session.id
+                && candidate.profile != session.profile
+                && session_owns_notification(sessions, candidate, event, resolve)
+        })
 }
 
 fn live_session_matches(
@@ -1234,8 +1387,50 @@ fn live_session_matches(
         .any(|candidate| exclude != Some(candidate.id.as_str()) && candidate.matches_key(key))
 }
 
+/// Whether another live tab reads the same profile store as `session`.
+///
+/// A continuation never leaves its store, so a tab sharing it could hold the
+/// continuation of `session`'s own key.
+fn shares_store(sessions: &BTreeMap<String, LiveSession>, session: &LiveSession) -> bool {
+    sessions
+        .values()
+        .any(|candidate| candidate.id != session.id && candidate.profile == session.profile)
+}
+
+/// Whether another live tab compressed away from `key` in this process.
+///
+/// Such a tab holds the key's continuation whatever the store answers or
+/// cannot answer.
+fn rotated_elsewhere(
+    sessions: &BTreeMap<String, LiveSession>,
+    session: &LiveSession,
+    key: &str,
+) -> bool {
+    sessions
+        .values()
+        .any(|candidate| candidate.id != session.id && candidate.rotated_away_from(key))
+}
+
+/// Ownership of `key` while `session`'s store cannot answer.
+///
+/// The in-process rotation record decides first, then the raw key unless
+/// another live tab rotated away from it: a continuation compressed in another
+/// process stays invisible until the store reads again.
+fn owns_while_unreadable(
+    sessions: &BTreeMap<String, LiveSession>,
+    session: &LiveSession,
+    key: &str,
+) -> bool {
+    session.rotated_away_from(key)
+        || (session.matches_key(key) && !rotated_elsewhere(sessions, session, key))
+}
+
+/// Whether `session` provably owns `event`: through its UI origin, through the
+/// continuation tip of the event's key, or through its own raw key when no
+/// other live tab holds that key's continuation. The sole live tab on its store
+/// keeps its own key without a store read.
 fn session_owns_notification(
-    _sessions: &BTreeMap<String, LiveSession>,
+    sessions: &BTreeMap<String, LiveSession>,
     session: &LiveSession,
     event: &NotificationEvent,
     resolve: &mut LineagePass<'_>,
@@ -1253,11 +1448,19 @@ fn session_owns_notification(
     if event_key.is_empty() {
         return false;
     }
-    if session.matches_key(event_key) {
+    let holds_raw_key = session.matches_key(event_key);
+    if holds_raw_key && !shares_store(sessions, session) {
         return true;
     }
-    let tip = resolve.resolve(session, event_key);
-    session.matches_key(&tip)
+    match resolve.resolve(session, event_key) {
+        LineageResolution::Unreadable => owns_while_unreadable(sessions, session, event_key),
+        LineageResolution::Tip(tip) => {
+            session.matches_key(&tip)
+                || (holds_raw_key
+                    && (tip.as_str() == event_key
+                        || !live_session_matches(sessions, &tip, Some(&session.id))))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1291,6 +1494,12 @@ mod tests {
         Error,
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum StoreOutage {
+        OpenRaises,
+        ReadIsLocked,
+    }
+
     #[derive(Debug, Default)]
     struct StoreState {
         lineages: BTreeMap<(String, String), String>,
@@ -1322,6 +1531,15 @@ mod tests {
                 state.broken_sessions.insert(session_id.to_owned());
             } else {
                 state.broken_sessions.remove(session_id);
+            }
+        }
+
+        fn break_reads(&self, profile: &str, broken: bool) {
+            let mut state = self.state.lock().unwrap();
+            if broken {
+                state.broken_reads.insert(profile.to_owned());
+            } else {
+                state.broken_reads.remove(profile);
             }
         }
 
@@ -1870,5 +2088,192 @@ mod tests {
         assert_eq!(router.route_ready("owner", ready).routed.len(), 1);
         assert!(!router.awaits_notification(["parent"]));
         assert!(!router.awaits_notification([""]));
+    }
+
+    #[test]
+    fn unreadable_store_routes_the_burst_to_the_tab_that_compressed_away_from_its_key() {
+        for outage in [StoreOutage::OpenRaises, StoreOutage::ReadIsLocked] {
+            let (mut router, stores, _clock) = fixture();
+            // A readable store would confirm the lineage the tip adopted in this process.
+            stores.set_lineage("work", "parent", "tip");
+            for (sid, key) in [("stale", "parent"), ("owner", "parent"), ("chat", "other")] {
+                router.open_session(LiveSession::new(sid, "work", key));
+            }
+            assert!(router.adopt_continuation_key("owner", "tip"));
+            match outage {
+                StoreOutage::OpenRaises => {
+                    for sid in ["stale", "owner", "chat"] {
+                        stores.break_session(sid, true);
+                    }
+                }
+                StoreOutage::ReadIsLocked => stores.break_reads("work", true),
+            }
+
+            let burst = completions("parent", MAX_PARKED_PER_KEY + 2);
+            let chat = completion("other", 0);
+            let mut queued = burst.clone();
+            queued.push(chat.clone());
+            for event in &queued {
+                router.enqueue(event.clone()).unwrap();
+            }
+            let mut stale = NotificationPoller::new("stale");
+            let mut owner = NotificationPoller::new("owner");
+            let mut chatter = NotificationPoller::new("chat");
+
+            assert_eq!(router.poll(&mut stale).ready.len(), 0);
+            assert_eq!(router.poll(&mut owner).ready, burst);
+            assert_eq!(router.poll(&mut chatter).ready, std::slice::from_ref(&chat));
+
+            // A pass that took the burst before the store failed hands every event back.
+            let handed_back = router.route_ready("stale", burst.clone());
+            assert_eq!(handed_back.routed.len(), 0);
+            assert_eq!(handed_back.requeued, burst);
+            assert_eq!(handed_back.parked.len(), 0);
+            assert_eq!(handed_back.dropped.len(), 0);
+
+            assert_eq!(router.route_ready("owner", burst.clone()).routed, burst);
+            assert_eq!(
+                router.route_ready("chat", vec![chat.clone()]).routed,
+                [chat]
+            );
+            assert_eq!(router.parked_len(), 0);
+        }
+    }
+
+    #[test]
+    fn stale_parent_never_folds_the_tips_result_into_its_queued_prompt() {
+        // The queued-prompt drain gates on ownership alone: the raw parent key is not the stale tab's while the tip
+        // is live, even with a healthy store.
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("work", "parent", "tip");
+        router.open_session(LiveSession::new("stale", "work", "parent"));
+        router.open_session(LiveSession::new("owner", "work", "tip"));
+        let event = completion("parent", 0);
+        router.enqueue(event.clone()).unwrap();
+        let mut stale = NotificationPoller::new("stale");
+
+        assert_eq!(router.poll(&mut stale).ready.len(), 0);
+        assert_eq!(router.queued_events(), std::slice::from_ref(&event));
+        assert!(!router.session_owns_notification_event("stale", &event));
+        assert!(router.session_owns_notification_event("owner", &event));
+
+        let outcome = router.route_ready("stale", vec![event.clone()]);
+        assert_eq!(outcome.routed.len(), 0);
+        assert_eq!(outcome.parked.len(), 0);
+        assert_eq!(outcome.requeued, [event]);
+        assert_eq!(router.parked_len(), 0);
+    }
+
+    #[test]
+    fn sole_live_tab_keeps_its_own_key_without_reading_the_store() {
+        let (mut router, stores, _clock) = fixture();
+        router.open_session(LiveSession::new("solo", "work", "chat"));
+        let event = completion("chat", 0);
+
+        // Nothing else could hold a continuation of the key, so the store is never consulted.
+        assert!(router.session_owns_notification_event("solo", &event));
+        assert_eq!(stores.opened_profiles().len(), 0);
+
+        // A tab on the same store could hold the continuation, so the store is read.
+        router.open_session(LiveSession::new("neighbour", "work", "other"));
+        assert!(router.session_owns_notification_event("solo", &event));
+        assert_eq!(stores.opened_profiles(), ["work"]);
+        assert_eq!(stores.read_count("work", "chat"), 1);
+
+        // A continuation that no live tab holds leaves the key with its own tab.
+        stores.set_lineage("work", "chat", "tip");
+        assert!(router.session_owns_notification_event("solo", &event));
+    }
+
+    #[test]
+    fn unrelated_chat_keeps_delivering_while_its_store_is_unreadable() {
+        let (mut router, stores, _clock) = fixture();
+        stores.break_reads("work", true);
+        router.open_session(LiveSession::new("chat", "work", "chat"));
+        router.open_session(LiveSession::new("stale", "work", "parent"));
+        let event = completion("chat", 0);
+        router.enqueue(event.clone()).unwrap();
+        let mut chatter = NotificationPoller::new("chat");
+
+        let ready = router.poll(&mut chatter).ready;
+        assert_eq!(ready, std::slice::from_ref(&event));
+        assert_eq!(router.route_ready("chat", ready).routed, [event]);
+        assert_eq!(router.parked_len(), 0);
+    }
+
+    #[test]
+    fn tip_claims_parked_results_of_its_rotated_key_while_the_store_is_unreadable() {
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("work", "parent", "tip");
+        router.open_session(LiveSession::new("stranger", "work", "stranger"));
+        let parked = completions("parent", MAX_PARKED_PER_KEY);
+        let outcome = router.route_ready("stranger", parked.clone());
+        assert_eq!(outcome.parked.len(), MAX_PARKED_PER_KEY);
+
+        stores.break_reads("work", true);
+        router.open_session(LiveSession::new("tab", "work", "parent"));
+        assert!(router.adopt_continuation_key("tab", "tip"));
+        let mut tab = NotificationPoller::new("tab");
+
+        let outcome = router.poll(&mut tab);
+        assert_eq!(outcome.ready, parked);
+        assert_eq!(router.parked_len(), 0);
+    }
+
+    #[test]
+    fn rotation_record_keeps_only_the_most_recent_superseded_keys() {
+        let mut session = LiveSession::new("tab", "work", "key-0");
+        for index in 1..=(MAX_ROTATED_KEYS + 2) {
+            session.adopt_continuation_key(format!("key-{index}"));
+        }
+        assert_eq!(session.session_key(), "key-66");
+        assert_eq!(session.rotated_from.len(), MAX_ROTATED_KEYS);
+        assert!(!session.rotated_away_from("key-1"));
+        assert!(session.rotated_away_from("key-2"));
+        assert!(session.rotated_away_from("key-65"));
+        assert!(!session.rotated_away_from("key-66"));
+
+        let current = session.session_key().to_owned();
+        session.adopt_continuation_key(current);
+        assert_eq!(session.rotated_from.len(), MAX_ROTATED_KEYS);
+
+        let seeded = LiveSession::new("tab", "work", "tip")
+            .with_rotated_from(["", "parent", "parent", "older"]);
+        assert_eq!(seeded.rotated_from.len(), 2);
+        assert!(seeded.rotated_away_from("parent"));
+        assert!(seeded.rotated_away_from("older"));
+    }
+
+    #[test]
+    fn router_adoption_reanchors_the_tab_and_records_the_key_it_left() {
+        let (mut router, _stores, _clock) = fixture();
+        assert!(!router.adopt_continuation_key("missing", "tip"));
+        router.open_session(LiveSession::new("tab", "work", "parent"));
+        let epoch = router.ownership_epoch();
+
+        assert!(router.adopt_continuation_key("tab", "tip"));
+        assert_eq!(router.ownership_epoch(), epoch + 1);
+        assert!(router.session("tab").is_some_and(|tab| {
+            tab.session_key() == "tip"
+                && tab.rotated_away_from("parent")
+                && !tab.rotated_away_from("tip")
+        }));
+        assert!(!router.adopt_continuation_key("tab", "tip"));
+        assert_eq!(router.ownership_epoch(), epoch + 1);
+    }
+
+    #[test]
+    fn parent_tab_regains_its_raw_key_once_no_live_tab_holds_the_continuation() {
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("work", "parent", "tip");
+        router.open_session(LiveSession::new("stale", "work", "parent"));
+        router.open_session(LiveSession::new("tip", "work", "tip"));
+        let event = completion("parent", 0);
+
+        assert!(!router.session_owns_notification_event("stale", &event));
+        assert_eq!(stores.read_count("work", "parent"), 1);
+        assert!(router.close_session("tip"));
+        assert!(router.session_owns_notification_event("stale", &event));
+        assert_eq!(stores.read_count("work", "parent"), 1);
     }
 }
