@@ -1360,6 +1360,13 @@ impl CompactionWorkerStore for SessionCompactionArchive<'_> {
     }
 }
 
+/// Inputs a cleared foreground-compression preflight hands to the compress
+/// attempt: the compressor and any outcome a prepared pass already produced.
+struct CompressionPreflight {
+    compressor: ContextCompressor,
+    prepared_outcome: Option<CompressionOutcome>,
+}
+
 /// Orchestrates prompt-stable agent turns over a provider, tools, and state store.
 ///
 /// Cloning an agent is cheap: all mutable runtime state lives behind an internal
@@ -5999,78 +6006,22 @@ impl AIAgent {
         deferred: &mut Option<PreparedDeferral>,
         mut turn_guard: Option<&mut TurnCompactionGuard>,
     ) -> HermesResult<()> {
-        Self::ensure_not_cancelled(cancel)?;
-        *deferred = None;
-        let compressor = ContextCompressor::new(self.config.config.compression.clone());
-        if !compressor.should_compress_with_reading(
-            messages,
-            self.config.context_window,
-            anchored_reading,
-        ) {
-            return Ok(());
-        }
-        let request_tokens =
-            anchored_reading.unwrap_or_else(|| compressor.estimated_tokens(messages));
-        if let Some(guard) = turn_guard.as_deref_mut() {
-            // A provider reading already prices the exact request the turn
-            // sent, tool schemas included. A usage-less provider only has the
-            // transcript estimate, which prices none of them, so the paused
-            // admission re-prices the full assembled request before it may
-            // skip; unpaused turns never pay for that estimate.
-            let skip_request_tokens = match anchored_reading {
-                Some(tokens) => tokens,
-                None if guard.paused => {
-                    let tools = self.request_tool_definitions(session_id);
-                    estimate_assembled_request_tokens(messages, &tools)
-                }
-                None => request_tokens,
-            };
-            if guard.admits_skip(self.turn_skip_window(), skip_request_tokens) {
-                tracing::info!(
-                    task = COMPRESSION_TASK_ID,
-                    "skipping elective turn compression; this turn paused it after repeated re-read-only summaries"
-                );
-                return Ok(());
-            }
-        }
-        let prepared = self.prepared_compaction_for(session_id);
-        let output_inputs = self.output_cap_inputs(&self.current_model());
-        let output_reserve = self.next_output_reserve(session_id, &output_inputs);
-        if let Some(marker) = defer_for_running_prepared(
-            Some(&prepared),
-            messages,
-            session_id,
-            Some(request_tokens),
-            output_reserve,
-            self.config.context_window,
-            false,
-        ) {
-            tracing::info!(
-                task = COMPRESSION_TASK_ID,
-                "preflight compression deferred to a matching prepared pass"
-            );
-            *deferred = Some(marker);
-            return Ok(());
-        }
-        if let Some(pending) = prepared.matching_running_pass(messages, session_id) {
-            match tokio::time::timeout(
-                pending.wait_remaining(),
-                Self::await_with_cancel(cancel, pending.wait()),
+        let Some(CompressionPreflight {
+            compressor,
+            prepared_outcome,
+        }) = self
+            .preflight_compression(
+                session_id,
+                messages,
+                cancel,
+                anchored_reading,
+                deferred,
+                turn_guard.as_deref_mut(),
             )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) if pending.is_finished() => {}
-                Err(_) => {
-                    tracing::warn!(
-                        task = COMPRESSION_TASK_ID,
-                        "prepared compaction wait deadline expired; using foreground compression"
-                    );
-                    prepared.discard();
-                }
-            }
-        }
-        let prepared_outcome = prepared.take(messages, session_id);
+            .await?
+        else {
+            return Ok(());
+        };
         let compressor = compressor.with_automation_carry(
             self.collect_automation_carry_bundle(session_id.as_str()),
             Arc::clone(&self.secrets),
@@ -6146,6 +6097,97 @@ impl AIAgent {
             );
         }
         Ok(())
+    }
+
+    /// Run the threshold, elective-skip, and prepared-pass checks for one
+    /// foreground compression attempt.
+    ///
+    /// Returns `None` when the attempt should return without compressing.
+    async fn preflight_compression(
+        &self,
+        session_id: &SessionId,
+        messages: &mut [Message],
+        cancel: &mut watch::Receiver<bool>,
+        anchored_reading: Option<usize>,
+        deferred: &mut Option<PreparedDeferral>,
+        turn_guard: Option<&mut TurnCompactionGuard>,
+    ) -> HermesResult<Option<CompressionPreflight>> {
+        Self::ensure_not_cancelled(cancel)?;
+        *deferred = None;
+        let compressor = ContextCompressor::new(self.config.config.compression.clone());
+        if !compressor.should_compress_with_reading(
+            messages,
+            self.config.context_window,
+            anchored_reading,
+        ) {
+            return Ok(None);
+        }
+        let request_tokens =
+            anchored_reading.unwrap_or_else(|| compressor.estimated_tokens(messages));
+        if let Some(guard) = turn_guard {
+            // A provider reading already prices the exact request the turn
+            // sent, tool schemas included. A usage-less provider only has the
+            // transcript estimate, which prices none of them, so the paused
+            // admission re-prices the full assembled request before it may
+            // skip; unpaused turns never pay for that estimate.
+            let skip_request_tokens = match anchored_reading {
+                Some(tokens) => tokens,
+                None if guard.paused => {
+                    let tools = self.request_tool_definitions(session_id);
+                    estimate_assembled_request_tokens(messages, &tools)
+                }
+                None => request_tokens,
+            };
+            if guard.admits_skip(self.turn_skip_window(), skip_request_tokens) {
+                tracing::info!(
+                    task = COMPRESSION_TASK_ID,
+                    "skipping elective turn compression; this turn paused it after repeated re-read-only summaries"
+                );
+                return Ok(None);
+            }
+        }
+        let prepared = self.prepared_compaction_for(session_id);
+        let output_inputs = self.output_cap_inputs(&self.current_model());
+        let output_reserve = self.next_output_reserve(session_id, &output_inputs);
+        if let Some(marker) = defer_for_running_prepared(
+            Some(&prepared),
+            messages,
+            session_id,
+            Some(request_tokens),
+            output_reserve,
+            self.config.context_window,
+            false,
+        ) {
+            tracing::info!(
+                task = COMPRESSION_TASK_ID,
+                "preflight compression deferred to a matching prepared pass"
+            );
+            *deferred = Some(marker);
+            return Ok(None);
+        }
+        if let Some(pending) = prepared.matching_running_pass(messages, session_id) {
+            match tokio::time::timeout(
+                pending.wait_remaining(),
+                Self::await_with_cancel(cancel, pending.wait()),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) if pending.is_finished() => {}
+                Err(_) => {
+                    tracing::warn!(
+                        task = COMPRESSION_TASK_ID,
+                        "prepared compaction wait deadline expired; using foreground compression"
+                    );
+                    prepared.discard();
+                }
+            }
+        }
+        let prepared_outcome = prepared.take(messages, session_id);
+        Ok(Some(CompressionPreflight {
+            compressor,
+            prepared_outcome,
+        }))
     }
 
     /// The model window and output reserve this turn's elective-skip
