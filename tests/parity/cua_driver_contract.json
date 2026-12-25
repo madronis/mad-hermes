@@ -1,0 +1,442 @@
+{
+  "family": "cua_driver_contract",
+  "upstream_sha": "789b19489a7006db4804c1f92ba24b3995e10291",
+  "upstream_paths": [
+    "tools/computer_use/cua_backend.py",
+    "tools/computer_use/cua_backend_daemon.py",
+    "tools/computer_use/cua_backend_driver.py"
+  ],
+  "derivation": "Derived from the pinned driver manifest and daemon sources; adds byte limits, strict token grammar, and fail-closed launch checks.",
+  "description": "Deterministic driver runtime gating, macOS bundle identity, private daemon configuration, safe token paths, and sanitized process environments.",
+  "cases": [
+    {
+      "name": "manifest_complete_accepted",
+      "kind": "manifest",
+      "input": {"operation": "valid"},
+      "expected": {
+        "ready": true,
+        "version": "0.20.0",
+        "command": "/opt/CuaDriver.app/Contents/MacOS/cua-driver",
+        "mcp_args": ["mcp"],
+        "missing_items": [],
+        "reason": null
+      }
+    },
+    {
+      "name": "manifest_semver_precedence_and_validation",
+      "kind": "manifest_semver",
+      "input": {
+        "versions": ["0.20.0-rc.1", "0.20.1-rc.1", "0.20.0+build.1", "00.20.0", "0.020.0", "0.20.0-", "0.20.0-rc..1", "0.20.0+"]
+      },
+      "expected": [
+        {"version": "0.20.0-rc.1", "ready": false},
+        {"version": "0.20.1-rc.1", "ready": true},
+        {"version": "0.20.0+build.1", "ready": true},
+        {"version": "00.20.0", "ready": false},
+        {"version": "0.020.0", "ready": false},
+        {"version": "0.20.0-", "ready": false},
+        {"version": "0.20.0-rc..1", "ready": false},
+        {"version": "0.20.0+", "ready": false}
+      ]
+    },
+    {
+      "name": "manifest_old_version_rejected",
+      "kind": "manifest",
+      "input": {"operation": "valid", "version": "0.19.99"},
+      "expected": {
+        "ready": false,
+        "version": null,
+        "command": null,
+        "mcp_args": [],
+        "missing_items": [],
+        "reason": "computer use requires cua-driver 0.20.0 or newer"
+      }
+    },
+    {
+      "name": "manifest_missing_version_rejected",
+      "kind": "manifest",
+      "input": {"operation": "missing_version"},
+      "expected": {
+        "ready": false,
+        "version": null,
+        "command": null,
+        "mcp_args": [],
+        "missing_items": [],
+        "reason": "driver manifest does not report a semantic version"
+      }
+    },
+    {
+      "name": "manifest_malformed_version_rejected",
+      "kind": "manifest",
+      "input": {"operation": "valid", "version": "0.20"},
+      "expected": {
+        "ready": false,
+        "version": null,
+        "command": null,
+        "mcp_args": [],
+        "missing_items": [],
+        "reason": "driver manifest does not report a semantic version"
+      }
+    },
+    {
+      "name": "manifest_missing_args_rejected",
+      "kind": "manifest",
+      "input": {"operation": "missing_args"},
+      "expected": {
+        "ready": false,
+        "version": null,
+        "command": null,
+        "mcp_args": [],
+        "missing_items": [],
+        "reason": "driver manifest does not provide an MCP launch command"
+      }
+    },
+    {
+      "name": "manifest_non_string_args_rejected",
+      "kind": "manifest",
+      "input": {"operation": "non_string_args"},
+      "expected": {
+        "ready": false,
+        "version": null,
+        "command": null,
+        "mcp_args": [],
+        "missing_items": [],
+        "reason": "driver manifest does not provide an MCP launch command"
+      }
+    },
+    {
+      "name": "manifest_missing_flags_diagnostics",
+      "kind": "manifest",
+      "input": {"operation": "missing_flags"},
+      "expected": {
+        "ready": false,
+        "version": "0.20.0",
+        "command": "/opt/CuaDriver.app/Contents/MacOS/cua-driver",
+        "mcp_args": ["mcp"],
+        "missing_items": [
+          "mcp --grant",
+          "serve --approve-capability-manifest",
+          "serve --capability-manifest",
+          "serve --embedded",
+          "serve --permission-mode",
+          "serve --socket",
+          "stop --socket"
+        ],
+        "reason": "driver manifest is missing: mcp --grant, serve --approve-capability-manifest, serve --capability-manifest, serve --embedded, serve --permission-mode, serve --socket, stop --socket"
+      }
+    },
+    {
+      "name": "manifest_non_object_rejected",
+      "kind": "manifest",
+      "input": {"operation": "non_object"},
+      "expected": {
+        "ready": false,
+        "version": null,
+        "command": null,
+        "mcp_args": [],
+        "missing_items": [],
+        "reason": "driver manifest is missing or invalid"
+      }
+    },
+    {
+      "name": "manifest_wsl_command_translated",
+      "kind": "manifest",
+      "input": {"operation": "wsl_command", "is_wsl": true},
+      "expected": {
+        "ready": true,
+        "version": "0.20.0",
+        "command": "/mnt/c/tools/CuaDriver/cua-driver.exe",
+        "mcp_args": ["mcp"],
+        "missing_items": [],
+        "reason": null
+      }
+    },
+    {
+      "name": "overlay_appended",
+      "kind": "overlay",
+      "input": {"args": ["mcp", "--socket", "/tmp/cua.sock"], "no_overlay": true},
+      "expected": ["mcp", "--socket", "/tmp/cua.sock", "--no-overlay"]
+    },
+    {
+      "name": "overlay_not_duplicated",
+      "kind": "overlay",
+      "input": {"args": ["serve", "--no-overlay"], "no_overlay": true},
+      "expected": ["serve", "--no-overlay"]
+    },
+    {
+      "name": "overlay_disabled",
+      "kind": "overlay",
+      "input": {"args": ["mcp"], "no_overlay": false},
+      "expected": ["mcp"]
+    },
+    {
+      "name": "wsl_backslash_translation",
+      "kind": "wsl",
+      "input": {"path": "C:\\Program Files\\Cua\\cua-driver.exe", "is_wsl": true},
+      "expected": {"path": "/mnt/c/Program Files/Cua/cua-driver.exe"}
+    },
+    {
+      "name": "wsl_forward_slash_translation",
+      "kind": "wsl",
+      "input": {"path": "D:/Drivers/cua-driver.exe", "is_wsl": true},
+      "expected": {"path": "/mnt/d/Drivers/cua-driver.exe"}
+    },
+    {
+      "name": "wsl_disabled_windows_path_unchanged",
+      "kind": "wsl",
+      "input": {"path": "C:\\cua-driver.exe", "is_wsl": false},
+      "expected": {"path": "C:\\cua-driver.exe"}
+    },
+    {
+      "name": "wsl_posix_path_unchanged",
+      "kind": "wsl",
+      "input": {"path": "/usr/local/bin/cua-driver", "is_wsl": true},
+      "expected": {"path": "/usr/local/bin/cua-driver"}
+    },
+    {
+      "name": "bundle_path_extracted",
+      "kind": "bundle",
+      "input": {"path": "/opt/hermes/CuaDriver.app/Contents/MacOS/cua-driver"},
+      "expected": {"accepted": true, "bundle": "/opt/hermes/CuaDriver.app"}
+    },
+    {
+      "name": "bundle_no_marker_rejected",
+      "kind": "bundle",
+      "input": {"path": "/usr/local/bin/cua-driver"},
+      "expected": {"accepted": false, "bundle": null}
+    },
+    {
+      "name": "bundle_relative_rejected",
+      "kind": "bundle",
+      "input": {"path": "relative/CuaDriver.app/Contents/MacOS/cua-driver"},
+      "expected": {"accepted": false, "bundle": null}
+    },
+    {
+      "name": "codesign_official_team",
+      "kind": "codesign",
+      "input": {
+        "stderr": "Executable=/opt/CuaDriver.app/Contents/MacOS/cua-driver\nIdentifier=com.trycua.driver\nTeamIdentifier=YCK386LBJ7\n",
+        "allow_unsigned_driver": false
+      },
+      "expected": {
+        "accepted": true,
+        "identifier": "com.trycua.driver",
+        "team_identifier": "YCK386LBJ7"
+      }
+    },
+    {
+      "name": "codesign_ad_hoc_local_build_opt_in",
+      "kind": "codesign",
+      "input": {
+        "stderr": "Identifier=com.trycua.driver\nTeamIdentifier=not set\n",
+        "allow_unsigned_driver": true
+      },
+      "expected": {
+        "accepted": true,
+        "identifier": "com.trycua.driver",
+        "team_identifier": "not set"
+      }
+    },
+    {
+      "name": "codesign_ad_hoc_local_build_requires_opt_in",
+      "kind": "codesign",
+      "input": {
+        "stderr": "Identifier=com.trycua.driver\nTeamIdentifier=not set\n",
+        "allow_unsigned_driver": false
+      },
+      "expected": {
+        "accepted": false,
+        "identifier": "com.trycua.driver",
+        "team_identifier": "not set"
+      }
+    },
+    {
+      "name": "codesign_unknown_team_never_opted_in",
+      "kind": "codesign",
+      "input": {
+        "stderr": "Identifier=com.trycua.driver\nTeamIdentifier=UNRECOGNIZED\n",
+        "allow_unsigned_driver": true
+      },
+      "expected": {
+        "accepted": false,
+        "identifier": "com.trycua.driver",
+        "team_identifier": "UNRECOGNIZED"
+      }
+    },
+    {
+      "name": "codesign_identifier_mismatch",
+      "kind": "codesign",
+      "input": {
+        "stderr": "Identifier=com.other.driver\nTeamIdentifier=4YEC26S9KF\n",
+        "allow_unsigned_driver": false
+      },
+      "expected": {
+        "accepted": false,
+        "identifier": "com.other.driver",
+        "team_identifier": "4YEC26S9KF"
+      }
+    },
+    {
+      "name": "codesign_duplicate_keys_rejected",
+      "kind": "codesign",
+      "input": {
+        "stderr": "Identifier=com.trycua.driver\nIdentifier=com.other.driver\nTeamIdentifier=UNRECOGNIZED\nTeamIdentifier=4YEC26S9KF\n",
+        "allow_unsigned_driver": true
+      },
+      "expected": {
+        "accepted": false,
+        "identifier": "",
+        "team_identifier": ""
+      }
+    },
+    {
+      "name": "permission_bounded_manifest_required",
+      "kind": "permission",
+      "input": {"mode": "bounded"},
+      "expected": {"accepted": false, "serve_args": null}
+    },
+    {
+      "name": "permission_bounded_serve_contract",
+      "kind": "permission",
+      "input": {
+        "mode": "bounded",
+        "capability_manifest": "/etc/cua/bounded.json",
+        "no_overlay": false
+      },
+      "expected": {
+        "accepted": true,
+        "serve_args": [
+          "serve",
+          "--embedded",
+          "--socket",
+          "/tmp/hc-aaaa0000aaaa0000.sock",
+          "--no-permissions-gate",
+          "--permission-mode",
+          "bounded",
+          "--capability-manifest",
+          "/etc/cua/bounded.json",
+          "--approve-capability-manifest"
+        ]
+      }
+    },
+    {
+      "name": "permission_unrestricted_optional_ceiling",
+      "kind": "permission",
+      "input": {
+        "mode": "unrestricted",
+        "capability_manifest": "/etc/cua/ceiling.json",
+        "no_overlay": true
+      },
+      "expected": {
+        "accepted": true,
+        "serve_args": [
+          "serve",
+          "--embedded",
+          "--socket",
+          "/tmp/hc-aaaa0000aaaa0000.sock",
+          "--no-permissions-gate",
+          "--permission-mode",
+          "unrestricted",
+          "--dangerously-bypass-approvals",
+          "--capability-manifest",
+          "/etc/cua/ceiling.json",
+          "--approve-capability-manifest",
+          "--no-overlay"
+        ]
+      }
+    },
+    {
+      "name": "permission_manifest_control_rejected",
+      "kind": "permission",
+      "input": {"mode": "unrestricted", "capability_manifest": "/etc/cua/bad\npath"},
+      "expected": {"accepted": false, "serve_args": null}
+    },
+    {
+      "name": "token_paths_and_validation",
+      "kind": "token",
+      "input": {"token": "aaaa0000aaaa0000"},
+      "expected": {
+        "accepted": true,
+        "socket": "/tmp/cua/hc-aaaa0000aaaa0000.sock",
+        "lock": "/tmp/cua/aaaa0000aaaa0000.lock"
+      }
+    },
+    {
+      "name": "token_uppercase_rejected",
+      "kind": "token",
+      "input": {"token": "aaaa0000aaaa000F"},
+      "expected": {"accepted": false, "socket": null, "lock": null}
+    },
+    {
+      "name": "token_short_rejected",
+      "kind": "token",
+      "input": {"token": "aaaa0000aaaa000"},
+      "expected": {"accepted": false, "socket": null, "lock": null}
+    },
+    {
+      "name": "token_traversal_rejected",
+      "kind": "token",
+      "input": {"token": "../aaaa0000aaaa0000"},
+      "expected": {"accepted": false, "socket": null, "lock": null}
+    },
+    {
+      "name": "environment_allowlist_and_secret_strip",
+      "kind": "environment",
+      "input": {
+        "environment": {
+          "PATH": "/usr/bin:/bin",
+          "HOME": "/sandbox/home/user",
+          "LC_ALL": "C",
+          "SESSION_TOKEN": "synthetic",
+          "AWS_SECRET_ACCESS_KEY": "synthetic",
+          "LD_PRELOAD": "/tmp/injected.so",
+          "RANDOM_VALUE": "discard"
+        }
+      },
+      "expected": {
+        "HOME": "/sandbox/home/user",
+        "LC_ALL": "C",
+        "PATH": "/usr/bin:/bin"
+      }
+    },
+    {
+      "name": "environment_windows_and_session_keys",
+      "kind": "environment",
+      "input": {
+        "environment": {
+          "SYSTEMROOT": "C:\\Windows",
+          "COMSPEC": "C:\\Windows\\System32\\cmd.exe",
+          "LOCALAPPDATA": "C:\\sandbox\\Users\\user\\AppData\\Local",
+          "APPDATA": "C:\\sandbox\\Users\\user\\AppData\\Roaming",
+          "USERPROFILE": "C:\\sandbox\\Users\\user",
+          "DISPLAY": ":0",
+          "WAYLAND_DISPLAY": "wayland-0",
+          "XDG_RUNTIME_DIR": "/run/user/1000",
+          "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+          "TERM": "xterm-256color",
+          "LC_CTYPE": "C.UTF-8",
+          "LC_TIME": "C",
+          "LC_PRIVATE_AUTH": "discard",
+          "LC_AUTH": "discard",
+          "LC_APIKEY": "discard",
+          "LC_CREDENTIALS": "discard",
+          "LC_PASSWD": "discard"
+        }
+      },
+      "expected": {
+        "APPDATA": "C:\\sandbox\\Users\\user\\AppData\\Roaming",
+        "COMSPEC": "C:\\Windows\\System32\\cmd.exe",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        "DISPLAY": ":0",
+        "LC_CTYPE": "C.UTF-8",
+        "LC_TIME": "C",
+        "LOCALAPPDATA": "C:\\sandbox\\Users\\user\\AppData\\Local",
+        "SYSTEMROOT": "C:\\Windows",
+        "TERM": "xterm-256color",
+        "USERPROFILE": "C:\\sandbox\\Users\\user",
+        "WAYLAND_DISPLAY": "wayland-0",
+        "XDG_RUNTIME_DIR": "/run/user/1000"
+      }
+    }
+  ]
+}

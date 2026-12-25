@@ -15,7 +15,7 @@ Any change that synchronizes with upstream must keep all four consistent.
 ## Deterministic golden contracts
 
 Behavior that claims parity is pinned by golden contracts under
-`tests/parity/` - 47 fixture families containing 1,982 recorded cases. Most
+`tests/parity/` - 48 fixture families containing 2,018 recorded cases. Most
 families are one JSON contract file carrying its upstream source revision, a
 stable family identifier, and an ordered array of named cases; the two
 gateway lane fixtures - `gateway_prompt_submit_contract.json` and

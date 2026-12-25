@@ -9,7 +9,7 @@ Each fixture is a UTF-8 JSON object under `tests/parity/` consumed directly by a
 
 `storage_wal_quarantine_contract.json` also carries an integer `version` field, currently `1`.
 
-The 47 checked-in fixture families contain 1982 cases; `gateway_prompt_submit_contract.json` and `gateway_ws_rpc_contract.json` use structured contract fields rather than a `cases` array:
+The 48 checked-in fixture families contain 2018 cases; `gateway_prompt_submit_contract.json` and `gateway_ws_rpc_contract.json` use structured contract fields rather than a `cases` array:
 
 | Fixture | Golden test | Covered contract |
 |---|---|---|
@@ -17,6 +17,7 @@ The 47 checked-in fixture families contain 1982 cases; `gateway_prompt_submit_co
 | `browser_dialog_contract.json` | `crates/hermes-browser/tests/parity_golden_dialog.rs` | Native dialog acceptance, dismissal, prompt text handling, queue disambiguation, fail-closed errors, and redacted model-visible metadata. |
 | `browser_exec_harness_contract.json` | `crates/hermes-browser/tests/parity_golden_exec_harness.rs` | Pure-state and mock-only script-harness contracts covering sidecar naming, workspace path confinement, positive shared-registry tab ownership, one-shot grant binding, and combined output caps. |
 | `browser_url_policy_contract.json` | `crates/hermes-browser/tests/parity_golden_url_policy.rs` | Fail-closed browser navigation scheme, credential, and private-literal rejection with exact allowlist and denylist host matching. |
+| `cua_driver_contract.json` | `crates/hermes-browser/tests/parity_golden_cua_driver.rs` | Runtime manifests, WSL paths, bundle extraction, code-signature identity, daemon permission configuration, token paths, and sanitized process environments across 36 deterministic cases. |
 | `cli_commands_contract.json` | `tests/parity_golden_cli_commands.rs` | Top-level and nested CLI parent/subcommand hierarchy covering 544 upstream paths, 122 local paths, and 597 classified contract cases exercised twice via `--help`. |
 | `config_keys_contract.json` | `crates/hermes-core/tests/parity_golden_config_keys.rs` | Canonical 1,198-path upstream default configuration schema registry, YAML round-trip deserialization with lossless scalar/declared-list `auxiliary` control preservation, unknown-key classification, and default checks. |
 | `connector_targets_contract.json` | `crates/hermes-tools/tests/parity_golden_connector_targets.rs` | Hosted and plain-MCP connector target normalization, status filters, secret env reference extraction, mcp-remote launch blocking, loopback URL rules, literal secret hygiene, action validation, and plain-HTTP 401 credential rejection across 48 deterministic cases. |

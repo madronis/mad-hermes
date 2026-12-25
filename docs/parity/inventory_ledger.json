@@ -599,14 +599,20 @@
       "upstream_paths": [
         "tools/computer_use/cua_backend.py",
         "tools/computer_use/cua_backend_daemon.py",
+        "tools/computer_use/cua_backend_driver.py",
         "tools/computer_use/cua_backend_session.py"
       ],
       "rust_crate": "hermes-browser",
       "entrypoint": "none",
       "disposition": "todo",
-      "reason": "OS-specific macOS CuaDriver.app daemon lifecycle and probe-budget parity is not implemented; tracked until macOS host integration is requested.",
-      "golden_fixtures": [],
-      "test_targets": []
+      "reason": "OS-specific macOS CuaDriver.app daemon lifecycle has library-level contract fixtures, but production macOS host integration remains pending.",
+      "golden_fixtures": [
+        "cua_driver_contract.json"
+      ],
+      "test_targets": [
+        "crates/hermes-browser/tests/parity_golden_cua_driver.rs",
+        "hermes-browser::cua_driver::tests"
+      ]
     },
     {
       "id": "subsystem-browser-run-steps-batch",
@@ -764,7 +770,7 @@
       "rust_crate": "hermes",
       "entrypoint": "hermes CLI parser; HermesConfig::load upstream key registry",
       "disposition": "verified_binary",
-      "reason": "The 1,198-path upstream configuration key registry and 544 upstream / 122 local CLI paths are exercised by the production binary and deterministic golden fixtures, within the checked-in 1,982-case parity contract set.",
+      "reason": "The 1,198-path upstream configuration key registry and 544 upstream / 122 local CLI paths are exercised by the production binary and deterministic golden fixtures, within the checked-in 2,018-case parity contract set.",
       "golden_fixtures": [
         "cli_commands_contract.json",
         "config_keys_contract.json"
@@ -1323,7 +1329,7 @@
       "rust_crate": "hermes",
       "entrypoint": "library-only",
       "disposition": "library_tested_only",
-      "reason": "The 47 deterministic golden fixture families (1,979 cases) and provenance/ledger tests are test-target infrastructure across the workspace; no production binary route is involved.",
+      "reason": "The 48 deterministic golden fixture families (2,018 cases) and provenance/ledger tests are test-target infrastructure across the workspace; no production binary route is involved.",
       "golden_fixtures": [
         "a2a_jsonrpc_contract.json",
         "browser_dialog_contract.json",
@@ -1333,6 +1339,7 @@
         "config_keys_contract.json",
         "connector_targets_contract.json",
         "cron_schedule_contract.json",
+        "cua_driver_contract.json",
         "error_surface_contract.json",
         "extended_platforms_contract.json",
         "file_safety_and_upload_scan_contract.json",
