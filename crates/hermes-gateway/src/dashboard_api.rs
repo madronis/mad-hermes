@@ -2048,8 +2048,10 @@ async fn undo_session(
         Ok(Some(turn)) => {
             // The restored turn boundary removed later transcript rows: the
             // removed turn may hold the result an "unchanged" skill-view stub
-            // points at, so the next view must serve full content again.
-            hermes_skills::SkillViewDedup::shared().reset(Some(session_id.as_str()));
+            // points at, so the next view must serve full content again. The
+            // reset goes through the one shared helper, which clears the
+            // conversation's stored ids and keeps every file view.
+            crate::read_tracking::reset_read_tracking(&state.store, session_id.as_str());
             (
                 StatusCode::OK,
                 Json(json!({

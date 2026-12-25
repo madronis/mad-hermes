@@ -26,6 +26,7 @@ pub mod plugin_platform_reconcile;
 pub mod prompt_cache_miss;
 pub mod protocol;
 pub mod public_status;
+pub mod read_tracking;
 pub(crate) mod responses_api;
 pub mod server;
 pub mod slack_socket;
@@ -104,6 +105,7 @@ pub use plugin_platform_reconcile::{
     record_start_success, sanitize_blocked_reason,
 };
 pub use protocol::*;
+pub use read_tracking::{physical_segment_targets, reset_read_tracking};
 pub use server::*;
 pub use slack_socket::{
     DEFAULT_MAX_INBOUND_MEDIA_BYTES, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GlobalAttachmentReservation,

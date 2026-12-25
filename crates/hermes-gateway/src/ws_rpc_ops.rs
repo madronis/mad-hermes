@@ -15,7 +15,6 @@ use hermes_core::{
 use hermes_security::{
     Redactor, SsrfPolicy, check_raw_path, is_dangerous_env_key, is_sensitive_home_credential_path,
 };
-use hermes_storage::StateStore;
 use serde_json::{Map, Value, json};
 
 use crate::server::{RuntimeState, ensure_ws_session_access};
@@ -585,15 +584,11 @@ async fn rollback_restore(
         .rollback_checkpoint_by_id(&session_id, &checkpoint.id)
         .await
         .map_err(|error| internal_error(&error))?;
-    // The restored checkpoint removed later transcript rows, and the removed
+    // The restored checkpoint removed later transcript rows: the removed
     // turn may hold the result an "unchanged" skill-view stub points at. The
-    // turn may have run before a rotating compression moved the conversation
-    // on, so the tracking is reset for every stored id the conversation ran
-    // under - the physical segments whose rows the rewind can prune - not
-    // just the logical id the request named.
-    for segment in physical_segment_targets(&state.store, session_id.as_str()) {
-        hermes_skills::SkillViewDedup::shared().reset(Some(&segment));
-    }
+    // reset goes through the one shared helper, which clears the conversation's
+    // stored ids - the physical segments whose rows the rewind can prune.
+    crate::read_tracking::reset_read_tracking(&state.store, session_id.as_str());
     let directory = state.agent.workspace_root().map_or_else(
         || restored.workspace.to_string_lossy().into_owned(),
         |path| path.to_string_lossy().into_owned(),
@@ -604,22 +599,6 @@ async fn rollback_restore(
         "turn": restored.turn,
         "directory": directory,
     }))
-}
-
-/// The stored ids one conversation ran under: the session plus every
-/// ancestor segment it continues.
-///
-/// A rotating compression moves a conversation to a new id while the rows it
-/// leaves behind keep the old one, and calls dispatched before the rotation
-/// stay stamped with the old id. A rewind can prune rows in any of those
-/// physical segments, so a read-tracking reset must cover them all. A store
-/// that cannot answer the lineage walk falls back to the id itself: the
-/// reset then covers exactly what the store could prove.
-pub(crate) fn physical_segment_targets(store: &StateStore, session_id: &str) -> Vec<String> {
-    match store.session_compression_lineage(session_id) {
-        Ok(lineage) if !lineage.is_empty() => lineage,
-        _ => vec![session_id.to_owned()],
-    }
 }
 
 fn child_id(object: &Map<String, Value>) -> Result<&str, (i64, String)> {
@@ -1801,18 +1780,18 @@ mod tests {
         // A rewind of the current id also prunes rows the conversation left
         // in the segments it rotated away from, so the reset covers them all.
         assert_eq!(
-            physical_segment_targets(&store, "tip"),
+            crate::read_tracking::physical_segment_targets(&store, "tip"),
             vec!["tip".to_owned(), "middle".to_owned(), "root".to_owned()]
         );
         // A conversation that never rotated names only itself.
         assert_eq!(
-            physical_segment_targets(&store, "root"),
+            crate::read_tracking::physical_segment_targets(&store, "root"),
             vec!["root".to_owned()]
         );
         // An unknown id cannot prove a lineage: the id itself is the whole
         // answer, so the reset still names what the store could prove.
         assert_eq!(
-            physical_segment_targets(&store, "missing"),
+            crate::read_tracking::physical_segment_targets(&store, "missing"),
             vec!["missing".to_owned()]
         );
     }

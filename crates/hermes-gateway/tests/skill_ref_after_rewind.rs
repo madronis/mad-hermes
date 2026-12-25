@@ -113,3 +113,59 @@ fn one_sessions_reset_leaves_other_sessions_tracking_untouched() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn the_shared_helper_clears_every_stored_id_of_a_conversation() -> TestResult {
+    let registry = SkillViewDedup::shared();
+    let temp = tempfile::tempdir()?;
+    let store = hermes_storage::StateStore::open(&temp.path().join("lineage.db"))?;
+    let session = |id: &str, parent: Option<&str>| hermes_core::SessionMetadata {
+        id: hermes_core::SessionId(id.to_owned()),
+        title: format!("session {id}"),
+        platform: "fixture".to_owned(),
+        provider: "fixture".to_owned(),
+        model: "fixture".to_owned(),
+        cwd: "/".to_owned(),
+        parent_session_id: parent.map(|parent| hermes_core::SessionId(parent.to_owned())),
+        usage: hermes_core::TokenUsage::default(),
+        message_count: 0,
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        updated_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    store.create_session(&session("ancestor", None))?;
+    store.create_session(&session("current", Some("ancestor")))?;
+
+    // The turn ran before the conversation rotated to `current`, so its view
+    // was recorded under the ancestor's id.
+    assert!(view(registry, "ancestor", "call-1")?["dedup"].is_null());
+    assert_eq!(
+        view(registry, "ancestor", "call-2")?["dedup"],
+        Value::Bool(true)
+    );
+
+    // A rewind naming the current id clears the ancestor's tracking too,
+    // because the store proves the conversation ran under both ids.
+    assert_eq!(
+        hermes_gateway::physical_segment_targets(&store, "current"),
+        vec!["current".to_owned(), "ancestor".to_owned()]
+    );
+    hermes_gateway::reset_read_tracking(&store, "current");
+    assert!(
+        view(registry, "ancestor", "call-3")?["dedup"].is_null(),
+        "the ancestor segment's tracking was cleared with the conversation's"
+    );
+
+    // The reset keeps every file view: an unrelated chat's tracking - the
+    // source a stale-file warning reads - survives untouched.
+    assert!(view(registry, "shared-bystander", "call-1")?["dedup"].is_null());
+    assert_eq!(
+        view(registry, "shared-bystander", "call-2")?["dedup"],
+        Value::Bool(true)
+    );
+    hermes_gateway::reset_read_tracking(&store, "current");
+    assert_eq!(
+        view(registry, "shared-bystander", "call-3")?["dedup"],
+        Value::Bool(true)
+    );
+    Ok(())
+}

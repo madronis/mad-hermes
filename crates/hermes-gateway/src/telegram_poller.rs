@@ -3416,9 +3416,10 @@ impl TelegramPoller {
                 Ok(Some(turn)) => {
                     // The restored checkpoint removed later transcript rows:
                     // the removed turn may hold the result an "unchanged"
-                    // skill-view stub points at, so the next view serves full
-                    // content again.
-                    hermes_skills::SkillViewDedup::shared().reset(Some(session_id.as_str()));
+                    // skill-view stub points at. The reset goes through the
+                    // one shared helper, which clears the conversation's
+                    // stored ids and keeps every file view.
+                    crate::read_tracking::reset_read_tracking(&self.store, session_id.as_str());
                     format!("Restored checkpoint from turn {turn}.")
                 }
                 Ok(None) => "No checkpoints available to restore.".to_owned(),
