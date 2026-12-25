@@ -2045,15 +2045,21 @@ async fn undo_session(
     // The rollback response carries only a numeric turn index, so no stored
     // free-form text can echo a secret here.
     match state.agent.rollback_latest_checkpoint(&session_id).await {
-        Ok(Some(turn)) => (
-            StatusCode::OK,
-            Json(json!({
-                "session_id": session_id.0,
-                "restored": true,
-                "turn": turn,
-            })),
-        )
-            .into_response(),
+        Ok(Some(turn)) => {
+            // The restored turn boundary removed later transcript rows: the
+            // removed turn may hold the result an "unchanged" skill-view stub
+            // points at, so the next view must serve full content again.
+            hermes_skills::SkillViewDedup::shared().reset(Some(session_id.as_str()));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "session_id": session_id.0,
+                    "restored": true,
+                    "turn": turn,
+                })),
+            )
+                .into_response()
+        }
         Ok(None) => (
             StatusCode::OK,
             Json(json!({

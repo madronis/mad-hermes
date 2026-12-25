@@ -584,6 +584,10 @@ async fn rollback_restore(
         .rollback_checkpoint_by_id(&session_id, &checkpoint.id)
         .await
         .map_err(|error| internal_error(&error))?;
+    // The restored checkpoint removed later transcript rows: the removed
+    // turn may hold the result an "unchanged" skill-view stub points at, so
+    // the next view must serve full content again.
+    hermes_skills::SkillViewDedup::shared().reset(Some(session_id.as_str()));
     let directory = state.agent.workspace_root().map_or_else(
         || restored.workspace.to_string_lossy().into_owned(),
         |path| path.to_string_lossy().into_owned(),

@@ -3413,7 +3413,14 @@ impl TelegramPoller {
             "Checkpoint rollback failed.".to_owned()
         } else {
             match self.agent.rollback_latest_checkpoint(session_id).await {
-                Ok(Some(turn)) => format!("Restored checkpoint from turn {turn}."),
+                Ok(Some(turn)) => {
+                    // The restored checkpoint removed later transcript rows:
+                    // the removed turn may hold the result an "unchanged"
+                    // skill-view stub points at, so the next view serves full
+                    // content again.
+                    hermes_skills::SkillViewDedup::shared().reset(Some(session_id.as_str()));
+                    format!("Restored checkpoint from turn {turn}.")
+                }
                 Ok(None) => "No checkpoints available to restore.".to_owned(),
                 Err(HermesError::Conflict(_)) => UNDO_BUSY_NOTICE.to_owned(),
                 Err(HermesError::NotFound(_)) => "Checkpoint or session not found.".to_owned(),
