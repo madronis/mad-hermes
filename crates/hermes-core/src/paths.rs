@@ -821,28 +821,71 @@ pub(crate) fn read_regular_string_bounded(
     Ok(Some(text))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn current_effective_uid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
-        }
-    }
-    None
+#[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-const fn current_effective_uid() -> Option<u32> {
-    None
+/// Validate ownership and mode of a private leaf directory.
+///
+/// Returns the mode to apply with `fchmod` when group/other permission bits are
+/// present, or `Ok(None)` when the leaf already has no group/other bits.
+///
+/// Ownership handling is deliberately fail-closed for both non-root and root
+/// processes:
+/// - An unknown effective UID is a security error, even when the leaf already
+///   has tight permissions.
+/// - A non-root process cannot tighten a foreign-owned leaf, and even a leaf
+///   already at `0o700` remains under the foreign owner's control (they can
+///   tighten or loosen it at will).
+/// - A root process can technically chmod any directory, but a foreign-owned
+///   leaf is still controlled by another user who can replace its contents or
+///   restore broad permissions, so it is not a trustworthy private state dir.
+///   Only a root-owned leaf is accepted when `euid == 0`.
+#[cfg(unix)]
+fn validate_private_leaf_ownership_and_mode(
+    uid: u32,
+    euid: Option<u32>,
+    mode: u32,
+) -> HermesResult<Option<u32>> {
+    let Some(euid) = euid else {
+        return Err(HermesError::Security(format!(
+            "cannot determine effective uid to validate private state directory owned by uid {uid}"
+        )));
+    };
+    if uid != euid {
+        return Err(HermesError::Security(format!(
+            "private state directory owned by uid {uid}, expected effective uid {euid}"
+        )));
+    }
+    let tightened = mode & 0o700;
+    if tightened == mode {
+        return Ok(None);
+    }
+    Ok(Some(0o700))
+}
+
+/// Map a failed `fchmod` on a leaf that still has group/other permission bits
+/// to a fail-closed security error.
+#[cfg(unix)]
+fn map_private_leaf_tighten_error(path: &Path, err: std::io::Error) -> HermesError {
+    use std::io::ErrorKind;
+
+    const EROFS: i32 = 30;
+
+    if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(EROFS) {
+        HermesError::Security(format!(
+            "cannot remove group/other permissions from private state directory: {}: {err}",
+            path.display()
+        ))
+    } else {
+        err.into()
+    }
 }
 
 #[cfg(unix)]
 fn tighten_private_dir_leaf(path: &Path) -> HermesResult<()> {
-    use std::io::ErrorKind;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    const EROFS: i32 = 30;
 
     let file = match open_readonly_nofollow(path) {
         Ok(file) => file,
@@ -862,24 +905,13 @@ fn tighten_private_dir_leaf(path: &Path) -> HermesResult<()> {
         )));
     }
     let mode = meta.permissions().mode() & 0o777;
-    let tightened = mode & 0o700;
-    if tightened == mode {
+    let Some(tightened) =
+        validate_private_leaf_ownership_and_mode(meta.uid(), Some(current_effective_uid()), mode)?
+    else {
         return Ok(());
-    }
-    if let Some(euid) = current_effective_uid()
-        && meta.uid() != euid
-    {
-        return Ok(());
-    }
-    match file.set_permissions(std::fs::Permissions::from_mode(tightened)) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(EROFS) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
+    };
+    file.set_permissions(std::fs::Permissions::from_mode(tightened))
+        .map_err(|err| map_private_leaf_tighten_error(path, err))
 }
 
 #[cfg(not(unix))]
@@ -957,6 +989,109 @@ mod tests {
             ensure_private_dir(&root.path().join("level1").join("..").join("escape")),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[test]
+    fn private_leaf_rejects_mismatched_owner_fail_closed() {
+        for mode in [0o777, 0o755, 0o700, 0o070, 0o007] {
+            // Foreign UID for a non-root process, including root-owned leaves.
+            for foreign_uid in [0, 2000] {
+                assert!(
+                    matches!(
+                        super::validate_private_leaf_ownership_and_mode(
+                            foreign_uid,
+                            Some(1000),
+                            mode
+                        ),
+                        Err(HermesError::Security(_))
+                    ),
+                    "mode {mode:o} owned by uid {foreign_uid} must fail closed"
+                );
+            }
+            // Root also refuses a foreign-owned leaf: the other owner retains
+            // control of contents and can restore broad permissions.
+            assert!(matches!(
+                super::validate_private_leaf_ownership_and_mode(1000, Some(0), mode),
+                Err(HermesError::Security(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn private_leaf_accepts_tight_self_owned_and_tightens_loose_modes() {
+        // Already tight self-owned 0o700 needs no fchmod.
+        assert_eq!(
+            super::validate_private_leaf_ownership_and_mode(1000, Some(1000), 0o700).ok(),
+            Some(None)
+        );
+        // Root-owned 0o700 for root is also already tight.
+        assert_eq!(
+            super::validate_private_leaf_ownership_and_mode(0, Some(0), 0o700).ok(),
+            Some(None)
+        );
+        // Group/other bits require tightening to 0o700.
+        for mode in [0o777, 0o755, 0o770, 0o707, 0o077, 0o071] {
+            assert_eq!(
+                super::validate_private_leaf_ownership_and_mode(1000, Some(1000), mode).ok(),
+                Some(Some(0o700)),
+                "mode {mode:o} must be tightened"
+            );
+        }
+
+        // When the effective UID is unavailable, validation fails closed even
+        // for already-tight modes.
+        for mode in [0o755, 0o700] {
+            assert!(matches!(
+                super::validate_private_leaf_ownership_and_mode(1000, None, mode),
+                Err(HermesError::Security(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn private_leaf_tighten_errors_fail_closed_when_group_bits_remain() {
+        let needs_tightening =
+            super::validate_private_leaf_ownership_and_mode(1000, Some(1000), 0o777).ok();
+        assert_eq!(needs_tightening, Some(Some(0o700)));
+        let path = std::path::Path::new("private-leaf");
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            super::map_private_leaf_tighten_error(path, denied),
+            HermesError::Security(_)
+        ));
+
+        // EROFS is errno 30 on the supported Unix targets.
+        let erofs = std::io::Error::from_raw_os_error(30);
+        assert!(matches!(
+            super::map_private_leaf_tighten_error(path, erofs),
+            HermesError::Security(_)
+        ));
+
+        // Unrelated I/O failures propagate as I/O errors rather than succeeding.
+        let other = std::io::Error::from_raw_os_error(5);
+        assert!(matches!(
+            super::map_private_leaf_tighten_error(path, other),
+            HermesError::Io(_)
+        ));
+    }
+
+    #[test]
+    fn ensure_private_dir_accepts_already_tight_self_owned_leaf() {
+        let root = tempfile::tempdir().unwrap();
+        let leaf = root.path().join("tight-leaf");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        ensure_private_dir(&leaf).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&leaf)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 
     #[test]
