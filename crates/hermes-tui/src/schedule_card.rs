@@ -376,6 +376,52 @@ impl ScheduleCard {
         self.optional
     }
 
+    /// The page size the checklist currently uses.
+    fn effective_page_size(&self) -> usize {
+        if self.page_size == 0 {
+            JOBS_PAGE
+        } else {
+            self.page_size
+        }
+    }
+
+    /// Number of checklist pages the card shows.
+    fn page_count(&self) -> usize {
+        self.jobs.len().div_ceil(self.effective_page_size().max(1))
+    }
+
+    /// Whether one typed key over this card opens a message instead of
+    /// answering it: the key is the person's own words, so it is sent as the
+    /// message and nothing is saved. Digits (and `v` on a paging card) still
+    /// answer and page the card.
+    #[must_use]
+    pub fn key_starts_message(&self, key: &str) -> bool {
+        self.optional && starts_message(key, self.page_count() > 1)
+    }
+
+    /// The choice the card opens with its cursor on.
+    ///
+    /// The cursor starts on the first choice; on an optional card opened
+    /// while the composer already held unsent text, it starts on Deny, so the
+    /// Enter that sends the draft never allows a job the person did not
+    /// choose.
+    #[must_use]
+    pub fn initial_selection(&self, drafting: bool) -> ScheduleChoice {
+        if self.optional
+            && drafting
+            && self
+                .choices
+                .iter()
+                .any(|choice| matches!(choice, ScheduleChoice::Deny))
+        {
+            return ScheduleChoice::Deny;
+        }
+        self.choices
+            .first()
+            .copied()
+            .unwrap_or(ScheduleChoice::Deny)
+    }
+
     /// Whether a typed message over this card is the person's own words, so
     /// answering is optional: the text goes to the message box, digits and all.
     ///
@@ -1328,6 +1374,29 @@ pub fn typing_past_suggestion(
     !typed.trim().is_empty() && schedule_kind && (optional || offers_session_choice)
 }
 
+/// Keys that start a message over a job suggestion: any text but a lone digit
+/// or `v`, which answer and page it.
+///
+/// A multi-character chunk (a paste arriving in one read) always starts a
+/// message, whatever it contains; a lone digit quick-picks a choice, and `v`
+/// turns the page of a card that pages. Control-only and whitespace-only keys
+/// never start one.
+#[must_use]
+pub fn starts_message(key: &str, paged: bool) -> bool {
+    if !key
+        .chars()
+        .any(|ch| !ch.is_whitespace() && !ch.is_control())
+    {
+        return false;
+    }
+    if key.chars().count() > 1 {
+        return true;
+    }
+    key.chars()
+        .next()
+        .is_none_or(|ch| !(ch.is_ascii_digit() || (paged && ch.eq_ignore_ascii_case('v'))))
+}
+
 /// Strip ANSI escapes, C0/C1 controls, bidi overrides, and invisible format
 /// characters from card text while preserving line breaks.
 pub fn sanitize_card_text(text: &str) -> String {
@@ -1999,5 +2068,62 @@ mod tests {
         command.kind = CardKind::Command;
         command.set_optional(true);
         assert!(!command.typing_past_suggestion("what about Friday?"));
+    }
+
+    #[test]
+    fn typing_over_a_job_suggestion_sends_the_message_instead_of_allowing_it() {
+        let mut suggestion = card(1);
+        suggestion.set_optional(true);
+        let mut required = card(1);
+        required
+            .choices
+            .retain(|choice| !matches!(choice, ScheduleChoice::Session));
+        required.set_optional(false);
+
+        // Word keys typed over the card start a message, so they are the
+        // person's own words: the message is sent and the card is never
+        // answered.
+        for key in ["w", "h", "a", "t", "i", "s", "?"] {
+            assert!(
+                suggestion.key_starts_message(key),
+                "the key {key:?} belongs to the message"
+            );
+        }
+        // A chunk arriving in one read starts a message whole, even a digit.
+        assert!(suggestion.key_starts_message("1 more thing"));
+        // A lone digit quick-picks a choice instead, a space answers nothing,
+        // and control keys never start one: they keep the card's keys until
+        // a message has begun (the next change makes every key that follows
+        // the first one the message's).
+        assert!(!suggestion.key_starts_message("1"));
+        assert!(!suggestion.key_starts_message(" "));
+        assert!(!suggestion.key_starts_message("\u{7}"));
+        // `v` pages a card that pages, and answers nothing on one that does
+        // not: only then does it start a message.
+        assert!(!suggestion.key_starts_message("v"));
+        let mut paged = card(12);
+        paged.set_optional(true);
+        paged.page_size = 9;
+        assert!(!paged.key_starts_message("v"));
+
+        // A required card still answers: its keys never open a message.
+        assert!(!required.key_starts_message("w"));
+        assert!(!required.key_starts_message("1 more thing"));
+    }
+
+    #[test]
+    fn an_optional_card_opened_over_a_draft_opens_on_deny() {
+        let mut suggestion = card(1);
+        suggestion.set_optional(true);
+        // The composer already held unsent text: the cursor starts on Deny,
+        // so the Enter that sends the draft never allows the job.
+        assert_eq!(suggestion.initial_selection(true), ScheduleChoice::Deny);
+        // Nothing was drafted: the cursor starts on the first choice.
+        assert_eq!(suggestion.initial_selection(false), ScheduleChoice::Once);
+
+        // A required card always opens on its first choice.
+        let mut required = card(1);
+        required.set_optional(false);
+        assert_eq!(required.initial_selection(true), ScheduleChoice::Once);
     }
 }
