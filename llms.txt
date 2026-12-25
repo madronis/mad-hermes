@@ -1,0 +1,63 @@
+# mad-hermes
+
+> Independent, MIT-licensed Rust port and evolution of `NousResearch/hermes-agent` (by Nous Research), maintained separately by Madronis, with zero upstream affiliation or endorsement claimed.
+
+- **Repository:** `https://github.com/madronis/mad-hermes`
+- **License:** MIT (`Copyright (c) 2026 Madronis` for the Rust rewrite, web dashboard, tests, packaging, and documentation; mirrored upstream asset trees `skills/`, `optional-skills/`, and `locales/` preserve `Copyright (c) 2025 Nous Research` and respective skill authors' notices in `LICENSE` and `NOTICE`).
+- **Upstream pin:** `NousResearch/hermes-agent@5436459f7695e7f2541a11167c3b6dda72d80c4c` (`5436459f7695`, recorded `2026-12-25T05:01:29Z` in `SYNC_STATE.toml` and `SYNC_STATE`).
+- **Live tracked-tree totals:** Current tracked file, line, source-line, and byte totals and upstream deltas are maintained in `docs/generated/stats.json` (generated deterministically by `scripts/gen-stats.sh`) rather than duplicated in this file.
+- **Gate evidence boundary:** Recorded full workspace gate evidence in `PARITY.md` stands at commit `551b57d4a5a` (synced to upstream `05c4b8c8030`); this document does not claim a fresh workspace gate execution at the current commit.
+
+## Architecture and runtime scope
+
+| Aspect | mad-hermes | Upstream (`5436459f7695`) | Scope note |
+| --- | --- | --- | --- |
+| Workspace shape | 17 acyclic Edition 2024 crates (1 binary + 16 libraries) | Python package tree | Rust `1.100.1` (`rust-toolchain.toml`), MSRV `1.100` (`Cargo.toml`) |
+| Runtime-core `.py` files | 0 | 14,653 | `-100.0%` enforced by `scripts/check-no-python.sh`; `159` optional skill-tree `.py` assets (`52` in `skills/`, `107` in `optional-skills/`) remain separate |
+| Web dashboard | Standalone React 19 + Vite UI under `web/` | Hosted portal / Electron desktop | Recorded `6/6` test files, `55/55` Vitest/axe-core checks; Node.js is build-only; not Electron or hosted-portal parity |
+| Tracked-tree totals | See `docs/generated/stats.json` | See `docs/generated/stats.json` | Generator-defined tree metrics, not runtime speed or memory measurements |
+
+## Commit-pinned same-host benchmarks
+
+Same-host comparison of the Rust release binary at `54b5ea7527bed56410827fe38658eaedfe9b57bf` (`54b5ea7527be`) against `NousResearch/hermes-agent` at `c7b0f5bd2c06178706a360ee02aff4529cac7555` (`c7b0f5bd2c06`) on Linux `x86_64`, 24 CPUs, with 3 warm-up runs before 25 measured runs and one fresh child process per sample (`docs/BENCHMARKS.md`, `docs/generated/upstream-baseline.json`):
+
+| Workload | mad-hermes (`54b5ea7527be`) | Upstream (`c7b0f5bd2c06`) | Ratio / caveat |
+| --- | ---: | ---: | --- |
+| Cold CLI startup (`--version`, median / min..max) | 3.953 ms (3.608..4.594 ms) | 109.524 ms (106.894..113.344 ms) | `27.7x` in capture; release binary 49,269,768 bytes (47.0 MiB) |
+| Secret redaction (100 identical strings, median) | 0.1993 ms | 4.5382 ms | `22.8x` direct function latency (`Redactor::redact_text`); CLI startup excluded |
+| Peak child RSS (`--version`, per-child `wait4`) | 15,408 KiB (15.0 MiB) | 27,800 KiB (27.1 MiB) | `-44.6%` RAM on the measured CLI process |
+
+Scope note: neither the current upstream pin (`5436459f7695`) nor any signed release artifact has been benchmarked here, and these workloads do not imply a general application-wide speedup.
+
+## Security and supply-chain guardrails
+
+- **Compile-time safety:** `unsafe_code = "forbid"` (`#![forbid(unsafe_code)]`) is enforced across all `17/17` workspace crates (`209` checked source files under `src/` and `crates/`). CI compiles with `-D warnings`, denying `clippy::pedantic`, `unwrap_used`, and `expect_used` outside test modules. Compiler guardrails do not prove the absence of vulnerabilities or replace independent review.
+- **Recorded test and golden-fixture inventory:** `docs/generated/stats.json` records `8,740` listed workspace tests (`1` ignored), `2,617` security-focused tests, and `48` deterministic golden parity fixture families totaling `2,018` cases across all 16 library crates. These are recorded snapshot counts tied to historical gate evidence at `551b57d4a5a`, not a fresh workspace gate run at the current commit.
+- **Hardening and CI gates:** `324` categorized security-hardening commits and `8` blocking CI security checks (`cargo audit`, `cargo deny`, `cargo vet`, `gitleaks`, CodeQL across `actions` / `javascript-typescript` / `rust`, OpenSSF Scorecard, `zizmor`, and `cargo-fuzz`), alongside cross-OS Rust CI (Linux, macOS, Windows) and web CI.
+- **Supply-chain policy:** `cargo vet --locked` enforces a script-checked ratchet (`scripts/check-vet-ratchet.sh`) over `276` temporary exemptions plus `74` audited crates (`69` imported across 6 official registries plus `5` first-party crypto-core audits); `cargo audit` permits one reviewed unmaintained advisory (`RUSTSEC-2024-0449`); `cargo deny check` enforces the license allowlist and bans `openssl`/`openssl-sys`.
+- **Runtime controls:** Per `SECURITY.md`, OS-level isolation is the load-bearing security boundary against untrusted input. Named runtime controls include fail-closed `PathPolicy` confinement, DNS-pinned redirect-disabled IPv4/IPv6 SSRF guards, HMAC-SHA256 pairing, `Zeroizing`/`SecretString` scrubbing prior to truncation, startup context-file prompt-injection scanning with Unicode NFKC folding and a 128-entry SHA-256 clean-only LRU cache, Linux sealed-`memfd` `browser_exec` one-shot approval binding (failing closed on non-Linux hosts), SQLite `PRAGMA application_id` (`0x48524D53`) ownership guarding, opt-in `open_with_wal_quarantine` with symlink refusal, and detached-result deduplication.
+- **Hardened OCI manifest:** Checked-in `Containerfile` uses a three-stage digest-pinned build running as non-root UID/GID `65532:65532` with `--read-only`, `--cap-drop=ALL`, and `--security-opt=no-new-privileges` (`97/97` offline self-test in `scripts/check-oci-smoke.sh`). The runtime base is Debian slim (not distroless), and no container image is published yet.
+
+## Parity, platforms, and MCP scope
+
+- **Parity ledger:** `PARITY.md` tracks `72` subsystem rows: `67` `verified` (`93.1%`), `0` `ported`, `3` `diverged` (WebSocket JSON-RPC method set excluding hosted billing, telemetry, and raw shell execution; lenient-by-default `session.create` parameters with opt-in strict mode; and headless-only `chat -q` alias without `-z` approval bypass), and `2` `todo` (omitted Python `pm/` virtual-environment manager and out-of-scope hosted portal, hosted rooms, and Electron desktop). This is a bootstrap subsystem inventory, not a claim of complete behavioral equivalence.
+- **Messaging platforms:** `23` mounted platforms (`1` native bidirectional Telegram integration, `3` built-in gateway adapters, `4` core webhook routes, `15` supervised native gateway loops with `54/54` loopback TCP tests, and `0` relay-only routes; WhatsApp Cloud and LINE outbound transports run through the bounded `PlatformOutbox`). Live vendor verification covers Telegram alone.
+- **MCP scope:** HTTP and stdio MCP clients with SHA-256 descriptor pinning only; no MCP server mode and no `server.json`.
+
+## Release boundary
+
+- `.github/workflows/release.yml` is configured for four targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) producing deterministic archives, CycloneDX 1.5 SBOMs, `SHA256SUMS`, keyless Sigstore `cosign` bundles, and SLSA build-provenance attestations (`workflow_dispatch` is a non-publishing dry-run; tag push publishes).
+- No signed `v0.1.0` tag, published binary release, crates.io package (`publish = false`), Homebrew formula, or published container image exists yet; all published release deliverables and release-tag benchmark measurements remain `UNVERIFIED` until tagged and verified.
+
+## Canonical repository links
+
+- [README.md](https://github.com/madronis/mad-hermes/blob/main/README.md)
+- [docs/BENCHMARKS.md](https://github.com/madronis/mad-hermes/blob/main/docs/BENCHMARKS.md)
+- [docs/generated/stats.json](https://github.com/madronis/mad-hermes/blob/main/docs/generated/stats.json)
+- [PARITY.md](https://github.com/madronis/mad-hermes/blob/main/PARITY.md)
+- [docs/AUDIT.md](https://github.com/madronis/mad-hermes/blob/main/docs/AUDIT.md)
+- [SECURITY.md](https://github.com/madronis/mad-hermes/blob/main/SECURITY.md)
+- [LICENSE](https://github.com/madronis/mad-hermes/blob/main/LICENSE)
+- [NOTICE](https://github.com/madronis/mad-hermes/blob/main/NOTICE)
+- [CITATION.cff](https://github.com/madronis/mad-hermes/blob/main/CITATION.cff)
+- [codemeta.json](https://github.com/madronis/mad-hermes/blob/main/codemeta.json)

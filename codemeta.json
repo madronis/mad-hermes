@@ -1,0 +1,33 @@
+{
+  "@context": "https://doi.org/10.5063/schema/codemeta-2.0",
+  "@type": "SoftwareSourceCode",
+  "name": "mad-hermes",
+  "description": "Unofficial, independent MIT-licensed Rust port of Hermes Agent (NousResearch/hermes-agent): a single-binary agent runtime, HTTP/WebSocket gateway, React web dashboard, and Ratatui terminal UI, maintained separately by Madronis.",
+  "codeRepository": "https://github.com/madronis/mad-hermes",
+  "url": "https://github.com/madronis/mad-hermes",
+  "license": "https://spdx.org/licenses/MIT",
+  "programmingLanguage": [
+    "Rust",
+    "TypeScript"
+  ],
+  "runtimePlatform": "Linux, macOS, Windows",
+  "keywords": [
+    "rust",
+    "ai-agent",
+    "ai-assistant",
+    "hermes-agent",
+    "mcp",
+    "security",
+    "sandbox",
+    "cli",
+    "tui"
+  ],
+  "author": [
+    {
+      "@type": "Organization",
+      "name": "Madronis",
+      "url": "https://github.com/madronis"
+    }
+  ],
+  "isBasedOn": "https://github.com/NousResearch/hermes-agent"
+}
