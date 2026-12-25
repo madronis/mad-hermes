@@ -32,6 +32,7 @@ pub mod server;
 pub mod slack_socket;
 pub mod slash_access;
 pub mod stream;
+pub mod submit_truncation;
 pub mod telegram_media;
 pub mod telegram_poller;
 pub mod transports;
@@ -127,6 +128,9 @@ pub use slash_access::{
     private_account_only_pointer, private_account_usage_setting,
 };
 pub use stream::*;
+pub use submit_truncation::{
+    SubmitTruncation, TranscriptRow, TruncateBefore, TruncationRequest, truncate_history_for_submit,
+};
 #[cfg(feature = "media-stt")]
 pub use telegram_media::HermesMediaVoiceTranscriber;
 pub use telegram_media::{
