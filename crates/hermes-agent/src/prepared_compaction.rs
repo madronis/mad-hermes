@@ -779,6 +779,15 @@ impl PreparedCompactionSessions {
         Some(entry.prepared.clone())
     }
 
+    /// Look up a session's state read-only: never inserts, evicts, or touches
+    /// an existing entry. The returned handle stays shared with the engine, so
+    /// liveness observed through it is live.
+    pub(crate) fn get(&self, session_id: &SessionId) -> Option<PreparedCompaction> {
+        self.entries
+            .get(session_id)
+            .map(|entry| entry.prepared.clone())
+    }
+
     fn get_or_default_at(&mut self, session_id: &SessionId, now: Instant) -> PreparedCompaction {
         self.sweep_expired(now);
         if self.capacity == 0 {

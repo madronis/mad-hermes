@@ -71,7 +71,8 @@ use crate::compressor::{
     prune_old_tool_results_with_pressure, tag_compression_task_note,
 };
 use crate::deferred_send::{
-    DeferredRoute, deferred_send_decision, is_request_deferred_error, request_deferred_error,
+    DeferredRoute, deferred_send_decision, estimate_assembled_request_tokens,
+    is_request_deferred_error, request_deferred_error,
 };
 use crate::delegate::{DelegateRegistry, DelegationStop, DeliveryGate, SubagentSpec};
 use crate::interceptor::{
@@ -88,6 +89,7 @@ use crate::prepared_compaction::{
 use crate::prompt;
 use crate::tool_runtime::{MemoryToolProvider, ToolRuntime};
 use crate::trajectory::TrajectoryWriter;
+use crate::turn_compaction_guard::{TurnCompactionGuard, TurnWindow};
 use crate::turn_loop_errors::{OuterLoopError, handle_outer_loop_error, provider_handled_failure};
 use crate::turn_retry_receipt::{RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog};
 use crate::usage_anchor::{
@@ -3910,6 +3912,9 @@ impl AIAgent {
         let mut latest_prompt_tokens = 0_u64;
         let mut iterations = 0_usize;
         let mut compressed = false;
+        // Fresh per user turn: pauses elective compaction after repeated
+        // summaries that bought only re-reads.
+        let mut turn_compaction_guard = TurnCompactionGuard::new();
         let mut completed = false;
         let mut final_response = String::new();
         let mut total_tool_calls = 0_usize;
@@ -3939,13 +3944,14 @@ impl AIAgent {
                 .and_then(|anchor| anchored_context_tokens(&messages, anchor));
             let mut prepared_deferral = None;
             let was_compressed = compressed;
-            self.maybe_compress_with_reading(
+            self.maybe_compress_in_turn(
                 session_id,
                 &mut messages,
                 &mut compressed,
                 &mut cancel,
                 anchored_reading,
                 &mut prepared_deferral,
+                &mut turn_compaction_guard,
             )
             .await?;
             if compressed && !was_compressed {
@@ -4297,6 +4303,7 @@ impl AIAgent {
             }
 
             total_tool_calls = total_tool_calls.saturating_add(calls.len());
+            let tool_rows_start = messages.len();
             for (index, call) in calls.iter().enumerate() {
                 if let Err(error) = Self::ensure_not_cancelled(&cancel) {
                     self.persist_cancelled_tool_calls(session_id, &mut messages, &calls[index..])?;
@@ -4350,6 +4357,9 @@ impl AIAgent {
                 self.store.append_message(session_id, &tool_message)?;
                 messages.push(tool_message);
             }
+            // The in-turn compaction guard's progress test reads what this
+            // round returned.
+            turn_compaction_guard.observe_tool_rows(&messages[tool_rows_start..]);
 
             let steers = self.drain_turn_steers(session_id, delegation_depth == 0);
             let nudge = self.maybe_learning_nudge(
@@ -4382,13 +4392,14 @@ impl AIAgent {
                 .as_ref()
                 .and_then(|anchor| anchored_context_tokens(&messages, anchor));
             let mut prepared_deferral = None;
-            self.maybe_compress_with_reading(
+            self.maybe_compress_in_turn(
                 session_id,
                 &mut messages,
                 &mut compressed,
                 &mut cancel,
                 anchored_reading,
                 &mut prepared_deferral,
+                &mut turn_compaction_guard,
             )
             .await?;
             if let Some(anchor) = turn_anchor.as_mut() {
@@ -4495,12 +4506,18 @@ impl AIAgent {
 
         let closed_receipts = retry_receipt_log.close_open(RetryOutcome::Succeeded);
         self.announce_retry_receipts(session_id, &closed_receipts);
-        let _prepared = self.maybe_prepare_compaction(
-            session_id,
-            &messages,
-            latest_prompt_tokens,
-            delegation_depth,
-        );
+        // Skip prepare-ahead once this turn's convergence guard paused elective
+        // compaction so the pause does not burn an unused background pass.
+        let _prepared = if turn_compaction_guard.paused {
+            false
+        } else {
+            self.maybe_prepare_compaction(
+                session_id,
+                &messages,
+                latest_prompt_tokens,
+                delegation_depth,
+            )
+        };
         Ok(TurnOutcome {
             session_id: session_id.clone(),
             final_response,
@@ -5794,7 +5811,9 @@ impl AIAgent {
         .await
     }
 
-    /// Return the session's concrete prepared-compaction state.
+    /// Return the session's concrete prepared-compaction state. The handle is
+    /// shared with the engine, so it observes prepare-ahead as it starts and
+    /// finishes; callers can inspect liveness but never force a pass.
     pub(crate) fn prepared_compaction_for(&self, session_id: &SessionId) -> PreparedCompaction {
         let mut states = match self.prepared_compactions.lock() {
             Ok(states) => states,
@@ -5817,6 +5836,20 @@ impl AIAgent {
         if let Some(prepared) = prepared {
             prepared.revalidate();
         }
+    }
+
+    /// Whether the session holds no ready or running prepared compaction.
+    ///
+    /// A read-only probe: an unknown session never inserts an entry, and an
+    /// absent one owns no work, so it is idle.
+    pub fn is_prepared_compaction_idle(&self, session_id: &SessionId) -> bool {
+        let states = match self.prepared_compactions.lock() {
+            Ok(states) => states,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        states
+            .get(session_id)
+            .is_none_or(|prepared| prepared.is_idle())
     }
 
     /// Start one background summary near the threshold, never duplicating live work.
@@ -5903,6 +5936,7 @@ impl AIAgent {
     /// The threshold decision runs first. A concrete matching running pass then
     /// defers only a fitting request, returning before pruning or foreground work.
     /// Its marker outlives worker completion for this completion attempt cycle.
+    #[cfg(test)]
     pub(crate) async fn maybe_compress_with_reading(
         &self,
         session_id: &SessionId,
@@ -5911,6 +5945,59 @@ impl AIAgent {
         cancel: &mut watch::Receiver<bool>,
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
+    ) -> HermesResult<()> {
+        self.compress_with_reading(
+            session_id,
+            messages,
+            compressed,
+            cancel,
+            anchored_reading,
+            deferred,
+            None,
+        )
+        .await
+    }
+
+    /// Elective in-turn compaction for one turn iteration, gated by this
+    /// turn's convergence guard.
+    ///
+    /// While the guard has paused elective compaction for this turn, a
+    /// request that still fits the window with its output reserve is sent
+    /// without the elective pass; a committed elective summary is scored so
+    /// repeated re-read-only summaries are what pause the next one, while
+    /// prune-only passes never are. Manual compaction and forced recovery
+    /// paths never route through here.
+    pub(crate) async fn maybe_compress_in_turn(
+        &self,
+        session_id: &SessionId,
+        messages: &mut Vec<Message>,
+        compressed: &mut bool,
+        cancel: &mut watch::Receiver<bool>,
+        anchored_reading: Option<usize>,
+        deferred: &mut Option<PreparedDeferral>,
+        turn_guard: &mut TurnCompactionGuard,
+    ) -> HermesResult<()> {
+        self.compress_with_reading(
+            session_id,
+            messages,
+            compressed,
+            cancel,
+            anchored_reading,
+            deferred,
+            Some(turn_guard),
+        )
+        .await
+    }
+
+    async fn compress_with_reading(
+        &self,
+        session_id: &SessionId,
+        messages: &mut Vec<Message>,
+        compressed: &mut bool,
+        cancel: &mut watch::Receiver<bool>,
+        anchored_reading: Option<usize>,
+        deferred: &mut Option<PreparedDeferral>,
+        mut turn_guard: Option<&mut TurnCompactionGuard>,
     ) -> HermesResult<()> {
         Self::ensure_not_cancelled(cancel)?;
         *deferred = None;
@@ -5922,9 +6009,31 @@ impl AIAgent {
         ) {
             return Ok(());
         }
-        let prepared = self.prepared_compaction_for(session_id);
         let request_tokens =
             anchored_reading.unwrap_or_else(|| compressor.estimated_tokens(messages));
+        if let Some(guard) = turn_guard.as_deref_mut() {
+            // A provider reading already prices the exact request the turn
+            // sent, tool schemas included. A usage-less provider only has the
+            // transcript estimate, which prices none of them, so the paused
+            // admission re-prices the full assembled request before it may
+            // skip; unpaused turns never pay for that estimate.
+            let skip_request_tokens = match anchored_reading {
+                Some(tokens) => tokens,
+                None if guard.paused => {
+                    let tools = self.request_tool_definitions(session_id);
+                    estimate_assembled_request_tokens(messages, &tools)
+                }
+                None => request_tokens,
+            };
+            if guard.admits_skip(self.turn_skip_window(), skip_request_tokens) {
+                tracing::info!(
+                    task = COMPRESSION_TASK_ID,
+                    "skipping elective turn compression; this turn paused it after repeated re-read-only summaries"
+                );
+                return Ok(());
+            }
+        }
+        let prepared = self.prepared_compaction_for(session_id);
         let output_inputs = self.output_cap_inputs(&self.current_model());
         let output_reserve = self.next_output_reserve(session_id, &output_inputs);
         if let Some(marker) = defer_for_running_prepared(
@@ -6019,8 +6128,32 @@ impl AIAgent {
             );
         }
         Self::ensure_not_cancelled(cancel)?;
-        self.persist_compression_outcome(
+        let did_compress = outcome.compressed;
+        let committed = self.persist_compression_outcome(
             session_id, &snapshot, outcome, messages, compressed, &lease,
+        )?;
+        if committed
+            && did_compress
+            && let Some(guard) = turn_guard
+            && let Some(warning) = guard.note_compaction(true, true)
+        {
+            self.emit_for_session(
+                session_id,
+                AgentEvent::Status {
+                    level: "warn".to_owned(),
+                    message: warning,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The model window and output reserve this turn's elective-skip
+    /// decision uses: the configured output cap the next request carries.
+    fn turn_skip_window(&self) -> TurnWindow {
+        TurnWindow::new(
+            self.config.context_window,
+            self.planned_output_reserve(&self.current_model()),
         )
     }
 
@@ -6103,7 +6236,8 @@ impl AIAgent {
     /// The commit verifies lease ownership inside its own transaction: an
     /// attempt whose lease expired or was reclaimed while the summary ran
     /// commits nothing and reloads whatever a successor attempt left live,
-    /// exactly like losing the compare-and-swap race.
+    /// exactly like losing the compare-and-swap race. Returns whether this
+    /// attempt committed its rewrite.
     fn persist_compression_outcome(
         &self,
         session_id: &SessionId,
@@ -6112,7 +6246,7 @@ impl AIAgent {
         messages: &mut Vec<Message>,
         compressed: &mut bool,
         lease: &CompressionLeaseGuard,
-    ) -> HermesResult<()> {
+    ) -> HermesResult<bool> {
         let did_compress = outcome.compressed;
         let before_messages = outcome.before_messages;
         let after_messages = outcome.after_messages;
@@ -6128,7 +6262,7 @@ impl AIAgent {
             // snapshot, or this attempt's lease was lost while it summarized.
             // Never replace the winner's summary with this held history.
             *messages = self.store.load_messages(session_id)?;
-            return Ok(());
+            return Ok(false);
         }
         // The committed compression or pruning pass replaced prior tool
         // results (skill views included): drop the session's recorded dedup
@@ -6146,7 +6280,7 @@ impl AIAgent {
                 },
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Clone one session's immutable definitions for a provider request.

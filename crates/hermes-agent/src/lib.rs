@@ -31,6 +31,7 @@ pub mod redact_structured;
 pub mod stream_fence;
 mod tool_runtime;
 pub mod trajectory;
+pub mod turn_compaction_guard;
 mod turn_loop_errors;
 pub mod turn_policy;
 pub mod turn_retry_receipt;
@@ -148,6 +149,10 @@ pub use trajectory::{
     ATIF_SCHEMA_VERSION, DEFAULT_MAX_TRAJECTORY_READ_BYTES, DEFAULT_MAX_TRAJECTORY_TURNS,
     MAX_TRAJECTORY_LINE_BYTES, TrajectoryReader, TrajectoryTurn, TrajectoryWriter, export_atif,
     export_sharegpt,
+};
+pub use turn_compaction_guard::{
+    MAX_FINGERPRINTS, MIN_LINE_CHARS, NOVEL_MIN_CHARS, NOVEL_MIN_FRACTION, PAUSE_STRIKES,
+    TurnCompactionGuard, TurnWindow, mask_screenshot_paths, request_fits_with_output_reserve,
 };
 pub use turn_policy::{
     BatchTraceEntry, BatchTraceReason, MAX_BATCH_TRACE_ENTRIES, MAX_BATCH_TRACE_LINE_CHARS,
