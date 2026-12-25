@@ -126,6 +126,14 @@ const BATCH2_METHODS: &[&str] = &[
     "subagent.steer",
     "subagent.tail",
 ];
+/// Local-first workspace rooms: no upstream method, no hosted service.
+const LOCAL_ROOM_METHODS: &[&str] = &[
+    "room.create",
+    "room.delete",
+    "room.join",
+    "room.leave",
+    "room.list",
+];
 
 struct Fixture {
     directory: TempDir,
@@ -583,9 +591,9 @@ async fn golden_contract_matches_live_capabilities_one_to_one_and_deterministica
         .iter()
         .map(|method| method.as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(first["result"]["methods"].as_array().unwrap().len(), 73);
-    assert_eq!(live.len(), 73);
-    assert_eq!(expected.len(), 73);
+    assert_eq!(first["result"]["methods"].as_array().unwrap().len(), 78);
+    assert_eq!(live.len(), 78);
+    assert_eq!(expected.len(), 78);
     assert_eq!(live, expected);
 
     let read: BTreeSet<&str> = first["result"]["read_methods"]
@@ -616,6 +624,137 @@ async fn golden_contract_matches_live_capabilities_one_to_one_and_deterministica
         contract["excluded_surfaces"]
     );
     assert_eq!(first["result"]["exclusions"], contract["exclusions"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_room_methods_keep_bounded_rooms_in_the_hermes_home() {
+    let fixture = Fixture::new().await;
+    let rooms_file = fixture
+        .home
+        .root()
+        .join(hermes_gateway::rooms::LOCAL_ROOMS_FILENAME);
+    let mut owner = fixture.client().await;
+    assert_success(
+        &owner
+            .rpc("session.create", json!({"session_id": "room-owned"}))
+            .await,
+    );
+    let empty = owner.rpc("room.list", json!({})).await;
+    assert_success(&empty);
+    assert_eq!(empty["result"], json!({"rooms": [], "count": 0}));
+    assert!(!rooms_file.exists());
+
+    let room = owner
+        .rpc(
+            "room.create",
+            json!({
+                "title": "Parity \u{1b}[31mroom\u{1b}[0m",
+                "description": "local\nonly",
+                "session_ids": ["room-owned", "room-owned"],
+            }),
+        )
+        .await;
+    assert_success(&room);
+    let room_id = room["result"]["room"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        room["result"]["room"],
+        json!({
+            "id": room_id,
+            "title": "Parity room",
+            "description": "local only",
+            "session_ids": ["room-owned"],
+            "member_count": 1,
+        })
+    );
+    assert_eq!(room["result"]["created"], true);
+
+    let mut other = fixture.client().await;
+    let withheld = other.rpc("room.list", json!({})).await;
+    assert_success(&withheld);
+    assert_eq!(withheld["result"]["count"], 1);
+    assert_eq!(withheld["result"]["rooms"][0]["session_ids"], json!([]));
+    assert_eq!(withheld["result"]["rooms"][0]["member_count"], 1);
+    for method in ["room.join", "room.leave"] {
+        let denied = other
+            .rpc(
+                method,
+                json!({"room_id": room_id, "session_id": "room-owned"}),
+            )
+            .await;
+        assert_eq!(denied["error"]["code"], -32001, "{method}: {denied}");
+    }
+
+    for (method, params, code) in [
+        ("room.create", json!({"title": "   "}), -32602),
+        (
+            "room.create",
+            json!({"title": "room", "session_ids": "room-owned"}),
+            -32602,
+        ),
+        (
+            "room.join",
+            json!({"room_id": "../escape", "session_id": "room-owned"}),
+            -32602,
+        ),
+        (
+            "room.join",
+            json!({"room_id": "room-missing", "session_id": "room-owned"}),
+            -32004,
+        ),
+        ("room.leave", json!({"room_id": room_id}), -32602),
+        ("room.delete", json!({}), -32602),
+        ("room.update", json!({}), -32601),
+    ] {
+        let refused = owner.rpc(method, params).await;
+        assert_eq!(refused["error"]["code"], code, "{method}: {refused}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            std::fs::metadata(&rooms_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let mut stored = hermes_gateway::rooms::LocalRoomStore::open(fixture.home.root()).unwrap();
+    let rooms = stored.list().unwrap();
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0].title, "Parity room");
+    let visible = owner.rpc("room.list", json!({})).await;
+    assert_eq!(
+        visible["result"]["rooms"][0]["session_ids"],
+        json!(["room-owned"])
+    );
+
+    let joined = owner
+        .rpc(
+            "room.join",
+            json!({"room_id": room_id, "session_id": "room-owned"}),
+        )
+        .await;
+    assert_success(&joined);
+    assert_eq!(joined["result"]["joined"], false);
+    let left = owner
+        .rpc(
+            "room.leave",
+            json!({"room_id": room_id, "session_id": "room-owned"}),
+        )
+        .await;
+    assert_success(&left);
+    assert_eq!(left["result"]["left"], true);
+    let deleted = owner.rpc("room.delete", json!({"room_id": room_id})).await;
+    assert_success(&deleted);
+    assert_eq!(
+        deleted["result"],
+        json!({"room_id": room_id, "deleted": true})
+    );
+    let repeated = owner.rpc("room.delete", json!({"room_id": room_id})).await;
+    assert_eq!(repeated["result"]["deleted"], false);
+
+    let mut unauthenticated = WsClient::unauthenticated(fixture.address).await;
+    let refused = unauthenticated.rpc("room.list", json!({})).await;
+    assert_eq!(refused["error"]["code"], -32001);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -817,11 +956,18 @@ fn golden_method_table_and_legacy_inventory_remain_stable() {
     assert_eq!(contract["protocol"], PROTOCOL_VERSION);
     assert!(contract["zero_telemetry"].as_bool().unwrap());
     let methods = fixture_methods();
-    assert_eq!(methods.len(), 73);
-    for method in LEGACY_METHODS.iter().chain(NEW_METHODS) {
+    assert_eq!(methods.len(), 78);
+    for method in LEGACY_METHODS
+        .iter()
+        .chain(NEW_METHODS)
+        .chain(LOCAL_ROOM_METHODS)
+    {
         assert!(methods.contains(*method), "missing {method}");
     }
-    assert_eq!(LEGACY_METHODS.len() + NEW_METHODS.len(), methods.len());
+    assert_eq!(
+        LEGACY_METHODS.len() + NEW_METHODS.len() + LOCAL_ROOM_METHODS.len(),
+        methods.len()
+    );
     let mut names: Vec<&str> = contract["method_table"]
         .as_array()
         .unwrap()

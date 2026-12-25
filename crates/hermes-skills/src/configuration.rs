@@ -499,16 +499,13 @@ impl SkillManager {
     /// Returns a validation error for an invalid directory name or damaged
     /// sidecar, and an I/O or security error when the update cannot be saved.
     pub fn set_skill_locked(&self, directory_name: &str, locked: bool) -> HermesResult<()> {
-        if directory_name.is_empty()
-            || directory_name == "."
-            || directory_name == ".."
-            || directory_name.contains(['/', '\\'])
-        {
-            return Err(HermesError::Validation(
-                "skill lock key must be one directory name".to_owned(),
-            ));
-        }
+        validate_usage_key(directory_name)?;
         let _write_guard = self.write_lock();
+        // The usage ledger serializes its bumps through this same sidecar
+        // lock, so a lock-flag update and a concurrent view/use bump can
+        // never overwrite each other with a stale read.
+        let _usage_lock =
+            crate::ledger::acquire_lock_in_dir(self.skills_root(), ".usage.json.lock", "usage")?;
         let mut records = read_usage_records(self.skills_root())?;
         let record = records
             .entry(directory_name.to_owned())
@@ -539,7 +536,19 @@ impl SkillManager {
     }
 }
 
-fn read_usage_records(skills_root: &Path) -> HermesResult<BTreeMap<String, serde_json::Value>> {
+/// Validate one usage-sidecar key: a single directory name, no separators.
+pub(crate) fn validate_usage_key(name: &str) -> HermesResult<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(HermesError::Validation(
+            "skill usage key must be one directory name".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_usage_records(
+    skills_root: &Path,
+) -> HermesResult<BTreeMap<String, serde_json::Value>> {
     use std::io::Read as _;
 
     const MAX_USAGE_BYTES: u64 = 1024 * 1024;
@@ -575,7 +584,7 @@ fn read_usage_records(skills_root: &Path) -> HermesResult<BTreeMap<String, serde
         .collect())
 }
 
-fn write_usage_records(
+pub(crate) fn write_usage_records(
     skills_root: &Path,
     records: &BTreeMap<String, serde_json::Value>,
 ) -> HermesResult<()> {

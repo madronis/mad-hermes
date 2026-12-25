@@ -4,8 +4,8 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
-use hermes_core::{HermesError, SessionId};
-use hermes_providers::types::ChatRequest;
+use hermes_core::{HermesError, Message, SessionId};
+use hermes_providers::types::{ChatRequest, ToolDefinition};
 
 use crate::compressor::{estimate_json_chars, transcript_tokens};
 
@@ -224,11 +224,10 @@ pub fn deferred_request_fits(
     if context_window == 0 {
         return false;
     }
-    let content = estimate_request_context_tokens(request);
-    if content == 0 {
+    let wire = estimate_request_context_tokens(request);
+    if wire <= REQUEST_CONTEXT_OVERHEAD_TOKENS {
         return false;
     }
-    let wire = content.saturating_add(REQUEST_CONTEXT_OVERHEAD_TOKENS);
     let request_cap = request
         .max_tokens
         .map(|cap| usize::try_from(cap).unwrap_or(usize::MAX));
@@ -236,20 +235,35 @@ pub fn deferred_request_fits(
     pressure_tokens.max(wire).saturating_add(reserve) < context_window
 }
 
-fn estimate_request_context_tokens(request: &ChatRequest) -> usize {
-    let mut total = transcript_tokens(&request.messages);
-    for message in &request.messages {
+/// Estimate the tokens a fully assembled request carries: the message
+/// transcript, inline image payloads, tool schemas, and the fixed
+/// provider-framing allowance.
+///
+/// A caller comparing the result with a context window never needs to add
+/// framing separately; the estimate is deliberately conservative so an
+/// admission decision never underprices the exact request about to be sent.
+#[must_use]
+pub(crate) fn estimate_assembled_request_tokens(
+    messages: &[Message],
+    tools: &[ToolDefinition],
+) -> usize {
+    let mut total = transcript_tokens(messages);
+    for message in messages {
         for image in &message.images {
             total = total.saturating_add(image.data_base64.len().div_ceil(4));
         }
     }
-    for tool in &request.tools {
+    for tool in tools {
         total = total
             .saturating_add(tool.name.chars().count().div_ceil(4))
             .saturating_add(tool.description.chars().count().div_ceil(4))
             .saturating_add(estimate_json_chars(&tool.parameters).div_ceil(4));
     }
-    total
+    total.saturating_add(REQUEST_CONTEXT_OVERHEAD_TOKENS)
+}
+
+fn estimate_request_context_tokens(request: &ChatRequest) -> usize {
+    estimate_assembled_request_tokens(&request.messages, &request.tools)
 }
 
 #[cfg(test)]

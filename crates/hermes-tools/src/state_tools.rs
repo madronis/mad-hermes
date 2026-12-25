@@ -13,7 +13,8 @@ use hermes_core::{
 };
 use hermes_security::Redactor;
 use hermes_skills::{
-    SkillFrontmatter, SkillLoadOutcome, SkillViewDedup, SkillViewOutcome, serve_skill_file,
+    SkillFrontmatter, SkillLoadOutcome, SkillUsageLedger, SkillViewDedup, SkillViewOutcome,
+    serve_skill_file,
 };
 use hermes_storage::{
     CronJobRecord, CronRunRecord, MemoryScope, SenderScope, SessionOrigin, StateStore,
@@ -1027,6 +1028,14 @@ impl SkillViewTool {
             metadata,
         }
     }
+
+    /// Best-effort telemetry: a successful view is also a use, so one locked
+    /// sidecar write bumps both counters. A read-only root, a bundled skill
+    /// outside the user tree, or a damaged sidecar must never fail the view.
+    fn record_usage(ctx: &ToolContext, skill_name: &str) {
+        let _ = SkillUsageLedger::open(ctx.skills.skills_root())
+            .and_then(|ledger| ledger.record_view_and_use(skill_name));
+    }
 }
 
 impl Default for SkillViewTool {
@@ -1094,7 +1103,8 @@ impl Tool for SkillViewTool {
             let payload: Value = serde_json::from_str(&outcome.result).map_err(|error| {
                 HermesError::Tool(format!("skill file view payload is invalid: {error}"))
             })?;
-            if payload.get("success") == Some(&Value::Bool(true))
+            let succeeded = payload.get("success") == Some(&Value::Bool(true));
+            if succeeded
                 && let Some(stub) = self.dedup.dedup_skill_view(
                     Some(ctx.session_id.as_str()),
                     &skill.name,
@@ -1105,6 +1115,9 @@ impl Tool for SkillViewTool {
                 )
             {
                 return Ok(Self::json_text_output(stub));
+            }
+            if succeeded {
+                Self::record_usage(ctx, &skill.name);
             }
             return Ok(Self::json_text_output(outcome.result));
         }
@@ -1130,6 +1143,7 @@ impl Tool for SkillViewTool {
         ) {
             return Ok(Self::json_text_output(stub));
         }
+        Self::record_usage(ctx, &skill_name);
         Ok(result)
     }
 }
@@ -3550,6 +3564,47 @@ mod state_tool_security_tests {
             assert_eq!(back["content"], "first target\n");
             assert_eq!(back.get("dedup"), None);
         }
+    }
+
+    /// A successful `skill_view` writes both usage counters in one sidecar
+    /// update, so a view that actively loads a skill also counts as a use.
+    #[tokio::test]
+    async fn skill_view_records_one_view_and_use_in_one_sidecar_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = test_context(directory.path());
+        ctx.skills
+            .create(
+                &hermes_skills::SkillFrontmatter {
+                    name: "usage-telemetry".to_owned(),
+                    description: "usage telemetry fixture".to_owned(),
+                    ..Default::default()
+                },
+                "Telemetry body.",
+            )
+            .unwrap();
+        let tool = SkillViewTool::new();
+
+        let result = tool
+            .execute(json!({"name": "usage-telemetry"}), &ctx)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(payload["success"], true);
+
+        let sidecar_path = ctx.skills.skills_root().join(".usage.json");
+        let sidecar: Value =
+            serde_json::from_str(&std::fs::read_to_string(sidecar_path).unwrap()).unwrap();
+        let skill_name = payload["name"].as_str().unwrap();
+        let usage = &sidecar[skill_name];
+        assert_eq!(usage["view_count"], 1);
+        assert_eq!(usage["use_count"], 1);
+        assert!(
+            usage
+                .get("last_viewed_at")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert!(usage.get("last_used_at").and_then(Value::as_str).is_some());
     }
 }
 

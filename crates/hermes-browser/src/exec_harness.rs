@@ -37,6 +37,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::VaultPreviewRedactor;
+pub use crate::page_refs::redact_browser_input as redact_browser_input_for_display;
 use crate::real_profile::ensure_real_profile_route;
 
 /// Maximum accepted size of one script read through [`PathPolicy`].
@@ -3240,6 +3241,15 @@ impl Tool for BrowserExecTool {
                 issued: Mutex::new(None),
             }),
         }))
+    }
+
+    fn redact_preview_arguments(&self, arguments: &mut Value) {
+        if let Some(code) = arguments.get("code").and_then(Value::as_str) {
+            let redacted = redact_browser_input_for_display(code);
+            if let Some(fields) = arguments.as_object_mut() {
+                fields.insert("code".to_owned(), Value::String(redacted));
+            }
+        }
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {

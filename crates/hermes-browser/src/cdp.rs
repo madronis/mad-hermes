@@ -2667,6 +2667,61 @@ pub trait CdpTransport: Send + Sync {
     /// Execute one CDP method and return its `result` object.
     async fn command(&self, method: &str, params: Value) -> HermesResult<Value>;
 
+    /// Create or reopen the named isolated world used by page-ref helpers.
+    ///
+    /// Real transports route this narrowly scoped operation through the same
+    /// internal command path as their other privileged setup. Deterministic
+    /// transports inherit this public-command implementation.
+    #[doc(hidden)]
+    async fn create_page_ref_world(&self, frame_id: &str, world_name: &str) -> HermesResult<u64> {
+        let response = self
+            .command(
+                "Page.createIsolatedWorld",
+                page_ref_world_params(frame_id, world_name)?,
+            )
+            .await?;
+        page_ref_context_id(&response)
+    }
+
+    /// Evaluate only the bounded page-ref helper source in its isolated world.
+    ///
+    /// Real CDP transports permit evaluation despite page CSP here because the
+    /// source is internal, the context is an isolated world, and replies are
+    /// returned by value. The ordinary public `command` path remains CSP-pinned.
+    #[doc(hidden)]
+    async fn evaluate_page_ref(
+        &self,
+        expression: &str,
+        context_id: Option<i64>,
+        await_promise: bool,
+    ) -> HermesResult<Value> {
+        self.command(
+            "Runtime.evaluate",
+            page_ref_evaluation_params(expression, context_id, await_promise, false)?,
+        )
+        .await
+    }
+
+    /// Enable focus emulation for reliable page-ref action timing.
+    #[doc(hidden)]
+    async fn enable_page_ref_focus(&self) -> HermesResult<()> {
+        self.command(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": true}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Return currently discoverable pages for new-tab change reports.
+    ///
+    /// Script-only transports default to an empty set and can override this
+    /// when tab lifecycle reporting is under test.
+    #[doc(hidden)]
+    async fn page_targets(&self) -> HermesResult<Vec<CdpTarget>> {
+        Ok(Vec::new())
+    }
+
     /// Whether this transport is already closed and cannot accept commands.
     ///
     /// Scripted transports default to alive unless they explicitly track closure.
@@ -2939,6 +2994,48 @@ impl CdpTransport for CdpClient {
             .await
     }
 
+    async fn evaluate_page_ref(
+        &self,
+        expression: &str,
+        context_id: Option<i64>,
+        await_promise: bool,
+    ) -> HermesResult<Value> {
+        let context_id = context_id.ok_or_else(|| {
+            HermesError::Validation("page-ref evaluation requires an isolated world".to_owned())
+        })?;
+        self.command_with_session(
+            self.default_session_id.as_deref(),
+            "Runtime.evaluate",
+            page_ref_evaluation_params(expression, Some(context_id), await_promise, true)?,
+        )
+        .await
+    }
+
+    async fn create_page_ref_world(&self, frame_id: &str, world_name: &str) -> HermesResult<u64> {
+        let response = self
+            .command_with_session(
+                self.default_session_id.as_deref(),
+                "Page.createIsolatedWorld",
+                page_ref_world_params(frame_id, world_name)?,
+            )
+            .await?;
+        page_ref_context_id(&response)
+    }
+
+    async fn enable_page_ref_focus(&self) -> HermesResult<()> {
+        self.command_with_session(
+            self.default_session_id.as_deref(),
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": true}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn page_targets(&self) -> HermesResult<Vec<CdpTarget>> {
+        self.list_targets().await
+    }
+
     async fn navigate(&self, url: &str) -> HermesResult<Value> {
         if self.is_closed() {
             return Err(HermesError::Cancelled(
@@ -3063,6 +3160,70 @@ fn reject_privileged_cdp_method(method: &str) -> HermesResult<()> {
         )));
     }
     Ok(())
+}
+
+fn page_ref_world_params(frame_id: &str, world_name: &str) -> HermesResult<Value> {
+    let valid_frame = !frame_id.is_empty()
+        && frame_id.len() <= 256
+        && frame_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    let valid_world = !world_name.is_empty()
+        && world_name.len() <= 64
+        && world_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !valid_frame || !valid_world {
+        return Err(HermesError::Validation(
+            "page-ref world requires bounded ASCII frame and world identifiers".to_owned(),
+        ));
+    }
+    Ok(json!({
+        "frameId": frame_id,
+        "worldName": world_name,
+    }))
+}
+
+fn page_ref_context_id(response: &Value) -> HermesResult<u64> {
+    response
+        .get("executionContextId")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            HermesError::Protocol(
+                "Page.createIsolatedWorld returned no executionContextId".to_owned(),
+            )
+        })
+}
+
+fn page_ref_evaluation_params(
+    expression: &str,
+    context_id: Option<i64>,
+    await_promise: bool,
+    allow_page_csp: bool,
+) -> HermesResult<Value> {
+    const MAX_PAGE_REF_EXPRESSION_BYTES: usize = MAX_DOM_SNAPSHOT_CHARS * 8 + 64 * 1024;
+    if expression.is_empty() || expression.len() > MAX_PAGE_REF_EXPRESSION_BYTES {
+        return Err(HermesError::Validation(format!(
+            "page-ref expression must contain between 1 and {MAX_PAGE_REF_EXPRESSION_BYTES} bytes"
+        )));
+    }
+    if context_id.is_some_and(|context| context < 0) {
+        return Err(HermesError::Validation(
+            "page-ref execution context must not be negative".to_owned(),
+        ));
+    }
+    let mut params = json!({
+        "expression": expression,
+        "returnByValue": true,
+        "silent": true,
+        "awaitPromise": await_promise,
+        "userGesture": false,
+        "allowUnsafeEvalBlockedByCSP": allow_page_csp,
+    });
+    if let Some(context_id) = context_id {
+        params["contextId"] = json!(context_id);
+    }
+    Ok(params)
 }
 
 /// Enforce CSP-respecting parameters on public `Runtime.evaluate` commands.
@@ -3667,6 +3828,69 @@ impl CdpTransport for CdpTargetTransport {
             .client
             .command_with_session(Some(&self.cdp_session_id), method, params)
             .await
+    }
+
+    async fn evaluate_page_ref(
+        &self,
+        expression: &str,
+        context_id: Option<i64>,
+        await_promise: bool,
+    ) -> HermesResult<Value> {
+        if self.is_closed() {
+            return Err(HermesError::Cancelled(
+                "CDP target session is already closed".to_owned(),
+            ));
+        }
+        let context_id = context_id.ok_or_else(|| {
+            HermesError::Validation("page-ref evaluation requires an isolated world".to_owned())
+        })?;
+        self.context
+            .client
+            .command_with_session(
+                Some(&self.cdp_session_id),
+                "Runtime.evaluate",
+                page_ref_evaluation_params(expression, Some(context_id), await_promise, true)?,
+            )
+            .await
+    }
+
+    async fn create_page_ref_world(&self, frame_id: &str, world_name: &str) -> HermesResult<u64> {
+        if self.is_closed() {
+            return Err(HermesError::Cancelled(
+                "CDP target session is already closed".to_owned(),
+            ));
+        }
+        let response = self
+            .context
+            .client
+            .command_with_session(
+                Some(&self.cdp_session_id),
+                "Page.createIsolatedWorld",
+                page_ref_world_params(frame_id, world_name)?,
+            )
+            .await?;
+        page_ref_context_id(&response)
+    }
+
+    async fn enable_page_ref_focus(&self) -> HermesResult<()> {
+        if self.is_closed() {
+            return Err(HermesError::Cancelled(
+                "CDP target session is already closed".to_owned(),
+            ));
+        }
+        self.context
+            .client
+            .command_with_session(
+                Some(&self.cdp_session_id),
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn page_targets(&self) -> HermesResult<Vec<CdpTarget>> {
+        self.context.client.list_targets().await
     }
 
     async fn navigate(&self, url: &str) -> HermesResult<Value> {
@@ -4628,6 +4852,28 @@ mod tests {
         let mut bad = config;
         bad.max_payload_bytes = DEFAULT_MAX_PAYLOAD_BYTES + 1;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn page_ref_evaluation_is_bounded_without_relaxing_public_csp_params() {
+        let internal = page_ref_evaluation_params("H.list()", Some(7), true, true).unwrap();
+        assert_eq!(internal["allowUnsafeEvalBlockedByCSP"], true);
+        assert_eq!(internal["returnByValue"], true);
+        assert_eq!(internal["silent"], true);
+        assert_eq!(internal["contextId"], 7);
+        assert!(page_ref_evaluation_params("H.list()", Some(-1), true, true).is_err());
+        assert!(page_ref_evaluation_params("", Some(7), true, true).is_err());
+        let oversized = "x".repeat(9 * 1024 * 1024);
+        assert!(page_ref_evaluation_params(&oversized, Some(7), true, true).is_err());
+        let public = secure_public_cdp_params("Runtime.evaluate", json!({})).unwrap();
+        assert_eq!(public["allowUnsafeEvalBlockedByCSP"], false);
+        assert!(
+            secure_public_cdp_params(
+                "Runtime.evaluate",
+                json!({"allowUnsafeEvalBlockedByCSP": true})
+            )
+            .is_err()
+        );
     }
 
     #[test]

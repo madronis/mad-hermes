@@ -76,8 +76,19 @@ pub(crate) type EventSender = mpsc::Sender<AgentEvent>;
 /// CSP Level 2-only engine (or an older WebKit build that never implemented
 /// scheme matching for `'self'`) load and refresh normally, but the browser
 /// blocks their `/ws` upgrade, so those clients must switch to the `sse` or
-/// `http` chat transport.
-pub const DASHBOARD_CSP: &str = "default-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// `http` chat transport. `manifest-src 'self'` admits only the dashboard's
+/// own `/manifest.webmanifest`, which the browser fetches by itself when the
+/// dashboard is installed as an application.
+pub const DASHBOARD_CSP: &str = "default-src 'self'; connect-src 'self'; style-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+/// Media type of the dashboard's installable web app manifest.
+pub const WEB_APP_MANIFEST_MEDIA_TYPE: &str = "application/manifest+json; charset=utf-8";
+
+/// Name of the installable web app manifest inside the dashboard bundle.
+pub const WEB_APP_MANIFEST_FILENAME: &str = "manifest.webmanifest";
+
+/// Upper bound for the manifest served to installing browsers.
+const MAX_WEB_APP_MANIFEST_BYTES: usize = 64 * 1024;
 
 /// Default first-frame authentication timeout for browser WebSocket connections.
 pub const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2396,6 +2407,8 @@ pub(crate) struct RuntimeState {
     /// Optional live outbound platform outbox shared by the HTTP API and cron delivery.
     pub(crate) platform_outbox: Option<Arc<crate::transports::PlatformOutbox>>,
     pub(crate) hermes_home: Option<PathBuf>,
+    /// Local workspace rooms of this home, loaded on first use.
+    pub(crate) local_rooms: crate::rooms::LocalRooms,
     /// Explicit workspace root override used by the dashboard files API.
     ///
     /// When absent, the files API falls back to [`GatewayAgent::workspace_root`].
@@ -5996,13 +6009,14 @@ fn runtime_from_gateway(
             home_assistant_webhook_token.as_ref(),
         ),
     ]));
-    let delivery_ledger_home = hermes_home.clone().or_else(|| {
+    let state_home = hermes_home.clone().or_else(|| {
         state
             .agent
             .hermes_home()
             .map(|home| home.root().to_path_buf())
     });
-    let delivery_ledger = DurableDeliveryLedger::for_home(delivery_ledger_home);
+    let delivery_ledger = DurableDeliveryLedger::for_home(state_home.clone());
+    let local_rooms = crate::rooms::LocalRooms::for_home(state_home);
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
         delivery_ledger,
@@ -6042,6 +6056,7 @@ fn runtime_from_gateway(
         web_dist_dir: state.web_dist_dir.clone(),
         platform_outbox: state.platform_outbox.clone(),
         hermes_home,
+        local_rooms,
         workspace_root: None,
         config: state.config.clone(),
         controls: Arc::clone(&state.controls),
@@ -6130,6 +6145,60 @@ fn a2a_session_id(task_id: &str) -> SessionId {
     SessionId(format!("a2a-{}", &hex::encode(digest)[..32]))
 }
 
+/// Serve the dashboard's installable web app manifest with its registered
+/// media type.
+///
+/// `ServeDir` answers with whatever its extension table maps `.webmanifest`
+/// to and falls back to the SPA shell, which is HTML. A browser only offers
+/// installation when the manifest arrives as [`WEB_APP_MANIFEST_MEDIA_TYPE`],
+/// so the file is read here without following a symbolic link. A manifest
+/// that is missing, linked, or oversized is reported as absent rather than
+/// served as something else.
+///
+/// The file is read on the blocking storage pool, so the worker that answers
+/// the request never waits on the disk.
+async fn web_app_manifest(State(state): State<Arc<RuntimeState>>) -> Response {
+    let Some(directory) = state.web_dist_dir.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let path = directory.join(WEB_APP_MANIFEST_FILENAME);
+    let manifest = run_blocking_storage(&state.storage_permits, move || {
+        Ok(read_web_app_manifest(&path))
+    })
+    .await
+    .ok()
+    .flatten();
+    match manifest {
+        Some(body) => (
+            [(
+                CONTENT_TYPE,
+                HeaderValue::from_static(WEB_APP_MANIFEST_MEDIA_TYPE),
+            )],
+            body,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Read the manifest as a regular, non-symlinked file of bounded size.
+fn read_web_app_manifest(path: &StdPath) -> Option<Vec<u8>> {
+    let Ok(Some((file, metadata))) =
+        hermes_core::open_regular_nofollow(path, "web app manifest", false)
+    else {
+        return None;
+    };
+    let limit = u64::try_from(MAX_WEB_APP_MANIFEST_BYTES).unwrap_or(u64::MAX);
+    if metadata.len() > limit {
+        return None;
+    }
+    let mut body = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut body)
+        .ok()?;
+    (body.len() <= MAX_WEB_APP_MANIFEST_BYTES).then_some(body)
+}
+
 fn router_from_runtime_with_a2a(
     runtime: Arc<RuntimeState>,
     a2a: crate::a2a::A2ARuntimeConfig,
@@ -6193,12 +6262,16 @@ fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
             .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_file());
         if index_is_regular {
             let spa_service = ServeDir::new(dir).fallback(ServeFile::new(index_file));
-            let dashboard = Router::new().fallback_service(spa_service).layer(
-                SetResponseHeaderLayer::overriding(
+            let dashboard = Router::new()
+                .route(
+                    "/manifest.webmanifest",
+                    get(web_app_manifest).with_state(Arc::clone(&guard_state)),
+                )
+                .fallback_service(spa_service)
+                .layer(SetResponseHeaderLayer::overriding(
                     HeaderName::from_static("content-security-policy"),
                     HeaderValue::from_static(DASHBOARD_CSP),
-                ),
-            );
+                ));
             router = router.fallback_service(dashboard);
         }
     }
@@ -7545,6 +7618,10 @@ pub(crate) const WS_MUTATING_METHODS: &[&str] = &[
     "prompt.cancel",
     "prompt.submit",
     "rollback.restore",
+    "room.create",
+    "room.delete",
+    "room.join",
+    "room.leave",
     "session.close",
     "session.create",
     "session.delete",
@@ -8265,6 +8342,8 @@ pub(crate) fn ensure_ws_request_ownership(
             | "rollback.diff"
             | "rollback.session_diff"
             | "rollback.restore"
+            | "room.join"
+            | "room.leave"
             | "turn.send"
             | "turn.steer"
             | "turn.cancel"
@@ -15397,6 +15476,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         .hermes_home
         .clone()
         .or_else(|| agent.hermes_home().map(|home| home.root().to_path_buf()));
+    let local_rooms = crate::rooms::LocalRooms::for_home(delivery_ledger_home.clone());
     let delivery_ledger = DurableDeliveryLedger::for_home(delivery_ledger_home);
     Ok(Arc::new(RuntimeState {
         agent,
@@ -15437,6 +15517,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         web_dist_dir: options.web_dist_dir,
         platform_outbox: options.platform_outbox,
         hermes_home: options.hermes_home,
+        local_rooms,
         workspace_root: options.workspace_root,
         config: options.config,
         controls: controls.clone(),
@@ -15526,6 +15607,7 @@ pub(crate) async fn serve_for_test(
         web_dist_dir: None,
         platform_outbox: None,
         hermes_home: None,
+        local_rooms: crate::rooms::LocalRooms::for_home(None),
         workspace_root: None,
         config: GatewayConfig::default(),
         controls: Arc::new(TurnControls::default()),
@@ -18104,6 +18186,133 @@ mod security_hardening_tests {
             .unwrap()
             .unwrap();
         String::from_utf8_lossy(&buf[..read]).into_owned()
+    }
+
+    #[tokio::test]
+    async fn web_app_manifest_is_served_with_its_media_type_and_never_as_the_spa_shell() {
+        const MANIFEST: &[u8] = br#"{"name":"Hermes Dashboard","short_name":"Hermes"}"#;
+        let request = |addr: SocketAddr| {
+            format!(
+                "GET /manifest.webmanifest HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let dist = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dist.path().join("index.html"),
+            "<html><body>spa shell</body></html>",
+        )
+        .unwrap();
+        std::fs::write(dist.path().join(WEB_APP_MANIFEST_FILENAME), MANIFEST).unwrap();
+        let with_dashboard = || TestRouterOptions {
+            web_dist_dir: Some(dist.path().to_owned()),
+            ..TestRouterOptions::default()
+        };
+
+        let (addr, server) = spawn_test_router(with_dashboard()).await;
+        let response = raw_http(addr, &request(addr)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let headers = response.to_ascii_lowercase();
+        let media_type =
+            format!("content-type: {WEB_APP_MANIFEST_MEDIA_TYPE}\r\n").to_ascii_lowercase();
+        assert!(headers.contains(&media_type), "{response}");
+        assert!(
+            headers.contains("content-security-policy: default-src 'self';"),
+            "{response}"
+        );
+        assert!(headers.contains("manifest-src 'self';"), "{response}");
+        assert!(
+            headers.contains("x-content-type-options: nosniff"),
+            "{response}"
+        );
+        assert!(
+            response.ends_with(std::str::from_utf8(MANIFEST).unwrap()),
+            "{response}"
+        );
+        let shell = raw_http(
+            addr,
+            &format!("GET /unknown-route HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(shell.contains("spa shell"), "{shell}");
+        server.abort();
+
+        std::fs::remove_file(dist.path().join(WEB_APP_MANIFEST_FILENAME)).unwrap();
+        let (addr, server) = spawn_test_router(with_dashboard()).await;
+        let missing = raw_http(addr, &request(addr)).await;
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+        assert!(!missing.contains("spa shell"), "{missing}");
+        server.abort();
+
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let linked_to = elsewhere.path().join("elsewhere.json");
+            std::fs::write(&linked_to, MANIFEST).unwrap();
+            std::os::unix::fs::symlink(&linked_to, dist.path().join(WEB_APP_MANIFEST_FILENAME))
+                .unwrap();
+            let (addr, server) = spawn_test_router(with_dashboard()).await;
+            let linked = raw_http(addr, &request(addr)).await;
+            assert!(linked.starts_with("HTTP/1.1 404"), "{linked}");
+            assert!(!linked.contains("Hermes Dashboard"), "{linked}");
+            server.abort();
+        }
+
+        let (addr, server) = spawn_test_router(TestRouterOptions::default()).await;
+        assert!(
+            raw_http(addr, &request(addr))
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_app_manifest_is_read_on_the_storage_pool() {
+        const MANIFEST: &[u8] = br#"{"name":"Hermes Dashboard"}"#;
+        let dist = tempfile::tempdir().unwrap();
+        std::fs::write(dist.path().join(WEB_APP_MANIFEST_FILENAME), MANIFEST).unwrap();
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"hs-test-pairing").unwrap()));
+        let state = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            pairing,
+            TestRouterOptions {
+                web_dist_dir: Some(dist.path().to_owned()),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+
+        // With every storage permit held elsewhere the read waits for one
+        // instead of touching the disk on the worker that answers requests.
+        let permits = Arc::clone(&state.storage_permits);
+        let held = permits
+            .acquire_many(u32::try_from(state.storage_permits.available_permits()).unwrap())
+            .await
+            .unwrap();
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(100),
+            web_app_manifest(State(Arc::clone(&state))),
+        )
+        .await;
+        assert!(
+            waiting.is_err(),
+            "the manifest read must wait for a storage permit"
+        );
+        drop(held);
+
+        let response = web_app_manifest(State(Arc::clone(&state))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some(WEB_APP_MANIFEST_MEDIA_TYPE)
+        );
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), MANIFEST);
     }
 
     async fn ws_handshake(

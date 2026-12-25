@@ -3,16 +3,26 @@
 //! A skill lookup that checks every `SKILL.md` for its declared `name:` would
 //! otherwise read every document on every call. [`DeclaredNameStatCache`] keeps
 //! only the bounded frontmatter block and the parsed name for a path while the
-//! file's `(device, inode, mtime, ctime, size)` stamp is unchanged, the stamp is
-//! settled, and the device is an allowlisted local POSIX filesystem whose
-//! `ctime` is stamped by this host's kernel clock.
+//! file's `(mount generation, device, inode, mtime, ctime, size)` stamp is
+//! unchanged, the stamp is settled, and the device is an allowlisted local
+//! POSIX filesystem whose `ctime` is stamped by this host's kernel clock.
 //!
 //! The stamp is always taken before the file is read. A recent change (within
 //! [`SETTLE_WINDOW`]) is read again because a same-size rewrite can keep a
 //! coarse timestamp tick. Windows, FAT/exFAT, network, FUSE, and unknown
-//! filesystems are never trusted, so those paths are always read fresh. Entry
-//! and device verdicts expire after [`NAME_STAT_TTL`], and [`clear`] advances a
+//! filesystems are never trusted, so those paths are always read fresh.
+//! Entries expire after [`NAME_STAT_TTL`], and [`clear`] advances a
 //! generation so a lookup already in flight cannot republish a stale entry.
+//!
+//! An unmount and a new mount can reuse a `st_dev`, so a cached filesystem
+//! trust verdict is keyed by `(mount generation, device)`: the generation
+//! comes from [`MountTableWatch`], the kernel's own mount-table-change
+//! signal, and a mount or unmount retires every verdict. The stamp carries the
+//! generation read before its stat, so a name cached on one trusted filesystem
+//! is never served after another trusted filesystem replaces it on the same
+//! device with identical file metadata. Without a mount-change signal
+//! (non-Linux targets, an unreadable mount table) no stamp vouches for its
+//! file: every lookup reads it.
 //!
 //! Filesystem detection reads `/proc/self/mountinfo` on Linux with a bounded
 //! reader: no subprocess and no environment input. On every non-Linux target
@@ -27,12 +37,18 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, Metadata};
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use crate::frontmatter::{frontmatter_block, may_declare_name};
+
+/// Path of the Linux mount table read for filesystem detection and tracking.
+const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 
 /// Maximum number of declared-name entries retained by one cache.
 pub const NAME_STAT_CACHE_MAX: usize = 4_096;
@@ -43,8 +59,13 @@ pub const NAME_BLOCK_MAX_BYTES: usize = 64 * 1024;
 /// Minimum age of a file's last change before its stamp may vouch for content.
 pub const SETTLE_WINDOW: Duration = Duration::from_secs(2);
 
-/// Maximum age of a declared-name or per-device filesystem verdict.
+/// Maximum age of a declared-name entry.
 pub const NAME_STAT_TTL: Duration = Duration::from_secs(300);
+
+/// Maximum filesystem trust verdicts retained before the device map is
+/// cleared. The bound keeps memory finite when a host churns generations or
+/// device numbers.
+pub const DEVICE_VERDICTS_MAX: usize = 256;
 
 /// Maximum bytes read from `/proc/self/mountinfo` on Linux.
 pub const MOUNTINFO_MAX_BYTES: u64 = 1024 * 1024;
@@ -101,25 +122,36 @@ pub const fn device_minor(device: u64) -> u32 {
 /// Resolve the kernel filesystem name for a path and its reported `st_dev`.
 ///
 /// Linux reads `/proc/self/mountinfo` with a reader bounded to
-/// [`MOUNTINFO_MAX_BYTES`]. A mount table that cannot be read, a device the
-/// table does not list, and a non-Linux target all return `None`.
+/// [`MOUNTINFO_MAX_BYTES`]. A device the table does not list (a nested btrfs
+/// subvolume, a non-directory on an overlay spanning filesystems) and every
+/// non-Linux target resolve to `Ok(None)`. A mount table that cannot be read
+/// is `Err`: unreadable is not unknown, and a caller must not keep the
+/// answer as a verdict.
 ///
 /// Non-Linux targets intentionally fail closed to fresh reads: resolving
 /// Darwin's `statfs` would require unsafe FFI, which this crate forbids. The
 /// allowlist still recognizes `apfs`, `hfs`, and `ufs` when an embedder injects
 /// a resolver through [`DeclaredNameStatCache::with_components`].
-#[must_use]
-pub fn filesystem_type(path: &Path, st_dev: u64) -> Option<String> {
+///
+/// # Errors
+///
+/// Returns the read error when the Linux mount table cannot be read, is
+/// oversized, or is not valid UTF-8.
+pub fn filesystem_type(path: &Path, st_dev: u64) -> io::Result<Option<String>> {
     #[cfg(target_os = "linux")]
     {
         let _ = path;
-        let table = read_mountinfo_bounded()?;
-        fs_type_from_mountinfo(&table, device_major(st_dev), device_minor(st_dev))
+        let table = read_mountinfo_bounded_at(Path::new(MOUNTINFO_PATH))?;
+        Ok(fs_type_from_mountinfo(
+            &table,
+            device_major(st_dev),
+            device_minor(st_dev),
+        ))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (path, st_dev);
-        None
+        Ok(None)
     }
 }
 
@@ -154,22 +186,247 @@ pub fn fs_type_from_mountinfo(table: &str, major: u32, minor: u32) -> Option<Str
     None
 }
 
-#[cfg(target_os = "linux")]
-fn read_mountinfo_bounded() -> Option<String> {
-    let file = File::open("/proc/self/mountinfo").ok()?;
+/// Read the Linux mount table with a bounded reader.
+///
+/// An open or read failure, a table over [`MOUNTINFO_MAX_BYTES`], and a table
+/// that is not valid UTF-8 are all errors: an unreadable table must be treated
+/// as untrusted rather than unknown, and never cached as a verdict.
+fn read_mountinfo_bounded_at(path: &Path) -> io::Result<String> {
+    let file = File::open(path)?;
     let mut bytes = Vec::new();
     file.take(MOUNTINFO_MAX_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if u64::try_from(bytes.len()).ok()? > MOUNTINFO_MAX_BYTES {
-        return None;
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MOUNTINFO_MAX_BYTES {
+        return Err(io::Error::other(
+            "mount table exceeds the bounded read limit",
+        ));
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes).map_err(|_| io::Error::other("mount table is not valid UTF-8"))
+}
+
+/// Injectable provider of the host's mount-table change generation.
+///
+/// The counter must move on every mount or unmount this process can observe
+/// and stay stable while the table is unchanged. `None` reports that no
+/// mount-change signal exists on this host: nothing derived from the mount
+/// table may be reused, so a caller keeping answers must re-derive them on
+/// every use instead of trusting a cached one.
+pub trait MountTableWatch: Send + Sync {
+    /// The current mount-table generation, or `None` without a signal.
+    fn generation(&self) -> Option<u64>;
+}
+
+/// One transactional snapshot of the mount-table watch.
+#[derive(Debug, Default)]
+struct MountWatchState {
+    /// Full SHA-256 digest of the last table read.
+    digest: Option<[u8; 32]>,
+    /// Monotonic generation advanced on every table or process change.
+    generation: u64,
+}
+
+/// Number of independent state slots a fork may rotate through.
+const MOUNT_WATCH_SLOTS: usize = 8;
+
+/// Transactional watch over the Linux `/proc/self/mountinfo` table.
+///
+/// Every [`generation`](MountTableWatch::generation) call reads the table with
+/// the bounded reader, digests it, and then compares and updates the digest
+/// and generation inside one critical section. A digest change bumps the
+/// counter, and the kernel allocates fresh mount IDs for every new mount, so
+/// two different mount tables never share a digest while an unchanged table
+/// keeps the counter stable. Because the comparison, the digest update, and
+/// the increment land together, no caller can observe a new digest paired with
+/// an old generation. A table that cannot be read reports `None` (no signal),
+/// which callers treat as fail-closed, and non-Linux targets have no `/proc`
+/// mount table at all, so they always report `None`.
+///
+/// A fork inherits every mutex in the parent's locked state, so a child whose
+/// PID differs from `owner_pid` never touches the parent's slot. Instead it
+/// rotates to a fresh slot claimed with a non-blocking
+/// [`try_lock`](Mutex::try_lock), initializes it from the monotonic
+/// `latest_generation`, and only then does it read the table. The process id
+/// is checked before any lock, so a child can never wedge on a mutex the
+/// parent held across `fork()`.
+///
+/// The watch mutex is recovered after a panic (`PoisonError::into_inner`), so
+/// one failed reader cannot disable mount tracking for the whole process.
+#[derive(Debug)]
+pub struct ProcMountinfoWatch {
+    mountinfo_path: PathBuf,
+    /// Process that owns the currently active slot.
+    owner_pid: AtomicU32,
+    /// Index into `slots` of the state this process may lock.
+    active_slot: AtomicUsize,
+    /// Newest generation published by any slot, monotonic across forks.
+    latest_generation: AtomicU64,
+    /// Independent state slots; a forked child switches to a fresh one so it
+    /// never inherits a mutex the parent held across `fork()`.
+    slots: [Mutex<MountWatchState>; MOUNT_WATCH_SLOTS],
+    /// Test-only process id override used to simulate a fork deterministically.
+    #[cfg(test)]
+    pid_override: AtomicU32,
+}
+
+static SHARED_PROC_MOUNTINFO_WATCH: LazyLock<Arc<ProcMountinfoWatch>> =
+    LazyLock::new(|| Arc::new(ProcMountinfoWatch::new()));
+
+impl Default for ProcMountinfoWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcMountinfoWatch {
+    /// Construct a watch over the live Linux mount table.
+    #[must_use]
+    pub fn new() -> Self {
+        let pid = std::process::id();
+        Self {
+            mountinfo_path: PathBuf::from(MOUNTINFO_PATH),
+            owner_pid: AtomicU32::new(pid),
+            active_slot: AtomicUsize::new(0),
+            latest_generation: AtomicU64::new(0),
+            slots: std::array::from_fn(|_| Mutex::new(MountWatchState::default())),
+            #[cfg(test)]
+            pid_override: AtomicU32::new(pid),
+        }
+    }
+
+    /// The process id used to detect a fork before any lock is taken.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn current_pid(&self) -> u32 {
+        #[cfg(test)]
+        {
+            self.pid_override.load(Ordering::Acquire)
+        }
+        #[cfg(not(test))]
+        {
+            std::process::id()
+        }
+    }
+
+    /// The process-wide shared watch over the live mount table, so every cache
+    /// in this process derives its generations from one reader.
+    #[must_use]
+    pub fn shared() -> Arc<Self> {
+        Arc::clone(&SHARED_PROC_MOUNTINFO_WATCH)
+    }
+
+    /// Construct a watch over one mount table file instead of the live one.
+    #[cfg(all(test, target_os = "linux"))]
+    fn with_mountinfo_path(mountinfo_path: PathBuf) -> Self {
+        Self {
+            mountinfo_path,
+            ..Self::new()
+        }
+    }
+
+    /// Override the owning and current process ids to model a fork.
+    #[cfg(all(test, target_os = "linux"))]
+    fn set_pids(&self, owner_pid: u32, current_pid: u32) {
+        self.owner_pid.store(owner_pid, Ordering::SeqCst);
+        self.pid_override.store(current_pid, Ordering::SeqCst);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn snapshot(&self) -> (Option<[u8; 32]>, u64) {
+        let slot = self.active_slot.load(Ordering::Acquire);
+        let Some(mutex) = self.slots.get(slot) else {
+            return (None, 0);
+        };
+        let state = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.digest, state.generation)
+    }
+}
+
+impl MountTableWatch for ProcMountinfoWatch {
+    fn generation(&self) -> Option<u64> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        // Read the process id before touching any lock. A forked child that
+        // inherited a lock the parent held across `fork()` must not block on
+        // it, so the PID check happens first.
+        let current_pid = self.current_pid();
+        let observed_pid = self.owner_pid.load(Ordering::Acquire);
+        if current_pid != observed_pid {
+            // This process is a fork child. Advance to a fresh slot instead of
+            // ever locking the parent's slot.
+            let next_slot = self.active_slot.load(Ordering::Acquire).saturating_add(1);
+            if next_slot >= self.slots.len() {
+                // Every slot is used: fail closed, never trust a stale stamp.
+                return None;
+            }
+            let next_generation = self
+                .latest_generation
+                .load(Ordering::Acquire)
+                .saturating_add(1);
+            // A fresh `try_lock` claims the new slot and fails closed if a
+            // strange fork chain ever left it contended.
+            let Ok(mut fresh) = self.slots[next_slot].try_lock() else {
+                return None;
+            };
+            fresh.digest = None;
+            fresh.generation = next_generation;
+            let switched = self
+                .owner_pid
+                .compare_exchange(
+                    observed_pid,
+                    current_pid,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok();
+            if switched {
+                self.active_slot.store(next_slot, Ordering::Release);
+            }
+            drop(fresh);
+            if !switched {
+                return None;
+            }
+        }
+        let slot = self.active_slot.load(Ordering::Acquire);
+        let mutex = self.slots.get(slot)?;
+        // The read and the state update share one lock, so a table snapshot,
+        // its digest, and the generation it implies can never be split across
+        // two critical sections.
+        let mut state = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let table = read_mountinfo_bounded_at(&self.mountinfo_path).ok()?;
+        let digest = mountinfo_digest(table.as_bytes());
+        if state.digest != Some(digest) {
+            state.digest = Some(digest);
+            state.generation = state.generation.wrapping_add(1);
+        }
+        self.latest_generation
+            .store(state.generation, Ordering::Release);
+        Some(state.generation)
+    }
+}
+
+/// Full SHA-256 digest of a mount table.
+///
+/// The kernel writes a fresh mount ID on every mount, so equal digests mean
+/// the same set of mounts: content identity is the change signal.
+fn mountinfo_digest(table: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(table);
+    let mut bytes = [0_u8; 32];
+    bytes.copy_from_slice(digest.as_slice());
+    bytes
 }
 
 /// A stable file identity and timestamp stamp used for cache validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileStamp {
+    /// Mount-table generation observed before the stat that built this stamp.
+    ///
+    /// Identical file metadata on a remounted filesystem says nothing about
+    /// its contents; only the generation tells two mounts apart.
+    pub mount_generation: u64,
     /// Device number reported by the host.
     pub device: u64,
     /// Inode number reported by the host.
@@ -183,14 +440,15 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
-    /// Build a stamp from metadata, or `None` when this target cannot provide a
-    /// trustworthy `ctime`.
+    /// Build a stamp from metadata and the mount generation observed before
+    /// the stat, or `None` when this target cannot provide a trustworthy
+    /// `ctime`.
     ///
     /// Unix uses `MetadataExt`; Windows and every other target fail closed
     /// because a creation-time `ctime` cannot detect an mtime-restoring
     /// rewrite.
     #[must_use]
-    pub fn from_metadata(metadata: &Metadata) -> Option<Self> {
+    pub fn from_metadata(metadata: &Metadata, mount_generation: u64) -> Option<Self> {
         if !metadata.is_file() {
             return None;
         }
@@ -202,6 +460,7 @@ impl FileStamp {
                 i128::from(seconds) * 1_000_000_000_i128 + i128::from(subsecond)
             };
             Some(Self {
+                mount_generation,
                 device: metadata.dev(),
                 inode: metadata.ino(),
                 modified_ns: nanos(metadata.mtime(), metadata.mtime_nsec()),
@@ -211,7 +470,7 @@ impl FileStamp {
         }
         #[cfg(not(unix))]
         {
-            let _ = metadata;
+            let _ = mount_generation;
             None
         }
     }
@@ -237,7 +496,7 @@ pub trait StatClock: Send + Sync {
     /// Wall clock used to judge whether a file stamp is settled.
     fn wall_clock(&self) -> SystemTime;
 
-    /// Monotonic clock used for entry and device-verdict TTLs.
+    /// Monotonic clock used for declared-name entry TTLs.
     fn monotonic_now(&self) -> Duration;
 }
 
@@ -276,7 +535,17 @@ impl StatClock for SystemClock {
 /// Injectable filesystem-type resolver used by [`DeclaredNameStatCache`].
 pub trait FilesystemTypeResolver: Send + Sync {
     /// Resolve the filesystem holding `path`, whose stat reported `st_dev`.
-    fn filesystem_type(&self, path: &Path, st_dev: u64) -> Option<String>;
+    ///
+    /// `Ok(None)` reports an unknown filesystem (an unsupported target or a
+    /// device the mount table does not list); `Err` reports a mount table
+    /// that cannot be read, which callers must treat as untrusted without
+    /// caching a verdict.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the mount table backing the resolution cannot
+    /// be read.
+    fn filesystem_type(&self, path: &Path, st_dev: u64) -> io::Result<Option<String>>;
 }
 
 /// Resolver backed by [`filesystem_type`].
@@ -292,16 +561,16 @@ impl SystemFilesystemTypeResolver {
 }
 
 impl FilesystemTypeResolver for SystemFilesystemTypeResolver {
-    fn filesystem_type(&self, path: &Path, st_dev: u64) -> Option<String> {
+    fn filesystem_type(&self, path: &Path, st_dev: u64) -> io::Result<Option<String>> {
         filesystem_type(path, st_dev)
     }
 }
 
 impl<F> FilesystemTypeResolver for F
 where
-    F: Fn(&Path, u64) -> Option<String> + Send + Sync,
+    F: Fn(&Path, u64) -> io::Result<Option<String>> + Send + Sync,
 {
-    fn filesystem_type(&self, path: &Path, st_dev: u64) -> Option<String> {
+    fn filesystem_type(&self, path: &Path, st_dev: u64) -> io::Result<Option<String>> {
         self(path, st_dev)
     }
 }
@@ -320,18 +589,12 @@ struct NameStatEntry {
     published_at: Duration,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DeviceVerdict {
-    trusted: bool,
-    resolved_at: Duration,
-}
-
 #[derive(Debug, Default)]
 struct CacheState {
     generation: u64,
     high_water_wall_ns: Option<i128>,
     entries: HashMap<PathBuf, NameStatEntry>,
-    devices: HashMap<u64, DeviceVerdict>,
+    devices: HashMap<(u64, u64), bool>,
 }
 
 enum CacheAnswer {
@@ -357,6 +620,7 @@ enum CacheAnswer {
 pub struct DeclaredNameStatCache {
     resolver: Arc<dyn FilesystemTypeResolver>,
     clock: Arc<dyn StatClock>,
+    mount_watch: Arc<dyn MountTableWatch>,
     state: Mutex<CacheState>,
 }
 
@@ -378,24 +642,28 @@ impl Default for DeclaredNameStatCache {
 }
 
 impl DeclaredNameStatCache {
-    /// Construct a cache using the system filesystem resolver and clock.
+    /// Construct a cache using the system filesystem resolver, clock, and
+    /// shared mount-table watch.
     #[must_use]
     pub fn new() -> Self {
         Self::with_components(
             Arc::new(SystemFilesystemTypeResolver::new()),
             Arc::new(SystemClock::new()),
+            ProcMountinfoWatch::shared(),
         )
     }
 
-    /// Construct a cache over an injected resolver and clock.
+    /// Construct a cache over an injected resolver, clock, and mount watch.
     #[must_use]
     pub fn with_components(
         resolver: Arc<dyn FilesystemTypeResolver>,
         clock: Arc<dyn StatClock>,
+        mount_watch: Arc<dyn MountTableWatch>,
     ) -> Self {
         Self {
             resolver,
             clock,
+            mount_watch,
             state: Mutex::new(CacheState::default()),
         }
     }
@@ -432,49 +700,59 @@ impl DeclaredNameStatCache {
         state.generation = state.generation.wrapping_add(1);
     }
 
-    /// Whether `st_dev` is an allowlisted local POSIX filesystem.
+    /// Whether `st_dev` (holding `path`) is an allowlisted local POSIX
+    /// filesystem.
     ///
-    /// The verdict is cached per device for [`NAME_STAT_TTL`]. A resolution
-    /// that races [`clear`](Self::clear) returns its own answer but is not
-    /// retained, so the next call resolves the device again.
+    /// `before_stat` is the mount generation observed before the stat that
+    /// reported `st_dev`: a change across the stat, or a mount-change signal
+    /// that is no longer available, means the stamp may describe the old
+    /// mount, so it is not trusted this time. The verdict is cached per
+    /// `(mount generation, device)`, so a mount or unmount, which can hand a
+    /// device number to another filesystem, retires every verdict; a
+    /// resolution that races [`clear`](Self::clear) returns its own answer
+    /// but is not retained. An unreadable mount table is untrusted and never
+    /// cached.
     #[must_use]
-    pub fn device_stamps_trusted(&self, path: &Path, st_dev: u64) -> bool {
-        let generation = self.generation();
-        self.device_stamps_trusted_at_generation(path, st_dev, generation)
+    pub fn device_stamps_trusted(&self, path: &Path, st_dev: u64, before_stat: u64) -> bool {
+        self.device_stamps_trusted_at(path, st_dev, before_stat, self.generation())
     }
 
-    fn device_stamps_trusted_at_generation(
+    fn device_stamps_trusted_at(
         &self,
         path: &Path,
         st_dev: u64,
+        before_stat: u64,
         generation: u64,
     ) -> bool {
-        let now = self.clock.monotonic_now();
+        let Some(current) = self.mount_watch.generation() else {
+            // The signal was lost between the stat and the verdict: nothing
+            // vouches for the stamp anymore.
+            return false;
+        };
+        if current != before_stat {
+            return false;
+        }
+        let key = (current, st_dev);
         {
             let state = self.state_lock();
             if state.generation != generation {
                 return false;
             }
-            if let Some(verdict) = state.devices.get(&st_dev)
-                && now.saturating_sub(verdict.resolved_at) <= NAME_STAT_TTL
-            {
-                return verdict.trusted;
+            if let Some(verdict) = state.devices.get(&key) {
+                return *verdict;
             }
         }
-        let trusted = self
-            .resolver
-            .filesystem_type(path, st_dev)
-            .as_deref()
-            .is_some_and(is_local_posix_filesystem);
+        let trusted = match self.resolver.filesystem_type(path, st_dev) {
+            Ok(filesystem) => filesystem.as_deref().is_some_and(is_local_posix_filesystem),
+            // Unreadable mount table: untrusted now, resolved again next time.
+            Err(_) => return false,
+        };
         let mut state = self.state_lock();
         if state.generation == generation {
-            state.devices.insert(
-                st_dev,
-                DeviceVerdict {
-                    trusted,
-                    resolved_at: now,
-                },
-            );
+            if state.devices.len() >= DEVICE_VERDICTS_MAX {
+                state.devices.clear();
+            }
+            state.devices.insert(key, trusted);
         }
         trusted
     }
@@ -482,9 +760,11 @@ impl DeclaredNameStatCache {
     /// Return a settled, trusted file stamp for `path`, or `None`.
     ///
     /// `None` means the caller must read the file: the path could not be
-    /// statted, this target is Windows or another non-Unix target, the device
-    /// filesystem is not an allowlisted local POSIX one, or the last change is
-    /// inside [`SETTLE_WINDOW`].
+    /// statted, this target is Windows or another non-Unix target, no
+    /// mount-change signal is available (without one, identical metadata on a
+    /// remounted filesystem cannot be told from the original, so no stamp
+    /// vouches for its file), the device filesystem is not an allowlisted
+    /// local POSIX one, or the last change is inside [`SETTLE_WINDOW`].
     #[must_use]
     pub fn settled_stamp(&self, path: &Path) -> Option<FileStamp> {
         let generation = self.generation();
@@ -498,9 +778,10 @@ impl DeclaredNameStatCache {
             if !self.observe_wall_clock(generation, now_wall) {
                 return None;
             }
+            let before_stat = self.mount_watch.generation()?;
             let metadata = std::fs::metadata(path).ok()?;
-            let stamp = FileStamp::from_metadata(&metadata)?;
-            if !self.device_stamps_trusted_at_generation(path, stamp.device, generation) {
+            let stamp = FileStamp::from_metadata(&metadata, before_stat)?;
+            if !self.device_stamps_trusted_at(path, stamp.device, before_stat, generation) {
                 return None;
             }
             stamp.is_settled(now_wall).then_some(stamp)
@@ -697,8 +978,8 @@ fn parse_declared_name(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use tempfile::tempdir;
 
@@ -718,6 +999,7 @@ mod tests {
     #[derive(Debug)]
     struct TestResolver {
         filesystem: Mutex<Option<String>>,
+        unreadable: AtomicBool,
         calls: AtomicUsize,
     }
 
@@ -725,8 +1007,21 @@ mod tests {
         fn new(filesystem: Option<&str>) -> Self {
             Self {
                 filesystem: Mutex::new(filesystem.map(ToOwned::to_owned)),
+                unreadable: AtomicBool::new(false),
                 calls: AtomicUsize::new(0),
             }
+        }
+
+        fn set_filesystem(&self, filesystem: Option<&str>) {
+            *self
+                .filesystem
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                filesystem.map(ToOwned::to_owned);
+        }
+
+        fn set_unreadable(&self, unreadable: bool) {
+            self.unreadable.store(unreadable, Ordering::SeqCst);
         }
 
         fn calls(&self) -> usize {
@@ -735,12 +1030,47 @@ mod tests {
     }
 
     impl FilesystemTypeResolver for TestResolver {
-        fn filesystem_type(&self, _path: &Path, _st_dev: u64) -> Option<String> {
+        fn filesystem_type(&self, _path: &Path, _st_dev: u64) -> io::Result<Option<String>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.filesystem
+            if self.unreadable.load(Ordering::SeqCst) {
+                return Err(io::Error::other("mount table unreadable"));
+            }
+            Ok(self
+                .filesystem
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
+                .clone())
+        }
+    }
+
+    /// The mount-table change generation, driven by the test (a real remount
+    /// needs privileges); `None` models a host with no signal at all.
+    #[derive(Debug)]
+    struct TestWatch {
+        value: Mutex<Option<u64>>,
+    }
+
+    impl TestWatch {
+        fn new(value: Option<u64>) -> Self {
+            Self {
+                value: Mutex::new(value),
+            }
+        }
+
+        fn set(&self, value: Option<u64>) {
+            *self
+                .value
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+        }
+    }
+
+    impl MountTableWatch for TestWatch {
+        fn generation(&self) -> Option<u64> {
+            *self
+                .value
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
     }
 
@@ -758,6 +1088,7 @@ mod tests {
             }
         }
 
+        #[cfg(unix)]
         fn advance(&self, delta: Duration) {
             let mut monotonic = self
                 .monotonic
@@ -766,6 +1097,7 @@ mod tests {
             *monotonic = (*monotonic).saturating_add(delta);
         }
 
+        #[cfg(unix)]
         fn set_wall(&self, wall: SystemTime) {
             *self
                 .wall
@@ -792,11 +1124,18 @@ mod tests {
 
     fn cache_with(
         filesystem: Option<&str>,
-    ) -> (DeclaredNameStatCache, Arc<TestResolver>, Arc<TestClock>) {
+    ) -> (
+        DeclaredNameStatCache,
+        Arc<TestResolver>,
+        Arc<TestClock>,
+        Arc<TestWatch>,
+    ) {
         let clock = Arc::new(TestClock::new(SystemTime::now() + Duration::from_secs(60)));
         let resolver = Arc::new(TestResolver::new(filesystem));
-        let cache = DeclaredNameStatCache::with_components(resolver.clone(), clock.clone());
-        (cache, resolver, clock)
+        let watch = Arc::new(TestWatch::new(Some(1)));
+        let cache =
+            DeclaredNameStatCache::with_components(resolver.clone(), clock.clone(), watch.clone());
+        (cache, resolver, clock, watch)
     }
 
     fn write_skill(directory: &Path, folder: &str, declared: &str) -> TestResult<PathBuf> {
@@ -919,6 +1258,7 @@ mod tests {
     fn settled_stamp_window_is_exactly_two_seconds() {
         let base_ns = 1_500_000_000_i128;
         let stamp = FileStamp {
+            mount_generation: 0,
             device: 1,
             inode: 2,
             modified_ns: 1_000_000_000,
@@ -929,6 +1269,24 @@ mod tests {
         assert!(!stamp.is_settled(base + Duration::from_millis(1_999)));
         assert!(stamp.is_settled(base + Duration::from_secs(2)));
         assert!(!stamp.is_settled(UNIX_EPOCH));
+    }
+
+    #[test]
+    fn stamps_from_different_mount_generations_are_not_equal() {
+        // Identical file metadata on a remounted filesystem: only the mount
+        // generation tells the two mounts apart, so it participates in stamp
+        // equality and a cached name from one mount never answers for the
+        // other.
+        let stamp = |mount_generation| FileStamp {
+            mount_generation,
+            device: 7,
+            inode: 9,
+            modified_ns: 1_000_000_000,
+            changed_ns: 1_000_000_000,
+            len: 3,
+        };
+        assert_eq!(stamp(1), stamp(1));
+        assert_ne!(stamp(1), stamp(2));
     }
 
     #[cfg(unix)]
@@ -956,7 +1314,7 @@ mod tests {
         ] {
             let directory = tempdir()?;
             let path = write_skill(directory.path(), "alias-dir", "alpha")?;
-            let (cache, resolver, _clock) = cache_with(filesystem);
+            let (cache, resolver, _clock, _watch) = cache_with(filesystem);
             let reads = AtomicUsize::new(0);
             assert_eq!(
                 lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
@@ -986,7 +1344,7 @@ mod tests {
         ] {
             let directory = tempdir()?;
             let path = write_skill(directory.path(), "alias-dir", "alpha")?;
-            let (cache, _resolver, _clock) = cache_with(filesystem);
+            let (cache, _resolver, _clock, _watch) = cache_with(filesystem);
             let reads = AtomicUsize::new(0);
             assert_eq!(
                 lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
@@ -1007,7 +1365,7 @@ mod tests {
     fn impossible_frontmatter_is_rejected_without_a_second_read() -> TestResult {
         let directory = tempdir()?;
         let path = write_skill(directory.path(), "alias-dir", "alpha")?;
-        let (cache, _resolver, _clock) = cache_with(Some("ext4"));
+        let (cache, _resolver, _clock, _watch) = cache_with(Some("ext4"));
         let reads = AtomicUsize::new(0);
         assert_eq!(
             lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
@@ -1023,7 +1381,7 @@ mod tests {
     fn entries_expire_after_the_ttl() -> TestResult {
         let directory = tempdir()?;
         let path = write_skill(directory.path(), "alias-dir", "alpha")?;
-        let (cache, _resolver, clock) = cache_with(Some("ext4"));
+        let (cache, _resolver, clock, _watch) = cache_with(Some("ext4"));
         let reads = AtomicUsize::new(0);
         assert_eq!(
             lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
@@ -1054,7 +1412,8 @@ mod tests {
         file.set_modified(base + Duration::from_secs(10))?;
         let clock = Arc::new(TestClock::new(base + Duration::from_secs(100)));
         let resolver = Arc::new(TestResolver::new(Some("ext4")));
-        let cache = DeclaredNameStatCache::with_components(resolver, clock.clone());
+        let watch = Arc::new(TestWatch::new(Some(1)));
+        let cache = DeclaredNameStatCache::with_components(resolver, clock.clone(), watch);
         let reads = AtomicUsize::new(0);
 
         assert_eq!(
@@ -1078,30 +1437,115 @@ mod tests {
     }
 
     #[test]
-    fn device_verdict_expires_after_the_ttl() {
+    fn device_verdicts_are_kept_until_the_mount_table_changes() {
         let clock = Arc::new(TestClock::new(SystemTime::now()));
         let resolver = Arc::new(TestResolver::new(Some("ext4")));
-        let cache = DeclaredNameStatCache::with_components(resolver.clone(), clock.clone());
-        assert!(cache.device_stamps_trusted(Path::new("/a"), 7));
-        assert!(cache.device_stamps_trusted(Path::new("/b"), 7));
+        let watch = Arc::new(TestWatch::new(Some(1)));
+        let cache = DeclaredNameStatCache::with_components(resolver.clone(), clock, watch.clone());
+        let trusted = |generation: u64| cache.device_stamps_trusted(Path::new("/a"), 7, generation);
+
+        assert!(trusted(1));
+        assert!(trusted(1));
         assert_eq!(resolver.calls(), 1);
-        clock.advance(NAME_STAT_TTL + Duration::from_nanos(1));
-        assert!(cache.device_stamps_trusted(Path::new("/a"), 7));
+        // Unmounted, then FAT mounted on the same device number: the kernel's
+        // mount-change signal, not a clock, retires the verdict, so a FAT
+        // mount reusing an ext4 device number is never trusted.
+        resolver.set_filesystem(Some("vfat"));
+        watch.set(Some(2));
+        assert!(!trusted(2));
+        assert!(!trusted(2));
         assert_eq!(resolver.calls(), 2);
+        // The next local mount on the same device number is trusted again.
+        resolver.set_filesystem(Some("ext4"));
+        watch.set(Some(3));
+        assert!(trusted(3));
+        assert_eq!(resolver.calls(), 3);
+    }
+
+    #[test]
+    fn a_mount_change_across_the_stat_is_not_trusted() {
+        let clock = Arc::new(TestClock::new(SystemTime::now()));
+        let resolver = Arc::new(TestResolver::new(Some("ext4")));
+        let watch = Arc::new(TestWatch::new(Some(1)));
+        let cache = DeclaredNameStatCache::with_components(resolver.clone(), clock, watch.clone());
+        // The stamp was taken under generation 1 and the table changed before
+        // the verdict: it may describe the old mount, so it is not trusted
+        // whatever the new mount is.
+        watch.set(Some(2));
+        assert!(!cache.device_stamps_trusted(Path::new("/a"), 7, 1));
+        assert_eq!(resolver.calls(), 0);
+        assert!(cache.device_stamps_trusted(Path::new("/a"), 7, 2));
+        assert_eq!(resolver.calls(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_mount_table_is_untrusted_and_not_kept() {
+        let (cache, resolver, _clock, _watch) = cache_with(Some("ext4"));
+        resolver.set_unreadable(true);
+        assert!(!cache.device_stamps_trusted(Path::new("/a"), 7, 1));
+        assert!(!cache.device_stamps_trusted(Path::new("/a"), 7, 1));
+        assert_eq!(cache.device_count(), 0);
+        assert_eq!(resolver.calls(), 2);
+        // Recovers with no mount change and no clear.
+        resolver.set_unreadable(false);
+        assert!(cache.device_stamps_trusted(Path::new("/a"), 7, 1));
+        assert!(cache.device_stamps_trusted(Path::new("/a"), 7, 1));
+        assert_eq!(resolver.calls(), 3);
+    }
+
+    #[test]
+    fn a_lost_mount_signal_after_the_stat_is_not_trusted() {
+        let (cache, resolver, _clock, watch) = cache_with(Some("ext4"));
+        watch.set(None);
+        assert!(!cache.device_stamps_trusted(Path::new("/a"), 7, 1));
+        assert_eq!(resolver.calls(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_mount_signal_vouches_for_no_stamp() -> TestResult {
+        let directory = tempdir()?;
+        let path = write_skill(directory.path(), "alias-dir", "alpha")?;
+        let (cache, _resolver, _clock, watch) = cache_with(Some("ext4"));
+        let reads = AtomicUsize::new(0);
+
+        // Without a mount-change signal nothing tells a remounted copy from
+        // the original, so no stamp vouches for its file: every lookup reads.
+        watch.set(None);
+        assert!(cache.settled_stamp(&path).is_none());
+        for _ in 0..2 {
+            assert_eq!(
+                lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
+                Some("alpha")
+            );
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        // Control: the same file is cached once the signal exists.
+        watch.set(Some(1));
+        for _ in 0..2 {
+            assert_eq!(
+                lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
+                Some("alpha")
+            );
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        Ok(())
     }
 
     #[test]
     fn clear_advances_the_generation_and_drops_verdicts() {
         let clock = Arc::new(TestClock::new(SystemTime::now()));
         let resolver = Arc::new(TestResolver::new(Some("ext4")));
-        let cache = DeclaredNameStatCache::with_components(resolver.clone(), clock);
-        assert!(cache.device_stamps_trusted(Path::new("/a"), 7));
+        let watch = Arc::new(TestWatch::new(Some(1)));
+        let cache = DeclaredNameStatCache::with_components(resolver.clone(), clock, watch);
+        assert!(cache.device_stamps_trusted(Path::new("/a"), 7, 1));
         let generation = cache.generation();
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.device_count(), 0);
         assert_eq!(cache.generation(), generation.wrapping_add(1));
-        assert!(cache.device_stamps_trusted(Path::new("/a"), 7));
+        assert!(cache.device_stamps_trusted(Path::new("/a"), 7, 1));
         assert_eq!(resolver.calls(), 2);
     }
 
@@ -1110,7 +1554,7 @@ mod tests {
     fn a_lookup_racing_clear_does_not_republish() -> TestResult {
         let directory = tempdir()?;
         let path = write_skill(directory.path(), "alias-dir", "alpha")?;
-        let (cache, _resolver, _clock) = cache_with(Some("ext4"));
+        let (cache, _resolver, _clock, _watch) = cache_with(Some("ext4"));
         let result = cache.lookup_name(
             &path,
             Some("alpha"),
@@ -1146,7 +1590,7 @@ mod tests {
     }
 
     impl FilesystemTypeResolver for ClearingResolver {
-        fn filesystem_type(&self, _path: &Path, _st_dev: u64) -> Option<String> {
+        fn filesystem_type(&self, _path: &Path, _st_dev: u64) -> io::Result<Option<String>> {
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0
                 && let Some(cache) = self
                     .cache
@@ -1156,7 +1600,7 @@ mod tests {
             {
                 cache.clear();
             }
-            Some("ext4".to_owned())
+            Ok(Some("ext4".to_owned()))
         }
     }
 
@@ -1164,18 +1608,20 @@ mod tests {
     fn a_device_resolution_racing_clear_is_not_retained() {
         let clock = Arc::new(TestClock::new(SystemTime::now()));
         let resolver = Arc::new(ClearingResolver::new());
+        let watch = Arc::new(TestWatch::new(Some(1)));
         let cache = Arc::new(DeclaredNameStatCache::with_components(
             resolver.clone(),
             clock,
+            watch,
         ));
         *resolver
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&cache);
 
-        assert!(cache.device_stamps_trusted(Path::new("/a"), 9));
+        assert!(cache.device_stamps_trusted(Path::new("/a"), 9, 1));
         assert_eq!(cache.device_count(), 0);
-        assert!(cache.device_stamps_trusted(Path::new("/a"), 9));
+        assert!(cache.device_stamps_trusted(Path::new("/a"), 9, 1));
         assert_eq!(resolver.calls(), 2);
     }
 
@@ -1186,9 +1632,11 @@ mod tests {
         let path = write_skill(directory.path(), "alias-dir", "alpha")?;
         let clock = Arc::new(TestClock::new(SystemTime::now() + Duration::from_secs(60)));
         let resolver = Arc::new(ClearingResolver::new());
+        let watch = Arc::new(TestWatch::new(Some(1)));
         let cache = Arc::new(DeclaredNameStatCache::with_components(
             resolver.clone(),
             clock,
+            watch,
         ));
         *resolver
             .cache
@@ -1224,13 +1672,15 @@ mod tests {
     fn the_entry_map_stays_bounded_at_four_thousand_ninety_six() {
         let clock = Arc::new(TestClock::new(SystemTime::now()));
         let resolver = Arc::new(TestResolver::new(Some("ext4")));
-        let cache = DeclaredNameStatCache::with_components(resolver, clock);
+        let watch = Arc::new(TestWatch::new(Some(1)));
+        let cache = DeclaredNameStatCache::with_components(resolver, clock, watch);
         let generation = cache.generation();
         for index in 0..=NAME_STAT_CACHE_MAX {
             let path = PathBuf::from(format!("/cache/{index}"));
             cache.publish_entry(
                 &path,
                 FileStamp {
+                    mount_generation: 0,
                     device: 1,
                     inode: u64::try_from(index).unwrap_or(u64::MAX),
                     modified_ns: 0,
@@ -1259,7 +1709,7 @@ mod tests {
             &path,
             format!("---\nname: alpha\ndescription: d.\npadding: {padding}\n---\nbody\n"),
         )?;
-        let (cache, _resolver, _clock) = cache_with(Some("ext4"));
+        let (cache, _resolver, _clock, _watch) = cache_with(Some("ext4"));
         let result = cache.lookup_name(
             &path,
             Some("alpha"),
@@ -1276,7 +1726,7 @@ mod tests {
     fn the_stamp_is_taken_before_the_read() -> TestResult {
         let directory = tempdir()?;
         let path = write_skill(directory.path(), "alias-dir", "alpha")?;
-        let (cache, _resolver, _clock) = cache_with(Some("ext4"));
+        let (cache, _resolver, _clock, _watch) = cache_with(Some("ext4"));
         let stamp_before_read = cache.settled_stamp(&path);
         assert!(stamp_before_read.is_some());
 
@@ -1313,6 +1763,68 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_remount_reusing_the_same_device_is_seen_by_the_next_lookup() -> TestResult {
+        // The follow-up to a remount reusing one device number: ext4 replaced
+        // by FAT or by another ext4 image on the same st_dev. The skill file
+        // itself is untouched between the second and third lookup, so its
+        // device, inode, timestamps, and size are all identical: only the
+        // mount generation tells the two mounts apart.
+        for filesystem in ["vfat", "ext4"] {
+            let directory = tempdir()?;
+            let path = write_skill(directory.path(), "alias-dir", "alpha")?;
+            let (cache, resolver, _clock, watch) = cache_with(Some("ext4"));
+            let reads = AtomicUsize::new(0);
+
+            assert_eq!(
+                lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
+                Some("alpha")
+            );
+            assert_eq!(
+                lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
+                Some("alpha")
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 1, "{filesystem}");
+
+            resolver.set_filesystem(Some(filesystem));
+            watch.set(Some(2));
+            assert_eq!(
+                lookup(&cache, &path, Some("alpha"), &reads).as_deref(),
+                Some("alpha"),
+                "{filesystem}"
+            );
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                2,
+                "{filesystem}: identical metadata must not be served from the cache"
+            );
+
+            // The replaced skill answers under its new name with no clear.
+            std::fs::write(&path, "---\nname: omega\ndescription: d.\n---\nbody\n")?;
+            // The third mount replaces the file on the same `st_dev` even
+            // though its byte length and coarse-jiffy mtime match, so only the
+            // mount generation `2 -> 3` invalidates the settled ext4 entry.
+            watch.set(Some(3));
+            assert_eq!(
+                lookup(&cache, &path, Some("omega"), &reads).as_deref(),
+                Some("omega"),
+                "{filesystem}"
+            );
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                3,
+                "{filesystem}: the new mount generation must force a fresh read"
+            );
+            assert_eq!(
+                lookup(&cache, &path, Some("alpha"), &reads),
+                None,
+                "{filesystem}"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_reads_the_real_mount_table() -> TestResult {
@@ -1320,16 +1832,210 @@ mod tests {
 
         let metadata = std::fs::metadata("/proc")?;
         assert_eq!(
-            filesystem_type(Path::new("/proc"), metadata.dev()).as_deref(),
+            filesystem_type(Path::new("/proc"), metadata.dev())?.as_deref(),
             Some("proc")
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_mount_table_is_an_error_not_an_unknown_device() -> TestResult {
+        let directory = tempdir()?;
+        let missing = directory.path().join("missing-mountinfo");
+        assert!(read_mountinfo_bounded_at(&missing).is_err());
+        // A directory opens but cannot be read as a table.
+        assert!(read_mountinfo_bounded_at(directory.path()).is_err());
         Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_filesystem_type_fails_closed() {
-        assert_eq!(filesystem_type(Path::new("/"), 0), None);
+        assert!(matches!(filesystem_type(Path::new("/"), 0), Ok(None)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_watch_tracks_mountinfo_content_changes() -> TestResult {
+        let directory = tempdir()?;
+        let table = directory.path().join("mountinfo");
+        std::fs::write(&table, "22 1 8:1 / / rw - ext4 /dev/root rw\n")?;
+        let watch = ProcMountinfoWatch::with_mountinfo_path(table.clone());
+
+        // The first call gives this process its own generation.
+        let first = watch.generation();
+        assert_eq!(first, Some(1));
+        assert_eq!(watch.generation(), first);
+
+        // A new mount gets fresh mount IDs, so the table text changes.
+        std::fs::write(&table, "23 1 8:1 / / rw - ext4 /dev/root rw\n")?;
+        let second = watch.generation();
+        assert!(second > first);
+        // Identical content again: the counter is stable.
+        assert_eq!(watch.generation(), second);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_watch_advances_digest_and_generation_together() -> TestResult {
+        let directory = tempdir()?;
+        let table = directory.path().join("mountinfo");
+        let first_table = "22 1 8:1 / / rw - ext4 /dev/root rw\n";
+        let second_table = "23 1 8:1 / / rw - ext4 /dev/root rw\n";
+        std::fs::write(&table, first_table)?;
+        let watch = ProcMountinfoWatch::with_mountinfo_path(table.clone());
+
+        assert_eq!(watch.generation(), Some(1));
+        assert_eq!(
+            watch.snapshot(),
+            (Some(mountinfo_digest(first_table.as_bytes())), 1)
+        );
+
+        std::fs::write(&table, second_table)?;
+        assert_eq!(watch.generation(), Some(2));
+        assert_eq!(
+            watch.snapshot(),
+            (Some(mountinfo_digest(second_table.as_bytes())), 2)
+        );
+
+        // An unchanged table moves neither the digest nor the generation.
+        assert_eq!(watch.generation(), Some(2));
+        assert_eq!(
+            watch.snapshot(),
+            (Some(mountinfo_digest(second_table.as_bytes())), 2)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_mount_watch_calls_never_pair_a_new_digest_with_an_old_generation() -> TestResult {
+        use std::sync::Barrier;
+
+        let directory = tempdir()?;
+        let table = directory.path().join("mountinfo");
+        let first_table = "22 1 8:1 / / rw - ext4 /dev/root rw\n";
+        let second_table = "23 1 8:1 / / rw - ext4 /dev/root rw\n";
+        std::fs::write(&table, first_table)?;
+        let watch = Arc::new(ProcMountinfoWatch::with_mountinfo_path(table.clone()));
+        assert_eq!(watch.generation(), Some(1));
+
+        std::fs::write(&table, second_table)?;
+        let second_digest = mountinfo_digest(second_table.as_bytes());
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let watch = Arc::clone(&watch);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let observed = watch.generation();
+                let (digest, generation) = watch.snapshot();
+                (observed, digest, generation)
+            }));
+        }
+        for handle in handles {
+            let (observed, digest, generation) =
+                handle.join().map_err(|_| "mount watch thread panicked")?;
+            assert_eq!(observed, Some(2));
+            assert_eq!(digest, Some(second_digest));
+            assert_eq!(generation, 2);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forked_child_never_blocks_on_a_parent_held_slot() -> TestResult {
+        let directory = tempdir()?;
+        let table = directory.path().join("mountinfo");
+        let first_table = "22 1 8:1 / / rw - ext4 /dev/root rw\n";
+        let second_table = "23 1 8:1 / / rw - ext4 /dev/root rw\n";
+        std::fs::write(&table, first_table)?;
+        let watch = Arc::new(ProcMountinfoWatch::with_mountinfo_path(table.clone()));
+        let parent_generation = watch.generation().ok_or("parent generation missing")?;
+        assert_eq!(
+            watch.snapshot(),
+            (
+                Some(mountinfo_digest(first_table.as_bytes())),
+                parent_generation
+            )
+        );
+
+        // Simulate a fork at the exact instant a parent thread holds slot 0
+        // inside `generation()`.
+        watch.set_pids(1_000, 2_000);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let watch = Arc::clone(&watch);
+            std::thread::spawn(move || {
+                let guard = watch.slots[0]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+                drop(guard);
+            })
+        };
+        locked_rx.recv().map_err(|_| "slot holder never locked")?;
+
+        // The child must finish without ever touching the parent's slot.
+        let child_generation = watch
+            .generation()
+            .ok_or("forked child lost its mount signal")?;
+        assert!(
+            child_generation > parent_generation,
+            "child generation {child_generation} must advance past {parent_generation}"
+        );
+
+        // The child's later calls stay transactional on its own fresh slot.
+        assert_eq!(watch.generation(), Some(child_generation));
+        assert_eq!(
+            watch.snapshot(),
+            (
+                Some(mountinfo_digest(first_table.as_bytes())),
+                child_generation
+            )
+        );
+        std::fs::write(&table, second_table)?;
+        let advanced = watch.generation().ok_or("child mount signal lost")?;
+        assert_eq!(advanced, child_generation.wrapping_add(1));
+        assert_eq!(
+            watch.snapshot(),
+            (Some(mountinfo_digest(second_table.as_bytes())), advanced)
+        );
+        assert_eq!(watch.generation(), Some(advanced));
+
+        let _ = release_tx.send(());
+        holder.join().map_err(|_| "slot holder panicked")?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_watch_reports_no_signal_without_a_mount_table() {
+        let missing =
+            ProcMountinfoWatch::with_mountinfo_path(PathBuf::from("/nonexistent-mountinfo-path"));
+        assert_eq!(missing.generation(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_watch_reads_the_real_mount_table() {
+        let watch = ProcMountinfoWatch::new();
+        let first = watch.generation();
+        assert!(first.is_some());
+        assert_eq!(watch.generation(), first);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn mount_watch_has_no_signal_off_linux() {
+        assert_eq!(ProcMountinfoWatch::new().generation(), None);
     }
 
     #[cfg(not(unix))]
@@ -1339,7 +2045,7 @@ mod tests {
         let path = directory.path().join("skill.md");
         std::fs::write(&path, "---\nname: alpha\n---\n")?;
         let metadata = std::fs::metadata(path)?;
-        assert!(FileStamp::from_metadata(&metadata).is_none());
+        assert!(FileStamp::from_metadata(&metadata, 0).is_none());
         Ok(())
     }
 }

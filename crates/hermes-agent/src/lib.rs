@@ -31,6 +31,7 @@ pub mod redact_structured;
 pub mod stream_fence;
 mod tool_runtime;
 pub mod trajectory;
+pub mod turn_compaction_guard;
 mod turn_loop_errors;
 pub mod turn_policy;
 pub mod turn_retry_receipt;
@@ -50,8 +51,9 @@ pub use compressor::{
     CHILD_BRIEF_CLOSE, CHILD_BRIEF_OPEN, COMPRESSION_TASK_ID, CompressionDeadline,
     CompressionOutcome, ContextCompressor, MAX_CHILD_BRIEF_CHARS, MAX_HARD_CEILING,
     MAX_TOOL_ARCHIVE_BYTES, PruneReport, RefillWatch, extract_child_brief, format_child_brief,
-    hard_ceiling_from_seconds, hard_ceiling_from_value, prune_old_tool_results,
-    prune_tool_results_to_budget,
+    hard_ceiling_from_seconds, hard_ceiling_from_value, pressure_demote_tail,
+    prune_old_tool_results, prune_old_tool_results_with_pressure,
+    prune_old_tool_results_with_pressure_and_secrets, prune_tool_results_to_budget,
 };
 pub use deferred_send::{
     DeferredCompression, DeferredRoute, DeferredSendDecision, deferred_request_fits,
@@ -147,6 +149,10 @@ pub use trajectory::{
     ATIF_SCHEMA_VERSION, DEFAULT_MAX_TRAJECTORY_READ_BYTES, DEFAULT_MAX_TRAJECTORY_TURNS,
     MAX_TRAJECTORY_LINE_BYTES, TrajectoryReader, TrajectoryTurn, TrajectoryWriter, export_atif,
     export_sharegpt,
+};
+pub use turn_compaction_guard::{
+    MAX_FINGERPRINTS, MIN_LINE_CHARS, NOVEL_MIN_CHARS, NOVEL_MIN_FRACTION, PAUSE_STRIKES,
+    TurnCompactionGuard, TurnWindow, mask_screenshot_paths, request_fits_with_output_reserve,
 };
 pub use turn_policy::{
     BatchTraceEntry, BatchTraceReason, MAX_BATCH_TRACE_ENTRIES, MAX_BATCH_TRACE_LINE_CHARS,

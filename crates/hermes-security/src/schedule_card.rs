@@ -10,8 +10,9 @@
 //! unknown-kind cards never carry job rows, and every row reaches a terminal
 //! as a single sanitized line.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
+use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 /// Persisted approval key for suggested cron jobs.
@@ -48,6 +49,9 @@ pub const MAX_QUEUE_ENTRIES: usize = 512;
 
 /// Most withdrawn optional cards remembered; older records are dropped.
 pub const MAX_DISMISSED_HISTORY: usize = 256;
+
+/// Most job rows one card keeps; later rows deserialize but are dropped.
+pub const MAX_SCHEDULE_JOBS: usize = 256;
 
 /// Kind of card an approval request asks a surface to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,10 +110,17 @@ impl ApprovalKind {
 /// characters.
 #[must_use]
 pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
-    let mut clean = String::with_capacity(input.len());
+    // A hostile line must not pre-allocate its whole byte length before the
+    // character bound applies, so the temporary buffer starts at most four
+    // bytes per kept character.
+    let mut clean = String::with_capacity(input.len().min(max_chars.saturating_mul(4)));
     let mut chars = input.chars().peekable();
     let mut line_break = false;
+    let mut out_chars = 0_usize;
     while let Some(ch) = chars.next() {
+        if out_chars >= max_chars {
+            break;
+        }
         match ch {
             '\x1b' => match chars.next() {
                 Some('[') => {
@@ -149,6 +160,7 @@ pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
                 if !line_break {
                     clean.push(' ');
                     line_break = true;
+                    out_chars += 1;
                 }
             }
             '\u{202a}'..='\u{202e}'
@@ -166,6 +178,7 @@ pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
             other => {
                 line_break = false;
                 clean.push(other);
+                out_chars += 1;
             }
         }
     }
@@ -173,7 +186,7 @@ pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
 }
 
 /// One row of a batched schedule card, numbered from one within its card.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScheduleJobRow {
     /// One-based position within the card.
     pub index: usize,
@@ -181,6 +194,26 @@ pub struct ScheduleJobRow {
     pub name: String,
     /// Redacted one-line job summary.
     pub summary: String,
+}
+
+/// Raw wire shape of [`ScheduleJobRow`]; deserializing always rebuilds through
+/// [`ScheduleJobRow::new`] so untrusted JSON cannot skip the one-line
+/// sanitizer.
+#[derive(Debug, Clone, Deserialize)]
+struct RawScheduleJobRow {
+    index: usize,
+    name: String,
+    summary: String,
+}
+
+impl<'de> Deserialize<'de> for ScheduleJobRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawScheduleJobRow::deserialize(deserializer)?;
+        Ok(ScheduleJobRow::new(raw.index, raw.name, raw.summary))
+    }
 }
 
 impl ScheduleJobRow {
@@ -201,7 +234,7 @@ impl ScheduleJobRow {
 }
 
 /// One waiting approval in a gateway session's FIFO queue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PendingApprovalEntry {
     /// Stable request identifier used by `/approve <id>`.
     pub request_id: String,
@@ -218,8 +251,85 @@ pub struct PendingApprovalEntry {
     pub jobs: Vec<ScheduleJobRow>,
 }
 
+/// Raw wire shape of [`PendingApprovalEntry`]; deserializing always rebuilds
+/// through [`PendingApprovalEntry::new`] and
+/// [`PendingApprovalEntry::with_jobs`] so untrusted JSON cannot skip the field
+/// sanitizer or the row normalization.
+#[derive(Debug, Clone, Deserialize)]
+struct RawPendingApprovalEntry {
+    request_id: String,
+    session_key: String,
+    kind: ApprovalKind,
+    pattern_key: String,
+    jobs: BoundedScheduleJobs,
+}
+
+/// Wire `jobs` array streamed so at most [`MAX_SCHEDULE_JOBS`] rows are ever
+/// retained; later rows still deserialize and validate, but they are dropped
+/// without being accumulated, so a hostile array cannot pre-size the buffer.
+#[derive(Debug, Clone)]
+struct BoundedScheduleJobs(Vec<ScheduleJobRow>);
+
+impl<'de> Deserialize<'de> for BoundedScheduleJobs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(ScheduleJobsVisitor)
+    }
+}
+
+/// Visitor streaming a `jobs` array into at most [`MAX_SCHEDULE_JOBS`] rows.
+struct ScheduleJobsVisitor;
+
+impl<'de> Visitor<'de> for ScheduleJobsVisitor {
+    type Value = BoundedScheduleJobs;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "a sequence of at most {MAX_SCHEDULE_JOBS} job rows"
+        )
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let cap = seq.size_hint().unwrap_or(0).min(MAX_SCHEDULE_JOBS);
+        let mut jobs = Vec::with_capacity(cap);
+        while let Some(row) = seq.next_element::<ScheduleJobRow>()? {
+            if jobs.len() >= MAX_SCHEDULE_JOBS {
+                continue;
+            }
+            jobs.push(row);
+        }
+        Ok(BoundedScheduleJobs(jobs))
+    }
+}
+
+impl<'de> Deserialize<'de> for PendingApprovalEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawPendingApprovalEntry::deserialize(deserializer)?;
+        let mut entry =
+            PendingApprovalEntry::new(raw.request_id, raw.session_key, raw.kind, raw.pattern_key)
+                .with_jobs(raw.jobs.0);
+        if entry.kind == ApprovalKind::Command {
+            entry.jobs = Vec::new();
+        }
+        Ok(entry)
+    }
+}
+
 impl PendingApprovalEntry {
     /// Build a waiting approval entry.
+    ///
+    /// The request id, session key, and approval key collapse to one sanitized
+    /// line so a deserialized or hand-built entry can never smuggle escapes or
+    /// extra lines into a card or its reply.
     #[must_use]
     pub fn new(
         request_id: impl Into<String>,
@@ -228,10 +338,10 @@ impl PendingApprovalEntry {
         pattern_key: impl Into<String>,
     ) -> Self {
         Self {
-            request_id: request_id.into(),
-            session_key: session_key.into(),
+            request_id: sanitize_one_line_ui(&request_id.into(), MAX_JOB_NAME_CHARS),
+            session_key: sanitize_one_line_ui(&session_key.into(), MAX_JOB_NAME_CHARS),
             kind,
-            pattern_key: pattern_key.into(),
+            pattern_key: sanitize_one_line_ui(&pattern_key.into(), MAX_JOB_NAME_CHARS),
             jobs: Vec::new(),
         }
     }
@@ -275,7 +385,7 @@ fn normalize_entry(entry: &mut PendingApprovalEntry) {
 }
 
 /// One optional card withdrawn by new user input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DismissedApproval {
     /// Session that held the card.
     pub session_key: String,
@@ -285,15 +395,182 @@ pub struct DismissedApproval {
     pub cause: String,
 }
 
+/// Raw wire shape of [`DismissedApproval`]; deserializing always rebuilds
+/// through [`DismissedApproval::new`] so untrusted JSON cannot skip the
+/// one-line sanitizer on the cause and the identifiers.
+#[derive(Debug, Clone, Deserialize)]
+struct RawDismissedApproval {
+    session_key: String,
+    request_id: String,
+    cause: String,
+}
+
+impl<'de> Deserialize<'de> for DismissedApproval {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawDismissedApproval::deserialize(deserializer)?;
+        Ok(DismissedApproval::new(
+            raw.session_key,
+            raw.request_id,
+            raw.cause,
+        ))
+    }
+}
+
+impl DismissedApproval {
+    /// Build a withdrawn-card record.
+    ///
+    /// The cause collapses to one sanitized line bounded like a card summary,
+    /// and the identifiers collapse to one sanitized line too, so a record
+    /// built from untrusted JSON can never smuggle escapes or extra lines into
+    /// the withdrawn-card history.
+    #[must_use]
+    pub fn new(
+        session_key: impl Into<String>,
+        request_id: impl Into<String>,
+        cause: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_key: sanitize_one_line_ui(&session_key.into(), MAX_JOB_NAME_CHARS),
+            request_id: sanitize_one_line_ui(&request_id.into(), MAX_JOB_NAME_CHARS),
+            cause: sanitize_one_line_ui(&cause.into(), MAX_JOB_SUMMARY_CHARS),
+        }
+    }
+}
+
 /// Typed queue of waiting approvals.
 ///
 /// A `(session_key, request_id)` pair names at most one entry (the first
 /// wins), the queue holds at most [`MAX_QUEUE_ENTRIES`] entries, and the
 /// withdrawn-card history keeps at most [`MAX_DISMISSED_HISTORY`] records.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PendingApprovalQueue {
     entries: Vec<PendingApprovalEntry>,
     dismissed: Vec<DismissedApproval>,
+}
+
+/// Wire `entries` array streamed so at most [`MAX_QUEUE_ENTRIES`] approvals are
+/// ever retained. Every element still deserializes and validates so wire
+/// compatibility holds past the bound; a duplicate pair loses to the first
+/// entry that holds it, and later elements are dropped without being
+/// accumulated into the buffer.
+#[derive(Debug, Clone)]
+struct BoundedEntries(Vec<PendingApprovalEntry>);
+
+impl<'de> Deserialize<'de> for BoundedEntries {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(EntriesVisitor)
+    }
+}
+
+/// Visitor streaming an `entries` array into at most [`MAX_QUEUE_ENTRIES`] approvals.
+struct EntriesVisitor;
+
+impl<'de> Visitor<'de> for EntriesVisitor {
+    type Value = BoundedEntries;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "a sequence of at most {MAX_QUEUE_ENTRIES} pending approvals"
+        )
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let cap = seq.size_hint().unwrap_or(0).min(MAX_QUEUE_ENTRIES);
+        let mut entries: Vec<PendingApprovalEntry> = Vec::with_capacity(cap);
+        while let Some(entry) = seq.next_element::<PendingApprovalEntry>()? {
+            if entries.len() >= MAX_QUEUE_ENTRIES {
+                continue;
+            }
+            let duplicate = entries.iter().any(|waiting| {
+                waiting.session_key == entry.session_key && waiting.request_id == entry.request_id
+            });
+            if duplicate {
+                continue;
+            }
+            entries.push(entry);
+        }
+        Ok(BoundedEntries(entries))
+    }
+}
+
+/// Wire `dismissed` array streamed through a ring buffer that keeps the newest
+/// [`MAX_DISMISSED_HISTORY`] records while every element still deserializes and
+/// validates, then collected into a fresh exactly-sized vector so no
+/// attacker-sized capacity survives.
+#[derive(Debug, Clone)]
+struct BoundedDismissed(Vec<DismissedApproval>);
+
+impl<'de> Deserialize<'de> for BoundedDismissed {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(DismissedVisitor)
+    }
+}
+
+/// Visitor streaming a `dismissed` array through a newest-kept ring buffer.
+struct DismissedVisitor;
+
+impl<'de> Visitor<'de> for DismissedVisitor {
+    type Value = BoundedDismissed;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "a sequence of at most {MAX_DISMISSED_HISTORY} dismissed approvals"
+        )
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let cap = seq.size_hint().unwrap_or(0).min(MAX_DISMISSED_HISTORY);
+        let mut ring = VecDeque::with_capacity(cap);
+        while let Some(record) = seq.next_element::<DismissedApproval>()? {
+            if ring.len() == MAX_DISMISSED_HISTORY {
+                ring.pop_front();
+            }
+            ring.push_back(record);
+        }
+        let mut dismissed = Vec::with_capacity(ring.len());
+        dismissed.extend(ring);
+        Ok(BoundedDismissed(dismissed))
+    }
+}
+
+/// Raw wire shape of [`PendingApprovalQueue`]; deserializing always rebuilds
+/// through the bounded streaming visitors so untrusted JSON cannot smuggle
+/// duplicate pairs or oversized arrays past the queue's own bounds before they
+/// are applied.
+#[derive(Debug, Clone, Deserialize)]
+struct RawPendingApprovalQueue {
+    entries: BoundedEntries,
+    dismissed: BoundedDismissed,
+}
+
+impl<'de> Deserialize<'de> for PendingApprovalQueue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawPendingApprovalQueue::deserialize(deserializer)?;
+        Ok(PendingApprovalQueue {
+            entries: raw.entries.0,
+            dismissed: raw.dismissed.0,
+        })
+    }
 }
 
 impl PendingApprovalQueue {
@@ -1026,8 +1303,9 @@ mod tests {
             .with_jobs(vec![ScheduleJobRow::new(1, "unknown", "acts later")]);
         assert_eq!(unknown.jobs, Vec::new());
 
-        // An entry that skipped every builder (hand-built or deserialized)
-        // keeps its rows, but the `jobs` answer still refuses to match them.
+        // An entry that skipped every builder (hand-built) keeps its rows, but
+        // the `jobs` answer still refuses to match them; deserialized entries
+        // lose command and unknown rows through the builders.
         let queue = PendingApprovalQueue {
             entries: vec![
                 command,
@@ -1375,5 +1653,296 @@ mod tests {
             ApprovalKind::Schedule,
             "cron_create_outward"
         ));
+    }
+
+    #[test]
+    fn deserialized_rows_and_records_sanitize_their_fields() {
+        let row_wire = serde_json::json!({
+            "index": 1,
+            "name": "\u{1b}[31mred\u{1b}[0m\nsecond line",
+            "summary": "\u{202e}evil\u{2028}tail"
+        });
+        let row: ScheduleJobRow = serde_json::from_value(row_wire.clone())
+            .unwrap_or_else(|error| panic!("deserialize: {error}"));
+        assert_eq!(row.name, "red second line");
+        assert_eq!(row.summary, "evil tail");
+        assert!(!row.name.chars().any(char::is_control));
+        assert!(!row.summary.contains('\u{202e}'));
+
+        let dismissed: DismissedApproval = serde_json::from_value(serde_json::json!({
+            "session_key": "s\nkey",
+            "request_id": "req\u{202e}id",
+            "cause": "spoofed\ncause\x1b]0;title\x07tail"
+        }))
+        .unwrap_or_else(|error| panic!("deserialize: {error}"));
+        assert_eq!(dismissed.cause, "spoofed causetail");
+        assert!(!dismissed.session_key.contains('\n'));
+        assert!(!dismissed.request_id.contains('\u{202e}'));
+
+        let entry: PendingApprovalEntry = serde_json::from_value(serde_json::json!({
+            "request_id": "raw\nid",
+            "session_key": "s",
+            "kind": "schedule",
+            "pattern_key": " cron_create ",
+            "jobs": [row_wire]
+        }))
+        .unwrap_or_else(|error| panic!("deserialize: {error}"));
+        assert_eq!(entry.request_id, "raw id");
+        assert_eq!(entry.pattern_key, "cron_create");
+        assert_eq!(entry.jobs.len(), 1);
+        assert_eq!(
+            entry.jobs.first().map(|job| job.name.as_str()),
+            Some("red second line")
+        );
+    }
+
+    #[test]
+    fn deserialized_queue_dedups_pairs_and_caps_both_arrays() {
+        let row_wire = serde_json::json!({
+            "index": 1,
+            "name": "\u{1b}[31mred\u{1b}[0m\nsecond line",
+            "summary": "ok"
+        });
+        let entry_json = |request_id: &str, session: &str, kind: &str, key: &str| {
+            serde_json::json!({
+                "request_id": request_id,
+                "session_key": session,
+                "kind": kind,
+                "pattern_key": key,
+                "jobs": vec![row_wire.clone()],
+            })
+        };
+        let mut entries = Vec::new();
+        for n in 0..MAX_QUEUE_ENTRIES + 8 {
+            entries.push(entry_json(&format!("q-{n}"), "s", "command", "command"));
+        }
+        entries[1] = entry_json("q-1", "s", "schedule", "cron_create");
+        entries.push(entry_json("q-0", "s", "schedule", "cron_create"));
+        entries.push(entry_json("q-0", "t", "schedule", "cron_create"));
+        let mut dismissed = Vec::new();
+        for n in 0..MAX_DISMISSED_HISTORY + 44 {
+            dismissed.push(serde_json::json!({
+                "session_key": "s",
+                "request_id": format!("d-{n}"),
+                "cause": "spoofed\ncause"
+            }));
+        }
+        let wire = serde_json::json!({ "entries": entries, "dismissed": dismissed });
+        let queue: PendingApprovalQueue =
+            serde_json::from_value(wire).unwrap_or_else(|error| panic!("deserialize: {error}"));
+        assert_eq!(queue.len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(queue.entries().len(), MAX_QUEUE_ENTRIES);
+        let first = queue
+            .entries()
+            .first()
+            .unwrap_or_else(|| panic!("no waiting approval"));
+        assert_eq!(first.request_id, "q-0");
+        assert_eq!(first.kind, ApprovalKind::Command);
+        assert!(
+            first.jobs.is_empty(),
+            "command rows survived deserialization"
+        );
+        let schedule = queue
+            .entries()
+            .get(1)
+            .unwrap_or_else(|| panic!("no schedule card"));
+        assert_eq!(schedule.kind, ApprovalKind::Schedule);
+        assert_eq!(
+            schedule.jobs.first().map(|job| job.name.as_str()),
+            Some("red second line")
+        );
+        assert!(
+            !queue
+                .entries()
+                .iter()
+                .any(|card| card.session_key == "t" && card.request_id == "q-0"),
+            "duplicate pair rode the queue under another session after the cap"
+        );
+        assert_eq!(queue.dismissed().len(), MAX_DISMISSED_HISTORY);
+        assert_eq!(
+            queue
+                .dismissed()
+                .first()
+                .map(|card| card.request_id.as_str()),
+            Some("d-44")
+        );
+        assert!(
+            queue
+                .dismissed()
+                .iter()
+                .all(|card| card.cause == "spoofed cause"),
+            "dismissed causes were not sanitized"
+        );
+    }
+
+    #[test]
+    fn oversized_wire_queue_caps_entries_and_dismissed_without_retained_capacity() {
+        let entry_json = |request_id: &str, session: &str| {
+            serde_json::json!({
+                "request_id": request_id,
+                "session_key": session,
+                "kind": "schedule",
+                "pattern_key": "cron_create",
+                "jobs": [],
+            })
+        };
+        let mut entries = Vec::new();
+        for n in 0..2_000 {
+            entries.push(entry_json(&format!("e-{n}"), "s"));
+        }
+        entries.push(entry_json("e-0", "s"));
+        entries.push(entry_json("e-5", "t"));
+        let mut dismissed = Vec::new();
+        for n in 0..1_000 {
+            dismissed.push(serde_json::json!({
+                "session_key": "s",
+                "request_id": format!("d-{n}"),
+                "cause": "spoofed\ncause",
+            }));
+        }
+        let wire = serde_json::json!({ "entries": entries, "dismissed": dismissed });
+        let queue: PendingApprovalQueue =
+            serde_json::from_value(wire).unwrap_or_else(|error| panic!("deserialize: {error}"));
+        assert_eq!(queue.entries.len(), MAX_QUEUE_ENTRIES);
+        assert!(queue.entries.capacity() <= MAX_QUEUE_ENTRIES * 2);
+        assert_eq!(
+            queue.entries.first().map(|card| card.request_id.as_str()),
+            Some("e-0")
+        );
+        assert_eq!(
+            queue
+                .entries
+                .get(MAX_QUEUE_ENTRIES - 1)
+                .map(|card| card.request_id.as_str()),
+            Some("e-511")
+        );
+        assert!(
+            !queue.entries.iter().any(|card| card.session_key == "t"),
+            "unique pair beyond the cap rode the queue"
+        );
+        assert_eq!(queue.dismissed.len(), MAX_DISMISSED_HISTORY);
+        assert_eq!(queue.dismissed.capacity(), MAX_DISMISSED_HISTORY);
+        assert_eq!(
+            queue.dismissed.first().map(|card| card.request_id.as_str()),
+            Some("d-744")
+        );
+        assert_eq!(
+            queue.dismissed.last().map(|card| card.request_id.as_str()),
+            Some("d-999")
+        );
+    }
+
+    #[test]
+    fn malformed_elements_beyond_every_bound_still_fail_deserialization() {
+        let entry_json = |request_id: &str| {
+            serde_json::json!({
+                "request_id": request_id,
+                "session_key": "s",
+                "kind": "schedule",
+                "pattern_key": "cron_create",
+                "jobs": [],
+            })
+        };
+        let mut entries = Vec::new();
+        for n in 0..MAX_QUEUE_ENTRIES + 10 {
+            entries.push(entry_json(&format!("e-{n}")));
+        }
+        entries[MAX_QUEUE_ENTRIES + 5] = serde_json::json!({
+            "request_id": 7,
+            "session_key": "s",
+            "kind": "schedule",
+            "pattern_key": "cron_create",
+            "jobs": [],
+        });
+        let wire = serde_json::json!({ "entries": entries, "dismissed": [] });
+        assert!(
+            serde_json::from_value::<PendingApprovalQueue>(wire).is_err(),
+            "malformed excess entry deserialized"
+        );
+
+        let mut dismissed = Vec::new();
+        for n in 0..MAX_DISMISSED_HISTORY + 10 {
+            dismissed.push(serde_json::json!({
+                "session_key": "s",
+                "request_id": format!("d-{n}"),
+                "cause": "spoofed\ncause",
+            }));
+        }
+        dismissed[MAX_DISMISSED_HISTORY + 2] =
+            serde_json::json!({ "session_key": null, "request_id": "x", "cause": "c" });
+        let wire = serde_json::json!({ "entries": [], "dismissed": dismissed });
+        assert!(
+            serde_json::from_value::<PendingApprovalQueue>(wire).is_err(),
+            "malformed excess dismissed record deserialized"
+        );
+
+        let row_json = |n: usize| {
+            serde_json::json!({
+                "index": n,
+                "name": format!("job-{n}"),
+                "summary": "ok",
+            })
+        };
+        let mut jobs = Vec::new();
+        for n in 0..MAX_SCHEDULE_JOBS + 10 {
+            jobs.push(row_json(n));
+        }
+        jobs[MAX_SCHEDULE_JOBS + 3] =
+            serde_json::json!({ "index": "x", "name": "j", "summary": "s" });
+        let entry = serde_json::json!({
+            "request_id": "r",
+            "session_key": "s",
+            "kind": "schedule",
+            "pattern_key": "cron_create",
+            "jobs": jobs,
+        });
+        assert!(
+            serde_json::from_value::<PendingApprovalEntry>(entry).is_err(),
+            "malformed excess job row deserialized"
+        );
+    }
+
+    #[test]
+    fn oversized_job_arrays_stay_bounded_and_command_cards_keep_zero_capacity() {
+        let row_json = |n: usize| {
+            serde_json::json!({
+                "index": n,
+                "name": format!("job-{n}"),
+                "summary": "ok",
+            })
+        };
+        let jobs: Vec<serde_json::Value> = (0..1_000).map(row_json).collect();
+        let schedule_wire = serde_json::json!({
+            "request_id": "r",
+            "session_key": "s",
+            "kind": "schedule",
+            "pattern_key": "cron_create",
+            "jobs": jobs.clone(),
+        });
+        let card: PendingApprovalEntry = serde_json::from_value(schedule_wire)
+            .unwrap_or_else(|error| panic!("deserialize: {error}"));
+        assert_eq!(card.jobs.len(), MAX_SCHEDULE_JOBS);
+        assert!(card.jobs.capacity() <= MAX_SCHEDULE_JOBS * 2);
+        assert_eq!(
+            card.jobs.first().map(|row| row.name.as_str()),
+            Some("job-0")
+        );
+        let last_kept = format!("job-{}", MAX_SCHEDULE_JOBS - 1);
+        assert_eq!(
+            card.jobs.last().map(|row| row.name.as_str()),
+            Some(last_kept.as_str())
+        );
+
+        let command_wire = serde_json::json!({
+            "request_id": "c",
+            "session_key": "s",
+            "kind": "command",
+            "pattern_key": "command",
+            "jobs": jobs,
+        });
+        let command: PendingApprovalEntry = serde_json::from_value(command_wire)
+            .unwrap_or_else(|error| panic!("deserialize: {error}"));
+        assert_eq!(command.jobs.len(), 0);
+        assert_eq!(command.jobs.capacity(), 0);
     }
 }

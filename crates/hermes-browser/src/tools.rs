@@ -533,15 +533,18 @@ impl BrowserTool {
             "open" => self.open(args, ctx).await,
             "navigate" => self.navigate(args, ctx).await,
             "snapshot" => self.snapshot(args, ctx).await,
+            "page_list" => self.page_list(args, ctx).await,
             "screenshot" => self.screenshot(args, ctx).await,
             "click" => self.click(args, ctx).await,
+            "click_ref" => self.click_ref(args, ctx).await,
             "type" => self.type_text(args, ctx).await,
+            "fill_ref" => self.fill_ref(args, ctx).await,
             "evaluate" => self.evaluate(args, ctx).await,
             "dialog" => self.dialog(args, ctx).await,
             "tabs" => self.tabs(args, ctx).await,
             "close" => self.close(args, ctx).await,
             other => Err(HermesError::Validation(format!(
-                "unknown browser action '{other}'; expected open, navigate, snapshot, screenshot, click, type, evaluate, dialog, tabs, or close"
+                "unknown browser action '{other}'; expected open, navigate, snapshot, page_list, screenshot, click, click_ref, type, fill_ref, evaluate, dialog, tabs, or close"
             ))),
         }
     }
@@ -687,6 +690,94 @@ impl BrowserTool {
             "max_chars": max_chars,
             "truncated": truncated,
         }))
+    }
+
+    async fn page_list(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_fields(args, &["action", "tab", "find", "max_items"])?;
+        let tab = tab_name(args)?;
+        let find = match args.get("find") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(find)) => find.as_str(),
+            Some(_) => {
+                return Err(HermesError::Validation(
+                    "'find' must be a string".to_owned(),
+                ));
+            }
+        };
+        let max_items =
+            optional_usize(args, "max_items")?.unwrap_or(crate::page_refs::DEFAULT_PAGE_LIST_ITEMS);
+        let listing = crate::page_refs::page_list_with_limit(
+            self.ensure_transport(ctx.session_id.as_str(), &tab)
+                .await?
+                .as_ref(),
+            find,
+            max_items,
+        )
+        .await?;
+        self.redacted_output(
+            json!({
+                "action": "page_list",
+                "session_id": ctx.session_id.as_str(),
+                "tab": tab,
+                "listing": listing,
+            }),
+            ctx,
+        )
+    }
+
+    async fn click_ref(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_fields(args, &["action", "tab", "ref"])?;
+        let tab = tab_name(args)?;
+        let reference = required_string(args, "ref")?;
+        let report = crate::page_refs::click_ref(
+            self.ensure_transport(ctx.session_id.as_str(), &tab)
+                .await?
+                .as_ref(),
+            reference,
+        )
+        .await?;
+        self.redacted_output(
+            json!({
+                "action": "click_ref",
+                "session_id": ctx.session_id.as_str(),
+                "tab": tab,
+                "report": report,
+            }),
+            ctx,
+        )
+    }
+
+    async fn fill_ref(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_fields(args, &["action", "tab", "ref", "text"])?;
+        let tab = tab_name(args)?;
+        let reference = required_string(args, "ref")?;
+        let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HermesError::Validation("'text' must be a string".to_owned()))?;
+        if text.len() > MAX_DOM_SNAPSHOT_CHARS {
+            return Err(HermesError::Validation(format!(
+                "'text' exceeds {MAX_DOM_SNAPSHOT_CHARS} bytes"
+            )));
+        }
+        let report = crate::page_refs::fill_ref(
+            self.ensure_transport(ctx.session_id.as_str(), &tab)
+                .await?
+                .as_ref(),
+            reference,
+            text,
+        )
+        .await?;
+        self.redacted_output(
+            json!({
+                "action": "fill_ref",
+                "session_id": ctx.session_id.as_str(),
+                "tab": tab,
+                "characters": text.chars().count(),
+                "report": report,
+            }),
+            ctx,
+        )
     }
 
     async fn screenshot(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -898,11 +989,14 @@ impl Tool for BrowserTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["open", "navigate", "snapshot", "screenshot", "click", "type", "evaluate", "dialog", "tabs", "close"]
+                    "enum": ["open", "navigate", "snapshot", "page_list", "screenshot", "click", "click_ref", "type", "fill_ref", "evaluate", "dialog", "tabs", "close"]
                 },
                 "tab": {"type": "string", "default": DEFAULT_TAB},
                 "url": {"type": "string", "description": "Absolute HTTP(S) URL or about:blank for navigate."},
                 "max_chars": {"type": "integer", "minimum": 1, "maximum": MAX_DOM_SNAPSHOT_CHARS},
+                "find": {"type": "string", "description": "Case-insensitive page-list text filter."},
+                "max_items": {"type": "integer", "minimum": 1, "maximum": crate::page_refs::MAX_PAGE_LIST_ITEMS, "default": crate::page_refs::DEFAULT_PAGE_LIST_ITEMS},
+                "ref": {"type": "string", "description": "Opaque control ref returned by page_list."},
                 "full_page": {"type": "boolean", "default": false},
                 "selector": {"type": "string", "description": "CSS selector, mutually exclusive with coordinates."},
                 "x": {"type": "number", "minimum": 0},
@@ -915,6 +1009,38 @@ impl Tool for BrowserTool {
             "required": ["action"],
             "additionalProperties": false
         })
+    }
+
+    fn redact_preview_arguments(&self, arguments: &mut Value) {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|action| action.trim().to_ascii_lowercase());
+        let Some(fields) = arguments.as_object_mut() else {
+            return;
+        };
+        if action.as_deref().is_some_and(|action| {
+            matches!(
+                action,
+                "fill_ref" | "type" | "type_text" | "fill_input" | "insert_text" | "input_text"
+            )
+        }) && fields.get("text").is_some_and(Value::is_string)
+        {
+            fields.insert(
+                "text".to_owned(),
+                Value::String("[REDACTED_INPUT]".to_owned()),
+            );
+        }
+        if let Some(expression) = fields.get("expression").and_then(Value::as_str) {
+            let redacted = crate::page_refs::redact_browser_input(expression);
+            fields.insert("expression".to_owned(), Value::String(redacted));
+        }
+        if fields.get("prompt_text").is_some_and(Value::is_string) {
+            fields.insert(
+                "prompt_text".to_owned(),
+                Value::String("[REDACTED_INPUT]".to_owned()),
+            );
+        }
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -2463,6 +2589,28 @@ impl Tool for ComputerUseTool {
         })
     }
 
+    fn redact_preview_arguments(&self, arguments: &mut Value) {
+        let typed_input = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.trim().eq_ignore_ascii_case("type"));
+        if typed_input
+            && let Some(text) = arguments.get_mut("text")
+            && text.is_string()
+        {
+            *text = Value::String("[REDACTED_INPUT]".to_owned());
+        }
+        if let Some(steps) = arguments.get_mut("steps").and_then(Value::as_array_mut) {
+            for step in steps {
+                if let Some(text) = step.get_mut("text")
+                    && text.is_string()
+                {
+                    *text = Value::String("[REDACTED_INPUT]".to_owned());
+                }
+            }
+        }
+    }
+
     fn prepare_approval(
         &self,
         args: &Value,
@@ -2714,13 +2862,13 @@ fn redact_browser_error(
     }
 }
 
-/// Strip userinfo, query strings, and fragments from URL-shaped substrings.
+/// Strip URL-shaped substrings to their scheme, host, and optional port.
 ///
 /// Applied after scope and credential-shape redaction so an error echoing a
-/// navigated URL cannot disclose embedded credentials or query parameters
-/// even when they match no registered secret. The scheme, host, and explicit
-/// port are retained for diagnostics.
-fn scrub_url_credentials(message: &str) -> String {
+/// navigated URL cannot disclose embedded credentials, query parameters, paths,
+/// or fragments even when they match no registered secret. The scheme, host,
+/// and explicit port are retained for diagnostics.
+pub(crate) fn scrub_url_credentials(message: &str) -> String {
     let spans = url_spans(message);
     if spans.is_empty() {
         return message.to_owned();
@@ -2745,6 +2893,21 @@ fn scrub_url_credentials(message: &str) -> String {
         sanitized.push_str(tail);
     }
     sanitized
+}
+
+pub(crate) fn scrub_url_value(value: &str) -> String {
+    match Url::parse(value) {
+        Ok(mut url) if url.host_str().is_some() => {
+            if url.set_username("").is_err() || url.set_password(None).is_err() {
+                return "[REDACTED_URL]".to_owned();
+            }
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Ok(url) => format!("{}://[REDACTED_URL]", url.scheme()),
+        Err(_) => scrub_url_credentials(value),
+    }
 }
 
 fn scrub_one_url(candidate: &str) -> String {
@@ -3145,7 +3308,7 @@ mod tests {
         assert_eq!(tool.toolset(), "browser");
         let schema = tool.parameters_schema();
         let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-        assert_eq!(actions.len(), 10);
+        assert_eq!(actions.len(), 13);
         assert!(actions.contains(&json!("open")));
         assert!(schema["properties"].get("endpoint").is_none());
         assert_eq!(schema["additionalProperties"], false);

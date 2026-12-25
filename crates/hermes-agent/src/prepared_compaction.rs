@@ -277,6 +277,7 @@ impl MessageIdentity {
 
 /// One concrete background prepared-compaction pass.
 pub struct PendingPass {
+    pass_id: u64,
     window: PreparedWindow,
     state: Mutex<PassState>,
     abort_handle: Mutex<Option<AbortHandle>>,
@@ -292,8 +293,9 @@ struct PassState {
 }
 
 impl PendingPass {
-    fn new(window: PreparedWindow, wait_timeout: Duration) -> Self {
+    fn new(window: PreparedWindow, wait_timeout: Duration, pass_id: u64) -> Self {
         Self {
+            pass_id,
             window,
             state: Mutex::new(PassState::default()),
             abort_handle: Mutex::new(None),
@@ -301,6 +303,12 @@ impl PendingPass {
             started_at: Instant::now(),
             wait_timeout,
         }
+    }
+
+    /// Unique identity of this pass, independent of its transcript window.
+    #[must_use]
+    pub const fn pass_id(&self) -> u64 {
+        self.pass_id
     }
 
     /// Borrow the exact window this pass is summarizing.
@@ -393,6 +401,7 @@ impl fmt::Debug for PendingPass {
 
 #[derive(Debug, Clone)]
 struct PreparedSummary {
+    pass_id: u64,
     window: PreparedWindow,
     outcome: CompressionOutcome,
 }
@@ -424,6 +433,15 @@ struct PreparedState {
     entry: Option<PreparedSummary>,
     pending: Option<Arc<PendingPass>>,
     needs_provider_context: bool,
+    /// The held candidate is not yet checked against the live transcript: it
+    /// was restored from durable state or held across a rewind on this agent
+    /// ([`PreparedCompaction::revalidate`]). One pass hook consumes it.
+    unchecked: bool,
+    /// Incremented on every rewind so a pass planned against an older view is
+    /// never installed after the transcript was cut back.
+    rewind_epoch: u64,
+    /// Monotonic source of [`PendingPass::pass_id`] values.
+    next_pass_id: u64,
 }
 
 /// Prepared-summary state shared by foreground preflights and one background pass.
@@ -493,6 +511,78 @@ impl PreparedCompaction {
             && !pending.is_finished()
     }
 
+    /// The live transcript was cut back on this agent (`/undo`, `/retry`,
+    /// `/rewind`): check the held candidate against it at the next pass hook,
+    /// as a restored one is. Plans nothing until then.
+    pub fn revalidate(&self) {
+        let mut state = lock(&self.state);
+        state.unchecked = true;
+        state.rewind_epoch = state.rewind_epoch.saturating_add(1);
+    }
+
+    /// Check a held candidate once against the live transcript and drop a
+    /// completed summary or cancel a running pass that no longer matches it.
+    ///
+    /// A candidate the rewind did not touch (the cut landed after its window)
+    /// is kept. The check is one-shot: later pass hooks plan normally.
+    /// Returns whether a held window was inspected.
+    fn check_held(&self, messages: &[Message], session_id: &SessionId) -> bool {
+        let held = {
+            let mut state = lock(&self.state);
+            if !state.unchecked {
+                return false;
+            }
+            state.unchecked = false;
+            state
+                .entry
+                .as_ref()
+                .map(|entry| (entry.window.clone(), entry.pass_id))
+                .or_else(|| {
+                    state
+                        .pending
+                        .as_ref()
+                        .map(|pending| (pending.window.clone(), pending.pass_id))
+                })
+        };
+        let Some((window, pass_id)) = held else {
+            return false;
+        };
+        if !window.matches(messages, session_id, window.compress_start) {
+            self.discard_stale_held(pass_id);
+        }
+        true
+    }
+
+    /// Drop the held candidate only while it is still the exact pass `expired`.
+    ///
+    /// Authorizing by the unique pass id, never by window value, means a pass
+    /// that replaced same-window work between the check and this call is newer
+    /// work and is never cancelled by a stale decision.
+    fn discard_stale_held(&self, expired: u64) {
+        let pending = {
+            let mut state = lock(&self.state);
+            if state
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.pass_id == expired)
+            {
+                state.entry = None;
+                None
+            } else if state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.pass_id == expired)
+            {
+                state.pending.take()
+            } else {
+                return;
+            }
+        };
+        if let Some(pending) = pending {
+            pending.cancel();
+        }
+    }
+
     /// Reserve one concrete pass over a transcript snapshot.
     /// Existing ready or running work is retained, preventing duplicate billing.
     #[must_use]
@@ -510,8 +600,16 @@ impl PreparedCompaction {
         session_id: &SessionId,
         wait_timeout: Duration,
     ) -> Option<Arc<PendingPass>> {
+        let start_epoch = lock(&self.state).rewind_epoch;
+        self.check_held(messages, session_id);
         let window = PreparedWindow::plan(messages, session_id)?;
         let mut state = lock(&self.state);
+        // A rewind cut the transcript after this plan started: the caller's
+        // snapshot may already be stale, so refuse and let the next pass hook
+        // plan again from the live transcript.
+        if state.rewind_epoch != start_epoch {
+            return None;
+        }
         if state.needs_provider_context
             || state.entry.is_some()
             || state
@@ -521,7 +619,9 @@ impl PreparedCompaction {
         {
             return None;
         }
-        let pending = Arc::new(PendingPass::new(window, wait_timeout));
+        let pass_id = state.next_pass_id.saturating_add(1);
+        state.next_pass_id = pass_id;
+        let pending = Arc::new(PendingPass::new(window, wait_timeout, pass_id));
         state.pending = Some(Arc::clone(&pending));
         Some(pending)
     }
@@ -529,6 +629,7 @@ impl PreparedCompaction {
     /// Publish a finished pass only if it has not been superseded.
     pub fn finish_pass(&self, pending: &Arc<PendingPass>, outcome: CompressionOutcome) {
         let window = pending.window.clone();
+        let pass_id = pending.pass_id;
         let mut state = lock(&self.state);
         let won = pending.try_finish_locked();
         let is_current = state
@@ -538,7 +639,11 @@ impl PreparedCompaction {
         if is_current {
             state.pending = None;
             if outcome.compressed && won {
-                state.entry = Some(PreparedSummary { window, outcome });
+                state.entry = Some(PreparedSummary {
+                    pass_id,
+                    window,
+                    outcome,
+                });
             }
         }
         drop(state);
@@ -663,6 +768,24 @@ impl PreparedCompactionSessions {
     /// Look up or insert a session, expiring idle states and evicting the oldest at capacity.
     pub(crate) fn get_or_default(&mut self, session_id: &SessionId) -> PreparedCompaction {
         self.get_or_default_at(session_id, Instant::now())
+    }
+
+    /// Look up a session without inserting one, refreshing its idle deadline.
+    pub(crate) fn existing(&mut self, session_id: &SessionId) -> Option<PreparedCompaction> {
+        let now = Instant::now();
+        self.sweep_expired(now);
+        let entry = self.entries.get_mut(session_id)?;
+        entry.last_touched = now;
+        Some(entry.prepared.clone())
+    }
+
+    /// Look up a session's state read-only: never inserts, evicts, or touches
+    /// an existing entry. The returned handle stays shared with the engine, so
+    /// liveness observed through it is live.
+    pub(crate) fn get(&self, session_id: &SessionId) -> Option<PreparedCompaction> {
+        self.entries
+            .get(session_id)
+            .map(|entry| entry.prepared.clone())
     }
 
     fn get_or_default_at(&mut self, session_id: &SessionId, now: Instant) -> PreparedCompaction {
@@ -1035,6 +1158,16 @@ mod tests {
         outcome
     }
 
+    fn held_summary_outcome(before_messages: usize) -> CompressionOutcome {
+        CompressionOutcome {
+            messages: vec![Message::system("prepared summary")],
+            compressed: true,
+            before_messages,
+            after_messages: 1,
+            note: "prepared summary".to_owned(),
+        }
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn concrete_matching_pending_pass_is_required_for_every_deferral() {
@@ -1299,6 +1432,198 @@ mod tests {
         assert!(pending.is_cancelled());
         assert!(prepared.take(&snapshot, &session_id).is_none());
         assert!(prepared.is_idle());
+    }
+
+    #[test]
+    fn rewind_replaces_a_completed_summary_that_covers_cut_messages() {
+        let session_id = session("rewind-completed");
+        let snapshot = messages(12);
+        let prepared = PreparedCompaction::new();
+        let pending = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("pending");
+        prepared.finish_pass(&pending, compressed_outcome(&snapshot));
+        let cut = snapshot[..snapshot.len().saturating_sub(4)].to_vec();
+
+        prepared.revalidate();
+        let fresh = prepared
+            .begin_pass(&cut, &session_id)
+            .expect("the cut transcript can be prepared");
+
+        assert!(prepared.is_pass_running(&fresh));
+        assert!(lock(&prepared.state).entry.is_none());
+    }
+
+    #[test]
+    fn rewind_cancels_a_running_pass_that_covers_cut_messages() {
+        let session_id = session("rewind-running");
+        let snapshot = messages(12);
+        let prepared = PreparedCompaction::new();
+        let stale = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("pending");
+        let cut = snapshot[..snapshot.len().saturating_sub(4)].to_vec();
+
+        prepared.revalidate();
+        assert!(!stale.is_cancelled(), "revalidate plans nothing by itself");
+        let fresh = prepared
+            .begin_pass(&cut, &session_id)
+            .expect("the cut transcript can be prepared");
+
+        assert!(stale.is_cancelled());
+        assert!(prepared.is_pass_running(&fresh));
+    }
+
+    #[test]
+    fn rewind_that_cuts_only_the_tail_keeps_the_candidate_and_checks_once() {
+        let session_id = session("rewind-tail");
+        let candidate = messages(12);
+        let prepared = PreparedCompaction::new();
+        let pending = prepared
+            .begin_pass(&candidate, &session_id)
+            .expect("pending");
+        prepared.finish_pass(&pending, compressed_outcome(&candidate));
+
+        let mut live = candidate.clone();
+        live.push(identified(Message::user("tail prompt"), 200));
+        live.push(identified(
+            Message::assistant("tail reply", None, Vec::new()),
+            201,
+        ));
+        live.truncate(candidate.len());
+
+        prepared.revalidate();
+        assert!(
+            prepared.check_held(&live, &session_id),
+            "the first pass hook inspects the held candidate"
+        );
+        assert!(
+            !prepared.check_held(&live, &session_id),
+            "later pass hooks do not re-plan or re-check"
+        );
+        let state = lock(&prepared.state);
+        assert!(state.entry.is_some(), "an untouched candidate is kept");
+        assert!(!state.unchecked);
+        assert!(state.pending.is_none());
+        drop(state);
+        assert!(prepared.begin_pass(&live, &session_id).is_none());
+    }
+
+    #[test]
+    fn a_newer_held_window_is_never_discarded_by_an_older_stale_decision() {
+        let session_id = session("rewind-race");
+        let snapshot = messages(12);
+        let prepared = PreparedCompaction::new();
+        let first = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("first pass");
+        let stale_pass_id = first.pass_id();
+        prepared.finish_pass(&first, compressed_outcome(&snapshot));
+        let newer_snapshot = snapshot[..snapshot.len().saturating_sub(2)].to_vec();
+        prepared.discard();
+        let newer = prepared
+            .begin_pass(&newer_snapshot, &session_id)
+            .expect("newer pass");
+        let newer_window = newer.window().clone();
+        prepared.finish_pass(&newer, compressed_outcome(&newer_snapshot));
+
+        prepared.discard_stale_held(stale_pass_id);
+
+        let state = lock(&prepared.state);
+        assert!(
+            state
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.window == newer_window)
+        );
+    }
+
+    #[test]
+    fn same_window_replacement_is_never_cancelled_by_an_older_stale_decision() {
+        let session_id = session("rewind-same-window-race");
+        let snapshot = messages(12);
+        let prepared = PreparedCompaction::new();
+        let older = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("older pass");
+        let stale_pass_id = older.pass_id();
+        prepared.finish_pass(&older, compressed_outcome(&snapshot));
+        prepared.discard();
+
+        let newer = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("same-window replacement");
+        assert!(newer.pass_id() > stale_pass_id);
+        let newer_pass_id = newer.pass_id();
+
+        prepared.discard_stale_held(stale_pass_id);
+
+        assert!(prepared.is_pass_running(&newer));
+        assert!(!newer.is_cancelled());
+        assert_eq!(
+            lock(&prepared.state)
+                .pending
+                .as_ref()
+                .map(|pending| pending.pass_id),
+            Some(newer_pass_id)
+        );
+        prepared.discard();
+    }
+
+    #[tokio::test]
+    async fn rewind_to_turn_marks_the_held_summary_for_one_recheck() {
+        let fixture = AgentFixture::new(30_000, 25, None, Vec::new(), None);
+        let session_id = fixture.seed_session();
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let snapshot = fixture.current_messages(&session_id);
+        let pending = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("pending");
+        prepared.finish_pass(&pending, held_summary_outcome(snapshot.len()));
+
+        let removed = fixture
+            .agent
+            .rewind_to_turn(&session_id, 20, None)
+            .await
+            .expect("rewind");
+        assert!(removed > 0);
+
+        let cut = fixture.current_messages(&session_id);
+        assert!(cut.len() < snapshot.len());
+        let fresh = prepared
+            .begin_pass(&cut, &session_id)
+            .expect("the cut transcript can be prepared");
+        assert!(prepared.is_pass_running(&fresh));
+        assert!(lock(&prepared.state).entry.is_none());
+        prepared.discard();
+    }
+
+    #[test]
+    fn retry_takeback_marks_the_held_summary_for_one_recheck() {
+        let fixture = AgentFixture::new(30_000, 25, None, Vec::new(), None);
+        let session_id = fixture.seed_session();
+        let prepared = fixture.agent.prepared_compaction_for(&session_id);
+        let snapshot = fixture.current_messages(&session_id);
+        let pending = prepared
+            .begin_pass(&snapshot, &session_id)
+            .expect("pending");
+        prepared.finish_pass(&pending, held_summary_outcome(snapshot.len()));
+
+        let takeback = fixture
+            .agent
+            .take_back_last_user_turn(&session_id)
+            .expect("takeback")
+            .expect("user exchange");
+        assert!(takeback.removed_rows > 0);
+
+        let cut = fixture.current_messages(&session_id);
+        assert!(cut.len() < snapshot.len());
+        let fresh = prepared
+            .begin_pass(&cut, &session_id)
+            .expect("the cut transcript can be prepared");
+        assert!(prepared.is_pass_running(&fresh));
+        assert!(lock(&prepared.state).entry.is_none());
+        prepared.discard();
     }
 
     #[tokio::test]

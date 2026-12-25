@@ -333,10 +333,14 @@ fn parse_disabled_connectors(value: &Value) -> Option<BTreeSet<String>> {
 }
 
 /// Candidate portal slugs for a requested tool, in resolution order.
+///
+/// Uppercasing uses Unicode rules, exactly like
+/// [`crate::connector_search::format_connector_name`], so non-ASCII connector
+/// slugs compose and resolve consistently.
 #[must_use]
 pub fn vendor_slug_candidates(connector: &str, tool: &str) -> [String; 2] {
     [
-        format!("{}_{}", connector.to_ascii_uppercase(), tool),
+        format!("{}_{}", connector.to_uppercase(), tool),
         tool.to_owned(),
     ]
 }
