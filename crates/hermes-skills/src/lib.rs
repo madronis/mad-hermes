@@ -85,7 +85,7 @@ pub use revoked::{
 };
 pub use secret_prompt::{
     RequiredEnvCapture, RequiredEnvEntry, SECRET_PROMPT_TIMEOUT_S, SecretPromptRun,
-    binds_turn_secret_callback, capture_required_environment_variables,
+    binds_turn_secret_callback, capture_required_environment_variables, no_user_can_answer,
 };
 pub use stat_cache::{
     DeclaredNameStatCache, FileStamp, FilesystemTypeResolver, LOCAL_POSIX_FILESYSTEMS,
