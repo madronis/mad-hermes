@@ -119,32 +119,35 @@ fn names_credential(candidate: &str) -> bool {
     !trimmed.is_empty() && (is_sensitive_root(trimmed) || is_unseparated_sensitive_form(trimmed))
 }
 
-/// Whether a lowercased, separator-normalized segment names a credential.
+/// Whether a lowercased snake_case or kebab-case segment names a credential.
 fn is_sensitive_root(segment: &str) -> bool {
-    matches!(
-        segment,
-        "api_key"
-            | "token"
-            | "secret"
-            | "password"
-            | "authorization"
-            | "credential"
-            | "credentials"
-            | "private_key"
-            | "passphrase"
-            | "cookie"
-            | "api-key"
-    ) || segment.ends_with("_api_key")
-        || segment.ends_with("_token")
-        || segment.ends_with("_secret")
-        || segment.ends_with("_password")
-        || segment.ends_with("_private_key")
-        || segment.ends_with("_passphrase")
-        || segment.ends_with("_cookie")
-        || segment.ends_with("-api-key")
-        || segment.ends_with("-token")
-        || segment.ends_with("-secret")
-        || segment.ends_with("-password")
+    const ROOTS: [&str; 15] = [
+        "api_key",
+        "token",
+        "secret",
+        "password",
+        "authorization",
+        "credential",
+        "credentials",
+        "private_key",
+        "signing_key",
+        "encryption_key",
+        "secret_key",
+        "master_key",
+        "passphrase",
+        "auth_header",
+        "cookie",
+    ];
+    let snake = segment.replace('-', "_");
+    ROOTS.iter().any(|&root| is_sensitive_form(&snake, root))
+}
+
+/// Match a bare sensitive root or a form suffixed after `_` or `-`.
+fn is_sensitive_form(segment: &str, root: &str) -> bool {
+    segment == root
+        || segment
+            .strip_suffix(root)
+            .is_some_and(|prefix| prefix.ends_with('_') || prefix.ends_with('-'))
 }
 
 /// Whether a lowercased segment is a known credential name spelled without separators.
@@ -176,12 +179,7 @@ fn is_unseparated_sensitive_form(segment: &str) -> bool {
         "sessiontoken",
         "masterkey",
     ];
-    ROOTS.iter().any(|&root| {
-        segment == root
-            || segment
-                .strip_suffix(root)
-                .is_some_and(|prefix| prefix.ends_with('_') || prefix.ends_with('-'))
-    })
+    ROOTS.iter().any(|&root| is_sensitive_form(segment, root))
 }
 
 /// Split camelCase / PascalCase word boundaries into a normalized snake-case form.
@@ -907,6 +905,94 @@ mod tests {
         assert!(is_sensitive_key("authheader"));
         assert!(is_sensitive_key("signingkey"));
         assert!(!is_sensitive_key("tokenlist"));
+    }
+
+    #[test]
+    fn detects_sensitive_snake_and_kebab_key_forms() {
+        let roots = [
+            "api_key",
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "bearer_token",
+            "client_secret",
+            "private_key",
+            "signing_key",
+            "encryption_key",
+            "passphrase",
+            "auth_header",
+            "x_api_key",
+            "secret_key",
+            "db_password",
+            "user_password",
+            "auth_token",
+            "jwt_token",
+            "oauth_token",
+            "csrf_token",
+            "session_cookie",
+            "session_token",
+            "master_key",
+            "token",
+            "secret",
+            "password",
+            "authorization",
+            "credential",
+            "credentials",
+            "cookie",
+        ];
+        for root in roots {
+            let kebab = root.replace('_', "-");
+            let kebab_prefixed = format!("app-{kebab}");
+            for key in [
+                root.to_owned(),
+                format!("app_{root}"),
+                kebab,
+                kebab_prefixed,
+            ] {
+                assert!(is_sensitive_key(&key), "undetected key: {key}");
+            }
+        }
+
+        for key in [
+            "SECRET_KEY",
+            "jwt_signing_key",
+            "aws_secret_key",
+            "app-master-key",
+            "x-auth-header",
+            "-private-key",
+            "-passphrase",
+            "-cookie",
+            "-credential",
+            "-credentials",
+            "_credential",
+            "_credentials",
+            "-authorization",
+            "_authorization",
+        ] {
+            assert!(is_sensitive_key(key), "undetected key: {key}");
+        }
+    }
+
+    #[test]
+    fn preserves_benign_key_lookalikes() {
+        for key in [
+            "public_key",
+            "public-key",
+            "max_tokens",
+            "max-tokens",
+            "token_count",
+            "token-count",
+            "sort_key",
+            "sort-key",
+            "key_id",
+            "key-id",
+            "prompt_tokens",
+            "token_budget",
+            "tokens",
+            "my_api_keys",
+        ] {
+            assert!(!is_sensitive_key(key), "benign key redacted: {key}");
+        }
     }
 
     #[test]

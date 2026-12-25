@@ -1255,11 +1255,7 @@ fn run_session_export(
         MAX_SESSION_EXPORT_MESSAGES,
         MAX_SESSION_EXPORT_BYTES,
     )?;
-    if page.has_more {
-        return Err(HermesError::Validation(
-            "session transcript exceeds the export size limit".to_owned(),
-        ));
-    }
+    ensure_export_page_within_limits(&page)?;
     let rendered = render_session_export(&session, &page.messages, format, secrets)?;
     if rendered.len() > MAX_SESSION_EXPORT_BYTES.saturating_mul(2) {
         return Err(HermesError::Validation(
@@ -1388,8 +1384,9 @@ fn require_session(
 /// Approximate serialized footprint of one transcript message.
 ///
 /// Mirrors the storage layer's `approx_message_bytes` estimator (content,
-/// reasoning, tool calls, tool call ids, names, uids, display kinds, and image
-/// payloads) so CLI-side transcript limits match the SQL-level byte bounding.
+/// reasoning, tool calls, tool call ids, names, uids, display kinds, display
+/// metadata, and image/audio payloads) so CLI-side transcript limits match the
+/// SQL-level byte bounding.
 fn approx_session_message_bytes(message: &Message) -> usize {
     let tool_bytes: usize = message
         .tool_calls
@@ -1407,6 +1404,18 @@ fn approx_session_message_bytes(message: &Message) -> usize {
             .saturating_add(image.data_base64.len())
             .saturating_add(image.detail.as_ref().map_or(0, String::len))
     });
+    let audio_bytes = message.audio.iter().fold(0usize, |total, audio| {
+        total
+            .saturating_add(audio.media_type.len())
+            .saturating_add(audio.data_base64.len())
+    });
+    let display_metadata_bytes = message.display_metadata.as_ref().map_or(0, |metadata| {
+        metadata.iter().fold(0usize, |total, (key, value)| {
+            total
+                .saturating_add(key.len())
+                .saturating_add(serde_json::to_string(value).map_or(0, |json| json.len()))
+        })
+    });
     message
         .content
         .len()
@@ -1415,16 +1424,28 @@ fn approx_session_message_bytes(message: &Message) -> usize {
         .saturating_add(message.name.as_ref().map_or(0, String::len))
         .saturating_add(message.uid.as_ref().map_or(0, String::len))
         .saturating_add(message.display_kind.as_ref().map_or(0, String::len))
+        .saturating_add(display_metadata_bytes)
         .saturating_add(tool_bytes)
         .saturating_add(image_bytes)
+        .saturating_add(audio_bytes)
+}
+
+/// Fail closed before rendering when a bounded page exceeds the export limits.
+fn ensure_export_page_within_limits(page: &MessagePage) -> HermesResult<()> {
+    ensure_session_page_within_limits(page, "export")
 }
 
 /// Fail closed when a bounded transcript page still exceeds either show limit.
+fn ensure_show_page_within_limits(page: &MessagePage) -> HermesResult<()> {
+    ensure_session_page_within_limits(page, "show")
+}
+
+/// Check the footprint and row count retained by the bounded transcript pager.
 ///
 /// `load_messages_page_bounded` always retains a first row even when that row
 /// alone exceeds the byte budget, so `has_more` alone cannot detect a single
 /// oversized message; the returned footprint and row count are re-checked here.
-fn ensure_show_page_within_limits(page: &MessagePage) -> HermesResult<()> {
+fn ensure_session_page_within_limits(page: &MessagePage, operation: &str) -> HermesResult<()> {
     let transcript_bytes = page
         .messages
         .iter()
@@ -1434,9 +1455,9 @@ fn ensure_show_page_within_limits(page: &MessagePage) -> HermesResult<()> {
         || page.messages.len() > MAX_SESSION_EXPORT_MESSAGES
         || transcript_bytes > MAX_SESSION_EXPORT_BYTES
     {
-        return Err(HermesError::Validation(
-            "session transcript exceeds the show size limit".to_owned(),
-        ));
+        return Err(HermesError::Validation(format!(
+            "session transcript exceeds the {operation} size limit"
+        )));
     }
     Ok(())
 }
@@ -9182,6 +9203,116 @@ mod wave34_security_tests {
         let error = execute(&cli, &mut json_buf).await.unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)), "{error}");
         assert_eq!(json_buf, Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn sessions_export_fails_closed_on_single_oversized_message() {
+        let home = tempfile::tempdir().unwrap();
+        let store = wave_store(home.path());
+        wave_session(&store, "sess-export-one-huge", "ExportOneHuge");
+        // The pager retains this single oversized row with `has_more == false`.
+        // Export must reject its footprint before JSON or Markdown rendering.
+        store
+            .append_message(
+                &SessionId("sess-export-one-huge".to_owned()),
+                &Message::user("z".repeat(MAX_SESSION_EXPORT_BYTES + 1)),
+            )
+            .unwrap();
+        drop(store);
+
+        for format in ["json", "markdown"] {
+            let cli = wave_cli(
+                home.path(),
+                &[
+                    "sessions",
+                    "export",
+                    "sess-export-one-huge",
+                    "--format",
+                    format,
+                ],
+            );
+            let mut buf = Vec::new();
+            let error = execute(&cli, &mut buf).await.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    HermesError::Validation(message)
+                        if message == "session transcript exceeds the export size limit"
+                ),
+                "{format}: {error}"
+            );
+            assert!(
+                buf.is_empty(),
+                "no {format} transcript bytes may be printed after a size-limit failure"
+            );
+        }
+    }
+
+    fn oversized_display_metadata_message() -> Message {
+        let mut message = Message::user("small");
+        message.display_metadata = json!({
+            "blob": "m".repeat(MAX_SESSION_EXPORT_BYTES + 1),
+        })
+        .as_object()
+        .cloned();
+        message
+    }
+
+    #[tokio::test]
+    async fn sessions_bounds_count_display_metadata_before_rendering() {
+        let home = tempfile::tempdir().unwrap();
+        let store = wave_store(home.path());
+        wave_session(&store, "sess-meta-huge", "MetaHuge");
+        // A small body with oversized display metadata must be rejected on the
+        // transcript footprint, not rendered as if the metadata were weightless.
+        store
+            .append_message(
+                &SessionId("sess-meta-huge".to_owned()),
+                &oversized_display_metadata_message(),
+            )
+            .unwrap();
+        drop(store);
+
+        for format in ["json", "markdown"] {
+            let cli = wave_cli(
+                home.path(),
+                &["sessions", "export", "sess-meta-huge", "--format", format],
+            );
+            let mut buf = Vec::new();
+            let error = execute(&cli, &mut buf).await.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    HermesError::Validation(message)
+                        if message == "session transcript exceeds the export size limit"
+                ),
+                "{format}: {error}"
+            );
+            assert!(
+                buf.is_empty(),
+                "no {format} transcript bytes may be printed after a size-limit failure"
+            );
+        }
+
+        let cli = wave_cli(
+            home.path(),
+            &["--json", "sessions", "show", "sess-meta-huge"],
+        );
+        let mut buf = Vec::new();
+        let error = execute(&cli, &mut buf).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Validation(message)
+                    if message == "session transcript exceeds the show size limit"
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            buf,
+            Vec::<u8>::new(),
+            "no transcript bytes may be printed after a size-limit failure"
+        );
     }
 
     #[test]
