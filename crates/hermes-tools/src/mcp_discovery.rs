@@ -254,7 +254,7 @@ impl<D: ?Sized + ProfileDiscovery> DiscoveryState<D> {
     }
 }
 
-struct CoordinatorInner<D: ?Sized> {
+struct CoordinatorInner<D: ?Sized + ProfileDiscovery> {
     discovery: Arc<D>,
     slots: Arc<Semaphore>,
     state: Mutex<DiscoveryState<D>>,
@@ -345,7 +345,7 @@ where
             tracing::info!(profile = %profile.name, "MCP tool discovery starting");
             let outcome = tokio::select! {
                 biased;
-                _ = control.stopped() => Err(DiscoveryError::Stopped),
+                () = control.stopped() => Err(DiscoveryError::Stopped),
                 outcome = discovery.discover(&profile, &control) => outcome,
             };
             inner.finish(&record, outcome, started);
@@ -439,12 +439,12 @@ where
 }
 
 /// Coordinator of the MCP discovery owed to the profiles a gateway serves.
-pub struct McpDiscoveryCoordinator<D: ?Sized> {
+pub struct McpDiscoveryCoordinator<D: ?Sized + ProfileDiscovery> {
     inner: Arc<CoordinatorInner<D>>,
     notice_after: Duration,
 }
 
-impl<D: ?Sized> Clone for McpDiscoveryCoordinator<D> {
+impl<D: ?Sized + ProfileDiscovery> Clone for McpDiscoveryCoordinator<D> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -525,7 +525,7 @@ where
     /// profile's first turn waits for that profile alone.
     pub fn start(&self, batch: DiscoveryBatch<D>) -> DiscoveryTask {
         DiscoveryTask {
-            handle: tokio::spawn(batch.run()),
+            handle: Some(tokio::spawn(batch.run())),
         }
     }
 
@@ -570,15 +570,15 @@ where
         loop {
             tokio::select! {
                 biased;
-                _ = &mut told, if !told_seen => {
+                () = &mut told, if !told_seen => {
                     told_seen = true;
                     if running.is_interrupted() {
                         return DiscoveryWait::Interrupted;
                     }
                 }
-                _ = &mut stopped => return DiscoveryWait::Stopped,
-                _ = &mut ended => break,
-                _ = &mut notice, if !noticed => {
+                () = &mut stopped => return DiscoveryWait::Stopped,
+                () = &mut ended => break,
+                () = &mut notice, if !noticed => {
                     noticed = true;
                     on_status(self.inner.wait_notice(&running.profile));
                 }
@@ -653,7 +653,7 @@ fn settled(record: &BootDiscovery) -> DiscoveryWait {
 }
 
 /// The discoveries owed by one call to queue, each bound to the record that call queued.
-pub struct DiscoveryBatch<D: ?Sized> {
+pub struct DiscoveryBatch<D: ?Sized + ProfileDiscovery> {
     inner: Arc<CoordinatorInner<D>>,
     records: Vec<(ProfileKey, Arc<BootDiscovery>)>,
 }
@@ -678,6 +678,7 @@ where
         async move {
             guard.wait_for_records().await;
             guard.finished = true;
+            assert!(guard.finished);
         }
     }
 
@@ -715,13 +716,13 @@ where
 
 /// Ends every owed discovery when the batch it belongs to is dropped before it ran to the
 /// end, then forgets the records that batch queued.
-struct BatchGuard<D: ?Sized> {
+struct BatchGuard<D: ?Sized + ProfileDiscovery> {
     inner: Arc<CoordinatorInner<D>>,
     records: Vec<(ProfileKey, Arc<BootDiscovery>)>,
     finished: bool,
 }
 
-impl<D: ?Sized> Drop for BatchGuard<D> {
+impl<D: ?Sized + ProfileDiscovery> Drop for BatchGuard<D> {
     fn drop(&mut self) {
         if !self.finished {
             // The gateway is stopping, with or without turns to interrupt: a discovery
@@ -739,30 +740,36 @@ impl<D: ?Sized> Drop for BatchGuard<D> {
 /// Dropping the task ends its batch the same way a gateway stop does.
 #[derive(Debug)]
 pub struct DiscoveryTask {
-    handle: JoinHandle<()>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl DiscoveryTask {
     /// End the batch as a gateway stop does: the discoveries it still owes never start,
     /// and the ones connecting are told to end.
     pub fn stop(&self) {
-        self.handle.abort();
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
     }
 
     /// Whether the batch has ended.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.handle.is_finished()
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Wait for the batch to end.
-    pub async fn join(self) {
-        let _ = self.handle.await;
+    pub async fn join(mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
     }
 }
 
 impl Drop for DiscoveryTask {
     fn drop(&mut self) {
-        self.handle.abort();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
     }
 }

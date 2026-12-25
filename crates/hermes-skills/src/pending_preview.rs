@@ -1070,11 +1070,11 @@ fn resolve_preview_owner(
         .find(|(_, label)| label.as_deref() == Some(name))
     {
         let canonical = aliases
-            .entry(path.to_path_buf())
+            .entry(path.clone())
             .or_insert_with(|| name.to_owned())
             .clone();
         return Some(PreviewOwner {
-            path: path.to_path_buf(),
+            path: path.clone(),
             canonical,
         });
     }
@@ -1298,7 +1298,7 @@ fn batch_pending_diff(
             .and_then(|manager| resolve_preview_owner(manager, &op.name, &labels, &mut aliases));
         let mut resolved = op.clone();
         if let Some(owner) = &owner {
-            resolved.name = owner.canonical.clone();
+            resolved.name.clone_from(&owner.canonical);
         }
         if let Some(label) = resolved
             .file_path

@@ -345,11 +345,11 @@ impl PatchHistory {
             return None;
         }
         let mut matches = content.match_indices(old_text);
-        let (start, matched) = matches.next()?;
+        let (start, found) = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        let end = start.saturating_add(matched.len());
+        let end = start.saturating_add(found.len());
         let left = content
             .get(..start)
             .and_then(|head| head.rfind('\n'))
@@ -359,9 +359,7 @@ impl PatchHistory {
             tail.find('\n')
                 .map_or(content.len(), |index| search_from.saturating_add(index))
         });
-        let Some(block) = content.get(left..right) else {
-            return None;
-        };
+        let block = content.get(left..right)?;
         let block = block.trim_end_matches('\r');
         if block.is_empty() {
             return None;

@@ -5952,7 +5952,10 @@ pub fn build_router_strict_session_create(
     router_from_runtime(runtime_from_gateway(&state, hermes_home, None, true))
 }
 
-fn resolve_state_home(state: &GatewayState, hermes_home: Option<&std::path::Path>) -> Option<PathBuf> {
+fn resolve_state_home(
+    state: &GatewayState,
+    hermes_home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
     hermes_home.map(std::path::Path::to_path_buf).or_else(|| {
         state
             .agent

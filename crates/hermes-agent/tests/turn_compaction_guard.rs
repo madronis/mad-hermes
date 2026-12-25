@@ -1387,6 +1387,7 @@ async fn deepseek_reasoner_paused_turn_skips_compaction_without_catalog_output_r
             context_window: Some(128_000),
             model: Some("deepseek-reasoner"),
             wide_tool_description_chars: Some(216_000),
+            ..HarnessTuning::default()
         },
     )?;
     let session = harness.agent.new_session("deepseek-reasoner", "test")?;

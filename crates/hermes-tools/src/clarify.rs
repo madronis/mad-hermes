@@ -152,9 +152,7 @@ fn coerce_multi_select(entry: &ClarifyEntry, text: &str) -> Option<String> {
         } else {
             match_label(&token, &entry.choices)
         };
-        let Some(label) = label else {
-            return None;
-        };
+        let label = label?;
         if !selected.contains(&label) {
             selected.push(label);
         }

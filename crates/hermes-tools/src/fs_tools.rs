@@ -2051,7 +2051,7 @@ fn fuzzy_match_count(
     let mut matches = 0_usize;
     let mut first = None;
     for start in 0..=lines.len().saturating_sub(body_count) {
-        let matched = needle
+        let found = needle
             .bodies
             .iter()
             .enumerate()
@@ -2060,7 +2060,7 @@ fn fuzzy_match_count(
                     .get(start.saturating_add(offset))
                     .is_some_and(|line| match_line(line, needle_body, trim_indent))
             });
-        if matched {
+        if found {
             matches = matches.saturating_add(1);
             if first.is_none() {
                 first = Some(start);

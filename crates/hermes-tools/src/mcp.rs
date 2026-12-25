@@ -1552,22 +1552,19 @@ pub fn claim_stdio_children(
         if !delay.is_zero() {
             pause(*delay);
         }
-        pending = pending
-            .into_iter()
-            .filter_map(|pid| match environment(pid) {
-                None => None,
-                Some(vars) if vars.is_empty() => Some(pid),
-                Some(vars) => {
-                    if vars
-                        .get(MCP_STDIO_SPAWN_ID_ENV)
-                        .is_some_and(|tag| tag.as_str() == spawn_tag.as_str())
-                    {
-                        matched.insert(pid);
-                    }
-                    None
+        pending.retain(|&pid| match environment(pid) {
+            None => false,
+            Some(vars) if vars.is_empty() => true,
+            Some(vars) => {
+                if vars
+                    .get(MCP_STDIO_SPAWN_ID_ENV)
+                    .is_some_and(|tag| tag.as_str() == spawn_tag.as_str())
+                {
+                    matched.insert(pid);
                 }
-            })
-            .collect();
+                false
+            }
+        });
     }
     if matched.len() == 1 {
         matched

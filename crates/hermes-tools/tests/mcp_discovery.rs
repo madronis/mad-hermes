@@ -36,7 +36,8 @@ const LIMIT: Duration = Duration::from_secs(30);
 /// the test and stays runnable again. The body receives the profile's name and a
 /// discovery control of its own.
 macro_rules! step {
-    ($name:ident, $control:ident, [$($captured:ident),* $(,)?], $body:expr) => {
+    ($name:ident, $control:ident, [$($captured:ident),* $(,)?], $body:expr) => {{
+        $( let $captured = $captured.clone(); )*
         move |profile: &DiscoveryProfile, control: &DiscoveryControl| {
             $( let $captured = $captured.clone(); )*
             let $name = profile.name().to_owned();
@@ -44,7 +45,7 @@ macro_rules! step {
             let future: DiscoveryFuture = Box::pin(async move { $body });
             future
         }
-    };
+    }};
 }
 
 /// A server a scripted discovery connected, which counts when it is released.
@@ -282,7 +283,7 @@ async fn a_failed_profile_goes_without_servers_and_the_others_still_connect() {
     });
     let coordinator = scripted(Arc::new(step));
 
-    coordinator.queue(profiles).run().await;
+    coordinator.queue(profiles.clone()).run().await;
 
     assert_eq!(connected(&coordinator, &profiles[0].key()), None);
     assert_eq!(connected(&coordinator, &profiles[1].key()), Some(1));
@@ -454,15 +455,15 @@ async fn a_stop_ends_the_wait_of_that_turn_alone() {
 
     let batch = coordinator.start(coordinator.queue([profile.clone()]));
     assert_eq!(announced(&mut entered_rx).await, "p0");
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let stopped_turn = spawn_wait(
         coordinator.clone(),
         profile.clone(),
-        latched(stopped),
+        latched(cancel_rx),
         |_| {},
     );
 
-    stop.send(()).unwrap();
+    cancel_tx.send(()).unwrap();
     assert_eq!(stopped_turn.await.unwrap(), DiscoveryWait::Stopped);
     assert!(
         coordinator.owes_boot_discovery(&key),
@@ -837,7 +838,7 @@ fn a_child_is_claimed_once_its_environment_names_the_spawn() {
             vec![Duration::from_millis(5)],
         ),
         (
-            vec![empty.clone(), empty, empty, named(&tag)],
+            vec![empty.clone(), empty.clone(), empty, named(&tag)],
             BTreeSet::from([42]),
             whole.clone(),
         ),
@@ -1074,7 +1075,7 @@ fn a_claim_on_real_children_takes_the_tagged_one_and_no_other() {
         &tag,
         || candidates.clone(),
         proc_child_environment,
-        |delay| std::thread::sleep(delay),
+        std::thread::sleep,
     );
 
     assert_eq!(claimed, BTreeSet::from([tagged.id()]));
