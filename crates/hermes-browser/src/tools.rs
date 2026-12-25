@@ -4643,6 +4643,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_follow_up_frame_that_never_reached_the_model_is_not_evidence() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        let tool = follow_up_tool(&backend);
+        let click = json!({"action": "left_click", "x": 4, "y": 5, "capture_after": true});
+
+        // The first frame was captured, but the model has not received it.
+        let first = tool.execute(click.clone(), &ctx).await.unwrap();
+        assert_eq!(first.metadata["image_base64"], PNG_FRAME_A);
+
+        // So the identical frame is delivered again instead of being noted as
+        // already shown, under a ticket of its own, and nothing is recorded.
+        let second = tool.execute(click.clone(), &ctx).await.unwrap();
+        assert_eq!(second.metadata["image_base64"], PNG_FRAME_A);
+        assert_eq!(second.metadata.get("screen_unchanged"), None);
+        assert_ne!(delivery_ticket(&first), delivery_ticket(&second));
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+
+        // A missing observation is reported again every time. It never turns
+        // into a note that an earlier frame is still in view.
+        backend.set_capture(Capture::Empty);
+        for _ in 0..2 {
+            let missing = tool.execute(click.clone(), &ctx).await.unwrap();
+            assert_eq!(
+                missing.metadata["observation_error"],
+                "Follow-up capture showed no image or controls"
+            );
+            assert_eq!(missing.metadata["hint"], MISSING_OBSERVATION_HINT);
+            assert_eq!(missing.metadata.get("screen_unchanged"), None);
+        }
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 0);
+
+        // Only a frame the model received is evidence for the next action.
+        backend.set_capture(Capture::Frame(PNG_FRAME_A));
+        let shown = tool.execute(click.clone(), &ctx).await.unwrap();
+        assert_eq!(shown.metadata["image_base64"], PNG_FRAME_A);
+        assert!(
+            tool.confirm_delivered_screenshot(ctx.session_id.as_str(), &delivery_ticket(&shown))
+        );
+        let unchanged = tool.execute(click, &ctx).await.unwrap();
+        assert_eq!(unchanged.metadata["screen_unchanged"], true);
+        assert_eq!(tool.screenshot_ledger().tracked_sessions(), 1);
+    }
+
+    #[tokio::test]
     async fn a_lost_input_reply_is_reported_instead_of_a_plain_success() {
         let directory = TempDir::new().unwrap();
         let ctx = test_context(directory.path(), SecretScope::in_memory());
