@@ -8,6 +8,7 @@
 pub mod arg_validation;
 pub mod connector_effects;
 pub mod connector_read;
+pub mod connector_search;
 pub mod connector_targets;
 pub mod cronjob_consent;
 pub mod cronjob_turn_proposals;
@@ -29,6 +30,7 @@ pub mod web_tools;
 pub use arg_validation::*;
 pub use connector_effects::*;
 pub use connector_read::*;
+pub use connector_search::*;
 pub use connector_targets::*;
 pub use cronjob_consent::*;
 pub use cronjob_turn_proposals::*;
