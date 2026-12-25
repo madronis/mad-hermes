@@ -1,11 +1,13 @@
 //! Supervised native platform loops mounted inside the gateway.
 //!
-//! Fourteen platforms run a native loop next to their relay webhook route:
+//! Fifteen platforms run a native loop next to their relay webhook route:
 //!
 //! - IRC keeps a registered TLS client connection (plaintext only to a literal
 //!   loopback bouncer) and answers `PRIVMSG` traffic on the same socket.
 //! - SimpleX keeps a WebSocket connection to a loopback SimpleX CLI and
 //!   answers `newChatItem` events with `/s` send commands.
+//! - Signal polls bounded signal-cli SSE batches and resumes their event cursor.
+//! - Email can poll IMAP4rev1 unseen mail and deliver threaded SMTP replies.
 //! - DingTalk, Feishu, WeCom, SMS (Twilio), Email, Google Chat, LINE,
 //!   BlueBubbles, ntfy, Weixin, QQ, and Home Assistant accept signed or
 //!   authenticated vendor callbacks on `POST /native/webhooks/{platform}`
@@ -39,8 +41,12 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use hermes_core::{
     ApprovalAudience, ApprovalChoice, HermesError, HermesResult, SecretScope, SessionId,
 };
-use hermes_platforms::email::EmailRfc5322Message;
+use hermes_platforms::adapter::OutboundMessage;
+use hermes_platforms::email::{
+    EmailRfc5322Message, ImapClient, ImapConfig, SmtpClient, SmtpConfig, SmtpMessage,
+};
 use hermes_platforms::feishu::FeishuReservedWebhook;
+use hermes_platforms::google_chat::GoogleChatServiceAccountConfig;
 use hermes_platforms::irc::{IrcNativeClient, validate_irc_target, validate_nick};
 use hermes_platforms::simplex::{
     SIMPLEX_MAX_MESSAGE_CHARS, SIMPLEX_MAX_RPC_FRAME_BYTES, build_simplex_jsonrpc_send,
@@ -50,9 +56,10 @@ use hermes_platforms::{
     BlueBubblesAdapter, BlueBubblesConfig, DeliveryLedger, DingTalkAdapter, DingTalkConfig,
     EmailAdapter, EmailConfig, EmailInbound, FeishuAdapter, FeishuCallbackReplay, FeishuConfig,
     GoogleChatAdapter, GoogleChatConfig, HomeAssistantAdapter, HomeAssistantConfig, InboundMessage,
-    IrcConfig, IrcMessage, LineAdapter, LineConfig, NtfyAdapter, NtfyConfig, QqAdapter,
-    QqCallbackReplay, QqConfig, SimpleXAdapter, SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter,
-    WecomConfig, WeixinAdapter, WeixinCallbackReplay, WeixinConfig,
+    IrcConfig, IrcMessage, LineAdapter, LineConfig, NtfyAdapter, NtfyConfig, PlatformAdapter,
+    QqAdapter, QqCallbackReplay, QqConfig, SignalAdapter, SignalConfig, SimpleXAdapter,
+    SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter, WecomConfig, WeixinAdapter,
+    WeixinCallbackReplay, WeixinConfig,
 };
 use hermes_security::{PairingGate, Redactor};
 use serde_json::{Value, json};
@@ -97,6 +104,10 @@ const NATIVE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
 const NATIVE_TURN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const NATIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const NATIVE_LOOP_STOP_TIMEOUT: Duration = Duration::from_secs(6);
+const SIGNAL_POLL_MAX_EVENTS: usize = 32;
+const SIGNAL_POLL_TIMEOUT: Duration = Duration::from_secs(25);
+const MAILBOX_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const NATIVE_POLL_IDLE_DELAY: Duration = Duration::from_millis(100);
 // Twice the WeCom signature freshness window plus one second, so a tuple
 // cannot be replayed while its timestamp still verifies, including the
 // inclusive 600-second boundary.
@@ -124,9 +135,11 @@ const NATIVE_APPROVER_DENIED_NOTICE: &str =
 const NATIVE_APPROVALS_UNSUPPORTED_NOTICE: &str =
     "Approval policy changes are not available on this platform; no approval state was changed.";
 
-/// One of the fourteen platforms served by a native gateway loop.
+/// One of the fifteen platforms served by a native gateway loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeLoopPlatform {
+    /// Signal SSE deliveries with signal-cli REST replies.
+    Signal,
     /// DingTalk robot callbacks with REST replies.
     DingTalk,
     /// Feishu / Lark event callbacks with REST replies.
@@ -135,7 +148,7 @@ pub enum NativeLoopPlatform {
     Wecom,
     /// Twilio SMS callbacks with REST replies.
     Sms,
-    /// Email gateway deliveries with threaded REST replies.
+    /// Email gateway and IMAP deliveries with threaded REST or SMTP replies.
     Email,
     /// Registered IRC client connection.
     Irc,
@@ -159,7 +172,8 @@ pub enum NativeLoopPlatform {
 
 impl NativeLoopPlatform {
     /// Every native loop platform in canonical registry order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
+        Self::Signal,
         Self::DingTalk,
         Self::Feishu,
         Self::Wecom,
@@ -179,6 +193,7 @@ impl NativeLoopPlatform {
     /// Canonical registry slug.
     pub const fn slug(self) -> &'static str {
         match self {
+            Self::Signal => "signal",
             Self::DingTalk => "dingtalk",
             Self::Feishu => "feishu",
             Self::Wecom => "wecom",
@@ -199,6 +214,7 @@ impl NativeLoopPlatform {
     /// Human-readable platform name.
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::Signal => "Signal",
             Self::DingTalk => "DingTalk",
             Self::Feishu => "Feishu",
             Self::Wecom => "WeCom",
@@ -230,6 +246,7 @@ impl NativeLoopPlatform {
     /// derived from an outbound secret, as it is for BlueBubbles.
     pub const fn required_keys(self) -> &'static [&'static str] {
         match self {
+            Self::Signal => &["SIGNAL_HTTP_URL", "SIGNAL_ACCOUNT"],
             Self::DingTalk => &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"],
             Self::Feishu => &[
                 "FEISHU_APP_ID",
@@ -281,11 +298,42 @@ impl NativeLoopPlatform {
     }
 
     /// Optional keys read when the loop mounts.
+    ///
+    /// `EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM=true` is unsafe on public
+    /// internet mailboxes because it permits forged sender addresses. It is
+    /// reserved for isolated internal MTAs and tests; every other mailbox must
+    /// configure `EMAIL_IMAP_AUTH_SERV_ID` for per-message DMARC verification.
     pub const fn optional_keys(self) -> &'static [&'static str] {
         match self {
+            Self::Signal => &[
+                "SIGNAL_BEARER_TOKEN",
+                "SIGNAL_BASIC_USER",
+                "SIGNAL_BASIC_PASS",
+            ],
             Self::Feishu => &["FEISHU_API_BASE"],
             Self::Irc => &["IRC_PORT", "IRC_SERVER_PASSWORD", "IRC_SASL_PASSWORD"],
-            Self::GoogleChat => &["GOOGLE_CHAT_API_BASE"],
+            Self::GoogleChat => &[
+                "GOOGLE_CHAT_API_BASE",
+                "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+                "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+                "GOOGLE_CHAT_PRIVATE_KEY_ID",
+                "GOOGLE_CHAT_TOKEN_URI",
+            ],
+            Self::Email => &[
+                "EMAIL_TRUST_FROM_HEADER",
+                "EMAIL_IMAP_HOST",
+                "EMAIL_IMAP_PORT",
+                "EMAIL_IMAP_USER",
+                "EMAIL_IMAP_PASSWORD",
+                "EMAIL_IMAP_MAILBOX",
+                "EMAIL_SMTP_HOST",
+                "EMAIL_SMTP_PORT",
+                "EMAIL_SMTP_USER",
+                "EMAIL_SMTP_PASSWORD",
+                "EMAIL_SMTP_STARTTLS",
+                "EMAIL_IMAP_AUTH_SERV_ID",
+                "EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM",
+            ],
             Self::Line => &["LINE_API_BASE"],
             Self::Ntfy => &["NTFY_AUTH_TOKEN"],
             Self::Wecom => &["WECOM_ENCODING_AES_KEY"],
@@ -293,7 +341,6 @@ impl NativeLoopPlatform {
             Self::Qq => &["QQ_API_BASE", "QQ_TOKEN_URL"],
             Self::DingTalk
             | Self::Sms
-            | Self::Email
             | Self::Simplex
             | Self::BlueBubbles
             | Self::HomeAssistant => &[],
@@ -311,6 +358,13 @@ impl NativeLoopPlatform {
     /// treats a complete outbound-only key set as an outbound-only deployment.
     pub const fn activation_keys(self) -> &'static [&'static str] {
         match self {
+            Self::Signal => &[
+                "SIGNAL_HTTP_URL",
+                "SIGNAL_ACCOUNT",
+                "SIGNAL_BEARER_TOKEN",
+                "SIGNAL_BASIC_USER",
+                "SIGNAL_BASIC_PASS",
+            ],
             Self::DingTalk => &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"],
             Self::Feishu => &[
                 "FEISHU_APP_ID",
@@ -327,7 +381,23 @@ impl NativeLoopPlatform {
                 "WECOM_ENCODING_AES_KEY",
             ],
             Self::Sms => &["SMS_WEBHOOK_URL"],
-            Self::Email => &["EMAIL_API_BASE", "EMAIL_API_KEY", "EMAIL_FROM_ADDRESS"],
+            Self::Email => &[
+                "EMAIL_API_BASE",
+                "EMAIL_API_KEY",
+                "EMAIL_FROM_ADDRESS",
+                "EMAIL_IMAP_HOST",
+                "EMAIL_IMAP_PORT",
+                "EMAIL_IMAP_USER",
+                "EMAIL_IMAP_PASSWORD",
+                "EMAIL_IMAP_MAILBOX",
+                "EMAIL_SMTP_HOST",
+                "EMAIL_SMTP_PORT",
+                "EMAIL_SMTP_USER",
+                "EMAIL_SMTP_PASSWORD",
+                "EMAIL_SMTP_STARTTLS",
+                "EMAIL_IMAP_AUTH_SERV_ID",
+                "EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM",
+            ],
             Self::Irc => &[
                 "IRC_SERVER",
                 "IRC_NICK",
@@ -341,6 +411,10 @@ impl NativeLoopPlatform {
                 "GOOGLE_CHAT_API_BASE",
                 "GOOGLE_CHAT_BEARER_TOKEN",
                 "GOOGLE_CHAT_WEBHOOK_TOKEN",
+                "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+                "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+                "GOOGLE_CHAT_PRIVATE_KEY_ID",
+                "GOOGLE_CHAT_TOKEN_URI",
             ],
             Self::Line => &[
                 "LINE_CHANNEL_ACCESS_TOKEN",
@@ -389,9 +463,9 @@ impl NativeLoopPlatform {
     /// unmounted. Home Assistant mounts when its callback token appears with
     /// at least one native-only credential, or when its native-only pair is
     /// only partially configured; relay-only and complete outbound-only
-    /// deployments stay unmounted. Google Chat mounts only when both its
-    /// API bearer credential and its callback token are present, so
-    /// outbound-only and relay-only deployments stay unmounted. Weixin mounts
+    /// deployments stay unmounted. Google Chat mounts with a static bearer and
+    /// callback token, a service-account key set and callback token, or a partial
+    /// native configuration that must fail closed. Weixin mounts
     /// when its native-only callback token or API base appears, or when its
     /// app credentials are only partially configured; a complete app pair
     /// without the callback token stays outbound-only. QQ mounts when its
@@ -424,6 +498,14 @@ impl NativeLoopPlatform {
                 secrets.get("GOOGLE_CHAT_API_BASE").is_some()
                     || (secrets.get("GOOGLE_CHAT_BEARER_TOKEN").is_some()
                         && secrets.get("GOOGLE_CHAT_WEBHOOK_TOKEN").is_some())
+                    || [
+                        "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+                        "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+                        "GOOGLE_CHAT_PRIVATE_KEY_ID",
+                        "GOOGLE_CHAT_TOKEN_URI",
+                    ]
+                    .iter()
+                    .any(|key| secrets.get(key).is_some())
             }
             Self::Weixin => {
                 secrets.get("WEIXIN_API_BASE").is_some()
@@ -450,6 +532,11 @@ impl NativeLoopPlatform {
     /// log line, and reply produced by the loop.
     pub const fn secret_keys(self) -> &'static [&'static str] {
         match self {
+            Self::Signal => &[
+                "SIGNAL_BEARER_TOKEN",
+                "SIGNAL_BASIC_USER",
+                "SIGNAL_BASIC_PASS",
+            ],
             Self::DingTalk => &["DINGTALK_ACCESS_TOKEN", "DINGTALK_SIGNING_SECRET"],
             Self::Feishu => &[
                 "FEISHU_APP_SECRET",
@@ -462,10 +549,20 @@ impl NativeLoopPlatform {
                 "WECOM_ENCODING_AES_KEY",
             ],
             Self::Sms => &["TWILIO_AUTH_TOKEN"],
-            Self::Email => &["EMAIL_API_KEY", "EMAIL_WEBHOOK_TOKEN"],
+            Self::Email => &[
+                "EMAIL_API_KEY",
+                "EMAIL_WEBHOOK_TOKEN",
+                "EMAIL_IMAP_PASSWORD",
+                "EMAIL_SMTP_PASSWORD",
+            ],
             Self::Irc => &["IRC_SERVER_PASSWORD", "IRC_SASL_PASSWORD"],
             Self::Simplex => &[],
-            Self::GoogleChat => &["GOOGLE_CHAT_BEARER_TOKEN", "GOOGLE_CHAT_WEBHOOK_TOKEN"],
+            Self::GoogleChat => &[
+                "GOOGLE_CHAT_BEARER_TOKEN",
+                "GOOGLE_CHAT_WEBHOOK_TOKEN",
+                "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+                "GOOGLE_CHAT_PRIVATE_KEY_ID",
+            ],
             Self::Line => &["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"],
             Self::BlueBubbles => &["BLUEBUBBLES_SERVER_PASSWORD", "BLUEBUBBLES_WEBHOOK_TOKEN"],
             Self::Ntfy => &["NTFY_AUTH_TOKEN", "NTFY_WEBHOOK_TOKEN"],
@@ -497,13 +594,13 @@ impl NativeLoopPlatform {
             Self::Weixin => Some("/native/webhooks/weixin"),
             Self::Qq => Some("/native/webhooks/qq"),
             Self::HomeAssistant => Some("/native/webhooks/home_assistant"),
-            Self::Irc | Self::Simplex => None,
+            Self::Signal | Self::Irc | Self::Simplex => None,
         }
     }
 
-    /// Whether the loop keeps a long-lived client socket.
+    /// Whether the loop keeps a client transport rather than a callback route.
     pub const fn is_socket_loop(self) -> bool {
-        matches!(self, Self::Irc | Self::Simplex)
+        matches!(self, Self::Signal | Self::Irc | Self::Simplex)
     }
 
     /// Chat kind used for session isolation and approval audiences.
@@ -521,6 +618,7 @@ impl NativeLoopPlatform {
     /// with the account.
     pub fn chat_type(self, channel_id: &str) -> &'static str {
         let shared = match self {
+            Self::Signal => channel_id.starts_with("group:"),
             Self::Irc => channel_id.starts_with('#') || channel_id.starts_with('&'),
             Self::Simplex => channel_id.starts_with('#'),
             Self::DingTalk | Self::Feishu | Self::Ntfy | Self::HomeAssistant | Self::GoogleChat => {
@@ -942,6 +1040,18 @@ impl fmt::Debug for SimplexLoopConfig {
             .field("address", &self.address)
             .finish_non_exhaustive()
     }
+}
+
+struct SignalLoopConfig {
+    adapter: SignalAdapter,
+    max_events: usize,
+    poll_timeout: Duration,
+}
+
+struct EmailMailboxLoopConfig {
+    imap: ImapClient,
+    smtp: SmtpClient,
+    poll_interval: Duration,
 }
 
 /// Fresh per-process secret for adapter-internal pairing gates and the
@@ -1392,8 +1502,10 @@ impl NativePushAdapter {
 
 /// Validated native loop configuration, built before the gateway starts.
 pub struct NativeLoopConfig {
+    signal: Option<SignalLoopConfig>,
     irc: Option<IrcLoopConfig>,
     simplex: Option<SimplexLoopConfig>,
+    email_mailbox: Option<EmailMailboxLoopConfig>,
     push: BTreeMap<NativeLoopPlatform, NativePushAdapter>,
     redaction: SecretScope,
     replay_ledger_path: Option<PathBuf>,
@@ -1418,8 +1530,10 @@ impl NativeLoopConfig {
     /// An empty configuration that mounts no loop.
     pub fn new() -> Self {
         Self {
+            signal: None,
             irc: None,
             simplex: None,
+            email_mailbox: None,
             push: BTreeMap::new(),
             redaction: SecretScope::in_memory(),
             replay_ledger_path: None,
@@ -1433,10 +1547,11 @@ impl NativeLoopConfig {
     /// [`NativeLoopPlatform::activation_keys`] entry is present. LINE,
     /// BlueBubbles, ntfy, Home Assistant, Google Chat, Weixin, and QQ
     /// deliberately leave complete outbound-only or relay-only credential
-    /// sets unmounted. A requested loop must have every
-    /// [`NativeLoopPlatform::required_keys`] entry and valid values; Email
-    /// additionally requires `EMAIL_TRUST_FROM_HEADER=true`. Startup fails
-    /// closed otherwise, and the error names keys but never values.
+    /// sets unmounted. A requested loop must have every key in the selected
+    /// authentication mode's required set and valid values. Email additionally
+    /// requires `EMAIL_TRUST_FROM_HEADER=true` and either a trusted MTA identity
+    /// or the explicitly unsafe isolated-mailbox opt-in. Startup fails closed
+    /// otherwise, and the error names keys but never values.
     pub fn from_secret_scope(secrets: &SecretScope) -> HermesResult<Self> {
         let mut config = Self::new();
         for platform in NativeLoopPlatform::ALL {
@@ -1450,8 +1565,39 @@ impl NativeLoopConfig {
             if !platform.is_requested(secrets) {
                 continue;
             }
-            let missing: Vec<&str> = platform
-                .required_keys()
+            let required_keys: &[&str] = match platform {
+                NativeLoopPlatform::Signal
+                    if secrets.get("SIGNAL_BASIC_USER").is_some()
+                        || secrets.get("SIGNAL_BASIC_PASS").is_some() =>
+                {
+                    &[
+                        "SIGNAL_HTTP_URL",
+                        "SIGNAL_ACCOUNT",
+                        "SIGNAL_BASIC_USER",
+                        "SIGNAL_BASIC_PASS",
+                    ]
+                }
+                NativeLoopPlatform::GoogleChat
+                    if google_chat_service_account_requested(secrets) =>
+                {
+                    &[
+                        "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+                        "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+                        "GOOGLE_CHAT_WEBHOOK_TOKEN",
+                    ]
+                }
+                NativeLoopPlatform::Email if email_mailbox_requested(secrets) => &[
+                    "EMAIL_IMAP_HOST",
+                    "EMAIL_IMAP_USER",
+                    "EMAIL_IMAP_PASSWORD",
+                    "EMAIL_SMTP_HOST",
+                    "EMAIL_SMTP_USER",
+                    "EMAIL_SMTP_PASSWORD",
+                    "EMAIL_FROM_ADDRESS",
+                ],
+                _ => platform.required_keys(),
+            };
+            let missing: Vec<&str> = required_keys
                 .iter()
                 .copied()
                 .filter(|key| secrets.get(key).is_none())
@@ -1485,6 +1631,10 @@ impl NativeLoopConfig {
                 .ok_or_else(|| HermesError::Config(format!("{key} is not set")))
         };
         match platform {
+            NativeLoopPlatform::Signal => {
+                self.insert_signal(signal_loop_from_secrets(secrets)?);
+                Ok(())
+            }
             NativeLoopPlatform::DingTalk => self.insert_dingtalk(DingTalkConfig::new(
                 value("DINGTALK_ACCESS_TOKEN")?.as_str(),
                 value("DINGTALK_SIGNING_SECRET")?.as_str(),
@@ -1521,16 +1671,7 @@ impl NativeLoopConfig {
                 )?
                 .with_webhook_url(value("SMS_WEBHOOK_URL")?.as_str())?,
             ),
-            NativeLoopPlatform::Email => self.insert_email(
-                EmailConfig::new_with_private_access(
-                    value("EMAIL_API_BASE")?.as_str(),
-                    value("EMAIL_FROM_ADDRESS")?.as_str(),
-                    value("EMAIL_API_KEY")?.as_str(),
-                    value("EMAIL_WEBHOOK_TOKEN")?.as_str(),
-                    false,
-                )?,
-                secret_flag_enabled(secrets, "EMAIL_TRUST_FROM_HEADER"),
-            ),
+            NativeLoopPlatform::Email => self.load_email(secrets),
             NativeLoopPlatform::Irc => {
                 self.irc = Some(irc_loop_from_secrets(secrets)?);
                 Ok(())
@@ -1539,16 +1680,7 @@ impl NativeLoopConfig {
                 self.simplex = Some(SimplexLoopConfig::new(value("SIMPLEX_WS_URL")?.as_str())?);
                 Ok(())
             }
-            NativeLoopPlatform::GoogleChat => {
-                let mut google_chat =
-                    GoogleChatConfig::new(value("GOOGLE_CHAT_BEARER_TOKEN")?.as_str())?;
-                if let Some(base) = secrets.get("GOOGLE_CHAT_API_BASE") {
-                    google_chat = google_chat.with_api_base(base.as_str())?;
-                }
-                self.insert_google_chat(
-                    google_chat.with_webhook_token(value("GOOGLE_CHAT_WEBHOOK_TOKEN")?.as_str())?,
-                )
-            }
+            NativeLoopPlatform::GoogleChat => self.load_google_chat(secrets),
             NativeLoopPlatform::Weixin => {
                 let mut weixin = WeixinConfig::new(
                     value("WEIXIN_APP_ID")?.as_str(),
@@ -1617,17 +1749,84 @@ impl NativeLoopConfig {
         }
     }
 
+    fn load_email(&mut self, secrets: &SecretScope) -> HermesResult<()> {
+        if email_mailbox_requested(secrets) {
+            return self.insert_email_mailbox(email_mailbox_from_secrets(secrets)?);
+        }
+        let value = |key: &str| {
+            secrets
+                .get(key)
+                .ok_or_else(|| HermesError::Config(format!("{key} is not set")))
+        };
+        self.insert_email(
+            EmailConfig::new_with_private_access(
+                value("EMAIL_API_BASE")?.as_str(),
+                value("EMAIL_FROM_ADDRESS")?.as_str(),
+                value("EMAIL_API_KEY")?.as_str(),
+                value("EMAIL_WEBHOOK_TOKEN")?.as_str(),
+                false,
+            )?,
+            secret_flag_enabled(secrets, "EMAIL_TRUST_FROM_HEADER"),
+        )
+    }
+
+    fn load_google_chat(&mut self, secrets: &SecretScope) -> HermesResult<()> {
+        if secrets.get("GOOGLE_CHAT_BEARER_TOKEN").is_some()
+            && google_chat_service_account_requested(secrets)
+        {
+            return Err(HermesError::Config(
+                "GOOGLE_CHAT_BEARER_TOKEN cannot be combined with GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL, GOOGLE_CHAT_PRIVATE_KEY_PEM, GOOGLE_CHAT_PRIVATE_KEY_ID, or GOOGLE_CHAT_TOKEN_URI"
+                    .to_owned(),
+            ));
+        }
+        let value = |key: &str| {
+            secrets
+                .get(key)
+                .ok_or_else(|| HermesError::Config(format!("{key} is not set")))
+        };
+        if google_chat_service_account_requested(secrets) {
+            let base = secrets.get("GOOGLE_CHAT_API_BASE").map_or_else(
+                || hermes_platforms::google_chat::DEFAULT_GOOGLE_CHAT_API_BASE.to_owned(),
+                |base| base.as_str().to_owned(),
+            );
+            let google_chat = GoogleChatConfig::new_service_account_only(base)?
+                .with_webhook_token(value("GOOGLE_CHAT_WEBHOOK_TOKEN")?.as_str())?;
+            let mut service_account = GoogleChatServiceAccountConfig::new(
+                value("GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL")?.as_str(),
+                value("GOOGLE_CHAT_PRIVATE_KEY_PEM")?.as_str(),
+            )?;
+            if let Some(key_id) = secrets.get("GOOGLE_CHAT_PRIVATE_KEY_ID") {
+                service_account = service_account.with_private_key_id(key_id.as_str())?;
+            }
+            if let Some(token_uri) = secrets.get("GOOGLE_CHAT_TOKEN_URI") {
+                service_account = service_account.with_token_uri(token_uri.as_str())?;
+            }
+            return self.insert_google_chat_service_account(google_chat, service_account);
+        }
+        let mut google_chat = GoogleChatConfig::new(value("GOOGLE_CHAT_BEARER_TOKEN")?.as_str())?;
+        if let Some(base) = secrets.get("GOOGLE_CHAT_API_BASE") {
+            google_chat = google_chat.with_api_base(base.as_str())?;
+        }
+        self.insert_google_chat(
+            google_chat.with_webhook_token(value("GOOGLE_CHAT_WEBHOOK_TOKEN")?.as_str())?,
+        )
+    }
+
+    fn insert_signal(&mut self, config: SignalLoopConfig) {
+        self.signal = Some(config);
+    }
+
     fn insert_dingtalk(&mut self, config: DingTalkConfig) -> HermesResult<()> {
         config.register_redaction(&mut self.redaction)?;
         let adapter = DingTalkAdapter::new(config, adapter_internal_secret())?;
-        self.insert_push(NativePushAdapter::DingTalk(Box::new(adapter)));
+        self.insert_push(NativePushAdapter::DingTalk(Box::new(adapter)))?;
         Ok(())
     }
 
     fn insert_feishu(&mut self, config: FeishuConfig) -> HermesResult<()> {
         config.register_redaction(&mut self.redaction)?;
         let adapter = FeishuAdapter::new(config, adapter_internal_secret())?;
-        self.insert_push(NativePushAdapter::Feishu(Box::new(adapter)));
+        self.insert_push(NativePushAdapter::Feishu(Box::new(adapter)))?;
         Ok(())
     }
 
@@ -1636,7 +1835,7 @@ impl NativeLoopConfig {
         let adapter = WecomAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::Wecom(Box::new(NativeWecom::new(
             adapter,
-        ))));
+        ))))?;
         Ok(())
     }
 
@@ -1648,11 +1847,16 @@ impl NativeLoopConfig {
         }
         config.register_redaction(&mut self.redaction)?;
         let adapter = SmsAdapter::new(config, adapter_internal_secret())?;
-        self.insert_push(NativePushAdapter::Sms(Box::new(adapter)));
+        self.insert_push(NativePushAdapter::Sms(Box::new(adapter)))?;
         Ok(())
     }
 
     fn insert_email(&mut self, config: EmailConfig, trust_from_header: bool) -> HermesResult<()> {
+        if self.email_mailbox.is_some() {
+            return Err(HermesError::Config(
+                "Email HTTP and mailbox modes cannot both be mounted".to_owned(),
+            ));
+        }
         if !trust_from_header {
             return Err(HermesError::Config(
                 "the native Email loop requires EMAIL_TRUST_FROM_HEADER=true so the authenticated email gateway's From address can become the sender identity".to_owned(),
@@ -1660,14 +1864,29 @@ impl NativeLoopConfig {
         }
         config.register_redaction(&mut self.redaction)?;
         let adapter = EmailAdapter::new(config, adapter_internal_secret())?;
-        self.insert_push(NativePushAdapter::Email(Box::new(adapter)));
+        self.insert_push(NativePushAdapter::Email(Box::new(adapter)))?;
+        Ok(())
+    }
+
+    fn insert_email_mailbox(&mut self, config: EmailMailboxLoopConfig) -> HermesResult<()> {
+        if self.email_mailbox.is_some() || self.push.contains_key(&NativeLoopPlatform::Email) {
+            return Err(HermesError::Config(
+                "Email HTTP and mailbox modes cannot both be mounted".to_owned(),
+            ));
+        }
+        if !config.imap.config().trust_from_header() {
+            return Err(HermesError::Config(
+                "the native Email mailbox loop requires EMAIL_TRUST_FROM_HEADER=true to trust the From header".to_owned(),
+            ));
+        }
+        self.email_mailbox = Some(config);
         Ok(())
     }
 
     fn insert_line(&mut self, config: LineConfig) -> HermesResult<()> {
         config.register_redaction(&mut self.redaction)?;
         let adapter = LineAdapter::new(config, adapter_internal_secret())?;
-        self.insert_push(NativePushAdapter::Line(Box::new(NativeLine::new(adapter))));
+        self.insert_push(NativePushAdapter::Line(Box::new(NativeLine::new(adapter))))?;
         Ok(())
     }
 
@@ -1676,7 +1895,7 @@ impl NativeLoopConfig {
         let adapter = BlueBubblesAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::BlueBubbles(Box::new(
             NativeBlueBubbles::new(adapter),
-        )));
+        )))?;
         Ok(())
     }
 
@@ -1689,7 +1908,7 @@ impl NativeLoopConfig {
         }
         config.register_redaction(&mut self.redaction)?;
         let adapter = NtfyAdapter::new(config)?;
-        self.insert_push(NativePushAdapter::Ntfy(Box::new(NativeNtfy::new(adapter))));
+        self.insert_push(NativePushAdapter::Ntfy(Box::new(NativeNtfy::new(adapter))))?;
         Ok(())
     }
 
@@ -1698,7 +1917,7 @@ impl NativeLoopConfig {
         let adapter = HomeAssistantAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::HomeAssistant(Box::new(
             NativeHomeAssistant::new(adapter),
-        )));
+        )))?;
         Ok(())
     }
 
@@ -1713,7 +1932,31 @@ impl NativeLoopConfig {
         let adapter = GoogleChatAdapter::new(config, adapter_internal_secret())?;
         self.insert_push(NativePushAdapter::GoogleChat(Box::new(
             NativeGoogleChat::new(adapter),
-        )));
+        )))?;
+        Ok(())
+    }
+
+    fn insert_google_chat_service_account(
+        &mut self,
+        config: GoogleChatConfig,
+        service_account: GoogleChatServiceAccountConfig,
+    ) -> HermesResult<()> {
+        if !config.has_webhook_token() {
+            return Err(HermesError::Config(
+                "the native Google Chat loop requires GOOGLE_CHAT_WEBHOOK_TOKEN to authenticate callbacks"
+                    .to_owned(),
+            ));
+        }
+        config.register_redaction(&mut self.redaction)?;
+        service_account.register_redaction(&mut self.redaction)?;
+        let adapter = GoogleChatAdapter::from_service_account(
+            config,
+            service_account,
+            adapter_internal_secret(),
+        )?;
+        self.insert_push(NativePushAdapter::GoogleChat(Box::new(
+            NativeGoogleChat::new(adapter),
+        )))?;
         Ok(())
     }
 
@@ -1728,7 +1971,7 @@ impl NativeLoopConfig {
         }
         config.register_redaction(&mut self.redaction)?;
         let adapter = WeixinAdapter::new(config, adapter_internal_secret())?;
-        self.insert_push(NativePushAdapter::Weixin(Box::new(adapter)));
+        self.insert_push(NativePushAdapter::Weixin(Box::new(adapter)))?;
         Ok(())
     }
 
@@ -1749,12 +1992,32 @@ impl NativeLoopConfig {
             config.with_validation_challenge(true),
             adapter_internal_secret(),
         )?;
-        self.insert_push(NativePushAdapter::Qq(Box::new(adapter)));
+        self.insert_push(NativePushAdapter::Qq(Box::new(adapter)))?;
         Ok(())
     }
 
-    fn insert_push(&mut self, adapter: NativePushAdapter) {
-        self.push.insert(adapter.platform(), adapter);
+    fn insert_push(&mut self, adapter: NativePushAdapter) -> HermesResult<()> {
+        let platform = adapter.platform();
+        if self.push.contains_key(&platform) {
+            return Err(HermesError::Config(format!(
+                "native {} push adapter is already mounted",
+                platform.display_name()
+            )));
+        }
+        self.push.insert(platform, adapter);
+        Ok(())
+    }
+
+    /// Mount the Signal SSE polling loop with an explicit configuration.
+    pub fn with_signal(mut self, config: SignalConfig) -> HermesResult<Self> {
+        config.register_redaction(&mut self.redaction)?;
+        let adapter = SignalAdapter::new_with_gateway_managed_pairing(config)?;
+        self.insert_signal(SignalLoopConfig {
+            adapter,
+            max_events: SIGNAL_POLL_MAX_EVENTS,
+            poll_timeout: SIGNAL_POLL_TIMEOUT,
+        });
+        Ok(self)
     }
 
     /// Mount the DingTalk loop with an explicit configuration.
@@ -1793,6 +2056,24 @@ impl NativeLoopConfig {
         Ok(self)
     }
 
+    /// Mount the native IMAP polling and SMTP delivery loop.
+    pub fn with_email_mailbox(
+        mut self,
+        imap_config: ImapConfig,
+        smtp_config: SmtpConfig,
+    ) -> HermesResult<Self> {
+        imap_config.register_redaction(&mut self.redaction)?;
+        smtp_config.register_redaction(&mut self.redaction)?;
+        let imap = ImapClient::new_with_gateway_managed_pairing(imap_config)?;
+        let smtp = SmtpClient::new(smtp_config)?;
+        self.insert_email_mailbox(EmailMailboxLoopConfig {
+            imap,
+            smtp,
+            poll_interval: MAILBOX_POLL_INTERVAL,
+        })?;
+        Ok(self)
+    }
+
     /// Mount the LINE Messaging API loop with an explicit configuration.
     pub fn with_line(mut self, config: LineConfig) -> HermesResult<Self> {
         self.insert_line(config)?;
@@ -1821,6 +2102,16 @@ impl NativeLoopConfig {
     /// must carry the callback verification token.
     pub fn with_google_chat(mut self, config: GoogleChatConfig) -> HermesResult<Self> {
         self.insert_google_chat(config)?;
+        Ok(self)
+    }
+
+    /// Mount Google Chat with service-account-only outbound authentication.
+    pub fn with_google_chat_service_account(
+        mut self,
+        config: GoogleChatConfig,
+        service_account: GoogleChatServiceAccountConfig,
+    ) -> HermesResult<Self> {
+        self.insert_google_chat_service_account(config, service_account)?;
         Ok(self)
     }
 
@@ -1865,8 +2156,12 @@ impl NativeLoopConfig {
         NativeLoopPlatform::ALL
             .into_iter()
             .filter(|platform| match platform {
+                NativeLoopPlatform::Signal => self.signal.is_some(),
                 NativeLoopPlatform::Irc => self.irc.is_some(),
                 NativeLoopPlatform::Simplex => self.simplex.is_some(),
+                NativeLoopPlatform::Email => {
+                    self.email_mailbox.is_some() || self.push.contains_key(platform)
+                }
                 push => self.push.contains_key(push),
             })
             .collect()
@@ -1874,7 +2169,11 @@ impl NativeLoopConfig {
 
     /// Whether no loop is mounted.
     pub fn is_empty(&self) -> bool {
-        self.irc.is_none() && self.simplex.is_none() && self.push.is_empty()
+        self.signal.is_none()
+            && self.irc.is_none()
+            && self.simplex.is_none()
+            && self.email_mailbox.is_none()
+            && self.push.is_empty()
     }
 }
 
@@ -1882,6 +2181,186 @@ fn secret_flag_enabled(secrets: &SecretScope, key: &str) -> bool {
     secrets.get(key).is_some_and(|value| {
         let trimmed = value.trim();
         trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+fn any_secret_key(secrets: &SecretScope, keys: &[&str]) -> bool {
+    keys.iter().any(|key| secrets.get(key).is_some())
+}
+
+fn google_chat_service_account_requested(secrets: &SecretScope) -> bool {
+    any_secret_key(
+        secrets,
+        &[
+            "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+            "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+            "GOOGLE_CHAT_PRIVATE_KEY_ID",
+            "GOOGLE_CHAT_TOKEN_URI",
+        ],
+    )
+}
+
+fn email_mailbox_requested(secrets: &SecretScope) -> bool {
+    any_secret_key(
+        secrets,
+        &[
+            "EMAIL_IMAP_HOST",
+            "EMAIL_IMAP_PORT",
+            "EMAIL_IMAP_USER",
+            "EMAIL_IMAP_PASSWORD",
+            "EMAIL_IMAP_MAILBOX",
+            "EMAIL_SMTP_HOST",
+            "EMAIL_SMTP_PORT",
+            "EMAIL_SMTP_USER",
+            "EMAIL_SMTP_PASSWORD",
+            "EMAIL_SMTP_STARTTLS",
+            "EMAIL_IMAP_AUTH_SERV_ID",
+            "EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM",
+        ],
+    )
+}
+
+fn email_http_requested(secrets: &SecretScope) -> bool {
+    any_secret_key(
+        secrets,
+        &["EMAIL_API_BASE", "EMAIL_API_KEY", "EMAIL_WEBHOOK_TOKEN"],
+    )
+}
+
+fn native_optional_port(secrets: &SecretScope, key: &str) -> HermesResult<Option<u16>> {
+    match secrets.get(key) {
+        Some(raw) => raw
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                HermesError::Config(format!("{key} must be a TCP port between 1 and 65535"))
+            }),
+        None => Ok(None),
+    }
+}
+
+fn signal_loop_from_secrets(secrets: &SecretScope) -> HermesResult<SignalLoopConfig> {
+    if secrets.get("SIGNAL_WEBHOOK_TOKEN").is_some()
+        && (secrets.get("SIGNAL_HTTP_URL").is_some() || secrets.get("SIGNAL_ACCOUNT").is_some())
+    {
+        return Err(HermesError::Config(
+            "SIGNAL_WEBHOOK_TOKEN cannot be combined with SIGNAL_HTTP_URL or SIGNAL_ACCOUNT"
+                .to_owned(),
+        ));
+    }
+    let value = |key: &str| {
+        secrets
+            .get(key)
+            .ok_or_else(|| HermesError::Config(format!("{key} is not set")))
+    };
+    let bearer = secrets.get("SIGNAL_BEARER_TOKEN");
+    let basic_user = secrets.get("SIGNAL_BASIC_USER");
+    let basic_pass = secrets.get("SIGNAL_BASIC_PASS");
+    if bearer.is_some() && (basic_user.is_some() || basic_pass.is_some()) {
+        return Err(HermesError::Config(
+            "SIGNAL_BEARER_TOKEN cannot be combined with SIGNAL_BASIC_USER or SIGNAL_BASIC_PASS"
+                .to_owned(),
+        ));
+    }
+    let config = match (bearer, basic_user, basic_pass) {
+        (Some(token), None, None) => SignalConfig::new_with_bearer_token(
+            value("SIGNAL_HTTP_URL")?.as_str(),
+            value("SIGNAL_ACCOUNT")?.as_str(),
+            token.as_str(),
+            false,
+        )?,
+        (None, Some(username), Some(password)) => SignalConfig::new_with_basic_auth(
+            value("SIGNAL_HTTP_URL")?.as_str(),
+            value("SIGNAL_ACCOUNT")?.as_str(),
+            username.as_str(),
+            password.as_str(),
+            false,
+        )?,
+        (None, None, None) => SignalConfig::new(
+            value("SIGNAL_HTTP_URL")?.as_str(),
+            value("SIGNAL_ACCOUNT")?.as_str(),
+        )?,
+        _ => {
+            return Err(HermesError::Config(
+                "SIGNAL_BASIC_USER and SIGNAL_BASIC_PASS must be set together".to_owned(),
+            ));
+        }
+    };
+    let adapter = SignalAdapter::new_with_gateway_managed_pairing(config)?;
+    Ok(SignalLoopConfig {
+        adapter,
+        max_events: SIGNAL_POLL_MAX_EVENTS,
+        poll_timeout: SIGNAL_POLL_TIMEOUT,
+    })
+}
+
+fn email_mailbox_from_secrets(secrets: &SecretScope) -> HermesResult<EmailMailboxLoopConfig> {
+    if email_http_requested(secrets) {
+        return Err(HermesError::Config(
+            "EMAIL_API_BASE, EMAIL_API_KEY, and EMAIL_WEBHOOK_TOKEN cannot be combined with EMAIL_IMAP_HOST, EMAIL_IMAP_USER, EMAIL_IMAP_PASSWORD, EMAIL_SMTP_HOST, EMAIL_SMTP_USER, or EMAIL_SMTP_PASSWORD"
+                .to_owned(),
+        ));
+    }
+    let value = |key: &str| {
+        secrets
+            .get(key)
+            .ok_or_else(|| HermesError::Config(format!("{key} is not set")))
+    };
+    let trust_from_header = secret_flag_enabled(secrets, "EMAIL_TRUST_FROM_HEADER");
+    let authserv_id = secrets.get("EMAIL_IMAP_AUTH_SERV_ID");
+    let allow_unauthenticated_from =
+        secret_flag_enabled(secrets, "EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM");
+    if authserv_id.is_some() == allow_unauthenticated_from {
+        return Err(HermesError::Config(
+            "Email mailbox requires exactly one of EMAIL_IMAP_AUTH_SERV_ID or the explicitly unsafe EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM=true"
+                .to_owned(),
+        ));
+    }
+    let mut imap_config = ImapConfig::new(
+        value("EMAIL_IMAP_HOST")?.as_str(),
+        value("EMAIL_IMAP_USER")?.as_str(),
+        value("EMAIL_IMAP_PASSWORD")?.as_str(),
+    )?
+    .with_trust_from_header(trust_from_header);
+    if let Some(authserv_id) = authserv_id {
+        imap_config = imap_config.with_authserv_id(authserv_id.as_str())?;
+    } else {
+        imap_config = imap_config.with_allow_unauthenticated_from(true);
+    }
+    if let Some(port) = native_optional_port(secrets, "EMAIL_IMAP_PORT")? {
+        imap_config = imap_config.with_port(port)?;
+    }
+    if let Some(mailbox) = secrets.get("EMAIL_IMAP_MAILBOX") {
+        imap_config = imap_config.with_mailbox(mailbox.as_str())?;
+    }
+    let from_address = value("EMAIL_FROM_ADDRESS")?;
+    let mut smtp_config = if secret_flag_enabled(secrets, "EMAIL_SMTP_STARTTLS") {
+        SmtpConfig::new_starttls(
+            value("EMAIL_SMTP_HOST")?.as_str(),
+            value("EMAIL_SMTP_USER")?.as_str(),
+            value("EMAIL_SMTP_PASSWORD")?.as_str(),
+            from_address.as_str(),
+        )?
+    } else {
+        SmtpConfig::new(
+            value("EMAIL_SMTP_HOST")?.as_str(),
+            value("EMAIL_SMTP_USER")?.as_str(),
+            value("EMAIL_SMTP_PASSWORD")?.as_str(),
+            from_address.as_str(),
+        )?
+    };
+    if let Some(port) = native_optional_port(secrets, "EMAIL_SMTP_PORT")? {
+        smtp_config = smtp_config.with_port(port)?;
+    }
+    let imap = ImapClient::new_with_gateway_managed_pairing(imap_config)?;
+    let smtp = SmtpClient::new(smtp_config)?;
+    Ok(EmailMailboxLoopConfig {
+        imap,
+        smtp,
+        poll_interval: MAILBOX_POLL_INTERVAL,
     })
 }
 
@@ -2058,6 +2537,14 @@ fn warn_replay_ledger_load(error: &HermesError, redaction: &SecretScope) {
     );
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeDispatchOutcome {
+    Handled(Option<String>),
+    DroppedUnauthorized,
+    Duplicate,
+    Retryable,
+}
+
 struct NativeDispatcher {
     handler: Arc<dyn NativeTurnHandler>,
     senders: NativeSenderPolicy,
@@ -2067,28 +2554,40 @@ struct NativeDispatcher {
 }
 
 impl NativeDispatcher {
-    /// Authorize and run one inbound message, returning the reply to send.
-    ///
-    /// Pairing requests use the bounded ingress queue but never touch the
-    /// shared replay cache or durable ledger before the gate accepts a code.
-    /// Every other sender is authorized before an event identifier may claim
-    /// durable replay capacity.
+    /// Authorize and run one inbound message for a push or socket caller.
     async fn dispatch(&self, turn: &NativeInboundTurn) -> Option<String> {
+        match self.dispatch_polled(turn).await {
+            NativeDispatchOutcome::Handled(reply) => reply,
+            NativeDispatchOutcome::Retryable => Some(NATIVE_BUSY_NOTICE.to_owned()),
+            NativeDispatchOutcome::DroppedUnauthorized | NativeDispatchOutcome::Duplicate => None,
+        }
+    }
+
+    /// Run one polled message without consuming replay state before capacity.
+    async fn dispatch_polled(&self, turn: &NativeInboundTurn) -> NativeDispatchOutcome {
         let action = control_action(&turn.text);
         if let ControlAction::Pair(code) = &action {
-            return Some(
+            return NativeDispatchOutcome::Handled(Some(
                 self.senders
                     .pair(turn.platform, &turn.sender_id, code)
                     .to_owned(),
-            );
+            ));
         }
         if !self.senders.is_authorized(turn.platform, &turn.sender_id) {
             tracing::debug!(
                 platform = turn.platform.slug(),
                 "dropping a native-loop message from an unpaired sender"
             );
-            return None;
+            return NativeDispatchOutcome::DroppedUnauthorized;
         }
+        let _permit = if matches!(action, ControlAction::None | ControlAction::Discard) {
+            let Ok(permit) = Arc::clone(&self.turn_permits).try_acquire_owned() else {
+                return NativeDispatchOutcome::Retryable;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         if let Some(event_id) = turn.event_id.as_deref() {
             match self.replay.claim(turn.platform.slug(), event_id) {
                 Ok(true) => {}
@@ -2097,27 +2596,19 @@ impl NativeDispatcher {
                         platform = turn.platform.slug(),
                         "dropping a replayed native-loop callback"
                     );
-                    return None;
+                    return NativeDispatchOutcome::Duplicate;
                 }
                 Err(error) => {
                     tracing::warn!(
                         platform = turn.platform.slug(),
                         error = %self.redact_log(&error.to_string()),
-                        "refusing native-loop callback without a durable replay ledger"
+                        "deferring native-loop callback without a durable replay ledger"
                     );
-                    return None;
+                    return NativeDispatchOutcome::Retryable;
                 }
             }
         }
-        let _permit = if matches!(action, ControlAction::None | ControlAction::Discard) {
-            let Ok(permit) = Arc::clone(&self.turn_permits).try_acquire_owned() else {
-                return Some(NATIVE_BUSY_NOTICE.to_owned());
-            };
-            Some(permit)
-        } else {
-            None
-        };
-        match self.handler.handle_turn(turn).await {
+        let reply = match self.handler.handle_turn(turn).await {
             Ok(reply) => {
                 let reply = self.redaction.redact(&reply);
                 (!reply.trim().is_empty()).then_some(reply)
@@ -2133,7 +2624,8 @@ impl NativeDispatcher {
                 );
                 Some(NATIVE_FAILURE_NOTICE.to_owned())
             }
-        }
+        };
+        NativeDispatchOutcome::Handled(reply)
     }
 
     fn redact_log(&self, text: &str) -> String {
@@ -2144,8 +2636,10 @@ impl NativeDispatcher {
 /// A mounted set of native loops, ready to run beside the gateway server.
 pub struct NativeLoopSupervisor {
     dispatcher: Arc<NativeDispatcher>,
+    signal: Option<SignalLoopConfig>,
     irc: Option<IrcLoopConfig>,
     simplex: Option<SimplexLoopConfig>,
+    email_mailbox: Option<EmailMailboxLoopConfig>,
     push_loops: Vec<NativePushLoop>,
     ingress: Option<Router>,
     platforms: Vec<NativeLoopPlatform>,
@@ -2180,8 +2674,10 @@ impl NativeLoopSupervisor {
     ) -> Self {
         let platforms = config.platforms();
         let NativeLoopConfig {
+            signal,
             irc,
             simplex,
+            email_mailbox,
             push,
             redaction,
             replay_ledger_path,
@@ -2223,8 +2719,10 @@ impl NativeLoopSupervisor {
         });
         Self {
             dispatcher,
+            signal,
             irc,
             simplex,
+            email_mailbox,
             push_loops,
             ingress,
             platforms,
@@ -2281,14 +2779,32 @@ impl NativeLoopSupervisor {
     pub async fn run(self, shutdown: watch::Receiver<bool>) -> HermesResult<()> {
         let Self {
             dispatcher,
+            signal,
             irc,
             simplex,
+            email_mailbox,
             push_loops,
             platforms,
             ..
         } = self;
         let (stop_sender, stop_receiver) = watch::channel(false);
         let mut loops: JoinSet<(NativeLoopPlatform, HermesResult<()>)> = JoinSet::new();
+        if let Some(config) = signal {
+            let dispatcher = Arc::clone(&dispatcher);
+            let stop = stop_receiver.clone();
+            loops.spawn(async move {
+                let outcome = run_signal_loop(config, dispatcher, stop).await;
+                (NativeLoopPlatform::Signal, outcome)
+            });
+        }
+        if let Some(config) = email_mailbox {
+            let dispatcher = Arc::clone(&dispatcher);
+            let stop = stop_receiver.clone();
+            loops.spawn(async move {
+                let outcome = run_email_mailbox_loop(config, dispatcher, stop).await;
+                (NativeLoopPlatform::Email, outcome)
+            });
+        }
         if let Some(config) = irc {
             let dispatcher = Arc::clone(&dispatcher);
             let stop = stop_receiver.clone();
@@ -2384,11 +2900,7 @@ async fn wait_for_native_shutdown(shutdown: &mut watch::Receiver<bool>) {
 async fn native_backoff(shutdown: &mut watch::Receiver<bool>, delay: &mut Duration) -> bool {
     let wait = *delay;
     *delay = delay.saturating_mul(2).min(NATIVE_RECONNECT_MAX_DELAY);
-    tokio::select! {
-        biased;
-        () = wait_for_native_shutdown(shutdown) => false,
-        () = tokio::time::sleep(wait) => true,
-    }
+    native_poll_sleep(shutdown, wait).await
 }
 
 fn log_turn_join(platform: NativeLoopPlatform, joined: Result<(), JoinError>) {
@@ -2875,6 +3387,247 @@ fn simplex_reply_messages(text: &str) -> Vec<String> {
         }
     }
     messages
+}
+
+async fn native_poll_sleep(shutdown: &mut watch::Receiver<bool>, wait: Duration) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_for_native_shutdown(shutdown) => false,
+        () = tokio::time::sleep(wait) => true,
+    }
+}
+
+async fn run_signal_loop(
+    config: SignalLoopConfig,
+    dispatcher: Arc<NativeDispatcher>,
+    mut shutdown: watch::Receiver<bool>,
+) -> HermesResult<()> {
+    let mut last_event_id: Option<String> = None;
+    let mut delay = NATIVE_RECONNECT_INITIAL_DELAY;
+    loop {
+        let polled = tokio::select! {
+            biased;
+            () = wait_for_native_shutdown(&mut shutdown) => return Ok(()),
+            result = config.adapter.poll_sse_batch(
+                config.max_events,
+                config.poll_timeout,
+                last_event_id.as_deref(),
+            ) => result,
+        };
+        let batch = match polled {
+            Ok(batch) => batch,
+            Err(error) => {
+                if matches!(&error, HermesError::Validation(_)) && last_event_id.is_some() {
+                    last_event_id = None;
+                }
+                tracing::warn!(
+                    platform = "signal",
+                    error = %dispatcher.redact_log(&error.to_string()),
+                    "Signal SSE poll failed; retrying"
+                );
+                if !native_backoff(&mut shutdown, &mut delay).await {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        let batch_cursor = batch.last_event_id.clone();
+        let mut pending_frame_id: Option<String> = None;
+        let mut made_progress = false;
+        let mut retryable = false;
+        for envelope in batch.envelopes {
+            let sse_id = envelope.sse_id.clone();
+            if pending_frame_id.as_deref() != sse_id.as_deref()
+                && let Some(done_id) = pending_frame_id.take()
+            {
+                last_event_id = Some(done_id);
+            }
+            let turn =
+                NativeInboundTurn::from_inbound(NativeLoopPlatform::Signal, envelope.message)
+                    .with_event_id(envelope.event_id);
+            let outcome = tokio::select! {
+                biased;
+                () = wait_for_native_shutdown(&mut shutdown) => return Ok(()),
+                outcome = dispatcher.dispatch_polled(&turn) => outcome,
+            };
+            let reply = match outcome {
+                NativeDispatchOutcome::Handled(reply) => {
+                    made_progress = true;
+                    reply
+                }
+                NativeDispatchOutcome::DroppedUnauthorized | NativeDispatchOutcome::Duplicate => {
+                    None
+                }
+                NativeDispatchOutcome::Retryable => {
+                    retryable = true;
+                    break;
+                }
+            };
+            if let Some(reply) = reply {
+                let outbound =
+                    OutboundMessage::new(NativeLoopPlatform::Signal.slug(), turn.channel_id, reply);
+                let sent = tokio::select! {
+                    biased;
+                    () = wait_for_native_shutdown(&mut shutdown) => return Ok(()),
+                    result = config.adapter.send(outbound) => result,
+                };
+                if let Err(error) = sent {
+                    tracing::warn!(
+                        platform = "signal",
+                        error = %dispatcher.redact_log(&error.to_string()),
+                        "native-loop reply delivery failed"
+                    );
+                }
+            }
+            if let Some(id) = sse_id {
+                pending_frame_id = Some(id);
+            }
+        }
+        if retryable {
+            if !native_backoff(&mut shutdown, &mut delay).await {
+                return Ok(());
+            }
+            continue;
+        }
+        if let Some(done_id) = pending_frame_id {
+            last_event_id = Some(done_id);
+        }
+        if let Some(cursor) = batch_cursor {
+            last_event_id = Some(cursor);
+        }
+        delay = NATIVE_RECONNECT_INITIAL_DELAY;
+        if !made_progress && !native_poll_sleep(&mut shutdown, NATIVE_POLL_IDLE_DELAY).await {
+            return Ok(());
+        }
+    }
+}
+
+async fn run_email_mailbox_loop(
+    config: EmailMailboxLoopConfig,
+    dispatcher: Arc<NativeDispatcher>,
+    mut shutdown: watch::Receiver<bool>,
+) -> HermesResult<()> {
+    let mut delay = NATIVE_RECONNECT_INITIAL_DELAY;
+    loop {
+        let polled = tokio::select! {
+            biased;
+            () = wait_for_native_shutdown(&mut shutdown) => return Ok(()),
+            result = config.imap.poll_unseen_without_marking_seen() => result,
+        };
+        let messages = match polled {
+            Ok(messages) => messages,
+            Err(error) => {
+                tracing::warn!(
+                    platform = "email",
+                    error = %dispatcher.redact_log(&error.to_string()),
+                    "IMAP mailbox poll failed; retrying"
+                );
+                if !native_backoff(&mut shutdown, &mut delay).await {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        let mut made_progress = false;
+        let mut retryable = false;
+        for message in messages {
+            let uid = message.uid;
+            let turn =
+                NativeInboundTurn::from_inbound(NativeLoopPlatform::Email, message.inbound.clone())
+                    .with_event_id(message.event_id.clone());
+            let outcome = tokio::select! {
+                biased;
+                () = wait_for_native_shutdown(&mut shutdown) => return Ok(()),
+                outcome = dispatcher.dispatch_polled(&turn) => outcome,
+            };
+            let (accepted, reply) = match outcome {
+                NativeDispatchOutcome::Handled(reply) => {
+                    made_progress = true;
+                    (true, reply)
+                }
+                NativeDispatchOutcome::Duplicate => (true, None),
+                NativeDispatchOutcome::DroppedUnauthorized => (false, None),
+                NativeDispatchOutcome::Retryable => {
+                    retryable = true;
+                    break;
+                }
+            };
+            if let Some(reply) = reply {
+                match smtp_reply(&message.rfc5322, &reply) {
+                    Ok(outbound) => {
+                        let sent = tokio::select! {
+                            biased;
+                            () = wait_for_native_shutdown(&mut shutdown) => return Ok(()),
+                            result = config.smtp.send(&outbound) => result,
+                        };
+                        if let Err(error) = sent {
+                            tracing::warn!(
+                                platform = "email",
+                                error = %dispatcher.redact_log(&error.to_string()),
+                                "native-loop reply delivery failed"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            platform = "email",
+                            error = %dispatcher.redact_log(&error.to_string()),
+                            "native email reply failed validation"
+                        );
+                    }
+                }
+            }
+            if accepted {
+                let uids = [uid];
+                let marked = tokio::select! {
+                    biased;
+                    () = wait_for_native_shutdown(&mut shutdown) => return Ok(()),
+                    result = config.imap.mark_seen_for_uidvalidity(message.uidvalidity, &uids) => result,
+                };
+                match marked {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        retryable = true;
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            platform = "email",
+                            error = %dispatcher.redact_log(&error.to_string()),
+                            "IMAP mailbox seen update failed; retrying"
+                        );
+                        retryable = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if retryable {
+            if !native_backoff(&mut shutdown, &mut delay).await {
+                return Ok(());
+            }
+            continue;
+        }
+        delay = NATIVE_RECONNECT_INITIAL_DELAY;
+        if !made_progress && !native_poll_sleep(&mut shutdown, config.poll_interval).await {
+            return Ok(());
+        }
+    }
+}
+
+fn smtp_reply(message: &EmailRfc5322Message, text: &str) -> HermesResult<SmtpMessage> {
+    let mut reply = SmtpMessage::new(&message.from, text)?;
+    if let Some(subject) = message.reply_subject() {
+        reply = reply.with_subject(subject)?;
+    }
+    if let Some(message_id) = message.message_id.as_deref() {
+        reply = reply.with_in_reply_to(message_id)?;
+    }
+    let references = message.reply_references();
+    if !references.is_empty() {
+        reply = reply.with_references(references)?;
+    }
+    Ok(reply)
 }
 
 #[derive(Clone)]
@@ -3548,7 +4301,7 @@ async fn native_webhook(
                     let rejection = NativeRejection::unauthorized();
                     return native_error(rejection.status, rejection.message);
                 }
-                // A Weixin or QQ callback's replay key commits only here,
+                // A Feishu, WeCom, Weixin, or QQ callback's replay key commits only here,
                 // after every item cleared sender authorization and the
                 // queue slots were reserved, so a rejected delivery never
                 // poisons the provider's legitimate retry.
@@ -4098,6 +4851,82 @@ mod tests {
             self.turns.fetch_add(1, Ordering::SeqCst);
             Ok("handled".to_owned())
         }
+    }
+
+    fn replay_len(replay: &ReplayLedger) -> usize {
+        match replay.state.lock() {
+            Ok(state) => state.ledger.len(),
+            Err(poisoned) => poisoned.into_inner().ledger.len(),
+        }
+    }
+
+    #[tokio::test]
+    async fn polling_retries_do_not_consume_replay_ids_before_permits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let turns = Arc::new(AtomicU64::new(0));
+        let pairing = Arc::new(Mutex::new(PairingGate::new(b"native-polling-retry")?));
+        let dispatcher = NativeDispatcher {
+            handler: Arc::new(CountingTurnHandler {
+                turns: Arc::clone(&turns),
+            }),
+            senders: NativeSenderPolicy::new(
+                pairing,
+                vec![
+                    "signal:+15550000001".to_owned(),
+                    "email:sender@example.org".to_owned(),
+                ],
+            ),
+            turn_permits: Arc::new(Semaphore::new(1)),
+            redaction: Arc::new(SecretScope::in_memory()),
+            replay: Arc::new(ReplayLedger::in_memory()),
+        };
+
+        for (platform, sender, event_id) in [
+            (
+                NativeLoopPlatform::Signal,
+                "+15550000001",
+                "shared-signal-id",
+            ),
+            (
+                NativeLoopPlatform::Email,
+                "sender@example.org",
+                "shared-email-id",
+            ),
+        ] {
+            let before = replay_len(&dispatcher.replay);
+            let unauthorized = NativeInboundTurn::new(platform, sender, "intruder", "hello")
+                .with_event_id(event_id);
+            assert_eq!(
+                dispatcher.dispatch_polled(&unauthorized).await,
+                NativeDispatchOutcome::DroppedUnauthorized
+            );
+            assert_eq!(replay_len(&dispatcher.replay), before);
+
+            let turn =
+                NativeInboundTurn::new(platform, sender, sender, "hello").with_event_id(event_id);
+            let Ok(held_permit) = Arc::clone(&dispatcher.turn_permits).try_acquire_owned() else {
+                panic!("test permit must be available");
+            };
+            assert_eq!(
+                dispatcher.dispatch_polled(&turn).await,
+                NativeDispatchOutcome::Retryable
+            );
+            assert_eq!(replay_len(&dispatcher.replay), before);
+            drop(held_permit);
+
+            assert_eq!(
+                dispatcher.dispatch_polled(&turn).await,
+                NativeDispatchOutcome::Handled(Some("handled".to_owned()))
+            );
+            assert_eq!(replay_len(&dispatcher.replay), before + 1);
+            assert_eq!(
+                dispatcher.dispatch_polled(&turn).await,
+                NativeDispatchOutcome::Duplicate
+            );
+        }
+        assert_eq!(turns.load(Ordering::SeqCst), 2);
+        assert_eq!(replay_len(&dispatcher.replay), 2);
+        Ok(())
     }
 
     /// RFC 3174 SHA-1 digest used to sign the loopback Twilio callback.

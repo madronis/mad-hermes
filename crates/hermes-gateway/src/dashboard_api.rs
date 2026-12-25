@@ -3123,7 +3123,12 @@ async fn list_platforms(State(state): State<Arc<RuntimeState>>) -> Response {
             let outbound_transport_active = native_loop_active
                 || outbox.is_some_and(|outbox| outbox.has_transport(descriptor.slug));
             let inbound_ready = state.platform_inbound_configured(descriptor);
-            let configured = state.platform_configured(descriptor);
+            let configured = state.platform_configured(descriptor)
+                || descriptor.is_configured_by(|key| {
+                    state
+                        .secrets()
+                        .is_some_and(|secrets| secrets.get(key).is_some())
+                });
             let runtime_status =
                 platform_runtime_status(descriptor, configured, outbound_transport_active);
             let outbound_transport = if native_loop_active {
@@ -3144,6 +3149,7 @@ async fn list_platforms(State(state): State<Arc<RuntimeState>>) -> Response {
                 "parity_tier": descriptor.default_parity_tier.as_str(),
                 "required_secret_keys": descriptor.required_secret_keys,
                 "outbound_config_keys": descriptor.outbound_config_keys,
+                "alternate_config_key_sets": descriptor.alternate_config_key_sets(),
                 "configured": configured,
                 "runtime_status": runtime_status,
                 "ready": runtime_status.is_at_least(PlatformRuntimeStatus::Configured),

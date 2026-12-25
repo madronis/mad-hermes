@@ -12,8 +12,10 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::error::Error;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -22,6 +24,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderValue, StatusCode};
+use axum::response::IntoResponse;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use hermes_agent::{AIAgent, AgentConfig};
@@ -31,14 +34,17 @@ use hermes_core::{
 use hermes_cron::{CronScheduler, MissedRunPolicy};
 use hermes_gateway::{
     GatewayApprovalBroker, GatewayNativeTurnHandler, GatewayState, IrcLoopConfig,
-    NATIVE_INGRESS_QUEUE_CAPACITY, NativeInboundTurn, NativeLoopConfig, NativeLoopPlatform,
-    NativeLoopSupervisor, NativeSenderPolicy, NativeTurnHandler, SessionTurnCoordinator,
-    SimplexLoopConfig, TurnControls, serve_with_native_loops,
+    MAX_CONCURRENT_NATIVE_TURNS, NATIVE_INGRESS_QUEUE_CAPACITY, NativeInboundTurn,
+    NativeLoopConfig, NativeLoopPlatform, NativeLoopSupervisor, NativeSenderPolicy,
+    NativeTurnHandler, SessionTurnCoordinator, SimplexLoopConfig, TurnControls,
+    serve_with_native_loops,
 };
+use hermes_platforms::email::{ImapConfig, SmtpConfig};
+use hermes_platforms::google_chat::GoogleChatServiceAccountConfig;
 use hermes_platforms::{
     BlueBubblesConfig, DingTalkConfig, EmailConfig, FeishuConfig, GoogleChatConfig,
-    HomeAssistantConfig, IrcConfig, LineConfig, NtfyConfig, QqConfig, SmsConfig, WecomConfig,
-    WeixinConfig,
+    HomeAssistantConfig, IrcConfig, LineConfig, NtfyConfig, QqConfig, SignalConfig, SmsConfig,
+    WecomConfig, WeixinConfig,
 };
 use hermes_security::PairingGate;
 use hermes_storage::StateStore;
@@ -74,6 +80,11 @@ const SMS_AUTH_TOKEN: &str = "sms-loopback-auth-token";
 const SMS_NUMBER: &str = "+15550001111";
 const SMS_WEBHOOK_URL: &str = "https://hooks.example.org/hermes/sms";
 static EMAIL_FROM: LazyLock<String> = LazyLock::new(|| ["hermes", "example.invalid"].join("@"));
+const SIGNAL_ACCOUNT: &str = "+15550009999";
+const SIGNAL_SENDER: &str = "+15552223333";
+const SIGNAL_BEARER_TOKEN: &str = "signal-loopback-bearer-token";
+const SIGNAL_BASIC_USER: &str = "signal-loopback-basic-user";
+const SIGNAL_BASIC_PASS: &str = "signal-loopback-basic-password";
 const EMAIL_API_KEY: &str = "email-loopback-api-key";
 const EMAIL_WEBHOOK_TOKEN: &str = "email-loopback-webhook-token";
 const LINE_ACCESS_TOKEN: &str = "line-loopback-access-token";
@@ -113,8 +124,9 @@ const IRC_SASL_PASSWORD: &str = "irc-loopback-sasl-password-sentinel";
 const GATEWAY_BEARER: &str = "native-loop-gateway-bearer";
 const SECRET_SENTINEL: &str = "native-loop-secret-sentinel-5521";
 
-fn push_secrets() -> [&'static str; 27] {
+fn push_secrets() -> [&'static str; 28] {
     [
+        SIGNAL_BEARER_TOKEN,
         DINGTALK_ACCESS_TOKEN,
         DINGTALK_SECRET,
         FEISHU_APP_SECRET,
@@ -1582,6 +1594,9 @@ fn full_secret_entries() -> Vec<(&'static str, &'static str)> {
         ("TWILIO_AUTH_TOKEN", SMS_AUTH_TOKEN),
         ("TWILIO_PHONE_NUMBER", SMS_NUMBER),
         ("SMS_WEBHOOK_URL", SMS_WEBHOOK_URL),
+        ("SIGNAL_HTTP_URL", "https://signal-bridge.example.org"),
+        ("SIGNAL_ACCOUNT", SIGNAL_ACCOUNT),
+        ("SIGNAL_BEARER_TOKEN", SIGNAL_BEARER_TOKEN),
         ("EMAIL_API_BASE", "https://mail-gateway.example.org"),
         ("EMAIL_API_KEY", EMAIL_API_KEY),
         ("EMAIL_FROM_ADDRESS", EMAIL_FROM.as_str()),
@@ -5366,6 +5381,7 @@ async fn gateway_mounts_native_loops_beside_the_api_and_stops_on_signal() {
     assert_eq!(dingtalk["runtime_status"], "running");
     assert_eq!(dingtalk["transport_tier"], "native_gateway_loop");
     for slug in [
+        "signal",
         "feishu",
         "wecom",
         "sms",
@@ -5469,4 +5485,2117 @@ async fn gateway_stops_when_a_native_loop_fails_terminally() {
             .is_err(),
         "the gateway listener closed with the failed loop"
     );
+}
+
+fn lock_native_test<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn checked_secret_scope(entries: &[(&str, &str)]) -> Result<SecretScope, Box<dyn Error>> {
+    let mut scope = SecretScope::in_memory();
+    for (key, value) in entries {
+        scope.set(key, *value)?;
+    }
+    Ok(scope)
+}
+
+async fn wait_for_native_test(
+    mut condition: impl FnMut() -> bool,
+    message: &str,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + PEER_TIMEOUT;
+    while !condition() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(std::io::Error::other(message.to_owned()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+struct PollingNativeLoop {
+    handler: Arc<EchoHandler>,
+    stop: watch::Sender<bool>,
+    running: Option<JoinHandle<HermesResult<()>>>,
+}
+
+impl PollingNativeLoop {
+    fn spawn(config: NativeLoopConfig, allowed: &[&str]) -> Self {
+        let handler = Arc::new(EchoHandler::default());
+        let supervisor = NativeLoopSupervisor::new(
+            config,
+            Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+            sender_policy(&pairing_gate(), allowed),
+        );
+        let (stop, stop_receiver) = watch::channel(false);
+        let running = tokio::spawn(supervisor.run(stop_receiver));
+        Self {
+            handler,
+            stop,
+            running: Some(running),
+        }
+    }
+
+    async fn stop_and_join(mut self) -> Result<(), Box<dyn Error>> {
+        self.stop.send(true)?;
+        let Some(running) = self.running.take() else {
+            return Ok(());
+        };
+        tokio::time::timeout(STOP_TIMEOUT, running).await???;
+        Ok(())
+    }
+}
+
+impl Drop for PollingNativeLoop {
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.abort();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SignalRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    authorization: Option<String>,
+    last_event_id: Option<String>,
+    body: String,
+}
+
+struct SignalBridgeMock {
+    base: String,
+    requests: Arc<Mutex<Vec<SignalRequest>>>,
+    task: JoinHandle<()>,
+}
+
+impl SignalBridgeMock {
+    async fn spawn() -> Result<Self, Box<dyn Error>> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let recorded = Arc::clone(&recorded);
+            let polls = Arc::clone(&polls);
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                let query = request.uri().query().map(str::to_owned);
+                let authorization = request
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let last_event_id = request
+                    .headers()
+                    .get("last-event-id")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let body = match to_bytes(request.into_body(), 256 * 1024).await {
+                    Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+                    Err(error) => panic!("Signal mock request body failed: {error}"),
+                };
+                lock_native_test(&recorded).push(SignalRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    query,
+                    authorization,
+                    last_event_id,
+                    body,
+                });
+                if path == "/v1/events" {
+                    let sequence = polls.fetch_add(1, AtomicOrdering::Relaxed);
+                    let event = if sequence == 0 {
+                        let payload = json!({
+                            "envelope": {
+                                "sourceNumber": SIGNAL_SENDER,
+                                "timestamp": 1_700_000_000_000_i64,
+                                "dataMessage": { "message": "hello signal" }
+                            }
+                        });
+                        format!("id: signal-cursor-1\nevent: receive\ndata: {payload}\n\n")
+                    } else {
+                        ": keepalive\n\n".to_owned()
+                    };
+                    return (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        event,
+                    )
+                        .into_response();
+                }
+                if path == "/v2/send" {
+                    return (StatusCode::OK, axum::Json(json!({}))).into_response();
+                }
+                (StatusCode::NOT_FOUND, axum::Json(json!({}))).into_response()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            listener.local_addr()?.port(),
+        );
+        let base = format!("http://{address}");
+        let task = tokio::spawn(async move {
+            let served = axum::serve(listener, app).await;
+            if let Err(error) = served {
+                panic!("Signal mock server failed: {error}");
+            }
+        });
+        Ok(Self {
+            base,
+            requests,
+            task,
+        })
+    }
+
+    fn requests(&self) -> Vec<SignalRequest> {
+        lock_native_test(&self.requests).clone()
+    }
+}
+
+impl Drop for SignalBridgeMock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn signal_sse_native_loop_round_trips_and_resumes_cursor_on_shutdown()
+-> Result<(), Box<dyn Error>> {
+    let bridge = SignalBridgeMock::spawn().await?;
+    let config = SignalConfig::new_with_bearer_token(
+        &bridge.base,
+        SIGNAL_ACCOUNT,
+        SIGNAL_BEARER_TOKEN,
+        true,
+    )?;
+    let native = NativeLoopConfig::new().with_signal(config)?;
+    let allowed = format!("signal:{SIGNAL_SENDER}");
+    let loopback = PollingNativeLoop::spawn(native, &[allowed.as_str()]);
+
+    wait_for_native_test(
+        || {
+            bridge.requests().iter().any(|request| {
+                request.path == "/v2/send" && request.body.contains("echo: hello signal")
+            })
+        },
+        "Signal REST reply did not arrive",
+    )
+    .await?;
+    wait_for_native_test(
+        || {
+            bridge
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/v1/events")
+                .count()
+                >= 2
+        },
+        "Signal SSE cursor was not resumed",
+    )
+    .await?;
+
+    let turns = loopback.handler.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].platform, NativeLoopPlatform::Signal);
+    assert_eq!(turns[0].sender_id, SIGNAL_SENDER);
+    assert_eq!(turns[0].channel_id, SIGNAL_SENDER);
+    assert_eq!(turns[0].chat_type, "dm");
+    assert_eq!(turns[0].text, "hello signal");
+
+    let requests = bridge.requests();
+    let sent = requests.iter().find(|request| request.path == "/v2/send");
+    let Some(sent) = sent else {
+        return Err("Signal send request was not captured".into());
+    };
+    assert_eq!(sent.method, "POST");
+    assert_eq!(
+        sent.authorization.as_deref(),
+        Some(format!("Bearer {SIGNAL_BEARER_TOKEN}").as_str())
+    );
+    assert!(sent.body.contains(SIGNAL_ACCOUNT));
+    assert!(sent.body.contains(SIGNAL_SENDER));
+    let polls: Vec<&SignalRequest> = requests
+        .iter()
+        .filter(|request| request.path == "/v1/events")
+        .collect();
+    let Some(first_poll) = polls.first() else {
+        return Err("first Signal poll was not captured".into());
+    };
+    assert_eq!(first_poll.query.as_deref(), Some("account=%2B15550009999"));
+    let Some(second_poll) = polls.get(1) else {
+        return Err("second Signal poll was not captured".into());
+    };
+    assert_eq!(
+        second_poll.last_event_id.as_deref(),
+        Some("signal-cursor-1")
+    );
+
+    loopback.stop_and_join().await?;
+    Ok(())
+}
+
+struct GoogleOAuthMock {
+    base: String,
+    calls: Arc<Mutex<Vec<ProviderCall>>>,
+    task: JoinHandle<()>,
+}
+
+impl GoogleOAuthMock {
+    async fn spawn() -> Result<Self, Box<dyn Error>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                let query = request.uri().query().unwrap_or_default().to_owned();
+                let authorization = request
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let body = match to_bytes(request.into_body(), 256 * 1024).await {
+                    Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+                    Err(error) => panic!("Google OAuth mock request body failed: {error}"),
+                };
+                lock_native_test(&recorded).push(ProviderCall {
+                    method,
+                    path: path.clone(),
+                    query,
+                    authorization,
+                    body,
+                });
+                if path == "/oauth/token" {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "access_token": "google-service-account-loopback-access-token",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        })),
+                    )
+                        .into_response();
+                }
+                (StatusCode::OK, axum::Json(json!({}))).into_response()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(async move {
+            let served = axum::serve(listener, app).await;
+            if let Err(error) = served {
+                panic!("Google OAuth mock server failed: {error}");
+            }
+        });
+        Ok(Self { base, calls, task })
+    }
+
+    fn calls(&self) -> Vec<ProviderCall> {
+        lock_native_test(&self.calls).clone()
+    }
+}
+
+impl Drop for GoogleOAuthMock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn google_der_element(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut length = Vec::new();
+    if content.len() < 128 {
+        length.push(u8::try_from(content.len()).unwrap_or(0));
+    } else {
+        let encoded = content.len().to_be_bytes();
+        let first = encoded
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(encoded.len() - 1);
+        let count = encoded.len() - first;
+        length.push(0x80 | u8::try_from(count).unwrap_or(1));
+        length.extend_from_slice(&encoded[first..]);
+    }
+    let mut element = vec![tag];
+    element.extend(length);
+    element.extend(content);
+    element
+}
+
+fn google_der_integer(content: &[u8]) -> Vec<u8> {
+    let mut positive = if content.is_empty() {
+        vec![0]
+    } else {
+        content.to_vec()
+    };
+    if positive.first().is_some_and(|byte| *byte & 0x80 != 0) {
+        positive.insert(0, 0);
+    }
+    google_der_element(0x02, &positive)
+}
+
+// These RSA parameters are the public RFC 7515 Appendix A.2 standard test
+// vector, not a real service-account key or deployment credential.
+const GOOGLE_TEST_RSA_PARAMETERS: [&str; 8] = [
+    concat!(
+        "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddx",
+        "HmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMs",
+        "D1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSH",
+        "SXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdV",
+        "MTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8",
+        "NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ"
+    ),
+    "AQAB",
+    concat!(
+        "Eq5xpGnNCivDflJsRQBXHx1hdR1k6Ulwe2JZD50LpXyWPEAeP88vLNO97I",
+        "jlA7_GQ5sLKMgvfTeXZx9SE-7YwVol2NXOoAJe46sui395IW_GO-pWJ1O0",
+        "BkTGoVEn2bKVRUCgu-GjBVaYLU6f3l9kJfFNS3E0QbVdxzubSu3Mkqzjkn",
+        "439X0M_V51gfpRLI9JYanrC4D4qAdGcopV_0ZHHzQlBjudU2QvXt4ehNYT",
+        "CBr6XCLQUShb1juUO1ZdiYoFaFQT5Tw8bGUl_x_jTj3ccPDVZFD9pIuhLh",
+        "BOneufuBiB4cS98l2SR_RQyGWSeWjnczT0QU91p1DhOVRuOopznQ"
+    ),
+    concat!(
+        "4BzEEOtIpmVdVEZNCqS7baC4crd0pqnRH_5IB3jw3bcxGn6QLvnEtfdUdi",
+        "YrqBdss1l58BQ3KhooKeQTa9AB0Hw_Py5PJdTJNPY8cQn7ouZ2KKDcmnPG",
+        "BY5t7yLc1QlQ5xHdwW1VhvKn-nXqhJTBgIPgtldC-KDV5z-y2XDwGUc"
+    ),
+    concat!(
+        "uQPEfgmVtjL0Uyyx88GZFF1fOunH3-7cepKmtH4pxhtCoHqpWmT8YAmZxa",
+        "ewHgHAjLYsp1ZSe7zFYHj7C6ul7TjeLQeZD_YwD66t62wDmpe_HlB-TnBA",
+        "-njbglfIsRLtXlnDzQkv5dTltRJ11BKBBypeeF6689rjcJIDEz9RWdc"
+    ),
+    concat!(
+        "BwKfV3Akq5_MFZDFZCnW-wzl-CCo83WoZvnLQwCTeDv8uzluRSnm71I3Q",
+        "CLdhrqE2e9YkxvuxdBfpT_PI7Yz-FOKnu1R6HsJeDCjn12Sk3vmAktV2zb",
+        "34MCdy7cpdTh_YVr7tss2u6vneTwrA86rZtu5Mbr1C1XsmvkxHQAdYo0"
+    ),
+    concat!(
+        "h_96-mK1R_7glhsum81dZxjTnYynPbZpHziZjeeHcXYsXaaMwkOlODsWa",
+        "7I9xXDoRwbKgB719rrmI2oKr6N3Do9U0ajaHF-NKJnwgjMd2w9cjz3_-ky",
+        "NlxAr2v4IKhGNpmM5iIgOS1VZnOZ68m6_pbLBSp3nssTdlqvd0tIiTHU"
+    ),
+    concat!(
+        "IYd7DHOhrWvxkwPQsRM2tOgrjbcrfvtQJipd-DlcxyVuuM9sQLdgjVk2o",
+        "y26F0EmpScGLq2MowX7fhd_QJQ3ydy5cY7YIBi87w93IKLEdfnbJtoOPLU",
+        "W0ITrJReOgo1cq9SbsxYawBgfp_gh6A5603k2-ZQwVK0JKSHuLFkuQ3U"
+    ),
+];
+
+fn google_test_pkcs8_der(parameters: [&[u8]; 8]) -> Vec<u8> {
+    let mut rsa_body = google_der_integer(&[0]);
+    for parameter in parameters {
+        rsa_body.extend(google_der_integer(parameter));
+    }
+    let rsa_private = google_der_element(0x30, &rsa_body);
+    let algorithm = google_der_element(
+        0x30,
+        &[
+            google_der_element(
+                0x06,
+                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
+            ),
+            google_der_element(0x05, &[]),
+        ]
+        .concat(),
+    );
+    google_der_element(
+        0x30,
+        &[
+            google_der_integer(&[0]),
+            algorithm,
+            google_der_element(0x04, &rsa_private),
+        ]
+        .concat(),
+    )
+}
+
+fn google_test_service_account_pem() -> Result<String, Box<dyn Error>> {
+    let mut decoded = Vec::new();
+    for parameter in GOOGLE_TEST_RSA_PARAMETERS {
+        decoded.push(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parameter)?);
+    }
+    let parts: [Vec<u8>; 8] = decoded
+        .try_into()
+        .map_err(|_| "expected eight RSA parameters")?;
+    let [modulus, exponent, private_exp, prime_p, prime_q, dp, dq, qi] = parts;
+    let der = google_test_pkcs8_der([
+        &modulus,
+        &exponent,
+        &private_exp,
+        &prime_p,
+        &prime_q,
+        &dp,
+        &dq,
+        &qi,
+    ]);
+    let encoded_key_body = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = concat!("-----BEGIN ", "PRIVATE KEY-----\n").to_owned();
+    for line in encoded_key_body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line)?);
+        pem.push('\n');
+    }
+    pem.push_str(concat!("-----END ", "PRIVATE KEY-----\n"));
+    Ok(pem)
+}
+
+fn decode_google_form_component(raw: &str) -> Result<String, Box<dyn Error>> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return Err("truncated form escape".into());
+                }
+                let digits = std::str::from_utf8(&bytes[index + 1..=index + 2])?;
+                decoded.push(u8::from_str_radix(digits, 16)?);
+                index += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    Ok(String::from_utf8(decoded)?)
+}
+
+fn decode_google_form(body: &str) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let mut fields = BTreeMap::new();
+    for field in body.split('&') {
+        let Some((key, value)) = field.split_once('=') else {
+            return Err("malformed OAuth form field".into());
+        };
+        fields.insert(
+            decode_google_form_component(key)?,
+            decode_google_form_component(value)?,
+        );
+    }
+    Ok(fields)
+}
+
+#[tokio::test]
+async fn google_chat_service_account_jwt_loop_round_trips_without_static_bearer()
+-> Result<(), Box<dyn Error>> {
+    let provider = GoogleOAuthMock::spawn().await?;
+    let client_email = ["chat-native", "example.invalid"].join("@");
+    let config =
+        GoogleChatConfig::new_service_account_only_with_private_access(&provider.base, true)?
+            .with_webhook_token(GOOGLE_CHAT_WEBHOOK_TOKEN.as_str())?;
+    let service_account = GoogleChatServiceAccountConfig::new_with_private_access(
+        &client_email,
+        google_test_service_account_pem()?,
+        true,
+    )?
+    .with_private_key_id("google-chat-loopback-key-id")?
+    .with_token_uri(format!("{}/oauth/token", provider.base))?;
+    let native =
+        NativeLoopConfig::new().with_google_chat_service_account(config, service_account)?;
+    let allowed = format!("google_chat:{}", GOOGLE_USER_EMAIL.as_str());
+    let mut loopback = LoopbackLoop::spawn(native, &[allowed.as_str()]).await;
+
+    let callback = google_chat_body(
+        "spaces/service",
+        "DIRECT_MESSAGE",
+        "spaces/service/messages/service-message-1",
+        GOOGLE_USER_EMAIL.as_str(),
+        "hello service account",
+    );
+    let response = loopback
+        .ingress
+        .client
+        .post(loopback.ingress.url("/native/webhooks/google_chat"))
+        .bearer_auth(GOOGLE_CHAT_WEBHOOK_TOKEN.as_str())
+        .header("content-type", "application/json")
+        .body(callback)
+        .send()
+        .await?;
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    wait_for_native_test(
+        || {
+            provider.calls().iter().any(|call| {
+                call.path == "/v1/spaces/service/messages"
+                    && call.body.contains("echo: hello service account")
+            })
+        },
+        "Google Chat service-account reply did not arrive",
+    )
+    .await?;
+
+    let calls = provider.calls();
+    let token_call = calls.iter().find(|call| call.path == "/oauth/token");
+    let Some(token_call) = token_call else {
+        return Err("OAuth token exchange was not captured".into());
+    };
+    let form = decode_google_form(&token_call.body)?;
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("urn:ietf:params:oauth:grant-type:jwt-bearer")
+    );
+    let assertion = form.get("assertion");
+    let Some(assertion) = assertion else {
+        return Err("OAuth assertion was not supplied".into());
+    };
+    let parts: Vec<&str> = assertion.split('.').collect();
+    let [encoded_header, encoded_claims, encoded_signature] = parts.as_slice() else {
+        return Err("OAuth assertion is not a compact JWS".into());
+    };
+    let header: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded_header)?,
+    )?;
+    let claims: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded_claims)?,
+    )?;
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded_signature)?;
+    assert_eq!(header["alg"], "RS256");
+    assert_eq!(header["typ"], "JWT");
+    assert_eq!(header["kid"], "google-chat-loopback-key-id");
+    assert_eq!(claims["iss"], client_email);
+    assert_eq!(claims["scope"], "https://www.googleapis.com/auth/chat.bot");
+    assert_eq!(claims["aud"], format!("{}/oauth/token", provider.base));
+    assert_eq!(signature.len(), 256);
+    assert!(signature.iter().any(|byte| *byte != 0));
+
+    let sent = calls
+        .iter()
+        .find(|call| call.path == "/v1/spaces/service/messages");
+    let Some(sent) = sent else {
+        return Err("Google Chat API reply was not captured".into());
+    };
+    assert_eq!(sent.method, "POST");
+    assert_eq!(
+        sent.authorization.as_deref(),
+        Some("Bearer google-service-account-loopback-access-token")
+    );
+    let turns = loopback.handler.turns();
+    assert_eq!(turns.len(), 1);
+    assert!(
+        turns.iter().all(|turn| {
+            turn.platform == NativeLoopPlatform::GoogleChat && turn.chat_type == "dm"
+        })
+    );
+    loopback.stop_and_join().await;
+    Ok(())
+}
+
+struct ImapTcpMock {
+    address: SocketAddr,
+    commands: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl ImapTcpMock {
+    async fn spawn(raw_message: Vec<u8>) -> Result<Self, Box<dyn Error>> {
+        Self::spawn_with_deliveries(raw_message, 1, None).await
+    }
+
+    async fn spawn_replaying(raw_message: Vec<u8>) -> Result<Self, Box<dyn Error>> {
+        Self::spawn_with_deliveries(raw_message, 2, None).await
+    }
+
+    async fn spawn_gated(
+        raw_message: Vec<u8>,
+        delivery_count: usize,
+        gate: watch::Receiver<bool>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::spawn_with_deliveries(raw_message, delivery_count, Some(gate)).await
+    }
+
+    async fn spawn_with_deliveries(
+        raw_message: Vec<u8>,
+        delivery_count: usize,
+        gate: Option<watch::Receiver<bool>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&commands);
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let raw_message = raw_message.clone();
+                let recorded = Arc::clone(&recorded);
+                let delivered = Arc::clone(&delivered);
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    let result = serve_imap_native_test(
+                        stream,
+                        raw_message,
+                        delivered,
+                        delivery_count,
+                        recorded,
+                        gate,
+                    )
+                    .await;
+                    if let Err(error) = result {
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
+                        {
+                            return;
+                        }
+                        panic!("IMAP mock session failed: {error}");
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            address,
+            commands,
+            task,
+        })
+    }
+
+    fn commands(&self) -> Vec<String> {
+        lock_native_test(&self.commands).clone()
+    }
+}
+
+impl Drop for ImapTcpMock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct SmtpCapture {
+    mail_from: Option<String>,
+    recipient: Option<String>,
+    auth_plain: Option<String>,
+    data: String,
+    completed: bool,
+}
+
+struct SmtpTcpMock {
+    address: SocketAddr,
+    capture: Arc<Mutex<SmtpCapture>>,
+    task: JoinHandle<()>,
+}
+
+impl SmtpTcpMock {
+    async fn spawn() -> Result<Self, Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let capture = Arc::new(Mutex::new(SmtpCapture::default()));
+        let recorded = Arc::clone(&capture);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let result = serve_smtp_native_test(stream, recorded).await;
+                    if let Err(error) = result {
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
+                        {
+                            return;
+                        }
+                        panic!("SMTP mock session failed: {error}");
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            address,
+            capture,
+            task,
+        })
+    }
+
+    fn capture(&self) -> SmtpCapture {
+        lock_native_test(&self.capture).clone()
+    }
+}
+
+impl Drop for SmtpTcpMock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn next_native_protocol_line(lines: &mut IrcLines) -> std::io::Result<String> {
+    match lines.next_line().await? {
+        Some(line) => Ok(line),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "protocol peer closed",
+        )),
+    }
+}
+
+fn native_imap_tag(line: &str) -> &str {
+    line.split_once(' ').map_or(line, |(tag, _)| tag)
+}
+
+async fn serve_imap_native_test(
+    stream: tokio::net::TcpStream,
+    raw_message: Vec<u8>,
+    delivered: Arc<AtomicUsize>,
+    delivery_count: usize,
+    commands: Arc<Mutex<Vec<String>>>,
+    mut gate: Option<watch::Receiver<bool>>,
+) -> Result<(), Box<dyn Error>> {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    write.write_all(b"* OK IMAP4rev1 ready\r\n").await?;
+    let login = next_native_protocol_line(&mut lines).await?;
+    assert!(login.contains(" LOGIN "), "{login}");
+    let login_tag = native_imap_tag(&login).to_owned();
+    lock_native_test(&commands).push(login);
+    write.write_all(b"+ continue\r\n").await?;
+    let username = next_native_protocol_line(&mut lines).await?;
+    assert!(username.starts_with("native-mailbox "), "{username}");
+    lock_native_test(&commands).push(username);
+    write.write_all(b"+ continue\r\n").await?;
+    let password = next_native_protocol_line(&mut lines).await?;
+    assert_eq!(password, "imap-loopback-password");
+    lock_native_test(&commands).push(password);
+    write
+        .write_all(format!("{login_tag} OK login complete\r\n").as_bytes())
+        .await?;
+
+    let mut should_deliver = false;
+    loop {
+        let command = next_native_protocol_line(&mut lines).await?;
+        let tag = native_imap_tag(&command).to_owned();
+        lock_native_test(&commands).push(command.clone());
+        if command.contains(" SELECT ") {
+            write
+                .write_all(b"* OK [UIDVALIDITY 701] generation\r\n")
+                .await?;
+            write
+                .write_all(format!("{tag} OK mailbox selected\r\n").as_bytes())
+                .await?;
+        } else if command.contains(" UID SEARCH ") {
+            should_deliver = delivered.fetch_add(1, AtomicOrdering::Relaxed) < delivery_count;
+            if let Some(gate) = gate.as_mut() {
+                while !*gate.borrow_and_update() {
+                    gate.changed().await?;
+                }
+            }
+            if should_deliver {
+                write.write_all(b"* SEARCH 42\r\n").await?;
+            } else {
+                write.write_all(b"* SEARCH\r\n").await?;
+            }
+            write
+                .write_all(format!("{tag} OK search complete\r\n").as_bytes())
+                .await?;
+        } else if command.contains(" UID FETCH ") && should_deliver {
+            write
+                .write_all(format!("* 1 FETCH (BODY[] {{{}}}\r\n", raw_message.len()).as_bytes())
+                .await?;
+            write.write_all(&raw_message).await?;
+            write.write_all(b")\r\n").await?;
+            write
+                .write_all(format!("{tag} OK fetch complete\r\n").as_bytes())
+                .await?;
+        } else if command.contains(" UID STORE ") {
+            write
+                .write_all(format!("{tag} OK store complete\r\n").as_bytes())
+                .await?;
+        } else if command.contains(" LOGOUT") {
+            write.write_all(b"* BYE logging out\r\n").await?;
+            write
+                .write_all(format!("{tag} OK logout complete\r\n").as_bytes())
+                .await?;
+            return Ok(());
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected IMAP command",
+            )
+            .into());
+        }
+    }
+}
+
+async fn serve_smtp_native_test(
+    stream: tokio::net::TcpStream,
+    capture: Arc<Mutex<SmtpCapture>>,
+) -> Result<(), Box<dyn Error>> {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    write.write_all(b"220 loopback ESMTP ready\r\n").await?;
+    loop {
+        let command = next_native_protocol_line(&mut lines).await?;
+        if command.starts_with("EHLO ") {
+            write
+                .write_all(b"250-loopback\r\n250-AUTH PLAIN\r\n250 OK\r\n")
+                .await?;
+        } else if command.starts_with("AUTH PLAIN ") {
+            lock_native_test(&capture).auth_plain = Some(command);
+            write.write_all(b"235 authenticated\r\n").await?;
+        } else if command.starts_with("MAIL FROM:") {
+            lock_native_test(&capture).mail_from = Some(command);
+            write.write_all(b"250 sender accepted\r\n").await?;
+        } else if command.starts_with("RCPT TO:") {
+            lock_native_test(&capture).recipient = Some(command);
+            write.write_all(b"250 recipient accepted\r\n").await?;
+        } else if command == "DATA" {
+            write.write_all(b"354 send message\r\n").await?;
+            let mut data = String::new();
+            loop {
+                let line = next_native_protocol_line(&mut lines).await?;
+                if line == "." {
+                    break;
+                }
+                data.push_str(&line);
+                data.push_str("\r\n");
+            }
+            lock_native_test(&capture).data = data;
+            write.write_all(b"250 message accepted\r\n").await?;
+        } else if command == "QUIT" {
+            write.write_all(b"221 goodbye\r\n").await?;
+            lock_native_test(&capture).completed = true;
+            return Ok(());
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected SMTP command",
+            )
+            .into());
+        }
+    }
+}
+
+#[tokio::test]
+async fn email_imap_smtp_native_loop_round_trips_and_fails_closed_without_trust_flag()
+-> Result<(), Box<dyn Error>> {
+    let sender = ["alice", "example.invalid"].join("@");
+    let message_id = ["<mailbox-message-1", "example.invalid>"].join("@");
+    let prior_id = ["<thread-root", "example.invalid>"].join("@");
+    let raw_message = format!(
+        "Authentication-Results: mx.example.test;\r\n dmarc=pass header.from=example.invalid\r\nFrom: {sender}\r\nTo: {}\r\nSubject: Mailbox status\r\nMessage-ID: {message_id}\r\nReferences: {prior_id}\r\n\r\nmailbox status\r\n",
+        EMAIL_FROM.as_str()
+    )
+    .into_bytes();
+    let imap_server = ImapTcpMock::spawn(raw_message).await?;
+    let smtp_server = SmtpTcpMock::spawn().await?;
+    let imap_port = imap_server.address.port().to_string();
+    let smtp_port = smtp_server.address.port().to_string();
+    let entries = [
+        ("EMAIL_IMAP_HOST", "127.0.0.1"),
+        ("EMAIL_IMAP_PORT", imap_port.as_str()),
+        ("EMAIL_IMAP_USER", "native-mailbox"),
+        ("EMAIL_IMAP_PASSWORD", "imap-loopback-password"),
+        ("EMAIL_IMAP_MAILBOX", "INBOX"),
+        ("EMAIL_IMAP_AUTH_SERV_ID", "mx.example.test"),
+        ("EMAIL_SMTP_HOST", "127.0.0.1"),
+        ("EMAIL_SMTP_PORT", smtp_port.as_str()),
+        ("EMAIL_SMTP_USER", "native-mailbox"),
+        ("EMAIL_SMTP_PASSWORD", "smtp-loopback-password"),
+        ("EMAIL_FROM_ADDRESS", EMAIL_FROM.as_str()),
+    ];
+    for trust in [None, Some("false")] {
+        let mut scoped_entries = entries.to_vec();
+        if let Some(trust) = trust {
+            scoped_entries.push(("EMAIL_TRUST_FROM_HEADER", trust));
+        }
+        let scope = checked_secret_scope(&scoped_entries)?;
+        let Err(error) = NativeLoopConfig::from_secret_scope(&scope) else {
+            return Err("mailbox startup accepted an untrusted From header".into());
+        };
+        assert!(matches!(error, HermesError::Config(_)), "{error}");
+        assert!(error.to_string().contains("EMAIL_TRUST_FROM_HEADER"));
+        assert!(!error.to_string().contains("imap-loopback-password"));
+        assert!(!error.to_string().contains("smtp-loopback-password"));
+    }
+
+    let spoofed = format!(
+        "From: {sender}\r\nTo: {}\r\nMessage-ID: <spoofed@example.invalid>\r\n\r\nforged sender\r\n",
+        EMAIL_FROM.as_str()
+    )
+    .into_bytes();
+    let spoofed_imap_server = ImapTcpMock::spawn(spoofed).await?;
+    let spoofed_smtp_server = SmtpTcpMock::spawn().await?;
+    let spoofed_imap = ImapConfig::new_plaintext_for_test(
+        "127.0.0.1",
+        spoofed_imap_server.address.port(),
+        "native-mailbox",
+        "imap-loopback-password",
+    )?
+    .with_trust_from_header(true)
+    .with_authserv_id("mx.example.test")?;
+    let spoofed_smtp = SmtpConfig::new_plaintext_for_test(
+        "127.0.0.1",
+        spoofed_smtp_server.address.port(),
+        "native-mailbox",
+        "smtp-loopback-password",
+        EMAIL_FROM.as_str(),
+    )?;
+    let spoofed_native = NativeLoopConfig::new().with_email_mailbox(spoofed_imap, spoofed_smtp)?;
+    let allowed = format!("email:{sender}");
+    let spoofed_loop = PollingNativeLoop::spawn(spoofed_native, &[allowed.as_str()]);
+    wait_for_native_test(
+        || {
+            spoofed_imap_server
+                .commands()
+                .iter()
+                .filter(|line| line.contains(" UID SEARCH "))
+                .count()
+                >= 2
+        },
+        "spoofed email was not re-polled",
+    )
+    .await?;
+    assert_eq!(spoofed_loop.handler.turns().len(), 0);
+    assert!(!spoofed_smtp_server.capture().completed);
+    assert!(
+        !spoofed_imap_server
+            .commands()
+            .iter()
+            .any(|line| line.contains(" UID STORE "))
+    );
+    spoofed_loop.stop_and_join().await?;
+
+    let imap = ImapConfig::new_plaintext_for_test(
+        "127.0.0.1",
+        imap_server.address.port(),
+        "native-mailbox",
+        "imap-loopback-password",
+    )?
+    .with_trust_from_header(true)
+    .with_authserv_id("mx.example.test")?;
+    let smtp = SmtpConfig::new_plaintext_for_test(
+        "127.0.0.1",
+        smtp_server.address.port(),
+        "native-mailbox",
+        "smtp-loopback-password",
+        EMAIL_FROM.as_str(),
+    )?;
+    let native = NativeLoopConfig::new().with_email_mailbox(imap, smtp)?;
+    let allowed = format!("email:{sender}");
+    let loopback = PollingNativeLoop::spawn(native, &[allowed.as_str()]);
+
+    wait_for_native_test(
+        || smtp_server.capture().completed,
+        "SMTP reply did not complete",
+    )
+    .await?;
+    wait_for_native_test(
+        || {
+            imap_server
+                .commands()
+                .iter()
+                .any(|line| line.contains(" UID STORE "))
+        },
+        "IMAP did not mark handled message seen",
+    )
+    .await?;
+    let turns = loopback.handler.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].platform, NativeLoopPlatform::Email);
+    assert_eq!(turns[0].sender_id, sender);
+    assert_eq!(turns[0].channel_id, sender);
+    assert_eq!(turns[0].text, "mailbox status\n");
+    assert!(turns[0].event_id.is_some());
+
+    let capture = smtp_server.capture();
+    assert_eq!(
+        capture.mail_from.as_deref(),
+        Some(format!("MAIL FROM:<{}>", EMAIL_FROM.as_str()).as_str())
+    );
+    assert_eq!(
+        capture.recipient.as_deref(),
+        Some(format!("RCPT TO:<{sender}>").as_str())
+    );
+    assert!(capture.auth_plain.is_some());
+    assert!(capture.data.contains("From: "));
+    assert!(capture.data.contains("Subject: Re: Mailbox status"));
+    assert!(capture.data.contains(&format!("In-Reply-To: {message_id}")));
+    assert!(
+        capture
+            .data
+            .contains(&format!("References: {prior_id} {message_id}"))
+    );
+    assert!(capture.data.contains("echo: mailbox status"));
+    let commands = imap_server.commands();
+    assert!(commands.iter().any(|line| line.contains(" UID SEARCH ")));
+    assert!(commands.iter().any(|line| line.contains(" UID FETCH ")));
+    assert!(commands.iter().any(|line| line.contains(" UID STORE ")));
+    assert!(commands.iter().any(|line| line.contains("\\Seen")));
+
+    loopback.stop_and_join().await?;
+    Ok(())
+}
+
+fn native_config_error(entries: &[(&str, &str)]) -> Result<String, Box<dyn Error>> {
+    let scope = checked_secret_scope(entries)?;
+    match NativeLoopConfig::from_secret_scope(&scope) {
+        Ok(_) => Err("native configuration unexpectedly mounted".into()),
+        Err(error) => {
+            assert!(matches!(error, HermesError::Config(_)), "{error}");
+            Ok(error.to_string())
+        }
+    }
+}
+
+#[test]
+fn added_native_auth_modes_fail_closed_on_partial_or_conflicting_keys() -> Result<(), Box<dyn Error>>
+{
+    let signal_base = [
+        ("SIGNAL_HTTP_URL", "https://signal-bridge.example.org"),
+        ("SIGNAL_ACCOUNT", SIGNAL_ACCOUNT),
+    ];
+    let mut signal_partial_basic = signal_base.to_vec();
+    signal_partial_basic.push(("SIGNAL_BASIC_USER", SIGNAL_BASIC_USER));
+    let message = native_config_error(&signal_partial_basic)?;
+    assert!(message.contains("SIGNAL_BASIC_PASS"));
+    assert!(!message.contains(SIGNAL_BASIC_USER));
+
+    let mut signal_both_auth = signal_base.to_vec();
+    signal_both_auth.extend([
+        ("SIGNAL_BEARER_TOKEN", SIGNAL_BEARER_TOKEN),
+        ("SIGNAL_BASIC_USER", SIGNAL_BASIC_USER),
+        ("SIGNAL_BASIC_PASS", SIGNAL_BASIC_PASS),
+    ]);
+    let message = native_config_error(&signal_both_auth)?;
+    assert!(message.contains("SIGNAL_BEARER_TOKEN"));
+    assert!(message.contains("SIGNAL_BASIC_USER"));
+    assert!(message.contains("SIGNAL_BASIC_PASS"));
+    assert!(!message.contains(SIGNAL_BEARER_TOKEN));
+    assert!(!message.contains(SIGNAL_BASIC_PASS));
+
+    let message = native_config_error(&[("SIGNAL_HTTP_URL", "https://signal-bridge.example.org")])?;
+    assert!(message.contains("SIGNAL_ACCOUNT"));
+
+    let message = native_config_error(&[
+        (
+            "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+            "chat-native@example.invalid",
+        ),
+        (
+            "GOOGLE_CHAT_WEBHOOK_TOKEN",
+            GOOGLE_CHAT_WEBHOOK_TOKEN.as_str(),
+        ),
+    ])?;
+    assert!(message.contains("GOOGLE_CHAT_PRIVATE_KEY_PEM"));
+
+    let message = native_config_error(&[
+        ("GOOGLE_CHAT_PRIVATE_KEY_PEM", SECRET_SENTINEL),
+        (
+            "GOOGLE_CHAT_WEBHOOK_TOKEN",
+            GOOGLE_CHAT_WEBHOOK_TOKEN.as_str(),
+        ),
+    ])?;
+    assert!(message.contains("GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL"));
+    assert!(!message.contains(SECRET_SENTINEL));
+
+    let message = native_config_error(&[
+        ("GOOGLE_CHAT_PRIVATE_KEY_ID", SECRET_SENTINEL),
+        (
+            "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+            "chat-native@example.invalid",
+        ),
+    ])?;
+    assert!(message.contains("GOOGLE_CHAT_PRIVATE_KEY_PEM"));
+    assert!(message.contains("GOOGLE_CHAT_WEBHOOK_TOKEN"));
+    assert!(!message.contains(SECRET_SENTINEL));
+
+    let message = native_config_error(&[
+        ("EMAIL_IMAP_HOST", "imap.example.org"),
+        ("EMAIL_IMAP_USER", "native-mailbox"),
+        ("EMAIL_SMTP_HOST", "smtp.example.org"),
+        ("EMAIL_SMTP_USER", "native-mailbox"),
+        ("EMAIL_SMTP_PASSWORD", SECRET_SENTINEL),
+        ("EMAIL_FROM_ADDRESS", EMAIL_FROM.as_str()),
+    ])?;
+    assert!(message.contains("EMAIL_IMAP_PASSWORD"));
+    assert!(!message.contains(SECRET_SENTINEL));
+
+    let message = native_config_error(&[
+        ("EMAIL_API_BASE", "https://mail-gateway.example.org"),
+        ("EMAIL_API_KEY", EMAIL_API_KEY),
+        ("EMAIL_WEBHOOK_TOKEN", EMAIL_WEBHOOK_TOKEN),
+        ("EMAIL_IMAP_HOST", "imap.example.org"),
+        ("EMAIL_IMAP_USER", "native-mailbox"),
+        ("EMAIL_IMAP_PASSWORD", SECRET_SENTINEL),
+        ("EMAIL_SMTP_HOST", "smtp.example.org"),
+        ("EMAIL_SMTP_USER", "native-mailbox"),
+        ("EMAIL_SMTP_PASSWORD", "smtp-loopback-password"),
+        ("EMAIL_FROM_ADDRESS", EMAIL_FROM.as_str()),
+        ("EMAIL_TRUST_FROM_HEADER", "true"),
+    ])?;
+    assert!(message.contains("EMAIL_API_BASE"));
+    assert!(message.contains("EMAIL_IMAP_HOST"));
+    assert!(!message.contains(SECRET_SENTINEL));
+    Ok(())
+}
+
+#[test]
+fn google_chat_service_account_scope_mounts_without_static_bearer() -> Result<(), Box<dyn Error>> {
+    let private_key = google_test_service_account_pem()?;
+    let scope = checked_secret_scope(&[
+        (
+            "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+            "chat-native@example.invalid",
+        ),
+        ("GOOGLE_CHAT_PRIVATE_KEY_PEM", private_key.as_str()),
+        ("GOOGLE_CHAT_PRIVATE_KEY_ID", "google-chat-loopback-key-id"),
+        (
+            "GOOGLE_CHAT_WEBHOOK_TOKEN",
+            GOOGLE_CHAT_WEBHOOK_TOKEN.as_str(),
+        ),
+    ])?;
+    let native = NativeLoopConfig::from_secret_scope(&scope)?;
+    assert_eq!(native.platforms(), [NativeLoopPlatform::GoogleChat]);
+    let debug = format!("{native:?}");
+    assert!(!debug.contains(&private_key));
+    assert!(!debug.contains(GOOGLE_CHAT_WEBHOOK_TOKEN.as_str()));
+    Ok(())
+}
+
+#[test]
+fn email_mailbox_scope_mounts_without_http_gateway_keys() -> Result<(), Box<dyn Error>> {
+    let scope = checked_secret_scope(&[
+        ("EMAIL_IMAP_HOST", "imap.example.org"),
+        ("EMAIL_IMAP_PORT", "993"),
+        ("EMAIL_IMAP_USER", "native-mailbox"),
+        ("EMAIL_IMAP_PASSWORD", SECRET_SENTINEL),
+        ("EMAIL_IMAP_MAILBOX", "INBOX"),
+        ("EMAIL_IMAP_AUTH_SERV_ID", "mx.example.test"),
+        ("EMAIL_SMTP_HOST", "smtp.example.org"),
+        ("EMAIL_SMTP_PORT", "587"),
+        ("EMAIL_SMTP_STARTTLS", "true"),
+        ("EMAIL_SMTP_USER", "native-mailbox"),
+        ("EMAIL_SMTP_PASSWORD", "smtp-loopback-password"),
+        ("EMAIL_FROM_ADDRESS", EMAIL_FROM.as_str()),
+        ("EMAIL_TRUST_FROM_HEADER", "true"),
+    ])?;
+    let native = NativeLoopConfig::from_secret_scope(&scope)?;
+    assert_eq!(native.platforms(), [NativeLoopPlatform::Email]);
+    let debug = format!("{native:?}");
+    assert!(!debug.contains(SECRET_SENTINEL));
+    assert!(!debug.contains("smtp-loopback-password"));
+    Ok(())
+}
+
+#[test]
+fn conflicting_native_auth_modes_fail_closed_without_secret_values() -> Result<(), Box<dyn Error>> {
+    for service_key in [
+        "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+        "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+        "GOOGLE_CHAT_PRIVATE_KEY_ID",
+        "GOOGLE_CHAT_TOKEN_URI",
+    ] {
+        let conflict_value = format!("conflict-{service_key}");
+        let scope = checked_secret_scope(&[
+            (
+                "GOOGLE_CHAT_BEARER_TOKEN",
+                GOOGLE_CHAT_BEARER_TOKEN.as_str(),
+            ),
+            (
+                "GOOGLE_CHAT_WEBHOOK_TOKEN",
+                GOOGLE_CHAT_WEBHOOK_TOKEN.as_str(),
+            ),
+            ("GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL", "chat@example.invalid"),
+            ("GOOGLE_CHAT_PRIVATE_KEY_PEM", SECRET_SENTINEL),
+            (service_key, conflict_value.as_str()),
+        ])?;
+        let Err(error) = NativeLoopConfig::from_secret_scope(&scope) else {
+            return Err("Google Chat accepted static and service-account credentials".into());
+        };
+        assert!(matches!(error, HermesError::Config(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("GOOGLE_CHAT_BEARER_TOKEN"));
+        assert!(message.contains(service_key));
+        assert!(!message.contains(GOOGLE_CHAT_BEARER_TOKEN.as_str()));
+        assert!(!message.contains(SECRET_SENTINEL));
+        assert!(!message.contains(&conflict_value));
+    }
+
+    let message = native_config_error(&[
+        ("SIGNAL_HTTP_URL", "https://signal-bridge.example.org"),
+        ("SIGNAL_ACCOUNT", SIGNAL_ACCOUNT),
+        ("SIGNAL_WEBHOOK_TOKEN", SECRET_SENTINEL),
+    ])?;
+    assert!(message.contains("SIGNAL_WEBHOOK_TOKEN"));
+    assert!(message.contains("SIGNAL_HTTP_URL"));
+    assert!(message.contains("SIGNAL_ACCOUNT"));
+    assert!(!message.contains(SECRET_SENTINEL));
+    Ok(())
+}
+
+#[test]
+fn email_builders_reject_cross_mode_and_duplicate_mounts() -> Result<(), Box<dyn Error>> {
+    let http_config = || EmailConfig::new(EMAIL_FROM.as_str(), EMAIL_API_KEY, EMAIL_WEBHOOK_TOKEN);
+    let imap_config = || {
+        ImapConfig::new("imap.example.org", "native-mailbox", "imap-password")?
+            .with_trust_from_header(true)
+            .with_authserv_id("mx.example.test")
+    };
+    let smtp_config = || {
+        SmtpConfig::new(
+            "smtp.example.org",
+            "native-mailbox",
+            "smtp-password",
+            EMAIL_FROM.as_str(),
+        )
+    };
+
+    let mailbox_first =
+        NativeLoopConfig::new().with_email_mailbox(imap_config()?, smtp_config()?)?;
+    let Err(error) = mailbox_first.with_email(http_config()?, true) else {
+        return Err("HTTP Email mounted after mailbox Email".into());
+    };
+    assert!(matches!(error, HermesError::Config(_)), "{error}");
+
+    let http_first = NativeLoopConfig::new().with_email(http_config()?, true)?;
+    let Err(error) = http_first.with_email_mailbox(imap_config()?, smtp_config()?) else {
+        return Err("mailbox Email mounted after HTTP Email".into());
+    };
+    assert!(matches!(error, HermesError::Config(_)), "{error}");
+
+    let chat_first = NativeLoopConfig::new()
+        .with_google_chat(google_chat_config("https://chat.googleapis.com"))?;
+    let Err(error) = chat_first.with_google_chat(google_chat_config("https://chat.googleapis.com"))
+    else {
+        return Err("a duplicate push adapter silently replaced its predecessor".into());
+    };
+    assert!(matches!(error, HermesError::Config(_)), "{error}");
+    Ok(())
+}
+
+#[test]
+fn google_chat_builder_rejects_static_bearer_with_service_account() -> Result<(), Box<dyn Error>> {
+    let config = GoogleChatConfig::new(GOOGLE_CHAT_BEARER_TOKEN.as_str())?
+        .with_webhook_token(GOOGLE_CHAT_WEBHOOK_TOKEN.as_str())?;
+    let service_account = GoogleChatServiceAccountConfig::new(
+        "chat-native@example.invalid",
+        google_test_service_account_pem()?,
+    )?;
+    let Err(error) =
+        NativeLoopConfig::new().with_google_chat_service_account(config, service_account)
+    else {
+        return Err("builder accepted static and service-account credentials".into());
+    };
+    assert!(matches!(error, HermesError::Config(_)), "{error}");
+    assert!(
+        !error
+            .to_string()
+            .contains(GOOGLE_CHAT_BEARER_TOKEN.as_str())
+    );
+
+    let mut scope = SecretScope::in_memory();
+    scope.set(
+        "GOOGLE_CHAT_BEARER_TOKEN",
+        GOOGLE_CHAT_BEARER_TOKEN.as_str(),
+    )?;
+    let empty = GoogleChatConfig::new_service_account_only("https://chat.googleapis.com")?;
+    empty.register_redaction(&mut scope)?;
+    assert!(scope.get("GOOGLE_CHAT_BEARER_TOKEN").is_some());
+    assert!(
+        !scope
+            .redact(GOOGLE_CHAT_BEARER_TOKEN.as_str())
+            .contains(GOOGLE_CHAT_BEARER_TOKEN.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn email_mailbox_requires_exactly_one_sender_authentication_mode() -> Result<(), Box<dyn Error>> {
+    let required = vec![
+        ("EMAIL_IMAP_HOST", "imap.example.org"),
+        ("EMAIL_IMAP_USER", "native-mailbox"),
+        ("EMAIL_IMAP_PASSWORD", "imap-password"),
+        ("EMAIL_SMTP_HOST", "smtp.example.org"),
+        ("EMAIL_SMTP_USER", "native-mailbox"),
+        ("EMAIL_SMTP_PASSWORD", "smtp-password"),
+        ("EMAIL_FROM_ADDRESS", EMAIL_FROM.as_str()),
+        ("EMAIL_TRUST_FROM_HEADER", "true"),
+    ];
+    let message = native_config_error(&required)?;
+    assert!(message.contains("EMAIL_IMAP_AUTH_SERV_ID"));
+    assert!(message.contains("EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM"));
+
+    let mut conflicting = required.clone();
+    conflicting.extend([
+        ("EMAIL_IMAP_AUTH_SERV_ID", "mx.example.test"),
+        ("EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM", "true"),
+    ]);
+    let message = native_config_error(&conflicting)?;
+    assert!(message.contains("EMAIL_IMAP_AUTH_SERV_ID"));
+    assert!(message.contains("EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM"));
+
+    let mut isolated = required;
+    isolated.push(("EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM", "true"));
+    let scope = checked_secret_scope(&isolated)?;
+    let native = NativeLoopConfig::from_secret_scope(&scope)?;
+    assert_eq!(native.platforms(), [NativeLoopPlatform::Email]);
+    Ok(())
+}
+
+struct ScriptedSignalBridge {
+    base: String,
+    requests: Arc<Mutex<Vec<SignalRequest>>>,
+    task: JoinHandle<()>,
+}
+
+impl ScriptedSignalBridge {
+    async fn spawn(frames: Vec<String>) -> Result<Self, Box<dyn Error>> {
+        Self::spawn_with_gate(frames, None).await
+    }
+
+    async fn spawn_gated(
+        frames: Vec<String>,
+        gate: watch::Receiver<bool>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::spawn_with_gate(frames, Some(gate)).await
+    }
+
+    async fn spawn_with_gate(
+        frames: Vec<String>,
+        gate: Option<watch::Receiver<bool>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let frames = Arc::new(frames);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let recorded = Arc::clone(&recorded);
+            let frames = Arc::clone(&frames);
+            let polls = Arc::clone(&polls);
+            let gate = gate.clone();
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                let query = request.uri().query().map(str::to_owned);
+                let authorization = request
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let last_event_id = request
+                    .headers()
+                    .get("last-event-id")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let body = match to_bytes(request.into_body(), 256 * 1024).await {
+                    Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+                    Err(error) => panic!("scripted Signal request body failed: {error}"),
+                };
+                lock_native_test(&recorded).push(SignalRequest {
+                    method,
+                    path: path.clone(),
+                    query,
+                    authorization,
+                    last_event_id,
+                    body,
+                });
+                if path == "/v1/events" {
+                    let sequence = polls.fetch_add(1, AtomicOrdering::Relaxed);
+                    if sequence == 0
+                        && let Some(mut gate) = gate
+                    {
+                        while !*gate.borrow_and_update() {
+                            if gate.changed().await.is_err() {
+                                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                        }
+                    }
+                    let event = frames
+                        .get(sequence)
+                        .cloned()
+                        .unwrap_or_else(|| ": keepalive\n\n".to_owned());
+                    return (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        event,
+                    )
+                        .into_response();
+                }
+                if path == "/v2/send" {
+                    return (StatusCode::OK, axum::Json(json!({}))).into_response();
+                }
+                (StatusCode::NOT_FOUND, axum::Json(json!({}))).into_response()
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                panic!("scripted Signal bridge failed: {error}");
+            }
+        });
+        Ok(Self {
+            base,
+            requests,
+            task,
+        })
+    }
+
+    fn requests(&self) -> Vec<SignalRequest> {
+        lock_native_test(&self.requests).clone()
+    }
+}
+
+impl Drop for ScriptedSignalBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn scripted_signal_frame(id: &str, text: &str, timestamp: i64) -> String {
+    let payload = json!({
+        "envelope": {
+            "sourceNumber": SIGNAL_SENDER,
+            "timestamp": timestamp,
+            "dataMessage": { "message": text }
+        }
+    });
+    format!("id: {id}\nevent: receive\ndata: {payload}\n\n")
+}
+
+fn scripted_signal_config(base: &str) -> Result<SignalConfig, Box<dyn Error>> {
+    Ok(SignalConfig::new_with_bearer_token(
+        base,
+        SIGNAL_ACCOUNT,
+        SIGNAL_BEARER_TOKEN,
+        true,
+    )?)
+}
+
+#[tokio::test]
+async fn signal_invalid_sse_ids_recover_without_wedging_polling() -> Result<(), Box<dyn Error>> {
+    let oversized = "x".repeat(257);
+    let stream = [
+        scripted_signal_frame("", "empty cursor", 1_700_000_000_001),
+        scripted_signal_frame(&oversized, "oversized cursor", 1_700_000_000_002),
+        scripted_signal_frame("bad\u{7}", "control cursor", 1_700_000_000_003),
+        scripted_signal_frame("recovered", "valid cursor", 1_700_000_000_004),
+    ]
+    .concat();
+    let bridge = ScriptedSignalBridge::spawn(vec![stream]).await?;
+    let native = NativeLoopConfig::new().with_signal(scripted_signal_config(&bridge.base)?)?;
+    let allowed = format!("signal:{SIGNAL_SENDER}");
+    let loopback = PollingNativeLoop::spawn(native, &[allowed.as_str()]);
+
+    wait_for_native_test(
+        || loopback.handler.turns().len() == 4,
+        "Signal polling wedged on an invalid SSE id",
+    )
+    .await?;
+    wait_for_native_test(
+        || {
+            bridge
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/v1/events")
+                .count()
+                >= 2
+        },
+        "Signal did not resume after invalid SSE ids",
+    )
+    .await?;
+    let requests = bridge.requests();
+    assert!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/v1/events")
+            .skip(1)
+            .all(|request| request.last_event_id.as_deref() == Some("recovered"))
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/v2/send")
+            .count(),
+        4
+    );
+    loopback.stop_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn signal_replays_are_dropped_without_blocking_later_polls() -> Result<(), Box<dyn Error>> {
+    let frame = scripted_signal_frame("replay-cursor", "one delivery", 1_700_000_000_010);
+    let bridge = ScriptedSignalBridge::spawn(vec![frame.clone(), frame]).await?;
+    let native = NativeLoopConfig::new().with_signal(scripted_signal_config(&bridge.base)?)?;
+    let allowed = format!("signal:{SIGNAL_SENDER}");
+    let loopback = PollingNativeLoop::spawn(native, &[allowed.as_str()]);
+
+    wait_for_native_test(
+        || {
+            bridge
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/v1/events")
+                .count()
+                >= 3
+        },
+        "replayed Signal batch prevented later polling",
+    )
+    .await?;
+    assert_eq!(loopback.handler.turns().len(), 1);
+    assert_eq!(
+        bridge
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v2/send")
+            .count(),
+        1
+    );
+    loopback.stop_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unauthorized_signal_cannot_poison_the_durable_replay_ledger() -> Result<(), Box<dyn Error>>
+{
+    let home = tempdir()?;
+    let ledger_path = home.path().join("native-replay-ledger.json");
+    let frame = scripted_signal_frame(
+        "unauthorized-cursor",
+        "event after pairing",
+        1_700_000_000_020,
+    );
+
+    let unauthorized_bridge = ScriptedSignalBridge::spawn(vec![frame.clone()]).await?;
+    let unauthorized = NativeLoopConfig::new()
+        .with_signal(scripted_signal_config(&unauthorized_bridge.base)?)?
+        .with_replay_ledger_path(ledger_path.clone());
+    let unauthorized_loop = PollingNativeLoop::spawn(unauthorized, &[]);
+    wait_for_native_test(
+        || {
+            unauthorized_bridge
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/v1/events")
+                .count()
+                >= 2
+        },
+        "unauthorized Signal event was not retried",
+    )
+    .await?;
+    assert_eq!(unauthorized_loop.handler.turns().len(), 0);
+    unauthorized_loop.stop_and_join().await?;
+
+    let authorized_bridge = ScriptedSignalBridge::spawn(vec![frame]).await?;
+    let authorized = NativeLoopConfig::new()
+        .with_signal(scripted_signal_config(&authorized_bridge.base)?)?
+        .with_replay_ledger_path(ledger_path);
+    let allowed = format!("signal:{SIGNAL_SENDER}");
+    let authorized_loop = PollingNativeLoop::spawn(authorized, &[allowed.as_str()]);
+    wait_for_native_test(
+        || authorized_loop.handler.turns().len() == 1,
+        "unauthorized Signal sender poisoned the durable replay id",
+    )
+    .await?;
+    authorized_loop.stop_and_join().await?;
+    Ok(())
+}
+
+fn authenticated_native_message(sender: &str, text: &str) -> Vec<u8> {
+    format!(
+        "Authentication-Results: mx.example.test; dmarc=pass header.from=example.invalid\r\nFrom: {sender}\r\nTo: {}\r\n\r\n{text}\r\n",
+        EMAIL_FROM.as_str()
+    )
+    .into_bytes()
+}
+
+fn native_mailbox_configs(
+    imap_address: SocketAddr,
+    smtp_address: SocketAddr,
+) -> Result<(ImapConfig, SmtpConfig), Box<dyn Error>> {
+    let imap = ImapConfig::new_plaintext_for_test(
+        "127.0.0.1",
+        imap_address.port(),
+        "native-mailbox",
+        "imap-loopback-password",
+    )?
+    .with_trust_from_header(true)
+    .with_authserv_id("mx.example.test")?;
+    let smtp = SmtpConfig::new_plaintext_for_test(
+        "127.0.0.1",
+        smtp_address.port(),
+        "native-mailbox",
+        "smtp-loopback-password",
+        EMAIL_FROM.as_str(),
+    )?;
+    Ok((imap, smtp))
+}
+
+#[tokio::test]
+async fn email_replays_are_dropped_and_duplicate_uids_are_acknowledged()
+-> Result<(), Box<dyn Error>> {
+    let sender = ["alice", "example.invalid"].join("@");
+    let raw = authenticated_native_message(&sender, "only once");
+    let imap_server = ImapTcpMock::spawn_replaying(raw).await?;
+    let smtp_server = SmtpTcpMock::spawn().await?;
+    let (imap, smtp) = native_mailbox_configs(imap_server.address, smtp_server.address)?;
+    let native = NativeLoopConfig::new().with_email_mailbox(imap, smtp)?;
+    let allowed = format!("email:{sender}");
+    let loopback = PollingNativeLoop::spawn(native, &[allowed.as_str()]);
+
+    wait_for_native_test(
+        || smtp_server.capture().completed,
+        "accepted Email did not round-trip",
+    )
+    .await?;
+    wait_for_native_test(
+        || {
+            imap_server
+                .commands()
+                .iter()
+                .filter(|line| line.contains(" UID SEARCH "))
+                .count()
+                >= 3
+        },
+        "replayed Email prevented later mailbox polling",
+    )
+    .await?;
+    wait_for_native_test(
+        || {
+            imap_server
+                .commands()
+                .iter()
+                .filter(|line| line.contains(" UID STORE "))
+                .count()
+                >= 2
+        },
+        "IMAP did not acknowledge duplicate UID",
+    )
+    .await?;
+    let turns = loopback.handler.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(
+        turns[0].event_id.as_deref(),
+        Some("imap:127.0.0.1:INBOX:701:42")
+    );
+    assert!(
+        imap_server
+            .commands()
+            .iter()
+            .filter(|line| line.contains(" UID STORE "))
+            .count()
+            >= 2
+    );
+    loopback.stop_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unauthorized_email_cannot_poison_replay_or_mark_seen() -> Result<(), Box<dyn Error>> {
+    let home = tempdir()?;
+    let ledger_path = home.path().join("native-replay-ledger.json");
+    let sender = ["alice", "example.invalid"].join("@");
+    let raw = authenticated_native_message(&sender, "event after authorization");
+
+    let first_imap = ImapTcpMock::spawn(raw.clone()).await?;
+    let first_smtp = SmtpTcpMock::spawn().await?;
+    let (imap, smtp) = native_mailbox_configs(first_imap.address, first_smtp.address)?;
+    let unauthorized = NativeLoopConfig::new()
+        .with_email_mailbox(imap, smtp)?
+        .with_replay_ledger_path(ledger_path.clone());
+    let unauthorized_loop = PollingNativeLoop::spawn(unauthorized, &[]);
+    wait_for_native_test(
+        || {
+            first_imap
+                .commands()
+                .iter()
+                .filter(|line| line.contains(" UID SEARCH "))
+                .count()
+                >= 2
+        },
+        "unauthorized Email was not retried",
+    )
+    .await?;
+    assert_eq!(unauthorized_loop.handler.turns().len(), 0);
+    assert!(
+        !first_imap
+            .commands()
+            .iter()
+            .any(|line| line.contains(" UID STORE "))
+    );
+    assert!(!first_smtp.capture().completed);
+    unauthorized_loop.stop_and_join().await?;
+
+    let second_imap = ImapTcpMock::spawn(raw).await?;
+    let second_smtp = SmtpTcpMock::spawn().await?;
+    let (imap, smtp) = native_mailbox_configs(second_imap.address, second_smtp.address)?;
+    let authorized = NativeLoopConfig::new()
+        .with_email_mailbox(imap, smtp)?
+        .with_replay_ledger_path(ledger_path);
+    let allowed = format!("email:{sender}");
+    let authorized_loop = PollingNativeLoop::spawn(authorized, &[allowed.as_str()]);
+    wait_for_native_test(
+        || second_smtp.capture().completed,
+        "unauthorized Email poisoned the durable replay id",
+    )
+    .await?;
+    wait_for_native_test(
+        || {
+            second_imap
+                .commands()
+                .iter()
+                .any(|line| line.contains(" UID STORE "))
+        },
+        "IMAP did not mark handled message seen",
+    )
+    .await?;
+    assert_eq!(authorized_loop.handler.turns().len(), 1);
+    assert!(
+        second_imap
+            .commands()
+            .iter()
+            .any(|line| line.contains(" UID STORE "))
+    );
+    authorized_loop.stop_and_join().await?;
+    Ok(())
+}
+
+struct BlockingHandler {
+    turns: Mutex<Vec<NativeInboundTurn>>,
+    entered: AtomicUsize,
+    release: watch::Sender<bool>,
+}
+
+impl BlockingHandler {
+    fn new() -> Self {
+        let (release, _) = watch::channel(false);
+        Self {
+            turns: Mutex::new(Vec::new()),
+            entered: AtomicUsize::new(0),
+            release,
+        }
+    }
+
+    fn turns(&self) -> Vec<NativeInboundTurn> {
+        lock_native_test(&self.turns).clone()
+    }
+}
+
+#[async_trait]
+impl NativeTurnHandler for BlockingHandler {
+    async fn handle_turn(&self, turn: &NativeInboundTurn) -> HermesResult<String> {
+        lock_native_test(&self.turns).push(turn.clone());
+        let mut release = self.release.subscribe();
+        self.entered.fetch_add(1, AtomicOrdering::Relaxed);
+        if !*release.borrow() {
+            let _ = release.changed().await;
+        }
+        Ok(format!("echo: {}", turn.text))
+    }
+}
+
+struct BlockingNativeLoop {
+    handler: Arc<BlockingHandler>,
+    stop: watch::Sender<bool>,
+    running: Option<JoinHandle<HermesResult<()>>>,
+}
+
+impl BlockingNativeLoop {
+    async fn spawn(
+        config: NativeLoopConfig,
+        allowed: &[&str],
+    ) -> Result<(Self, IngressServer), Box<dyn Error>> {
+        let handler = Arc::new(BlockingHandler::new());
+        let supervisor = NativeLoopSupervisor::new(
+            config,
+            Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+            sender_policy(&pairing_gate(), allowed),
+        );
+        let router = supervisor
+            .ingress_router()
+            .ok_or_else(|| std::io::Error::other("native ingress must be mounted"))?;
+        let ingress = IngressServer::spawn(router).await;
+        let (stop, stop_receiver) = watch::channel(false);
+        let running = tokio::spawn(supervisor.run(stop_receiver));
+        Ok((
+            Self {
+                handler,
+                stop,
+                running: Some(running),
+            },
+            ingress,
+        ))
+    }
+
+    async fn stop_and_join(mut self) -> Result<(), Box<dyn Error>> {
+        self.stop.send(true)?;
+        let Some(running) = self.running.take() else {
+            return Ok(());
+        };
+        tokio::time::timeout(STOP_TIMEOUT, running).await???;
+        Ok(())
+    }
+}
+
+async fn fill_native_turn_permits(ingress: &IngressServer) -> Result<(), Box<dyn Error>> {
+    for index in 0..MAX_CONCURRENT_NATIVE_TURNS {
+        let response = ingress
+            .client
+            .post(ingress.url("/native/webhooks/ntfy"))
+            .bearer_auth(NTFY_WEBHOOK_TOKEN)
+            .header("content-type", "application/json")
+            .body(ntfy_body(
+                "hermes_loop",
+                &format!("permit-fill-{index}"),
+                "hold permit",
+            ))
+            .send()
+            .await?;
+        let (status, text) = read_response(response).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let accepted: Value = serde_json::from_str(&text)?;
+        assert_eq!(accepted, json!({ "accepted": 1 }));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn signal_permit_exhaustion_preserves_replay_and_cursor() -> Result<(), Box<dyn Error>> {
+    let provider = ProviderMock::spawn().await;
+    let frame = scripted_signal_frame("permit-cursor", "Signal after permits", 1_700_000_000_030);
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let bridge = ScriptedSignalBridge::spawn_gated(vec![frame; 64], gate_rx).await?;
+    let home = tempdir()?;
+    let native = NativeLoopConfig::new()
+        .with_ntfy(ntfy_config(&provider.base))?
+        .with_signal(scripted_signal_config(&bridge.base)?)?
+        .with_replay_ledger_path(home.path().join("native-replay-ledger.json"));
+    let allowed = format!("signal:{SIGNAL_SENDER}");
+    let (loopback, ingress) =
+        BlockingNativeLoop::spawn(native, &["ntfy:hermes_loop", allowed.as_str()]).await?;
+    fill_native_turn_permits(&ingress).await?;
+    wait_for_native_test(
+        || loopback.handler.entered.load(AtomicOrdering::Relaxed) == MAX_CONCURRENT_NATIVE_TURNS,
+        "test permits were not exhausted",
+    )
+    .await?;
+    gate_tx.send(true)?;
+    wait_for_native_test(
+        || {
+            bridge
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/v1/events")
+                .count()
+                >= 2
+        },
+        "Signal did not back off while permits were exhausted",
+    )
+    .await?;
+    assert!(
+        bridge
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v1/events")
+            .all(|request| request.last_event_id.is_none())
+    );
+    assert_eq!(loopback.handler.turns().len(), MAX_CONCURRENT_NATIVE_TURNS);
+    assert_eq!(
+        bridge
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v2/send")
+            .count(),
+        0
+    );
+
+    loopback.handler.release.send(true)?;
+    wait_for_native_test(
+        || {
+            bridge.requests().iter().any(|request| {
+                request.path == "/v2/send" && request.body.contains("Signal after permits")
+            })
+        },
+        "Signal did not recover after permits were released",
+    )
+    .await?;
+    assert_eq!(
+        loopback.handler.turns().len(),
+        MAX_CONCURRENT_NATIVE_TURNS + 1
+    );
+    loopback.stop_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn signal_same_frame_retry_does_not_advance_cursor() -> Result<(), Box<dyn Error>> {
+    let provider = ProviderMock::spawn().await;
+    let payload = json!({
+        "envelopes": [
+            {
+                "sourceNumber": SIGNAL_SENDER,
+                "timestamp": 1_700_000_000_031_i64,
+                "dataMessage": { "message": "/pair 000000" }
+            },
+            {
+                "sourceNumber": SIGNAL_SENDER,
+                "timestamp": 1_700_000_000_032_i64,
+                "dataMessage": { "message": "sibling after permits" }
+            }
+        ]
+    });
+    let frame = format!("id: 42\nevent: receive\ndata: {payload}\n\n");
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let bridge = ScriptedSignalBridge::spawn_gated(vec![frame; 64], gate_rx).await?;
+    let home = tempdir()?;
+    let native = NativeLoopConfig::new()
+        .with_ntfy(ntfy_config(&provider.base))?
+        .with_signal(scripted_signal_config(&bridge.base)?)?
+        .with_replay_ledger_path(home.path().join("native-replay-ledger.json"));
+    let allowed = format!("signal:{SIGNAL_SENDER}");
+    let (loopback, ingress) =
+        BlockingNativeLoop::spawn(native, &["ntfy:hermes_loop", allowed.as_str()]).await?;
+    fill_native_turn_permits(&ingress).await?;
+    wait_for_native_test(
+        || loopback.handler.entered.load(AtomicOrdering::Relaxed) == MAX_CONCURRENT_NATIVE_TURNS,
+        "test permits were not exhausted",
+    )
+    .await?;
+    gate_tx.send(true)?;
+    wait_for_native_test(
+        || {
+            bridge
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/v1/events")
+                .count()
+                >= 2
+        },
+        "same-frame Signal message did not retry while permits were exhausted",
+    )
+    .await?;
+    assert!(
+        bridge
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v1/events")
+            .all(|request| request.last_event_id.is_none())
+    );
+    assert!(!bridge.requests().iter().any(|request| {
+        request.path == "/v2/send" && request.body.contains("sibling after permits")
+    }));
+    assert_eq!(loopback.handler.turns().len(), MAX_CONCURRENT_NATIVE_TURNS);
+
+    loopback.handler.release.send(true)?;
+    wait_for_native_test(
+        || {
+            bridge.requests().iter().any(|request| {
+                request.path == "/v2/send" && request.body.contains("sibling after permits")
+            })
+        },
+        "same-frame Signal sibling did not execute after permits were released",
+    )
+    .await?;
+    wait_for_native_test(
+        || {
+            bridge.requests().iter().any(|request| {
+                request.path == "/v1/events" && request.last_event_id.as_deref() == Some("42")
+            })
+        },
+        "successful same-frame Signal batch did not commit its cursor",
+    )
+    .await?;
+    assert_eq!(
+        loopback.handler.turns().len(),
+        MAX_CONCURRENT_NATIVE_TURNS + 1
+    );
+    assert_eq!(
+        loopback
+            .handler
+            .turns()
+            .last()
+            .map(|turn| turn.text.as_str()),
+        Some("sibling after permits")
+    );
+    loopback.stop_and_join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn email_permit_exhaustion_preserves_replay_and_unseen_uid() -> Result<(), Box<dyn Error>> {
+    let provider = ProviderMock::spawn().await;
+    let sender = ["alice", "example.invalid"].join("@");
+    let raw = authenticated_native_message(&sender, "Email after permits");
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let imap_server = ImapTcpMock::spawn_gated(raw, usize::MAX, gate_rx).await?;
+    let smtp_server = SmtpTcpMock::spawn().await?;
+    let (imap, smtp) = native_mailbox_configs(imap_server.address, smtp_server.address)?;
+    let home = tempdir()?;
+    let native = NativeLoopConfig::new()
+        .with_ntfy(ntfy_config(&provider.base))?
+        .with_email_mailbox(imap, smtp)?
+        .with_replay_ledger_path(home.path().join("native-replay-ledger.json"));
+    let allowed = format!("email:{sender}");
+    let (loopback, ingress) =
+        BlockingNativeLoop::spawn(native, &["ntfy:hermes_loop", allowed.as_str()]).await?;
+    fill_native_turn_permits(&ingress).await?;
+    wait_for_native_test(
+        || loopback.handler.entered.load(AtomicOrdering::Relaxed) == MAX_CONCURRENT_NATIVE_TURNS,
+        "test permits were not exhausted",
+    )
+    .await?;
+    gate_tx.send(true)?;
+    wait_for_native_test(
+        || {
+            imap_server
+                .commands()
+                .iter()
+                .filter(|line| line.contains(" UID SEARCH "))
+                .count()
+                >= 2
+        },
+        "Email did not back off while permits were exhausted",
+    )
+    .await?;
+    assert!(
+        !imap_server
+            .commands()
+            .iter()
+            .any(|line| line.contains(" UID STORE "))
+    );
+    assert!(!smtp_server.capture().completed);
+    assert_eq!(loopback.handler.turns().len(), MAX_CONCURRENT_NATIVE_TURNS);
+
+    loopback.handler.release.send(true)?;
+    wait_for_native_test(
+        || smtp_server.capture().completed,
+        "Email did not recover after permits were released",
+    )
+    .await?;
+    wait_for_native_test(
+        || {
+            imap_server
+                .commands()
+                .iter()
+                .any(|line| line.contains(" UID STORE "))
+        },
+        "IMAP did not mark handled message seen",
+    )
+    .await?;
+    assert_eq!(
+        loopback.handler.turns().len(),
+        MAX_CONCURRENT_NATIVE_TURNS + 1
+    );
+    assert!(
+        imap_server
+            .commands()
+            .iter()
+            .any(|line| line.contains(" UID STORE "))
+    );
+    loopback.stop_and_join().await?;
+    Ok(())
 }

@@ -2631,13 +2631,10 @@ pub(crate) fn run_gateway_platforms(
     }
 }
 
-/// Whether a canonical descriptor has all of its ingress or outbound keys in
-/// the active scope, or one of the legacy built-in bot-token keys.
+/// Whether a canonical descriptor has a complete supported configuration mode
+/// in the active scope, or one of the legacy built-in bot-token keys.
 fn descriptor_configured(descriptor: &PlatformDescriptor, secrets: &SecretScope) -> bool {
-    let all_present =
-        |keys: &[&str]| !keys.is_empty() && keys.iter().all(|key| secrets.get(key).is_some());
-    if all_present(descriptor.required_secret_keys) || all_present(descriptor.outbound_config_keys)
-    {
+    if descriptor.is_configured_by(|key| secrets.get(key).is_some()) {
         return true;
     }
     let whatsapp_outbound = descriptor.slug == "whatsapp"

@@ -11,8 +11,8 @@
 //! explicit loopback test path, validate WebPKI certificates with
 //! `tokio-rustls`, bound every complete transaction with one absolute deadline,
 //! and scrub credentials from every error path. The IMAP poller remembers
-//! malformed or still-unpaired UIDs so one bad message cannot wedge the inbox,
-//! and it never marks unpaired mail as seen.
+//! malformed, unauthenticated, or still-unpaired UIDs so one bad message cannot
+//! wedge the inbox, and it never marks rejected mail as seen.
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -36,8 +36,8 @@ use zeroize::Zeroizing;
 
 use super::{
     EMAIL_MAX_RAW_MESSAGE_BYTES, EMAIL_MAX_REFERENCES, EMAIL_MAX_SUBJECT_CHARS, EMAIL_PLATFORM,
-    EMAIL_TRUST_FROM_HEADER_ENV, parse_rfc5322_message, validate_email_address,
-    validate_header_value, validate_message_id_header,
+    EMAIL_TRUST_FROM_HEADER_ENV, EmailRfc5322Message, parse_rfc5322_message,
+    validate_email_address, validate_header_value, validate_message_id_header,
 };
 use crate::PairingAuth;
 use crate::adapter::{InboundMessage, IntoPairingGate};
@@ -87,6 +87,12 @@ pub const IMAP_MAX_MESSAGES_PER_POLL: usize = 64;
 /// Maximum number of skipped IMAP UIDs remembered across polls.
 const IMAP_MAX_SKIPPED_UIDS: usize = 1_024;
 
+/// Maximum accepted authentication service identifier length, in bytes.
+const IMAP_MAX_AUTH_SERV_ID_BYTES: usize = 255;
+
+/// Maximum unfolded `Authentication-Results` field length, in bytes.
+const EMAIL_MAX_AUTHENTICATION_RESULTS_BYTES: usize = 8 * 1024;
+
 /// Maximum command or credential length, in bytes.
 const MAILBOX_MAX_SECRET_BYTES: usize = 1_024;
 
@@ -115,8 +121,7 @@ pub enum MailboxTlsMode {
     ImplicitTls,
     /// Start in plaintext, require `STARTTLS`, then establish TLS.
     StartTls,
-    /// Plaintext loopback transport compiled only for deterministic tests.
-    #[cfg(test)]
+    /// Plaintext transport restricted to literal `127.0.0.1` or `::1` test peers.
     PlaintextForTest,
 }
 
@@ -191,6 +196,38 @@ impl SmtpConfig {
             from_address.as_ref(),
             MAILBOX_DEFAULT_TIMEOUT,
             false,
+        )
+    }
+
+    /// Build a plaintext SMTP configuration for a literal loopback test peer.
+    ///
+    /// `host` must be exactly `127.0.0.1`, `::1`, or `[::1]` after trimming.
+    /// No hostname or other loopback address can select this transport.
+    ///
+    /// # Errors
+    /// Returns a security refusal for a non-literal-loopback host and the same
+    /// validation errors as [`SmtpConfig::new`].
+    pub fn new_plaintext_for_test(
+        host: impl AsRef<str>,
+        port: u16,
+        username: impl AsRef<str>,
+        password: impl AsRef<str>,
+        from_address: impl AsRef<str>,
+    ) -> HermesResult<Self> {
+        if !is_strict_loopback_host_literal(host.as_ref()) {
+            return Err(HermesError::Security(
+                "SMTP plaintext test transport requires literal 127.0.0.1 or ::1".to_owned(),
+            ));
+        }
+        Self::build(
+            host.as_ref(),
+            port,
+            MailboxTlsMode::PlaintextForTest,
+            username.as_ref(),
+            password.as_ref(),
+            from_address.as_ref(),
+            MAILBOX_DEFAULT_TIMEOUT,
+            true,
         )
     }
 
@@ -289,6 +326,13 @@ impl SmtpConfig {
         !self.username.is_empty() && !self.password.is_empty()
     }
 
+    /// Register SMTP credentials for exact-match redaction without exposing them.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("EMAIL_SMTP_USER", self.username.as_str())?;
+        scope.set("EMAIL_SMTP_PASSWORD", self.password.as_str())?;
+        Ok(())
+    }
+
     /// Revalidate the stored configuration.
     fn revalidate(&self) -> HermesResult<()> {
         normalize_mailbox_host(&self.host)?;
@@ -308,10 +352,11 @@ impl SmtpConfig {
         };
         normalize_mailbox_host(domain)?;
         normalize_mailbox_host(&self.ehlo_domain)?;
-        #[cfg(test)]
-        if self.tls_mode == MailboxTlsMode::PlaintextForTest && !self.allow_private {
+        if self.tls_mode == MailboxTlsMode::PlaintextForTest
+            && (!self.allow_private || !is_strict_loopback_host_literal(&self.host))
+        {
             return Err(HermesError::Security(
-                "SMTP plaintext test transport requires explicit loopback access".to_owned(),
+                "SMTP plaintext test transport requires literal 127.0.0.1 or ::1".to_owned(),
             ));
         }
         Ok(())
@@ -349,7 +394,7 @@ pub struct ImapConfig {
     host: String,
     /// Non-zero IMAP port.
     port: u16,
-    /// Implicit TLS unless compiled for deterministic loopback tests.
+    /// Implicit TLS, mandatory STARTTLS, or literal-loopback plaintext tests.
     tls_mode: MailboxTlsMode,
     /// Authentication username.
     username: Zeroizing<String>,
@@ -361,6 +406,10 @@ pub struct ImapConfig {
     max_messages_per_poll: usize,
     /// Whether the RFC 5322 From header is trusted.
     trust_from_header: bool,
+    /// Trusted RFC 8601 authentication service identifier, when required.
+    authserv_id: Option<String>,
+    /// Whether isolated internal MTAs or tests may skip MTA authentication.
+    allow_unauthenticated_from: bool,
     /// Complete-transaction timeout.
     timeout: Duration,
     /// Whether strict loopback test access is permitted.
@@ -389,8 +438,50 @@ impl ImapConfig {
             mailbox: "INBOX".to_owned(),
             max_messages_per_poll: IMAP_DEFAULT_MAX_MESSAGES_PER_POLL,
             trust_from_header: false,
+            authserv_id: None,
+            allow_unauthenticated_from: false,
             timeout: MAILBOX_DEFAULT_TIMEOUT,
             allow_private: false,
+        })
+    }
+
+    /// Build a plaintext IMAP configuration for a literal loopback test peer.
+    ///
+    /// `host` must be exactly `127.0.0.1`, `::1`, or `[::1]` after trimming.
+    /// The RFC 5322 `From` header remains untrusted until explicitly enabled.
+    ///
+    /// # Errors
+    /// Returns a security refusal for a non-literal-loopback host and the same
+    /// validation errors as [`ImapConfig::new`].
+    pub fn new_plaintext_for_test(
+        host: impl AsRef<str>,
+        port: u16,
+        username: impl AsRef<str>,
+        password: impl AsRef<str>,
+    ) -> HermesResult<Self> {
+        if !is_strict_loopback_host_literal(host.as_ref()) {
+            return Err(HermesError::Security(
+                "IMAP plaintext test transport requires literal 127.0.0.1 or ::1".to_owned(),
+            ));
+        }
+        if port == 0 {
+            return Err(HermesError::Validation(
+                "IMAP port must be non-zero".to_owned(),
+            ));
+        }
+        Ok(Self {
+            host: normalize_mailbox_host(host.as_ref())?,
+            port,
+            tls_mode: MailboxTlsMode::PlaintextForTest,
+            username: validate_mailbox_secret("IMAP username", username.as_ref())?,
+            password: validate_mailbox_secret("IMAP password", password.as_ref())?,
+            mailbox: "INBOX".to_owned(),
+            max_messages_per_poll: IMAP_DEFAULT_MAX_MESSAGES_PER_POLL,
+            trust_from_header: false,
+            authserv_id: None,
+            allow_unauthenticated_from: false,
+            timeout: MAILBOX_DEFAULT_TIMEOUT,
+            allow_private: true,
         })
     }
 
@@ -440,6 +531,26 @@ impl ImapConfig {
         self
     }
 
+    /// Require per-message DMARC verification from one trusted MTA.
+    ///
+    /// # Errors
+    /// Returns a validation error for an empty, oversized, whitespace-bearing,
+    /// control-bearing, or semicolon-bearing authentication service identifier.
+    pub fn with_authserv_id(mut self, authserv_id: impl AsRef<str>) -> HermesResult<Self> {
+        self.authserv_id = Some(validate_authserv_id(authserv_id.as_ref())?.to_owned());
+        Ok(self)
+    }
+
+    /// Allow an isolated internal MTA or test to use `From` without DMARC proof.
+    ///
+    /// This mode is unsafe on public internet mailboxes because senders can forge
+    /// `From`. Enable it only where an isolated trusted MTA controls every message.
+    #[must_use]
+    pub fn with_allow_unauthenticated_from(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated_from = allow;
+        self
+    }
+
     /// Replace the complete-transaction timeout.
     ///
     /// # Errors
@@ -481,6 +592,16 @@ impl ImapConfig {
         self.trust_from_header
     }
 
+    /// Trusted MTA authentication service identifier, when configured.
+    pub fn authserv_id(&self) -> Option<&str> {
+        self.authserv_id.as_deref()
+    }
+
+    /// Whether this isolated configuration permits unauthenticated `From` use.
+    pub fn allows_unauthenticated_from(&self) -> bool {
+        self.allow_unauthenticated_from
+    }
+
     /// Complete-transaction timeout.
     pub fn timeout(&self) -> Duration {
         self.timeout
@@ -489,6 +610,13 @@ impl ImapConfig {
     /// Whether both credentials are populated.
     pub fn has_credentials(&self) -> bool {
         !self.username.is_empty() && !self.password.is_empty()
+    }
+
+    /// Register IMAP credentials for exact-match redaction without exposing them.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("EMAIL_IMAP_USER", self.username.as_str())?;
+        scope.set("EMAIL_IMAP_PASSWORD", self.password.as_str())?;
+        Ok(())
     }
 
     /// Revalidate the stored configuration.
@@ -508,10 +636,27 @@ impl ImapConfig {
                 "IMAP max messages per poll must be between 1 and {IMAP_MAX_MESSAGES_PER_POLL}"
             )));
         }
-        #[cfg(test)]
-        if self.tls_mode == MailboxTlsMode::PlaintextForTest && !self.allow_private {
+        if let Some(authserv_id) = self.authserv_id.as_deref() {
+            validate_authserv_id(authserv_id)?;
+        }
+        if self.authserv_id.is_some() && self.allow_unauthenticated_from {
+            return Err(HermesError::Config(
+                "authenticated and unauthenticated Email mailbox From modes are mutually exclusive"
+                    .to_owned(),
+            ));
+        }
+        if self.trust_from_header && self.authserv_id.is_none() && !self.allow_unauthenticated_from
+        {
+            return Err(HermesError::Config(
+                "trusted Email mailbox From requires EMAIL_IMAP_AUTH_SERV_ID or the explicitly unsafe EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM=true"
+                    .to_owned(),
+            ));
+        }
+        if self.tls_mode == MailboxTlsMode::PlaintextForTest
+            && (!self.allow_private || !is_strict_loopback_host_literal(&self.host))
+        {
             return Err(HermesError::Security(
-                "IMAP plaintext test transport requires explicit loopback access".to_owned(),
+                "IMAP plaintext test transport requires literal 127.0.0.1 or ::1".to_owned(),
             ));
         }
         Ok(())
@@ -535,6 +680,11 @@ impl fmt::Debug for ImapConfig {
             .field("mailbox", &self.mailbox)
             .field("max_messages_per_poll", &self.max_messages_per_poll)
             .field("trust_from_header", &self.trust_from_header)
+            .field("authserv_id", &self.authserv_id)
+            .field(
+                "allow_unauthenticated_from",
+                &self.allow_unauthenticated_from,
+            )
             .field("timeout", &self.timeout)
             .field("allow_private", &self.allow_private)
             .finish()
@@ -709,9 +859,9 @@ impl SmtpClient {
                 let tls = mailbox_tls_connect(stream, self.config.host.as_str(), deadline).await?;
                 self.send_prepared(tls, message, deadline).await
             }
-            MailboxTlsMode::StartTls => self.send_prepared(stream, message, deadline).await,
-            #[cfg(test)]
-            MailboxTlsMode::PlaintextForTest => self.send_prepared(stream, message, deadline).await,
+            MailboxTlsMode::StartTls | MailboxTlsMode::PlaintextForTest => {
+                self.send_prepared(stream, message, deadline).await
+            }
         }
     }
 
@@ -719,10 +869,10 @@ impl SmtpClient {
     ///
     /// For implicit TLS the stream must already be a validated TLS transport,
     /// such as `TlsStream<TcpStream>`. For STARTTLS the stream is plaintext and
-    /// is upgraded after the first `EHLO`; the test-only plaintext mode is
-    /// compiled exclusively under unit tests. This permits deterministic
-    /// `tokio::io::duplex` exchanges and real TLS over `TlsStream<TcpStream>`.
-    /// The method is compiled only under unit tests so production code cannot
+    /// is upgraded after the first `EHLO`; the literal-loopback test transport
+    /// stays plaintext. This permits deterministic `tokio::io::duplex`
+    /// exchanges and real TLS over `TlsStream<TcpStream>`. This method is
+    /// compiled only under unit tests so production code cannot
     /// supply an arbitrary transport that bypasses TLS or SSRF validation.
     ///
     /// # Errors
@@ -911,6 +1061,31 @@ impl fmt::Debug for SmtpClient {
     }
 }
 
+/// One authorized unseen IMAP message with its threading and replay metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailMailboxMessage {
+    /// Generic inbound message used by gateway dispatch.
+    pub inbound: InboundMessage,
+    /// Parsed RFC 5322 fields used to construct a threaded reply.
+    pub rfc5322: EmailRfc5322Message,
+    /// Sender-scoped provider id, or a mailbox-scoped UID fallback.
+    pub event_id: String,
+    /// IMAP UID that supplied this message.
+    pub uid: u32,
+    /// UID validity generation from the mailbox selection that supplied this message.
+    pub uidvalidity: Option<u32>,
+}
+
+impl EmailMailboxMessage {
+    /// Consume the metadata and return the generic inbound message.
+    #[must_use]
+    pub fn into_inbound(self) -> InboundMessage {
+        self.inbound
+    }
+}
+
+type SkippedUidCache = Arc<Mutex<VecDeque<(Option<u32>, u32)>>>;
+
 /// Pure-Rust IMAP4rev1 unseen-mailbox poller.
 #[derive(Clone)]
 pub struct ImapClient {
@@ -918,11 +1093,13 @@ pub struct ImapClient {
     config: ImapConfig,
     /// Inbound sender authorization.
     auth: PairingAuth,
-    /// Bounded FIFO of UIDs that were malformed or unpaired in earlier polls.
+    /// Whether the gateway owns sender authorization and durable replay claims.
+    gateway_managed_pairing: bool,
+    /// Bounded FIFO of generation-scoped UIDs that were rejected or unpaired.
     ///
     /// The queue is shared by every clone so pairing a sender reopens the mail
     /// that was skipped while that sender was still unpaired.
-    skipped_uids: Arc<Mutex<VecDeque<u32>>>,
+    skipped_uids: SkippedUidCache,
 }
 
 impl ImapClient {
@@ -932,10 +1109,31 @@ impl ImapClient {
     /// Returns a validation or security error when the configuration is no
     /// longer usable or the pairing secret is invalid.
     pub fn new(config: ImapConfig, pairing: impl IntoPairingGate) -> HermesResult<Self> {
+        Self::build(config, pairing, false)
+    }
+
+    /// Build a client whose sender authorization and durable replay claims are
+    /// enforced by the supervising gateway.
+    ///
+    /// Every structurally valid message is returned so the gateway can process
+    /// pairing commands and apply `allow_from` before running a turn.
+    ///
+    /// # Errors
+    /// Returns a validation or security error when the configuration is not usable.
+    pub fn new_with_gateway_managed_pairing(config: ImapConfig) -> HermesResult<Self> {
+        Self::build(config, "gateway-managed-email-pairing", true)
+    }
+
+    fn build(
+        config: ImapConfig,
+        pairing: impl IntoPairingGate,
+        gateway_managed_pairing: bool,
+    ) -> HermesResult<Self> {
         config.revalidate()?;
         Ok(Self {
             config,
             auth: PairingAuth::new(pairing)?,
+            gateway_managed_pairing,
             skipped_uids: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
@@ -956,27 +1154,28 @@ impl ImapClient {
     }
 
     /// Borrow the skipped-UID queue, recovering a poisoned lock.
-    fn skipped_uid_guard(&self) -> MutexGuard<'_, VecDeque<u32>> {
+    fn skipped_uid_guard(&self) -> MutexGuard<'_, VecDeque<(Option<u32>, u32)>> {
         self.skipped_uids
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Remember one UID as skipped, evicting the oldest entry at the bound.
-    fn skip_uid(&self, uid: u32) {
+    fn skip_uid(&self, uidvalidity: Option<u32>, uid: u32) {
+        let key = (uidvalidity, uid);
         let mut skipped = self.skipped_uid_guard();
-        if skipped.contains(&uid) {
+        if skipped.contains(&key) {
             return;
         }
         while skipped.len() >= IMAP_MAX_SKIPPED_UIDS {
             skipped.pop_front();
         }
-        skipped.push_back(uid);
+        skipped.push_back(key);
     }
 
-    /// Whether a UID was skipped by an earlier poll.
-    fn uid_is_skipped(&self, uid: u32) -> bool {
-        self.skipped_uid_guard().contains(&uid)
+    /// Whether a UID was skipped by an earlier poll in the same generation.
+    fn uid_is_skipped(&self, uidvalidity: Option<u32>, uid: u32) -> bool {
+        self.skipped_uid_guard().contains(&(uidvalidity, uid))
     }
 
     /// Forget every skipped UID after a successful pairing.
@@ -992,6 +1191,38 @@ impl ImapClient {
     /// complete-transaction deadline expires, and protocol or I/O errors for
     /// malformed exchanges.
     pub async fn poll_unseen(&self) -> HermesResult<Vec<InboundMessage>> {
+        Ok(self
+            .poll_unseen_with_metadata()
+            .await?
+            .into_iter()
+            .map(EmailMailboxMessage::into_inbound)
+            .collect())
+    }
+
+    /// Connect to the configured mailbox, poll unseen messages, preserve
+    /// threading metadata, and retain the legacy immediate `\Seen` behavior.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`ImapClient::poll_unseen`].
+    pub async fn poll_unseen_with_metadata(&self) -> HermesResult<Vec<EmailMailboxMessage>> {
+        self.poll_unseen_with_metadata_mode(true).await
+    }
+
+    /// Fetch unseen messages without changing their IMAP flags.
+    ///
+    /// The gateway uses this mode so only accepted or duplicate messages are
+    /// later acknowledged through [`ImapClient::mark_seen_for_uidvalidity`].
+    ///
+    /// # Errors
+    /// Returns the same errors as [`ImapClient::poll_unseen`].
+    pub async fn poll_unseen_without_marking_seen(&self) -> HermesResult<Vec<EmailMailboxMessage>> {
+        self.poll_unseen_with_metadata_mode(false).await
+    }
+
+    async fn poll_unseen_with_metadata_mode(
+        &self,
+        mark_seen: bool,
+    ) -> HermesResult<Vec<EmailMailboxMessage>> {
         self.ensure_trusted_from_header()?;
         if self.config.tls_mode == MailboxTlsMode::StartTls {
             return Err(HermesError::Security(
@@ -1009,23 +1240,89 @@ impl ImapClient {
         match self.config.tls_mode {
             MailboxTlsMode::ImplicitTls => {
                 let tls = mailbox_tls_connect(stream, self.config.host.as_str(), deadline).await?;
-                self.poll_prepared(tls, deadline).await
+                self.poll_prepared(tls, deadline, mark_seen).await
             }
             MailboxTlsMode::StartTls => Err(HermesError::Security(
                 "IMAP STARTTLS is not configured; implicit TLS is required".to_owned(),
             )),
-            #[cfg(test)]
-            MailboxTlsMode::PlaintextForTest => self.poll_prepared(stream, deadline).await,
+            MailboxTlsMode::PlaintextForTest => {
+                self.poll_prepared(stream, deadline, mark_seen).await
+            }
+        }
+    }
+
+    /// Mark accepted or duplicate UIDs when no UID validity generation is advertised.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`ImapClient::mark_seen_for_uidvalidity`].
+    pub async fn mark_seen(&self, uids: &[u32]) -> HermesResult<()> {
+        let _ = self.mark_seen_for_uidvalidity(None, uids).await?;
+        Ok(())
+    }
+
+    /// Mark UIDs only when the selected mailbox has the expected UID validity generation.
+    ///
+    /// Returns `false` without sending `UID STORE` when the generations differ.
+    ///
+    /// # Errors
+    /// An empty batch is a no-op. Returns a validation error for zero, duplicate,
+    /// or over-batch UIDs, and transport, protocol, timeout, or server errors.
+    pub async fn mark_seen_for_uidvalidity(
+        &self,
+        expected_uidvalidity: Option<u32>,
+        uids: &[u32],
+    ) -> HermesResult<bool> {
+        if uids.is_empty() {
+            return Ok(true);
+        }
+        if uids.len() > self.config.max_messages_per_poll
+            || uids.contains(&0)
+            || uids
+                .iter()
+                .enumerate()
+                .any(|(index, uid)| uids[..index].contains(uid))
+        {
+            return Err(HermesError::Validation(
+                "IMAP seen update requires unique nonzero UIDs within one poll batch".to_owned(),
+            ));
+        }
+        self.ensure_trusted_from_header()?;
+        if self.config.tls_mode == MailboxTlsMode::StartTls {
+            return Err(HermesError::Security(
+                "IMAP STARTTLS is not configured; implicit TLS is required".to_owned(),
+            ));
+        }
+        let deadline = mailbox_transaction_deadline(self.config.timeout);
+        let stream = connect_pinned_tcp(
+            self.config.host.as_str(),
+            self.config.port,
+            deadline,
+            self.config.allow_private,
+        )
+        .await?;
+        match self.config.tls_mode {
+            MailboxTlsMode::ImplicitTls => {
+                let tls = mailbox_tls_connect(stream, self.config.host.as_str(), deadline).await?;
+                self.mark_seen_prepared(tls, expected_uidvalidity, uids, deadline)
+                    .await
+            }
+            MailboxTlsMode::StartTls => Err(HermesError::Security(
+                "IMAP STARTTLS is not configured; implicit TLS is required".to_owned(),
+            )),
+            MailboxTlsMode::PlaintextForTest => {
+                self.mark_seen_prepared(stream, expected_uidvalidity, uids, deadline)
+                    .await
+            }
         }
     }
 
     /// Poll unseen messages over an already connected asynchronous stream.
     ///
     /// For implicit TLS the stream must already be a validated TLS transport,
-    /// such as `TlsStream<TcpStream>`. The test-only plaintext mode is compiled
-    /// exclusively under unit tests. This allows deterministic
-    /// `tokio::io::duplex` exchanges and real TLS over `TlsStream<TcpStream>`.
-    /// The method is compiled only under unit tests so production code cannot
+    /// such as `TlsStream<TcpStream>`. The literal-loopback test transport stays
+    /// plaintext. This allows deterministic `tokio::io::duplex` exchanges and
+    /// real TLS over `TlsStream<TcpStream>`. This method is compiled only under
+    /// unit tests so production code cannot
     /// supply an arbitrary transport that bypasses TLS or SSRF validation.
     ///
     /// # Errors
@@ -1042,19 +1339,23 @@ impl ImapClient {
             ));
         }
         let deadline = mailbox_transaction_deadline(self.config.timeout);
-        self.poll_prepared(stream, deadline).await
+        Ok(self
+            .poll_prepared(stream, deadline, true)
+            .await?
+            .into_iter()
+            .map(EmailMailboxMessage::into_inbound)
+            .collect())
     }
 
-    /// Run the IMAP polling state machine over one connected transport.
-    async fn poll_prepared<S>(
+    /// Log in and select the configured mailbox over one connected transport.
+    async fn open_session<S>(
         &self,
         stream: S,
         deadline: Instant,
-    ) -> HermesResult<Vec<InboundMessage>>
+    ) -> HermesResult<(ImapSession<'_, S>, Option<u32>)>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        self.ensure_trusted_from_header()?;
         let mut reader = MailboxReader::new(stream, deadline);
         let greeting = reader.read_line(IMAP_MAX_GREETING_BYTES).await?;
         if !imap_literal_prefix(&greeting, b"* OK") {
@@ -1063,25 +1364,43 @@ impl ImapClient {
                 self.config.scrub_detail(&imap_line_detail(&greeting))
             )));
         }
-
         let mut session = ImapSession {
             reader,
             config: &self.config,
             next_tag: 1,
         };
         session.login().await?;
-        session.select().await?;
-        let skipped_uids: Vec<u32> = self.skipped_uid_guard().iter().copied().collect();
+        let uidvalidity = session.select().await?;
+        Ok((session, uidvalidity))
+    }
+
+    /// Run the IMAP polling state machine over one connected transport.
+    async fn poll_prepared<S>(
+        &self,
+        stream: S,
+        deadline: Instant,
+        mark_seen: bool,
+    ) -> HermesResult<Vec<EmailMailboxMessage>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.ensure_trusted_from_header()?;
+        let (mut session, uidvalidity) = self.open_session(stream, deadline).await?;
+        let skipped_uids: Vec<u32> = self
+            .skipped_uid_guard()
+            .iter()
+            .filter_map(|(generation, uid)| (*generation == uidvalidity).then_some(*uid))
+            .collect();
         let uids = session.search_unseen(&skipped_uids).await?;
         let mut messages = Vec::new();
         for uid in uids {
-            if self.uid_is_skipped(uid) {
+            if self.uid_is_skipped(uidvalidity, uid) {
                 continue;
             }
             let raw = match session.fetch_message(uid).await {
                 Ok(raw) => raw,
                 Err(ImapFetchFailure::PerMessage(error)) => {
-                    self.skip_uid(uid);
+                    self.skip_uid(uidvalidity, uid);
                     if messages.is_empty() {
                         return Err(error);
                     }
@@ -1094,26 +1413,65 @@ impl ImapClient {
                     break;
                 }
             };
-            let Ok(parsed) = parse_rfc5322_message(&raw, self.config.trust_from_header) else {
-                self.skip_uid(uid);
+            let Ok((authentication_results, raw)) = prepare_authentication_results(&raw) else {
+                self.skip_uid(uidvalidity, uid);
                 continue;
             };
+            let Ok(parsed) = parse_rfc5322_message(&raw, self.config.trust_from_header) else {
+                self.skip_uid(uidvalidity, uid);
+                continue;
+            };
+            if let Some(trusted_authserv_id) = self.config.authserv_id.as_deref()
+                && verify_authentication_results(
+                    authentication_results.as_deref(),
+                    &parsed.from,
+                    trusted_authserv_id,
+                )
+                .is_err()
+            {
+                self.skip_uid(uidvalidity, uid);
+                continue;
+            }
             let inbound = InboundMessage::new(
                 EMAIL_PLATFORM,
                 parsed.from.as_str(),
                 parsed.from.as_str(),
-                parsed.text,
+                parsed.text.clone(),
             );
-            if self
-                .auth
-                .authorize(EMAIL_PLATFORM, &inbound.sender_id)
-                .is_err()
+            if !self.gateway_managed_pairing
+                && self
+                    .auth
+                    .authorize(EMAIL_PLATFORM, &inbound.sender_id)
+                    .is_err()
             {
-                self.skip_uid(uid);
+                self.skip_uid(uidvalidity, uid);
                 continue;
             }
-            match session.mark_seen(uid).await {
-                Ok(()) => messages.push(inbound),
+            let event_id = parsed
+                .message_id
+                .as_ref()
+                .and_then(|message_id| {
+                    crate::webhook::scoped_event_id(
+                        &parsed.from,
+                        Some(&serde_json::Value::String(message_id.clone())),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    imap_fallback_event_id(&self.config, uidvalidity.unwrap_or(0), uid)
+                });
+            let acknowledged = if mark_seen {
+                session.mark_seen(uid).await
+            } else {
+                Ok(())
+            };
+            match acknowledged {
+                Ok(()) => messages.push(EmailMailboxMessage {
+                    inbound,
+                    rfc5322: parsed,
+                    event_id,
+                    uid,
+                    uidvalidity,
+                }),
                 Err(error) => {
                     if messages.is_empty() {
                         return Err(error);
@@ -1130,6 +1488,29 @@ impl ImapClient {
         Ok(messages)
     }
 
+    /// Mark a bounded UID list after gateway acceptance.
+    async fn mark_seen_prepared<S>(
+        &self,
+        stream: S,
+        expected_uidvalidity: Option<u32>,
+        uids: &[u32],
+        deadline: Instant,
+    ) -> HermesResult<bool>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (mut session, current_uidvalidity) = self.open_session(stream, deadline).await?;
+        if current_uidvalidity != expected_uidvalidity {
+            session.logout().await?;
+            return Ok(false);
+        }
+        for uid in uids {
+            session.mark_seen(*uid).await?;
+        }
+        session.logout().await?;
+        Ok(true)
+    }
+
     /// Authorize an inbound message through the pairing gate.
     ///
     /// # Errors
@@ -1142,12 +1523,16 @@ impl ImapClient {
                 message.platform
             )));
         }
-        self.auth.authorize(EMAIL_PLATFORM, &message.sender_id)
+        if self.gateway_managed_pairing {
+            Ok(())
+        } else {
+            self.auth.authorize(EMAIL_PLATFORM, &message.sender_id)
+        }
     }
 
     /// Whether a sender has completed pairing.
     pub fn is_authorized(&self, sender_id: &str) -> bool {
-        self.auth.is_authorized(EMAIL_PLATFORM, sender_id)
+        self.gateway_managed_pairing || self.auth.is_authorized(EMAIL_PLATFORM, sender_id)
     }
 
     /// Issue a fresh single-use pairing code.
@@ -1294,15 +1679,15 @@ where
         Ok(())
     }
 
-    /// Select the configured mailbox.
-    async fn select(&mut self) -> HermesResult<()> {
+    /// Select the configured mailbox and capture its UID validity generation.
+    async fn select(&mut self) -> HermesResult<Option<u32>> {
         let tag = self.next_tag();
         let mailbox = quote_imap_mailbox(&self.config.mailbox)?;
         self.reader
             .write_line(&format!("{tag} SELECT {mailbox}"))
             .await?;
-        self.read_tagged_ok(&tag, "IMAP SELECT").await?;
-        Ok(())
+        let lines = self.read_tagged_lines(&tag, "IMAP SELECT").await?;
+        parse_imap_uidvalidity(&lines)
     }
 
     /// Search for unseen UIDs, filtering remembered UIDs before applying the
@@ -1434,7 +1819,7 @@ where
         ))))
     }
 
-    /// Mark one UID as seen after successful parsing.
+    /// Mark one UID as seen after the selected acceptance policy approves it.
     async fn mark_seen(&mut self, uid: u32) -> HermesResult<()> {
         let tag = self.next_tag();
         self.reader
@@ -1572,6 +1957,242 @@ fn imap_tagged_error(stage: &str, status: &ImapTaggedStatus, scrubbed_detail: &s
             "{stage} was rejected by the server: {scrubbed_detail}"
         )),
     }
+}
+
+/// Parse the UID validity generation advertised by bounded SELECT responses.
+fn parse_imap_uidvalidity(lines: &[Vec<u8>]) -> HermesResult<Option<u32>> {
+    let mut uidvalidity = None;
+    for line in lines {
+        let text = std::str::from_utf8(line)
+            .map_err(|_| HermesError::Protocol("IMAP SELECT response must be UTF-8".to_owned()))?;
+        let uppercase = text.to_ascii_uppercase();
+        let Some(start) = uppercase.find("[UIDVALIDITY") else {
+            continue;
+        };
+        let remainder = &text[start + "[UIDVALIDITY".len()..];
+        let Some((raw_value, _)) = remainder.split_once(']') else {
+            return Err(HermesError::Protocol(
+                "IMAP UIDVALIDITY response is not closed".to_owned(),
+            ));
+        };
+        let raw_value = raw_value.trim();
+        if raw_value.is_empty() || !raw_value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(HermesError::Protocol(
+                "IMAP UIDVALIDITY response is not a decimal generation".to_owned(),
+            ));
+        }
+        let parsed = raw_value.parse::<u32>().map_err(|_| {
+            HermesError::Protocol("IMAP UIDVALIDITY generation is out of range".to_owned())
+        })?;
+        if parsed == 0 {
+            return Err(HermesError::Protocol(
+                "IMAP UIDVALIDITY generation must be nonzero".to_owned(),
+            ));
+        }
+        if uidvalidity.is_some_and(|existing| existing != parsed) {
+            return Err(HermesError::Protocol(
+                "IMAP SELECT returned conflicting UIDVALIDITY generations".to_owned(),
+            ));
+        }
+        uidvalidity = Some(parsed);
+    }
+    Ok(uidvalidity)
+}
+
+/// Build a stable replay fallback across IMAP UID validity generations.
+fn imap_fallback_event_id(config: &ImapConfig, uidvalidity: u32, uid: u32) -> String {
+    format!(
+        "imap:{}:{}:{uidvalidity}:{uid}",
+        config.host, config.mailbox
+    )
+}
+
+/// Validate a configured RFC 8601 authentication service identifier.
+fn validate_authserv_id(raw: &str) -> HermesResult<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > IMAP_MAX_AUTH_SERV_ID_BYTES {
+        return Err(HermesError::Validation(format!(
+            "EMAIL_IMAP_AUTH_SERV_ID must contain 1 to {IMAP_MAX_AUTH_SERV_ID_BYTES} bytes"
+        )));
+    }
+    if !trimmed.is_ascii()
+        || trimmed
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace() || byte == b';')
+    {
+        return Err(HermesError::Validation(
+            "EMAIL_IMAP_AUTH_SERV_ID must be one printable ASCII token without whitespace or semicolons"
+                .to_owned(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Extract the topmost Authentication-Results field and remove every such
+/// field before the legacy folded-free RFC 5322 parser validates the message.
+fn prepare_authentication_results(raw: &[u8]) -> HermesResult<(Option<String>, Vec<u8>)> {
+    if raw.len() > EMAIL_MAX_RAW_MESSAGE_BYTES {
+        return Err(HermesError::Validation(format!(
+            "email raw message must be at most {EMAIL_MAX_RAW_MESSAGE_BYTES} bytes"
+        )));
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| HermesError::Validation("email raw message must be valid UTF-8".to_owned()))?;
+    let (header_end, body_start, separator_line_len) = if let Some(index) = text.find("\r\n\r\n") {
+        (index, index.saturating_add(4), 2)
+    } else if let Some(index) = text.find("\n\n") {
+        (index, index.saturating_add(2), 1)
+    } else {
+        return Err(HermesError::Validation(
+            "email raw message must contain a header/body separator".to_owned(),
+        ));
+    };
+    let mut topmost = None;
+    let mut in_authentication_results = false;
+    let mut collect_topmost = false;
+    let mut stripped_trailing_field = false;
+    let mut sanitized = String::with_capacity(text.len());
+    for raw_line in text[..header_end].split_inclusive('\n') {
+        let without_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+        let continuation = line.starts_with(' ') || line.starts_with('\t');
+        if !continuation {
+            in_authentication_results = line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("authentication-results"));
+            collect_topmost = in_authentication_results && topmost.is_none();
+            if collect_topmost {
+                let (_, value) = line.split_once(':').ok_or_else(|| {
+                    HermesError::Validation(
+                        "email Authentication-Results field is malformed".to_owned(),
+                    )
+                })?;
+                topmost = Some(value.trim().to_owned());
+            }
+        }
+        if in_authentication_results {
+            if continuation
+                && collect_topmost
+                && let Some(value) = topmost.as_mut()
+            {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            if topmost
+                .as_ref()
+                .is_some_and(|value| value.len() > EMAIL_MAX_AUTHENTICATION_RESULTS_BYTES)
+            {
+                return Err(HermesError::Validation(format!(
+                    "email Authentication-Results field exceeds {EMAIL_MAX_AUTHENTICATION_RESULTS_BYTES} bytes"
+                )));
+            }
+        } else {
+            sanitized.push_str(raw_line);
+        }
+        stripped_trailing_field = in_authentication_results && !raw_line.ends_with('\n');
+    }
+    let separator_start = if stripped_trailing_field {
+        header_end.saturating_add(separator_line_len)
+    } else {
+        header_end
+    };
+    sanitized.push_str(&text[separator_start..body_start]);
+    sanitized.push_str(&text[body_start..]);
+    Ok((topmost, sanitized.into_bytes()))
+}
+
+fn normalize_authentication_results_clause(clause: &str) -> String {
+    let mut normalized = String::with_capacity(clause.len());
+    let mut chars = clause.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '=' {
+            let trimmed_len = normalized.trim_end().len();
+            normalized.truncate(trimmed_len);
+            normalized.push('=');
+            while chars.next_if(char::is_ascii_whitespace).is_some() {}
+        } else {
+            normalized.push(character);
+        }
+    }
+    normalized
+}
+
+/// Require a matching topmost authserv-id and one matching DMARC pass result.
+fn verify_authentication_results(
+    header: Option<&str>,
+    from_address: &str,
+    trusted_authserv_id: &str,
+) -> HermesResult<()> {
+    let header = header.ok_or_else(|| {
+        HermesError::Security("email topmost Authentication-Results field is missing".to_owned())
+    })?;
+    let mut clauses = header.split(';');
+    let authserv_id = clauses.next().unwrap_or("").trim();
+    if !authserv_id.eq_ignore_ascii_case(trusted_authserv_id) {
+        return Err(HermesError::Security(
+            "email topmost Authentication-Results authserv-id is not trusted".to_owned(),
+        ));
+    }
+    let mut dmarc = None;
+    for clause in clauses {
+        let clause = normalize_authentication_results_clause(clause);
+        let Some((method, remainder)) = clause.split_once('=') else {
+            continue;
+        };
+        if !method.trim().eq_ignore_ascii_case("dmarc") {
+            continue;
+        }
+        if dmarc.is_some() {
+            return Err(HermesError::Security(
+                "email Authentication-Results contains multiple DMARC results".to_owned(),
+            ));
+        }
+        let mut tokens = remainder.split_ascii_whitespace();
+        let result = tokens
+            .next()
+            .ok_or_else(|| HermesError::Security("email DMARC result is missing".to_owned()))?
+            .to_owned();
+        let mut header_from = None;
+        for token in tokens {
+            if token.to_ascii_lowercase().starts_with("dmarc=") {
+                return Err(HermesError::Security(
+                    "email Authentication-Results contains multiple DMARC results".to_owned(),
+                ));
+            }
+            let Some((name, value)) = token.split_once('=') else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("header.from") {
+                if header_from.is_some() || value.is_empty() {
+                    return Err(HermesError::Security(
+                        "email DMARC header.from is conflicting or empty".to_owned(),
+                    ));
+                }
+                header_from = Some(value.to_owned());
+            }
+        }
+        dmarc = Some((result, header_from));
+    }
+    let Some((result, header_from)) = dmarc else {
+        return Err(HermesError::Security(
+            "email Authentication-Results does not contain a DMARC result".to_owned(),
+        ));
+    };
+    if !result.eq_ignore_ascii_case("pass") {
+        return Err(HermesError::Security(
+            "email DMARC verification did not pass".to_owned(),
+        ));
+    }
+    let header_from = header_from.ok_or_else(|| {
+        HermesError::Security("email DMARC header.from domain is missing".to_owned())
+    })?;
+    let from_domain = from_address.rsplit_once('@').map(|(_, domain)| domain);
+    if !from_domain.is_some_and(|domain| domain.eq_ignore_ascii_case(&header_from)) {
+        return Err(HermesError::Security(
+            "email DMARC header.from domain does not match the From address".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Return a tagged status when `line` starts with `tag` and a status word.
@@ -2416,6 +3037,23 @@ fn is_strict_loopback(ip: IpAddr) -> bool {
     }
 }
 
+/// Return whether a host is exactly one of the two permitted loopback literals.
+fn is_strict_loopback_host_literal(host: &str) -> bool {
+    let host = host.trim();
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    is_strict_loopback_literal(unbracketed)
+}
+
+fn is_strict_loopback_literal(host: &str) -> bool {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => is_strict_loopback(ip),
+        Err(_) => false,
+    }
+}
+
 /// Establish a WebPKI-validated TLS client over an arbitrary async stream.
 async fn mailbox_tls_connect<S>(
     stream: S,
@@ -2489,7 +3127,7 @@ mod tests {
 
     /// Build the plaintext test configuration used by deterministic duplexes.
     fn smtp_plaintext_config() -> SmtpConfig {
-        let Ok(mut config) = SmtpConfig::new("localhost", TEST_USER, TEST_PASSWORD, TEST_SENDER)
+        let Ok(mut config) = SmtpConfig::new("127.0.0.1", TEST_USER, TEST_PASSWORD, TEST_SENDER)
         else {
             panic!("plaintext SMTP fixture must be valid");
         };
@@ -2510,13 +3148,14 @@ mod tests {
 
     /// Build the plaintext IMAP test configuration.
     fn imap_plaintext_config() -> ImapConfig {
-        let Ok(mut config) = ImapConfig::new("localhost", TEST_USER, TEST_PASSWORD) else {
+        let Ok(mut config) = ImapConfig::new("127.0.0.1", TEST_USER, TEST_PASSWORD) else {
             panic!("plaintext IMAP fixture must be valid");
         };
         config.tls_mode = MailboxTlsMode::PlaintextForTest;
         config.allow_private = true;
         let Ok(config) = config
             .with_trust_from_header(true)
+            .with_allow_unauthenticated_from(true)
             .with_max_messages_per_poll(8)
         else {
             panic!("IMAP fixture poll bound must be valid");
@@ -2764,12 +3403,12 @@ mod tests {
         Oversized,
     }
 
-    /// Complete IMAP login, SELECT, and UID SEARCH for one scripted session.
-    async fn serve_imap_login_select_search<S>(
+    /// Complete IMAP login and SELECT for one scripted session.
+    async fn serve_imap_login_select<S>(
         stream: &mut S,
         username: &str,
         password: &str,
-        search_response: &str,
+        uidvalidity: Option<u32>,
     ) -> io::Result<Vec<String>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -2798,12 +3437,27 @@ mod tests {
         let select = read_test_command(stream).await?;
         assert_eq!(select, "A002 SELECT \"INBOX\"");
         commands.push(select);
-        write_test_bytes(
-            stream,
-            b"* 1 EXISTS\r\nA002 OK [READ-WRITE] SELECT completed\r\n",
-        )
-        .await?;
+        let select_response = match uidvalidity {
+            Some(generation) => format!(
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY {generation}] UIDs valid\r\nA002 OK [READ-WRITE] SELECT completed\r\n"
+            ),
+            None => "* 1 EXISTS\r\nA002 OK [READ-WRITE] SELECT completed\r\n".to_owned(),
+        };
+        write_test_bytes(stream, select_response.as_bytes()).await?;
+        Ok(commands)
+    }
 
+    /// Complete IMAP login, SELECT, and UID SEARCH for one scripted session.
+    async fn serve_imap_login_select_search<S>(
+        stream: &mut S,
+        username: &str,
+        password: &str,
+        search_response: &str,
+    ) -> io::Result<Vec<String>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut commands = serve_imap_login_select(stream, username, password, None).await?;
         let search = read_test_command(stream).await?;
         assert_eq!(search, "A003 UID SEARCH UNSEEN");
         commands.push(search);
@@ -2849,6 +3503,75 @@ mod tests {
             format!("* BYE logging out\r\n{tag} {status}\r\n").as_bytes(),
         )
         .await
+    }
+
+    /// Serve a selected generation followed by a seen-update logout.
+    async fn serve_imap_seen_generation_mismatch<S>(
+        mut stream: S,
+        username: String,
+        password: String,
+        generation: u32,
+    ) -> io::Result<Vec<String>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut commands = serve_imap_login_select(
+            &mut stream,
+            username.as_str(),
+            password.as_str(),
+            Some(generation),
+        )
+        .await?;
+        let logout = read_test_command(&mut stream).await?;
+        assert_eq!(logout, "A003 LOGOUT");
+        commands.push(logout);
+        serve_imap_logout(&mut stream, "A003", ImapTestLogout::Ok).await?;
+        Ok(commands)
+    }
+
+    /// Serve one UID 42 poll in an explicit UID validity generation.
+    async fn serve_imap_uidvalidity_poll<S>(
+        mut stream: S,
+        username: String,
+        password: String,
+        generation: u32,
+        raw: Vec<u8>,
+        mark_seen: bool,
+    ) -> io::Result<Vec<String>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut commands = serve_imap_login_select(
+            &mut stream,
+            username.as_str(),
+            password.as_str(),
+            Some(generation),
+        )
+        .await?;
+        let search = read_test_command(&mut stream).await?;
+        assert_eq!(search, "A003 UID SEARCH UNSEEN");
+        commands.push(search);
+        write_test_bytes(&mut stream, b"* SEARCH 42\r\nA003 OK SEARCH completed\r\n").await?;
+
+        let fetch = read_test_command(&mut stream).await?;
+        assert_eq!(fetch, "A004 UID FETCH 42 (BODY.PEEK[])");
+        commands.push(fetch);
+        serve_imap_literal(&mut stream, 42, "A004", raw.as_slice()).await?;
+
+        let logout_tag = if mark_seen {
+            let store = read_test_command(&mut stream).await?;
+            assert_eq!(store, "A005 UID STORE 42 +FLAGS (\\Seen)");
+            commands.push(store);
+            write_test_bytes(&mut stream, b"A005 OK STORE completed\r\n").await?;
+            "A006"
+        } else {
+            "A005"
+        };
+        let logout = read_test_command(&mut stream).await?;
+        assert_eq!(logout, format!("{logout_tag} LOGOUT"));
+        commands.push(logout);
+        serve_imap_logout(&mut stream, logout_tag, ImapTestLogout::Ok).await?;
+        Ok(commands)
     }
 
     /// Serve a scripted IMAP login, SELECT, SEARCH, and FETCH exchange.
@@ -3225,6 +3948,115 @@ mod tests {
     }
 
     #[test]
+    fn imap_from_mode_requires_trusted_mta_or_explicit_isolated_opt_in()
+    -> Result<(), Box<dyn Error>> {
+        let base = ImapConfig::new("imap.example.org", TEST_USER, TEST_PASSWORD)?
+            .with_trust_from_header(true);
+        assert!(ImapClient::new(base.clone(), "pairing-placeholder").is_err());
+        assert!(
+            ImapClient::new(
+                base.clone().with_allow_unauthenticated_from(true),
+                "pairing-placeholder",
+            )
+            .is_ok()
+        );
+        let authenticated = base.with_authserv_id("mx.example.test")?;
+        assert!(ImapClient::new(authenticated.clone(), "pairing-placeholder").is_ok());
+        assert!(
+            ImapClient::new(
+                authenticated.with_allow_unauthenticated_from(true),
+                "pairing-placeholder",
+            )
+            .is_err()
+        );
+        assert!(
+            ImapConfig::new("imap.example.org", TEST_USER, TEST_PASSWORD)?
+                .with_authserv_id("mx.example.test; injected")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn authentication_results_verifies_only_topmost_matching_dmarc_pass()
+    -> Result<(), Box<dyn Error>> {
+        for header in [
+            "mx.example.test; dmarc=pass header.from=example.org",
+            "MX.EXAMPLE.TEST; spf=pass; dmarc=pass header.from=EXAMPLE.ORG",
+        ] {
+            verify_authentication_results(Some(header), TEST_SENDER, "mx.example.test")?;
+        }
+        assert!(verify_authentication_results(None, TEST_SENDER, "mx.example.test").is_err());
+        for header in [
+            "other.example.test; dmarc=pass header.from=example.org",
+            "mx.example.test; dmarc=fail header.from=example.org",
+            "mx.example.test; dmarc=pass header.from=attacker.example",
+            "mx.example.test; dmarc=pass",
+            "mx.example.test; dmarc=pass header.from=example.org; dmarc=fail header.from=example.org",
+            "mx.example.test; dmarc=pass header.from=example.org header.from=attacker.example",
+            "mx.example.test; dmarc=pass header.from=example.org dmarc = fail",
+            "mx.example.test; dmarc=pass header.from = attacker.example",
+        ] {
+            assert!(
+                verify_authentication_results(Some(header), TEST_SENDER, "mx.example.test")
+                    .is_err(),
+                "accepted Authentication-Results: {header}"
+            );
+        }
+
+        let raw = concat!(
+            "Authentication-Results: mx.example.test;\r\n",
+            " dmarc=pass\r\n",
+            " header.from=example.org\r\n",
+            "From: sender@example.org\r\n",
+            "Authentication-Results: attacker.example;\r\n",
+            " dmarc=fail header.from=attacker.example\r\n",
+            "\r\n",
+            "hello\r\n"
+        )
+        .as_bytes();
+        let (header, sanitized) = prepare_authentication_results(raw)?;
+        verify_authentication_results(header.as_deref(), TEST_SENDER, "mx.example.test")?;
+        assert!(!std::str::from_utf8(&sanitized)?.contains("Authentication-Results"));
+        let parsed = parse_rfc5322_message(&sanitized, true)?;
+        assert_eq!(parsed.from, TEST_SENDER);
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_authentication_results_preserves_body_start() -> Result<(), Box<dyn Error>> {
+        let raw = concat!(
+            "From: alice@example.org\r\n",
+            "Authentication-Results: mx.example.org; dmarc=pass header.from=example.org\r\n",
+            "\r\n",
+            "hello\r\n"
+        )
+        .as_bytes();
+        let (_, sanitized) = prepare_authentication_results(raw)?;
+        let parsed = parse_rfc5322_message(&sanitized, true)?;
+        assert_eq!(parsed.from, "alice@example.org");
+        assert_eq!(parsed.text, "hello\n");
+        Ok(())
+    }
+
+    #[test]
+    fn imap_uidvalidity_scopes_fallback_replay_ids() -> Result<(), Box<dyn Error>> {
+        let lines = vec![b"* OK [UIDVALIDITY 4242] UIDs valid".to_vec()];
+        assert_eq!(parse_imap_uidvalidity(&lines)?, Some(4242));
+        assert_eq!(parse_imap_uidvalidity(&[])?, None);
+        let config = ImapConfig::new("imap.example.org", TEST_USER, TEST_PASSWORD)?;
+        assert_eq!(
+            imap_fallback_event_id(&config, 4242, 42),
+            "imap:imap.example.org:INBOX:4242:42"
+        );
+        assert_eq!(
+            imap_fallback_event_id(&config, 0, 42),
+            "imap:imap.example.org:INBOX:0:42"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn smtp_data_normalizes_line_endings_and_dot_stuffs_every_body_line()
     -> Result<(), Box<dyn Error>> {
         let config = smtp_plaintext_config();
@@ -3505,11 +4337,11 @@ mod tests {
         let commands = server.await??;
         assert_eq!(messages, Vec::<InboundMessage>::new());
         assert!(!commands.iter().any(|command| command.contains("STORE")));
-        assert!(client.uid_is_skipped(42));
+        assert!(client.uid_is_skipped(None, 42));
 
         let code = client.issue_pairing_code()?;
         client.pair(TEST_SENDER, &code)?;
-        assert!(!client.uid_is_skipped(42));
+        assert!(!client.uid_is_skipped(None, 42));
 
         let (client_stream, server_stream) = duplex(64 * 1024);
         let server = tokio::spawn(serve_imap_script(
@@ -3554,8 +4386,8 @@ mod tests {
         let commands = server.await??;
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].sender_id, TEST_SENDER);
-        assert!(client.uid_is_skipped(42));
-        assert!(!client.uid_is_skipped(43));
+        assert!(client.uid_is_skipped(None, 42));
+        assert!(!client.uid_is_skipped(None, 43));
         let stores: Vec<&str> = commands
             .iter()
             .filter(|command| command.contains("STORE"))
@@ -3663,7 +4495,7 @@ mod tests {
                 .iter()
                 .any(|command| command.contains("STORE"))
         );
-        assert!(client.uid_is_skipped(10));
+        assert!(client.uid_is_skipped(None, 10));
 
         let raw = raw_message(TEST_SENDER);
         let (client_stream, server_stream) = duplex(64 * 1024);
@@ -3724,8 +4556,8 @@ mod tests {
                 .iter()
                 .any(|command| command.contains("STORE"))
         );
-        assert!(client.uid_is_skipped(1));
-        assert!(client.uid_is_skipped(2));
+        assert!(client.uid_is_skipped(None, 1));
+        assert!(client.uid_is_skipped(None, 2));
 
         let raw = raw_message(TEST_SENDER);
         let (client_stream, server_stream) = duplex(64 * 1024);
@@ -3758,6 +4590,94 @@ mod tests {
             second_commands
                 .iter()
                 .any(|command| command.as_str() == r"A005 UID STORE 3 +FLAGS (\Seen)")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imap_seen_update_skips_a_different_uidvalidity_generation()
+    -> Result<(), Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            serve_imap_seen_generation_mismatch(
+                stream,
+                TEST_USER.to_owned(),
+                TEST_PASSWORD.to_owned(),
+                200,
+            )
+            .await
+        });
+        let mut config = imap_plaintext_config();
+        config.host = "127.0.0.1".to_owned();
+        config.port = address.port();
+        let client = ImapClient::new(config, "pairing-placeholder")?;
+
+        let marked = client.mark_seen_for_uidvalidity(Some(100), &[42]).await?;
+        let commands = server.await??;
+        assert!(!marked);
+        assert!(
+            !commands
+                .iter()
+                .any(|command| command.contains(" UID STORE "))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imap_skipped_uids_do_not_cross_uidvalidity_generations() -> Result<(), Box<dyn Error>>
+    {
+        let client = ImapClient::new(imap_plaintext_config(), "pairing-placeholder")?;
+        let code = client.issue_pairing_code()?;
+        client.pair(TEST_SENDER, &code)?;
+        let mut poison =
+            String::from("From: sender@example.org\r\nSubject: poison\r\n\r\n").into_bytes();
+        poison.push(0xff);
+        poison.extend_from_slice(b"\r\n");
+        let (client_stream, server_stream) = duplex(64 * 1024);
+        let first = tokio::spawn(serve_imap_uidvalidity_poll(
+            server_stream,
+            TEST_USER.to_owned(),
+            TEST_PASSWORD.to_owned(),
+            100,
+            poison,
+            false,
+        ));
+
+        let messages = client.poll_unseen_over_stream(client_stream).await?;
+        let first_commands = first.await??;
+        assert_eq!(messages, Vec::<InboundMessage>::new());
+        assert!(client.uid_is_skipped(Some(100), 42));
+        assert!(!client.uid_is_skipped(Some(200), 42));
+        assert!(
+            !first_commands
+                .iter()
+                .any(|command| command.contains(" UID STORE "))
+        );
+
+        let (client_stream, server_stream) = duplex(64 * 1024);
+        let second = tokio::spawn(serve_imap_uidvalidity_poll(
+            server_stream,
+            TEST_USER.to_owned(),
+            TEST_PASSWORD.to_owned(),
+            200,
+            raw_message(TEST_SENDER),
+            true,
+        ));
+        let messages = client.poll_unseen_over_stream(client_stream).await?;
+        let second_commands = second.await??;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].sender_id, TEST_SENDER);
+        assert!(
+            second_commands
+                .iter()
+                .any(|command| command.as_str() == "A004 UID FETCH 42 (BODY.PEEK[])")
+        );
+        assert!(
+            second_commands
+                .iter()
+                .any(|command| command.as_str() == r"A005 UID STORE 42 +FLAGS (\Seen)")
         );
         Ok(())
     }
@@ -3937,5 +4857,39 @@ mod tests {
         assert!(
             validate_mailbox_host_policy("127.0.0.1", IMAP_DEFAULT_IMPLICIT_TLS_PORT, true).is_ok()
         );
+    }
+
+    #[test]
+    fn plaintext_configs_require_literal_loopback_hosts() -> Result<(), Box<dyn Error>> {
+        for host in ["localhost", "127.0.0.2", "10.0.0.8", "::2"] {
+            assert!(
+                ImapConfig::new_plaintext_for_test(host, 1_143, TEST_USER, TEST_PASSWORD).is_err()
+            );
+            assert!(
+                SmtpConfig::new_plaintext_for_test(
+                    host,
+                    1_025,
+                    TEST_USER,
+                    TEST_PASSWORD,
+                    TEST_SENDER,
+                )
+                .is_err()
+            );
+        }
+        for host in ["127.0.0.1", "::1", "[::1]"] {
+            let imap = ImapConfig::new_plaintext_for_test(host, 1_143, TEST_USER, TEST_PASSWORD)?
+                .with_trust_from_header(true)
+                .with_allow_unauthenticated_from(true);
+            let smtp = SmtpConfig::new_plaintext_for_test(
+                host,
+                1_025,
+                TEST_USER,
+                TEST_PASSWORD,
+                TEST_SENDER,
+            )?;
+            let _ = ImapClient::new(imap, "pairing-placeholder")?;
+            let _ = SmtpClient::new(smtp)?;
+        }
+        Ok(())
     }
 }

@@ -2655,6 +2655,7 @@ impl RuntimeState {
         descriptor: &hermes_platforms::PlatformDescriptor,
     ) -> bool {
         self.platform_inbound_configured(descriptor)
+            || descriptor.is_configured_by(|key| self.redaction_secrets.get(key).is_some())
             || self
                 .platform_outbox
                 .as_ref()

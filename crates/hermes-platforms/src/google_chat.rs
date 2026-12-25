@@ -199,6 +199,15 @@ impl GoogleChatServiceAccountConfig {
         &self.scope
     }
 
+    /// Register private-key material for exact-match redaction without exposing it.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        scope.set("GOOGLE_CHAT_PRIVATE_KEY_PEM", self.private_key_pem.as_str())?;
+        if let Some(key_id) = self.private_key_id.as_deref() {
+            scope.set("GOOGLE_CHAT_PRIVATE_KEY_ID", key_id)?;
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> HermesResult<()> {
         validate_identity_field(
             "google chat service-account client email",
@@ -378,34 +387,61 @@ fn normalize_token_uri(raw: &str, allow_private: bool) -> HermesResult<String> {
             "google chat token URI must not contain a query or fragment".to_owned(),
         ));
     }
-    let loopback = url.host().is_some_and(|host| match host {
-        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-        url::Host::Ipv4(address) => address.is_loopback(),
-        url::Host::Ipv6(address) => address.is_loopback(),
+    let google_pinned = url.host().is_some_and(|host| match host {
+        url::Host::Domain(domain) => GOOGLE_TOKEN_URI_HOSTS
+            .iter()
+            .any(|allowed| domain.eq_ignore_ascii_case(allowed)),
+        _ => false,
     });
-    if url.scheme() != "https" && !(allow_private && loopback && url.scheme() == "http") {
+    let strict_loopback = uses_strict_loopback_host(trimmed, &url);
+    if allow_private && !google_pinned && !strict_loopback {
+        return Err(HermesError::Security(
+            "google chat token URI private access requires literal 127.0.0.1 or ::1".to_owned(),
+        ));
+    }
+    if url.scheme() != "https" && !(allow_private && strict_loopback && url.scheme() == "http") {
         return Err(HermesError::Validation(
-            "google chat token URI must use HTTPS (or loopback HTTP when private access is allowed)"
+            "google chat token URI must use HTTPS (or literal-loopback HTTP when private access is allowed)"
                 .to_owned(),
         ));
     }
     // Outside explicit loopback test mode the token exchange is pinned to the
     // Google OAuth2 origins, so an untrusted service-account document cannot
     // exfiltrate a signed assertion to an arbitrary host.
-    if !allow_private {
-        let host_allowed = url.host().is_some_and(|host| match host {
-            url::Host::Domain(domain) => GOOGLE_TOKEN_URI_HOSTS
-                .iter()
-                .any(|allowed| domain.eq_ignore_ascii_case(allowed)),
-            _ => false,
-        });
-        if !host_allowed {
-            return Err(HermesError::Security(
-                "google chat token URI must use a Google OAuth2 origin".to_owned(),
-            ));
-        }
+    if !allow_private && !google_pinned {
+        return Err(HermesError::Security(
+            "google chat token URI must use a Google OAuth2 origin".to_owned(),
+        ));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Whether a validated URL spells its peer only as 127.0.0.1, ::1, or [::1].
+fn uses_strict_loopback_host(raw: &str, url: &Url) -> bool {
+    let parsed_loopback = url.host().is_some_and(|host| match host {
+        url::Host::Ipv4(address) => address == std::net::Ipv4Addr::LOCALHOST,
+        url::Host::Ipv6(address) => address == std::net::Ipv6Addr::LOCALHOST,
+        url::Host::Domain(_) => false,
+    });
+    if !parsed_loopback {
+        return false;
+    }
+    let Some((_, remainder)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = remainder
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        return bracketed
+            .split_once(']')
+            .is_some_and(|(host, _)| host == "::1");
+    }
+    authority.split(':').next() == Some("127.0.0.1")
 }
 
 /// Render a token URI as its origin (`scheme://host[:port]`) only.
@@ -812,7 +848,9 @@ impl GoogleChatConfig {
 
     /// Register credentials for exact-match redaction without exposing their values.
     pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
-        scope.set("GOOGLE_CHAT_BEARER_TOKEN", self.bearer_token.as_str())?;
+        if !self.bearer_token.is_empty() {
+            scope.set("GOOGLE_CHAT_BEARER_TOKEN", self.bearer_token.as_str())?;
+        }
         if let Some(token) = self.webhook_token.as_ref() {
             scope.set("GOOGLE_CHAT_WEBHOOK_TOKEN", token.as_str())?;
         }
@@ -860,16 +898,21 @@ fn normalize_api_base(raw: &str, allow_private: bool) -> HermesResult<String> {
             "google chat API base URL must not contain a query or fragment".to_owned(),
         ));
     }
-    let loopback = url.host().is_some_and(|host| match host {
-        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-        url::Host::Ipv4(address) => address.is_loopback(),
-        url::Host::Ipv6(address) => address.is_loopback(),
+    let google_pinned = url.host().is_some_and(|host| match host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("chat.googleapis.com"),
+        _ => false,
     });
+    let strict_loopback = uses_strict_loopback_host(trimmed, &url);
+    if allow_private && !google_pinned && !strict_loopback {
+        return Err(HermesError::Security(
+            "google chat API base private access requires literal 127.0.0.1 or ::1".to_owned(),
+        ));
+    }
     let valid_scheme =
-        url.scheme() == "https" || (allow_private && loopback && url.scheme() == "http");
+        url.scheme() == "https" || (allow_private && strict_loopback && url.scheme() == "http");
     if !valid_scheme {
         return Err(HermesError::Validation(
-            "google chat API base URL must use HTTPS (or loopback HTTP when private access is allowed)"
+            "google chat API base URL must use HTTPS (or literal-loopback HTTP when private access is allowed)"
                 .to_owned(),
         ));
     }
@@ -1041,24 +1084,23 @@ impl GoogleChatAdapter {
     /// account, without a static bearer credential.
     ///
     /// Unlike [`GoogleChatAdapter::new`] and
-    /// [`GoogleChatAdapter::with_service_account`], the configuration may
+    /// [`GoogleChatAdapter::with_service_account`], the configuration must
     /// carry an empty static bearer token, because every authenticated
-    /// request draws its credential from the service account; a non-empty
-    /// static value is still validated but never used while the service
-    /// account is attached.
+    /// request draws its credential from the service account. Conflicting
+    /// static and service-account credentials fail closed.
     pub fn from_service_account(
         mut config: GoogleChatConfig,
         service_account: GoogleChatServiceAccountConfig,
         pairing: impl IntoPairingGate,
     ) -> HermesResult<Self> {
+        if !config.bearer_token.as_str().trim().is_empty() {
+            return Err(HermesError::Config(
+                "GOOGLE_CHAT_BEARER_TOKEN cannot be combined with service-account authentication"
+                    .to_owned(),
+            ));
+        }
         let service_account = GoogleChatServiceAccountAuth::new(service_account)?;
         config.api_base = normalize_api_base(&config.api_base, config.allow_private)?;
-        if !config.bearer_token.as_str().trim().is_empty() {
-            config.bearer_token = Zeroizing::new(validate_header_secret(
-                "google chat bearer token",
-                config.bearer_token.as_str(),
-            )?);
-        }
         if let Some(token) = config.webhook_token.as_ref() {
             validate_identity_field(
                 "google chat webhook token",
@@ -2087,6 +2129,67 @@ mod tests {
         assert!(scope.get("GOOGLE_CHAT_BEARER_TOKEN").is_some());
         assert!(scope.get("GOOGLE_CHAT_WEBHOOK_TOKEN").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn service_account_conflicts_fail_closed_without_erasing_bearer_redaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bearer = test_secret("bearer");
+        let config = GoogleChatConfig::new(&bearer)?;
+        let service_account = GoogleChatServiceAccountConfig::new(
+            ["chat-bot", "example.org"].join("@"),
+            test_rsa_key()?.pem,
+        )?;
+        let Err(error) = GoogleChatAdapter::from_service_account(
+            config,
+            service_account,
+            test_secret("pairing"),
+        ) else {
+            panic!("static bearer and service-account conflict was accepted");
+        };
+        assert!(matches!(error, HermesError::Config(_)), "{error}");
+        assert!(!error.to_string().contains(&bearer));
+
+        let mut scope = hermes_core::SecretScope::in_memory();
+        scope.set("GOOGLE_CHAT_BEARER_TOKEN", &bearer)?;
+        let empty = GoogleChatConfig::new_service_account_only(DEFAULT_GOOGLE_CHAT_API_BASE)?;
+        empty.register_redaction(&mut scope)?;
+        assert!(scope.get("GOOGLE_CHAT_BEARER_TOKEN").is_some());
+        assert!(!scope.redact(&bearer).contains(&bearer));
+        Ok(())
+    }
+
+    #[test]
+    fn private_access_accepts_only_exact_loopback_literals() {
+        for hostile in [
+            "https://10.0.0.5/token",
+            "https://192.168.1.1/token",
+            "https://localhost/token",
+            "https://127.0.0.2/token",
+            "https://127.1/token",
+            "https://[0:0:0:0:0:0:0:1]/token",
+        ] {
+            assert!(
+                normalize_token_uri(hostile, true).is_err(),
+                "token URI accepted: {hostile}"
+            );
+            assert!(
+                normalize_api_base(hostile, true).is_err(),
+                "API base accepted: {hostile}"
+            );
+        }
+        assert!(
+            GoogleChatConfig::new_with_private_access(
+                "https://10.0.0.5/token",
+                test_secret("bearer"),
+                true,
+            )
+            .is_err()
+        );
+        for loopback in ["http://127.0.0.1:8080/token", "http://[::1]:8080/token"] {
+            assert!(normalize_token_uri(loopback, true).is_ok());
+            assert!(normalize_api_base(loopback, true).is_ok());
+        }
     }
 
     #[test]

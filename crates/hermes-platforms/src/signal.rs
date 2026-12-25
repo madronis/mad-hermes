@@ -790,6 +790,19 @@ impl SignalConfig {
     pub fn has_auth(&self) -> bool {
         !matches!(self.auth, SignalAuth::None)
     }
+
+    /// Register bridge credentials for exact-match redaction without exposing them.
+    pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
+        match &self.auth {
+            SignalAuth::None => {}
+            SignalAuth::Bearer(token) => scope.set("SIGNAL_BEARER_TOKEN", token.as_str())?,
+            SignalAuth::Basic { username, password } => {
+                scope.set("SIGNAL_BASIC_USER", username.as_str())?;
+                scope.set("SIGNAL_BASIC_PASS", password.as_str())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for SignalConfig {
@@ -1005,13 +1018,34 @@ pub struct SignalAdapter {
     config: SignalConfig,
     /// Inbound sender authorization.
     auth: PairingAuth,
+    /// Whether the gateway owns sender authorization and durable replay claims.
+    gateway_managed_pairing: bool,
     /// Delivered-event replay cache shared with every clone of this adapter.
     replay_cache: SignalReplayCache,
 }
 
 impl SignalAdapter {
     /// Construct an adapter from validated configuration and pairing material.
-    pub fn new(mut config: SignalConfig, pairing: impl IntoPairingGate) -> HermesResult<Self> {
+    pub fn new(config: SignalConfig, pairing: impl IntoPairingGate) -> HermesResult<Self> {
+        Self::build(config, pairing, false)
+    }
+
+    /// Construct an adapter whose inbound sender authorization and durable
+    /// replay claims are enforced by the supervising gateway.
+    ///
+    /// Polled envelopes are still structurally validated, but unpaired senders
+    /// are yielded so the gateway can process pairing commands and apply its
+    /// `allow_from` policy. Callers must dispatch every yielded envelope through
+    /// their own authorization and durable replay controls before handling it.
+    pub fn new_with_gateway_managed_pairing(config: SignalConfig) -> HermesResult<Self> {
+        Self::build(config, "gateway-managed-signal-pairing", true)
+    }
+
+    fn build(
+        mut config: SignalConfig,
+        pairing: impl IntoPairingGate,
+        gateway_managed_pairing: bool,
+    ) -> HermesResult<Self> {
         config.api_base = normalize_api_base(&config.api_base, config.allow_private)?;
         let account = config.account.clone();
         validate_signal_account(&account)?.clone_into(&mut config.account);
@@ -1019,6 +1053,7 @@ impl SignalAdapter {
         Ok(Self {
             config,
             auth: PairingAuth::new(pairing)?,
+            gateway_managed_pairing,
             replay_cache: SignalReplayCache::new(),
         })
     }
@@ -1028,15 +1063,21 @@ impl SignalAdapter {
         &self.config
     }
 
+    fn accepts_delivery(&self, event_id: &str) -> bool {
+        self.gateway_managed_pairing || self.replay_cache.check_and_record(event_id)
+    }
+
     /// Receive and authorize one bounded batch of signal-cli REST envelopes.
     ///
     /// The bridge account is appended as a URL path segment, credentials are
     /// sent only to the pinned destination, and a response larger than 2 MiB
     /// or a batch larger than 128 envelopes is rejected rather than
     /// truncated: the envelope array is counted during deserialization, so
-    /// excess elements are never allocated. Each envelope is admitted only
-    /// through the pairing gate and deduplicated by its deterministic event
-    /// id, so a retrying receive never delivers one message twice.
+    /// excess elements are never allocated. By default each envelope is admitted
+    /// only through the pairing gate and deduplicated by its deterministic event
+    /// id, so a retrying receive never delivers one message twice. Gateway-managed
+    /// adapters instead yield envelopes for the gateway's authorization and
+    /// durable replay controls.
     pub async fn receive_envelopes(&self) -> HermesResult<SignalSseBatch> {
         let base = normalize_api_base(&self.config.api_base, self.config.allow_private)?;
         self.config.auth.validate()?;
@@ -1083,7 +1124,7 @@ impl SignalAdapter {
                 if self.authorize_inbound(&message).is_err() {
                     continue;
                 }
-                if self.replay_cache.check_and_record(&event_id) {
+                if self.accepts_delivery(&event_id) {
                     batch.envelopes.push(SignalReceivedEnvelope {
                         event_id,
                         sse_id: None,
@@ -1106,8 +1147,9 @@ impl SignalAdapter {
     /// mid-stream returns the partial batch instead of dropping it.
     /// Unauthorized envelopes and keepalive events with empty data are
     /// ignored; malformed event payloads and all transport, HTTP, UTF-8, and
-    /// size failures fail closed with credentials scrubbed. Delivered
-    /// messages are deduplicated through the adapter replay cache, and
+    /// size failures fail closed with credentials scrubbed. By default delivered
+    /// messages are deduplicated through the adapter replay cache; gateway-managed
+    /// delivery uses the gateway's durable replay ledger instead. The
     /// `last_event_id` in the returned batch names the last fully processed
     /// frame, never one left unread when the event budget runs out.
     pub async fn poll_sse_batch(
@@ -1212,6 +1254,11 @@ impl SignalAdapter {
                     break;
                 };
                 seen_events += 1;
+                let sse_id = event
+                    .id
+                    .as_deref()
+                    .and_then(|id| validate_last_event_id(id).ok())
+                    .map(str::to_owned);
                 if !event.data.trim().is_empty() {
                     let payload = serde_json::from_str::<Value>(&event.data).map_err(|_| {
                         HermesError::Protocol("signal SSE event data was not valid JSON".to_owned())
@@ -1220,16 +1267,16 @@ impl SignalAdapter {
                         if self.authorize_inbound(&message).is_err() {
                             continue;
                         }
-                        if self.replay_cache.check_and_record(&event_id) {
+                        if self.accepts_delivery(&event_id) {
                             batch.envelopes.push(SignalReceivedEnvelope {
                                 event_id,
-                                sse_id: event.id.clone(),
+                                sse_id: sse_id.clone(),
                                 message,
                             });
                         }
                     }
                 }
-                if let Some(id) = event.id {
+                if let Some(id) = sse_id {
                     cursor = Some(id);
                 }
             }
@@ -1392,17 +1439,25 @@ impl SignalAdapter {
                 msg.platform
             )));
         }
-        self.auth.authorize(SIGNAL_PLATFORM, &msg.sender_id)
+        if self.gateway_managed_pairing {
+            Ok(())
+        } else {
+            self.auth.authorize(SIGNAL_PLATFORM, &msg.sender_id)
+        }
     }
 
     /// Whether a sender has completed pairing.
     pub fn is_authorized(&self, sender_id: &str) -> bool {
-        self.auth.is_authorized(SIGNAL_PLATFORM, sender_id)
+        self.gateway_managed_pairing || self.auth.is_authorized(SIGNAL_PLATFORM, sender_id)
     }
 
     /// Authorize a sender or return a security refusal.
     pub fn authorize(&self, sender_id: &str) -> HermesResult<()> {
-        self.auth.authorize(SIGNAL_PLATFORM, sender_id)
+        if self.gateway_managed_pairing {
+            Ok(())
+        } else {
+            self.auth.authorize(SIGNAL_PLATFORM, sender_id)
+        }
     }
 
     /// Issue a fresh single-use pairing code.
@@ -3423,6 +3478,47 @@ mod tests {
             };
             assert!(matches!(error, HermesError::Validation(_)), "{error}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sse_poll_skips_empty_oversized_and_control_bearing_event_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(validate_last_event_id("bad\rid").is_err());
+        let payload = receive_envelope("+15557654321", "cursor recovery");
+        let oversized = "x".repeat(SIGNAL_SSE_MAX_ID_BYTES + 1);
+        let stream = format!(
+            "id:\ndata: {payload}\n\nid: {oversized}\ndata: {payload}\n\nid: bad\u{7}\ndata: {payload}\n\nid: recovered\ndata: {payload}\n\n"
+        );
+        let (address, _) = spawn_get_mock(StatusCode::OK, "text/event-stream", stream).await?;
+        let config = SignalConfig::new_with_bearer_token(
+            format!("http://{address}"),
+            "+15551234567",
+            test_secret("bearer"),
+            true,
+        )?;
+        let adapter = SignalAdapter::new_with_gateway_managed_pairing(config)?;
+
+        let batch = adapter
+            .poll_sse_batch(8, Duration::from_secs(2), None)
+            .await?;
+
+        assert_eq!(batch.envelopes.len(), 4);
+        assert!(
+            batch
+                .envelopes
+                .iter()
+                .take(3)
+                .all(|envelope| envelope.sse_id.is_none())
+        );
+        assert_eq!(
+            batch
+                .envelopes
+                .last()
+                .map(|envelope| envelope.sse_id.as_deref()),
+            Some(Some("recovered"))
+        );
+        assert_eq!(batch.last_event_id.as_deref(), Some("recovered"));
         Ok(())
     }
 

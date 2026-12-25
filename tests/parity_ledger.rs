@@ -35,9 +35,9 @@ const PARITY_TABLE_HEADER: &str = "| Upstream feature | Rust location | Status |
 const PARITY_INVENTORY_HEADING: &str = "## Script-derived upstream inventory";
 const SYNC_STATE_TOML: &str = "SYNC_STATE.toml";
 const GATEWAY_PLATFORM_WEBHOOKS_TEST: &str = "crates/hermes-gateway/tests/platform_webhooks.rs";
-const CORE_NATIVE_GATEWAY_PLATFORMS: &[&str] =
-    &["whatsapp", "msgraph", "matrix", "mattermost", "signal"];
+const CORE_NATIVE_GATEWAY_PLATFORMS: &[&str] = &["whatsapp", "msgraph", "matrix", "mattermost"];
 const RELAY_GATEWAY_PLATFORMS: &[&str] = &[
+    "signal",
     "google_chat",
     "line",
     "bluebubbles",
@@ -61,42 +61,89 @@ const GATEWAY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type PlatformParserProbe = fn(&Value) -> bool;
-type RelayParser = fn(&Value) -> hermes_platforms::webhook::WebhookParseResult;
+
+#[derive(Clone, Copy)]
+enum RelayParser {
+    Fallible(fn(&Value) -> hermes_platforms::webhook::WebhookParseResult),
+    Infallible(fn(&Value) -> Vec<hermes_platforms::webhook::InboundWebhook>),
+}
+
+impl RelayParser {
+    fn parse(self, payload: &Value) -> hermes_platforms::webhook::WebhookParseResult {
+        match self {
+            Self::Fallible(parser) => parser(payload),
+            Self::Infallible(parser) => Ok(parser(payload)),
+        }
+    }
+}
 
 const CORE_PLATFORM_PARSERS: &[(&str, PlatformParserProbe)] = &[
     ("whatsapp", whatsapp_rejects_empty_payload),
     ("msgraph", msgraph_rejects_empty_payload),
     ("matrix", matrix_rejects_empty_payload),
     ("mattermost", mattermost_rejects_empty_payload),
-    ("signal", signal_rejects_empty_payload),
 ];
 
 const RELAY_PLATFORM_PARSERS: &[(&str, RelayParser)] = &[
     (
-        "google_chat",
-        hermes_platforms::google_chat::parse_gateway_webhook,
+        "signal",
+        RelayParser::Infallible(hermes_platforms::signal::parse_webhook_events),
     ),
-    ("line", hermes_platforms::line::parse_gateway_webhook),
+    (
+        "google_chat",
+        RelayParser::Fallible(hermes_platforms::google_chat::parse_gateway_webhook),
+    ),
+    (
+        "line",
+        RelayParser::Fallible(hermes_platforms::line::parse_gateway_webhook),
+    ),
     (
         "bluebubbles",
-        hermes_platforms::bluebubbles::parse_gateway_webhook,
+        RelayParser::Fallible(hermes_platforms::bluebubbles::parse_gateway_webhook),
     ),
-    ("ntfy", hermes_platforms::ntfy::parse_gateway_webhook),
+    (
+        "ntfy",
+        RelayParser::Fallible(hermes_platforms::ntfy::parse_gateway_webhook),
+    ),
     (
         "dingtalk",
-        hermes_platforms::dingtalk::parse_gateway_webhook,
+        RelayParser::Fallible(hermes_platforms::dingtalk::parse_gateway_webhook),
     ),
-    ("feishu", hermes_platforms::feishu::parse_gateway_webhook),
-    ("wecom", hermes_platforms::wecom::parse_gateway_webhook),
-    ("weixin", hermes_platforms::weixin::parse_gateway_webhook),
-    ("qq", hermes_platforms::qq::parse_gateway_webhook),
-    ("sms", hermes_platforms::sms::parse_gateway_webhook),
-    ("email", hermes_platforms::email::parse_gateway_webhook),
-    ("irc", hermes_platforms::irc::parse_gateway_webhook),
-    ("simplex", hermes_platforms::simplex::parse_gateway_webhook),
+    (
+        "feishu",
+        RelayParser::Fallible(hermes_platforms::feishu::parse_gateway_webhook),
+    ),
+    (
+        "wecom",
+        RelayParser::Fallible(hermes_platforms::wecom::parse_gateway_webhook),
+    ),
+    (
+        "weixin",
+        RelayParser::Fallible(hermes_platforms::weixin::parse_gateway_webhook),
+    ),
+    (
+        "qq",
+        RelayParser::Fallible(hermes_platforms::qq::parse_gateway_webhook),
+    ),
+    (
+        "sms",
+        RelayParser::Fallible(hermes_platforms::sms::parse_gateway_webhook),
+    ),
+    (
+        "email",
+        RelayParser::Fallible(hermes_platforms::email::parse_gateway_webhook),
+    ),
+    (
+        "irc",
+        RelayParser::Fallible(hermes_platforms::irc::parse_gateway_webhook),
+    ),
+    (
+        "simplex",
+        RelayParser::Fallible(hermes_platforms::simplex::parse_gateway_webhook),
+    ),
     (
         "home_assistant",
-        hermes_platforms::home_assistant::parse_gateway_webhook,
+        RelayParser::Fallible(hermes_platforms::home_assistant::parse_gateway_webhook),
     ),
 ];
 
@@ -1302,10 +1349,6 @@ fn mattermost_rejects_empty_payload(payload: &Value) -> bool {
     hermes_platforms::mattermost::parse_outgoing_webhook(payload).is_none()
 }
 
-fn signal_rejects_empty_payload(payload: &Value) -> bool {
-    hermes_platforms::signal::parse_webhook_events(payload).is_empty()
-}
-
 fn core_parser_for(platform: &str) -> Option<PlatformParserProbe> {
     CORE_PLATFORM_PARSERS
         .iter()
@@ -1588,13 +1631,15 @@ async fn relay_platform_coverage_requires_table_and_dedicated_cases() -> Result<
     );
     let empty = json!({});
     for platform in RELAY_GATEWAY_PLATFORMS {
-        let Some(parse_empty) = relay_parser_for(platform) else {
+        let Some(parser) = relay_parser_for(platform) else {
             panic!(
                 "relay platform {platform} must expose a public hermes-platforms webhook parser"
             );
         };
         assert!(
-            parse_empty(&empty).is_ok_and(|messages| messages.is_empty()),
+            parser
+                .parse(&empty)
+                .is_ok_and(|messages| messages.is_empty()),
             "relay platform {platform} parser must not fabricate messages from an empty payload"
         );
     }

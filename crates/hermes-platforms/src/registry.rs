@@ -16,8 +16,8 @@
 //! material.
 //!
 //! The canonical order groups the four built-in gateway adapters first (with
-//! Telegram as the sole native bidirectional transport), followed by the five
-//! core webhook-routed adapters, followed by the remaining native gateway
+//! Telegram as the sole native bidirectional transport), followed by the four
+//! core webhook-routed adapters, followed by the native gateway
 //! loops and relay platforms in their published sequence. Native gateway
 //! loops are not required to be contiguous: LINE, BlueBubbles, ntfy,
 //! Weixin, QQ, and Home Assistant keep their later catalog positions.
@@ -45,9 +45,9 @@ pub enum PlatformTransportTier {
     /// webhook).
     BuiltinGatewayAdapter,
     /// Core webhook-routed platform adapter (WhatsApp, Microsoft Graph,
-    /// Matrix, Mattermost, and Signal).
+    /// Matrix, and Mattermost).
     CoreWebhook,
-    /// Native platform loop supervised by the gateway (DingTalk, Feishu,
+    /// Native platform loop supervised by the gateway (Signal, DingTalk, Feishu,
     /// WeCom, SMS, Email, IRC, SimpleX, Google Chat, LINE, BlueBubbles,
     /// ntfy, Weixin, QQ, and Home Assistant): a vendor socket client or a
     /// signed vendor callback feeds gateway turns and replies leave through
@@ -326,7 +326,9 @@ pub struct PlatformDescriptor {
     /// `irc` or `SIMPLEX_WS_URL` for `simplex`. An empty list means the
     /// platform's outbound adapter is constructed from programmatically
     /// supplied configuration and no environment keys configure its outbound
-    /// delivery; only keys the product actually reads are recorded.
+    /// delivery; only keys the product actually reads are recorded. Complete
+    /// alternative authentication-mode sets are listed separately by
+    /// [`PlatformDescriptor::alternate_config_key_sets`].
     pub outbound_config_keys: &'static [&'static str],
 }
 
@@ -380,6 +382,31 @@ impl PlatformDescriptor {
             .iter()
             .any(|required| required.eq_ignore_ascii_case(candidate))
     }
+
+    /// Complete alternative key sets that configure a supported auth mode.
+    #[must_use]
+    pub const fn alternate_config_key_sets(&self) -> &'static [&'static [&'static str]] {
+        match self.slug.as_bytes() {
+            b"email" => EMAIL_MAILBOX_CONFIG_KEY_SETS,
+            b"google_chat" => GOOGLE_CHAT_SERVICE_ACCOUNT_CONFIG_KEY_SETS,
+            _ => NO_ALTERNATE_CONFIG_KEY_SETS,
+        }
+    }
+
+    /// Whether any complete ingress, outbound, or alternate mode is configured.
+    #[must_use]
+    pub fn is_configured_by<F>(&self, has_key: F) -> bool
+    where
+        F: Fn(&str) -> bool,
+    {
+        let complete = |keys: &[&str]| !keys.is_empty() && keys.iter().all(|key| has_key(key));
+        complete(self.required_secret_keys)
+            || complete(self.outbound_config_keys)
+            || self
+                .alternate_config_key_sets()
+                .iter()
+                .any(|keys| complete(keys))
+    }
 }
 
 /// Exact-size iterator over the platforms in one transport tier.
@@ -417,8 +444,8 @@ pub struct PlatformRegistry;
 impl PlatformRegistry {
     /// Every registered platform in deterministic canonical order.
     ///
-    /// The order is four built-in gateway adapters, five core webhook-routed
-    /// adapters, fourteen native gateway loops, and no gateway relay
+    /// The order is four built-in gateway adapters, four core webhook-routed
+    /// adapters, fifteen native gateway loops, and no gateway relay
     /// adapters.
     #[must_use]
     pub fn all() -> &'static [PlatformDescriptor] {
@@ -747,6 +774,37 @@ const QQ_OUTBOUND: &[&str] = &["QQ_BOT_APP_ID", "QQ_BOT_SECRET", "QQ_ED25519_SEE
 // delivery.
 const NO_OUTBOUND_KEYS: &[&str] = &[];
 
+const NO_ALTERNATE_CONFIG_KEY_SETS: &[&[&str]] = &[];
+const EMAIL_MAILBOX_CONFIG_KEY_SETS: &[&[&str]] = &[
+    &[
+        "EMAIL_IMAP_HOST",
+        "EMAIL_IMAP_USER",
+        "EMAIL_IMAP_PASSWORD",
+        "EMAIL_SMTP_HOST",
+        "EMAIL_SMTP_USER",
+        "EMAIL_SMTP_PASSWORD",
+        "EMAIL_FROM_ADDRESS",
+        "EMAIL_TRUST_FROM_HEADER",
+        "EMAIL_IMAP_AUTH_SERV_ID",
+    ],
+    &[
+        "EMAIL_IMAP_HOST",
+        "EMAIL_IMAP_USER",
+        "EMAIL_IMAP_PASSWORD",
+        "EMAIL_SMTP_HOST",
+        "EMAIL_SMTP_USER",
+        "EMAIL_SMTP_PASSWORD",
+        "EMAIL_FROM_ADDRESS",
+        "EMAIL_TRUST_FROM_HEADER",
+        "EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM",
+    ],
+];
+const GOOGLE_CHAT_SERVICE_ACCOUNT_CONFIG_KEY_SETS: &[&[&str]] = &[&[
+    "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+    "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+    "GOOGLE_CHAT_WEBHOOK_TOKEN",
+]];
+
 static PLATFORMS: [PlatformDescriptor; 23] = [
     PlatformDescriptor {
         slug: "telegram",
@@ -832,7 +890,7 @@ static PLATFORMS: [PlatformDescriptor; 23] = [
         slug: "signal",
         display_name: "Signal",
         webhook_path: Some("/webhooks/signal"),
-        tier: PlatformTransportTier::CoreWebhook,
+        tier: PlatformTransportTier::NativeGatewayLoop,
         capabilities: PUSH_ONLY,
         default_parity_tier: PlatformParityTier::Ported,
         required_secret_keys: SIGNAL_SECRETS,
@@ -1039,7 +1097,8 @@ mod tests {
         "/webhooks/home_assistant",
     ];
 
-    const EXPECTED_NATIVE_GATEWAY_LOOPS: [&str; 14] = [
+    const EXPECTED_NATIVE_GATEWAY_LOOPS: [&str; 15] = [
+        "signal",
         "dingtalk",
         "feishu",
         "wecom",
@@ -1094,7 +1153,7 @@ mod tests {
 
     #[test]
     fn tier_counts_match_the_mounted_catalog() {
-        assert_eq!(PlatformRegistry::counts(), (4, 5, 14, 0, 23));
+        assert_eq!(PlatformRegistry::counts(), (4, 4, 15, 0, 23));
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::NativeBidirectional).len(),
             1
@@ -1105,11 +1164,11 @@ mod tests {
         );
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::CoreWebhook).len(),
-            5
+            4
         );
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::NativeGatewayLoop).len(),
-            14
+            15
         );
         assert_eq!(
             PlatformRegistry::by_tier(PlatformTransportTier::GatewayRelay).len(),
@@ -1500,6 +1559,51 @@ mod tests {
         };
         assert!(!ntfy.requires_outbound_config_key("NTFY_AUTH_TOKEN"));
         assert!(!ntfy.requires_secret_key("NTFY_AUTH_TOKEN"));
+    }
+
+    #[test]
+    fn alternate_modes_report_mailbox_email_and_service_account_chat_configured() {
+        let Some(email) = PlatformRegistry::find("email") else {
+            panic!("email must be registered");
+        };
+        let mailbox_keys = BTreeSet::from([
+            "EMAIL_IMAP_HOST",
+            "EMAIL_IMAP_USER",
+            "EMAIL_IMAP_PASSWORD",
+            "EMAIL_SMTP_HOST",
+            "EMAIL_SMTP_USER",
+            "EMAIL_SMTP_PASSWORD",
+            "EMAIL_FROM_ADDRESS",
+            "EMAIL_TRUST_FROM_HEADER",
+        ]);
+        assert!(!email.is_configured_by(|key| mailbox_keys.contains(key)));
+        let mut authenticated_keys = mailbox_keys.clone();
+        authenticated_keys.insert("EMAIL_IMAP_AUTH_SERV_ID");
+        assert!(email.is_configured_by(|key| authenticated_keys.contains(key)));
+        let mut isolated_keys = mailbox_keys;
+        isolated_keys.insert("EMAIL_TRUST_UNAUTHENTICATED_MAILBOX_FROM");
+        assert!(email.is_configured_by(|key| isolated_keys.contains(key)));
+        assert!(!email.is_configured_by(|_| false));
+        assert_eq!(
+            email.alternate_config_key_sets(),
+            EMAIL_MAILBOX_CONFIG_KEY_SETS
+        );
+        assert_eq!(email.alternate_config_key_sets().len(), 2);
+
+        let Some(google_chat) = PlatformRegistry::find("google_chat") else {
+            panic!("google_chat must be registered");
+        };
+        let service_account_keys = BTreeSet::from([
+            "GOOGLE_CHAT_SERVICE_ACCOUNT_EMAIL",
+            "GOOGLE_CHAT_PRIVATE_KEY_PEM",
+            "GOOGLE_CHAT_WEBHOOK_TOKEN",
+        ]);
+        assert!(!service_account_keys.contains("GOOGLE_CHAT_BEARER_TOKEN"));
+        assert!(google_chat.is_configured_by(|key| service_account_keys.contains(key)));
+        assert_eq!(
+            google_chat.alternate_config_key_sets(),
+            GOOGLE_CHAT_SERVICE_ACCOUNT_CONFIG_KEY_SETS
+        );
     }
 
     /// Thread support is claimed only by the integrations that target or
