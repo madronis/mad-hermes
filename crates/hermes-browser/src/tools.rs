@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
-use crate::computer_use_followup::{MissingObservation, missing_observation};
+use crate::computer_use_followup::{InputDelivery, MissingObservation, missing_observation};
 use crate::cua_driver::{
     CuaDaemonProbeBudget, CuaDriverContractStatus, CuaDriverPlatform, CuaDriverProcessRunner,
     CuaOrphanReaperReport, EmbeddedCuaDaemon, EmbeddedCuaDaemonConfig, EmbeddedCuaDaemonController,
@@ -962,6 +962,26 @@ impl MouseButton {
     }
 }
 
+/// Characters one text insertion asked for and how many landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextDelivery {
+    /// Characters the backend reported as inserted.
+    pub delivered_chars: usize,
+    /// Characters the request asked to insert.
+    pub requested_chars: usize,
+}
+
+impl TextDelivery {
+    /// Report `delivered_chars` of `requested_chars` as landed.
+    #[must_use]
+    pub const fn new(delivered_chars: usize, requested_chars: usize) -> Self {
+        Self {
+            delivered_chars,
+            requested_chars,
+        }
+    }
+}
+
 /// Object-safe desktop primitives implemented without privileged host commands.
 #[async_trait]
 pub trait DesktopBackend: Send + Sync {
@@ -974,6 +994,24 @@ pub trait DesktopBackend: Send + Sync {
 
     /// Insert Unicode text into the focused element.
     async fn type_text(&self, text: &str) -> HermesResult<()>;
+
+    /// Insert Unicode text and report how many characters landed.
+    ///
+    /// Backends that can observe partial or failed insertion override this.
+    /// The default reports every requested character as delivered once
+    /// [`DesktopBackend::type_text`] succeeds.
+    async fn type_text_delivery(&self, text: &str) -> HermesResult<TextDelivery> {
+        self.type_text(text).await?;
+        let requested = text.chars().count();
+        Ok(TextDelivery::new(requested, requested))
+    }
+
+    /// Replace the focused element's value and report how many characters landed.
+    ///
+    /// The default falls back to typing the value.
+    async fn set_value(&self, text: &str) -> HermesResult<TextDelivery> {
+        self.type_text_delivery(text).await
+    }
 
     /// Press and release one named key or Unicode character.
     async fn key(&self, key: &str) -> HermesResult<()>;
@@ -2025,7 +2063,18 @@ impl ComputerUseTool {
                 (Value::Object(metadata), has_image, ticket)
             }
             FollowUpObservation::Missing(missing) => {
-                (missing_observation(result.metadata, &missing), false, None)
+                // A backend that reports zero delivered characters proves
+                // nothing landed, so its action advice such as set_value stays
+                // in force. A backend that reports no count is treated as
+                // delivered: input that may have landed must never be sent
+                // twice, and the hint still asks the model to check the effect
+                // before any retry.
+                let delivery = InputDelivery::from_payload(&result.metadata);
+                (
+                    missing_observation(result.metadata, &missing, delivery),
+                    false,
+                    None,
+                )
             }
         };
         match self.render_follow_up(metadata, has_image, ctx) {
@@ -2132,6 +2181,7 @@ impl ComputerUseTool {
                 | "right_click"
                 | "double_click"
                 | "type"
+                | "set_value"
                 | "key"
                 | "scroll"
         );
@@ -2248,13 +2298,14 @@ impl ComputerUseTool {
                     .await
             }
             "type" => self.type_action(args, ctx).await,
+            "set_value" => self.set_value_action(args, ctx).await,
             "key" => self.key_action(args, ctx).await,
             "scroll" => self.scroll_action(args, ctx).await,
             "screenshot" => self.screenshot_action(args, ctx).await,
             "annotate_preview" => self.annotate_action(args, ctx).await,
             "run_steps" => self.run_steps_action(args, ctx).await,
             other => Err(HermesError::Validation(format!(
-                "unknown computer_use action '{other}'; expected mouse_move, left_click, right_click, double_click, type, key, scroll, screenshot, annotate_preview, or run_steps"
+                "unknown computer_use action '{other}'; expected mouse_move, left_click, right_click, double_click, type, set_value, key, scroll, screenshot, annotate_preview, or run_steps"
             ))),
         }
     }
@@ -2318,11 +2369,57 @@ impl ComputerUseTool {
     async fn type_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         ensure_fields(args, &["action", "text", CAPTURE_AFTER_FIELD])?;
         let text = required_text(args, "text", MAX_DOM_SNAPSHOT_CHARS)?;
-        self.backend.type_text(text).await?;
-        self.redacted_output(
-            json!({"action": "type", "characters": text.chars().count()}),
-            ctx,
-        )
+        let requested = text.chars().count();
+        let delivery = self.backend.type_text_delivery(text).await?;
+        let delivered = delivery.delivered_chars.min(requested);
+        let mut value = json!({
+            "action": "type",
+            "characters": requested,
+            "requested_chars": requested,
+            "delivered_chars": delivered,
+        });
+        if delivered == 0 {
+            if let Value::Object(fields) = &mut value {
+                fields.insert(
+                    "code".to_owned(),
+                    Value::String("type_text_incomplete".to_owned()),
+                );
+                fields.insert(
+                    "verdict".to_owned(),
+                    json!({
+                        "decision": "escalate",
+                        "recommended": "set_value",
+                        "hint": format!(
+                            "{delivered} characters landed of {requested} requested; use set_value."
+                        ),
+                    }),
+                );
+            }
+        }
+        self.redacted_output(value, ctx)
+    }
+
+    async fn set_value_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
+        ensure_fields(args, &["action", "text", CAPTURE_AFTER_FIELD])?;
+        let text = required_text(args, "text", MAX_DOM_SNAPSHOT_CHARS)?;
+        let requested = text.chars().count();
+        let delivery = self.backend.set_value(text).await?;
+        let delivered = delivery.delivered_chars.min(requested);
+        let mut value = json!({
+            "action": "set_value",
+            "characters": requested,
+            "requested_chars": requested,
+            "delivered_chars": delivered,
+        });
+        if delivered == 0 {
+            if let Value::Object(fields) = &mut value {
+                fields.insert(
+                    "code".to_owned(),
+                    Value::String("set_value_incomplete".to_owned()),
+                );
+            }
+        }
+        self.redacted_output(value, ctx)
     }
 
     async fn key_action(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -3113,6 +3210,7 @@ fn normalized_action(args: &Value) -> HermesResult<String> {
             | "right_click"
             | "double_click"
             | "type"
+            | "set_value"
             | "key"
             | "scroll"
             | "screenshot"
@@ -3122,7 +3220,7 @@ fn normalized_action(args: &Value) -> HermesResult<String> {
         return Ok(action);
     }
     Err(HermesError::Validation(format!(
-        "unknown computer_use action '{action}'; expected mouse_move, left_click, right_click, double_click, type, key, scroll, screenshot, annotate_preview, or run_steps"
+        "unknown computer_use action '{action}'; expected mouse_move, left_click, right_click, double_click, type, set_value, key, scroll, screenshot, annotate_preview, or run_steps"
     )))
 }
 
@@ -3303,7 +3401,7 @@ mod tests {
     use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
     use tempfile::TempDir;
 
-    use crate::computer_use_followup::MISSING_OBSERVATION_HINT;
+    use crate::computer_use_followup::{MISSING_OBSERVATION_HINT, NOTHING_DELIVERED_HINT};
     use crate::run_steps::{AllowAllLease, StepAbort};
 
     #[test]
@@ -3836,11 +3934,16 @@ mod tests {
         captures: AtomicUsize,
         verdicts: std::sync::Mutex<std::collections::VecDeque<StepVerdict>>,
         capture: std::sync::Mutex<Capture>,
+        delivered_chars: std::sync::Mutex<Option<usize>>,
     }
 
     impl FollowUpBackend {
         fn set_capture(&self, capture: Capture) {
             *self.capture.lock().unwrap() = capture;
+        }
+
+        fn set_delivered_chars(&self, delivered_chars: Option<usize>) {
+            *self.delivered_chars.lock().unwrap() = delivered_chars;
         }
 
         fn inputs(&self) -> usize {
@@ -3877,6 +3980,13 @@ mod tests {
         async fn type_text(&self, _text: &str) -> HermesResult<()> {
             self.inputs.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        async fn type_text_delivery(&self, text: &str) -> HermesResult<TextDelivery> {
+            self.type_text(text).await?;
+            let requested = text.chars().count();
+            let delivered = self.delivered_chars.lock().unwrap().unwrap_or(requested);
+            Ok(TextDelivery::new(delivered, requested))
         }
 
         async fn key(&self, _key: &str) -> HermesResult<()> {
@@ -4686,6 +4796,98 @@ mod tests {
         let unchanged = tool.execute(click, &ctx).await.unwrap();
         assert_eq!(unchanged.metadata["screen_unchanged"], true);
         assert_eq!(tool.screenshot_ledger().tracked_sessions(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_follow_up_keeps_the_facts_for_typing_whose_landed_count_is_unknown() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        backend.set_capture(Capture::Fails);
+        let tool = follow_up_tool(&backend);
+        let typing = json!({"action": "type", "text": "abc", "capture_after": true});
+
+        // The capture failed after the text was sent. The count the action
+        // reported is kept. The instruction withholds a repeat, because a
+        // desktop backend reports no count of what landed and input that did
+        // land must never be sent twice.
+        let typed = tool.execute(typing, &ctx).await.unwrap();
+        assert!(!typed.is_error);
+        assert_eq!(typed.metadata["action"], "type");
+        assert_eq!(typed.metadata["characters"], 3);
+        assert_eq!(
+            typed.metadata["observation_error"],
+            "Follow-up capture failed (Provider)"
+        );
+        assert_eq!(typed.metadata["hint"], MISSING_OBSERVATION_HINT);
+
+        // The same holds for a typed step that ends a batch.
+        let batch = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [{"action": "type", "text": "abc"}],
+                    "capture_after": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!batch.is_error);
+        assert_eq!(batch.metadata["completed"], 1);
+        assert_eq!(
+            batch.metadata["observation_error"],
+            "Follow-up capture failed (Provider)"
+        );
+        assert_eq!(batch.metadata["hint"], MISSING_OBSERVATION_HINT);
+    }
+
+    #[tokio::test]
+    async fn zero_landed_type_keeps_set_value_advice_when_capture_is_missing() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        backend.set_delivered_chars(Some(0));
+        backend.set_capture(Capture::Fails);
+        let tool = follow_up_tool(&backend);
+
+        let typed = tool
+            .execute(
+                json!({"action": "type", "text": "abc", "capture_after": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(typed.metadata["action"], "type");
+        assert_eq!(typed.metadata["characters"], 3);
+        assert_eq!(typed.metadata["requested_chars"], 3);
+        assert_eq!(typed.metadata["delivered_chars"], 0);
+        assert_eq!(typed.metadata["code"], "type_text_incomplete");
+        assert_eq!(typed.metadata["verdict"]["recommended"], "set_value");
+        assert!(
+            typed.metadata["verdict"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("0 characters landed")
+        );
+        let hint = typed.metadata["hint"].as_str().unwrap();
+        assert!(hint.contains("set_value"), "{hint}");
+        assert!(hint.contains("do not type again"), "{hint}");
+        assert_eq!(typed.metadata["hint"], NOTHING_DELIVERED_HINT);
+        assert_eq!(
+            typed.metadata["observation_error"],
+            "Follow-up capture failed (Provider)"
+        );
+
+        backend.set_delivered_chars(None);
+        backend.set_capture(Capture::Frame(PNG_FRAME_A));
+        let replaced = tool
+            .execute(json!({"action": "set_value", "text": "abc"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(replaced.metadata["action"], "set_value");
+        assert_eq!(replaced.metadata["requested_chars"], 3);
+        assert_eq!(replaced.metadata["delivered_chars"], 3);
     }
 
     #[tokio::test]
