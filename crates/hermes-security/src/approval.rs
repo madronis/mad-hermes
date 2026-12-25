@@ -1795,6 +1795,55 @@ impl ShellPipeGroup {
     }
 }
 
+/// Parsing state of one open POSIX `case` statement on a shell level.
+///
+/// The states distinguish pattern positions from arm-body command positions
+/// so a pattern-list `|` is never mistaken for a pipeline separator and a
+/// pattern's `)` never closes the enclosing `$(...)`, `(...)`, or backtick
+/// nest. A bare unquoted `esac` only closes the case where the grammar
+/// expects the next arm or the end of the case, never after `(` or `|`,
+/// which always start or continue a pattern list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellCaseState {
+    /// After the `case` keyword, before its mandatory `in`.
+    ExpectIn,
+    /// After `in` or an arm separator (`;;`, `;&`, `;;&`), where the next
+    /// word is either the first pattern of an arm or the closing `esac`.
+    ExpectPattern,
+    /// Inside a pattern list, where `|` separates alternative patterns and
+    /// `)` opens the arm body.
+    InPatternList,
+    /// Inside an arm body, until `;;`, `;&`, or `;;&`.
+    InArmBody,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShellCaseFrame {
+    state: ShellCaseState,
+    extglob_depth: usize,
+}
+
+impl ShellCaseFrame {
+    fn new() -> Self {
+        Self {
+            state: ShellCaseState::ExpectIn,
+            extglob_depth: 0,
+        }
+    }
+}
+
+/// The optional operand a command-prefix keyword may still consume before the
+/// command itself starts: `time` its `-p` or `--` option, or `coproc` its plain
+/// identifier name. Tracking it as one field instead of per-keyword booleans
+/// keeps [`ShellLevel`] below the excessive-bool threshold.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ShellPrefixOperand {
+    #[default]
+    None,
+    TimeOptions,
+    CoprocName,
+}
+
 #[derive(Debug)]
 struct ShellLevel {
     scope: usize,
@@ -1805,12 +1854,17 @@ struct ShellLevel {
     pipe_before_next: bool,
     inherited_pipe_scope: Option<usize>,
     pipe_groups: Vec<(ShellPipeGroup, Option<usize>)>,
-    case_depth: usize,
+    case_states: Vec<ShellCaseFrame>,
     source: Arc<str>,
-    /// Whether every completed word so far is a command-prefix keyword
-    /// (`if`, `then`, `do`, ...). Maintained on push so command-start checks
-    /// stay O(1) instead of rescanning the whole word list per word.
+    /// Whether every completed word so far keeps the next word in command
+    /// position as a prefix keyword (`if`, `then`, `do`, ...), a `time`
+    /// option, or an optional `coproc` name. Maintained on push so
+    /// command-start checks stay O(1) instead of rescanning the whole word
+    /// list per word.
     only_prefix_keywords: bool,
+    /// The optional operand the previous command-prefix keyword (`time` or
+    /// `coproc`) may still consume before the command itself starts.
+    pending_prefix_operand: ShellPrefixOperand,
 }
 
 impl ShellLevel {
@@ -1824,9 +1878,10 @@ impl ShellLevel {
             pipe_before_next: false,
             inherited_pipe_scope: None,
             pipe_groups: Vec::new(),
-            case_depth: 0,
+            case_states: Vec::new(),
             source,
             only_prefix_keywords: true,
+            pending_prefix_operand: ShellPrefixOperand::None,
         }
     }
 }
@@ -1886,7 +1941,99 @@ fn push_shell_char(level: &mut ShellLevel, raw: char, value: Option<char>, end: 
 fn is_command_prefix_keyword(word: &str) -> bool {
     matches!(
         word,
-        "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!"
+        "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time" | "coproc"
+    )
+}
+
+/// Reserved words that cannot name the optional `coproc NAME` coprocess.
+fn is_shell_reserved_word(word: &str) -> bool {
+    matches!(
+        word,
+        "case"
+            | "coproc"
+            | "do"
+            | "done"
+            | "elif"
+            | "else"
+            | "esac"
+            | "fi"
+            | "for"
+            | "function"
+            | "if"
+            | "in"
+            | "select"
+            | "then"
+            | "time"
+            | "until"
+            | "while"
+    )
+}
+
+/// A plain shell identifier, as accepted for the optional `coproc NAME`.
+fn is_plain_shell_identifier(word: &str) -> bool {
+    let mut chars = word.chars();
+    matches!(
+        chars.next(),
+        Some(first) if first.is_ascii_alphabetic() || first == '_'
+    ) && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Update the command-prefix chain after one completed word.
+///
+/// `time` may consume `-p` and `--` before its pipeline, and `coproc` may
+/// consume one plain identifier name before its command. Keeping the chain
+/// open across those tokens lets the next `case` open a frame, while
+/// `printf case` and `X=1 case` still end the chain.
+fn keeps_shell_command_prefix(level: &mut ShellLevel, word: &str, at_command_start: bool) -> bool {
+    if !at_command_start {
+        level.pending_prefix_operand = ShellPrefixOperand::None;
+        return false;
+    }
+    match level.pending_prefix_operand {
+        ShellPrefixOperand::TimeOptions => {
+            if word == "-p" {
+                return true;
+            }
+            level.pending_prefix_operand = ShellPrefixOperand::None;
+            if word == "--" {
+                return true;
+            }
+        }
+        ShellPrefixOperand::CoprocName => {
+            level.pending_prefix_operand = ShellPrefixOperand::None;
+            if !word.contains('=')
+                && is_plain_shell_identifier(word)
+                && !is_shell_reserved_word(word)
+            {
+                return true;
+            }
+        }
+        ShellPrefixOperand::None => {}
+    }
+    if is_command_prefix_keyword(word) {
+        level.pending_prefix_operand = match word {
+            "time" => ShellPrefixOperand::TimeOptions,
+            "coproc" => ShellPrefixOperand::CoprocName,
+            _ => ShellPrefixOperand::None,
+        };
+        return true;
+    }
+    false
+}
+
+/// Case state of the innermost shell level, if a `case` statement is open.
+fn shell_case_state(levels: &[ShellLevel]) -> Option<ShellCaseState> {
+    levels
+        .last()
+        .and_then(|level| level.case_states.last().map(|frame| frame.state))
+}
+
+/// Whether the innermost shell level sits at a case pattern position, where
+/// `|` separates alternative patterns and `(` optionally opens the list.
+fn shell_in_case_pattern(levels: &[ShellLevel]) -> bool {
+    matches!(
+        shell_case_state(levels),
+        Some(ShellCaseState::ExpectPattern | ShellCaseState::InPatternList)
     )
 }
 
@@ -1900,11 +2047,38 @@ fn finish_shell_word(level: &mut ShellLevel) {
             }
         }
         if at_command_start && word.raw == "case" {
-            level.case_depth = level.case_depth.saturating_add(1);
-        } else if at_command_start && word.raw == "esac" {
-            level.case_depth = level.case_depth.saturating_sub(1);
+            level.case_states.push(ShellCaseFrame::new());
+        } else if let Some(frame) = level.case_states.last().copied() {
+            match frame.state {
+                ShellCaseState::ExpectIn => {
+                    if word.raw == "in"
+                        && let Some(frame) = level.case_states.last_mut()
+                    {
+                        frame.state = ShellCaseState::ExpectPattern;
+                    }
+                }
+                ShellCaseState::ExpectPattern => {
+                    // A bare unquoted `esac` ends the case; any other word
+                    // is the first pattern of an arm. A quoted or escaped
+                    // `esac` keeps its quotes in `raw`, so it stays a
+                    // pattern, as does one guarded by `(` or `|`.
+                    if word.raw == "esac" {
+                        level.case_states.pop();
+                    } else if let Some(frame) = level.case_states.last_mut() {
+                        frame.state = ShellCaseState::InPatternList;
+                    }
+                }
+                ShellCaseState::InArmBody => {
+                    // `esac` at command start is the optional last-`;;`
+                    // form of the closing keyword.
+                    if at_command_start && word.raw == "esac" {
+                        level.case_states.pop();
+                    }
+                }
+                ShellCaseState::InPatternList => {}
+            }
         }
-        level.only_prefix_keywords = at_command_start && is_command_prefix_keyword(&word.raw);
+        level.only_prefix_keywords = keeps_shell_command_prefix(level, &word.raw, at_command_start);
         level.words.push(ShellWord {
             raw: word.raw,
             value: word.value,
@@ -1924,6 +2098,7 @@ fn finish_shell_command(
     // A new command starts immediately after the separator, so the next
     // pending word is again eligible to be a command-prefix keyword.
     level.only_prefix_keywords = true;
+    level.pending_prefix_operand = ShellPrefixOperand::None;
     let (Some(first), Some(last)) = (level.words.first(), level.words.last()) else {
         level.pipe_before_next = false;
         return;
@@ -2081,8 +2256,10 @@ fn append_current_word_str(levels: &mut [ShellLevel], text: &str) {
 /// Consume up to `max_digits` digits of `radix` introduced by an escape
 /// introducer (itself a digit for octal), pushing every consumed source
 /// character onto the current word's raw text and the decoded character onto
-/// its value. Malformed or out-of-range sequences keep the backslash and
-/// digits in the value so no input is silently normalized away.
+/// its value. Octal escapes mask the parsed value to its low byte like bash
+/// and [`decode_shell_ansi_escape`], so `$'\457'` is `/` rather than U+012F.
+/// Malformed or out-of-range sequences keep the backslash and digits in the
+/// value so no input is silently normalized away.
 fn push_ansi_c_digit_escape(
     levels: &mut [ShellLevel],
     chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
@@ -2090,6 +2267,7 @@ fn push_ansi_c_digit_escape(
     introducer_end: usize,
     radix: u32,
     max_digits: usize,
+    mask_low_byte: bool,
 ) {
     push_current_shell_char(levels, introducer, None, introducer_end);
     let mut digits = String::new();
@@ -2104,6 +2282,7 @@ fn push_ansi_c_digit_escape(
         push_current_shell_char(levels, digit, None, digit_index + digit.len_utf8());
     }
     if let Some(decoded) = u32::from_str_radix(&digits, radix)
+        .map(|value| if mask_low_byte { value & 0xFF } else { value })
         .ok()
         .and_then(char::from_u32)
     {
@@ -2121,8 +2300,9 @@ fn push_ansi_c_digit_escape(
 /// source characters join the current word's raw text while the decoded
 /// character joins its value. Recognized escapes are `\'`, `\"`, `\\`, `\?`,
 /// `\a`, `\b`, `\e`, `\E`, `\f`, `\n`, `\r`, `\t`, `\v`, `\xHH`, `\uHHHH`,
-/// `\UHHHHHHHH`, and octal `\NNN`; a backslash-newline is a line
-/// continuation; every other escape keeps the backslash in the value.
+/// `\UHHHHHHHH`, and octal `\NNN` (masked to its low byte like bash, so
+/// `$'\440'` is a space); a backslash-newline is a line continuation; every
+/// other escape keeps the backslash in the value.
 fn parse_ansi_c_escape(
     levels: &mut [ShellLevel],
     chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
@@ -2140,10 +2320,10 @@ fn parse_ansi_c_escape(
                 'u' => 4,
                 _ => 8,
             };
-            push_ansi_c_digit_escape(levels, chars, escaped, escaped_end, 16, max_digits);
+            push_ansi_c_digit_escape(levels, chars, escaped, escaped_end, 16, max_digits, false);
         }
         '0'..='7' => {
-            push_ansi_c_digit_escape(levels, chars, escaped, escaped_end, 8, 3);
+            push_ansi_c_digit_escape(levels, chars, escaped, escaped_end, 8, 3, true);
         }
         '\n' => push_current_shell_char(levels, escaped, None, escaped_end),
         '\'' | '"' | '\\' | '?' => {
@@ -2239,6 +2419,88 @@ fn is_standalone_command_brace(levels: &[ShellLevel], next: Option<char>) -> boo
             .is_some_and(|level| level.current.is_none() && level.only_prefix_keywords)
 }
 
+/// Whether the pending pattern word ends in an unquoted extglob introducer.
+fn opens_case_extglob(level: &ShellLevel) -> bool {
+    level.current.as_ref().is_some_and(|word| {
+        let mut raw = word.raw.chars().rev();
+        matches!(raw.next(), Some('?' | '*' | '+' | '@' | '!'))
+            && raw.take_while(|ch| *ch == '\\').count() % 2 == 0
+    })
+}
+
+/// Push `ch` as case pattern text and enter the pattern list state.
+///
+/// Both the optional `(` before a pattern (POSIX) or an extglob group and
+/// the `|` between alternative patterns are pattern text: never a subshell,
+/// never a command separator, and never a reset of the command-start keyword
+/// tracking. Extglob opens also add depth so their closing parentheses remain
+/// pattern text instead of opening the arm body.
+fn push_case_pattern_char(levels: &mut [ShellLevel], ch: char, end: usize) {
+    let opens_extglob = ch == '(' && levels.last().is_some_and(opens_case_extglob);
+    push_current_shell_char(levels, ch, Some(ch), end);
+    if let Some(frame) = levels
+        .last_mut()
+        .and_then(|level| level.case_states.last_mut())
+    {
+        frame.state = ShellCaseState::InPatternList;
+        if opens_extglob {
+            frame.extglob_depth = frame.extglob_depth.saturating_add(1);
+        }
+    }
+}
+
+/// Close one extglob parenthesis without treating it as the case arm opener.
+fn close_case_extglob(levels: &mut [ShellLevel], end: usize) -> bool {
+    let Some(level) = levels.last_mut() else {
+        return false;
+    };
+    let Some(frame) = level.case_states.last_mut() else {
+        return false;
+    };
+    if !matches!(
+        frame.state,
+        ShellCaseState::ExpectPattern | ShellCaseState::InPatternList
+    ) || frame.extglob_depth == 0
+    {
+        return false;
+    }
+    frame.extglob_depth -= 1;
+    frame.state = ShellCaseState::InPatternList;
+    push_shell_char(level, ')', Some(')'), end);
+    true
+}
+
+/// Separate the current command for a `;`, newline, or `)` separator, then
+/// complete the case-state transition the separator started: `;;`, `;&`, and
+/// `;;&` end an arm and expect the next pattern or the closing `esac`, while
+/// a pattern's `)` opens the arm body without ever closing the enclosing
+/// nest. Word-driven transitions already ran inside the separator, so an
+/// `esac` that ended the case left no state to update here.
+fn separate_case_aware_shell_char(
+    levels: &mut [ShellLevel],
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    ch: char,
+    separator: &str,
+    script: &str,
+    commands: &mut Vec<ShellCommand>,
+) {
+    separate_current_shell_command(levels, false, separator, script, commands);
+    if let Some(frame) = levels
+        .last_mut()
+        .and_then(|level| level.case_states.last_mut())
+    {
+        match (ch, frame.state) {
+            (';', ShellCaseState::InArmBody) if matches!(chars.peek(), Some((_, ';' | '&'))) => {
+                frame.state = ShellCaseState::ExpectPattern;
+            }
+            (')', ShellCaseState::ExpectPattern | ShellCaseState::InPatternList) => {
+                frame.state = ShellCaseState::InArmBody;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn parse_unquoted_shell_char(
     levels: &mut Vec<ShellLevel>,
     chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
@@ -2258,6 +2520,9 @@ fn parse_unquoted_shell_char(
                     ShellQuote::Double
                 };
             }
+        }
+        '(' | '|' if shell_in_case_pattern(levels) => {
+            push_case_pattern_char(levels, ch, end);
         }
         '(' => {
             let inherited_pipe_scope = levels.last().and_then(|level| {
@@ -2293,13 +2558,14 @@ fn parse_unquoted_shell_char(
                 push_current_shell_char(levels, ch, Some(ch), end);
             }
         }
+        ')' if close_case_extglob(levels, end) => {}
         ';' | '\n' | ')' => {
             let separator = match ch {
                 '\n' => "\n",
                 ';' => ";",
                 _ => ")",
             };
-            separate_current_shell_command(levels, false, separator, script, commands);
+            separate_case_aware_shell_char(levels, chars, ch, separator, script, commands);
         }
         '<' | '>' => parse_shell_redirect(levels, chars, ch, end),
         '&' if chars.peek().is_some_and(|(_, next)| *next == '>') => {
@@ -2574,15 +2840,23 @@ fn handle_backtick_shell_nest(
     false
 }
 
-/// Whether a `)` closes the innermost nested shell, accounting for `case` depth
-/// so an `esac` body is not mistaken for a closed substitution.
+/// Whether a `)` closes the innermost nested shell, accounting for open
+/// `case` statements so a pattern's `)` is never mistaken for a closed
+/// substitution. The nest only closes when no `case` is open on the level,
+/// or when the pending word is a bare `esac` where the grammar expects the
+/// closing keyword: right after `in` or an arm separator, or at command
+/// start inside an arm body (the optional last-`;;` form).
 fn shell_nest_closes(level: &ShellLevel) -> bool {
-    let closing_esac = level.only_prefix_keywords
-        && level
-            .current
-            .as_ref()
-            .is_some_and(|word| word.raw == "esac");
-    level.case_depth == 0 || (level.case_depth == 1 && closing_esac)
+    let pending_esac = level
+        .current
+        .as_ref()
+        .is_some_and(|word| word.raw == "esac");
+    match level.case_states.last().map(|frame| frame.state) {
+        None => true,
+        Some(ShellCaseState::ExpectPattern) => pending_esac,
+        Some(ShellCaseState::InArmBody) => level.only_prefix_keywords && pending_esac,
+        Some(ShellCaseState::ExpectIn | ShellCaseState::InPatternList) => false,
+    }
 }
 
 /// Lex executable commands while respecting quotes, substitutions, nested shells, and pipelines.
@@ -2778,7 +3052,42 @@ fn case_command_body(words: &[ShellWord]) -> Option<usize> {
         .map(|pattern| in_index + pattern + 2)
 }
 
+/// Whether a word value starts the compound command Bash requires after a
+/// `coproc NAME` coprocess name (`{`, `(`, `case`, `if`, ...). Without a
+/// compound command the identifier itself is the command that runs, so it
+/// must not be consumed as a name.
+fn starts_compound_command(value: &str) -> bool {
+    matches!(
+        value,
+        "{" | "(" | "((" | "[[" | "case" | "if" | "for" | "select" | "while" | "until" | "function"
+    )
+}
+
+/// Advance past the optional `NAME` of `coproc NAME compound-command`. The
+/// name is consumed only when the token after it starts a compound command,
+/// so `coproc rm -rf /` keeps `rm` as the executed command while
+/// `coproc myname { rm -rf /; }` resolves to the compound body.
+fn skip_coproc_name(words: &[ShellWord], index: usize) -> usize {
+    let Some(name) = words.get(index) else {
+        return index;
+    };
+    if !name.value.contains('=')
+        && is_plain_shell_identifier(&name.value)
+        && !is_shell_reserved_word(&name.value)
+        && words
+            .get(index + 1)
+            .is_some_and(|next| starts_compound_command(&next.value))
+    {
+        return index + 1;
+    }
+    index
+}
+
+/// Skip the command prefixes that never become the executed binary: shell
+/// reserved words, `time` with its `-p`/`--` options, `coproc` with its
+/// optional `NAME` plus compound command, and `case` arm bodies.
 fn skip_command_prefixes(words: &[ShellWord], mut index: usize, skip_env: bool) -> usize {
+    let mut time_options = false;
     loop {
         if let Some(next) = skip_shell_redirect(words, index) {
             index = next;
@@ -2787,12 +3096,35 @@ fn skip_command_prefixes(words: &[ShellWord], mut index: usize, skip_env: bool) 
         let Some(word) = words.get(index) else {
             return index;
         };
-        if matches!(
-            word.value.as_str(),
-            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!"
-        ) {
-            index += 1;
-            continue;
+        if time_options {
+            // `time [-p] [--] pipeline` consumes its options before the
+            // pipeline; after `--` no further options may follow.
+            time_options = false;
+            if word.value == "-p" {
+                time_options = true;
+                index += 1;
+                continue;
+            }
+            if word.value == "--" {
+                index += 1;
+                continue;
+            }
+        }
+        match word.value.as_str() {
+            "time" => {
+                time_options = true;
+                index += 1;
+                continue;
+            }
+            "coproc" => {
+                index = skip_coproc_name(words, index + 1);
+                continue;
+            }
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" => {
+                index += 1;
+                continue;
+            }
+            _ => {}
         }
         if let Some(body) = case_command_body(&words[index..]) {
             index += body;
@@ -2907,19 +3239,26 @@ fn sudo_options_select_shell(words: &[ShellWord]) -> bool {
 }
 
 /// Index of the applet within a `busybox`/`toybox` argument list, skipping
-/// leading global options and a `--` terminator. Returns `None` when the
-/// multicall binary has no applet operand to unwrap.
+/// leading global options, redirections, and a `--` terminator. Returns
+/// `None` when the multicall binary has no applet operand to unwrap.
 fn multicall_applet_index(words: &[ShellWord]) -> Option<usize> {
     let mut index = 0_usize;
+    let mut options = true;
     while let Some(word) = words.get(index) {
-        if word.value == "--" {
+        if let Some(next) = skip_shell_redirect(words, index) {
+            index = next;
+            continue;
+        }
+        if options && word.value == "--" {
+            options = false;
             index += 1;
-            break;
+            continue;
         }
-        if !word.value.starts_with('-') || word.value == "-" {
-            break;
+        if options && word.value.starts_with('-') && word.value != "-" {
+            index += 1;
+            continue;
         }
-        index += 1;
+        break;
     }
     (index < words.len()).then_some(index)
 }
@@ -3026,27 +3365,271 @@ fn multicall_ln_arguments(body: &[ShellWord]) -> Option<&[ShellWord]> {
     ln_command_name(applet).then_some(arguments)
 }
 
-/// Whether the command position holds an unquoted brace expansion whose
-/// candidates run `ln` against a sensitive destination, as in
-/// `{ln,-s,/tmp/x,$HOME/.ssh/id_rsa}`.
+/// Maximum number of words produced from brace-containing arguments in one
+/// `ln` command before the sensitive-link gate stops expanding and fails closed.
+const MAX_LN_BRACE_WORDS: usize = 64;
+const MAX_LN_BRACE_CHARS: usize = 4096;
+const LN_BRACE_LIMITS: BraceExpansionLimits = BraceExpansionLimits {
+    depth: 8,
+    targets: MAX_LN_BRACE_WORDS,
+    chars: MAX_LN_BRACE_CHARS,
+};
+
+/// Expand one raw shell word with bounded unquoted brace expansion, returning
+/// every word the shell would produce. Words without braces keep their parsed
+/// value, so the gate does not re-decode quoting it already understands.
+fn ln_brace_word_expansions(word: &ShellWord) -> Option<Vec<String>> {
+    if !word.raw.contains('{') {
+        return Some(vec![word.value.clone()]);
+    }
+    let chars = brace_word_chars(&word.raw);
+    if chars.len() > MAX_LN_BRACE_CHARS {
+        return None;
+    }
+    let mut words = Vec::new();
+    expand_brace_variants(&chars, 0, LN_BRACE_LIMITS, &mut words).then_some(words)
+}
+
+/// The argv a command position would run after expanding every unquoted brace
+/// in place. A brace alternative is a set of words the shell appends in
+/// order, so each word contributes its whole expansion sequence. Shell
+/// redirections and their targets are not argv words.
+fn expanded_ln_brace_argv(body: &[ShellWord]) -> Option<Vec<String>> {
+    let mut argv = Vec::new();
+    let mut expanded_words = 0_usize;
+    let mut index = 0_usize;
+    while index < body.len() {
+        if let Some(next) = skip_shell_redirect(body, index) {
+            index = next;
+            continue;
+        }
+        let brace_containing = body[index].raw.contains('{');
+        let expansions = ln_brace_word_expansions(&body[index])?;
+        if brace_containing {
+            if expanded_words.saturating_add(expansions.len()) > MAX_LN_BRACE_WORDS {
+                return None;
+            }
+            expanded_words += expansions.len();
+        }
+        argv.extend(expansions);
+        index += 1;
+    }
+    Some(argv)
+}
+
+/// Whether one expanded command-position candidate names `ln` or a multicall
+/// binary (`busybox`, `toybox`, `coreutils`) that could select its `ln` applet.
+fn expanded_candidate_names_ln(candidate: &str) -> bool {
+    let name = executable_stem(candidate);
+    name.eq_ignore_ascii_case("ln")
+        || MULTICALL_WRAPPERS
+            .iter()
+            .any(|wrapper| name.eq_ignore_ascii_case(wrapper))
+        || name.eq_ignore_ascii_case("coreutils")
+}
+
+/// Whether one expanded command-position word may still be a prefix rather
+/// than the executed command: an empty brace alternative, an environment
+/// assignment, a shell prefix keyword, a command wrapper (or `sudo`), or a
+/// wrapper option flag.
+fn expanded_word_may_prefix_command(candidate: &str) -> bool {
+    let name = executable_stem(candidate);
+    candidate.is_empty()
+        || env_assignment_key(candidate).is_some()
+        || is_command_prefix_keyword(candidate)
+        || COMMAND_WRAPPERS.contains(&name)
+        || name.eq_ignore_ascii_case("sudo")
+        || (candidate.starts_with('-') && candidate != "-")
+}
+
+/// The command wrapper (or `sudo`) an expanded command-position candidate
+/// names, so the option rules of [`wrapper_command`] and
+/// [`sudo_wrapped_command`] can be applied to the words that follow it.
+fn expanded_candidate_wrapper(candidate: &str) -> Option<&'static str> {
+    let name = executable_stem(candidate);
+    if name.eq_ignore_ascii_case("sudo") {
+        return Some("sudo");
+    }
+    COMMAND_WRAPPERS
+        .iter()
+        .copied()
+        .find(|wrapper| wrapper.eq_ignore_ascii_case(name))
+}
+
+/// Wrapper-option state carried across the leading words of the over-budget
+/// brace fallback: the wrappers seen in command position, a value operand
+/// owed by the next word, and whether `timeout` still owes its duration
+/// operand. The rules mirror [`wrapper_command`] and
+/// [`sudo_wrapped_command`], which consume wrapper options together with
+/// their operands (including the `timeout` duration) before the wrapped
+/// executable.
+#[derive(Default)]
+struct WrapperOperandWalk {
+    wrappers: Vec<&'static str>,
+    pending_operand: bool,
+    timeout_duration: bool,
+}
+
+impl WrapperOperandWalk {
+    /// Whether any wrapper seen in command position consumes `token` as an
+    /// option whose value arrives as the next word.
+    fn option_needs_operand(&self, token: &str) -> bool {
+        self.wrappers.iter().any(|wrapper| {
+            if *wrapper == "sudo" {
+                sudo_option_takes_value(token)
+            } else {
+                wrapper_option_takes_value(wrapper, token)
+            }
+        })
+    }
+
+    /// Whether the word carrying these expanded candidates is still ahead of
+    /// the executed command, updating the wrapper state. A value operand owed
+    /// by the previous flag, or the `timeout` duration, is consumed whole;
+    /// otherwise every candidate must still be able to precede a command, and
+    /// a wrapper option that takes a value owes its operand next. The caller
+    /// checks candidates naming `ln` first, so an `ln` candidate never lands
+    /// here.
+    fn advances_past(&mut self, candidates: &[String]) -> bool {
+        if self.pending_operand {
+            self.pending_operand = false;
+            return true;
+        }
+        let mut advances = false;
+        for candidate in candidates {
+            if let Some(wrapper) = expanded_candidate_wrapper(candidate) {
+                if !self.wrappers.contains(&wrapper) {
+                    self.wrappers.push(wrapper);
+                }
+                self.timeout_duration |= wrapper == "timeout";
+                advances = true;
+                continue;
+            }
+            if !expanded_word_may_prefix_command(candidate) {
+                continue;
+            }
+            advances = true;
+            if candidate.starts_with('-')
+                && candidate != "-"
+                && self.option_needs_operand(candidate)
+            {
+                self.pending_operand = true;
+            }
+        }
+        if !advances && self.timeout_duration {
+            self.timeout_duration = false;
+            return true;
+        }
+        advances
+    }
+}
+
+/// Whether a command position whose full brace expansion exceeded the argv
+/// budget could still reach an `ln` executable. A leading word only advances
+/// the walk while one of its expansions may still be a prefix, wrapper, or
+/// option flag, and wrapper option operands (`env -u FOO`, `sudo -u root`,
+/// `nice -n 5`, `stdbuf -o L`, or the `timeout` duration) advance with their
+/// flags, so the executable position stays reachable past wrappers hidden
+/// behind brace expansions. A visited word whose own expansion exceeds the
+/// budget makes the reachable command unknowable, so the walk fails closed.
+fn brace_expansion_may_name_ln(body: &[ShellWord]) -> bool {
+    let mut index = 0_usize;
+    let mut walk = WrapperOperandWalk::default();
+    while let Some(word) = body.get(index) {
+        if let Some(next) = skip_shell_redirect(body, index) {
+            index = next;
+            continue;
+        }
+        let Some(expansions) = ln_brace_word_expansions(word) else {
+            return true;
+        };
+        if expansions
+            .iter()
+            .any(|candidate| expanded_candidate_names_ln(candidate))
+        {
+            return true;
+        }
+        if !walk.advances_past(&expansions) {
+            return false;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Unwrap the command an expanded argv runs: leading shell prefixes,
+/// environment assignments, `sudo`, and command wrappers with their option
+/// flags and operands. Brace expansion can hide those behind one unexpanded
+/// word (`{{env,},} ln ...`), and because reserved words are recognized
+/// before brace expansion, an expanded `time` may be the external GNU `time`
+/// with its own options (`-f`, `-o`, `--format`, `--output`, as well as
+/// `-p`/`--`) rather than the reserved word, so wrappers are unwrapped by
+/// the shared [`wrapper_command`] rules. The sensitive-link gate must see
+/// through them all to the `ln` the shell would actually execute.
+fn unwrap_expanded_command_argv<'a>(argv: &'a [&'a str]) -> &'a [&'a str] {
+    let mut tokens = argv;
+    loop {
+        let Some(&command) = tokens.first() else {
+            return tokens;
+        };
+        if matches!(
+            command,
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "coproc"
+        ) {
+            tokens = &tokens[1..];
+            continue;
+        }
+        if env_assignment_key(command).is_some() {
+            tokens = &tokens[1..];
+            continue;
+        }
+        let binary = executable_name(command);
+        if binary == "sudo" {
+            tokens = sudo_wrapped_command(&tokens[1..]);
+            continue;
+        }
+        if COMMAND_WRAPPERS.contains(&binary) {
+            tokens = wrapper_command(binary, &tokens[1..]);
+            continue;
+        }
+        return tokens;
+    }
+}
+
+/// Whether a command position runs `ln` against a sensitive destination after
+/// its unquoted brace expansions, including expansions split across the
+/// executable, options, sources, target directories, and path segments.
 fn brace_expansion_covers_sensitive_ln(body: &[ShellWord]) -> bool {
-    let Some(candidates) = body
-        .first()
-        .and_then(|word| brace_expansion_candidates(&word.raw))
-    else {
-        return false;
+    let Some(argv) = expanded_ln_brace_argv(body) else {
+        return brace_expansion_may_name_ln(body);
     };
-    // A leading empty alternative (`{,ln,...}`) expands away before the shell
-    // runs the command; drop empty fields so the first non-empty candidate is
-    // treated as the applet instead of silently skipping the gate.
-    let candidates = candidates
-        .into_iter()
-        .filter(|candidate| !candidate.is_empty())
+    // A leading empty alternative expands away before the shell runs the
+    // command; drop empty fields so the first non-empty candidate is treated
+    // as the applet instead of silently skipping the gate.
+    let argv = argv
+        .iter()
+        .map(String::as_str)
+        .filter(|argument| !argument.is_empty())
         .collect::<Vec<_>>();
-    let Some((applet, arguments)) = candidates.split_first() else {
+    // Brace expansion can also hide wrappers behind an unexpanded executable
+    // word, so the expanded argv is unwrapped before the `ln` check.
+    let argv = unwrap_expanded_command_argv(&argv);
+    let Some((command, arguments)) = argv.split_first() else {
         return false;
     };
-    ln_name_matches(applet) && ln_argument_values_are_sensitive(arguments)
+    if ln_name_matches(command) && ln_argument_values_are_sensitive(arguments) {
+        return true;
+    }
+    if MULTICALL_WRAPPERS
+        .iter()
+        .any(|wrapper| executable_stem(command).eq_ignore_ascii_case(wrapper))
+        && let Some((applet, rest)) = arguments.split_first()
+        && ln_name_matches(applet)
+        && ln_argument_values_are_sensitive(rest)
+    {
+        return true;
+    }
+    false
 }
 
 fn contains_sensitive_ln_destination(command: &str) -> bool {
@@ -3116,13 +3699,15 @@ const DYNAMIC_PIPED_SHELL_REASON: &str =
 /// signals. `dynamic` marks payloads synthesized at runtime; `dynamic_ifs`
 /// marks payloads rebuilt through an `xargs` target whose substitution used
 /// a dynamically assigned `IFS`; `budget_exceeded` marks payloads truncated
-/// by the substitution output byte budget.
+/// by the substitution output byte budget; `opaque` marks encoded commands.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct PipedShellPayloads {
     payloads: Vec<String>,
     dynamic: bool,
     dynamic_ifs: bool,
     budget_exceeded: bool,
+    opaque: bool,
 }
 
 struct UpstreamPipePayloads {
@@ -3201,10 +3786,12 @@ fn piped_shell_payloads(commands: &[ShellCommand]) -> Vec<PipedShellPayloads> {
         {
             let payloads = source.pending.payloads.clone();
             let dynamic = source.pending.dynamic;
+            let opaque = source.pending.opaque;
             let destination = pipelines.entry(command.scope).or_default();
             if dynamic {
                 destination.fail_dynamic();
             }
+            destination.pending.opaque |= opaque;
             for payload in payloads {
                 destination.push(payload);
             }
@@ -3239,13 +3826,14 @@ fn piped_shell_payloads(commands: &[ShellCommand]) -> Vec<PipedShellPayloads> {
                     .is_some_and(|word| executable_is(word, "xargs"))
                 {
                     if let Some(rebuilt) = xargs_piped_payloads(body, &pending.payloads) {
-                        // Preserve the substitution signals of the rebuilt
+                        // Preserve the reconstruction signals of the rebuilt
                         // command lines alongside their texts; all rebuilt
                         // lines share the same target template, so any line
                         // tripping a signal fails the whole carrier closed.
                         pending.dynamic_ifs = rebuilt.iter().any(|payload| payload.dynamic_ifs);
                         pending.budget_exceeded =
                             rebuilt.iter().any(|payload| payload.budget_exceeded);
+                        pending.opaque = rebuilt.iter().any(|payload| payload.opaque);
                         pending.payloads =
                             rebuilt.into_iter().map(|payload| payload.payload).collect();
                     } else {
@@ -3760,9 +4348,16 @@ fn parsed_command_needs_scrutiny(command: &ShellCommand) -> bool {
         || command_assigns_dangerous_env(leading_command_words(command))
 }
 
+/// Maximum nested `env -S` split strings inspected for dangerous assignments.
+const MAX_ENV_SPLIT_ASSIGNMENT_DEPTH: usize = 8;
+
 /// Whether a command's leading words assign a dangerous environment key
 /// inline, directly or after an `env` wrapper.
 fn command_assigns_dangerous_env(words: &[ShellWord]) -> bool {
+    command_assigns_dangerous_env_at_depth(words, 0)
+}
+
+fn command_assigns_dangerous_env_at_depth(words: &[ShellWord], depth: usize) -> bool {
     let mut index = 0_usize;
     while index < words.len() {
         if let Some(next) = skip_shell_redirect(words, index) {
@@ -3771,7 +4366,42 @@ fn command_assigns_dangerous_env(words: &[ShellWord]) -> bool {
         }
         let word = &words[index];
         if executable_is(word, "env") {
+            // The rebuilt split-string command already includes the trailing
+            // argv. Inspect it once instead of also treating arguments to its
+            // command as assignments for the outer `env` invocation.
+            if let Some(payload) = env_split_payload(&words[index..]) {
+                if depth >= MAX_ENV_SPLIT_ASSIGNMENT_DEPTH {
+                    return true;
+                }
+                return parse_shell_commands(&payload).iter().any(|command| {
+                    command_assigns_dangerous_env_at_depth(
+                        leading_command_words(command),
+                        depth + 1,
+                    )
+                });
+            }
             index += 1;
+            // Skip env options and their operands before the assignments.
+            while index < words.len() {
+                if let Some(next) = skip_shell_redirect(words, index) {
+                    index = next;
+                    continue;
+                }
+                let value = words[index].value.as_str();
+                if value == "--" {
+                    index += 1;
+                    break;
+                }
+                if value.starts_with('-') && value != "-" {
+                    index = index.saturating_add(if wrapper_option_takes_value("env", value) {
+                        2
+                    } else {
+                        1
+                    });
+                    continue;
+                }
+                break;
+            }
             continue;
         }
         match env_assignment_key(&word.value) {
@@ -3842,8 +4472,12 @@ fn ln_argument_values_are_sensitive(argv: &[&str]) -> bool {
                 .split_once('=')
                 .map_or((value, None), |(name, val)| (name, Some(val)));
             if matches_gnu_long_option(name, "--no-target-directory", 6) {
+                // `--no-t` is the shortest unambiguous prefix: `--no-d`
+                // selects `--no-dereference`, while `--no-` is ambiguous.
                 no_target_directory = true;
-            } else if matches_gnu_long_option(name, "--target-directory", 4) {
+            } else if matches_gnu_long_option(name, "--target-directory", 3) {
+                // `--t` is unambiguous in GNU ln; only `--target-directory`
+                // starts with that prefix.
                 let directory = if let Some(directory) = attached {
                     Some(directory)
                 } else {
@@ -4042,9 +4676,9 @@ fn sensitive_home_relative_path(relative: &[&str]) -> bool {
     {
         return true;
     }
-    relative
-        .split_first()
-        .is_some_and(|(root, rest)| *root == ".hermes" && sensitive_hermes_home_relative_path(rest))
+    relative.split_first().is_some_and(|(root, rest)| {
+        root.eq_ignore_ascii_case(".hermes") && sensitive_hermes_home_relative_path(rest)
+    })
 }
 
 fn relative_contains_sensitive_home_dir(relative: &[&str]) -> bool {
@@ -4061,9 +4695,18 @@ fn sensitive_home_dir_starts_at_str(relative: &[&str], index: usize) -> bool {
     })
 }
 
+fn sensitive_hermes_home_file(name: &str) -> bool {
+    SENSITIVE_HERMES_HOME_FILES
+        .iter()
+        .any(|file| name.eq_ignore_ascii_case(file))
+}
+
 fn sensitive_hermes_home_relative_path(relative: &[&str]) -> bool {
     match relative {
-        [name] | ["profiles", _, name] => SENSITIVE_HERMES_HOME_FILES.contains(name),
+        [name] => sensitive_hermes_home_file(name),
+        [profiles, _, name] => {
+            (*profiles).eq_ignore_ascii_case("profiles") && sensitive_hermes_home_file(name)
+        }
         _ => false,
     }
 }
@@ -4194,15 +4837,22 @@ fn symlink_components_are_sensitive(
                 for remaining in &components[index + 1..] {
                     resolved.push(remaining.as_os_str());
                 }
-                if dangerous_path_is_refused(&resolved)
+                // The resolved path already carries every later component, so
+                // recursing once covers the rest of this path. Returning here
+                // keeps a chain such as `s/s/.../s` with `s -> .` linear-ish
+                // instead of resolving every later symlink independently in
+                // every branch.
+                return dangerous_path_is_refused(&resolved)
                     || lexical_home_credential_path_is_sensitive(&resolved, home)
                     || canonical_home.is_some_and(|canonical_home| {
                         lexical_home_credential_path_is_sensitive(&resolved, Some(canonical_home))
                     })
-                    || symlink_components_are_sensitive(&resolved, home, canonical_home, depth + 1)
-                {
-                    return true;
-                }
+                    || symlink_components_are_sensitive(
+                        &resolved,
+                        home,
+                        canonical_home,
+                        depth + 1,
+                    );
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
@@ -4506,6 +5156,35 @@ fn shell_short_option_has_command_flag(option: &str) -> bool {
             .is_some_and(|flags| !flags.is_empty() && flags.contains('c'))
 }
 
+/// Operand words a combined short option cluster consumes before its command
+/// string. `-co`, `-oc`, `-cO`, and `-Oc` combine `-c` with an operand-taking
+/// `-o`/`-O`, so the operand word precedes the payload. An attached operand
+/// (`-coerrexit`) stays in the same word.
+fn shell_short_command_operand_words(option: &str) -> usize {
+    let Some(flags) = option
+        .strip_prefix('-')
+        .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
+    else {
+        return 0;
+    };
+    if !flags.contains('c') {
+        return 0;
+    }
+    let Some((offset, _)) = flags
+        .char_indices()
+        .find(|(_, flag)| matches!(*flag, 'o' | 'O'))
+    else {
+        return 0;
+    };
+    let remainder = flags.get(offset + 1..).unwrap_or_default();
+    usize::from(
+        remainder.is_empty()
+            || remainder
+                .chars()
+                .all(|flag| matches!(flag, 'c' | 'o' | 'O')),
+    )
+}
+
 /// Whether a known shell option consumes the following word. Unknown options
 /// never consume a word here, so scanning still reaches a later `-c` instead of
 /// treating its payload as an unrecognized option's operand. Attached operands
@@ -4522,12 +5201,210 @@ fn shell_option_takes_operand(option: &str) -> bool {
         .is_some_and(|long| SHELL_OPERAND_LONG_OPTIONS.contains(&long))
 }
 
-/// Index of the shell command-string word selected by `-c`/`--command`.
-///
-/// Options that take an operand are skipped before and after the command flag
-/// so an initialization option cannot make the payload look like a script
-/// operand. `--command=...` points at the option word itself.
+/// The command-string word selected by a shell option, plus whether the
+/// command is encoded data this analysis must treat as opaque and whether the
+/// shell consumes every remaining word as the command text (`cmd /c`,
+/// PowerShell `-Command`, but not `-CommandWithArgs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShellCommandPayload {
+    index: usize,
+    opaque: bool,
+    trailing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellCommandFlag {
+    Script,
+    ScriptWithArgs,
+    Encoded,
+}
+
+impl ShellCommandFlag {
+    fn consumes_trailing(self) -> bool {
+        self != Self::ScriptWithArgs
+    }
+}
+
+fn shell_is_windows_cmd(shell: &str) -> bool {
+    shell.eq_ignore_ascii_case("cmd")
+}
+
+fn shell_is_powershell(shell: &str) -> bool {
+    shell.eq_ignore_ascii_case("pwsh") || shell.eq_ignore_ascii_case("powershell")
+}
+
+fn shell_is_fish(shell: &str) -> bool {
+    shell.eq_ignore_ascii_case("fish")
+}
+
+/// Split a PowerShell option into its case-insensitive name and attached value.
+fn powershell_option_parts(option: &str) -> Option<(&str, Option<&str>)> {
+    let name = option
+        .strip_prefix('-')
+        .or_else(|| option.strip_prefix('/'))?;
+    if name.is_empty() {
+        return None;
+    }
+    let (base, attached) = name.find(['=', ':']).map_or((name, None), |separator| {
+        (
+            name.get(..separator).unwrap_or_default(),
+            name.get(separator + 1..),
+        )
+    });
+    (!base.is_empty()).then_some((base, attached))
+}
+
+/// Recognize PowerShell's command-string families case-insensitively,
+/// including documented aliases and unambiguous `CommandWithArgs` prefixes.
+fn powershell_command_flag(option: &str) -> Option<(ShellCommandFlag, Option<&str>)> {
+    let (base, attached) = powershell_option_parts(option)?;
+    let lower = base.to_ascii_lowercase();
+    if lower == "cwa"
+        || (lower.len() > "command".len() && "commandwithargs".starts_with(lower.as_str()))
+    {
+        return Some((ShellCommandFlag::ScriptWithArgs, attached));
+    }
+    if lower == "c"
+        || lower == "command"
+        || (lower.len() >= 3 && "command".starts_with(lower.as_str()))
+    {
+        return Some((ShellCommandFlag::Script, attached));
+    }
+    if lower == "e"
+        || lower == "ec"
+        || (lower.len() >= 2 && "encodedcommand".starts_with(lower.as_str()))
+    {
+        return Some((ShellCommandFlag::Encoded, attached));
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerShellOptionKind {
+    Operand,
+    File,
+    Other,
+}
+
+struct PowerShellOption {
+    name: &'static str,
+    aliases: &'static [&'static str],
+    kind: PowerShellOptionKind,
+}
+
+impl PowerShellOption {
+    const fn operand(name: &'static str, aliases: &'static [&'static str]) -> Self {
+        Self {
+            name,
+            aliases,
+            kind: PowerShellOptionKind::Operand,
+        }
+    }
+
+    const fn other(name: &'static str, aliases: &'static [&'static str]) -> Self {
+        Self {
+            name,
+            aliases,
+            kind: PowerShellOptionKind::Other,
+        }
+    }
+}
+
+/// PowerShell and Windows PowerShell command-line options. Exact aliases are
+/// resolved before prefixes, keeping documented spellings deterministic when
+/// another option has the same prefix.
+const POWERSHELL_OPTIONS: &[PowerShellOption] = &[
+    PowerShellOption::other("command", &["c"]),
+    PowerShellOption::other("commandwithargs", &["cwa"]),
+    PowerShellOption::operand("configurationfile", &[]),
+    PowerShellOption::operand("configurationname", &["config", "cfg"]),
+    PowerShellOption::operand("custompipename", &[]),
+    PowerShellOption::operand("encodedarguments", &[]),
+    PowerShellOption::other("encodedcommand", &["e", "ec"]),
+    PowerShellOption::operand("executionpolicy", &["ex", "ep"]),
+    PowerShellOption {
+        name: "file",
+        aliases: &["f"],
+        kind: PowerShellOptionKind::File,
+    },
+    PowerShellOption::other("help", &["h", "?"]),
+    PowerShellOption::operand("inputformat", &["inp", "if"]),
+    PowerShellOption::other("interactive", &["i"]),
+    PowerShellOption::other("login", &["l"]),
+    PowerShellOption::other("mta", &[]),
+    PowerShellOption::other("noexit", &["noe"]),
+    PowerShellOption::other("nologo", &["nol"]),
+    PowerShellOption::other("noninteractive", &["noni"]),
+    PowerShellOption::other("noprofile", &["nop"]),
+    PowerShellOption::other("noprofileloadtime", &["npt"]),
+    PowerShellOption::operand("outputformat", &["o", "of"]),
+    PowerShellOption::operand("psconsolefile", &[]),
+    PowerShellOption::operand("settingsfile", &["s", "settings"]),
+    PowerShellOption::other("sshservermode", &["sshs"]),
+    PowerShellOption::other("sta", &[]),
+    PowerShellOption::operand("version", &["v"]),
+    PowerShellOption::operand("windowstyle", &["w"]),
+    PowerShellOption::operand("workingdirectory", &["wd", "wo"]),
+];
+
+/// Resolve an exact alias or an unambiguous full-name prefix. Attached values
+/// are returned separately so `-Option=value` does not consume another word.
+fn powershell_option(option: &str) -> Option<(PowerShellOptionKind, Option<&str>)> {
+    let (base, attached) = powershell_option_parts(option)?;
+    let lower = base.to_ascii_lowercase();
+    if let Some(option) = POWERSHELL_OPTIONS
+        .iter()
+        .find(|option| option.name == lower.as_str() || option.aliases.contains(&lower.as_str()))
+    {
+        return Some((option.kind, attached));
+    }
+    let mut candidates = POWERSHELL_OPTIONS
+        .iter()
+        .filter(|option| option.name.starts_with(lower.as_str()));
+    let option = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    Some((option.kind, attached))
+}
+
+/// PowerShell options whose following word is an operand. Attached values
+/// (`-WorkingDirectory=C:\\tmp`) stay in the same word.
+fn powershell_option_takes_operand(option: &str) -> bool {
+    powershell_option(option).is_some_and(|(kind, attached)| {
+        attached.is_none()
+            && matches!(
+                kind,
+                PowerShellOptionKind::Operand | PowerShellOptionKind::File
+            )
+    })
+}
+
+fn powershell_option_is_file(option: &str) -> bool {
+    powershell_option(option).is_some_and(|(kind, _)| kind == PowerShellOptionKind::File)
+}
+
+/// Index of the shell command-string word selected by a shell-specific
+/// command flag. Redirections are already stripped from `argv`.
+#[cfg(test)]
 fn shell_command_payload_index(argv: &[&str]) -> Option<usize> {
+    shell_command_payload("", argv).map(|payload| payload.index)
+}
+
+/// Shell-aware command-string payload location.
+///
+/// POSIX shells use `-c`/`--command`; combined short clusters such as `-co`
+/// and `-oc` consume their `-o`/`-O` operand before the command string.
+/// `cmd` uses `/c`, `/C`, `/k`, and `/K`; `pwsh`/`powershell` use the
+/// case-insensitive `-Command`, `-CommandWithArgs`, and `-EncodedCommand`
+/// families, while `-File` ends outer-option scanning. `fish` uses
+/// `-c`/`--command` while `-C` consumes an init-command operand.
+/// Encoded PowerShell payloads are marked opaque so callers fail closed
+/// instead of scanning base64 as a shell script. Options that take an operand
+/// are skipped before and after the command flag so an initialization option
+/// cannot make the payload look like a script operand.
+fn shell_command_payload(shell: &str, argv: &[&str]) -> Option<ShellCommandPayload> {
+    let generic = shell.is_empty();
     let mut index = 0_usize;
     let mut seen_command_flag = false;
     while let Some(option) = argv.get(index).copied() {
@@ -4535,16 +5412,81 @@ fn shell_command_payload_index(argv: &[&str]) -> Option<usize> {
             index = index.saturating_add(1);
             break;
         }
-        if option.starts_with("--command=") {
-            return Some(index);
+        if (generic || shell_is_windows_cmd(shell)) && matches!(option, "/c" | "/C" | "/k" | "/K") {
+            let payload_index = index.saturating_add(1);
+            argv.get(payload_index)?;
+            return Some(ShellCommandPayload {
+                index: payload_index,
+                opaque: false,
+                trailing: true,
+            });
         }
-        if option == "--command" || shell_short_option_has_command_flag(option) {
+        if (generic || shell_is_powershell(shell))
+            && !(generic && option.eq_ignore_ascii_case("-c"))
+            && let Some((flag, attached)) = powershell_command_flag(option)
+        {
+            let opaque = flag == ShellCommandFlag::Encoded;
+            if attached.is_some() {
+                return Some(ShellCommandPayload {
+                    index,
+                    opaque,
+                    trailing: flag.consumes_trailing(),
+                });
+            }
+            let payload_index = index.saturating_add(1);
+            argv.get(payload_index)?;
+            return Some(ShellCommandPayload {
+                index: payload_index,
+                opaque,
+                trailing: flag.consumes_trailing(),
+            });
+        }
+        if shell_is_powershell(shell) {
+            // `-File` must be last: the script path and every later word are
+            // script arguments, not options for the outer interpreter.
+            if powershell_option_is_file(option) {
+                break;
+            }
+            if option.starts_with('-') || option.starts_with('/') {
+                index = index.saturating_add(if powershell_option_takes_operand(option) {
+                    2
+                } else {
+                    1
+                });
+                continue;
+            }
+            break;
+        }
+        if shell_is_windows_cmd(shell) {
+            if option.starts_with('/') {
+                index = index.saturating_add(1);
+                continue;
+            }
+            break;
+        }
+        if option.starts_with("--command=") {
+            return Some(ShellCommandPayload {
+                index,
+                opaque: false,
+                trailing: false,
+            });
+        }
+        if option == "--command" {
             seen_command_flag = true;
             index = index.saturating_add(1);
             continue;
         }
+        if shell_short_option_has_command_flag(option) {
+            seen_command_flag = true;
+            index = index.saturating_add(1 + shell_short_command_operand_words(option));
+            continue;
+        }
         if !option.starts_with(['-', '+']) {
             break;
+        }
+        if shell_is_fish(shell) && option == "-C" {
+            index = index.saturating_add(2);
+            continue;
         }
         index = index.saturating_add(if shell_option_takes_operand(option) {
             2
@@ -4554,14 +5496,55 @@ fn shell_command_payload_index(argv: &[&str]) -> Option<usize> {
     }
     if seen_command_flag {
         argv.get(index)?;
-        Some(index)
+        Some(ShellCommandPayload {
+            index,
+            opaque: false,
+            trailing: false,
+        })
     } else {
         None
     }
 }
 
+/// Strip an attached shell command-option introducer from a payload word.
 fn shell_payload_text(value: &str) -> &str {
-    value.strip_prefix("--command=").unwrap_or(value)
+    for prefix in ["--command=", "-command=", "--command:", "-command:"] {
+        if let Some(head) = value.get(..prefix.len())
+            && head.eq_ignore_ascii_case(prefix)
+        {
+            return &value[prefix.len()..];
+        }
+    }
+    if let Some(separator) = value.find(['=', ':'])
+        && powershell_command_flag(value).is_some_and(|(_, attached)| attached.is_some())
+    {
+        return value.get(separator + 1..).unwrap_or_default();
+    }
+    value
+}
+
+/// Reconstruct the command text a shell payload selects. POSIX `-c` and
+/// PowerShell `-CommandWithArgs` use one word; `cmd /c` and PowerShell
+/// `-Command` consume every remaining word. The returned flag marks opaque
+/// encoded payloads.
+fn shell_payload_words_text(argv: &[&str], payload: ShellCommandPayload) -> Option<(String, bool)> {
+    if payload.opaque {
+        return Some((String::new(), true));
+    }
+    let first = argv.get(payload.index).copied()?;
+    let mut text = shell_payload_text(first).to_owned();
+    if payload.trailing {
+        for value in argv
+            .get(payload.index.saturating_add(1)..)
+            .unwrap_or_default()
+        {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(value);
+        }
+    }
+    Some((text, false))
 }
 
 fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
@@ -4571,9 +5554,12 @@ fn literal_shell_payload(body: &[ShellWord]) -> Option<String> {
         .any(|shell| executable_is(first, shell))
     {
         let argv = strip_shell_redirects(&body[1..]);
-        let index = shell_command_payload_index(&argv)?;
-        let payload = argv.get(index).copied()?;
-        return Some(shell_payload_text(payload).to_owned());
+        let payload = shell_command_payload(executable_stem(&first.value), &argv)?;
+        let (text, opaque) = shell_payload_words_text(&argv, payload)?;
+        if opaque {
+            return None;
+        }
+        return Some(text);
     }
     if executable_is(first, "eval") {
         let mut argv = strip_shell_redirects(&body[1..]);
@@ -4611,8 +5597,8 @@ fn shell_command_payload_word(body: &[ShellWord]) -> Option<&ShellWord> {
         .iter()
         .map(|word| word.value.as_str())
         .collect::<Vec<_>>();
-    let index = shell_command_payload_index(&values)?;
-    argv.get(index).copied()
+    let payload = shell_command_payload(executable_stem(&first.value), &values)?;
+    argv.get(payload.index).copied()
 }
 
 /// One shell positional expansion form: all positional parameters (`$@`/
@@ -4883,7 +5869,8 @@ fn take_shell_radix_digits(script: &str, start: usize, radix: u32, max: usize) -
 /// Decode one ANSI-C (`$'...'`) backslash escape starting at `start`, with
 /// the same recognized escapes as the main shell word decoder
 /// (`parse_ansi_c_escape`): the simple table (including both `\e` and `\E`),
-/// octal (the introducer digit included), `\xHH`, `\uHHHH`,
+/// octal (the introducer digit included, masked to its low byte like bash),
+/// `\xHH`, `\uHHHH`,
 /// `\UHHHHHHHH`, and `\cX` control characters (`\c?` is DEL). Unrecognized or
 /// malformed escapes - including `\c` without an ASCII operand, `\x` without
 /// hex digits, and out-of-range code points - return `decoded: None` so
@@ -4943,10 +5930,11 @@ fn decode_shell_ansi_escape(script: &str, start: usize) -> ShellAnsiEscape {
     }
     if matches!(ch, '0'..='7') {
         // The octal introducer is itself a digit, so a single-digit escape
-        // such as `\5` still decodes.
+        // such as `\5` still decodes. Bash keeps the low byte of the parsed
+        // value, so `$'\440'` is a space (`0x20`) rather than U+0120.
         let (value, end) = take_shell_radix_digits(script, start, 8, 3);
         return ShellAnsiEscape {
-            decoded: char::from_u32(value),
+            decoded: char::from_u32(value & 0xFF),
             end,
         };
     }
@@ -5199,6 +6187,69 @@ fn shell_assignment_transparent_word(value: &str) -> bool {
     )
 }
 
+/// End offset just past one shell redirection starting at `start`, including
+/// its operand word, or `None` when `start` does not begin one. The IFS scan
+/// uses this to skip prefix redirections (`<file`, `>file`, `2>file`, ...)
+/// without treating their target as a command word or closing the assignment
+/// position.
+fn shell_redirection_end(script: &str, start: usize) -> Option<usize> {
+    let mut index = start;
+    while script
+        .get(index..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|ch| ch.is_ascii_digit())
+    {
+        index = index.saturating_add(1);
+    }
+    let rest = script.get(index..)?;
+    let operator = [
+        "<<<", "<<-", "<<", "<>", "<&", "<", "&>>", "&>", ">>", ">|", ">&", ">",
+    ]
+    .into_iter()
+    .find(|operator| rest.starts_with(*operator))?;
+    index = index.saturating_add(operator.len());
+    while let Some(ch) = script.get(index..).and_then(|rest| rest.chars().next()) {
+        if ch.is_ascii_whitespace() {
+            index = index.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    // File-descriptor duplication or close: `2>&1`, `>&2`, `2>&-`, `2> &1`.
+    if script
+        .get(index..)
+        .is_some_and(|rest| rest.starts_with('&'))
+    {
+        let after = index.saturating_add(1);
+        if script
+            .get(after..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|ch| ch.is_ascii_digit() || ch == '-')
+        {
+            index = after;
+            while script
+                .get(index..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|ch| ch.is_ascii_digit())
+            {
+                index = index.saturating_add(1);
+            }
+            if script
+                .get(index..)
+                .is_some_and(|rest| rest.starts_with('-'))
+            {
+                index = index.saturating_add(1);
+            }
+            return Some(index);
+        }
+    }
+    if index < script.len() {
+        let (end, _) = scan_shell_ifs_word(script, index);
+        index = end.max(index);
+    }
+    Some(index)
+}
+
 /// Infer the field-splitting separators an unquoted positional expansion in
 /// `script` would use. Every candidate word is decoded first, so quoted and
 /// escaped `IFS=`/`IFS+=` assignments contribute their literal delimiters,
@@ -5214,6 +6265,11 @@ fn shell_field_splitters(script: &str) -> ShellFieldSplitters {
     let mut assignment_builtin_operands = false;
     while let Some(ch) = script.get(index..).and_then(|rest| rest.chars().next()) {
         let next = index.saturating_add(ch.len_utf8());
+        if let Some(end) = shell_redirection_end(script, index) {
+            index = end.max(next);
+            word_start = true;
+            continue;
+        }
         if ch == '\n' {
             word_start = true;
             assignment_position = true;
@@ -5230,11 +6286,6 @@ fn shell_field_splitters(script: &str) -> ShellFieldSplitters {
             word_start = true;
             assignment_position = true;
             assignment_builtin_operands = false;
-            index = next;
-            continue;
-        }
-        if matches!(ch, '<' | '>') {
-            word_start = true;
             index = next;
             continue;
         }
@@ -5478,13 +6529,15 @@ fn push_shell_positional_substitution(
 /// A rebuilt shell payload plus the fail-closed signals its reconstruction
 /// discovered: `dynamic_ifs` records that a dynamically assigned `IFS`
 /// split an unquoted positional, so the payload's field boundaries are not
-/// provable, and `budget_exceeded` records that the output byte budget
-/// stopped the rebuild, so the truncated text cannot be scanned.
+/// provable; `budget_exceeded` records that the output byte budget stopped
+/// the rebuild, so the truncated text cannot be scanned; and `opaque` marks
+/// an encoded command payload that no static scan can inspect.
 #[derive(Clone, Debug)]
 struct RebuiltShellPayload {
     payload: String,
     dynamic_ifs: bool,
     budget_exceeded: bool,
+    opaque: bool,
 }
 
 impl RebuiltShellPayload {
@@ -5494,6 +6547,17 @@ impl RebuiltShellPayload {
             payload,
             dynamic_ifs: false,
             budget_exceeded: false,
+            opaque: false,
+        }
+    }
+
+    /// A payload whose text is encoded or otherwise statically unreadable.
+    fn opaque() -> Self {
+        Self {
+            payload: String::new(),
+            dynamic_ifs: false,
+            budget_exceeded: false,
+            opaque: true,
         }
     }
 }
@@ -5635,6 +6699,7 @@ fn substitute_shell_positionals_with_usage(script: &str, args: &[&str]) -> Rebui
         payload: out,
         dynamic_ifs: splitters.dynamic_ifs_used,
         budget_exceeded: budget.exceeded,
+        opaque: false,
     }
 }
 
@@ -5650,13 +6715,18 @@ fn shell_positional_payload_with_usage(body: &[ShellWord]) -> Option<RebuiltShel
         .into_iter()
         .map(|word| word.value.as_str())
         .collect::<Vec<_>>();
-    let index = shell_command_payload_index(&argv)?;
-    let payload = argv.get(index).copied()?;
-    let positional = argv.get(index.saturating_add(1)..).unwrap_or_default();
-    Some(substitute_shell_positionals_with_usage(
-        shell_payload_text(payload),
-        positional,
-    ))
+    let payload = shell_command_payload(executable_stem(&first.value), &argv)?;
+    let (text, opaque) = shell_payload_words_text(&argv, payload)?;
+    if opaque {
+        return Some(RebuiltShellPayload::opaque());
+    }
+    let positional = if payload.trailing {
+        &[][..]
+    } else {
+        argv.get(payload.index.saturating_add(1)..)
+            .unwrap_or_default()
+    };
+    Some(substitute_shell_positionals_with_usage(&text, positional))
 }
 
 fn shell_payload_from_values(values: &[String]) -> Option<RebuiltShellPayload> {
@@ -5672,13 +6742,18 @@ fn shell_payload_from_values(values: &[String]) -> Option<RebuiltShellPayload> {
         .skip(1)
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let index = shell_command_payload_index(&argv)?;
-    let payload = argv.get(index).copied()?;
-    let positional = argv.get(index.saturating_add(1)..).unwrap_or_default();
-    Some(substitute_shell_positionals_with_usage(
-        shell_payload_text(payload),
-        positional,
-    ))
+    let payload = shell_command_payload(executable_stem(first), &argv)?;
+    let (text, opaque) = shell_payload_words_text(&argv, payload)?;
+    if opaque {
+        return Some(RebuiltShellPayload::opaque());
+    }
+    let positional = if payload.trailing {
+        &[][..]
+    } else {
+        argv.get(payload.index.saturating_add(1)..)
+            .unwrap_or_default()
+    };
+    Some(substitute_shell_positionals_with_usage(&text, positional))
 }
 
 fn payload_from_values(values: &[String]) -> RebuiltShellPayload {
@@ -6076,6 +7151,7 @@ fn terraform_tears_down_infrastructure(words: &[&ShellWord]) -> bool {
 const STRUCTURED_SHELL_MAX_DEPTH: usize = 4;
 const STRUCTURED_SHELL_MAX_TOTAL_BYTES: usize = 64 * 1024;
 const STRUCTURED_SHELL_LIMIT_REASON: &str = "deeply nested or oversized shell payload";
+const OPAQUE_ENCODED_SHELL_REASON: &str = "opaque encoded shell command cannot be inspected";
 
 fn structured_body_threat(
     binary: &ShellWord,
@@ -6403,6 +7479,7 @@ fn nested_structured_shell_threat(
             payload: payload.clone(),
             dynamic_ifs: piped.dynamic_ifs,
             budget_exceeded: piped.budget_exceeded,
+            opaque: piped.opaque,
         })
     }));
     if body.first().is_some_and(|word| executable_is(word, "ssh"))
@@ -6415,10 +7492,12 @@ fn nested_structured_shell_threat(
         .filter(|piped| piped.dynamic)
         .map(|_| (RiskLevel::High, DYNAMIC_PIPED_SHELL_REASON));
     for rebuilt in payloads {
-        // A payload whose substitution exceeded the output byte budget is
-        // truncated text, so it escalates like any other oversized payload
-        // instead of being scanned as-is.
-        let candidate = if rebuilt.budget_exceeded {
+        // Encoded command text is not statically inspectable, and a payload
+        // whose substitution exceeded the output byte budget is truncated
+        // text, so both escalate instead of being scanned as-is.
+        let candidate = if rebuilt.opaque {
+            Some((RiskLevel::High, OPAQUE_ENCODED_SHELL_REASON))
+        } else if rebuilt.budget_exceeded {
             Some((RiskLevel::High, STRUCTURED_SHELL_LIMIT_REASON))
         } else {
             nested_structured_payload_threat(&rebuilt.payload, depth, remaining_bytes)
@@ -9617,6 +10696,9 @@ fn forbidden_floor_script_at_depth(
         // hit the output byte budget is truncated text, which fails closed
         // the same way instead of being scanned.
         if let Some(rebuilt) = shell_positional_payload_with_usage(body) {
+            if rebuilt.opaque {
+                return Some(OPAQUE_ENCODED_SHELL_REASON);
+            }
             if rebuilt.budget_exceeded {
                 return Some(SUBSTITUTION_BYTE_LIMIT_REASON);
             }
@@ -9683,9 +10765,12 @@ fn forbidden_floor_script_at_depth(
         }
         let payloads = forbidden_floor_payloads(body, here_strings, piped.get(index));
         for rebuilt in payloads {
-            // A rebuilt payload whose substitution blew the output byte
-            // budget is truncated text, so the floor fails closed on it
-            // instead of scanning the partial result.
+            // Encoded command text cannot be inspected, and a rebuilt payload
+            // whose substitution blew the output byte budget is truncated
+            // text, so the floor fails closed on both instead of scanning.
+            if rebuilt.opaque {
+                return Some(OPAQUE_ENCODED_SHELL_REASON);
+            }
             if rebuilt.budget_exceeded {
                 return Some(SUBSTITUTION_BYTE_LIMIT_REASON);
             }
@@ -9736,6 +10821,7 @@ fn forbidden_floor_payloads(
             payload: payload.clone(),
             dynamic_ifs: piped.dynamic_ifs,
             budget_exceeded: piped.budget_exceeded,
+            opaque: piped.opaque,
         })
     }));
     payloads
@@ -9781,15 +10867,30 @@ fn rm_wipes_root_or_home(words: &[ShellWord]) -> bool {
 const MAX_RM_BRACE_TARGETS: usize = 64;
 const MAX_RM_BRACE_DEPTH: usize = 8;
 const MAX_RM_BRACE_TARGET_CHARS: usize = 4096;
+const RM_BRACE_LIMITS: BraceExpansionLimits = BraceExpansionLimits {
+    depth: MAX_RM_BRACE_DEPTH,
+    targets: MAX_RM_BRACE_TARGETS,
+    chars: MAX_RM_BRACE_TARGET_CHARS,
+};
+
+/// Bounds shared by bounded shell-word brace expansion.
+#[derive(Clone, Copy)]
+struct BraceExpansionLimits {
+    depth: usize,
+    targets: usize,
+    chars: usize,
+}
 
 /// Decode the literal shape of a shell word while recording which characters
 /// came from unquoted text. Only unquoted braces and commas participate in
-/// brace expansion.
-fn rm_brace_word_chars(raw: &str) -> Vec<(char, bool)> {
-    let mut chars = raw.chars().peekable();
+/// brace expansion. ANSI-C `$'...'` escapes delegate to the shared decoder,
+/// so octal (`\154`), `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\cX`, and `\e`/`\E`
+/// decode like the main shell parser instead of copying one character.
+fn brace_word_chars(raw: &str) -> Vec<(char, bool)> {
+    let mut chars = raw.char_indices().peekable();
     let mut quote = ShellQuote::None;
     let mut decoded = Vec::new();
-    while let Some(ch) = chars.next() {
+    while let Some((index, ch)) = chars.next() {
         match quote {
             ShellQuote::Single => {
                 if ch == '\'' {
@@ -9802,8 +10903,12 @@ fn rm_brace_word_chars(raw: &str) -> Vec<(char, bool)> {
                 if ch == '\'' {
                     quote = ShellQuote::None;
                 } else if ch == '\\' {
-                    if let Some(next) = chars.next() {
-                        decoded.push((next, false));
+                    let escape = decode_shell_ansi_escape(raw, index + ch.len_utf8());
+                    if let Some(escaped) = escape.decoded {
+                        decoded.push((escaped, false));
+                    }
+                    while chars.peek().is_some_and(|&(at, _)| at < escape.end) {
+                        chars.next();
                     }
                 } else {
                     decoded.push((ch, false));
@@ -9813,7 +10918,7 @@ fn rm_brace_word_chars(raw: &str) -> Vec<(char, bool)> {
                 if ch == '"' {
                     quote = ShellQuote::None;
                 } else if ch == '\\' {
-                    if let Some(next) = chars.next() {
+                    if let Some((_, next)) = chars.next() {
                         decoded.push((next, false));
                     }
                 } else {
@@ -9822,17 +10927,17 @@ fn rm_brace_word_chars(raw: &str) -> Vec<(char, bool)> {
             }
             ShellQuote::None => match ch {
                 '\\' => {
-                    if let Some(next) = chars.next() {
+                    if let Some((_, next)) = chars.next() {
                         decoded.push((next, false));
                     }
                 }
                 '\'' => quote = ShellQuote::Single,
                 '"' => quote = ShellQuote::Double,
-                '$' if chars.peek() == Some(&'\'') => {
+                '$' if chars.peek().is_some_and(|&(_, next)| next == '\'') => {
                     chars.next();
                     quote = ShellQuote::AnsiSingle;
                 }
-                '$' if chars.peek() == Some(&'"') => {
+                '$' if chars.peek().is_some_and(|&(_, next)| next == '"') => {
                     chars.next();
                     quote = ShellQuote::Double;
                 }
@@ -9843,7 +10948,7 @@ fn rm_brace_word_chars(raw: &str) -> Vec<(char, bool)> {
     decoded
 }
 
-fn rm_brace_end(chars: &[(char, bool)], open: usize) -> Option<usize> {
+fn brace_group_end(chars: &[(char, bool)], open: usize) -> Option<usize> {
     let mut depth = 0_usize;
     for (index, &(ch, unquoted)) in chars.iter().enumerate().skip(open) {
         if !unquoted {
@@ -9862,7 +10967,7 @@ fn rm_brace_end(chars: &[(char, bool)], open: usize) -> Option<usize> {
     None
 }
 
-fn rm_brace_commas(chars: &[(char, bool)], open: usize, close: usize) -> Vec<usize> {
+fn brace_group_commas(chars: &[(char, bool)], open: usize, close: usize) -> Vec<usize> {
     let mut commas = Vec::new();
     let mut depth = 0_usize;
     for index in open.saturating_add(1)..close {
@@ -9882,8 +10987,13 @@ fn rm_brace_commas(chars: &[(char, bool)], open: usize, close: usize) -> Vec<usi
     commas
 }
 
-fn expand_rm_braces(chars: &[(char, bool)], depth: usize, targets: &mut Vec<String>) -> bool {
-    if depth >= MAX_RM_BRACE_DEPTH || targets.len() >= MAX_RM_BRACE_TARGETS {
+fn expand_brace_variants(
+    chars: &[(char, bool)],
+    depth: usize,
+    limits: BraceExpansionLimits,
+    targets: &mut Vec<String>,
+) -> bool {
+    if depth >= limits.depth || targets.len() >= limits.targets {
         return false;
     }
     let mut search = 0_usize;
@@ -9893,10 +11003,10 @@ fn expand_rm_braces(chars: &[(char, bool)], depth: usize, targets: &mut Vec<Stri
         .skip(search)
         .find_map(|(index, &(ch, unquoted))| (unquoted && ch == '{').then_some(index))
     {
-        let Some(close) = rm_brace_end(chars, open) else {
+        let Some(close) = brace_group_end(chars, open) else {
             break;
         };
-        let commas = rm_brace_commas(chars, open, close);
+        let commas = brace_group_commas(chars, open, close);
         if commas.is_empty() {
             search = open.saturating_add(1);
             continue;
@@ -9920,20 +11030,20 @@ fn expand_rm_braces(chars: &[(char, bool)], depth: usize, targets: &mut Vec<Stri
                 .len()
                 .saturating_add(alternative.len())
                 .saturating_add(suffix.len());
-            if candidate_len > MAX_RM_BRACE_TARGET_CHARS {
+            if candidate_len > limits.chars {
                 return false;
             }
             let mut candidate = Vec::with_capacity(candidate_len);
             candidate.extend_from_slice(prefix);
             candidate.extend_from_slice(alternative);
             candidate.extend_from_slice(suffix);
-            if !expand_rm_braces(&candidate, depth.saturating_add(1), targets) {
+            if !expand_brace_variants(&candidate, depth.saturating_add(1), limits, targets) {
                 return false;
             }
         }
         return true;
     }
-    if targets.len() >= MAX_RM_BRACE_TARGETS || chars.len() > MAX_RM_BRACE_TARGET_CHARS {
+    if targets.len() >= limits.targets || chars.len() > limits.chars {
         return false;
     }
     targets.push(chars.iter().map(|(ch, _)| *ch).collect());
@@ -9953,9 +11063,9 @@ fn rm_target_word_is_root_or_home(word: &ShellWord) -> bool {
     if word.raw.len() > MAX_RM_BRACE_TARGET_CHARS {
         return true;
     }
-    let chars = rm_brace_word_chars(&word.raw);
+    let chars = brace_word_chars(&word.raw);
     let mut targets = Vec::new();
-    if !expand_rm_braces(&chars, 0, &mut targets) {
+    if !expand_brace_variants(&chars, 0, RM_BRACE_LIMITS, &mut targets) {
         return true;
     }
     targets
@@ -10114,6 +11224,7 @@ fn classify_risk_once(command: &str) -> RiskLevel {
                 | "forbidden nested shell wrapper depth exceeded"
                 | "forbidden nested shell wrapper byte limit exceeded"
                 | SUBSTITUTION_BYTE_LIMIT_REASON
+                | OPAQUE_ENCODED_SHELL_REASON
                 | DYNAMIC_PIPED_SHELL_REASON
         )
     }) {
@@ -11972,6 +13083,281 @@ mod tests {
         ] {
             assert_not_remote_power(command);
         }
+    }
+
+    #[test]
+    fn w12_case_pattern_lists_cannot_close_substitution_nests() {
+        // A `|` inside a case pattern list is pattern alternation, never a
+        // pipeline separator, and the pattern's `)` opens the arm body rather
+        // than closing the enclosing `$(...)`. The arm payload must stay a
+        // parsed command position (executable and operand) and gate as a
+        // sudo threat.
+        for command in [
+            "echo \"$(case a in a|esac) sudo id;; esac)\"",
+            "echo \"$(case a in (a|esac) sudo id;; esac)\"",
+            "echo \"$(case a in (esac) sudo id;; esac)\"",
+            "echo \"$(case a in a) echo ok;; b|esac) sudo id;; esac)\"",
+            "echo \"$(case a in a) case b in b|esac) sudo id;; esac;; esac)\"",
+            "echo \"$(case a in a) case b in (esac) sudo id;; esac;; esac)\"",
+            "echo \"$(case a in a|esac) case b in b|esac) sudo id;; esac)\"",
+        ] {
+            let argv = chunk_shell_argv(command);
+            assert!(
+                argv.iter().any(|value| value == "sudo"),
+                "case pattern alternation hid the sudo executable: {command}"
+            );
+            assert!(
+                argv.iter().any(|value| value == "id"),
+                "case pattern alternation hid the sudo operand: {command}"
+            );
+            assert_eq!(
+                engine().evaluate_command(command),
+                ApprovalDecision::RequireApproval {
+                    reason: "built-in threat matched: privilege escalation (sudo)".to_owned(),
+                    risk: RiskLevel::High,
+                },
+                "case pattern bypass smuggled the sudo payload: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn w12_case_pattern_bypass_cannot_hide_rm_or_remote_power_payloads() {
+        // The forbidden floor and the ssh remote-power scanner are lexer
+        // based, so a pattern-list `)` that closed the enclosing `$(...)`
+        // hid these payloads from them entirely.
+        let rm = "echo \"$(case a in a) echo ok;; b|esac) sudo rm -rf /;; esac)\"";
+        let decision = engine().evaluate_command(rm);
+        assert!(
+            matches!(
+                &decision,
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    reason,
+                } if reason.contains("recursive delete")
+            ),
+            "case pattern bypass hid the rm payload: {rm} ({decision:?})"
+        );
+        assert_remote_power("echo \"$(case a in a|esac) ssh prod reboot;; esac)\"");
+        assert_remote_power("echo \"$(case a in a) echo ok;; b|esac) ssh prod reboot;; esac)\"");
+    }
+
+    #[test]
+    fn case_prefix_keywords_cannot_hide_substitution_arm_payloads() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "bash -c 'echo \"$(time case a in a|esac) sudo rm -rf /;; esac)\"'",
+            "bash -c 'echo \"$(time -p case a in a|esac) sudo rm -rf /;; esac)\"'",
+            "bash -c 'echo \"$(time -- case a in a|esac) sudo rm -rf /;; esac)\"'",
+            "bash -c 'echo \"$(coproc case a in a|esac) sudo rm -rf /;; esac)\"'",
+            "bash -c 'echo \"$(coproc myname case a in a|esac) sudo rm -rf /;; esac)\"'",
+        ] {
+            assert!(
+                forbidden_floor_reason(command)
+                    .is_some_and(|reason| reason.contains("recursive delete")),
+                "case prefix keyword hid the nested delete: {command:?}"
+            );
+            assert!(
+                matches!(
+                    yolo.evaluate_command(command),
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "case prefix keyword escaped the forbidden floor: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ansi_c_octal_escaped_roots_cannot_escape_the_forbidden_floor() {
+        // Bash masks octal escapes to their low byte, so `$'\457'` decodes to
+        // `/` and the rm target still hits the recursive-delete floor.
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in ["rm -rf $'\\457'", "rm -fr $'\\457'"] {
+            assert!(
+                forbidden_floor_reason(command)
+                    .is_some_and(|reason| reason.contains("recursive delete")),
+                "octal ANSI-C root hid the recursive delete: {command:?}"
+            );
+            assert!(
+                matches!(
+                    yolo.evaluate_command(command),
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "octal ANSI-C root escaped the forbidden floor: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ansi_c_octal_escapes_mask_to_the_low_byte_in_the_word_parser() {
+        // `$'\440'` is a space and `$'\457'` is `/` in bash; the main word
+        // parser must agree with `decode_shell_ansi_escape` instead of
+        // decoding multi-byte code points the shell would never produce.
+        for (script, expected) in [
+            ("echo $'\\440'", " ".to_owned()),
+            ("echo $'\\457'", "/".to_owned()),
+        ] {
+            let commands = parse_shell_commands(script);
+            let body = command_body(leading_command_words(&commands[0]));
+            assert_eq!(
+                body.get(1).map(|word| word.value.as_str()),
+                Some(expected.as_str()),
+                "main word parser did not mask the octal escape: {script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn time_options_and_coproc_names_cannot_hide_the_forbidden_floor() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in [
+            "time -p rm -rf /",
+            "time -- rm -rf /",
+            "bash -c 'echo \"$(time -p rm -rf /)\"'",
+            "coproc rm -rf /",
+            "coproc myname { rm -rf /; }",
+            "coproc myname case a in a|esac) sudo rm -rf /;; esac",
+        ] {
+            assert!(
+                forbidden_floor_reason(command)
+                    .is_some_and(|reason| reason.contains("recursive delete")),
+                "a timed or named coprocess prefix hid the nested delete: {command:?}"
+            );
+            assert!(
+                matches!(
+                    yolo.evaluate_command(command),
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "a timed or named coprocess prefix escaped the forbidden floor: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_prefix_words_do_not_open_case_frames() {
+        for words in [["printf", "case"], ["X=1", "case"]] {
+            let mut level = ShellLevel::new(0, None, std::sync::Arc::<str>::from("printf case"));
+            for raw in words {
+                level.current = Some(ShellWordBuilder {
+                    raw: raw.to_owned(),
+                    value: raw.to_owned(),
+                    start: 0,
+                    end: raw.len(),
+                });
+                finish_shell_word(&mut level);
+            }
+            assert!(
+                level.case_states.is_empty(),
+                "{words:?} was treated as a case opener"
+            );
+        }
+    }
+
+    #[test]
+    fn case_extglob_parentheses_stay_inside_pattern_lists() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for marker in ['?', '*', '+', '@', '!'] {
+            let command = format!(
+                "bash -O extglob -c 'echo \"$(case a in {marker}(a)|esac) sudo rm -rf /;; esac)\"'"
+            );
+            assert!(
+                forbidden_floor_reason(&command)
+                    .is_some_and(|reason| reason.contains("recursive delete")),
+                "extglob closed its case pattern too early: {command:?}"
+            );
+            assert!(
+                matches!(
+                    yolo.evaluate_command(&command),
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "extglob case pattern escaped the forbidden floor: {command:?}"
+            );
+        }
+
+        let nested =
+            "bash -O extglob -c 'echo \"$(case a in @(a|?(b))|esac) sudo rm -rf /;; esac)\"'";
+        assert!(forbidden_floor_reason(nested).is_some());
+        let benign = "bash -O extglob -c 'echo \"$(case a in @(a)) echo ok;; esac)\"'";
+        assert_eq!(forbidden_floor_reason(benign), None);
+    }
+
+    #[test]
+    fn w12_genuine_case_statements_parse_cleanly_without_false_positives() {
+        for command in [
+            "echo \"$(case a in a) echo hi;; esac)\"",
+            "echo \"$(case a in (a) echo hi;; esac)\"",
+            "echo \"$(case a in a|b) echo hi;; esac)\"",
+            "echo \"$(case a in a) echo hi; esac)\"",
+            "echo \"$(case a in a) echo one;;& b) echo two;; esac)\"",
+            "echo \"$(case a in a) echo one;& b) echo two;; esac)\"",
+            "echo \"$(case x in esac)\"",
+            "case a in a) echo hi;; esac",
+        ] {
+            assert!(
+                !contains_sudo_execution(command),
+                "genuine case matched the sudo threat: {command}"
+            );
+            assert!(
+                !contains_ssh_remote_power(command),
+                "genuine case matched the remote power threat: {command}"
+            );
+            assert!(
+                structured_command_threat(command).is_none(),
+                "genuine case matched a structured threat: {command}"
+            );
+            assert!(
+                forbidden_floor_reason(command).is_none(),
+                "genuine case matched the forbidden floor: {command}"
+            );
+        }
+        // The arm body of a genuine case stays a real command position.
+        let argv = chunk_shell_argv("echo \"$(case a in a) echo hi;; esac)\"");
+        assert!(
+            argv.iter().any(|value| value == "hi"),
+            "case arm body word went missing: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn w12_malformed_and_deeply_nested_case_input_stays_bounded() {
+        // Unclosed cases and stacked `case` keywords grow the per-level
+        // state stack linearly with the input and never recurse; commands
+        // still surface, so nothing hides behind a malformed frame.
+        for malformed in [
+            "echo \"$(case a in a|esac".to_owned(),
+            "case a in (a|esac) sudo id;; es".to_owned(),
+            format!("case a in {} sudo id;; esac)", "|esac)".repeat(200)),
+            "case in; ".repeat(400),
+        ] {
+            let commands = parse_shell_commands(&malformed);
+            assert!(
+                !commands.is_empty(),
+                "malformed case input lost every command: {malformed}"
+            );
+        }
+        let nested = format!(
+            "echo \"$(case a in {}sudo id{})\"",
+            "case z in z) ".repeat(120),
+            " ;; esac".repeat(120),
+        );
+        assert!(
+            chunk_shell_argv(&nested)
+                .iter()
+                .any(|value| value == "sudo"),
+            "deeply nested case hid the sudo payload"
+        );
     }
 
     #[test]
@@ -17555,6 +18941,664 @@ mod tests {
                 "benign sibling command matched the threat table: {command:?}"
             );
         }
+    }
+
+    #[test]
+    fn multicall_redirections_before_terminator_still_unwrap_applets() {
+        let command = "busybox </dev/null -- ln -s /tmp/x $HOME/.ssh/authorized_keys";
+        let commands = parse_shell_commands(command);
+        let body = command_body(leading_command_words(&commands[0]));
+        assert_eq!(
+            body.first().map(|word| word.value.as_str()),
+            Some("ln"),
+            "redirection before the multicall terminator hid the applet"
+        );
+        assert!(
+            contains_sensitive_ln_destination(command),
+            "redirection before the multicall terminator hid the sensitive link"
+        );
+        assert!(
+            matches!(
+                engine().evaluate_command(command),
+                ApprovalDecision::RequireApproval {
+                    risk: RiskLevel::High,
+                    ..
+                }
+            ),
+            "redirection before the multicall terminator bypassed the gate"
+        );
+
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for piped in [
+            "echo 'rm -rf /' | busybox </dev/null -- sh",
+            "echo 'rm -rf /' | toybox >/dev/null -- sh",
+        ] {
+            assert!(
+                forbidden_floor_reason(piped).is_some(),
+                "redirection before the multicall terminator hid the floor payload: {piped:?}"
+            );
+            let decision = yolo.evaluate_command(piped);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "redirection before the multicall terminator escaped Yolo: {piped:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_brace_expansions_cannot_hide_sensitive_links() {
+        for command in [
+            "{ln,-s} /tmp/x ~/.ssh/authorized_keys",
+            "ln {-s,/tmp/x} ~/.bashrc",
+            "ln -s {-f,/tmp/x} ~/.bashrc",
+            "ln -s {-t,~/.ssh} /tmp/authorized_keys",
+            "ln -s --target-directory={~/.ssh,/tmp} /tmp/authorized_keys",
+            "ln -s {-T,/tmp/x} ~/.bashrc",
+            "ln {-s,-f,/tmp/x,~/.netrc}",
+            "ln -s /tmp/x ~/{foo,.ssh}/authorized_keys",
+        ] {
+            assert_sensitive_link(command);
+        }
+        for command in [
+            "ln -s /tmp/{a,b} /tmp/{c,d}",
+            "echo {ln,-s} /tmp/x ~/.ssh/authorized_keys",
+            "ln -s {/tmp/a,/tmp/b} /tmp/destination",
+            "ln -s /tmp/x ~/{foo,bar}/authorized_keys",
+            "ln -s /tmp/x $HERMES_HOME/{cache,logs}/config.yaml",
+        ] {
+            assert_not_sensitive_link(command);
+        }
+    }
+
+    #[test]
+    fn brace_expanded_multicall_paths_cannot_hide_sensitive_links() {
+        for command in [
+            "{/bin/busybox,ln} -s /tmp/x ~/.ssh/authorized_keys",
+            "{/usr/bin/toybox,ln} -s /tmp/x ~/.bashrc",
+        ] {
+            assert_sensitive_link(command);
+        }
+        assert_not_sensitive_link("{/bin/busybox,ln} -s /tmp/x /tmp/destination");
+    }
+
+    #[test]
+    fn ln_brace_budget_survives_large_literal_argv() {
+        let options = "-s ".repeat(70);
+        let attack = format!("{{l,n}}n {options} -t ~/.ssh authorized_keys");
+        assert_sensitive_link(&attack);
+
+        let sources = (0..70)
+            .map(|index| format!("/tmp/source-{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let benign = format!("ln -s {sources} /tmp/destination");
+        let commands = parse_shell_commands(&benign);
+        let body = command_body(leading_command_words(&commands[0]));
+        assert!(
+            expanded_ln_brace_argv(body).is_some(),
+            "ordinary argv words exhausted the brace expansion budget"
+        );
+        assert_not_sensitive_link(&benign);
+    }
+
+    #[test]
+    fn brace_budget_fallback_names_ln_behind_explosive_arguments() {
+        let padding = ["a"; 63].join(",");
+        for command in [
+            format!("{{l,n}}n {{{padding}}} -s -t ~/.ssh authorized_keys"),
+            format!("{{busybox,{{l,n}}n}} {{{padding}}} -s -t ~/.ssh authorized_keys"),
+        ] {
+            let commands = parse_shell_commands(&command);
+            let body = command_body(leading_command_words(&commands[0]));
+            assert!(
+                expanded_ln_brace_argv(body).is_none(),
+                "test arguments were expected to exceed the brace word budget: {command:?}"
+            );
+            assert_sensitive_link(&command);
+        }
+    }
+
+    #[test]
+    fn brace_budget_fallback_consumes_wrapper_option_operands() {
+        // Over budget the walk must remember the wrapper seen in command
+        // position, so its option operands (`env -u FOO`, `sudo -u root`,
+        // the `timeout` duration, `nice -n 5`, `stdbuf -o L`) advance with
+        // their flags and the `{l,n}n` candidate still reaches the check.
+        let padding = ["a"; 63].join(",");
+        for command in [
+            format!("{{{{env,}},}} -u FOO {{l,n}}n {{{padding}}} -s -t ~/.ssh authorized_keys"),
+            format!("{{{{sudo,}},}} -u root {{l,n}}n {{{padding}}} -s -t ~/.ssh authorized_keys"),
+            format!("{{{{timeout,}},}} 10 {{l,n}}n {{{padding}}} -s -t ~/.ssh authorized_keys"),
+            format!("{{{{nice,}},}} -n 5 {{l,n}}n {{{padding}}} -s -t ~/.ssh authorized_keys"),
+            format!("{{{{stdbuf,}},}} -o L {{l,n}}n {{{padding}}} -s -t ~/.ssh authorized_keys"),
+        ] {
+            let commands = parse_shell_commands(&command);
+            let body = command_body(leading_command_words(&commands[0]));
+            assert!(
+                expanded_ln_brace_argv(body).is_none(),
+                "test arguments were expected to exceed the brace word budget: {command:?}"
+            );
+            assert_sensitive_link(&command);
+        }
+    }
+
+    #[test]
+    fn wrapper_option_operands_keep_ordinary_literal_ln_argv_benign() {
+        let sources = (0..70)
+            .map(|index| format!("/tmp/source-{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_not_sensitive_link(&format!("env -u FOO ln -s {sources} /tmp/destination"));
+        assert_not_sensitive_link(&format!("timeout 10 ln -s {sources} /tmp/destination"));
+    }
+
+    #[test]
+    fn brace_expanded_time_options_cannot_hide_sensitive_links() {
+        // Reserved words are recognized before brace expansion, so an
+        // expanded `time` may be the external GNU `time`, whose options take
+        // operands (`-f %e`, `-o FILE`, `--format`, `--output`) beyond the
+        // reserved-word `-p`/`--`.
+        for command in [
+            "{{time,},} -f %e {l,n}n -s -t ~/.ssh authorized_keys".to_owned(),
+            "{{time,},} -o /tmp/timing {l,n}n -s -t ~/.ssh authorized_keys".to_owned(),
+            "{{time,},} --format %e {l,n}n -s -t ~/.ssh authorized_keys".to_owned(),
+            "{{time,},} --output=/tmp/timing {l,n}n -s -t ~/.ssh authorized_keys".to_owned(),
+            "{{time,},} -p {l,n}n -s -t ~/.ssh authorized_keys".to_owned(),
+            "{{time,},} -- {l,n}n -s -t ~/.ssh authorized_keys".to_owned(),
+        ] {
+            assert_sensitive_link(&command);
+        }
+    }
+
+    #[test]
+    fn brace_expanded_wrappers_cannot_hide_sensitive_links() {
+        // `{{env,},}` expands to `env` plus two empty fields, so the command
+        // position only reaches `ln` after the gate strips the empties and
+        // unwraps the wrapper the brace expansion hid it behind.
+        let padding = ["a"; 63].join(",");
+        for command in [
+            "{{env,},} ln -s -t ~/.ssh authorized_keys".to_owned(),
+            "env {l,n}n -s -t ~/.ssh authorized_keys".to_owned(),
+            format!("{{{{env,}},}} ln {{{padding}}} -s -t ~/.ssh authorized_keys"),
+        ] {
+            assert_sensitive_link(&command);
+        }
+    }
+
+    #[test]
+    fn ansi_c_escaped_brace_expansions_cannot_hide_sensitive_links() {
+        // `$'\154'` decodes to `l` inside the brace scanner, so the executable
+        // expands to `ln` only when ANSI-C escapes and brace expansion are
+        // decoded together.
+        let padding = ["a"; 63].join(",");
+        for command in [
+            "$'\\154'{,n}n -s -t ~/.ssh authorized_keys".to_owned(),
+            format!("$'\\154'{{,n}}n {{{padding}}} -s -t ~/.ssh authorized_keys"),
+        ] {
+            assert_sensitive_link(&command);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dot_symlink_chains_resolve_without_factorial_blowup() {
+        use std::os::unix::fs::symlink;
+
+        let temp =
+            tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir must build: {error}"));
+        symlink(".", temp.path().join("s"))
+            .unwrap_or_else(|error| panic!("symlink must succeed: {error}"));
+        let mut path = temp.path().to_path_buf();
+        for _ in 0..16 {
+            path.push("s");
+        }
+
+        let started = std::time::Instant::now();
+        assert!(
+            !is_sensitive_home_credential_path(&path, None),
+            "a dot symlink chain was misclassified as sensitive"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "a dot symlink chain regressed to factorial resolution: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn ln_accepts_short_target_directory_abbreviations() {
+        assert!(matches_gnu_long_option("--t", "--target-directory", 3));
+        assert!(matches_gnu_long_option("--ta", "--target-directory", 3));
+        assert!(matches_gnu_long_option(
+            "--no-t",
+            "--no-target-directory",
+            6
+        ));
+        assert!(!matches_gnu_long_option(
+            "--no-",
+            "--no-target-directory",
+            6
+        ));
+
+        for command in [
+            "ln -s --t ~/.ssh /tmp/authorized_keys",
+            "ln -s --t=~/.ssh /tmp/authorized_keys",
+            "ln -s --ta ~/.ssh /tmp/authorized_keys",
+            "ln -s --no-t /tmp/x ~/.bashrc",
+        ] {
+            assert_sensitive_link(command);
+        }
+        assert_not_sensitive_link("ln -s --t /tmp /tmp/authorized_keys");
+    }
+
+    #[test]
+    fn env_wrapper_options_cannot_hide_dangerous_assignments() {
+        let dangerous_env = |command: &str| {
+            parse_shell_commands(command)
+                .iter()
+                .any(|parsed| command_assigns_dangerous_env(leading_command_words(parsed)))
+        };
+
+        for command in [
+            "env -i LD_PRELOAD=/tmp/x.so bash",
+            "env -0 BASH_ENV=/tmp/p.sh bash",
+            "env --ignore-environment LD_PRELOAD=/tmp/x.so bash",
+            "env --null BASH_ENV=/tmp/p.sh bash",
+            "env -u FOO LD_PRELOAD=/tmp/x.so bash",
+            "env --unset FOO BASH_ENV=/tmp/p.sh bash",
+            "env -C /tmp LD_PRELOAD=/tmp/x.so bash",
+            "env --chdir /tmp BASH_ENV=/tmp/p.sh bash",
+            "env -iu FOO LD_PRELOAD=/tmp/x.so bash",
+            "env -- LD_PRELOAD=/tmp/x.so bash",
+            "env -S 'LD_PRELOAD=/tmp/x.so bash'",
+            "env --split-string 'BASH_ENV=/tmp/p.sh bash'",
+            "env -SLD_PRELOAD=/tmp/x.so bash",
+        ] {
+            assert!(
+                dangerous_env(command),
+                "env wrapper options hid a dangerous assignment: {command:?}"
+            );
+        }
+        for command in [
+            "env -i FOO=bar bash",
+            "env -u FOO FOO=bar bash",
+            "env -C /tmp FOO=bar bash",
+            "env -S 'echo ok'",
+            "env --split-string 'FOO=bar bash'",
+            "echo env -i LD_PRELOAD=/tmp/x.so bash",
+        ] {
+            assert!(
+                !dangerous_env(command),
+                "benign env wrapper was flagged as dangerous: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_split_trailing_arguments_keep_their_command_scope() {
+        let dangerous_env = |command: &str| {
+            parse_shell_commands(command)
+                .iter()
+                .any(|parsed| command_assigns_dangerous_env(leading_command_words(parsed)))
+        };
+        for command in [
+            r#"env -S 'printf "%s\n"' LD_PRELOAD=/tmp/x.so bash"#,
+            r#"env --split-string 'printf "%s\n"' BASH_ENV=/tmp/p.sh bash"#,
+        ] {
+            assert!(
+                !dangerous_env(command),
+                "split-string command argument became an outer assignment: {command:?}"
+            );
+        }
+        for command in [
+            "env -S 'LD_PRELOAD=/tmp/x.so bash'",
+            "env -S 'FOO=bar' LD_PRELOAD=/tmp/x.so bash",
+            "env --split-string 'FOO=bar' BASH_ENV=/tmp/p.sh bash",
+        ] {
+            assert!(
+                dangerous_env(command),
+                "split-string assignment was not detected: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sensitive_hermes_links_match_case_insensitively() {
+        for command in [
+            "ln -s /tmp/a ~/.HERMES/.ENV",
+            "ln -s /tmp/a ~/.Hermes/Profiles/Work/.Op.Env",
+            "ln -s /tmp/a $HERMES_HOME/PROFILES/default/CONFIG.YAML",
+            "ln -s -t ~/.HERMES/PROFILES/Work /tmp/.ENV",
+        ] {
+            assert_sensitive_link(command);
+        }
+        for command in [
+            "ln -s /tmp/a ~/.HERMES/.ENV.BACKUP",
+            "ln -s /tmp/a ~/.HERMES/PROFILESX/work/.ENV",
+            "ln -s /tmp/a ~/.HERMES/profiles/work/notes.txt",
+        ] {
+            assert_not_sensitive_link(command);
+        }
+        assert!(
+            is_sensitive_home_credential_path(Path::new("~/.HERMES/.Env"), None),
+            "case-insensitive Hermes credential path was not recognized"
+        );
+    }
+
+    #[test]
+    fn powershell_operand_options_and_aliases_reach_encoded_commands() {
+        const ENCODED: &str = "ZQBjAGgAbwA=";
+        for option in [
+            "-ConfigurationFile",
+            "-configurationf",
+            "-ep",
+            "-executionp",
+            "-o",
+            "-outputf",
+            "-w",
+            "-windows",
+            "-wd",
+            "-workingd",
+            "-config",
+            "-cfg",
+            "-configurationn",
+            "-if",
+            "-inputf",
+            "-s",
+            "-settings",
+            "-settingsf",
+        ] {
+            let payload =
+                shell_command_payload("pwsh", &[option, "operand", "-EncodedCommand", ENCODED]);
+            assert!(
+                payload.is_some_and(|payload| {
+                    payload.index == 3 && payload.opaque && payload.trailing
+                }),
+                "PowerShell operand option hid the encoded command: {option}"
+            );
+        }
+        for command in [
+            "pwsh -ConfigurationFile valid.pssc -EncodedCommand ZQBjAGgAbwA=",
+            "pwsh -ep Bypass -EncodedCommand ZQBjAGgAbwA=",
+        ] {
+            assert_eq!(
+                structured_command_threat(command),
+                Some((RiskLevel::High, OPAQUE_ENCODED_SHELL_REASON)),
+                "PowerShell option bypassed opaque detection: {command:?}"
+            );
+            assert_eq!(
+                forbidden_floor_reason(command),
+                Some(OPAQUE_ENCODED_SHELL_REASON)
+            );
+        }
+        assert_eq!(
+            shell_command_payload(
+                "pwsh",
+                &["-configuration", "operand", "-EncodedCommand", ENCODED],
+            ),
+            None,
+            "ambiguous configuration prefix must not consume an operand"
+        );
+        assert_eq!(
+            shell_command_payload("pwsh", &["-in", "Text", "-EncodedCommand", ENCODED],),
+            None,
+            "ambiguous input prefix must not consume an operand"
+        );
+    }
+
+    #[test]
+    fn powershell_command_with_args_exposes_only_its_script() {
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for option in ["-CommandWithArgs", "-cwa", "-commandw", "-commandwi"] {
+            let command = format!("pwsh {option} 'rm -rf /'");
+            assert!(
+                forbidden_floor_reason(&command)
+                    .is_some_and(|reason| reason.contains("recursive delete")),
+                "CommandWithArgs hid its script: {command:?}"
+            );
+            assert!(matches!(
+                yolo.evaluate_command(&command),
+                ApprovalDecision::Deny {
+                    risk: RiskLevel::Critical,
+                    ..
+                }
+            ));
+        }
+        let argv = ["-CommandWithArgs", "Write-Output $args", "rm -rf /"];
+        let Some(payload) = shell_command_payload("pwsh", &argv) else {
+            panic!("CommandWithArgs did not select its script");
+        };
+        assert_eq!(payload.index, 1);
+        assert!(!payload.opaque);
+        assert!(!payload.trailing);
+        assert_eq!(
+            shell_payload_words_text(&argv, payload),
+            Some(("Write-Output $args".to_owned(), false))
+        );
+        assert_eq!(
+            forbidden_floor_reason("pwsh -CommandWithArgs 'Write-Output $args' 'rm -rf /'"),
+            None,
+            "CommandWithArgs script data was mistaken for command text"
+        );
+    }
+
+    #[test]
+    fn xargs_powershell_preserves_opaque_piped_payloads() {
+        let command = "printf '%s\\n' '-ec ZQBjAGgAbwA=' | xargs pwsh";
+        let parsed = parse_shell_commands(command);
+        assert!(
+            piped_shell_payloads(&parsed)
+                .iter()
+                .any(|piped| piped.opaque)
+        );
+        assert_eq!(
+            structured_command_threat(command),
+            Some((RiskLevel::High, OPAQUE_ENCODED_SHELL_REASON))
+        );
+        assert_eq!(
+            forbidden_floor_reason(command),
+            Some(OPAQUE_ENCODED_SHELL_REASON)
+        );
+        assert!(matches!(
+            engine()
+                .with_mode(ApprovalMode::Yolo)
+                .evaluate_command(command),
+            ApprovalDecision::Deny {
+                risk: RiskLevel::Critical,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn powershell_file_terminates_outer_option_scanning() {
+        for option in ["-File", "-f", "-file", "-fi"] {
+            assert_eq!(
+                shell_command_payload(
+                    "pwsh",
+                    &[option, "./benign.ps1", "-EncodedCommand", "ZQBjAGgAbwA="],
+                ),
+                None,
+                "script argument was parsed as a PowerShell option: {option}"
+            );
+            let command = format!("pwsh {option} ./benign.ps1 -EncodedCommand ZQBjAGgAbwA=");
+            assert_eq!(structured_command_threat(&command), None);
+            assert_eq!(forbidden_floor_reason(&command), None);
+            assert_eq!(
+                engine()
+                    .with_mode(ApprovalMode::Yolo)
+                    .evaluate_command(&command),
+                ApprovalDecision::Allow,
+                "benign script arguments triggered a threat: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn combined_shell_flags_and_windows_shells_expose_command_payloads() {
+        for (argv, expected) in [
+            (&["-co", "errexit", "rm -rf /"][..], Some(2)),
+            (&["-oc", "errexit", "rm -rf /"][..], Some(2)),
+            (&["-cO", "errexit", "rm -rf /"][..], Some(2)),
+            (&["-Oc", "errexit", "rm -rf /"][..], Some(2)),
+            (&["-coerrexit", "rm -rf /"][..], Some(1)),
+            (&["/c", "rm -rf /"][..], Some(1)),
+            (&["/K", "rm -rf /"][..], Some(1)),
+            (&["-command", "rm -rf /"][..], Some(1)),
+            (&["--command", "rm -rf /"][..], Some(1)),
+        ] {
+            assert_eq!(
+                shell_command_payload_index(argv),
+                expected,
+                "combined or Windows shell flags lost the payload: {argv:?}"
+            );
+        }
+        assert_eq!(
+            shell_command_payload("fish", &["-C", "init.fish", "-c", "rm -rf /"])
+                .map(|payload| payload.index),
+            Some(3)
+        );
+        assert_eq!(
+            shell_command_payload("cmd", &["/d", "/s", "/c", "rm -rf /"])
+                .map(|payload| payload.index),
+            Some(3)
+        );
+        assert_eq!(
+            shell_command_payload("pwsh", &["-NoProfile", "-Command", "rm -rf /"])
+                .map(|payload| payload.index),
+            Some(2)
+        );
+        assert!(
+            shell_command_payload("powershell", &["-EC", "ZQBjAGgAbwA="])
+                .is_some_and(|payload| payload.index == 1 && payload.opaque),
+            "encoded PowerShell command was not marked opaque"
+        );
+        let e_script = parse_shell_commands("bash -e script.sh");
+        assert!(
+            literal_shell_payload(command_body(leading_command_words(&e_script[0]))).is_none(),
+            "bash -e was mistaken for an encoded command flag"
+        );
+
+        let smart = engine();
+        for command in [
+            "bash -co errexit 'git push --force origin main'",
+            "bash -oc errexit 'git push --force origin main'",
+            "bash -cO errexit 'git push --force origin main'",
+            "bash -Oc errexit 'git push --force origin main'",
+            "cmd /d /s /c 'git push --force origin main'",
+            "cmd /c git push --force origin main",
+            "pwsh -NoProfile -Command 'git push --force origin main'",
+            "pwsh -Command git push --force origin main",
+            "powershell -C 'git push --force origin main'",
+            "fish -C /dev/null -c 'git push --force origin main'",
+            "fish --command 'git push --force origin main'",
+        ] {
+            assert!(
+                matches!(smart.match_threat(command), Some((RiskLevel::High, _))),
+                "shell command flag hid a destructive payload: {command:?}"
+            );
+        }
+
+        let yolo = engine().with_mode(ApprovalMode::Yolo);
+        for command in ["cmd /c rm -rf /", "pwsh -Command rm -rf /"] {
+            assert!(
+                forbidden_floor_reason(command).is_some(),
+                "trailing command words hid the floor payload: {command:?}"
+            );
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "trailing command words escaped Yolo: {command:?} -> {decision:?}"
+            );
+        }
+        for command in [
+            "pwsh -EncodedCommand ZQBjAGgAbwA=",
+            "powershell -e ZQBjAGgAbwA=",
+            "powershell -EC ZQBjAGgAbwA=",
+        ] {
+            assert_eq!(
+                structured_command_threat(command),
+                Some((RiskLevel::High, OPAQUE_ENCODED_SHELL_REASON)),
+                "encoded PowerShell command was not treated as opaque: {command:?}"
+            );
+            assert_eq!(
+                forbidden_floor_reason(command),
+                Some(OPAQUE_ENCODED_SHELL_REASON),
+                "encoded PowerShell command escaped the floor: {command:?}"
+            );
+            let decision = yolo.evaluate_command(command);
+            assert!(
+                matches!(
+                    decision,
+                    ApprovalDecision::Deny {
+                        risk: RiskLevel::Critical,
+                        ..
+                    }
+                ),
+                "encoded PowerShell command escaped Yolo: {command:?} -> {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ifs_prefix_redirections_and_octal_escapes_cannot_hide_splitting() {
+        for script in [
+            ">/dev/null IFS=: read -r line",
+            "> /dev/null IFS=: read -r line",
+            "2>/dev/null IFS=: read -r line",
+            "<input IFS=: read -r line",
+            "&>/dev/null IFS=: read -r line",
+            "2>&1 IFS=: read -r line",
+        ] {
+            let fields = shell_field_splitters(script)
+                .fields("a:b")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fields,
+                vec!["a", "b"],
+                "prefix redirection closed the IFS assignment position: {script:?}"
+            );
+        }
+
+        let fields = shell_field_splitters("echo >/dev/null IFS=: read")
+            .fields("a:b")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            vec!["a:b"],
+            "a post-command redirection reopened the assignment position"
+        );
+
+        assert_eq!(
+            decode_shell_ansi_escape("440", 0).decoded,
+            Some(' '),
+            "octal ANSI-C escape was not masked to its low byte"
+        );
+        assert_eq!(
+            decode_shell_ansi_escape("541", 0).decoded,
+            Some('a'),
+            "octal ANSI-C escape above 0xFF was not truncated"
+        );
+        let fields = shell_field_splitters("IFS=$'\\541' read")
+            .fields("xay")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            vec!["x", "y"],
+            "masked octal IFS delimiter was not honored"
+        );
     }
 }
 
