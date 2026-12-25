@@ -19152,9 +19152,11 @@ mod tests {
 
         let temp =
             tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir must build: {error}"));
-        symlink(".", temp.path().join("s"))
+        let root = std::fs::canonicalize(temp.path())
+            .unwrap_or_else(|error| panic!("canonicalize tempdir must succeed: {error}"));
+        symlink(".", root.join("s"))
             .unwrap_or_else(|error| panic!("symlink must succeed: {error}"));
-        let mut path = temp.path().to_path_buf();
+        let mut path = root;
         for _ in 0..16 {
             path.push("s");
         }
@@ -19168,6 +19170,12 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "a dot symlink chain regressed to factorial resolution: {elapsed:?}"
+        );
+
+        path.push("s");
+        assert!(
+            is_sensitive_home_credential_path(&path, None),
+            "a 17-hop dot symlink chain must fail closed"
         );
     }
 
