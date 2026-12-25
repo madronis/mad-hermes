@@ -111,8 +111,8 @@ fn evaluate(case: &ContractCase) -> Result<Value, Box<dyn Error>> {
             Ok(match paths {
                 Ok((socket, lock)) => json!({
                     "accepted": true,
-                    "socket": socket.to_string_lossy(),
-                    "lock": lock.to_string_lossy(),
+                    "socket": socket.to_string_lossy().replace('\\', "/"),
+                    "lock": lock.to_string_lossy().replace('\\', "/"),
                 }),
                 Err(_) => json!({"accepted": false, "socket": null, "lock": null}),
             })

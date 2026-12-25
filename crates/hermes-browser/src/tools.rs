@@ -5327,12 +5327,22 @@ mod tests {
                 "accepted {path}"
             );
         }
+        let valid = std::env::temp_dir()
+            .join("CuaDriver.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("cua-driver");
+        assert!(validate_cua_absolute_path("test path", &valid).is_ok());
+        #[cfg(windows)]
         assert!(
-            validate_cua_absolute_path(
-                "test path",
-                Path::new("/tmp/CuaDriver.app/Contents/MacOS/cua-driver"),
-            )
-            .is_ok()
+            matches!(
+                validate_cua_absolute_path(
+                    "test path",
+                    Path::new("/tmp/CuaDriver.app/Contents/MacOS/cua-driver"),
+                ),
+                Err(HermesError::Validation(_))
+            ),
+            "accepted a drive-relative POSIX path"
         );
     }
 

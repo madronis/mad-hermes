@@ -492,23 +492,66 @@ pub(crate) fn reject_raw_dot_segments(path: &Path, label: &str) -> HermesResult<
     Ok(())
 }
 
+/// Marker for a POSIX macOS application bundle executable.
+const POSIX_APP_BUNDLE_MARKER: &str = ".app/Contents/MacOS/";
+
+/// Marker for a native Windows application bundle executable.
+#[cfg(windows)]
+const WINDOWS_APP_BUNDLE_MARKER: &str = ".app\\Contents\\MacOS\\";
+
+fn cua_driver_path_not_absolute() -> HermesError {
+    HermesError::Validation("CuaDriver executable path must be absolute and canonical".to_owned())
+}
+
+/// Select the bundle marker for an absolute driver path.
+///
+/// Unix accepts only native absolute POSIX paths. Windows accepts either a
+/// canonical POSIX macOS absolute path or a native absolute Windows path that
+/// uses one consistent separator.
+fn cua_driver_bundle_marker(path: &Path, raw: &str) -> HermesResult<&'static str> {
+    #[cfg(unix)]
+    {
+        let _ = raw;
+        if path.is_absolute() {
+            return Ok(POSIX_APP_BUNDLE_MARKER);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if raw.starts_with('/') {
+            if raw.starts_with("//") || raw.contains('\\') {
+                return Err(cua_driver_path_not_absolute());
+            }
+            return Ok(POSIX_APP_BUNDLE_MARKER);
+        }
+        if path.is_absolute() {
+            let has_backslash = raw.contains('\\');
+            let has_forward_slash = raw.contains('/');
+            if has_backslash && has_forward_slash {
+                return Err(cua_driver_path_not_absolute());
+            }
+            return Ok(if has_backslash {
+                WINDOWS_APP_BUNDLE_MARKER
+            } else {
+                POSIX_APP_BUNDLE_MARKER
+            });
+        }
+    }
+    Err(cua_driver_path_not_absolute())
+}
+
 /// Derive the application bundle strictly from its canonical executable path.
 ///
 /// No application-directory search or `/Applications` fallback is performed.
 pub fn resolve_cua_driver_app_bundle_path(canonical_driver_path: &Path) -> HermesResult<PathBuf> {
-    const MARKER: &str = ".app/Contents/MacOS/";
     reject_raw_dot_segments(canonical_driver_path, "CuaDriver executable path")?;
-    if !canonical_driver_path.is_absolute()
-        || canonical_driver_path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::CurDir | std::path::Component::ParentDir
-            )
-        })
-    {
-        return Err(HermesError::Validation(
-            "CuaDriver executable path must be absolute and canonical".to_owned(),
-        ));
+    if canonical_driver_path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return Err(cua_driver_path_not_absolute());
     }
     let raw = canonical_driver_path.to_str().ok_or_else(|| {
         HermesError::Validation("CuaDriver executable path must be valid UTF-8".to_owned())
@@ -518,23 +561,28 @@ pub fn resolve_cua_driver_app_bundle_path(canonical_driver_path: &Path) -> Herme
             "CuaDriver executable path contains a control character".to_owned(),
         ));
     }
-    let marker = raw.find(MARKER).ok_or_else(|| {
+    let marker = cua_driver_bundle_marker(canonical_driver_path, raw)?;
+    let marker_index = raw.find(marker).ok_or_else(|| {
         HermesError::Security(
             "CuaDriver executable is not inside a .app/Contents/MacOS bundle".to_owned(),
         )
     })?;
     let executable = raw
-        .get(marker.saturating_add(MARKER.len())..)
+        .get(marker_index.saturating_add(marker.len())..)
         .unwrap_or_default();
     if executable.is_empty() {
         return Err(HermesError::Security(
             "CuaDriver bundle path has no executable component".to_owned(),
         ));
     }
-    let bundle = raw.get(..marker.saturating_add(4)).ok_or_else(|| {
+    let bundle_end = marker_index.saturating_add(".app".len());
+    let bundle = raw.get(..bundle_end).ok_or_else(|| {
         HermesError::Security("CuaDriver application bundle path is malformed".to_owned())
     })?;
-    if bundle.len() <= 4 {
+    let bundle_name_terminator = raw
+        .get(..marker_index)
+        .and_then(|prefix| prefix.chars().next_back());
+    if !matches!(bundle_name_terminator, Some(character) if character != '/' && character != '\\') {
         return Err(HermesError::Security(
             "CuaDriver application bundle path has no bundle name".to_owned(),
         ));
@@ -2560,6 +2608,37 @@ mod tests {
             "/tmp/CuaDriver.app/Contents/MacOS/",
             "/tmp/./CuaDriver.app/Contents/MacOS/cua-driver",
             "/tmp/../CuaDriver.app/Contents/MacOS/cua-driver",
+            "/.app/Contents/MacOS/cua-driver",
+        ] {
+            assert!(
+                resolve_cua_driver_app_bundle_path(Path::new(invalid)).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bundle_resolution_accepts_native_windows_paths_and_rejects_mixed_separators() -> TestResult {
+        assert_eq!(
+            resolve_cua_driver_app_bundle_path(Path::new(
+                r"C:\tmp\CuaDriver.app\Contents\MacOS\cua-driver"
+            ))?,
+            PathBuf::from(r"C:\tmp\CuaDriver.app")
+        );
+        assert_eq!(
+            resolve_cua_driver_app_bundle_path(Path::new(
+                "/opt/hermes/CuaDriver.app/Contents/MacOS/cua-driver"
+            ))?,
+            PathBuf::from("/opt/hermes/CuaDriver.app")
+        );
+        for invalid in [
+            r"C:\tmp\CuaDriver.app/Contents\MacOS\cua-driver",
+            r"C:\tmp\./CuaDriver.app\Contents\MacOS\cua-driver",
+            r"C:\.app\Contents\MacOS\cua-driver",
+            "//opt/CuaDriver.app/Contents/MacOS/cua-driver",
+            r"relative\CuaDriver.app\Contents\MacOS\cua-driver",
         ] {
             assert!(
                 resolve_cua_driver_app_bundle_path(Path::new(invalid)).is_err(),
