@@ -104,10 +104,13 @@ impl ApprovalKind {
 /// two- or three-byte escape sequences are stripped so a job row cannot
 /// recolor, relabel, or clear the card drawn around it. Bidirectional marks,
 /// zero-width characters, invisible format characters, and stray C0/C1 controls
-/// are dropped. Every horizontal tab or line break (`\t`, `\n`, `\r`, `\x0b`,
-/// `\x0c`, NEL, LS, PS) collapses to a single space so a row can never smuggle
-/// a second line. The result is trimmed and truncated to at most `max_chars`
-/// characters.
+/// are dropped. Every whitespace run, horizontal tabs and line breaks
+/// (`\t`, `\n`, `\r`, `\x0b`, `\x0c`, NEL, LS, PS) included, collapses to one
+/// space so a row can never smuggle a second line. Leading and trailing
+/// whitespace never appears and whitespace spends none of the `max_chars`
+/// budget: a run is held back and materialized only when a content character
+/// follows and still fits, so padding can neither truncate real content nor
+/// leave a result a later trim would shorten.
 #[must_use]
 pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
     // A hostile line must not pre-allocate its whole byte length before the
@@ -115,8 +118,11 @@ pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
     // bytes per kept character.
     let mut clean = String::with_capacity(input.len().min(max_chars.saturating_mul(4)));
     let mut chars = input.chars().peekable();
-    let mut line_break = false;
     let mut out_chars = 0_usize;
+    // A whitespace run collapses to one space and is held back until a
+    // content character proves it is needed, so padding characters never
+    // spend the character budget and no trailing space is ever emitted.
+    let mut pending_space = false;
     while let Some(ch) = chars.next() {
         if out_chars >= max_chars {
             break;
@@ -156,11 +162,11 @@ pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
                 }
                 Some(_) | None => {}
             },
-            '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
-                if !line_break {
-                    clean.push(' ');
-                    line_break = true;
-                    out_chars += 1;
+            // Whitespace is tested before controls: `\x0b`, `\x0c`, and NEL
+            // are both, and they collapse to a space rather than vanish.
+            _ if ch.is_whitespace() => {
+                if !clean.is_empty() {
+                    pending_space = true;
                 }
             }
             '\u{202a}'..='\u{202e}'
@@ -176,13 +182,20 @@ pub fn sanitize_one_line_ui(input: &str, max_chars: usize) -> String {
             | '\u{206a}'..='\u{206f}' => {}
             other if other.is_control() => {}
             other => {
-                line_break = false;
+                // The held space is materialized only when the content
+                // character still fits beside it, so the result never ends in
+                // whitespace and never exceeds `max_chars`.
+                if pending_space && out_chars.saturating_add(1) < max_chars {
+                    clean.push(' ');
+                    out_chars += 1;
+                }
+                pending_space = false;
                 clean.push(other);
                 out_chars += 1;
             }
         }
     }
-    clean.trim().chars().take(max_chars).collect()
+    clean
 }
 
 /// One row of a batched schedule card, numbered from one within its card.
@@ -314,13 +327,10 @@ impl<'de> Deserialize<'de> for PendingApprovalEntry {
         D: serde::Deserializer<'de>,
     {
         let raw = RawPendingApprovalEntry::deserialize(deserializer)?;
-        let mut entry =
+        Ok(
             PendingApprovalEntry::new(raw.request_id, raw.session_key, raw.kind, raw.pattern_key)
-                .with_jobs(raw.jobs.0);
-        if entry.kind == ApprovalKind::Command {
-            entry.jobs = Vec::new();
-        }
-        Ok(entry)
+                .with_jobs(raw.jobs.0),
+        )
     }
 }
 
@@ -371,11 +381,17 @@ impl PendingApprovalEntry {
 
 /// Strip what a waiting entry must never carry, whatever built it.
 ///
-/// Command and unknown-kind cards lose smuggled job rows, and kept rows are
-/// re-sanitized, so deserialized and hand-built queues behave like built ones.
+/// The request id, session key, and approval key collapse to one sanitized
+/// line and the row list is truncated to [`MAX_SCHEDULE_JOBS`], so a
+/// hand-built entry obeys the same bounds as a deserialized one. Command and
+/// unknown-kind cards lose smuggled job rows, and kept rows are re-sanitized.
 fn normalize_entry(entry: &mut PendingApprovalEntry) {
+    entry.request_id = sanitize_one_line_ui(&entry.request_id, MAX_JOB_NAME_CHARS);
+    entry.session_key = sanitize_one_line_ui(&entry.session_key, MAX_JOB_NAME_CHARS);
+    entry.pattern_key = sanitize_one_line_ui(&entry.pattern_key, MAX_JOB_NAME_CHARS);
+    entry.jobs.truncate(MAX_SCHEDULE_JOBS);
     if matches!(entry.kind, ApprovalKind::Command | ApprovalKind::Other) {
-        entry.jobs.clear();
+        entry.jobs = Vec::new();
         return;
     }
     for row in &mut entry.jobs {
@@ -487,14 +503,13 @@ impl<'de> Visitor<'de> for EntriesVisitor {
     {
         let cap = seq.size_hint().unwrap_or(0).min(MAX_QUEUE_ENTRIES);
         let mut entries: Vec<PendingApprovalEntry> = Vec::with_capacity(cap);
+        let mut seen: HashSet<(String, String)> = HashSet::with_capacity(cap);
         while let Some(entry) = seq.next_element::<PendingApprovalEntry>()? {
             if entries.len() >= MAX_QUEUE_ENTRIES {
                 continue;
             }
-            let duplicate = entries.iter().any(|waiting| {
-                waiting.session_key == entry.session_key && waiting.request_id == entry.request_id
-            });
-            if duplicate {
+            let key = (entry.session_key.clone(), entry.request_id.clone());
+            if !seen.insert(key) {
                 continue;
             }
             entries.push(entry);
@@ -1456,6 +1471,29 @@ mod tests {
         assert_eq!(blank.name, "");
         assert_eq!(blank.summary, "");
 
+        // Leading whitespace never spends the character budget, so a long
+        // padded outward key survives instead of truncating to an empty or
+        // optional-looking prefix.
+        let padded_key = " ".repeat(245) + "cron_create_outward";
+        assert_eq!(
+            sanitize_one_line_ui(&padded_key, MAX_JOB_NAME_CHARS),
+            "cron_create_outward"
+        );
+        let padded = PendingApprovalEntry::new(
+            "padded",
+            "s",
+            ApprovalKind::Schedule,
+            sanitize_one_line_ui(&padded_key, MAX_JOB_NAME_CHARS),
+        );
+        assert!(
+            !padded.is_optional_card(),
+            "padded outward key lost its force"
+        );
+        assert_eq!(
+            sanitize_one_line_ui(&(" ".repeat(128) + "Release"), MAX_JOB_NAME_CHARS),
+            "Release"
+        );
+
         // Length is bounded by characters, not bytes: truncation lands on the
         // multibyte character boundary.
         let bounded = ScheduleJobRow::new(
@@ -1470,6 +1508,54 @@ mod tests {
         // resets all disappear without leaving payload text.
         assert_eq!(sanitize_one_line_ui("a\x1b]8;;https://x\x1b\\b", 64), "ab");
         assert_eq!(sanitize_one_line_ui("\x1b(B\x1b7ok", 64), "ok");
+    }
+
+    #[test]
+    fn whitespace_padding_cannot_spend_the_character_budget() {
+        // The audit payload: an 11-character prefix, 245 padding spaces, and
+        // an 8-character suffix. Counting the spaces against the 256-character
+        // budget used to drop the suffix and trim the remainder back to the
+        // optional `cron_create` key; the run now collapses to one space and
+        // the full content survives.
+        let padded = format!("{}cron_create{}_outward", " ".repeat(11), " ".repeat(245));
+        assert_eq!(
+            sanitize_one_line_ui(&padded, MAX_JOB_NAME_CHARS),
+            "cron_create _outward"
+        );
+        let card = PendingApprovalEntry::new(
+            "req",
+            "s",
+            ApprovalKind::Schedule,
+            sanitize_one_line_ui(&padded, MAX_JOB_NAME_CHARS),
+        );
+        assert!(
+            !card.is_optional_card(),
+            "whitespace padding downgraded a required card"
+        );
+
+        // Trailing padding never appears and never survives a later trim:
+        // sanitizing is stable and idempotent.
+        let padded_tail = format!("cron_create{}", " ".repeat(300));
+        let trimmed = sanitize_one_line_ui(&padded_tail, MAX_JOB_NAME_CHARS);
+        assert_eq!(trimmed, "cron_create");
+        assert_eq!(sanitize_one_line_ui(&trimmed, MAX_JOB_NAME_CHARS), trimmed);
+        assert!(!trimmed.ends_with(' '));
+
+        // Leading, internal, and trailing padding all collapse or vanish.
+        let mixed = format!(
+            "{}mid{}end{}",
+            " ".repeat(12),
+            " ".repeat(40),
+            " ".repeat(12)
+        );
+        assert_eq!(sanitize_one_line_ui(&mixed, 64), "mid end");
+
+        // A run that reaches the budget is cut on the content boundary, never
+        // on padding, so the result never ends in whitespace.
+        let tight = sanitize_one_line_ui(&("ab".repeat(200) + " " + "cd"), 64);
+        assert_eq!(tight, "ab".repeat(32));
+        assert!(!tight.ends_with(' '));
+        assert_eq!(tight.chars().count(), 64);
     }
 
     #[test]
@@ -1495,6 +1581,50 @@ mod tests {
             .unwrap_or_else(|| panic!("no cleaned row"));
         assert_eq!(cleaned.name, "bad name");
         assert_eq!(cleaned.summary, "summary line");
+    }
+
+    #[test]
+    fn enqueue_normalizes_hand_built_metadata_and_caps_job_rows() {
+        // A hand-built entry skips every builder, so `enqueue` must apply the
+        // same bounds and sanitization a deserialized entry receives: bounded
+        // sanitized identifiers, at most `MAX_SCHEDULE_JOBS` re-sanitized rows,
+        // and no padding downgrade of the approval key.
+        let rows: Vec<ScheduleJobRow> = (0..MAX_SCHEDULE_JOBS + 10)
+            .map(|n| ScheduleJobRow {
+                index: n,
+                name: format!("\u{1b}[31mjob-{n}\nline"),
+                summary: "s\u{202e}ummary\u{2028}line".to_owned(),
+            })
+            .collect();
+        let hand_built = PendingApprovalEntry {
+            request_id: format!("\n{}", "r".repeat(MAX_JOB_NAME_CHARS + 5)),
+            session_key: " s\nkey ".to_owned(),
+            kind: ApprovalKind::Schedule,
+            pattern_key: format!("{}cron_create_outward", " ".repeat(300)),
+            jobs: rows,
+        };
+        let mut queue = PendingApprovalQueue::default();
+        queue.enqueue(hand_built);
+        let card = queue
+            .entries()
+            .first()
+            .unwrap_or_else(|| panic!("no cleaned entry"));
+        assert_eq!(card.request_id, "r".repeat(MAX_JOB_NAME_CHARS));
+        assert_eq!(card.session_key, "s key");
+        assert_eq!(card.pattern_key, "cron_create_outward");
+        assert!(
+            !card.is_optional_card(),
+            "hand-built padded outward key became optional"
+        );
+        assert_eq!(card.jobs.len(), MAX_SCHEDULE_JOBS);
+        assert_eq!(
+            card.jobs.first().map(|row| row.name.as_str()),
+            Some("job-0 line")
+        );
+        assert_eq!(
+            card.jobs.last().map(|row| row.summary.as_str()),
+            Some("summary line")
+        );
     }
 
     #[test]

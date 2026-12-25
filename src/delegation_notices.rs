@@ -4,8 +4,7 @@
 //! failure notice while siblings still run, a consolidated batch block when
 //! the whole unit finishes, and one CLI completion line per child. Every
 //! surface numbers a task by the call-wide index its dispatch manifest
-//! preserved, keeps the manifest key next to it, and says why a task that
-//! never started never ran.
+//! preserved and says why a task that never started never ran.
 
 use std::fmt::Write as _;
 
@@ -21,28 +20,12 @@ const MAX_NEVER_STARTED_CHARS: usize = 160;
 /// Maximum characters of failure detail inlined into an early notice.
 const MAX_FAILURE_ERROR_CHARS: usize = 400;
 
-/// The fail-fast trigger of one unit's group: which task's failure cancelled
-/// the rest.
-#[allow(clippy::struct_field_names)]
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct FailFastTrigger {
-    /// Call-wide index of the task whose failure triggered the stop.
-    pub trigger_task_index: usize,
-    /// Manifest key of the triggering task, when it carried one.
-    pub trigger_key: Option<String>,
-    /// Status the triggering task failed with.
-    pub trigger_status: Option<String>,
-}
-
 /// One finished task entry as the parent's result carries it.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub(crate) struct TaskOutcomeEntry {
     /// Call-wide dispatch position; a seeded interactive dispatch keeps it.
     #[serde(default)]
     pub task_index: Option<usize>,
-    /// Manifest key, when the dispatch carried one.
-    #[serde(default)]
-    pub key: Option<String>,
     /// Terminal status.
     #[serde(default)]
     pub status: Option<String>,
@@ -64,9 +47,6 @@ pub(crate) struct TaskOutcomeEntry {
     /// Wall-clock seconds the task ran.
     #[serde(default)]
     pub duration_seconds: Option<u64>,
-    /// Call-wide index of the task whose failure asked this one to stop.
-    #[serde(default)]
-    pub cancel_requested_by: Option<usize>,
 }
 
 impl TaskOutcomeEntry {
@@ -117,52 +97,14 @@ pub(crate) struct BatchDelegationNotice {
     pub goals: Vec<String>,
     /// This unit's settled tasks.
     pub results: Vec<TaskOutcomeEntry>,
-    /// The group's fail-fast trigger, when one fired.
-    pub fail_fast: Option<FailFastTrigger>,
     /// Unit-level failure, when nothing ran.
     pub error: Option<String>,
 }
 
-/// The lines explaining a batch's fail-fast trigger, or none.
-///
-/// The trigger names which task's failure cancelled the group's queued tasks
-/// and asked its running ones to stop, while the finished results below are
-/// kept.
-///
-/// Called by [`format_batch_delegation`] and, once the agent-side fan-out join
-/// (the rolling-window delegation wave) feeds these surfaces, by the CLI
-/// notice path directly.
-#[allow(dead_code)]
-pub(crate) fn fail_fast_lines(trigger: Option<&FailFastTrigger>) -> Vec<String> {
-    let Some(trigger) = trigger else {
-        return Vec::new();
-    };
-    let key = trigger
-        .trigger_key
-        .as_deref()
-        .filter(|key| !key.trim().is_empty())
-        .map_or_default(|key| format!(" (key={key})"));
-    let status = trigger
-        .trigger_status
-        .as_deref()
-        .unwrap_or("?")
-        .trim()
-        .replace('\n', " ");
-    let index = trigger.trigger_task_index + 1;
-    vec![
-        String::new(),
-        format!(
-            "fail_fast: task {index}{key} failed (status={status}), so this group's queued tasks were cancelled \
-             and its running ones asked to stop. Finished results below are kept."
-        ),
-    ]
-}
-
 /// One child's early failure notice inside a still-running fan-out.
 ///
-/// The CLI surfaces this while the producing fan-out join (the rolling-window
-/// delegation wave) is still landing; the contract and its rendering are
-/// fixed here.
+/// The CLI surfaces this while the producing fan-out join is still landing;
+/// the contract and its rendering are fixed here.
 #[allow(dead_code)]
 pub(crate) fn format_task_failure_notice(
     delegation_id: &str,
@@ -197,9 +139,6 @@ so you can re-dispatch or investigate now instead of then."
     if !goal.trim().is_empty() {
         lines.push(format!("Task: {goal}"));
     }
-    if let Some(key) = entry.key.as_deref().filter(|key| !key.trim().is_empty()) {
-        lines.push(format!("Key: {key}"));
-    }
     lines.push(status_line);
     lines
         .into_iter()
@@ -210,9 +149,8 @@ so you can re-dispatch or investigate now instead of then."
 
 /// The consolidated block for a fan-out unit that finished as one unit.
 ///
-/// The CLI surfaces this while the producing fan-out join (the rolling-window
-/// delegation wave) is still landing; the contract and its rendering are
-/// fixed here.
+/// The CLI surfaces this while the producing fan-out join is still landing;
+/// the contract and its rendering are fixed here.
 #[allow(dead_code)]
 pub(crate) fn format_batch_delegation(notice: &BatchDelegationNotice) -> String {
     let n = notice
@@ -244,22 +182,12 @@ Any other units from the same delegate_task call report separately as they finis
         }
         return lines.join("\n");
     }
-    // The fail-fast trigger explains the per-task wall before it: which
-    // task's failure cancelled the queued tasks and asked running ones to
-    // stop, while finished results below are kept.
-    lines.extend(fail_fast_lines(notice.fail_fast.as_ref()));
     let mut results: Vec<&TaskOutcomeEntry> = notice.results.iter().collect();
     results.sort_by_key(|result| result.resolved_task_index());
     for result in results {
         lines.push(String::new());
         lines.push(batch_task_header(result, &notice.goals, n));
         lines.extend(batch_task_body(result));
-        if let Some(by) = result.cancel_requested_by {
-            lines.push(format!(
-                "It was asked to stop because task {} failed and the call set fail_fast.",
-                by + 1
-            ));
-        }
     }
     lines.join("\n")
 }
@@ -277,9 +205,6 @@ fn batch_task_header(result: &TaskOutcomeEntry, goals: &[String], n: usize) -> S
         let _ = write!(header, ": {goal}");
     }
     let _ = write!(header, "  (status={}", result.status_text());
-    if let Some(key) = result.key.as_deref().filter(|key| !key.trim().is_empty()) {
-        let _ = write!(header, ", key={key}");
-    }
     if let Some(calls) = result.api_calls {
         let _ = write!(header, ", api_calls={calls}");
     }
@@ -391,10 +316,9 @@ mod tests {
     }
 
     #[test]
-    fn a_single_task_failure_notice_names_its_key() {
+    fn a_single_task_failure_notice_names_its_task_and_status() {
         let result = TaskOutcomeEntry {
             task_index: Some(1),
-            key: Some("beta".to_owned()),
             status: Some("error".to_owned()),
             error: Some("the model refused".to_owned()),
             duration_seconds: Some(12),
@@ -411,77 +335,26 @@ mod tests {
             "{notice}"
         );
         assert!(notice.contains("Task: second goal"), "{notice}");
-        assert!(notice.contains("Key: beta"), "{notice}");
         assert!(notice.contains("Status: error   Duration: 12s"), "{notice}");
         assert!(notice.contains("Error: the model refused"), "{notice}");
     }
 
     #[test]
-    fn a_single_task_failure_notice_omits_an_absent_key() {
-        let notice =
-            format_task_failure_notice("deleg-8", &entry("failed", 0), &["goal".to_owned()], 1);
-        assert!(!notice.contains("Key:"), "{notice}");
-    }
-
-    #[test]
-    fn fail_fast_lines_name_the_triggering_task_key_and_status() {
-        let trigger = FailFastTrigger {
-            trigger_task_index: 2,
-            trigger_key: Some("gamma".to_owned()),
-            trigger_status: Some("error".to_owned()),
-        };
-        let lines = fail_fast_lines(Some(&trigger));
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "");
-        assert!(
-            lines[1].starts_with(
-                "fail_fast: task 3 (key=gamma) failed (status=error), so this group's queued tasks"
-            ),
-            "{}",
-            lines[1]
-        );
-        assert!(
-            lines[1].ends_with("Finished results below are kept."),
-            "{}",
-            lines[1]
-        );
-
-        let bare = FailFastTrigger {
-            trigger_task_index: 0,
-            ..FailFastTrigger::default()
-        };
-        let lines = fail_fast_lines(Some(&bare));
-        assert!(
-            lines[1].contains("fail_fast: task 1 failed (status=?)"),
-            "{}",
-            lines[1]
-        );
-        assert_eq!(fail_fast_lines(None), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_batch_header_carries_key_api_calls_and_duration() {
+    fn a_batch_header_carries_api_calls_and_duration() {
         let notice = BatchDelegationNotice {
             delegation_id: "deleg-9".to_owned(),
             goals: vec!["alpha goal".to_owned(), "beta goal".to_owned()],
             results: vec![
                 TaskOutcomeEntry {
                     task_index: Some(1),
-                    key: Some("beta".to_owned()),
                     status: Some("error".to_owned()),
                     error: Some("boom".to_owned()),
                     api_calls: Some(4),
                     duration_seconds: Some(7),
-                    cancel_requested_by: Some(0),
                     ..TaskOutcomeEntry::default()
                 },
                 entry("completed", 0),
             ],
-            fail_fast: Some(FailFastTrigger {
-                trigger_task_index: 0,
-                trigger_status: Some("error".to_owned()),
-                ..FailFastTrigger::default()
-            }),
             error: None,
         };
         let rendered = format_batch_delegation(&notice);
@@ -490,18 +363,7 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered
-                .contains("fail_fast: task 1 failed (status=error), so this group's queued tasks"),
-            "{rendered}"
-        );
-        assert!(
-            rendered
-                .contains("✗ TASK 2/2: beta goal  (status=error, key=beta, api_calls=4, 7s) ---"),
-            "{rendered}"
-        );
-        assert!(
-            rendered
-                .contains("It was asked to stop because task 1 failed and the call set fail_fast."),
+            rendered.contains("✗ TASK 2/2: beta goal  (status=error, api_calls=4, 7s) ---"),
             "{rendered}"
         );
         assert!(
@@ -530,7 +392,7 @@ mod tests {
         let never_started = TaskOutcomeEntry {
             task_index: Some(4),
             status: Some("cancelled".to_owned()),
-            error: Some("task 1 failed and the call set fail_fast".to_owned()),
+            error: Some("Stopped before it started.".to_owned()),
             not_started: true,
             duration_seconds: Some(0),
             ..TaskOutcomeEntry::default()
@@ -538,7 +400,7 @@ mod tests {
         let line = child_completion_line(&never_started, "run the audits", 5, Some("set 1"));
         assert_eq!(
             line,
-            "✗ [set 1 · 5/5] run the audits  (0s) - task 1 failed and the call set fail_fast"
+            "✗ [set 1 · 5/5] run the audits  (0s) - Stopped before it started."
         );
     }
 

@@ -39,11 +39,13 @@ use std::fmt;
 use std::fs::{File, Metadata};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(all(test, target_os = "linux"))]
+use std::sync::atomic::AtomicU32;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use sha2::{Digest, Sha256};
 
 use crate::frontmatter::{frontmatter_block, may_declare_name};
 
@@ -135,8 +137,8 @@ pub const fn device_minor(device: u64) -> u32 {
 ///
 /// # Errors
 ///
-/// Returns the read error when the Linux mount table cannot be read, is
-/// oversized, or is not valid UTF-8.
+/// Returns the read error when the Linux mount table cannot be read or is
+/// oversized. Non-UTF-8 mount paths are replaced lossily.
 pub fn filesystem_type(path: &Path, st_dev: u64) -> io::Result<Option<String>> {
     #[cfg(target_os = "linux")]
     {
@@ -188,9 +190,10 @@ pub fn fs_type_from_mountinfo(table: &str, major: u32, minor: u32) -> Option<Str
 
 /// Read the Linux mount table with a bounded reader.
 ///
-/// An open or read failure, a table over [`MOUNTINFO_MAX_BYTES`], and a table
-/// that is not valid UTF-8 are all errors: an unreadable table must be treated
-/// as untrusted rather than unknown, and never cached as a verdict.
+/// An open or read failure and a table over [`MOUNTINFO_MAX_BYTES`] are
+/// errors: an unreadable table must be treated as untrusted rather than
+/// unknown, and never cached as a verdict. Unrelated non-UTF-8 mount paths
+/// cannot disable detection because decoding replaces invalid sequences.
 fn read_mountinfo_bounded_at(path: &Path) -> io::Result<String> {
     let file = File::open(path)?;
     let mut bytes = Vec::new();
@@ -201,7 +204,7 @@ fn read_mountinfo_bounded_at(path: &Path) -> io::Result<String> {
             "mount table exceeds the bounded read limit",
         ));
     }
-    String::from_utf8(bytes).map_err(|_| io::Error::other("mount table is not valid UTF-8"))
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Injectable provider of the host's mount-table change generation.
@@ -216,55 +219,54 @@ pub trait MountTableWatch: Send + Sync {
     fn generation(&self) -> Option<u64>;
 }
 
-/// One transactional snapshot of the mount-table watch.
+/// One process-owned mount descriptor and its generation.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Default)]
 struct MountWatchState {
-    /// Full SHA-256 digest of the last table read.
-    digest: Option<[u8; 32]>,
-    /// Monotonic generation advanced on every table or process change.
+    /// The open mount table whose poll events drive this generation.
+    #[cfg(target_os = "linux")]
+    mountinfo: Option<std::os::fd::OwnedFd>,
+    /// Monotonic generation advanced on every reported event or process change.
     generation: u64,
 }
 
 /// Number of independent state slots a fork may rotate through.
-const MOUNT_WATCH_SLOTS: usize = 8;
+const MOUNT_WATCH_SLOTS: usize = 16;
 
 /// Transactional watch over the Linux `/proc/self/mountinfo` table.
 ///
-/// Every [`generation`](MountTableWatch::generation) call reads the table with
-/// the bounded reader, digests it, and then compares and updates the digest
-/// and generation inside one critical section. A digest change bumps the
-/// counter, and the kernel allocates fresh mount IDs for every new mount, so
-/// two different mount tables never share a digest while an unchanged table
-/// keeps the counter stable. Because the comparison, the digest update, and
-/// the increment land together, no caller can observe a new digest paired with
-/// an old generation. A table that cannot be read reports `None` (no signal),
-/// which callers treat as fail-closed, and non-Linux targets have no `/proc`
-/// mount table at all, so they always report `None`.
+/// Linux raises `POLLPRI` on an open mountinfo descriptor after a mount or
+/// unmount, and the zero-timeout poll that reports the event consumes it, as
+/// documented by `proc(5)`. No table read, digest, seek, or re-open is needed
+/// to re-arm the notification. The first open advances the generation, every
+/// reported `POLLPRI | POLLERR` advances it again, and a failed open or poll
+/// reports `None` so callers fail closed.
 ///
 /// A fork inherits every mutex in the parent's locked state, so a child whose
-/// PID differs from `owner_pid` never touches the parent's slot. Instead it
-/// rotates to a fresh slot claimed with a non-blocking
-/// [`try_lock`](Mutex::try_lock), initializes it from the monotonic
-/// `latest_generation`, and only then does it read the table. The process id
-/// is checked before any lock, so a child can never wedge on a mutex the
-/// parent held across `fork()`.
+/// PID differs never touches the parent's slot. It allocates a unique unused
+/// slot before initializing it, then publishes its PID and slot in one atomic
+/// `compare_exchange`. A losing thread only touched its private unpublished
+/// slot, and a child can never observe its PID paired with the parent's slot.
+/// The PID check happens before any lock, so a child cannot wedge on a mutex
+/// the parent held across `fork()`.
 ///
 /// The watch mutex is recovered after a panic (`PoisonError::into_inner`), so
-/// one failed reader cannot disable mount tracking for the whole process.
+/// one failed caller cannot disable mount tracking for the whole process.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 pub struct ProcMountinfoWatch {
     mountinfo_path: PathBuf,
-    /// Process that owns the currently active slot.
-    owner_pid: AtomicU32,
-    /// Index into `slots` of the state this process may lock.
-    active_slot: AtomicUsize,
+    /// Owning process in the high 32 bits and active slot in the low 32 bits.
+    owner_and_active_slot: AtomicU64,
+    /// Next never-published slot index, claimed before slot initialization.
+    allocated_slots: AtomicUsize,
     /// Newest generation published by any slot, monotonic across forks.
     latest_generation: AtomicU64,
     /// Independent state slots; a forked child switches to a fresh one so it
     /// never inherits a mutex the parent held across `fork()`.
     slots: [Mutex<MountWatchState>; MOUNT_WATCH_SLOTS],
     /// Test-only process id override used to simulate a fork deterministically.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pid_override: AtomicU32,
 }
 
@@ -284,17 +286,18 @@ impl ProcMountinfoWatch {
         let pid = std::process::id();
         Self {
             mountinfo_path: PathBuf::from(MOUNTINFO_PATH),
-            owner_pid: AtomicU32::new(pid),
-            active_slot: AtomicUsize::new(0),
+            owner_and_active_slot: AtomicU64::new(u64::from(pid) << 32),
+            allocated_slots: AtomicUsize::new(1),
             latest_generation: AtomicU64::new(0),
             slots: std::array::from_fn(|_| Mutex::new(MountWatchState::default())),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             pid_override: AtomicU32::new(pid),
         }
     }
 
     /// The process id used to detect a fork before any lock is taken.
-    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unused_self)]
     fn current_pid(&self) -> u32 {
         #[cfg(test)]
         {
@@ -307,7 +310,7 @@ impl ProcMountinfoWatch {
     }
 
     /// The process-wide shared watch over the live mount table, so every cache
-    /// in this process derives its generations from one reader.
+    /// in this process derives its generations from one descriptor.
     #[must_use]
     pub fn shared() -> Arc<Self> {
         Arc::clone(&SHARED_PROC_MOUNTINFO_WATCH)
@@ -325,98 +328,129 @@ impl ProcMountinfoWatch {
     /// Override the owning and current process ids to model a fork.
     #[cfg(all(test, target_os = "linux"))]
     fn set_pids(&self, owner_pid: u32, current_pid: u32) {
-        self.owner_pid.store(owner_pid, Ordering::SeqCst);
+        let (_, active_slot) =
+            split_owner_and_slot(self.owner_and_active_slot.load(Ordering::Acquire));
+        let Some(observed) = pack_owner_and_slot(owner_pid, active_slot) else {
+            return;
+        };
+        self.owner_and_active_slot.store(observed, Ordering::SeqCst);
         self.pid_override.store(current_pid, Ordering::SeqCst);
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    fn snapshot(&self) -> (Option<[u8; 32]>, u64) {
-        let slot = self.active_slot.load(Ordering::Acquire);
+    fn snapshot(&self) -> (u32, usize, u64, bool) {
+        let (owner, slot) =
+            split_owner_and_slot(self.owner_and_active_slot.load(Ordering::Acquire));
         let Some(mutex) = self.slots.get(slot) else {
-            return (None, 0);
+            return (owner, slot, 0, false);
         };
         let state = mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (state.digest, state.generation)
+        (owner, slot, state.generation, state.mountinfo.is_some())
     }
-}
 
-impl MountTableWatch for ProcMountinfoWatch {
-    fn generation(&self) -> Option<u64> {
-        if !cfg!(target_os = "linux") {
-            return None;
-        }
-        // Read the process id before touching any lock. A forked child that
-        // inherited a lock the parent held across `fork()` must not block on
-        // it, so the PID check happens first.
+    #[cfg(target_os = "linux")]
+    fn poll_generation(&self) -> Option<u64> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use rustix::fs::{Mode, OFlags};
+
         let current_pid = self.current_pid();
-        let observed_pid = self.owner_pid.load(Ordering::Acquire);
+        let observed = self.owner_and_active_slot.load(Ordering::Acquire);
+        let (observed_pid, _) = split_owner_and_slot(observed);
         if current_pid != observed_pid {
-            // This process is a fork child. Advance to a fresh slot instead of
-            // ever locking the parent's slot.
-            let next_slot = self.active_slot.load(Ordering::Acquire).saturating_add(1);
-            if next_slot >= self.slots.len() {
-                // Every slot is used: fail closed, never trust a stale stamp.
+            let next_slot = self.allocated_slots.fetch_add(1, Ordering::AcqRel);
+            if next_slot >= MOUNT_WATCH_SLOTS {
                 return None;
             }
-            let next_generation = self
-                .latest_generation
-                .load(Ordering::Acquire)
-                .saturating_add(1);
-            // A fresh `try_lock` claims the new slot and fails closed if a
-            // strange fork chain ever left it contended.
             let Ok(mut fresh) = self.slots[next_slot].try_lock() else {
                 return None;
             };
-            fresh.digest = None;
-            fresh.generation = next_generation;
+            *fresh = MountWatchState::default();
+            let desired = pack_owner_and_slot(current_pid, next_slot)?;
             let switched = self
-                .owner_pid
-                .compare_exchange(
-                    observed_pid,
-                    current_pid,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
+                .owner_and_active_slot
+                .compare_exchange(observed, desired, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok();
-            if switched {
-                self.active_slot.store(next_slot, Ordering::Release);
-            }
             drop(fresh);
             if !switched {
                 return None;
             }
         }
-        let slot = self.active_slot.load(Ordering::Acquire);
-        let mutex = self.slots.get(slot)?;
-        // The read and the state update share one lock, so a table snapshot,
-        // its digest, and the generation it implies can never be split across
-        // two critical sections.
-        let mut state = mutex
+
+        let (_, slot) = split_owner_and_slot(self.owner_and_active_slot.load(Ordering::Acquire));
+        let mut state = self
+            .slots
+            .get(slot)?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let table = read_mountinfo_bounded_at(&self.mountinfo_path).ok()?;
-        let digest = mountinfo_digest(table.as_bytes());
-        if state.digest != Some(digest) {
-            state.digest = Some(digest);
-            state.generation = state.generation.wrapping_add(1);
+        if state.mountinfo.is_none() {
+            let mountinfo = rustix::fs::open(
+                &self.mountinfo_path,
+                OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
+            let generation = self
+                .latest_generation
+                .load(Ordering::Acquire)
+                .checked_add(1)?;
+            state.mountinfo = Some(mountinfo);
+            state.generation = generation;
+            self.latest_generation
+                .fetch_max(generation, Ordering::AcqRel);
         }
-        self.latest_generation
-            .store(state.generation, Ordering::Release);
+
+        let polled = {
+            let mountinfo = state.mountinfo.as_ref()?;
+            let mut descriptors = [PollFd::new(mountinfo, PollFlags::PRI | PollFlags::ERR)];
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let result = poll(&mut descriptors, Some(&timeout));
+            let events = descriptors[0].revents();
+            result.map(|_| events)
+        };
+        let Ok(events) = polled else {
+            state.mountinfo = None;
+            return None;
+        };
+        if events.intersects(PollFlags::PRI | PollFlags::ERR) {
+            let generation = state.generation.checked_add(1)?;
+            state.generation = generation;
+            self.latest_generation
+                .fetch_max(generation, Ordering::AcqRel);
+        }
         Some(state.generation)
     }
 }
 
-/// Full SHA-256 digest of a mount table.
-///
-/// The kernel writes a fresh mount ID on every mount, so equal digests mean
-/// the same set of mounts: content identity is the change signal.
-fn mountinfo_digest(table: &[u8]) -> [u8; 32] {
-    let digest = Sha256::digest(table);
-    let mut bytes = [0_u8; 32];
-    bytes.copy_from_slice(digest.as_slice());
-    bytes
+#[cfg(target_os = "linux")]
+fn pack_owner_and_slot(owner_pid: u32, slot: usize) -> Option<u64> {
+    let slot = u32::try_from(slot).ok()?;
+    Some((u64::from(owner_pid) << 32) | u64::from(slot))
+}
+
+#[cfg(target_os = "linux")]
+fn split_owner_and_slot(packed: u64) -> (u32, usize) {
+    let owner = u32::try_from(packed >> 32).unwrap_or(u32::MAX);
+    let slot = u32::try_from(packed & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    let slot = usize::try_from(slot).unwrap_or(usize::MAX);
+    (owner, slot)
+}
+
+impl MountTableWatch for ProcMountinfoWatch {
+    fn generation(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            self.poll_generation()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
 }
 
 /// A stable file identity and timestamp stamp used for cache validation.
@@ -747,6 +781,9 @@ impl DeclaredNameStatCache {
             // Unreadable mount table: untrusted now, resolved again next time.
             Err(_) => return false,
         };
+        if self.mount_watch.generation() != Some(current) {
+            return false;
+        }
         let mut state = self.state_lock();
         if state.generation == generation {
             if state.devices.len() >= DEVICE_VERDICTS_MAX {
@@ -1605,6 +1642,38 @@ mod tests {
     }
 
     #[test]
+    fn a_mount_change_during_device_resolution_is_not_returned_or_retained() {
+        #[derive(Debug)]
+        struct ChangingResolver {
+            watch: Arc<TestWatch>,
+            calls: AtomicUsize,
+        }
+
+        impl FilesystemTypeResolver for ChangingResolver {
+            fn filesystem_type(&self, _path: &Path, _st_dev: u64) -> io::Result<Option<String>> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.watch.set(Some(2));
+                }
+                Ok(Some("ext4".to_owned()))
+            }
+        }
+
+        let watch = Arc::new(TestWatch::new(Some(1)));
+        let resolver = Arc::new(ChangingResolver {
+            watch: watch.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let clock = Arc::new(TestClock::new(SystemTime::now()));
+        let cache = DeclaredNameStatCache::with_components(resolver.clone(), clock, watch);
+
+        assert!(!cache.device_stamps_trusted(Path::new("/a"), 7, 1));
+        assert_eq!(cache.device_count(), 0);
+        assert!(cache.device_stamps_trusted(Path::new("/a"), 7, 2));
+        assert_eq!(cache.device_count(), 1);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn a_device_resolution_racing_clear_is_not_retained() {
         let clock = Arc::new(TestClock::new(SystemTime::now()));
         let resolver = Arc::new(ClearingResolver::new());
@@ -1849,6 +1918,24 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_decoding_replaces_unrelated_non_utf8_paths() -> TestResult {
+        let directory = tempdir()?;
+        let table = directory.path().join("mountinfo");
+        std::fs::write(
+            &table,
+            b"22 1 8:1 / /bad-\xff-path rw - ext4 /dev/root rw\n",
+        )?;
+        let decoded = read_mountinfo_bounded_at(&table)?;
+        assert!(decoded.contains("bad-\u{fffd}-path"));
+        assert_eq!(
+            fs_type_from_mountinfo(&decoded, 8, 1).as_deref(),
+            Some("ext4")
+        );
+        Ok(())
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_filesystem_type_fails_closed() {
@@ -1857,73 +1944,38 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn mount_watch_tracks_mountinfo_content_changes() -> TestResult {
+    fn regular_files_provide_a_stable_test_watch_without_text_hashing() -> TestResult {
         let directory = tempdir()?;
         let table = directory.path().join("mountinfo");
         std::fs::write(&table, "22 1 8:1 / / rw - ext4 /dev/root rw\n")?;
         let watch = ProcMountinfoWatch::with_mountinfo_path(table.clone());
 
-        // The first call gives this process its own generation.
-        let first = watch.generation();
-        assert_eq!(first, Some(1));
-        assert_eq!(watch.generation(), first);
-
-        // A new mount gets fresh mount IDs, so the table text changes.
-        std::fs::write(&table, "23 1 8:1 / / rw - ext4 /dev/root rw\n")?;
-        let second = watch.generation();
-        assert!(second > first);
-        // Identical content again: the counter is stable.
-        assert_eq!(watch.generation(), second);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn mount_watch_advances_digest_and_generation_together() -> TestResult {
-        let directory = tempdir()?;
-        let table = directory.path().join("mountinfo");
-        let first_table = "22 1 8:1 / / rw - ext4 /dev/root rw\n";
-        let second_table = "23 1 8:1 / / rw - ext4 /dev/root rw\n";
-        std::fs::write(&table, first_table)?;
-        let watch = ProcMountinfoWatch::with_mountinfo_path(table.clone());
-
         assert_eq!(watch.generation(), Some(1));
+        assert_eq!(watch.generation(), Some(1));
+        std::fs::write(&table, "23 1 8:1 / / rw - ext4 /dev/root rw\n")?;
         assert_eq!(
-            watch.snapshot(),
-            (Some(mountinfo_digest(first_table.as_bytes())), 1)
+            watch.generation(),
+            Some(1),
+            "regular files do not emit the kernel mountinfo notification"
         );
-
-        std::fs::write(&table, second_table)?;
-        assert_eq!(watch.generation(), Some(2));
-        assert_eq!(
-            watch.snapshot(),
-            (Some(mountinfo_digest(second_table.as_bytes())), 2)
-        );
-
-        // An unchanged table moves neither the digest nor the generation.
-        assert_eq!(watch.generation(), Some(2));
-        assert_eq!(
-            watch.snapshot(),
-            (Some(mountinfo_digest(second_table.as_bytes())), 2)
-        );
+        let (owner, slot, generation, has_descriptor) = watch.snapshot();
+        assert_eq!(owner, std::process::id());
+        assert_eq!((slot, generation, has_descriptor), (0, 1, true));
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn concurrent_mount_watch_calls_never_pair_a_new_digest_with_an_old_generation() -> TestResult {
+    fn concurrent_fork_transition_publishes_pid_and_slot_without_regression() -> TestResult {
         use std::sync::Barrier;
 
         let directory = tempdir()?;
         let table = directory.path().join("mountinfo");
-        let first_table = "22 1 8:1 / / rw - ext4 /dev/root rw\n";
-        let second_table = "23 1 8:1 / / rw - ext4 /dev/root rw\n";
-        std::fs::write(&table, first_table)?;
-        let watch = Arc::new(ProcMountinfoWatch::with_mountinfo_path(table.clone()));
+        std::fs::write(&table, "22 1 8:1 / / rw - ext4 /dev/root rw\n")?;
+        let watch = Arc::new(ProcMountinfoWatch::with_mountinfo_path(table));
         assert_eq!(watch.generation(), Some(1));
+        watch.set_pids(1_000, 2_000);
 
-        std::fs::write(&table, second_table)?;
-        let second_digest = mountinfo_digest(second_table.as_bytes());
         let threads = 8;
         let barrier = Arc::new(Barrier::new(threads));
         let mut handles = Vec::with_capacity(threads);
@@ -1932,18 +1984,21 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                let observed = watch.generation();
-                let (digest, generation) = watch.snapshot();
-                (observed, digest, generation)
+                watch.generation()
             }));
         }
+        let mut successful = 0;
         for handle in handles {
-            let (observed, digest, generation) =
-                handle.join().map_err(|_| "mount watch thread panicked")?;
-            assert_eq!(observed, Some(2));
-            assert_eq!(digest, Some(second_digest));
-            assert_eq!(generation, 2);
+            let observed = handle.join().map_err(|_| "mount watch thread panicked")?;
+            assert!(observed.is_none_or(|generation| generation == 2));
+            successful += usize::from(observed.is_some());
         }
+        assert!(successful > 0);
+        let (owner, slot, generation, has_descriptor) = watch.snapshot();
+        assert_eq!(owner, 2_000);
+        assert!(slot > 0 && slot < MOUNT_WATCH_SLOTS);
+        assert_eq!((generation, has_descriptor), (2, true));
+        assert_eq!(watch.generation(), Some(2));
         Ok(())
     }
 
@@ -1952,18 +2007,10 @@ mod tests {
     fn forked_child_never_blocks_on_a_parent_held_slot() -> TestResult {
         let directory = tempdir()?;
         let table = directory.path().join("mountinfo");
-        let first_table = "22 1 8:1 / / rw - ext4 /dev/root rw\n";
-        let second_table = "23 1 8:1 / / rw - ext4 /dev/root rw\n";
-        std::fs::write(&table, first_table)?;
+        std::fs::write(&table, "22 1 8:1 / / rw - ext4 /dev/root rw\n")?;
         let watch = Arc::new(ProcMountinfoWatch::with_mountinfo_path(table.clone()));
         let parent_generation = watch.generation().ok_or("parent generation missing")?;
-        assert_eq!(
-            watch.snapshot(),
-            (
-                Some(mountinfo_digest(first_table.as_bytes())),
-                parent_generation
-            )
-        );
+        assert_eq!(parent_generation, 1);
 
         // Simulate a fork at the exact instant a parent thread holds slot 0
         // inside `generation()`.
@@ -1983,32 +2030,24 @@ mod tests {
         };
         locked_rx.recv().map_err(|_| "slot holder never locked")?;
 
-        // The child must finish without ever touching the parent's slot.
         let child_generation = watch
             .generation()
             .ok_or("forked child lost its mount signal")?;
-        assert!(
-            child_generation > parent_generation,
-            "child generation {child_generation} must advance past {parent_generation}"
-        );
-
-        // The child's later calls stay transactional on its own fresh slot.
+        assert_eq!(child_generation, parent_generation + 1);
         assert_eq!(watch.generation(), Some(child_generation));
         assert_eq!(
             watch.snapshot(),
-            (
-                Some(mountinfo_digest(first_table.as_bytes())),
-                child_generation
-            )
+            (2_000, 1, child_generation, true),
+            "the child PID and its fresh slot must be published together"
         );
-        std::fs::write(&table, second_table)?;
-        let advanced = watch.generation().ok_or("child mount signal lost")?;
-        assert_eq!(advanced, child_generation.wrapping_add(1));
-        assert_eq!(
-            watch.snapshot(),
-            (Some(mountinfo_digest(second_table.as_bytes())), advanced)
-        );
-        assert_eq!(watch.generation(), Some(advanced));
+
+        // Ordinary files do not emit POLLPRI, so editing their bytes must not
+        // imitate a mount event. A subsequent fork still advances the counter.
+        std::fs::write(&table, "23 1 8:1 / / rw - ext4 /dev/root rw\n")?;
+        assert_eq!(watch.generation(), Some(child_generation));
+        watch.set_pids(2_000, 3_000);
+        assert_eq!(watch.generation(), Some(child_generation + 1));
+        assert_eq!(watch.snapshot(), (3_000, 2, child_generation + 1, true));
 
         let _ = release_tx.send(());
         holder.join().map_err(|_| "slot holder panicked")?;

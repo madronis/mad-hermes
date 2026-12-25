@@ -627,6 +627,8 @@ struct Scenario {
     /// Number of assembled requests that carried the wide probe's schema,
     /// the only part of a request that prices the wide description.
     wide_schema_requests: usize,
+    /// Model window this scenario enforces on the transcript estimate.
+    context_window: usize,
     need: Vec<String>,
     read: HashSet<String>,
     calls: usize,
@@ -641,9 +643,10 @@ impl Scenario {
         if request.tools.iter().any(|tool| tool.name == "wide_probe") {
             self.wide_schema_requests += 1;
         }
-        if estimate > CONTEXT_WINDOW {
+        if estimate > self.context_window {
             return Err(HermesError::Provider(format!(
-                "maximum context length is {CONTEXT_WINDOW} tokens (context_length_exceeded)"
+                "maximum context length is {} tokens (context_length_exceeded)",
+                self.context_window
             )));
         }
         if self.calls > 150 {
@@ -790,9 +793,14 @@ const WIDE_TOOL_DESCRIPTION_CHARS: usize = 160_000;
 /// The wide tool's description: enough schema text that a request whose
 /// transcript fits the window still overflows once tool schemas are priced.
 fn wide_tool_description() -> String {
+    wide_tool_description_with(WIDE_TOOL_DESCRIPTION_CHARS)
+}
+
+/// Build a wide-tool description of approximately `chars` characters.
+fn wide_tool_description_with(chars: usize) -> String {
     let header = "A wide probe tool whose schema documentation fills most of the model window.";
     let fill = "wide schema documentation column that the request must price ";
-    let repeats = WIDE_TOOL_DESCRIPTION_CHARS / fill.chars().count();
+    let repeats = chars / fill.chars().count();
     format!("{header}{}", fill.repeat(repeats))
 }
 
@@ -871,8 +879,12 @@ struct HarnessTuning {
     usage_less: bool,
     wide_tool: bool,
     max_tokens: Option<u32>,
+    prepare_ahead: Option<bool>,
     keep_recent_turns: Option<usize>,
     threshold_pct: Option<u8>,
+    context_window: Option<usize>,
+    model: Option<&'static str>,
+    wide_tool_description_chars: Option<usize>,
 }
 
 fn build_harness(
@@ -901,25 +913,27 @@ fn build_tuned_harness(
         files,
         read_counts: Mutex::new(HashMap::new()),
     };
+    let context_window = tuning.context_window.unwrap_or(CONTEXT_WINDOW);
     let scenario = Arc::new(Mutex::new(Scenario {
         turn_index: 1,
         varied,
         once,
         usage_less: tuning.usage_less,
         wide_schema_requests: 0,
+        context_window,
         need,
         read: HashSet::new(),
         calls: 0,
         sequence: 0,
     }));
     let mut config = HermesConfig {
-        model: MODEL_ID.to_owned(),
+        model: tuning.model.unwrap_or(MODEL_ID).to_owned(),
         max_iterations: 200,
         ..HermesConfig::default()
     };
     config.compression.enabled = true;
     config.compression.threshold_pct = 50;
-    config.compression.prepare_ahead = true;
+    config.compression.prepare_ahead = tuning.prepare_ahead.unwrap_or(true);
     if let Some(threshold_pct) = tuning.threshold_pct {
         config.compression.threshold_pct = threshold_pct;
     }
@@ -939,7 +953,9 @@ fn build_tuned_harness(
     registry.register(Arc::new(tool));
     if tuning.wide_tool {
         registry.register(Arc::new(WideSchemaTool {
-            description: wide_tool_description(),
+            description: tuning
+                .wide_tool_description_chars
+                .map_or_else(wide_tool_description, wide_tool_description_with),
         }));
     }
     let store = Arc::new(StateStore::open_in_memory()?);
@@ -949,7 +965,7 @@ fn build_tuned_harness(
     let agent = AIAgent::new(
         AgentConfig {
             config,
-            context_window: CONTEXT_WINDOW,
+            context_window,
             workspace_root: workspace,
             home,
         },
@@ -1150,6 +1166,44 @@ async fn long_turn_reading_new_files_is_never_paused() -> Result<(), Box<dyn Err
 }
 
 #[tokio::test]
+async fn proactive_pruning_preserves_tail_until_elective_compaction_commits()
+-> Result<(), Box<dyn Error>> {
+    let need: Vec<String> = (0..12).map(|index| format!("f{index}")).collect();
+    let harness = build_tuned_harness(
+        false,
+        true,
+        need,
+        &[],
+        HarnessTuning {
+            prepare_ahead: Some(false),
+            ..HarnessTuning::default()
+        },
+    )?;
+    let session = harness.agent.new_session("foreground-pruning", "test")?;
+    let (_cancel_sender, cancel_receiver) = watch::channel(false);
+    let (outcome, events) = harness
+        .run_turn(&session.id, "read every file once", cancel_receiver)
+        .await?;
+
+    assert_eq!(outcome.final_response, "RESULT 1");
+    assert!(events.compressions > 0);
+    assert_eq!(events.pause_warnings, 0);
+    let transcript = harness.store.load_messages(&session.id)?;
+    let tool_rows: Vec<&Message> = transcript
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .collect();
+    assert_ne!(tool_rows.len(), 0);
+    assert!(
+        tool_rows
+            .iter()
+            .all(|message| !message.content.starts_with("[read_file] (")),
+        "proactive pruning pressure-demoted a protected tool result"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn paused_turn_skips_prepare_ahead_while_an_unpaused_turn_prepares()
 -> Result<(), Box<dyn Error>> {
     let need: Vec<String> = (0..6).map(|index| format!("f{index}")).collect();
@@ -1227,6 +1281,7 @@ async fn paused_turn_compacts_when_anchorless_request_plus_tool_schemas_exceed_w
             max_tokens: None,
             keep_recent_turns: None,
             threshold_pct: None,
+            ..HarnessTuning::default()
         },
     )?;
     let session = harness.agent.new_session("anchorless", "test")?;
@@ -1291,5 +1346,69 @@ async fn paused_turn_compacts_when_request_plus_output_reserve_exceeds_window()
     // The working set cannot fit beside its output reserve, so the turn runs
     // to the scenario's bound instead of converging.
     assert_eq!(outcome.final_response, "GAVE-UP");
+    Ok(())
+}
+
+/// A model whose catalog advertises a large output cap must not lend that cap
+/// to the elective-skip window when the operator configured none. Here the
+/// paused turn's assembled request plus the 54K-token tool schema still fits
+/// the 128K window, so only `max_tokens = None` (a zero reserve) admits the
+/// skip; borrowing a reasoning model's 65,536-token catalog default would
+/// reject every skip and livelock the turn.
+///
+/// Tuning arithmetic against `build_tuned_harness`'s exact fixture: one read
+/// appends about 7,940 estimated tokens, so the 18% threshold (23,040 tokens)
+/// first trips after three reads while files remain unread.
+/// `keep_recent_turns = 4` keeps the pruned candidate (four retained pairs,
+/// about 31,900 tokens) above that threshold, so the summary pass still
+/// commits real compactions the guard can score; two re-read-only cycles
+/// then pause the turn well before the ninth file is read. A tighter keep
+/// (for example 2) leaves the pruned candidate near 16,000 tokens, so every
+/// attempt degrades into prune-only stubbing the guard never scores and the
+/// turn never pauses. After the pause the transcript holds all nine ENDMARK
+/// rows (about 71,800 tokens), so the assembled request stays under 128,000
+/// tokens with a zero reserve while exceeding the 62,464 tokens a 65,536
+/// catalog cap would leave.
+#[tokio::test]
+async fn deepseek_reasoner_paused_turn_skips_compaction_without_catalog_output_reserve()
+-> Result<(), Box<dyn Error>> {
+    let need: Vec<String> = (0..9).map(|index| format!("d{index}")).collect();
+    let harness = build_tuned_harness(
+        false,
+        false,
+        need,
+        &[],
+        HarnessTuning {
+            usage_less: true,
+            wide_tool: true,
+            max_tokens: None,
+            keep_recent_turns: Some(4),
+            threshold_pct: Some(18),
+            context_window: Some(128_000),
+            model: Some("deepseek-reasoner"),
+            wide_tool_description_chars: Some(216_000),
+        },
+    )?;
+    let session = harness.agent.new_session("deepseek-reasoner", "test")?;
+    let (_cancel_sender, cancel_receiver) = watch::channel(false);
+    let (outcome, events) = harness
+        .run_turn(&session.id, "turn 1: read the working set", cancel_receiver)
+        .await?;
+
+    assert!(
+        lock(&harness.scenario).wide_schema_requests > 0,
+        "no request carried the wide probe's schema"
+    );
+    assert_eq!(events.pause_warnings, 1);
+    assert!(
+        events.compressions > PAUSE_STRIKES as usize,
+        "the turn never accumulated the two no-progress compactions"
+    );
+    assert!(
+        events.compressions <= PAUSE_STRIKES as usize + 2,
+        "paused turn kept compacting with {} compressions",
+        events.compressions
+    );
+    assert_eq!(outcome.final_response, "RESULT 1");
     Ok(())
 }

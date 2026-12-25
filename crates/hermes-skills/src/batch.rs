@@ -111,6 +111,8 @@ pub struct SkillBatchOp {
     pub old_text: Option<String>,
     /// Replacement text for a patch.
     pub new_text: Option<String>,
+    /// Whether a patch replaces every occurrence instead of exactly one.
+    pub replace_all: bool,
     /// Supporting file path relative to the skill directory.
     pub file_path: Option<String>,
     /// Supporting file bytes for a write.
@@ -128,6 +130,7 @@ impl SkillBatchOp {
             content: Some(content.into()),
             old_text: None,
             new_text: None,
+            replace_all: false,
             file_path: None,
             file_content: None,
         }
@@ -147,6 +150,7 @@ impl SkillBatchOp {
             content: None,
             old_text: Some(old_text.into()),
             new_text: Some(new_text.into()),
+            replace_all: false,
             file_path: None,
             file_content: None,
         }
@@ -166,6 +170,7 @@ impl SkillBatchOp {
             content: None,
             old_text: None,
             new_text: None,
+            replace_all: false,
             file_path: Some(file_path.into()),
             file_content: Some(file_content.into()),
         }
@@ -181,6 +186,7 @@ impl SkillBatchOp {
             content: None,
             old_text: None,
             new_text: None,
+            replace_all: false,
             file_path: Some(file_path.into()),
             file_content: None,
         }
@@ -190,6 +196,13 @@ impl SkillBatchOp {
     #[must_use]
     pub fn with_category(mut self, category: impl Into<String>) -> Self {
         self.category = Some(category.into());
+        self
+    }
+
+    /// Replace every exact occurrence in a patch instead of requiring one.
+    #[must_use]
+    pub fn with_replace_all(mut self) -> Self {
+        self.replace_all = true;
         self
     }
 }
@@ -288,6 +301,90 @@ struct RollbackReport {
     preserve_snapshots: bool,
 }
 
+/// One patch already applied to a file in the current batch: the anchor it
+/// replaced and the document text that existed before it.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct PatchHistoryEntry {
+    anchor: String,
+    before: String,
+}
+
+/// Per-file patch history for one batch.
+///
+/// A later operation that reuses text an earlier anchor already replaced must
+/// not silently land on a similar passage the batch never wrote. The history
+/// exists only for the duration of one `apply_batch` call.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct PatchHistory {
+    entries: BTreeMap<PathBuf, Vec<PatchHistoryEntry>>,
+}
+
+#[cfg(unix)]
+impl PatchHistory {
+    fn record(&mut self, target: &Path, anchor: &str, before: &str) {
+        self.entries
+            .entry(batch_target_key(target))
+            .or_default()
+            .push(PatchHistoryEntry {
+                anchor: anchor.to_owned(),
+                before: before.to_owned(),
+            });
+    }
+
+    /// Refuse a patch that only matches an unchanged twin of text an earlier
+    /// operation of this batch replaced.
+    ///
+    /// The match must be unique in the current document and its whole lines
+    /// must survive verbatim in every snapshot recorded for the file. A block
+    /// the batch itself wrote fails that survival test and stays patchable.
+    fn stale_error(&self, target: &Path, content: &str, old_text: &str) -> Option<String> {
+        let entries = self.entries.get(&batch_target_key(target))?;
+        if !entries.iter().any(|entry| entry.anchor.contains(old_text)) {
+            return None;
+        }
+        let mut matches = content.match_indices(old_text);
+        let (start, matched) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let end = start.saturating_add(matched.len());
+        let left = content
+            .get(..start)
+            .and_then(|head| head.rfind('\n'))
+            .map_or(0, |index| index.saturating_add(1));
+        let search_from = start.max(end.saturating_sub(1));
+        let right = content.get(search_from..).map_or(content.len(), |tail| {
+            tail.find('\n')
+                .map_or(content.len(), |index| search_from.saturating_add(index))
+        });
+        let Some(block) = content.get(left..right) else {
+            return None;
+        };
+        let block = block.trim_end_matches('\r');
+        if block.is_empty() {
+            return None;
+        }
+        if !old_text.contains('\n') && block.trim_end() != old_text.trim_end() {
+            // An exact substring of a larger line is not the same passage a
+            // line-anchored earlier operation replaced.
+            return None;
+        }
+        let needle = format!("\n{block}\n");
+        let unchanged_everywhere = entries
+            .iter()
+            .all(|entry| format!("\n{}\n", entry.before.replace("\r\n", "\n")).contains(&needle));
+        if !unchanged_everywhere {
+            return None;
+        }
+        Some(
+            "old_string is text that an earlier operation in this batch already replaced. The closest text left is a different passage, so it was not changed. Write old_string as the earlier operations leave the file, or combine both changes into one operation."
+                .to_owned(),
+        )
+    }
+}
+
 impl SkillManager {
     /// Apply a list of skill operations atomically.
     ///
@@ -371,8 +468,9 @@ impl SkillManager {
         }
 
         let mut applied = Vec::new();
+        let mut patch_history = PatchHistory::default();
         for (index, (operation, plan)) in operations.iter().zip(&plans).enumerate() {
-            let failure = match self.apply_one(operation, plan, &skills_root) {
+            let failure = match self.apply_one(operation, plan, &skills_root, &mut patch_history) {
                 Ok((file_path, skill_document)) => {
                     let wrote_skill_md = operation.action == SkillBatchAction::Patch
                         && file_path.as_deref().is_none_or(|path| path == SKILL_FILE);
@@ -688,6 +786,7 @@ impl SkillManager {
         operation: &SkillBatchOp,
         plan: &OpPlan,
         skills_root: &Path,
+        patch_history: &mut PatchHistory,
     ) -> HermesResult<(Option<String>, Option<Vec<u8>>)> {
         match operation.action {
             SkillBatchAction::Create => {
@@ -703,80 +802,7 @@ impl SkillManager {
                 Ok((None, None))
             }
             SkillBatchAction::Patch => {
-                let action = SkillBatchAction::Patch;
-                let file_path = operation.file_path.as_deref();
-                let (target, normalized) = operation_target(plan, action, file_path)?;
-                let policy = PathPolicy::new(effective_root(skills_root))?;
-                let resolved = resolve_operation_target(&policy, plan, action, file_path, &target)?;
-                refuse_targets(skills_root, plan, &resolved, None)?;
-                let old_text = operation.old_text.as_deref().ok_or_else(|| {
-                    HermesError::Validation("old_text is required for 'patch'".to_owned())
-                })?;
-                if old_text.is_empty() {
-                    return Err(HermesError::Validation(
-                        "patch old_text must not be empty".to_owned(),
-                    ));
-                }
-                let new_text = operation.new_text.as_deref().ok_or_else(|| {
-                    HermesError::Validation("new_text is required for 'patch'".to_owned())
-                })?;
-                let is_skill_md = target == plan.directory.join(SKILL_FILE);
-                let mut patched_document = None;
-                write_document(
-                    skills_root,
-                    plan,
-                    action,
-                    file_path,
-                    &target,
-                    |resolved, bytes| {
-                        let raw = std::str::from_utf8(bytes).map_err(|_| {
-                            HermesError::from(SkillError::Validation(
-                                "skill document is not valid UTF-8".to_owned(),
-                            ))
-                        })?;
-                        let occurrences = raw.matches(old_text).count();
-                        if occurrences == 0 {
-                            return Err(HermesError::from(SkillError::NotFound(format!(
-                                "patch target text not found in skill '{}'",
-                                operation.name
-                            ))));
-                        }
-                        if occurrences > 1 {
-                            return Err(HermesError::from(SkillError::Conflict(format!(
-                                "patch target text is ambiguous: {occurrences} occurrences in skill '{}'",
-                                operation.name
-                            ))));
-                        }
-                        let patched = raw.replacen(old_text, new_text, 1);
-                        if is_skill_md {
-                            frontmatter::validate_ingested_document(&patched)?;
-                            let parsed = frontmatter::parse_skill_markdown(&patched)?;
-                            frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
-                            let directory_name = plan.directory.file_name().ok_or_else(|| {
-                                HermesError::from(SkillError::NotFound(format!(
-                                    "skill directory '{}' has no name",
-                                    plan.directory.display()
-                                )))
-                            })?;
-                            if directory_name != OsStr::new(&parsed.frontmatter.name) {
-                                return Err(HermesError::Validation(format!(
-                                    "patch must not rename skill '{}' to '{}'",
-                                    directory_name.to_string_lossy(),
-                                    parsed.frontmatter.name
-                                )));
-                            }
-                            refuse_targets(
-                                skills_root,
-                                plan,
-                                resolved,
-                                Some(parsed.frontmatter.name.as_str()),
-                            )?;
-                        }
-                        patched_document = Some(patched.as_bytes().to_vec());
-                        Ok(patched.into_bytes())
-                    },
-                )?;
-                Ok((normalized, patched_document))
+                Self::apply_patch(operation, plan, skills_root, patch_history)
             }
             SkillBatchAction::WriteFile => {
                 let action = SkillBatchAction::WriteFile;
@@ -813,6 +839,100 @@ impl SkillManager {
                 Ok((normalized, None))
             }
         }
+    }
+
+    fn apply_patch(
+        operation: &SkillBatchOp,
+        plan: &OpPlan,
+        skills_root: &Path,
+        patch_history: &mut PatchHistory,
+    ) -> HermesResult<(Option<String>, Option<Vec<u8>>)> {
+        let action = SkillBatchAction::Patch;
+        let file_path = operation.file_path.as_deref();
+        let (target, normalized) = operation_target(plan, action, file_path)?;
+        let policy = PathPolicy::new(effective_root(skills_root))?;
+        let resolved = resolve_operation_target(&policy, plan, action, file_path, &target)?;
+        refuse_targets(skills_root, plan, &resolved, None)?;
+        let old_text = operation.old_text.as_deref().ok_or_else(|| {
+            HermesError::Validation("old_text is required for 'patch'".to_owned())
+        })?;
+        if old_text.is_empty() {
+            return Err(HermesError::Validation(
+                "patch old_text must not be empty".to_owned(),
+            ));
+        }
+        let new_text = operation.new_text.as_deref().ok_or_else(|| {
+            HermesError::Validation("new_text is required for 'patch'".to_owned())
+        })?;
+        let is_skill_md = target == plan.directory.join(SKILL_FILE);
+        let mut patched_document = None;
+        let mut applied_base = None;
+        write_document(
+            skills_root,
+            plan,
+            action,
+            file_path,
+            &target,
+            |resolved, bytes| {
+                let raw = std::str::from_utf8(bytes).map_err(|_| {
+                    HermesError::from(SkillError::Validation(
+                        "skill document is not valid UTF-8".to_owned(),
+                    ))
+                })?;
+                let occurrences = raw.matches(old_text).count();
+                if occurrences == 0 {
+                    return Err(HermesError::from(SkillError::NotFound(format!(
+                        "patch target text not found in skill '{}'",
+                        operation.name
+                    ))));
+                }
+                if occurrences > 1 && !operation.replace_all {
+                    return Err(HermesError::from(SkillError::Conflict(format!(
+                        "patch target text is ambiguous: {occurrences} occurrences in skill '{}'",
+                        operation.name
+                    ))));
+                }
+                if let Some(error) = patch_history.stale_error(&target, raw, old_text) {
+                    return Err(HermesError::from(SkillError::Conflict(error)));
+                }
+                let patched = if operation.replace_all {
+                    raw.replace(old_text, new_text)
+                } else {
+                    raw.replacen(old_text, new_text, 1)
+                };
+                if is_skill_md {
+                    frontmatter::validate_ingested_document(&patched)?;
+                    let parsed = frontmatter::parse_skill_markdown(&patched)?;
+                    frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
+                    let directory_name = plan.directory.file_name().ok_or_else(|| {
+                        HermesError::from(SkillError::NotFound(format!(
+                            "skill directory '{}' has no name",
+                            plan.directory.display()
+                        )))
+                    })?;
+                    if directory_name != OsStr::new(&parsed.frontmatter.name) {
+                        return Err(HermesError::Validation(format!(
+                            "patch must not rename skill '{}' to '{}'",
+                            directory_name.to_string_lossy(),
+                            parsed.frontmatter.name
+                        )));
+                    }
+                    refuse_targets(
+                        skills_root,
+                        plan,
+                        resolved,
+                        Some(parsed.frontmatter.name.as_str()),
+                    )?;
+                }
+                applied_base = Some(raw.to_owned());
+                patched_document = Some(patched.as_bytes().to_vec());
+                Ok(patched.into_bytes())
+            },
+        )?;
+        if let Some(before) = applied_base {
+            patch_history.record(&target, old_text, &before);
+        }
+        Ok((normalized, patched_document))
     }
 }
 
@@ -2632,6 +2752,121 @@ mod tests {
         assert_eq!(
             fs::read(bundled_skill.join(SKILL_FILE)).unwrap(),
             bundled_before
+        );
+    }
+
+    #[test]
+    fn batch_refuses_a_stale_anchor_that_only_matches_an_untouched_twin() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let skill = skills_root.join("custom/probe");
+        let lesson = "- Run the smoke tests with a 30 second timeout on the api service.";
+        let sibling = "- Run the smoke tests with a 90 second timeout on the web service.";
+        write_skill(&skill, "probe", &format!("{lesson}\n{sibling}\n{lesson}"));
+        let original = fs::read(skill.join(SKILL_FILE)).unwrap();
+
+        let outcome = manager.apply_batch(&[
+            SkillBatchOp::patch("probe", format!("{lesson}\n{sibling}"), sibling),
+            SkillBatchOp::patch("probe", lesson, "- Use CI."),
+        ]);
+
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 1, "{outcome:?}");
+        assert_eq!(outcome.failed_index, Some(1), "{outcome:?}");
+        assert!(
+            outcome.error.as_deref().is_some_and(
+                |error| error.contains("earlier operation in this batch already replaced")
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fs::read(skill.join(SKILL_FILE)).unwrap(),
+            original,
+            "the batch must roll the earlier edit back byte for byte"
+        );
+    }
+
+    #[test]
+    fn batch_allows_independent_patches_on_one_document() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let skill = skills_root.join("custom/alpha");
+        write_skill(&skill, "alpha", "Alpha body\nBeta body");
+
+        let outcome = manager.apply_batch(&[
+            SkillBatchOp::patch("alpha", "Alpha body", "Changed alpha"),
+            SkillBatchOp::patch("alpha", "Beta body", "Changed beta"),
+        ]);
+
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(outcome.operations_applied, 2, "{outcome:?}");
+        assert!(
+            fs::read_to_string(skill.join(SKILL_FILE))
+                .unwrap()
+                .ends_with("Changed alpha\nChanged beta\n")
+        );
+    }
+
+    #[test]
+    fn batch_allows_a_follow_up_patch_to_its_own_replacement() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let skill = skills_root.join("custom/alpha");
+        write_skill(&skill, "alpha", "alpha beta");
+
+        let outcome = manager.apply_batch(&[
+            SkillBatchOp::patch("alpha", "alpha beta", "alpha gamma"),
+            SkillBatchOp::patch("alpha", "alpha", "alpha delta"),
+        ]);
+
+        assert!(outcome.success, "{outcome:?}");
+        assert!(
+            fs::read_to_string(skill.join(SKILL_FILE))
+                .unwrap()
+                .ends_with("alpha delta gamma\n"),
+            "a patch to lines this batch wrote must stay allowed"
+        );
+    }
+
+    #[test]
+    fn batch_replace_all_leaves_no_untouched_lesson_for_a_later_stale_anchor() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let skill = skills_root.join("custom/probe");
+        let lesson = "- Run the smoke tests with a 30 second timeout on the api service.";
+        let sibling = "- Run the smoke tests with a 90 second timeout on the web service.";
+        write_skill(&skill, "probe", &format!("{lesson}\n{sibling}\n{lesson}"));
+        let original = fs::read(skill.join(SKILL_FILE)).unwrap();
+
+        let outcome = manager.apply_batch(&[
+            SkillBatchOp::patch("probe", lesson, "- Use CI.").with_replace_all(),
+            SkillBatchOp::patch("probe", lesson, format!("{lesson} Record the result.")),
+        ]);
+
+        assert!(!outcome.success, "{outcome:?}");
+        assert_eq!(outcome.failed_index, Some(1), "{outcome:?}");
+        assert_eq!(
+            fs::read(skill.join(SKILL_FILE)).unwrap(),
+            original,
+            "the replace-all edit must roll back with the stale follow-up"
+        );
+    }
+
+    #[test]
+    fn batch_replace_all_replaces_every_exact_occurrence() {
+        let (_directory, manager) = empty_manager();
+        let skills_root = manager.skills_root().to_path_buf();
+        let skill = skills_root.join("custom/alpha");
+        write_skill(&skill, "alpha", "ZED beta\nZED");
+
+        let outcome =
+            manager.apply_batch(&[SkillBatchOp::patch("alpha", "ZED", "ZED2").with_replace_all()]);
+
+        assert!(outcome.success, "{outcome:?}");
+        assert!(
+            fs::read_to_string(skill.join(SKILL_FILE))
+                .unwrap()
+                .ends_with("ZED2 beta\nZED2\n")
         );
     }
 

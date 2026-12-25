@@ -1781,6 +1781,21 @@ impl DelegateTaskTool {
                 "delegation 'tasks' array must not be empty".to_owned(),
             ));
         }
+        let cap = hermes_core::HermesConfig::load(&ctx.hermes_home.config_file())
+            .map_or(MAX_PARALLEL_DELEGATE_TASKS, |config| {
+                config.delegation.max_concurrent_children.max(1)
+            });
+        if values.len() > cap {
+            return Err(HermesError::Validation(format!(
+                concat!(
+                    "Too many tasks: {} provided, but max_concurrent_children is {}. ",
+                    "Either reduce the task count, split into multiple delegate_task calls, ",
+                    "or increase delegation.max_concurrent_children."
+                ),
+                values.len(),
+                cap
+            )));
+        }
         if values.len() > MAX_PARALLEL_DELEGATE_TASKS {
             return Err(HermesError::Validation(format!(
                 "delegation 'tasks' exceeds maximum of {MAX_PARALLEL_DELEGATE_TASKS} parallel tasks"

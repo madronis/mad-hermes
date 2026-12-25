@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { normalizeLocalRoom } from "@/api/gatewayClient";
@@ -224,6 +224,205 @@ describe("LocalRoomsPanel", () => {
     expect(await screen.findByRole("status")).toHaveTextContent("Deleted room Deploy review.");
   });
 
+  it("ignores a second submit while the first change is still running", async () => {
+    const client = makeClient();
+    client.listLocalRooms.mockResolvedValue(
+      listed([room({ session_ids: ["sess-alpha"], member_count: 1 })]),
+    );
+    let release: (value: { room: LocalRoom; changed: boolean }) => void = () => {};
+    client.leaveLocalRoom.mockImplementation(
+      () =>
+        new Promise<{ room: LocalRoom; changed: boolean }>((resolve) => {
+          release = resolve;
+        }),
+    );
+    renderPanel(
+      <LocalRoomsPanel client={client} connectionState="connected" sessions={SESSIONS} />,
+    );
+    await screen.findByText("Release Audit");
+
+    const remove = screen.getByRole("button", { name: "Remove Release Audit from Deploy review" });
+    fireEvent.click(remove);
+    fireEvent.click(remove);
+    expect(client.leaveLocalRoom).toHaveBeenCalledTimes(1);
+
+    release({ room: room(), changed: true });
+    await waitFor(() => expect(client.listLocalRooms).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(remove).toBeEnabled());
+  });
+
+  it("clears a pending delete confirmation when the connection drops", async () => {
+    const client = makeClient();
+    client.listLocalRooms.mockResolvedValue(listed([room()]));
+    const view = renderPanel(
+      <LocalRoomsPanel client={client} connectionState="connected" sessions={[]} />,
+    );
+    await screen.findByText("Deploy review");
+    fireEvent.click(screen.getByRole("button", { name: "Delete room Deploy review" }));
+    expect(
+      screen.getByRole("button", { name: "Confirm deleting room Deploy review" }),
+    ).toBeInTheDocument();
+
+    view.rerender(<LocalRoomsPanel client={client} connectionState="disconnected" sessions={[]} />);
+    expect(
+      screen.queryByRole("button", { name: "Confirm deleting room Deploy review" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Connect to the gateway to manage workspace rooms."),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps a create started before a disconnect from clearing newly typed text", async () => {
+    const client = makeClient();
+    let releaseCreate: (room: LocalRoom) => void = () => {};
+    client.createLocalRoom.mockImplementation(
+      () =>
+        new Promise<LocalRoom>((resolve) => {
+          releaseCreate = resolve;
+        }),
+    );
+    const view = renderPanel(
+      <LocalRoomsPanel client={client} connectionState="connected" sessions={[]} />,
+    );
+    await screen.findByText("No workspace rooms yet.");
+
+    fireEvent.change(screen.getByLabelText(/Room title/i), { target: { value: "Stale launch" } });
+    fireEvent.change(screen.getByLabelText(/Description/i), {
+      target: { value: "Stale notes" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Create room/i }));
+    await waitFor(() => expect(client.createLocalRoom).toHaveBeenCalledTimes(1));
+
+    view.rerender(<LocalRoomsPanel client={client} connectionState="disconnected" sessions={[]} />);
+    view.rerender(<LocalRoomsPanel client={client} connectionState="connected" sessions={[]} />);
+    await waitFor(() => expect(client.listLocalRooms).toHaveBeenCalledTimes(2));
+
+    // The user types fresh content after reconnecting.
+    fireEvent.change(screen.getByLabelText(/Room title/i), { target: { value: "Fresh launch" } });
+    fireEvent.change(screen.getByLabelText(/Description/i), {
+      target: { value: "Fresh notes" },
+    });
+
+    // The stale create finally resolves; it must not erase the fresh draft.
+    releaseCreate(room());
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+
+    expect(screen.getByLabelText(/Room title/i)).toHaveValue("Fresh launch");
+    expect(screen.getByLabelText(/Description/i)).toHaveValue("Fresh notes");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(client.listLocalRooms).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a delete started before a disconnect from showing stale feedback", async () => {
+    const client = makeClient();
+    client.listLocalRooms.mockResolvedValue(listed([room()]));
+    let releaseDelete: (result: { room_id: string; deleted: boolean }) => void = () => {};
+    client.deleteLocalRoom.mockImplementation(
+      () =>
+        new Promise<{ room_id: string; deleted: boolean }>((resolve) => {
+          releaseDelete = resolve;
+        }),
+    );
+    const view = renderPanel(
+      <LocalRoomsPanel client={client} connectionState="connected" sessions={[]} />,
+    );
+    await screen.findByText("Deploy review");
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete room Deploy review" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm deleting room Deploy review" }));
+    await waitFor(() => expect(client.deleteLocalRoom).toHaveBeenCalledTimes(1));
+
+    view.rerender(<LocalRoomsPanel client={client} connectionState="disconnected" sessions={[]} />);
+    view.rerender(<LocalRoomsPanel client={client} connectionState="connected" sessions={[]} />);
+    await waitFor(() => expect(client.listLocalRooms).toHaveBeenCalledTimes(2));
+
+    // The user starts typing a new room after reconnecting.
+    fireEvent.change(screen.getByLabelText(/Room title/i), { target: { value: "Fresh launch" } });
+
+    // The stale delete finally resolves; it must not show stale feedback.
+    releaseDelete({ room_id: "room-1", deleted: true });
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+
+    expect(screen.getByLabelText(/Room title/i)).toHaveValue("Fresh launch");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("never lets an older failed reload clear newer feedback", async () => {
+    const client = makeClient();
+    let listCalls = 0;
+    let rejectStaleReload: (error: Error) => void = () => {};
+    client.listLocalRooms.mockImplementation(async () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return listed([room()]);
+      }
+      if (listCalls === 2) {
+        return new Promise<LocalRoomsResponse>((_resolve, reject) => {
+          rejectStaleReload = reject;
+        });
+      }
+      if (listCalls === 3) {
+        return listed([room()]);
+      }
+      return listed([]);
+    });
+    const view = renderPanel(
+      <LocalRoomsPanel client={client} connectionState="connected" sessions={[]} />,
+    );
+    await screen.findByText("Deploy review");
+
+    // The first delete succeeds; its reload stays in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Delete room Deploy review" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm deleting room Deploy review" }));
+    await waitFor(() => expect(client.listLocalRooms).toHaveBeenCalledTimes(2));
+
+    // A disconnect and reconnect while the stale reload is pending.
+    view.rerender(<LocalRoomsPanel client={client} connectionState="disconnected" sessions={[]} />);
+    view.rerender(<LocalRoomsPanel client={client} connectionState="connected" sessions={[]} />);
+    await waitFor(() => expect(client.listLocalRooms).toHaveBeenCalledTimes(3));
+
+    // A newer delete completes and shows its feedback.
+    fireEvent.click(screen.getByRole("button", { name: "Delete room Deploy review" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm deleting room Deploy review" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Deleted room Deploy review.");
+    await waitFor(() => expect(client.listLocalRooms).toHaveBeenCalledTimes(4));
+
+    // The stale reload finally fails; it must not clear the newer feedback.
+    await act(async () => {
+      rejectStaleReload(new Error("stale reload failed"));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Deleted room Deploy review.");
+    expect(client.listLocalRooms).toHaveBeenCalledTimes(4);
+  });
+
+  it("reports an already-removed room without claiming a delete", async () => {
+    const client = makeClient();
+    client.listLocalRooms.mockResolvedValue(listed([room()]));
+    client.deleteLocalRoom.mockResolvedValue({ room_id: "room-1", deleted: false });
+    renderPanel(<LocalRoomsPanel client={client} connectionState="connected" sessions={[]} />);
+    await screen.findByText("Deploy review");
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete room Deploy review" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm deleting room Deploy review" }));
+
+    await waitFor(() => expect(client.deleteLocalRoom).toHaveBeenCalledWith("room-1"));
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("already removed");
+    expect(status).not.toHaveTextContent("Deleted room");
+    await waitFor(() => expect(client.listLocalRooms).toHaveBeenCalledTimes(2));
+  });
+
   it("shows a gateway refusal and keeps the room", async () => {
     const client = makeClient();
     client.listLocalRooms.mockResolvedValue(listed([room()]));
@@ -320,7 +519,21 @@ describe("LocalRoomsPanel", () => {
       title: "",
       description: "",
       session_ids: ["a"],
-      member_count: 0,
+      member_count: 1,
+    });
+    expect(normalizeLocalRoom({ id: "r", session_ids: ["a"], member_count: -1 })).toEqual({
+      id: "r",
+      title: "",
+      description: "",
+      session_ids: ["a"],
+      member_count: 1,
+    });
+    expect(normalizeLocalRoom({ id: "r", session_ids: ["a"], member_count: 7 })).toEqual({
+      id: "r",
+      title: "",
+      description: "",
+      session_ids: ["a"],
+      member_count: 7,
     });
     expect(normalizeLocalRoom(null)).toEqual({
       id: "",

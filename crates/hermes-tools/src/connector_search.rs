@@ -28,8 +28,18 @@ use crate::connector_read::{ConnectorSettings, vendor_slug_candidates};
 /// Prefix carried by every model-facing hosted connector tool name.
 pub const CONNECTOR_NAME_PREFIX: &str = "connectors__";
 
+/// Maximum number of search queries one hosted search call may carry.
+///
+/// Matches the upstream `_MAX_QUERIES_PER_CALL` batch bound in
+/// `tools/deferral.py`: the hosted gateway answers HTTP 502 for batches of
+/// eight or more use cases, so every larger batch is rejected with an
+/// explicit validation error before a request is sent.
+pub const MAX_QUERIES_PER_CALL: usize = 7;
 /// Maximum number of search queries one merge may process.
-pub const MAX_QUERIES: usize = 128;
+///
+/// Kept equal to [`MAX_QUERIES_PER_CALL`] so the merge bound and the hosted
+/// per-call bound can never drift apart.
+pub const MAX_QUERIES: usize = MAX_QUERIES_PER_CALL;
 /// Maximum number of result groups one gateway reply may carry.
 pub const MAX_RESULTS: usize = 256;
 /// Maximum number of slugs in one result list (`tools`, `relatedTools`, or `connectors`).
@@ -1634,6 +1644,91 @@ pub fn tool_search_metric_outcome(
     }
 }
 
+/// Merged outcome of one hosted connector search batch.
+///
+/// The store ingests the `(groups, hosted_failure)` pair a transport produces
+/// and always keeps the `groups.len() == queries.len()` invariant, so a
+/// partial or failed hosted leg is reported as unavailable queries instead of
+/// silently pretending every connector was searched.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ConnectorSearchStore {
+    queries: Vec<String>,
+    groups: Vec<ConnectorGroup>,
+    hosted_failure: bool,
+}
+
+impl ConnectorSearchStore {
+    /// Construct an empty store with nothing recorded.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one merged hosted search outcome.
+    ///
+    /// A group count that disagrees with the query count is replaced with one
+    /// degraded group per query, so a truncated merge can never pass for a
+    /// complete search.
+    pub fn ingest(
+        &mut self,
+        queries: Vec<String>,
+        groups: Vec<ConnectorGroup>,
+        hosted_failure: bool,
+    ) {
+        self.queries = queries;
+        self.hosted_failure = hosted_failure;
+        self.groups = if groups.len() == self.queries.len() {
+            groups
+        } else {
+            unavailable_connector_groups(self.queries.len())
+        };
+    }
+
+    /// Whether the hosted leg failed to answer at all.
+    #[must_use]
+    pub fn hosted_failure(&self) -> bool {
+        self.hosted_failure
+    }
+
+    /// Queries recorded in request order.
+    #[must_use]
+    pub fn queries(&self) -> &[String] {
+        &self.queries
+    }
+
+    /// Merged groups, one per recorded query.
+    #[must_use]
+    pub fn groups(&self) -> &[ConnectorGroup] {
+        &self.groups
+    }
+
+    /// Whether every recorded query answered completely.
+    ///
+    /// A reported hosted failure keeps the store incomplete even when the
+    /// groups themselves carry no degradation labels.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        !self.hosted_failure
+            && self
+                .queries
+                .iter()
+                .zip(&self.groups)
+                .all(|(_, group)| group.degraded.is_empty())
+    }
+
+    /// Recorded queries whose hosted answer is degraded or missing, in request
+    /// order.
+    #[must_use]
+    pub fn unavailable_queries(&self) -> Vec<&str> {
+        self.queries
+            .iter()
+            .zip(&self.groups)
+            .filter(|(_, group)| !group.degraded.is_empty())
+            .map(|(query, _)| query.as_str())
+            .collect()
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2382,6 +2477,48 @@ mod tests {
         assert_eq!(SearchRecordOutcome::Found.as_str(), "found");
         assert_eq!(SearchRecordOutcome::Partial.as_str(), "partial");
         assert_eq!(SearchRecordOutcome::NoMatches.as_str(), "none");
+    }
+
+    #[test]
+    fn connector_search_store_reports_unavailable_queries_and_hosted_failures() {
+        let mut store = ConnectorSearchStore::new();
+        assert_eq!(store.queries(), &[] as &[String]);
+        assert_eq!(store.groups(), &[]);
+        assert!(store.is_complete());
+        assert!(!store.hosted_failure());
+        assert_eq!(store.unavailable_queries(), Vec::<&str>::new());
+
+        // A truncated merge degrades every query instead of hiding the loss.
+        store.ingest(queries(&["send mail", "read mail"]), vec![], false);
+        assert_eq!(store.groups().len(), 2);
+        assert!(
+            store
+                .groups()
+                .iter()
+                .all(ConnectorGroup::is_connectors_degraded)
+        );
+        assert!(!store.is_complete());
+        assert_eq!(store.unavailable_queries(), vec!["send mail", "read mail"]);
+
+        // A complete batch reports no unavailable queries.
+        store.ingest(
+            queries(&["send mail"]),
+            vec![ConnectorGroup::default()],
+            false,
+        );
+        assert!(store.is_complete());
+        assert_eq!(store.unavailable_queries(), Vec::<&str>::new());
+
+        // A reported hosted failure keeps the store incomplete even when the
+        // groups themselves carry no degradation labels.
+        store.ingest(
+            queries(&["send mail"]),
+            vec![ConnectorGroup::default()],
+            true,
+        );
+        assert!(store.hosted_failure());
+        assert!(!store.is_complete());
+        assert_eq!(store.unavailable_queries(), Vec::<&str>::new());
     }
 
     #[test]

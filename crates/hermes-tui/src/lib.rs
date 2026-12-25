@@ -2,8 +2,8 @@
 //!
 //! The crate is intentionally split into a theme layer, a Markdown renderer, a
 //! testable application-state model, pure widget builders, a frame compositor,
-//! and a transport-agnostic terminal runner.  The runner depends only on
-//! [`TuiDriver`], never on concrete agent internals.
+//! a transport-agnostic terminal runner, and a sealing gate for abandoned-turn
+//! output. The runner depends only on [`TuiDriver`], never on concrete agent internals.
 
 #![forbid(unsafe_code)]
 

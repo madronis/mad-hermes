@@ -31,9 +31,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::time::{Duration, SystemTime};
 
+#[cfg(unix)]
+use hermes_core::HermesHome;
 use hermes_skills::stat_cache::MountTableWatch;
 #[cfg(unix)]
 use hermes_skills::stat_cache::{DeclaredNameStatCache, FilesystemTypeResolver, StatClock};
+#[cfg(unix)]
+use hermes_skills::{SkillLoadOutcome, SkillManager};
 #[cfg(unix)]
 use tempfile::TempDir;
 
@@ -336,6 +340,62 @@ fn a_mount_change_across_the_stat_is_not_trusted() {
     assert_eq!(resolver.calls(), 0);
     assert!(cache.device_stamps_trusted(Path::new("/a"), 7, 2));
     assert_eq!(resolver.calls(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_records_are_not_served_after_a_mount_change_with_identical_metadata() -> TestResult {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let directory = TempDir::new()?;
+    let home = HermesHome::new(directory.path(), "default")?;
+    let path = write_skill(&home.skills_dir(), "alpha")?;
+    let resolver = Arc::new(CountingResolver::default());
+    let watch = Arc::new(FixedWatch::new(Some(1)));
+    let declared_names = DeclaredNameStatCache::with_components(
+        resolver,
+        Arc::new(FixedClock::settled_now()),
+        watch.clone(),
+    );
+    let manager =
+        SkillManager::with_declared_name_cache(&home, Vec::new(), Arc::new(declared_names));
+    let identity = || {
+        std::fs::metadata(&path).map(|metadata| {
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+                metadata.len(),
+            )
+        })
+    };
+
+    assert_eq!(manager.discover()?.len(), 1);
+    assert!(matches!(
+        manager.load("alpha")?,
+        SkillLoadOutcome::Found { .. }
+    ));
+    assert_eq!(manager.file_cache_stats_for_tests(), (1, 1, 1));
+    let before = identity()?;
+
+    watch.set(Some(2));
+    let discovered = manager.discover()?;
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].name, "alpha");
+    assert_eq!(
+        identity()?,
+        before,
+        "the test must change only the generation"
+    );
+    assert_eq!(
+        manager.file_cache_stats_for_tests(),
+        (1, 1, 2),
+        "the cached record must miss despite identical dev, ino, timestamps, and length"
+    );
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]

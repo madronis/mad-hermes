@@ -522,6 +522,7 @@ impl SkillUsageLedger {
         validate_usage_key(skill_name)?;
         let _lock = acquire_lock_in_dir(&self.root, USAGE_LOCK_FILE_NAME, "skill usage lock")?;
         let mut records = read_usage_records(&self.root)?;
+        crate::configuration::ensure_usage_insert_allowed(&records, skill_name)?;
         let record = records
             .entry(skill_name.to_owned())
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -904,11 +905,9 @@ pub(crate) fn acquire_lock_in_dir(
     label: &str,
 ) -> HermesResult<fs::File> {
     let lock_path = dir.join(file_name);
-    for attempt in 0..=MAX_LOCK_RETRIES {
-        if attempt > 0 {
-            ensure_private_dir(dir)?;
-            ensure_existing_real_dir(dir, "lock directory")?;
-        }
+    for _ in 0..=MAX_LOCK_RETRIES {
+        ensure_private_dir(dir)?;
+        ensure_existing_real_dir(dir, "lock directory")?;
         let Some(file) = open_lock_file_once(&lock_path, label)? else {
             continue;
         };
@@ -1210,12 +1209,12 @@ fn is_symlink_open_error(lock_path: &Path, _err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
-fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
+pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
     write_private_atomic_pinned(dir, dest, bytes)
 }
 
 #[cfg(not(unix))]
-fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
+pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
     write_private_atomic_portable(dir, dest, bytes)
 }
 

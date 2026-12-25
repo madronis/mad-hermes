@@ -398,6 +398,8 @@ pub struct AppState {
     pub spinner_tick: usize,
     /// Whether an agent turn is currently active.
     pub is_busy: bool,
+    /// Whether a cancelled turn must keep rejecting its late agent events.
+    turn_output_sealed: bool,
     /// Whether read-only plan mode is currently enabled.
     pub plan_mode: bool,
     /// Optional `(level, message)` status banner.
@@ -453,6 +455,7 @@ impl AppState {
             modal: ModalKind::None,
             spinner_tick: 0,
             is_busy: false,
+            turn_output_sealed: false,
             plan_mode: false,
             status_banner: None,
             should_quit: false,
@@ -587,8 +590,27 @@ impl AppState {
     }
 
     /// Applies one structured agent event to the visible state.
+    ///
+    /// After an in-flight cancellation, only the current session's next
+    /// `TurnStarted` or a `SessionSwitched` event can reopen the general event
+    /// path. Driver statuses remain visible, and the next submitted turn's early
+    /// `TurnFailed` can settle its optimistic busy state.
     #[allow(clippy::too_many_lines)]
     pub fn apply_agent_event(&mut self, event: AgentEvent) {
+        if self.turn_output_sealed {
+            match &event {
+                AgentEvent::TurnStarted { session_id, .. } if session_id == &self.session_id => {
+                    self.turn_output_sealed = false;
+                }
+                AgentEvent::SessionSwitched { .. } => {
+                    self.turn_output_sealed = false;
+                }
+                AgentEvent::Status { .. } => {}
+                AgentEvent::TurnFailed { session_id, .. }
+                    if session_id == &self.session_id && self.is_busy => {}
+                _ => return,
+            }
+        }
         match event {
             AgentEvent::TurnStarted { session_id, .. } => {
                 if session_id != self.session_id {
@@ -1500,7 +1522,37 @@ impl AppState {
         self.status_banner = Some((level.into(), message.into()));
     }
 
-    fn cancel_turn(&mut self) -> UiAction {
+    fn settle_cancelled_work(&mut self) {
+        for entry in &mut self.transcript {
+            if let TranscriptEntry::Tool(card) = entry
+                && card.running
+            {
+                card.running = false;
+                card.ok = Some(false);
+                "Cancelled before completion.".clone_into(&mut card.preview);
+            }
+        }
+        for agent in &mut self.subagents {
+            let normalized = agent.state.to_ascii_lowercase();
+            if normalized.contains("run")
+                || normalized.contains("active")
+                || normalized.contains("pending")
+                || normalized.contains("working")
+            {
+                "cancelled".clone_into(&mut agent.state);
+            }
+        }
+    }
+
+    /// Seal the active turn's late output, settle running UI work, and request
+    /// driver cancellation.
+    pub fn cancel_turn(&mut self) -> UiAction {
+        if self.is_busy {
+            self.turn_output_sealed = true;
+            self.reset_streaming();
+            self.settle_cancelled_work();
+            self.set_status("info", "Cancellation requested.");
+        }
         self.is_busy = false;
         UiAction::CancelTurn
     }
@@ -1737,6 +1789,161 @@ mod tests {
         state.apply_agent_event(AgentEvent::TextDelta {
             delta: delta.to_owned(),
         });
+    }
+
+    #[test]
+    fn cancelled_turn_seals_every_late_event_until_the_next_turn_starts() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+        push_text(&mut state, "abandoned partial reply");
+        assert_eq!(state.cancel_turn(), UiAction::CancelTurn);
+        assert!(!state.is_busy);
+        assert!(state.turn_output_sealed);
+        assert_eq!(state.streaming_text, "");
+
+        for event in [
+            AgentEvent::TextDelta {
+                delta: "late text".to_owned(),
+            },
+            AgentEvent::ReasoningDelta {
+                delta: "late reasoning".to_owned(),
+            },
+            AgentEvent::ToolStarted {
+                call_id: "late-call".to_owned(),
+                name: "terminal".to_owned(),
+                summary: "late tool".to_owned(),
+            },
+            AgentEvent::ToolCompleted {
+                call_id: "late-call".to_owned(),
+                name: "terminal".to_owned(),
+                ok: true,
+                duration_ms: 1,
+                preview: "late result".to_owned(),
+            },
+            AgentEvent::TurnCompleted {
+                session_id: SessionId("sess-1".to_owned()),
+                final_response: "abandoned response".to_owned(),
+                usage: TokenUsage::default(),
+            },
+            AgentEvent::TurnFailed {
+                session_id: SessionId("sess-1".to_owned()),
+                error: "abandoned failure".to_owned(),
+            },
+        ] {
+            state.apply_agent_event(event);
+        }
+        assert_eq!(state.transcript.len(), 0);
+        assert_eq!(
+            state.status_banner,
+            Some(("info".to_owned(), "Cancellation requested.".to_owned()))
+        );
+        assert_eq!(state.streaming_text, "");
+        assert_eq!(state.streaming_reasoning, "");
+
+        state.apply_agent_event(AgentEvent::Status {
+            level: "info".to_owned(),
+            message: "post-cancel driver status".to_owned(),
+        });
+        assert_eq!(
+            state.status_banner,
+            Some(("info".to_owned(), "post-cancel driver status".to_owned()))
+        );
+
+        state.apply_agent_event(AgentEvent::TurnStarted {
+            session_id: SessionId("elsewhere".to_owned()),
+            turn: 2,
+        });
+        assert!(state.turn_output_sealed);
+        state.apply_agent_event(AgentEvent::TurnStarted {
+            session_id: SessionId("sess-1".to_owned()),
+            turn: 2,
+        });
+        assert!(!state.turn_output_sealed);
+        assert!(state.is_busy);
+        push_text(&mut state, "fresh text");
+        state.apply_agent_event(AgentEvent::TurnCompleted {
+            session_id: SessionId("sess-1".to_owned()),
+            final_response: "fresh response".to_owned(),
+            usage: TokenUsage::default(),
+        });
+        assert!(state.transcript.iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Assistant { content, .. } if content == "fresh response"
+        )));
+        assert!(state.transcript.iter().all(|entry| match entry {
+            TranscriptEntry::Assistant { content, .. } => content != "abandoned response",
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn early_failure_of_the_next_turn_settles_the_sealed_busy_state() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+        assert_eq!(state.cancel_turn(), UiAction::CancelTurn);
+        state.is_busy = true;
+
+        state.apply_agent_event(AgentEvent::TurnFailed {
+            session_id: state.session_id.clone(),
+            error: "next turn could not start".to_owned(),
+        });
+
+        assert!(!state.is_busy);
+        assert!(state.turn_output_sealed);
+        assert_eq!(
+            state.status_banner,
+            Some(("error".to_owned(), "next turn could not start".to_owned()))
+        );
+        push_text(&mut state, "still stale");
+        assert_eq!(state.streaming_text, "");
+    }
+
+    #[test]
+    fn cancellation_finalizes_running_tools_and_subagents_only() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+        for (call_id, ok) in [("running", None), ("completed", Some(true))] {
+            state.apply_agent_event(AgentEvent::ToolStarted {
+                call_id: call_id.to_owned(),
+                name: "terminal".to_owned(),
+                summary: call_id.to_owned(),
+            });
+            if let Some(ok) = ok {
+                state.apply_agent_event(AgentEvent::ToolCompleted {
+                    call_id: call_id.to_owned(),
+                    name: "terminal".to_owned(),
+                    ok,
+                    duration_ms: 1,
+                    preview: "done".to_owned(),
+                });
+            }
+        }
+        for (child_id, lifecycle) in [("child-running", "running"), ("child-done", "completed")] {
+            state.apply_agent_event(AgentEvent::SubagentUpdated {
+                child_id: SessionId(child_id.to_owned()),
+                label: "worker".to_owned(),
+                state: lifecycle.to_owned(),
+                delegation_id: None,
+            });
+        }
+
+        assert_eq!(state.cancel_turn(), UiAction::CancelTurn);
+
+        for card in state.transcript.iter().filter_map(|entry| match entry {
+            TranscriptEntry::Tool(card) => Some(card),
+            _ => None,
+        }) {
+            assert!(!card.running);
+            assert_eq!(card.ok, Some(card.call_id != "running"));
+        }
+        assert!(state.subagents.iter().all(|agent| {
+            agent.state
+                == if agent.child_id.as_str() == "child-running" {
+                    "cancelled"
+                } else {
+                    "completed"
+                }
+        }));
     }
 
     #[test]

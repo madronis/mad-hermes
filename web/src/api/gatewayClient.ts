@@ -577,12 +577,15 @@ export function normalizeSettledDelegationTask(value: unknown): SettledDelegatio
  */
 export function normalizeLocalRoom(value: unknown): LocalRoom {
   const rec = asRecord(value) ?? {};
+  const session_ids = asStringArray(rec.session_ids);
   return {
     id: asString(rec.id),
     title: asString(rec.title),
     description: asString(rec.description),
-    session_ids: asStringArray(rec.session_ids),
-    member_count: asNumber(rec.member_count),
+    session_ids,
+    member_count: isNonNegativeSafeInteger(rec.member_count)
+      ? rec.member_count
+      : session_ids.length,
   };
 }
 

@@ -6,6 +6,7 @@
 #![allow(clippy::unnecessary_literal_bound)]
 
 pub mod arg_validation;
+pub mod clarify;
 pub mod connector_effects;
 pub mod connector_read;
 pub mod connector_search;
@@ -18,16 +19,20 @@ pub mod fs_tools;
 pub mod hosted_video;
 pub mod http_encoding;
 pub mod mcp;
+/// Bounded, non-blocking MCP discovery across the profiles a gateway serves.
+pub mod mcp_discovery;
 pub mod mcp_oauth;
 pub mod memory_store;
 pub mod registry;
 pub mod result_framing;
+pub mod routine_offer;
 pub mod state_tools;
 pub mod trait_def;
 pub mod vision;
 pub mod web_tools;
 
 pub use arg_validation::*;
+pub use clarify::*;
 pub use connector_effects::*;
 pub use connector_read::*;
 pub use connector_search::*;
@@ -40,10 +45,12 @@ pub use fs_tools::*;
 pub use hosted_video::*;
 pub use http_encoding::*;
 pub use mcp::*;
+pub use mcp_discovery::*;
 pub use mcp_oauth::*;
 pub use memory_store::*;
 pub use registry::*;
 pub use result_framing::*;
+pub use routine_offer::*;
 pub use state_tools::*;
 pub use trait_def::*;
 pub use vision::*;

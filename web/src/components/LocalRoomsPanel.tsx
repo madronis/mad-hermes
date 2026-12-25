@@ -49,6 +49,8 @@ export function LocalRoomsPanel({
   const [selectedByRoom, setSelectedByRoom] = useState<Record<string, string>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const pendingRef = useRef(false);
   const headingId = useId();
   const titleId = useId();
   const descriptionId = useId();
@@ -58,10 +60,11 @@ export function LocalRoomsPanel({
   const titles = new Map(sessions.map((session) => [session.id, session.title] as const));
   const candidates = sessions.filter((session) => !session.id.startsWith("local-"));
 
-  const loadRooms = useCallback(async (): Promise<void> => {
+  const loadRooms = useCallback(async (): Promise<boolean> => {
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
     setLoading(true);
+    let loaded = true;
     try {
       const listed = await client.listLocalRooms();
       if (loadSeqRef.current === seq) {
@@ -69,6 +72,7 @@ export function LocalRoomsPanel({
         setError(null);
       }
     } catch (err) {
+      loaded = false;
       if (loadSeqRef.current === seq) {
         setError(safeErrorMessage(err, "Failed to load workspace rooms."));
       }
@@ -77,27 +81,74 @@ export function LocalRoomsPanel({
         setLoading(false);
       }
     }
+    return loaded;
   }, [client]);
 
   useEffect(() => {
     if (isConnected) {
       void loadRooms();
-    } else {
-      setLoading(false);
+      return;
     }
+    loadSeqRef.current += 1;
+    actionSeqRef.current += 1;
+    pendingRef.current = false;
+    setLoading(false);
+    setPending(false);
+    setConfirmDeleteId(null);
+    setError(null);
+    setFeedback(null);
   }, [isConnected, loadRooms]);
 
-  const run = async (action: () => Promise<unknown>, fallback: string): Promise<void> => {
+  useEffect(
+    () => () => {
+      loadSeqRef.current += 1;
+      actionSeqRef.current += 1;
+      pendingRef.current = false;
+    },
+    [],
+  );
+
+  const run = async (
+    action: (isCurrent: () => boolean) => Promise<unknown>,
+    fallback: string,
+  ): Promise<void> => {
+    // The state flag updates on the next render, so a rapid double-click would
+    // reach the RPC twice; this synchronous guard blocks the second submission.
+    if (pendingRef.current) {
+      return;
+    }
+    pendingRef.current = true;
+    const actionSeq = actionSeqRef.current + 1;
+    actionSeqRef.current = actionSeq;
     setPending(true);
     setError(null);
     setFeedback(null);
     try {
-      await action();
-      await loadRooms();
+      // `isCurrent` reports whether this action still owns the sequence, so a
+      // callback that outlives a disconnect can skip its state updates instead
+      // of writing stale feedback or clearing freshly typed form text.
+      await action(() => actionSeqRef.current === actionSeq);
+      if (actionSeqRef.current !== actionSeq) {
+        return;
+      }
+      const loaded = await loadRooms();
+      // The reload itself may have outlived a disconnect or a newer action;
+      // only this sequence may clear the feedback.
+      if (actionSeqRef.current !== actionSeq) {
+        return;
+      }
+      if (!loaded) {
+        setFeedback(null);
+      }
     } catch (err) {
-      setError(safeErrorMessage(err, fallback));
+      if (actionSeqRef.current === actionSeq) {
+        setError(safeErrorMessage(err, fallback));
+      }
     } finally {
-      setPending(false);
+      if (actionSeqRef.current === actionSeq) {
+        pendingRef.current = false;
+        setPending(false);
+      }
     }
   };
 
@@ -107,11 +158,15 @@ export function LocalRoomsPanel({
     if (locked || trimmed.length === 0) {
       return;
     }
-    await run(async () => {
+    await run(async (isCurrent) => {
       const descriptionText = description.trim();
       await client.createLocalRoom(
         descriptionText ? { title: trimmed, description: descriptionText } : { title: trimmed },
       );
+      // Never clear form text that the user typed after a reconnect.
+      if (!isCurrent()) {
+        return;
+      }
       setTitle("");
       setDescription("");
     }, "Failed to create the room.");
@@ -121,8 +176,11 @@ export function LocalRoomsPanel({
     if (locked || sessionId.length === 0) {
       return;
     }
-    await run(async () => {
+    await run(async (isCurrent) => {
       await client.joinLocalRoom(roomId, sessionId);
+      if (!isCurrent()) {
+        return;
+      }
       setSelectedByRoom((previous) => ({ ...previous, [roomId]: "" }));
     }, "Failed to add the session to the room.");
   };
@@ -139,10 +197,19 @@ export function LocalRoomsPanel({
       return;
     }
     const name = rooms.find((room) => room.id === roomId)?.title ?? "room";
-    await run(async () => {
-      await client.deleteLocalRoom(roomId);
+    await run(async (isCurrent) => {
+      const result = await client.deleteLocalRoom(roomId);
+      // Never show delete feedback for a sequence a disconnect already
+      // invalidated.
+      if (!isCurrent()) {
+        return;
+      }
       setConfirmDeleteId(null);
-      setFeedback(`Deleted room ${name}.`);
+      setFeedback(
+        result.deleted
+          ? `Deleted room ${name}.`
+          : `Room ${name} was already removed; the list is up to date.`,
+      );
     }, "Failed to delete the room.");
   };
 

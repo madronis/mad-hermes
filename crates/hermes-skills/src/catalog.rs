@@ -386,13 +386,31 @@ fn excluded_dir(name: &str) -> bool {
     EXCLUDED_DIRS.contains(&name) || name.starts_with(".install-staging-")
 }
 
+/// Whether `path` is a marker entry a provider could have published.
+///
+/// A marker may be a regular file or a symlink; a directory, socket, or
+/// missing entry claims nothing.
+fn marker_entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() || metadata.file_type().is_symlink())
+}
+
 /// The marker path when `directory` is a catalog-managed skill root.
 ///
-/// A marker only counts at a skill root with a regular `SKILL.md` beside it,
-/// and the directory must not be the skills root itself. Markers nested in a
-/// skill's own `templates/` tree therefore claim nothing.
+/// The marker is asked for first: almost no local skill carries one, while
+/// every write asks about every installed skill, so an unmarked skill costs a
+/// single marker lookup instead of also statting its `SKILL.md`. A marker only
+/// counts at a skill root with a regular `SKILL.md` beside it, and the
+/// directory must not be the skills root itself. Markers nested in a skill's
+/// own `templates/` tree therefore claim nothing.
 #[must_use]
 pub fn marker_file(skills_root: &Path, directory: &Path) -> Option<PathBuf> {
+    // Asked first: almost no skill has one, and refusal asks for every
+    // installed skill on each write.
+    let marker = directory.join(MARKER_FILE);
+    if !marker_entry_exists(&marker) {
+        return None;
+    }
     if !fs::metadata(directory.join(SKILL_FILE)).is_ok_and(|metadata| metadata.is_file()) {
         return None;
     }
@@ -401,11 +419,7 @@ pub fn marker_file(skills_root: &Path, directory: &Path) -> Option<PathBuf> {
     if directory_key == root {
         return None;
     }
-    let marker = directory.join(MARKER_FILE);
-    match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => Some(marker),
-        _ => None,
-    }
+    Some(marker)
 }
 
 /// Read and validate the marker at a skill root, if one is present.
@@ -913,6 +927,45 @@ mod tests {
         assert!(
             refuse(&skills_root, &[managed.join(SKILL_FILE)], Some("MANAGED")).is_ok(),
             "editing the same managed skill under an allow policy must remain valid"
+        );
+    }
+
+    #[test]
+    fn unmarked_local_skills_cost_only_a_marker_look() {
+        let home = tempdir().unwrap();
+        let skills_root = home.path().join("skills");
+        let plain_a = skills_root.join("cat/plain-a");
+        let plain_b = skills_root.join("cat/plain-b");
+        let marked = skills_root.join("cat/marked");
+        write_skill(&plain_a, "plain-a", "Local document");
+        write_skill(&plain_b, "plain-b", "Local document");
+        write_skill(&marked, "marked", "Managed document");
+        fs::write(marked.join(MARKER_FILE), marker("allow")).unwrap();
+
+        assert!(
+            refuse(
+                &skills_root,
+                std::slice::from_ref(&plain_a.join(SKILL_FILE)),
+                None
+            )
+            .is_ok(),
+            "unmarked local skills must stay writable"
+        );
+        for plain in [&plain_a, &plain_b] {
+            assert!(
+                !marker_entry_exists(&plain.join(MARKER_FILE)),
+                "the fixture must not carry a marker"
+            );
+            assert_eq!(
+                marker_file(&skills_root, plain),
+                None,
+                "an unmarked skill must be rejected from its marker alone"
+            );
+        }
+        assert_eq!(
+            marker_file(&skills_root, &marked),
+            Some(marked.join(MARKER_FILE)),
+            "a marked skill still resolves through the ownership check"
         );
     }
 

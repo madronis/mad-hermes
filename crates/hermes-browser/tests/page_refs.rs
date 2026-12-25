@@ -5,14 +5,15 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hermes_browser::cdp::{CdpTarget, CdpTransport, PendingDialog};
 use hermes_browser::exec_harness::redact_browser_input_for_display;
 use hermes_browser::{
-    BrowserSessionManager, BrowserTool, BrowserUrlPolicy, click_ref, fill_ref, page_list,
+    BrowserDialogTool, BrowserSessionManager, BrowserTool, BrowserUrlPolicy, click_ref, fill_ref,
+    page_list,
 };
 use hermes_core::{
     ApprovalConfig, ApprovalMode, HermesError, HermesHome, HermesResult, SecretScope, SessionId,
@@ -61,7 +62,9 @@ struct ScriptedTransport {
     close_on_input: AtomicBool,
     close_after_quiet: AtomicBool,
     dialog_on_input: AtomicBool,
+    dialog_on_fill: AtomicBool,
     fail_targets: AtomicBool,
+    target_queries: AtomicUsize,
     closed: AtomicBool,
 }
 
@@ -79,7 +82,9 @@ impl Default for ScriptedTransport {
             close_on_input: AtomicBool::new(false),
             close_after_quiet: AtomicBool::new(false),
             dialog_on_input: AtomicBool::new(false),
+            dialog_on_fill: AtomicBool::new(false),
             fail_targets: AtomicBool::new(false),
+            target_queries: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
         }
     }
@@ -255,6 +260,12 @@ impl CdpTransport for ScriptedTransport {
                     if function == "quiet" && self.close_after_quiet.swap(false, Ordering::SeqCst) {
                         self.closed.store(true, Ordering::SeqCst);
                     }
+                    if function == "fill" && self.dialog_on_fill.swap(false, Ordering::SeqCst) {
+                        self.dialogs
+                            .lock()
+                            .unwrap()
+                            .push(Self::dialog("Fill blocked"));
+                    }
                     answer.map(|value| evaluation(&value))
                 } else {
                     Ok(evaluation(&json!(true)))
@@ -298,7 +309,12 @@ impl CdpTransport for ScriptedTransport {
         std::mem::take(&mut *self.dialogs.lock().unwrap())
     }
 
+    fn peek_pending_dialogs(&self) -> Vec<PendingDialog> {
+        self.dialogs.lock().unwrap().clone()
+    }
+
     async fn page_targets(&self) -> HermesResult<Vec<CdpTarget>> {
+        self.target_queries.fetch_add(1, Ordering::SeqCst);
         if self.fail_targets.load(Ordering::SeqCst) {
             return Err(HermesError::Protocol(
                 "transient target discovery failure".to_owned(),
@@ -671,6 +687,63 @@ async fn browser_tool_executes_ref_actions_with_redacted_result_envelopes() {
 }
 
 #[tokio::test]
+async fn browser_tool_honors_absorbed_dialogs_without_transport_reads() {
+    let directory = TempDir::new().unwrap();
+    let ctx = tool_context(directory.path());
+    let transport = Arc::new(ScriptedTransport::default());
+    let sessions = Arc::new(BrowserSessionManager::default());
+    sessions
+        .open_session(ctx.session_id.as_str(), "main", transport.clone())
+        .await
+        .unwrap();
+    let dialogs = BrowserDialogTool::new(sessions.clone());
+    dialogs
+        .enqueue_dialog_with_transport(
+            ctx.session_id.as_str(),
+            ScriptedTransport::dialog("Registered"),
+            transport.clone(),
+        )
+        .unwrap();
+    let tool = BrowserTool::new(sessions.clone(), BrowserUrlPolicy::new());
+
+    let listed = tool
+        .execute(json!({"action": "page_list"}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        listed.metadata["listing"]
+            .as_str()
+            .unwrap()
+            .contains("Registered")
+    );
+    let clicked = tool
+        .execute(json!({"action": "click_ref", "ref": "abcde1"}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        clicked.metadata["report"]
+            .as_str()
+            .unwrap()
+            .contains("was not clicked")
+    );
+    let filled = tool
+        .execute(
+            json!({"action": "fill_ref", "ref": "abcde1", "text": "hunter2"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        filled.metadata["report"]
+            .as_str()
+            .unwrap()
+            .contains("was not filled")
+    );
+    assert!(transport.commands().is_empty());
+    assert_eq!(dialogs.pending_dialogs(ctx.session_id.as_str()).len(), 1);
+}
+
+#[tokio::test]
 async fn browser_tool_exposes_all_ref_actions_additively() {
     let tool = BrowserTool::new(
         Arc::new(BrowserSessionManager::default()),
@@ -707,17 +780,52 @@ async fn focus_theft_after_a_nested_control_refill_sends_no_text() {
 }
 
 #[tokio::test]
-async fn an_open_dialog_short_circuits_page_listing_before_cdp() {
+async fn an_open_dialog_short_circuits_repeated_page_listings_without_draining() {
     let transport = ScriptedTransport::default();
     transport
         .dialogs
         .lock()
         .unwrap()
         .push(ScriptedTransport::dialog("Revoked"));
-    let listing = page_list(&transport, "").await.unwrap();
-    assert!(listing.contains("alert dialog is open"));
-    assert!(listing.contains("Revoked"));
+    for _ in 0..2 {
+        let listing = page_list(&transport, "").await.unwrap();
+        assert!(listing.contains("alert dialog is open"));
+        assert!(listing.contains("Revoked"));
+    }
     assert!(transport.commands().is_empty());
+    assert_eq!(transport.dialogs.lock().unwrap().len(), 1);
+    assert_eq!(transport.take_pending_dialogs().len(), 1);
+    assert!(transport.dialogs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fill_inner_timeout_preserves_the_dialog_without_typing() {
+    let transport = ScriptedTransport::default();
+    transport.enqueue_error("fill", HermesError::Timeout("dialog held focus".to_owned()));
+    transport.dialog_on_fill.store(true, Ordering::SeqCst);
+    let report = fill_ref(&transport, "abcde1", "must-not-leak")
+        .await
+        .unwrap();
+    assert!(report.starts_with("abcde1 was not filled\na alert dialog is open"));
+    assert!(report.contains("Fill blocked"));
+    assert_eq!(transport.dialogs.lock().unwrap().len(), 1);
+    assert!(transport.input_commands().is_empty());
+}
+
+#[tokio::test]
+async fn quiet_polling_queries_targets_only_at_baseline_and_completion() {
+    let transport = ScriptedTransport::default();
+    transport.enqueue(
+        "quiet",
+        [
+            json!({"idle": 0, "moved": false, "ready": "complete"}),
+            json!({"idle": 0, "moved": false, "ready": "complete"}),
+            json!({"idle": 1_000, "moved": false, "ready": "complete"}),
+        ],
+    );
+    let report = click_ref(&transport, "abcde1").await.unwrap();
+    assert!(report.starts_with("clicked abcde1"));
+    assert_eq!(transport.target_queries.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -866,9 +974,12 @@ async fn page_script_bounds_secret_matching_and_names_readonly_small_frames() {
         })
         .unwrap();
     let source = setup.params["expression"].as_str().unwrap();
-    assert!(source.contains(".join(' ').slice(0, 512)"));
+    assert!(source.contains("Math.min(1024, left)"));
+    assert!(source.contains("let left = 8192"));
+    assert!(!source.contains(".join(' ').slice(0, 512)"));
     assert!(!source.contains(".*"));
     assert!(source.contains("hasPhrase(tokens, phrase)"));
+    assert!(source.contains("phraseQualifier"));
     assert!(source.contains("/^(INPUT|SELECT|TEXTAREA)$/"));
     assert!(source.contains("el.getAttribute('role') === 'textbox'"));
     assert!(source.contains("el.isContentEditable"));
@@ -879,8 +990,30 @@ async fn page_script_bounds_secret_matching_and_names_readonly_small_frames() {
         "'pw'",
         "'pwd'",
         "'card no'",
+        "'ccnum'",
+        "'securitycode'",
+        "'cardcode'",
+        "'verificationcode'",
+        "'expmm'",
+        "'expyy'",
+        "'expyyyy'",
+        "'expmonth'",
+        "'expyear'",
+        "'expirymonth'",
+        "'expiryyear'",
+        "'expirationmonth'",
+        "'expirationyear'",
+        "'expirydate'",
+        "'expirationdate'",
+        "'mmyyyy'",
+        "'mmyy'",
         "'mm yyyy'",
         "'mm yy'",
+        "'validthru'",
+        "'onetime'",
+        "'twofactor'",
+        "'onetimecode'",
+        "'twofactorcode'",
         "'6 digit code'",
         "'passcode'",
         "'otp'",
@@ -893,8 +1026,21 @@ async fn page_script_bounds_secret_matching_and_names_readonly_small_frames() {
         assert!(source.contains(vocabulary), "missing {vocabulary}");
     }
     assert!(source.contains("el.getAttribute('aria-readonly') === 'true'"));
-    assert!(source.contains("else if (el.isConnected) skipped.push"));
+    assert!(source.contains(r"cut(given.trim().split(/\s+/)[0], 32)"));
+    assert!(source.contains("min: cut(el.min || '0', 32)"));
+    assert!(source.contains("depth > 16 || out.length >= 64"));
+    assert!(source.contains("skipped.length < 20"));
+    assert!(source.contains("notices.size < 20"));
+    assert!(source.contains("H.refs.size > 4096"));
+    assert!(source.contains("r.width <= 0 || r.height <= 0"));
     assert!(!source.contains("r.width > 20"));
+    let editors = source
+        .split("H.fill =")
+        .nth(1)
+        .and_then(|source| source.split("H.after =").next())
+        .unwrap();
+    assert_eq!(editors.matches("reach(id, false)").count(), 2);
+    assert!(!editors.contains("reach(id, true)"));
 }
 
 #[test]

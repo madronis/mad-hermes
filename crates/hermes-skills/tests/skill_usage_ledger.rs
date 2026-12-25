@@ -144,15 +144,158 @@ fn invalid_names_are_refused_without_touching_the_sidecar() -> TestResult {
     let home = TempDir::new()?;
     let root = skills_root(&home);
     fs::create_dir_all(&root)?;
+    let original = br#"{"kept":{"locked":true}}"#;
+    fs::write(sidecar_path(&root), original)?;
     let ledger = SkillUsageLedger::open(&root)?;
+    let oversized = "k".repeat(256);
 
-    for bad in ["", ".", "..", "a/b", "a\\b"] {
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "nul\0key",
+        "line\nkey",
+        "bidi\u{202e}key",
+        "zero-width\u{200b}key",
+        oversized.as_str(),
+    ] {
         assert!(
-            ledger.record_view_and_use(bad).is_err(),
+            matches!(
+                ledger.record_view_and_use(bad),
+                Err(hermes_core::HermesError::Validation(_))
+            ),
             "name {bad:?} must be refused"
         );
     }
-    assert!(!sidecar_path(&root).exists());
+    assert_eq!(fs::read(sidecar_path(&root))?, original);
+    assert_eq!(ledger.completed_writes(), 0);
+    Ok(())
+}
+
+#[test]
+fn oversized_usage_writes_are_rejected_before_clobbering_the_sidecar() -> TestResult {
+    const MAX_USAGE_BYTES: usize = 1024 * 1024;
+
+    let home = TempDir::new()?;
+    let root = skills_root(&home);
+    fs::create_dir_all(&root)?;
+    let base = std::collections::BTreeMap::from([(
+        "seen".to_owned(),
+        serde_json::json!({"padding": "", "view_count": 0}),
+    )]);
+    let base_len = serde_json::to_vec_pretty(&base)?.len().saturating_add(1);
+    let padding_len = MAX_USAGE_BYTES.saturating_sub(base_len).saturating_sub(1);
+    let records = std::collections::BTreeMap::from([(
+        "seen".to_owned(),
+        serde_json::json!({"padding": "x".repeat(padding_len), "view_count": 0}),
+    )]);
+    let mut original = serde_json::to_vec_pretty(&records)?;
+    original.push(b'\n');
+    assert_eq!(original.len(), MAX_USAGE_BYTES - 1);
+    fs::write(sidecar_path(&root), &original)?;
+    let ledger = SkillUsageLedger::open(&root)?;
+
+    assert!(matches!(
+        ledger.record_view("seen"),
+        Err(hermes_core::HermesError::Validation(_))
+    ));
+    assert_eq!(fs::read(sidecar_path(&root))?, original);
+    assert_eq!(ledger.completed_writes(), 0);
+    Ok(())
+}
+
+#[test]
+fn usage_record_cap_allows_updates_but_rejects_new_keys() -> TestResult {
+    const MAX_USAGE_RECORDS: usize = 4_096;
+
+    let home = TempDir::new()?;
+    let hermes_home = HermesHome::new(home.path(), "default")?;
+    let root = hermes_home.skills_dir();
+    fs::create_dir_all(&root)?;
+    let records = (0..MAX_USAGE_RECORDS)
+        .map(|index| (format!("skill-{index:04}"), serde_json::json!({})))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    fs::write(sidecar_path(&root), serde_json::to_vec_pretty(&records)?)?;
+    let ledger = SkillUsageLedger::open(&root)?;
+    ledger.record_view("skill-0000")?;
+    let before_rejection = fs::read(sidecar_path(&root))?;
+
+    assert!(matches!(
+        ledger.record_view("overflow"),
+        Err(hermes_core::HermesError::Validation(_))
+    ));
+    let manager = SkillManager::new(&hermes_home, Vec::new());
+    assert!(matches!(
+        manager.set_skill_locked("also-overflow", true),
+        Err(hermes_core::HermesError::Validation(_))
+    ));
+    assert_eq!(fs::read(sidecar_path(&root))?, before_rejection);
+    Ok(())
+}
+
+#[test]
+fn utf8_bom_is_accepted_when_reading_the_usage_sidecar() -> TestResult {
+    let home = TempDir::new()?;
+    let root = skills_root(&home);
+    fs::create_dir_all(&root)?;
+    let mut bytes = b"\xEF\xBB\xBF".to_vec();
+    bytes.extend_from_slice(br#"{"neighbor":{"locked":true}}"#);
+    fs::write(sidecar_path(&root), bytes)?;
+    let ledger = SkillUsageLedger::open(&root)?;
+
+    ledger.record_view("seen")?;
+    let sidecar = read_sidecar(&root)?;
+    assert_eq!(counter(record(&sidecar, "seen"), "view_count"), Some(1));
+    assert_eq!(
+        record(&sidecar, "neighbor")
+            .get("locked")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_root_fails_before_creating_the_usage_lock() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let home = TempDir::new()?;
+    let root = skills_root(&home);
+    let ledger = SkillUsageLedger::open(&root)?;
+    fs::remove_dir(&root)?;
+    let outside = home.path().join("outside");
+    fs::create_dir(&outside)?;
+    symlink(&outside, &root)?;
+
+    assert!(matches!(
+        ledger.record_view("seen"),
+        Err(hermes_core::HermesError::Security(_))
+    ));
+    assert!(!outside.join(".usage.json.lock").exists());
+    assert!(!outside.join(".usage.json").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_usage_target_is_refused_without_touching_its_target() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let home = TempDir::new()?;
+    let root = skills_root(&home);
+    let ledger = SkillUsageLedger::open(&root)?;
+    let victim = home.path().join("victim.json");
+    fs::write(&victim, b"untouched")?;
+    symlink(&victim, sidecar_path(&root))?;
+
+    assert!(matches!(
+        ledger.record_view("seen"),
+        Err(hermes_core::HermesError::Security(_))
+    ));
+    assert_eq!(fs::read(&victim)?, b"untouched");
     Ok(())
 }
 

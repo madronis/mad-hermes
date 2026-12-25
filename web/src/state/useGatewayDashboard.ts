@@ -237,22 +237,24 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
   const initialUrl = options.client ? options.client.baseUrl : readStoredGatewayUrl();
   const initialToken = readSessionBearerToken();
 
-  const clientRef = useRef<HermesGatewayClient | null>(options.client ?? null);
-  if (!clientRef.current) {
-    clientRef.current = new HermesGatewayClient({
-      baseUrl: initialUrl,
-      bearerToken: initialToken,
-    });
-  }
+  const [stableClient] = useState<HermesGatewayClient>(
+    () =>
+      options.client ??
+      new HermesGatewayClient({
+        baseUrl: initialUrl,
+        bearerToken: initialToken,
+      }),
+  );
+  const clientRef = useRef<HermesGatewayClient>(stableClient);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const [gatewayUrl, setGatewayUrl] = useState(initialUrl);
   const [bearerToken, setBearerToken] = useState(initialToken);
   const [persistTokenInSession, setPersistTokenInSession] = useState(true);
   const [connectionState, setConnectionState] = useState<ConnectionState>(
-    clientRef.current.connectionState,
+    stableClient.connectionState,
   );
-  const [activeWsUrl, setActiveWsUrl] = useState(clientRef.current.activeWebSocketUrl);
+  const [activeWsUrl, setActiveWsUrl] = useState(stableClient.activeWebSocketUrl);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
@@ -327,7 +329,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
   // settling clears it, so a later A -> B -> A switch can subscribe again.
   const subscribedSessionsRef = useRef(new Set<string>());
   const connectionEpochRef = useRef(0);
-  const prevConnectionStateRef = useRef<ConnectionState>(clientRef.current.connectionState);
+  const prevConnectionStateRef = useRef<ConnectionState>(stableClient.connectionState);
   const sessionRequestSeqRef = useRef(0);
   const turnRequestSeqRef = useRef(0);
   const operationsRequestSeqRef = useRef(0);
@@ -2237,7 +2239,7 @@ export function useGatewayDashboard(options: DashboardOptions = {}): GatewayDash
     latencyMs,
     lastError,
     sessions,
-    localRoomsClient: clientRef.current,
+    localRoomsClient: stableClient,
     activeSessionId,
     messages,
     loadingSessions,

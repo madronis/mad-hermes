@@ -18,7 +18,9 @@ use hermes_core::{
 use hermes_security::approval::PreapprovedRegistry;
 use hermes_security::{Redactor, RiskLevel};
 use hermes_storage::StateStore;
-use hermes_tui::{ApprovalsCommand, DriverFuture, TuiDriver, TuiEventReceiver};
+use hermes_tui::{
+    ApprovalsCommand, DriverFuture, StreamOutput, TuiDriver, TuiEventReceiver, WorkerId,
+};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -58,7 +60,7 @@ const MAX_SCRUB_INPUT_CHARS: usize = 4096;
 /// Default time to wait for a human approval decision before failing closed.
 const APPROVAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Maximum time a control method waits to queue a state-synchronizing event
+/// Maximum time a control method waits for event delivery or turn preparation
 /// when the TUI event channel is full.
 const EVENT_DELIVERY_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -253,6 +255,132 @@ impl ApprovalHandler for InteractiveApprovalHandler {
     }
 }
 
+#[derive(Clone)]
+struct TurnWorker {
+    worker: WorkerId,
+    session_id: SessionId,
+    turn: Option<usize>,
+}
+
+struct PendingTurn {
+    worker: WorkerId,
+    session_id: SessionId,
+    allow_turn_reuse: bool,
+}
+
+#[derive(Default)]
+struct TurnPreparationStatus {
+    accepted: bool,
+    cancelled: bool,
+}
+
+struct TurnPreparation {
+    worker: WorkerId,
+    session_id: SessionId,
+    allow_turn_reuse: bool,
+    acknowledged: oneshot::Sender<HermesResult<()>>,
+    status: Arc<Mutex<TurnPreparationStatus>>,
+}
+
+#[derive(Default)]
+struct TurnWorkers {
+    active: Option<TurnWorker>,
+    pending: Option<PendingTurn>,
+    sealed: VecDeque<TurnWorker>,
+}
+
+impl TurnWorkers {
+    fn begin(&mut self, worker: WorkerId, session_id: SessionId, allow_turn_reuse: bool) {
+        self.pending = Some(PendingTurn {
+            worker,
+            session_id,
+            allow_turn_reuse,
+        });
+    }
+
+    fn for_event(&mut self, event: &AgentEvent) -> Option<WorkerId> {
+        match event {
+            AgentEvent::TurnStarted { session_id, turn } => {
+                self.for_turn_started(session_id, *turn)
+            }
+            AgentEvent::TurnFailed { session_id, .. } => self
+                .pending
+                .as_ref()
+                .filter(|pending| pending.session_id == *session_id)
+                .map_or_else(|| self.current_worker(), |pending| Some(pending.worker)),
+            _ => self.current_worker(),
+        }
+    }
+
+    fn for_turn_started(&mut self, session_id: &SessionId, turn: usize) -> Option<WorkerId> {
+        let promote = self.pending.as_ref().is_some_and(|pending| {
+            pending.session_id == *session_id && self.pending_accepts(pending, session_id, turn)
+        });
+        if promote {
+            let pending = self.pending.take()?;
+            self.active = Some(TurnWorker {
+                worker: pending.worker,
+                session_id: session_id.clone(),
+                turn: Some(turn),
+            });
+            return Some(pending.worker);
+        }
+        if let Some(sealed) = self
+            .sealed
+            .iter()
+            .rev()
+            .find(|sealed| sealed.session_id == *session_id && sealed.turn == Some(turn))
+        {
+            return Some(sealed.worker);
+        }
+        self.current_worker()
+    }
+
+    fn pending_accepts(&self, pending: &PendingTurn, session_id: &SessionId, turn: usize) -> bool {
+        let Some(active) = self
+            .active
+            .as_ref()
+            .filter(|active| active.session_id == *session_id)
+        else {
+            return true;
+        };
+        active.turn.is_none_or(|active_turn| {
+            turn > active_turn || (pending.allow_turn_reuse && turn == active_turn)
+        })
+    }
+
+    fn current_worker(&self) -> Option<WorkerId> {
+        self.active
+            .as_ref()
+            .map(|active| active.worker)
+            .or(self.pending.as_ref().map(|pending| pending.worker))
+    }
+
+    fn seal_target(&mut self) -> Option<WorkerId> {
+        let target = self
+            .pending
+            .take()
+            .map(|pending| TurnWorker {
+                worker: pending.worker,
+                session_id: pending.session_id,
+                turn: None,
+            })
+            .or_else(|| self.active.clone())?;
+        if !self
+            .sealed
+            .iter()
+            .any(|sealed| sealed.worker == target.worker)
+        {
+            self.sealed.push_back(target.clone());
+            while self.sealed.len() > hermes_tui::MAX_SEALED_WORKERS {
+                let _ = self.sealed.pop_front();
+            }
+        }
+        self.active = Some(target.clone());
+        Some(target.worker)
+    }
+}
+
 /// Object-safe TUI driver backed by an in-process [`AIAgent`].
 ///
 /// The driver owns the active session, cooperative cancellation, and the bridge
@@ -270,6 +398,9 @@ pub struct AgentTuiDriver {
     event_bridge: JoinHandle<()>,
     approval_bridge: JoinHandle<()>,
     running: Arc<AtomicBool>,
+    stream_output: Arc<StreamOutput>,
+    turn_workers: Arc<Mutex<TurnWorkers>>,
+    turn_preparation_tx: mpsc::UnboundedSender<TurnPreparation>,
     /// Latched once a running turn's durable stop has been dispatched, so
     /// `Esc` followed by `Quit` (or any repeated or concurrent `cancel`) stops
     /// the session exactly once per turn.
@@ -290,13 +421,25 @@ impl AgentTuiDriver {
         active_session: SessionId,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
+        let (turn_preparation_tx, mut turn_preparation_rx) = mpsc::unbounded_channel();
+        let stream_output = StreamOutput::new();
+        let turn_workers = Arc::new(Mutex::new(TurnWorkers::default()));
         let mut broadcast_rx = agent.subscribe();
         let bridge_tx = event_tx.clone();
+        let bridge_output = Arc::clone(&stream_output);
+        let bridge_workers = Arc::clone(&turn_workers);
         let event_bridge = tokio::spawn(async move {
             // `approval_bridge` below is the single authoritative emitter of
             // `ApprovalRequested` for interactive TUI sessions so prompts are
             // never delivered twice.
-            forward_events(&mut broadcast_rx, &bridge_tx).await;
+            forward_events(
+                &mut broadcast_rx,
+                &mut turn_preparation_rx,
+                &bridge_tx,
+                bridge_output,
+                bridge_workers,
+            )
+            .await;
         });
         let mut approval_rx = approval.subscribe_driver();
         let approval_tx = event_tx.clone();
@@ -318,8 +461,52 @@ impl AgentTuiDriver {
             event_bridge,
             approval_bridge,
             running: Arc::new(AtomicBool::new(false)),
+            stream_output,
+            turn_workers,
+            turn_preparation_tx,
             stop_dispatched_for_turn: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    async fn prepare_turn_worker(
+        &self,
+        session_id: &SessionId,
+        allow_turn_reuse: bool,
+    ) -> HermesResult<()> {
+        let (acknowledged, acknowledgment) = oneshot::channel();
+        let status = Arc::new(Mutex::new(TurnPreparationStatus::default()));
+        self.turn_preparation_tx
+            .send(TurnPreparation {
+                worker: WorkerId::fresh(),
+                session_id: session_id.clone(),
+                allow_turn_reuse,
+                acknowledged,
+                status: Arc::clone(&status),
+            })
+            .map_err(|_| HermesError::Protocol("the agent event bridge is closed".to_owned()))?;
+        match tokio::time::timeout(EVENT_DELIVERY_TIMEOUT, acknowledgment).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_closed)) => Err(HermesError::Protocol(
+                "the agent event bridge is closed".to_owned(),
+            )),
+            Err(_elapsed) => {
+                let mut status = status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if status.accepted {
+                    Ok(())
+                } else {
+                    status.cancelled = true;
+                    Err(HermesError::Protocol(
+                        "timed out preparing the agent event bridge".to_owned(),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn seal_turn_output(&self) -> bool {
+        seal_turn_worker(&self.stream_output, &self.turn_workers, &self.event_tx)
     }
 
     /// Deliver a best-effort status notice without waiting on a slow TUI.
@@ -488,6 +675,7 @@ impl TuiDriver for AgentTuiDriver {
             self.cancel_tx.send_replace(false);
             let cancel_rx = self.cancel_tx.subscribe();
 
+            self.prepare_turn_worker(&session_id, false).await?;
             let agent = Arc::clone(&self.agent);
             tokio::spawn(async move {
                 let _running_guard = running_guard;
@@ -528,6 +716,7 @@ impl TuiDriver for AgentTuiDriver {
             // concurrent cancel while the turn is still running) dispatch
             // `stop_session` a single time.  An idle cancel only releases
             // parked approvals and signals the (already idle) watch.
+            let sealed_turn = self.seal_turn_output();
             if self.running.load(Ordering::Acquire)
                 && !self.stop_dispatched_for_turn.swap(true, Ordering::AcqRel)
             {
@@ -542,7 +731,9 @@ impl TuiDriver for AgentTuiDriver {
             }
             self.cancel_tx.send_replace(true);
             let _ = self.approval.deny_all_pending();
-            self.emit_status("info", "Cancellation requested.");
+            if !sealed_turn {
+                self.emit_status("info", "Cancellation requested.");
+            }
             Ok(())
         })
     }
@@ -707,6 +898,7 @@ impl TuiDriver for AgentTuiDriver {
             let cancel_rx = self.cancel_tx.subscribe();
             let prompt = retry_guard.prompt().to_owned();
             let removed_rows = retry_guard.removed_rows();
+            self.prepare_turn_worker(&session_id, true).await?;
             let agent = Arc::clone(&self.agent);
             tokio::spawn(async move {
                 let _running_guard = running_guard;
@@ -1006,29 +1198,218 @@ impl Drop for AgentTuiDriver {
     }
 }
 
-async fn forward_events(
+fn seal_turn_worker(
+    stream_output: &StreamOutput,
+    turn_workers: &Mutex<TurnWorkers>,
+    destination: &mpsc::Sender<AgentEvent>,
+) -> bool {
+    let turn_worker = turn_workers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .seal_target();
+    let Some(turn_worker) = turn_worker else {
+        return false;
+    };
+    let settlement = destination.clone();
+    let outcome = stream_output.seal(turn_worker, move || {
+        let _ = settlement.try_send(status_event("info", "Cancellation requested."));
+    });
+    let ordering_unregistered = !outcome.flushed_immediately && !outcome.ordering_registered;
+    if let Some(refused_flush) = outcome.refused_flush {
+        refused_flush();
+    }
+    if ordering_unregistered {
+        tracing::warn!(
+            worker_id = turn_worker.value(),
+            "stream output ordering registration was refused; deferred paints may be unordered"
+        );
+    }
+    true
+}
+
+fn reject_turn_preparation(preparation: TurnPreparation) {
+    let TurnPreparation {
+        acknowledged,
+        status,
+        ..
+    } = preparation;
+    let mut status = status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if status.cancelled || status.accepted {
+        return;
+    }
+    status.cancelled = true;
+    drop(status);
+    let _ = acknowledged.send(Err(HermesError::Protocol(
+        "the agent event bridge is waiting for TUI event capacity".to_owned(),
+    )));
+}
+
+fn accept_turn_preparation(preparation: TurnPreparation, turn_workers: &Mutex<TurnWorkers>) {
+    let TurnPreparation {
+        worker,
+        session_id,
+        allow_turn_reuse,
+        acknowledged,
+        status,
+    } = preparation;
+    let mut status = status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if status.cancelled || acknowledged.is_closed() {
+        return;
+    }
+    turn_workers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .begin(worker, session_id, allow_turn_reuse);
+    status.accepted = true;
+    drop(status);
+    let _ = acknowledged.send(Ok(()));
+}
+
+async fn reserve_destination<'a>(
+    destination: &'a mpsc::Sender<AgentEvent>,
+    preparations: &mut mpsc::UnboundedReceiver<TurnPreparation>,
+) -> Option<mpsc::Permit<'a, AgentEvent>> {
+    loop {
+        tokio::select! {
+            permit = destination.reserve() => {
+                return permit.ok();
+            }
+            preparation = preparations.recv() => {
+                let preparation = preparation?;
+                reject_turn_preparation(preparation);
+            }
+        }
+    }
+}
+
+async fn forward_turn_event(
+    event: AgentEvent,
+    destination: &mpsc::Sender<AgentEvent>,
+    preparations: &mut mpsc::UnboundedReceiver<TurnPreparation>,
+    stream_output: &StreamOutput,
+    turn_workers: &Mutex<TurnWorkers>,
+) -> bool {
+    let turn_worker = turn_workers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .for_event(&event);
+    if turn_worker.is_some_and(|worker| stream_output.is_sealed(worker)) {
+        return true;
+    }
+    let Some(permit) = reserve_destination(destination, preparations).await else {
+        return false;
+    };
+    if let Some(turn_worker) = turn_worker {
+        stream_output
+            .with_admitted(turn_worker, move || permit.send(event))
+            .is_some()
+    } else {
+        permit.send(event);
+        true
+    }
+}
+
+async fn forward_lagged(
+    skipped: u64,
+    destination: &mpsc::Sender<AgentEvent>,
+    preparations: &mut mpsc::UnboundedReceiver<TurnPreparation>,
+) -> bool {
+    tracing::warn!(skipped, "TUI event bridge lagged");
+    let event = status_event(
+        "warn",
+        &format!("Skipped {skipped} agent events while recovering the display."),
+    );
+    let Some(permit) = reserve_destination(destination, preparations).await else {
+        return false;
+    };
+    permit.send(event);
+    true
+}
+
+async fn drain_broadcast_backlog(
     source: &mut broadcast::Receiver<AgentEvent>,
     destination: &mpsc::Sender<AgentEvent>,
-) {
+    preparations: &mut mpsc::UnboundedReceiver<TurnPreparation>,
+    stream_output: &StreamOutput,
+    turn_workers: &Mutex<TurnWorkers>,
+) -> bool {
     loop {
-        match source.recv().await {
+        match source.try_recv() {
             Ok(AgentEvent::ApprovalRequested { .. }) => {}
             Ok(event) => {
-                if destination.send(event).await.is_err() {
-                    break;
+                if !forward_turn_event(
+                    event,
+                    destination,
+                    preparations,
+                    stream_output,
+                    turn_workers,
+                )
+                .await
+                {
+                    return false;
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "TUI event bridge lagged");
-                let event = status_event(
-                    "warn",
-                    &format!("Skipped {skipped} agent events while recovering the display."),
-                );
-                if destination.send(event).await.is_err() {
-                    break;
+            Err(broadcast::error::TryRecvError::Empty) => return true,
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                if !forward_lagged(skipped, destination, preparations).await {
+                    return false;
                 }
             }
-            Err(broadcast::error::RecvError::Closed) => break,
+            Err(broadcast::error::TryRecvError::Closed) => return false,
+        }
+    }
+}
+
+async fn forward_events(
+    source: &mut broadcast::Receiver<AgentEvent>,
+    preparations: &mut mpsc::UnboundedReceiver<TurnPreparation>,
+    destination: &mpsc::Sender<AgentEvent>,
+    stream_output: Arc<StreamOutput>,
+    turn_workers: Arc<Mutex<TurnWorkers>>,
+) {
+    loop {
+        tokio::select! {
+            preparation = preparations.recv() => {
+                let Some(preparation) = preparation else {
+                    break;
+                };
+                if !drain_broadcast_backlog(
+                    source,
+                    destination,
+                    preparations,
+                    &stream_output,
+                    &turn_workers,
+                ).await {
+                    break;
+                }
+                accept_turn_preparation(preparation, &turn_workers);
+            }
+            received = source.recv() => {
+                match received {
+                    Ok(AgentEvent::ApprovalRequested { .. }) => {}
+                    Ok(event) => {
+                        if !forward_turn_event(
+                            event,
+                            destination,
+                            preparations,
+                            &stream_output,
+                            &turn_workers,
+                        ).await {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        if !forward_lagged(skipped, destination, preparations).await {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
 }
@@ -2435,6 +2816,461 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), future)
             .await
             .unwrap()
+    }
+
+    async fn prepare_worker_for_test(
+        preparations: &mpsc::UnboundedSender<TurnPreparation>,
+        worker: WorkerId,
+        session_id: &SessionId,
+        allow_turn_reuse: bool,
+    ) {
+        let (acknowledged, acknowledgment) = oneshot::channel();
+        preparations
+            .send(TurnPreparation {
+                worker,
+                session_id: session_id.clone(),
+                allow_turn_reuse,
+                acknowledged,
+                status: Arc::new(Mutex::new(TurnPreparationStatus::default())),
+            })
+            .unwrap();
+        within_two_seconds(acknowledgment).await.unwrap().unwrap();
+    }
+
+    struct EventBridgeFixture {
+        output: Arc<StreamOutput>,
+        workers: Arc<Mutex<TurnWorkers>>,
+        source_tx: broadcast::Sender<AgentEvent>,
+        preparation_tx: mpsc::UnboundedSender<TurnPreparation>,
+        destination: mpsc::Sender<AgentEvent>,
+        events: mpsc::Receiver<AgentEvent>,
+        bridge: JoinHandle<()>,
+    }
+
+    impl EventBridgeFixture {
+        fn new() -> Self {
+            let output =
+                StreamOutput::with_registry(Arc::new(hermes_tui::StreamOutputRegistry::new()));
+            let workers = Arc::new(Mutex::new(TurnWorkers::default()));
+            let (source_tx, mut source_rx) = broadcast::channel(32);
+            let (preparation_tx, mut preparation_rx) = mpsc::unbounded_channel();
+            let (destination, events) = mpsc::channel(32);
+            let bridge_destination = destination.clone();
+            let bridge_output = Arc::clone(&output);
+            let bridge_workers = Arc::clone(&workers);
+            let bridge = tokio::spawn(async move {
+                forward_events(
+                    &mut source_rx,
+                    &mut preparation_rx,
+                    &bridge_destination,
+                    bridge_output,
+                    bridge_workers,
+                )
+                .await;
+            });
+            Self {
+                output,
+                workers,
+                source_tx,
+                preparation_tx,
+                destination,
+                events,
+                bridge,
+            }
+        }
+
+        async fn prepare(&self, worker: WorkerId, session_id: &SessionId, allow_reuse: bool) {
+            prepare_worker_for_test(&self.preparation_tx, worker, session_id, allow_reuse).await;
+        }
+
+        fn send(&self, event: AgentEvent) {
+            self.source_tx.send(event).unwrap();
+        }
+
+        async fn next(&mut self) -> AgentEvent {
+            within_two_seconds(self.events.recv()).await.unwrap()
+        }
+
+        fn seal(&self) -> bool {
+            seal_turn_worker(&self.output, &self.workers, &self.destination)
+        }
+
+        async fn finish(mut self) {
+            drop(self.source_tx);
+            drop(self.preparation_tx);
+            within_two_seconds(self.bridge).await.unwrap();
+            assert!(self.events.try_recv().is_err());
+        }
+    }
+
+    fn send_abandoned_events(bridge: &EventBridgeFixture, session_id: &SessionId) {
+        for event in [
+            AgentEvent::TextDelta {
+                delta: "late text".to_owned(),
+            },
+            AgentEvent::ReasoningDelta {
+                delta: "late reasoning".to_owned(),
+            },
+            AgentEvent::ToolStarted {
+                call_id: "late-call".to_owned(),
+                name: "terminal".to_owned(),
+                summary: "late tool".to_owned(),
+            },
+            AgentEvent::ToolCompleted {
+                call_id: "late-call".to_owned(),
+                name: "terminal".to_owned(),
+                ok: true,
+                duration_ms: 1,
+                preview: "late result".to_owned(),
+            },
+            AgentEvent::Status {
+                level: "info".to_owned(),
+                message: "late status".to_owned(),
+            },
+            AgentEvent::TurnCompleted {
+                session_id: session_id.clone(),
+                final_response: "late response".to_owned(),
+                usage: TokenUsage::default(),
+            },
+            AgentEvent::TurnFailed {
+                session_id: session_id.clone(),
+                error: "late failure".to_owned(),
+            },
+        ] {
+            bridge.send(event);
+        }
+    }
+
+    fn send_fresh_turn_events(bridge: &EventBridgeFixture, session_id: &SessionId) {
+        for event in [
+            AgentEvent::TurnStarted {
+                session_id: session_id.clone(),
+                turn: 1,
+            },
+            AgentEvent::TextDelta {
+                delta: "text after a stale start".to_owned(),
+            },
+            AgentEvent::TurnStarted {
+                session_id: session_id.clone(),
+                turn: 2,
+            },
+            AgentEvent::TextDelta {
+                delta: "fresh text".to_owned(),
+            },
+            AgentEvent::TurnCompleted {
+                session_id: session_id.clone(),
+                final_response: "fresh response".to_owned(),
+                usage: TokenUsage::default(),
+            },
+            AgentEvent::TurnStarted {
+                session_id: session_id.clone(),
+                turn: 1,
+            },
+            AgentEvent::Status {
+                level: "info".to_owned(),
+                message: "fresh turn sentinel".to_owned(),
+            },
+        ] {
+            bridge.send(event);
+        }
+    }
+
+    async fn assert_fresh_turn_events(bridge: &mut EventBridgeFixture) {
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TurnStarted { turn: 2, .. }
+        ));
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TextDelta { ref delta } if delta == "fresh text"
+        ));
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TurnCompleted { ref final_response, .. }
+                if final_response == "fresh response"
+        ));
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::Status { ref message, .. } if message == "fresh turn sentinel"
+        ));
+    }
+
+    #[tokio::test]
+    async fn abandoned_turn_events_are_sealed_before_the_next_turn() {
+        let mut bridge = EventBridgeFixture::new();
+        let abandoned = WorkerId::fresh();
+        let session_id = SessionId("sealed-turn".to_owned());
+        bridge.prepare(abandoned, &session_id, false).await;
+        bridge.send(AgentEvent::TurnStarted {
+            session_id: session_id.clone(),
+            turn: 1,
+        });
+        bridge.send(AgentEvent::TextDelta {
+            delta: "before cancel".to_owned(),
+        });
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TurnStarted { turn: 1, .. }
+        ));
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TextDelta { ref delta } if delta == "before cancel"
+        ));
+        assert!(bridge.seal());
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::Status { ref message, .. } if message == "Cancellation requested."
+        ));
+
+        send_abandoned_events(&bridge, &session_id);
+        let fresh = WorkerId::fresh();
+        bridge.prepare(fresh, &session_id, false).await;
+        send_fresh_turn_events(&bridge, &session_id);
+        assert_fresh_turn_events(&mut bridge).await;
+        assert!(bridge.output.is_sealed(abandoned));
+        assert!(!bridge.output.is_sealed(fresh));
+        bridge.finish().await;
+    }
+
+    #[tokio::test]
+    async fn retry_reuse_promotes_and_unknown_turn_start_remains_sealed() {
+        let mut bridge = EventBridgeFixture::new();
+        let session_id = SessionId("retry-reuse".to_owned());
+        let initial = WorkerId::fresh();
+        let retry = WorkerId::fresh();
+        bridge.prepare(initial, &session_id, false).await;
+        bridge.send(AgentEvent::TurnStarted {
+            session_id: session_id.clone(),
+            turn: 4,
+        });
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TurnStarted { turn: 4, .. }
+        ));
+        bridge.prepare(retry, &session_id, true).await;
+        bridge.send(AgentEvent::TurnStarted {
+            session_id: session_id.clone(),
+            turn: 4,
+        });
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TurnStarted { turn: 4, .. }
+        ));
+        {
+            let workers = bridge.workers.lock().unwrap();
+            assert_eq!(
+                workers.active.as_ref().map(|active| active.worker),
+                Some(retry)
+            );
+            assert!(workers.pending.is_none());
+        }
+
+        let unknown_session = SessionId("unknown-turn".to_owned());
+        let unknown = WorkerId::fresh();
+        bridge.prepare(unknown, &unknown_session, false).await;
+        assert!(bridge.seal());
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::Status { ref message, .. } if message == "Cancellation requested."
+        ));
+        bridge.send(AgentEvent::TurnStarted {
+            session_id: unknown_session.clone(),
+            turn: 9,
+        });
+        bridge.send(AgentEvent::TextDelta {
+            delta: "late unknown-turn text".to_owned(),
+        });
+
+        let fresh = WorkerId::fresh();
+        bridge.prepare(fresh, &unknown_session, false).await;
+        bridge.send(AgentEvent::TurnStarted {
+            session_id: unknown_session,
+            turn: 10,
+        });
+        bridge.send(AgentEvent::TextDelta {
+            delta: "fresh unknown-turn text".to_owned(),
+        });
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TurnStarted { turn: 10, .. }
+        ));
+        assert!(matches!(
+            bridge.next().await,
+            AgentEvent::TextDelta { ref delta } if delta == "fresh unknown-turn text"
+        ));
+        assert!(bridge.output.is_sealed(unknown));
+        assert!(!bridge.output.is_sealed(fresh));
+        bridge.finish().await;
+    }
+
+    #[tokio::test]
+    async fn submit_prompt_fails_closed_when_saturated_bridge_is_blocked() {
+        let fixture = make_driver(false, SecretScope::in_memory());
+        let mut events = fixture.driver.subscribe_events().await.unwrap();
+        fixture
+            .driver
+            .prepare_turn_worker(&fixture.session_id, false)
+            .await
+            .unwrap();
+        assert_eq!(fill_event_channel(&fixture.driver), EVENT_CAPACITY);
+
+        let agent = Arc::clone(&fixture.driver.agent);
+        let session_id = fixture.session_id.clone();
+        let cancel_rx = fixture.driver.cancel_tx.subscribe();
+        let turn = tokio::spawn(async move {
+            agent
+                .run_turn(&session_id, "block the event bridge", cancel_rx)
+                .await
+        });
+        let _ = within_two_seconds(turn).await.unwrap();
+        within_two_seconds(async {
+            loop {
+                let started = fixture.driver.turn_workers.lock().unwrap().active.is_some();
+                if started {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        let submitted =
+            within_two_seconds(fixture.driver.submit_prompt("must not deadlock".to_owned())).await;
+        assert!(matches!(submitted, Err(HermesError::Protocol(_))));
+        assert!(!fixture.driver.running.load(Ordering::Acquire));
+        within_two_seconds(events.recv()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_settles_state_and_preserves_fresh_notices_and_early_failure() {
+        let fixture = make_driver(false, SecretScope::in_memory());
+        let mut events = fixture.driver.subscribe_events().await.unwrap();
+        let (_preparation_tx, mut preparation_rx) = mpsc::unbounded_channel();
+        let mut state = hermes_tui::AppState::new(
+            "default",
+            "openai",
+            "gpt-4o",
+            hermes_core::ThemeName::Dark,
+            false,
+            fixture.session_id.clone(),
+        );
+        fixture
+            .driver
+            .prepare_turn_worker(&fixture.session_id, false)
+            .await
+            .unwrap();
+        for event in [
+            AgentEvent::TurnStarted {
+                session_id: fixture.session_id.clone(),
+                turn: 1,
+            },
+            AgentEvent::ToolStarted {
+                call_id: "running-call".to_owned(),
+                name: "terminal".to_owned(),
+                summary: "sleep".to_owned(),
+            },
+            AgentEvent::SubagentUpdated {
+                child_id: SessionId("running-child".to_owned()),
+                label: "worker".to_owned(),
+                state: "running".to_owned(),
+                delegation_id: None,
+            },
+        ] {
+            assert!(
+                forward_turn_event(
+                    event,
+                    &fixture.driver.event_tx,
+                    &mut preparation_rx,
+                    &fixture.driver.stream_output,
+                    &fixture.driver.turn_workers,
+                )
+                .await
+            );
+            state.apply_agent_event(within_two_seconds(events.recv()).await.unwrap());
+        }
+
+        assert_eq!(state.cancel_turn(), hermes_tui::UiAction::CancelTurn);
+        fixture.driver.cancel().await.unwrap();
+        state.apply_agent_event(within_two_seconds(events.recv()).await.unwrap());
+        let card = state
+            .transcript
+            .iter()
+            .find_map(|entry| match entry {
+                hermes_tui::TranscriptEntry::Tool(card) => Some(card),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!card.running);
+        assert_eq!(card.ok, Some(false));
+        assert_eq!(card.preview, "Cancelled before completion.");
+        assert!(
+            state
+                .subagents
+                .iter()
+                .all(|agent| agent.state == "cancelled")
+        );
+
+        assert!(
+            forward_turn_event(
+                AgentEvent::Status {
+                    level: "info".to_owned(),
+                    message: "late agent status".to_owned(),
+                },
+                &fixture.driver.event_tx,
+                &mut preparation_rx,
+                &fixture.driver.stream_output,
+                &fixture.driver.turn_workers,
+            )
+            .await
+        );
+        fixture
+            .driver
+            .emit_status("info", "post-cancel driver status");
+        state.apply_agent_event(within_two_seconds(events.recv()).await.unwrap());
+        assert_eq!(
+            state.status_banner,
+            Some(("info".to_owned(), "post-cancel driver status".to_owned()))
+        );
+
+        assert!(
+            forward_turn_event(
+                AgentEvent::TurnFailed {
+                    session_id: fixture.session_id.clone(),
+                    error: "late old failure".to_owned(),
+                },
+                &fixture.driver.event_tx,
+                &mut preparation_rx,
+                &fixture.driver.stream_output,
+                &fixture.driver.turn_workers,
+            )
+            .await
+        );
+        fixture
+            .driver
+            .prepare_turn_worker(&fixture.session_id, false)
+            .await
+            .unwrap();
+        state.is_busy = true;
+        assert!(
+            forward_turn_event(
+                AgentEvent::TurnFailed {
+                    session_id: fixture.session_id.clone(),
+                    error: "fresh early failure".to_owned(),
+                },
+                &fixture.driver.event_tx,
+                &mut preparation_rx,
+                &fixture.driver.stream_output,
+                &fixture.driver.turn_workers,
+            )
+            .await
+        );
+        state.apply_agent_event(within_two_seconds(events.recv()).await.unwrap());
+        assert!(!state.is_busy);
+        assert!(state.transcript.iter().any(|entry| matches!(
+            entry,
+            hermes_tui::TranscriptEntry::SystemNotice { level, message }
+                if level == "error" && message == "fresh early failure"
+        )));
     }
 
     fn unsafe_inline_count(text: &str) -> usize {

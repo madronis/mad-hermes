@@ -1709,6 +1709,7 @@ async fn resume_session(
     // keeps that label; the row's local owner chat id decides, so a resume by
     // a compression/reset segment opens the logical owner (same
     // conversation, same owner checks) instead of the physical segment.
+    let requested = session_id.clone();
     let session_id = {
         let store = Arc::clone(&state.store);
         let lookup = session_id.clone();
@@ -1732,6 +1733,23 @@ async fn resume_session(
     .map_err(|error| internal_error(&error))?
     .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))?;
     let newly_claimed = connection.claim(&session_id)?;
+    // The resumed tab anchors on the logical owner conversation: the
+    // notification router records the key the tab left behind, and a tab
+    // nobody registered yet opens as live on the owner key.
+    let notifications = state.notifications();
+    let owner = session_id.as_str();
+    let segment = requested.as_str();
+    let adopted = owner != segment && notifications.adopt_continuation_key(segment, owner);
+    if !adopted
+        && notifications.session(owner).is_none()
+        && notifications.session(segment).is_none()
+    {
+        notifications.open_session(crate::session_notifications::LiveSession::new(
+            owner.to_owned(),
+            crate::session_notifications::GATEWAY_STORE_PROFILE,
+            owner,
+        ));
+    }
     Ok(json!({
         "session_id": session_id,
         "resumed": true,

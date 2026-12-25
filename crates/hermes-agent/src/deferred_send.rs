@@ -7,7 +7,7 @@ use std::sync::Arc;
 use hermes_core::{HermesError, Message, SessionId};
 use hermes_providers::types::{ChatRequest, ToolDefinition};
 
-use crate::compressor::{estimate_json_chars, transcript_tokens};
+use crate::compressor::{IMAGE_CONTEXT_TOKEN_ESTIMATE, estimate_json_chars, transcript_tokens};
 
 /// Provider route whose output reservation was known at admission.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -250,7 +250,13 @@ pub(crate) fn estimate_assembled_request_tokens(
     let mut total = transcript_tokens(messages);
     for message in messages {
         for image in &message.images {
-            total = total.saturating_add(image.data_base64.len().div_ceil(4));
+            total = total.saturating_add(
+                image
+                    .data_base64
+                    .len()
+                    .div_ceil(4)
+                    .saturating_sub(IMAGE_CONTEXT_TOKEN_ESTIMATE),
+            );
         }
     }
     for tool in tools {
@@ -342,7 +348,11 @@ mod tests {
             data_base64: "A".repeat(400),
             detail: None,
         });
-        assert!(estimate_request_context_tokens(&built) > before_attachment);
+        let after_attachment = estimate_request_context_tokens(&built);
+        assert_eq!(
+            after_attachment.saturating_sub(before_attachment),
+            IMAGE_CONTEXT_TOKEN_ESTIMATE
+        );
     }
 
     #[tokio::test]

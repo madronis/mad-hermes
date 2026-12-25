@@ -100,6 +100,9 @@ pub struct FieldMetadata<'a> {
 /// as well, since expiry month and year are frequently implemented as selects.
 #[must_use]
 pub fn is_sensitive_field(metadata: &FieldMetadata<'_>) -> bool {
+    const PER_ATTRIBUTE_CHARS: usize = 1_024;
+    const TOTAL_METADATA_CHARS: usize = 8_192;
+
     let input_type = metadata.input_type.to_ascii_lowercase();
     if input_type == "password" {
         return true;
@@ -144,11 +147,13 @@ pub fn is_sensitive_field(metadata: &FieldMetadata<'_>) -> bool {
     .into_iter()
     .chain(metadata.labels.iter().copied())
     {
-        let remaining = 512_usize.saturating_sub(metadata_text.chars().count());
+        let remaining = TOTAL_METADATA_CHARS.saturating_sub(metadata_text.chars().count());
         if remaining == 0 {
             break;
         }
-        metadata_text.extend(part.chars().chain(std::iter::once(' ')).take(remaining));
+        let part = part.chars().take(PER_ATTRIBUTE_CHARS).collect::<String>();
+        let used = remaining.min(part.chars().count().saturating_add(1));
+        metadata_text.extend(part.chars().chain(std::iter::once(' ')).take(used));
     }
     let expanded = split_camel_case(&metadata_text);
     let plain = normalize_metadata_words(&metadata_text);
@@ -204,6 +209,7 @@ fn has_sensitive_words(words: &str) -> bool {
             "card no",
             "cardnumber",
             "ccnumber",
+            "ccnum",
             "cc num",
             "cc number",
             "pan",
@@ -213,26 +219,47 @@ fn has_sensitive_words(words: &str) -> bool {
             "cvv2",
             "csc",
             "security code",
+            "securitycode",
             "card code",
+            "cardcode",
+            "verificationcode",
             "exp month",
+            "expmonth",
             "expiry month",
+            "expirymonth",
             "expiration month",
+            "expirationmonth",
             "exp mm",
+            "expmm",
             "ccmonth",
             "exp year",
+            "expyear",
             "expiry year",
+            "expiryyear",
             "expiration year",
+            "expirationyear",
             "exp yy",
+            "expyy",
             "exp yyyy",
+            "expyyyy",
             "ccyear",
             "exp",
             "expiry",
             "expiration",
             "expiry date",
+            "expirydate",
             "expiration date",
+            "expirationdate",
             "mm yy",
+            "mmyy",
             "mm yyyy",
+            "mmyyyy",
             "valid thru",
+            "validthru",
+            "onetime",
+            "twofactor",
+            "onetimecode",
+            "twofactorcode",
             "password",
             "passcode",
             "passphrase",
@@ -253,27 +280,29 @@ fn has_sensitive_words(words: &str) -> bool {
         return true;
     }
     let tokens = words.split_whitespace().collect::<Vec<_>>();
-    let qualifier = tokens.iter().any(|word| {
+    let phrase_qualifier = has_any_phrase(words, &["one time", "two factor"]);
+    let token_qualifier = tokens.iter().any(|word| {
         matches!(
             *word,
-            "one"
-                | "time"
-                | "one time"
+            "onetime"
+                | "twofactor"
+                | "otp"
+                | "totp"
+                | "2fa"
+                | "mfa"
                 | "verification"
                 | "security"
+                | "passcode"
                 | "auth"
                 | "authentication"
                 | "authenticator"
-                | "two"
-                | "factor"
-                | "two factor"
                 | "sms"
         )
     });
     let secret_suffix = tokens
         .iter()
         .any(|word| matches!(*word, "code" | "pin" | "token"));
-    qualifier && secret_suffix
+    (phrase_qualifier || token_qualifier) && secret_suffix
 }
 
 /// List visible text and interactive controls through `transport`.
@@ -297,7 +326,7 @@ pub async fn page_list_with_limit(
             "max_items must be between 1 and {MAX_PAGE_LIST_ITEMS}"
         )));
     }
-    if let Some(dialog) = take_dialog(transport) {
+    if let Some(dialog) = peek_dialog(transport) {
         return Ok(dialog_line(&dialog));
     }
     let result = match call(
@@ -314,7 +343,7 @@ pub async fn page_list_with_limit(
         Ok(result) => result,
         Err(error) => {
             if matches!(&error, HermesError::Timeout(_))
-                && let Some(dialog) = take_dialog(transport)
+                && let Some(dialog) = peek_dialog(transport)
             {
                 return Ok(dialog_line(&dialog));
             }
@@ -368,7 +397,7 @@ pub async fn click_ref(transport: &dyn CdpTransport, reference: &str) -> HermesR
             return Ok(closed_tab_report(&format!("clicked {reference}")));
         }
         if matches!(&error, HermesError::Timeout(_))
-            && let Some(dialog) = take_dialog(transport)
+            && let Some(dialog) = peek_dialog(transport)
         {
             return Ok(format!("clicked {reference}\n{}", dialog_line(&dialog)));
         }
@@ -396,22 +425,35 @@ pub async fn fill_ref(
     }
     let mut before = start_action(transport).await?;
     before.fill = Some((reference.to_owned(), text.to_owned()));
-    let Ok(result) = tokio::time::timeout(
+    let result = match tokio::time::timeout(
         FILL_FOCUS_TIMEOUT,
         call(transport, "fill", &[json!(reference), json!(text)]),
     )
     .await
-    else {
-        if let Some(dialog) = take_dialog(transport) {
-            return Ok(format!(
-                "{reference} was not filled\n{}",
-                dialog_line(&dialog)
-            ));
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(error)) => {
+            if matches!(&error, HermesError::Timeout(_))
+                && let Some(dialog) = peek_dialog(transport)
+            {
+                return Ok(format!(
+                    "{reference} was not filled\n{}",
+                    dialog_line(&dialog)
+                ));
+            }
+            return Err(error);
         }
-        return Err(HermesError::Timeout("browser fill focus".to_owned()));
+        Err(_elapsed) => {
+            if let Some(dialog) = peek_dialog(transport) {
+                return Ok(format!(
+                    "{reference} was not filled\n{}",
+                    dialog_line(&dialog)
+                ));
+            }
+            return Err(HermesError::Timeout("browser fill focus".to_owned()));
+        }
     };
-    let target = result?;
-    let target = checked(reference, &target)?;
+    let target = checked(reference, &result)?;
     if target.get("type").and_then(Value::as_bool) == Some(true) {
         checked(
             reference,
@@ -431,7 +473,7 @@ pub async fn fill_ref(
                 return Ok(closed_tab_report(&format!("filled {reference}")));
             }
             if matches!(&error, HermesError::Timeout(_))
-                && let Some(dialog) = take_dialog(transport)
+                && let Some(dialog) = peek_dialog(transport)
             {
                 return Ok(format!("filled {reference}\n{}", dialog_line(&dialog)));
             }
@@ -478,7 +520,7 @@ struct PageLocation {
 }
 
 async fn start_action(transport: &dyn CdpTransport) -> HermesResult<ActionBaseline> {
-    if let Some(dialog) = take_dialog(transport) {
+    if let Some(dialog) = peek_dialog(transport) {
         return Err(HermesError::Conflict(dialog_line(&dialog)));
     }
     call(transport, "before", &[]).await?;
@@ -489,6 +531,16 @@ async fn start_action(transport: &dyn CdpTransport) -> HermesResult<ActionBaseli
 }
 
 async fn page_location(transport: &dyn CdpTransport) -> HermesResult<PageLocation> {
+    let (document, url) = page_frame_location(transport).await?;
+    let tabs = page_target_locations(transport).await;
+    Ok(PageLocation {
+        document,
+        url,
+        tabs,
+    })
+}
+
+async fn page_frame_location(transport: &dyn CdpTransport) -> HermesResult<(String, String)> {
     let frame = transport.command("Page.getFrameTree", json!({})).await?;
     let frame = frame
         .get("frameTree")
@@ -501,19 +553,18 @@ async fn page_location(transport: &dyn CdpTransport) -> HermesResult<PageLocatio
     if let Some(fragment) = frame.get("urlFragment").and_then(Value::as_str) {
         url.push_str(fragment);
     }
-    let tabs = transport
+    Ok((document, url))
+}
+
+async fn page_target_locations(transport: &dyn CdpTransport) -> BTreeMap<String, String> {
+    transport
         .page_targets()
         .await
         .unwrap_or_default()
         .into_iter()
         .filter(|target| target.kind == "page")
         .map(|target| (target.id, target.url))
-        .collect();
-    Ok(PageLocation {
-        document,
-        url,
-        tabs,
-    })
+        .collect()
 }
 
 fn required_frame_string<'a>(frame: &'a Value, field: &str) -> HermesResult<&'a str> {
@@ -524,25 +575,35 @@ fn required_frame_string<'a>(frame: &'a Value, field: &str) -> HermesResult<&'a 
     })
 }
 
-async fn changes(
+enum PageSettlement {
+    Ready(PageLocation, bool),
+    Report(String),
+}
+
+async fn settle_page(
     transport: &dyn CdpTransport,
-    did: String,
-    before: ActionBaseline,
-) -> HermesResult<String> {
-    if let Some(dialog) = take_dialog(transport) {
-        return Ok(format!("{did}\n{}", dialog_line(&dialog)));
-    }
+    did: &str,
+    before_document: &str,
+) -> HermesResult<PageSettlement> {
     sleep(POLL).await;
     let started = Instant::now();
-    let (now, new_document) = loop {
+    let (mut now, new_document) = loop {
         if transport.is_closed() {
-            return Ok(closed_tab_report(&did));
+            return Ok(PageSettlement::Report(closed_tab_report(did)));
         }
-        if let Some(dialog) = take_dialog(transport) {
-            return Ok(format!("{did}\n{}", dialog_line(&dialog)));
+        if let Some(dialog) = peek_dialog(transport) {
+            return Ok(PageSettlement::Report(format!(
+                "{did}\n{}",
+                dialog_line(&dialog)
+            )));
         }
         let observed = async {
-            let now = page_location(transport).await?;
+            let (document, url) = page_frame_location(transport).await?;
+            let now = PageLocation {
+                document,
+                url,
+                tabs: BTreeMap::new(),
+            };
             let quiet = call(transport, "quiet", &[]).await?;
             Ok::<_, HermesError>((now, quiet))
         }
@@ -551,17 +612,20 @@ async fn changes(
             Ok(observed) => observed,
             Err(error) => {
                 if transport.is_closed() || is_tab_closed_error(&error) {
-                    return Ok(closed_tab_report(&did));
+                    return Ok(PageSettlement::Report(closed_tab_report(did)));
                 }
                 if matches!(&error, HermesError::Timeout(_))
-                    && let Some(dialog) = take_dialog(transport)
+                    && let Some(dialog) = peek_dialog(transport)
                 {
-                    return Ok(format!("{did}\n{}", dialog_line(&dialog)));
+                    return Ok(PageSettlement::Report(format!(
+                        "{did}\n{}",
+                        dialog_line(&dialog)
+                    )));
                 }
                 return Err(error);
             }
         };
-        let new_document = now.document != before.location.document;
+        let new_document = now.document.as_str() != before_document;
         let moved = quiet.get("moved").and_then(Value::as_bool) == Some(true);
         let idle = quiet.get("idle").and_then(Value::as_f64).unwrap_or(0.0);
         let threshold = if moved { QUIET } else { NO_ANSWER };
@@ -577,7 +641,22 @@ async fn changes(
         }
         sleep(POLL).await;
     };
+    now.tabs = page_target_locations(transport).await;
+    Ok(PageSettlement::Ready(now, new_document))
+}
 
+async fn changes(
+    transport: &dyn CdpTransport,
+    did: String,
+    before: ActionBaseline,
+) -> HermesResult<String> {
+    if let Some(dialog) = peek_dialog(transport) {
+        return Ok(format!("{did}\n{}", dialog_line(&dialog)));
+    }
+    let (now, new_document) = match settle_page(transport, &did, &before.location.document).await? {
+        PageSettlement::Ready(now, new_document) => (now, new_document),
+        PageSettlement::Report(report) => return Ok(report),
+    };
     let mut output = vec![did.clone()];
     if now.url != before.location.url {
         output.push(format!("url: {}", crate::tools::scrub_url_value(&now.url)));
@@ -599,7 +678,7 @@ async fn changes(
                     return Ok(closed_tab_report(&did));
                 }
                 if matches!(&error, HermesError::Timeout(_))
-                    && let Some(dialog) = take_dialog(transport)
+                    && let Some(dialog) = peek_dialog(transport)
                 {
                     return Ok(format!("{did}\n{}", dialog_line(&dialog)));
                 }
@@ -622,7 +701,7 @@ async fn changes(
                 return Ok(closed_tab_report(&did));
             }
             if matches!(&error, HermesError::Timeout(_))
-                && let Some(dialog) = take_dialog(transport)
+                && let Some(dialog) = peek_dialog(transport)
             {
                 return Ok(format!("{did}\n{}", dialog_line(&dialog)));
             }
@@ -690,14 +769,17 @@ fn is_tab_closed_error(error: &HermesError) -> bool {
         || message.contains("target session is already closed")
         || message.contains("websocket is already closed")
         || message.contains("session with given id not found")
+        || message.contains("detached while handling command")
+        || message.contains("session closed")
+        || message.contains("no target with given id")
         || (message.contains("target") && message.contains("not found"))
 }
 
-fn take_dialog(transport: &dyn CdpTransport) -> Option<PendingDialog> {
-    transport.take_pending_dialogs().into_iter().next()
+fn peek_dialog(transport: &dyn CdpTransport) -> Option<PendingDialog> {
+    transport.peek_pending_dialogs().into_iter().next()
 }
 
-fn dialog_line(dialog: &PendingDialog) -> String {
+pub(crate) fn dialog_line(dialog: &PendingDialog) -> String {
     let kind = if dialog.dialog_type.is_empty() {
         "native"
     } else {
@@ -1001,26 +1083,28 @@ const PAGE_SETUP: &str = r#"
       .observe(root, {subtree: true, childList: true, attributes: true, characterData: true}); } };
   const roots = () => {
     const out = [], skipped = [];
-    const add = (root, x, y) => {
+    const add = (root, x, y, depth) => {
+      if (depth > 16 || out.length >= 64) return;
       watch(root); out.push({root, x, y});
       for (const el of root.querySelectorAll('*')) {
-        if (el.shadowRoot) add(el.shadowRoot, x, y);
+        if (el.shadowRoot) add(el.shadowRoot, x, y, depth + 1);
         if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
           let doc = null; try { doc = el.contentDocument; } catch {}
-          const r = el.getBoundingClientRect();
-          if (doc && doc.documentElement) add(doc, x + r.left + el.clientLeft, y + r.top + el.clientTop);
-          else if (el.isConnected) skipped.push(cut(el.title || el.name || el.src, 60));
+          const r = el.getBoundingClientRect(), hidden = r.width <= 0 || r.height <= 0;
+          if (!hidden && doc && doc.documentElement)
+            add(doc, x + r.left + el.clientLeft, y + r.top + el.clientTop, depth + 1);
+          else if (!hidden && el.isConnected && skipped.length < 20) skipped.push(cut(el.title || el.name || el.src, 60));
         }
       }
     };
-    add(document, 0, 0);
+    add(document, 0, 0, 0);
     return {out, skipped};
   };
   const shown = el => { const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && el.checkVisibility({visibilityProperty: true}) && !climb(el, n => n.inert); };
   const face = el => shown(el) ? el : [...(el.labels || [])].find(shown) || null;
   const role = el => { const t = el.tagName, given = el.getAttribute('role');
-    if (given) return given.split(' ')[0];
+    if (given) return cut(given.trim().split(/\s+/)[0], 32);
     if (t === 'A') return 'link'; if (t === 'SELECT') return 'select'; if (t === 'INPUT') return INPUT[el.type] || 'textbox';
     if (t === 'TEXTAREA' || el.isContentEditable) return 'textbox'; return 'button'; };
   const text = el => [el, ...slotted(el)].map(n => n.innerText ?? n.textContent).join(' ');
@@ -1039,16 +1123,25 @@ const PAGE_SETUP: &str = r#"
   const name = el => cut(fullName(el), 80);
   const words = el => {
     const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
-    const all = [el.name, el.id, el.getAttribute('aria-label'), el.placeholder, el.title,
-      ...[...(el.labels || [])].flatMap(l => [l, ...slotted(l)]).map(n => n.textContent), ...ids.map(id => el.getRootNode().getElementById?.(id)?.textContent)].join(' ').slice(0, 512);
-    const plain = s => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
-    return plain(all) + ' ' + plain(all.replace(/([a-z])([A-Z])/g, '$1 $2')); };
+    const sources = [el.name, el.id, el.getAttribute('aria-label'), el.placeholder, el.title,
+      ...[...(el.labels || [])].flatMap(l => [l, ...slotted(l)]).map(n => n.textContent), ...ids.map(id => el.getRootNode().getElementById?.(id)?.textContent)];
+    const all = []; let left = 8192;
+    for (const source of sources) {
+      if (left <= 0) break;
+      const part = cut(source, Math.min(1024, left));
+      all.push(part); left -= part.length + 1;
+    }
+    const joined = all.join(' '), plain = s => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+    return plain(joined) + ' ' + plain(joined.replace(/([a-z])([A-Z])/g, '$1 $2')); };
   const SECRET = [
-    'card number', 'card no', 'cardnumber', 'ccnumber', 'cc num', 'cc number', 'pan',
-    'cvc', 'cvc2', 'cvv', 'cvv2', 'csc', 'security code', 'card code',
-    'exp month', 'expiry month', 'expiration month', 'exp mm', 'ccmonth',
-    'exp year', 'expiry year', 'expiration year', 'exp yy', 'exp yyyy', 'ccyear',
-    'exp', 'expiry', 'expiration', 'expiry date', 'expiration date', 'mm yy', 'mm yyyy', 'valid thru',
+    'card number', 'card no', 'cardnumber', 'ccnumber', 'ccnum', 'cc num', 'cc number', 'pan',
+    'cvc', 'cvc2', 'cvv', 'cvv2', 'csc', 'security code', 'securitycode', 'card code', 'cardcode', 'verificationcode',
+    'exp month', 'expmonth', 'expiry month', 'expirymonth', 'expiration month', 'expirationmonth', 'exp mm', 'expmm', 'ccmonth',
+    'exp year', 'expyear', 'expiry year', 'expiryyear', 'expiration year', 'expirationyear',
+    'exp yy', 'expyy', 'exp yyyy', 'expyyyy', 'ccyear',
+    'exp', 'expiry', 'expiration', 'expiry date', 'expirydate', 'expiration date', 'expirationdate',
+    'mm yy', 'mmyy', 'mm yyyy', 'mmyyyy', 'valid thru', 'validthru',
+    'onetime', 'twofactor', 'onetimecode', 'twofactorcode',
     'password', 'passcode', 'passphrase', 'pin', 'pw', 'pwd', 'secret', 'token', 'auth code',
     '6 digit code', 'otp', 'totp', '2fa', 'mfa', 'verification code'
   ];
@@ -1057,10 +1150,11 @@ const PAGE_SETUP: &str = r#"
     return tokens.some((_, start) => wanted.every((word, offset) => tokens[start + offset] === word)); };
   const secretWords = el => {
     const tokens = words(el).split(/\s+/).filter(Boolean);
-    const qualifier = tokens.some(word => ['one', 'time', 'verification', 'security', 'auth',
-      'authentication', 'authenticator', 'two', 'factor', 'sms'].includes(word));
+    const phraseQualifier = hasPhrase(tokens, 'one time') || hasPhrase(tokens, 'two factor');
+    const tokenQualifier = tokens.some(word => ['onetime', 'twofactor', 'otp', 'totp', '2fa', 'mfa',
+      'verification', 'security', 'passcode', 'auth', 'authentication', 'authenticator', 'sms'].includes(word));
     const suffix = tokens.some(word => ['code', 'pin', 'token'].includes(word));
-    return SECRET.some(phrase => hasPhrase(tokens, phrase)) || qualifier && suffix; };
+    return SECRET.some(phrase => hasPhrase(tokens, phrase)) || (phraseQualifier || tokenQualifier) && suffix; };
   const secret = el => el.type === 'password' ||
     /\b(cc-(number|csc|exp|exp-month|exp-year)|one-time-code|(current|new)-password)\b/i.test(el.getAttribute('autocomplete') || '') ||
     ((/^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || el.getAttribute('role') === 'textbox' || el.isContentEditable) &&
@@ -1084,6 +1178,7 @@ const PAGE_SETUP: &str = r#"
     if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') s.push('disabled');
     return s.join(' '); };
   const ref = el => { let id = H.ids.get(el);
+    if (H.refs.size > 4096) for (const [key, weak] of H.refs) if (!weak.deref()) H.refs.delete(key);
     if (!id) { id = H.tag + (++H.n); H.ids.set(el, id); H.refs.set(id, new WeakRef(el)); } return id; };
   const scan = () => {
     const {out, skipped} = roots(), items = [], notices = new Set();
@@ -1097,7 +1192,8 @@ const PAGE_SETUP: &str = r#"
         items.push({el, off: el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true', line: [role(el), JSON.stringify(n), state(el)].filter(Boolean).join(' '),
           near: y + r.bottom > 0 && y + r.top < innerHeight && x + r.right > 0 && x + r.left < innerWidth});
       }
-      for (const el of root.querySelectorAll(NOTICE)) { const t = shown(el) && cut(text(el), 200); if (t) notices.add(t); }
+      for (const el of root.querySelectorAll(NOTICE)) {
+        const t = shown(el) && cut(text(el), 200); if (t && notices.size < 20) notices.add(t); }
     }
     for (const i of items) i.ref = ref(i.el);
     return {items, notices, skipped, out};
@@ -1207,7 +1303,7 @@ const PAGE_SETUP: &str = r#"
     copy.value = value;
     const kept = copy.value;
     if (kind === 'range') return value.trim() !== '' && Number(kept) === Number(value) ? {kept}
-      : {error: 'range', min: el.min || '0', max: el.max || '100', step: el.step || '1'};
+      : {error: 'range', min: cut(el.min || '0', 32), max: cut(el.max || '100', 32), step: cut(el.step || '1', 32)};
     if (kind === 'color') return kept === value.toLowerCase() ? {kept} : {error: 'format', kind};
     if (/^(date|time|datetime-local|month|week|number)$/.test(kind)) return kept || !value ? {kept} : {error: 'format', kind};
     if (kind !== 'textarea' && /[\r\n]/.test(value)) return {error: 'line'};
@@ -1227,7 +1323,7 @@ const PAGE_SETUP: &str = r#"
     else if (field(el) ? el.value === taken(el, value).kept : flat(text(el)) === flat(value)) return null;
     return secret(el) ? {} : {value: el.tagName === 'SELECT' ? chosen(el) : cut(field(el) ? el.value : text(el), 60)}; };
   H.fill = (id, value) => {
-    const at = reach(id, true); if (at.error) return at;
+    const at = reach(id, false); if (at.error) return at;
     const el = find(id), select = el.tagName === 'SELECT', input = el.tagName === 'INPUT';
     if (locked(el)) return {error: 'disabled'};
     if (input && /^(checkbox|radio|submit|reset|button|image|file)$/.test(el.type)) return {error: 'kind', kind: el.type};
@@ -1251,7 +1347,7 @@ const PAGE_SETUP: &str = r#"
     if (el.select) el.select(); else el.ownerDocument.getSelection().selectAllChildren(el);
     return {type: true, empty: !(el.value ?? el.textContent)};
   };
-  H.ready = id => { const at = reach(id, true); const el = find(id);
+  H.ready = id => { const at = reach(id, false); const el = find(id);
     if (at.error) return at;
     return locked(el) ? {error: 'disabled'} : focused(el) ? {} : {error: 'focus'}; };
   H.after = (max, id, value) => {
@@ -1596,17 +1692,17 @@ mod tests {
 
     #[test]
     fn insert_text_dictionary_offsets_include_leading_whitespace() {
-        for source in [
-            "send('Input.insertText', {text: 'hunter2'})\nremember('visible')",
-            "send(\n  'Input.insertText',\n  {\n    text: 'hunter2'\n  }\n)\nremember('visible')",
+        for (source, expected) in [
+            (
+                "send('Input.insertText', {text: 'hunter2'})\nremember('visible')",
+                "send('Input.insertText', {text: '***'})\nremember('visible')",
+            ),
+            (
+                "send(\n  'Input.insertText',\n  {\n    text: 'hunter2'\n  }\n)\nremember('visible')",
+                "send(\n  'Input.insertText',\n  {\n    text: '***'\n  }\n)\nremember('visible')",
+            ),
         ] {
-            let output = redact_browser_input(source);
-            assert!(!output.contains("hunter2"), "leaked in {output}");
-            assert!(output.contains("text: '***'"), "missed text in {output}");
-            assert!(
-                output.contains("remember('visible')"),
-                "overmasked {output}"
-            );
+            assert_eq!(redact_browser_input(source), expected);
         }
     }
 
@@ -1618,12 +1714,18 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_metadata_is_capped_at_512_chars_like_the_page_script() {
-        let padding = "x".repeat(512);
-        assert!(!is_sensitive_field(&FieldMetadata {
+    fn sensitive_metadata_uses_independent_attribute_caps() {
+        let padding = "x".repeat(600);
+        assert!(is_sensitive_field(&FieldMetadata {
+            tag: "input",
+            name: &padding,
+            aria_label: "password",
+            ..FieldMetadata::default()
+        }));
+        assert!(is_sensitive_field(&FieldMetadata {
             tag: "input",
             id: &padding,
-            aria_label: "password",
+            title: "Card number",
             ..FieldMetadata::default()
         }));
         let visible = format!("{} password", "x".repeat(500));
@@ -1632,6 +1734,138 @@ mod tests {
             id: &visible,
             ..FieldMetadata::default()
         }));
-        assert!(super::PAGE_SETUP.contains(".join(' ').slice(0, 512)"));
+        assert!(super::PAGE_SETUP.contains("Math.min(1024, left)"));
+        assert!(super::PAGE_SETUP.contains("let left = 8192"));
+        assert!(!super::PAGE_SETUP.contains(".join(' ').slice(0, 512)"));
+    }
+
+    #[test]
+    fn zero_space_sensitive_keywords_and_code_qualifiers_match() {
+        for name in [
+            "ccnum",
+            "securitycode",
+            "cardcode",
+            "verificationcode",
+            "expmm",
+            "expyy",
+            "expyyyy",
+            "expmonth",
+            "expyear",
+            "expirymonth",
+            "expiryyear",
+            "expirationmonth",
+            "expirationyear",
+            "expirydate",
+            "expirationdate",
+            "mmyy",
+            "mmyyyy",
+            "validthru",
+            "onetime",
+            "twofactor",
+            "onetimecode",
+            "twofactorcode",
+            "onetime_code",
+        ] {
+            assert!(
+                is_sensitive_field(&FieldMetadata {
+                    tag: "input",
+                    name,
+                    ..FieldMetadata::default()
+                }),
+                "missing {name}"
+            );
+        }
+        assert!(!is_sensitive_field(&FieldMetadata {
+            tag: "input",
+            aria_label: "Zip code",
+            placeholder: "One per line",
+            ..FieldMetadata::default()
+        }));
+        assert!(is_sensitive_field(&FieldMetadata {
+            tag: "input",
+            aria_label: "One time code",
+            ..FieldMetadata::default()
+        }));
+        assert!(is_sensitive_field(&FieldMetadata {
+            tag: "input",
+            aria_label: "Two factor code",
+            ..FieldMetadata::default()
+        }));
+    }
+
+    #[test]
+    fn redaction_closes_fstring_comment_dict_and_function_binding_bypasses() {
+        let sources = [
+            "pw = 'hunter2'\nfill_ref('abcde1', f'{pw}')".to_owned(),
+            "def go(pw):\n    fill_ref('abcde1', pw)\nprint(f\"{go('hunter2')}\")".to_owned(),
+            "fill_ref('abcde1', # a = 1\n 'hunter2')".to_owned(),
+            "args = ['hunter2']\nfill_ref('abcde1', # comment\n *args)".to_owned(),
+            "send('Input.insertText', {} | {'text': 'hunter2'})".to_owned(),
+            "send('Input.insertText', \"{}\" + 'hunter2')".to_owned(),
+            "send('Input.insertText', {'''text''': 'hunter2'})".to_owned(),
+            r#"send('Input.insertText', {"""text""": 'hunter2'})"#.to_owned(),
+            "def go(first, second):\n    fill_ref('abcde1', first)\n    fill_ref('abcde1', second)\ngo(*['hunter2'])".to_owned(),
+            "def go(**kw):\n    fill_ref('abcde1', kw['text'])\ngo(**{'text': 'hunter2'})".to_owned(),
+            "def go(pw='hunter2'):\n    fill_ref('abcde1', pw)\ngo()".to_owned(),
+            "def go(pw):\n    fill_ref('abcde1', pw)\ngo(value='hunter2', other='also-secret')".to_owned(),
+        ];
+        for source in sources {
+            let output = redact_browser_input(&source);
+            assert!(!output.contains("hunter2"), "leaked in {output}");
+            assert!(!output.contains("also-secret"), "leaked in {output}");
+        }
+    }
+
+    #[test]
+    fn declaration_and_compound_statement_bindings_are_masked() {
+        for keyword in ["const", "let", "var"] {
+            let output =
+                redact_browser_input(&format!("{keyword} pw = 'hunter2'\nfill_ref('abcde1', pw)"));
+            assert!(!output.contains("hunter2"), "leaked in {output}");
+        }
+        for prefix in [
+            "if ready:",
+            "try:",
+            "for item in [1]:",
+            "else:",
+            "elif ready:",
+            "with resource():",
+        ] {
+            let output =
+                redact_browser_input(&format!("{prefix} pw = 'hunter2'\nfill_ref('abcde1', pw)"));
+            assert!(!output.contains("hunter2"), "{prefix} leaked in {output}");
+        }
+    }
+
+    #[test]
+    fn binding_and_for_scan_bombs_are_bounded_and_fail_closed() {
+        let started = std::time::Instant::now();
+        let tuple_bomb = format!(
+            "{}={}\nfill_ref('abcde1', 'hunter2')",
+            "a,".repeat(20_000),
+            "1,".repeat(20_001)
+        );
+        let output = redact_browser_input(&tuple_bomb);
+        assert!(!output.contains("hunter2"));
+        assert!(output.ends_with("fill_ref('abcde1', '***')"));
+
+        let for_bomb = "for ".repeat(65_536);
+        assert_eq!(redact_browser_input(&for_bomb), "[REDACTED_BROWSER_INPUT]");
+
+        let duplicate = format!("{}'hunter2'\nfill_ref('abcde1', a)", "a=".repeat(10_000));
+        let output = redact_browser_input(&duplicate);
+        assert!(!output.contains("hunter2"));
+        assert_ne!(output, "[REDACTED_BROWSER_INPUT]");
+
+        let mut over_budget = String::new();
+        for index in 0..4_097 {
+            let _ = writeln!(over_budget, "p{index} = 'secret{index}'");
+        }
+        over_budget.push_str("fill_ref('abcde1', p4096)");
+        assert_eq!(
+            redact_browser_input(&over_budget),
+            "[REDACTED_BROWSER_INPUT]"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 }

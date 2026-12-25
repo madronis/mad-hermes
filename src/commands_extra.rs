@@ -3850,16 +3850,15 @@ mod tests {
             task_index: 1,
             status: "never_started".to_owned(),
             goal: "audit the worktree".to_owned(),
-            error: Some("task 1 failed and the call set fail_fast".to_owned()),
+            error: Some("Stopped before it started.".to_owned()),
             dispatched_at: 100.0,
             completed_at: Some(100.0),
         }];
         let summary = agents_summary(&[], &failures, 8);
         assert!(summary.contains("Recent failures:"), "{summary}");
         assert!(
-            summary.contains(
-                "deleg-3 · 2/2] audit the worktree  (0s) - task 1 failed and the call set fail_fast"
-            ),
+            summary
+                .contains("deleg-3 · 2/2] audit the worktree  (0s) - Stopped before it started."),
             "{summary}"
         );
     }

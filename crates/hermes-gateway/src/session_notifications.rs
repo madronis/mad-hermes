@@ -6,7 +6,8 @@
 //! stay ordered in the queue. Positive ownership checks prevent a poller from
 //! adopting an orphan. Events whose owner is not live move to a bounded park
 //! and can later be claimed through the same lineage resolver used for queued
-//! events.
+//! events. A tab that is no longer live hands what it dequeued back to the
+//! shared queue as long as some live session owns it.
 //!
 //! Lineage reads are scoped to one pass. Judging passes reuse one lazy store
 //! handle per profile and cache both successful and failed lookups briefly.
@@ -21,12 +22,29 @@
 //! ownership first, then the raw key when no other live tab rotated away from
 //! it. On a readable store, a tab never owns the raw key of a continuation
 //! that another live tab holds.
+//!
+//! The gateway wires this router to real SQLite state stores through
+//! [`GatewayNotificationService`]: live WS tabs, closings and compression
+//! continuations reach the shared router through it, and each of its
+//! poll-and-route passes resolves the queued and parked keys against the
+//! profile stores before it takes the router lock, so no blocking store read
+//! runs while that lock is held.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Source of notification identities that increase for the life of the
+/// process, so an identity is never handed out twice.
+static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Source of per-dequeue hold tokens that increase for the life of the
+/// process, so a queue hold is only ever released by the exact dequeue that
+/// took it.
+static NEXT_HOLD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Delay between checks of an already-reported event owned by a busy session.
 pub const BUSY_RECHECK: Duration = Duration::from_millis(250);
@@ -46,17 +64,15 @@ pub const RETENTION: Duration = Duration::from_secs(600);
 /// Maximum number of events retained in the shared queue.
 pub const MAX_QUEUED_EVENTS: usize = 256;
 
-/// Maximum number of events retained by one verdict cache.
+/// Maximum number of verdicts remembered by one verdict cache, and of status
+/// rows remembered by one poller.
 pub const MAX_VERDICT_CACHE_ENTRIES: usize = 512;
 
-/// Maximum number of parked notifications for one raw session key.
+/// Maximum number of parked notifications for one park bucket.
 pub const MAX_PARKED_PER_KEY: usize = 4;
 
-/// Maximum number of distinct raw session keys in the park.
-pub const MAX_PARKED_KEYS: usize = 64;
-
 /// Maximum total number of parked notifications.
-pub const MAX_PARKED_EVENTS: usize = MAX_PARKED_KEYS * MAX_PARKED_PER_KEY;
+pub const MAX_PARKED_EVENTS: usize = 16;
 
 /// Maximum number of continuation edges read for one lineage resolution.
 pub const MAX_LINEAGE_DEPTH: usize = 64;
@@ -66,6 +82,13 @@ pub const MAX_LINEAGE_DEPTH: usize = 64;
 /// The record is first-in first-out, so a tab that compresses any number of
 /// times keeps only its most recent [`MAX_ROTATED_KEYS`] superseded keys.
 pub const MAX_ROTATED_KEYS: usize = 64;
+
+/// Profile name identifying the gateway's shared state store in a
+/// [`GatewayNotificationService`] profile map.
+///
+/// It matches the default profile home that store persists, and every live
+/// session the gateway opens judges lineage through it.
+pub const GATEWAY_STORE_PROFILE: &str = hermes_core::DEFAULT_PROFILE;
 
 /// The kind of work whose notification is being routed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,11 +114,17 @@ pub enum NotificationKind {
 ///
 /// Cloning this value preserves its logical object identity, just as moving a
 /// Python event dictionary between a snapshot, queue and verdict cache does.
-/// A cloned event therefore cannot acquire a second, conflicting verdict.
+/// A cloned event therefore cannot acquire a second, conflicting verdict. The
+/// identity comes from a process-wide counter, so it is also never reused by a
+/// later event.
+///
+/// The private hold token is the one exception: cloning resets it, because it
+/// names the single dequeue whose queue hold is still counting the event, and
+/// only the exact event object that left the queue can release that hold.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct NotificationEvent {
-    identity: Arc<()>,
+    id: u64,
     /// The notification category.
     pub kind: NotificationKind,
     /// Raw session key captured when the work started.
@@ -114,14 +143,33 @@ pub struct NotificationEvent {
     pub startup_replay: bool,
     /// Whether a running turn already consumed this process completion.
     pub consumed: bool,
-    status_emitted: bool,
+    /// Exact dequeue hold this event still carries, if it left the queue.
+    hold_token: Option<u64>,
+}
+
+impl Clone for NotificationEvent {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            kind: self.kind.clone(),
+            session_key: self.session_key.clone(),
+            origin_ui_session_id: self.origin_ui_session_id.clone(),
+            owner_task_id: self.owner_task_id.clone(),
+            process_session_id: self.process_session_id.clone(),
+            payload: self.payload.clone(),
+            restored: self.restored,
+            startup_replay: self.startup_replay,
+            consumed: self.consumed,
+            hold_token: None,
+        }
+    }
 }
 
 impl NotificationEvent {
     /// Construct an unrouted notification with no optional routing metadata.
     pub fn new(kind: NotificationKind, session_key: impl Into<String>) -> Self {
         Self {
-            identity: Arc::new(()),
+            id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
             session_key: session_key.into(),
             origin_ui_session_id: None,
@@ -131,17 +179,8 @@ impl NotificationEvent {
             restored: false,
             startup_replay: false,
             consumed: false,
-            status_emitted: false,
+            hold_token: None,
         }
-    }
-
-    /// Whether the status representation of this event was already emitted.
-    pub fn status_emitted(&self) -> bool {
-        self.status_emitted
-    }
-
-    fn identity_id(&self) -> usize {
-        Arc::as_ptr(&self.identity) as usize
     }
 
     fn is_progress(&self) -> bool {
@@ -163,14 +202,22 @@ impl NotificationEvent {
             || !self.session_key.is_empty()
     }
 
+    /// Named spawning owner that a hold or an in-flight count belongs to.
+    fn owner(&self) -> Option<&str> {
+        self.owner_task_id
+            .as_deref()
+            .filter(|owner| !owner.is_empty())
+    }
+
     fn is_parkable(&self) -> bool {
         !(self.kind == NotificationKind::AsyncDelegation && self.restored)
     }
 
-    fn needs_routing_while_busy(&self, waiting: bool) -> bool {
+    /// Whether a busy session must still route this event: its status row is
+    /// not out yet, or the running turn already read the result.
+    fn needs_routing_while_busy(&self, waiting: bool, status_emitted: bool) -> bool {
         !waiting
-            && (!self.status_emitted
-                || (self.kind == NotificationKind::Completion && self.consumed))
+            && (!status_emitted || (self.kind == NotificationKind::Completion && self.consumed))
     }
 }
 
@@ -253,7 +300,7 @@ impl LiveSession {
 
     /// Seed the superseded keys this tab compressed away from, oldest first.
     ///
-    /// Empty and repeated keys are ignored, and only the most recent
+    /// Empty, repeated and current keys are ignored, and only the most recent
     /// [`MAX_ROTATED_KEYS`] are kept.
     pub fn with_rotated_from<I, K>(mut self, keys: I) -> Self
     where
@@ -271,14 +318,18 @@ impl LiveSession {
     ///
     /// The key the tab leaves behind joins its rotation record, so results
     /// still keyed on it stay with this tab even while the profile store
-    /// cannot answer. Adopting the current key again changes nothing.
-    pub fn adopt_continuation_key(&mut self, new_key: impl Into<String>) {
+    /// cannot answer. A tab only ever compressed away from a key it no longer
+    /// holds, so adopting a key removes it from that record. An empty key and
+    /// the current key change nothing. Returns whether the tab's key changed.
+    pub fn adopt_continuation_key(&mut self, new_key: impl Into<String>) -> bool {
         let new_key = new_key.into();
-        if new_key == self.session_key {
-            return;
+        if new_key.is_empty() || new_key == self.session_key {
+            return false;
         }
+        self.rotated_from.retain(|known| known != &new_key);
         let previous = std::mem::replace(&mut self.session_key, new_key);
         self.remember_rotated_key(previous);
+        true
     }
 
     /// Whether this tab compressed away from `key` in this process.
@@ -324,7 +375,7 @@ impl LiveSession {
     }
 
     fn remember_rotated_key(&mut self, key: String) {
-        if key.is_empty() || self.rotated_away_from(key.as_str()) {
+        if key.is_empty() || key == self.session_key || self.rotated_away_from(key.as_str()) {
             return;
         }
         self.rotated_from.push_back(key);
@@ -369,6 +420,12 @@ impl Error for LineageStoreError {}
 /// terminal or unknown key. An implementation may return an already-resolved
 /// tip; the walker then performs one successful read. Returning direct edges
 /// lets the shared walker enforce both cycle and depth limits.
+///
+/// A terminal or unknown key must answer `Ok(None)`, or `Ok(Some(""))`, which
+/// also ends the walk with the queried key as its confirmed tip. It must never
+/// answer `Ok(Some(key))` with the key it was asked about: the walker reports
+/// such a self-edge as a cycle, an error that is never read as a confirmed
+/// absence of continuation.
 ///
 /// A store that cannot read must answer `Err`. A failed read reported as
 /// `None` would pass for a confirmed absence of continuation and let a stale
@@ -419,6 +476,75 @@ pub fn resolve_resume_target(
     ))
 }
 
+/// A [`LineageStore`] backed by one profile's real SQLite state store.
+///
+/// One edge read walks that store's forward continuation chain from the
+/// queried key to its terminal tip, so the shared walker confirms the answer
+/// with one further read of the tip. A store that cannot answer fails closed:
+/// its error is never read as a confirmed absence of continuation.
+pub struct StateStoreLineageStore {
+    store: Arc<hermes_storage::StateStore>,
+}
+
+impl StateStoreLineageStore {
+    /// Wrap one open profile store.
+    pub fn new(store: Arc<hermes_storage::StateStore>) -> Self {
+        Self { store }
+    }
+}
+
+impl LineageStore for StateStoreLineageStore {
+    fn continuation_key(&mut self, key: &str) -> Result<Option<String>, LineageStoreError> {
+        let tip = self.store.session_continuation_tip(key).map_err(|_| {
+            LineageStoreError::new("state store could not read the session continuation tip")
+        })?;
+        if let Some(tip) = tip.filter(|tip| tip != key) {
+            Ok(Some(tip))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// A [`LineageStoreProvider`] over a map of real per-profile state stores.
+///
+/// The map is the store identity a live session's profile selects. A session
+/// whose profile has no registered store answers `Err` fail-closed, which the
+/// router reads as an unknown lineage, never as a confirmed absence of
+/// continuation.
+#[derive(Default)]
+pub struct StateStoreLineageProvider {
+    stores: BTreeMap<String, Arc<hermes_storage::StateStore>>,
+}
+
+impl StateStoreLineageProvider {
+    /// Construct the provider for a map of profile stores.
+    pub fn new(stores: BTreeMap<String, Arc<hermes_storage::StateStore>>) -> Self {
+        Self { stores }
+    }
+
+    /// Register the store that owns `profile`'s compression lineage.
+    pub fn register(&mut self, profile: impl Into<String>, store: Arc<hermes_storage::StateStore>) {
+        self.stores.insert(profile.into(), store);
+    }
+}
+
+impl LineageStoreProvider for StateStoreLineageProvider {
+    fn open(
+        &self,
+        session: &LiveSession,
+    ) -> Result<Option<Box<dyn LineageStore>>, LineageStoreError> {
+        let Some(store) = self.stores.get(session.profile()) else {
+            return Err(LineageStoreError::new(
+                "profile state store is not registered",
+            ));
+        };
+        Ok(Some(Box::new(StateStoreLineageStore::new(Arc::clone(
+            store,
+        )))))
+    }
+}
+
 /// Monotonic time source used by queue verdicts and parked retention.
 pub trait NotificationClock: Send + Sync {
     /// Duration since this clock's arbitrary, immutable epoch.
@@ -465,11 +591,15 @@ impl fmt::Display for QueueError {
 impl Error for QueueError {}
 
 /// Per-poller remembered ownership and busy-waiting verdicts.
+///
+/// The status rows a live tab emitted belong to that tab alone: a second tab
+/// that takes over its key emits its own rows for what it finds queued.
 #[derive(Debug)]
 pub struct NotificationPoller {
     session_id: String,
     foreign: PassedVerdicts,
     waiting: PassedVerdicts,
+    emitted: EmittedStatus,
 }
 
 impl NotificationPoller {
@@ -479,6 +609,7 @@ impl NotificationPoller {
             session_id: session_id.into(),
             foreign: PassedVerdicts::default(),
             waiting: PassedVerdicts::default(),
+            emitted: EmittedStatus::default(),
         }
     }
 
@@ -487,9 +618,43 @@ impl NotificationPoller {
         &self.session_id
     }
 
-    /// Number of event objects currently retained by both verdict caches.
+    /// Whether this poller already emitted the status row of `event`.
+    pub fn status_emitted(&self, event: &NotificationEvent) -> bool {
+        self.emitted.contains(event.id)
+    }
+
+    /// Number of verdicts currently retained by both verdict caches.
     pub fn cached_verdicts(&self) -> usize {
         self.foreign.len().saturating_add(self.waiting.len())
+    }
+}
+
+/// The status rows one poller emitted, and the order it emitted them in.
+///
+/// The record is first-in first-out and bounded by
+/// [`MAX_VERDICT_CACHE_ENTRIES`], so a tab that emitted more rows forgot its
+/// oldest ones and may draw one of them again.
+#[derive(Debug, Default)]
+struct EmittedStatus {
+    ids: BTreeSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl EmittedStatus {
+    fn contains(&self, id: u64) -> bool {
+        self.ids.contains(&id)
+    }
+
+    fn insert(&mut self, id: u64) {
+        if !self.ids.insert(id) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > MAX_VERDICT_CACHE_ENTRIES {
+            if let Some(forgotten) = self.order.pop_front() {
+                self.ids.remove(&forgotten);
+            }
+        }
     }
 }
 
@@ -527,16 +692,14 @@ struct OwnershipScope {
     caller_keys: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug)]
-struct Verdict {
-    event: NotificationEvent,
-    deadline: Duration,
-}
-
+/// Verdicts one poller passed over, each remembered until its deadline.
+///
+/// An identity is never reused, so a verdict cannot outlive its event and
+/// attach to a later one.
 #[derive(Debug, Default)]
 struct PassedVerdicts {
     scope: Option<OwnershipScope>,
-    verdicts: BTreeMap<usize, Verdict>,
+    verdicts: BTreeMap<u64, Duration>,
 }
 
 impl PassedVerdicts {
@@ -548,36 +711,27 @@ impl PassedVerdicts {
     }
 
     fn prune(&mut self, now: Duration) {
-        self.verdicts.retain(|_, verdict| verdict.deadline > now);
+        self.verdicts.retain(|_, deadline| *deadline > now);
     }
 
-    fn add(&mut self, event: &NotificationEvent, now: Duration, retry: bool) -> bool {
+    fn add(&mut self, id: u64, now: Duration, retry: bool) -> bool {
         self.prune(now);
-        let identity = event.identity_id();
-        if !self.verdicts.contains_key(&identity) && self.len() >= MAX_VERDICT_CACHE_ENTRIES {
+        if !self.verdicts.contains_key(&id) && self.len() >= MAX_VERDICT_CACHE_ENTRIES {
             return false;
         }
         let lifetime = if retry { RETRY } else { RECHECK };
-        self.verdicts.insert(
-            identity,
-            Verdict {
-                event: event.clone(),
-                deadline: now.saturating_add(lifetime),
-            },
-        );
+        self.verdicts.insert(id, now.saturating_add(lifetime));
         true
     }
 
-    fn contains(&self, event: &NotificationEvent, now: Duration) -> bool {
+    fn contains(&self, id: u64, now: Duration) -> bool {
         self.verdicts
-            .get(&event.identity_id())
-            .is_some_and(|verdict| {
-                verdict.event.identity_id() == event.identity_id() && verdict.deadline > now
-            })
+            .get(&id)
+            .is_some_and(|deadline| *deadline > now)
     }
 
     fn has_unexpired(&self, now: Duration) -> bool {
-        self.verdicts.values().any(|verdict| verdict.deadline > now)
+        self.verdicts.values().any(|deadline| *deadline > now)
     }
 
     fn len(&self) -> usize {
@@ -660,7 +814,14 @@ impl<'a> LineagePass<'a> {
         key: &str,
     ) -> Result<String, LineageStoreError> {
         if !self.stores.contains_key(&session.profile) {
-            let opened = self.provider.open(session)?;
+            let opened = match self.provider.open(session) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    // One failed open answers for the whole pass, whatever key is asked about.
+                    self.stores.insert(session.profile.clone(), None);
+                    return Err(error);
+                }
+            };
             self.stores.insert(session.profile.clone(), opened);
         }
         let Some(store) = self.stores.get_mut(&session.profile) else {
@@ -693,17 +854,17 @@ struct ParkedEntry {
     event: NotificationEvent,
 }
 
+impl ParkedEntry {
+    fn bucket(&self) -> &str {
+        park_bucket(&self.event)
+    }
+}
+
 #[derive(Debug, Default)]
 struct ParkChange {
     admitted: bool,
     displaced: Vec<NotificationEvent>,
     expired: Vec<NotificationEvent>,
-}
-
-#[derive(Debug)]
-struct HeldEvent {
-    owner: String,
-    count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -723,7 +884,8 @@ pub struct NotificationRouter {
     queue: VecDeque<NotificationEvent>,
     parked: Vec<ParkedEntry>,
     in_flight: BTreeMap<String, usize>,
-    queue_holds: BTreeMap<usize, HeldEvent>,
+    // Holds per dequeue, each kept for the owner it was taken for.
+    queue_holds: HashMap<u64, String>,
 }
 
 impl NotificationRouter {
@@ -741,7 +903,7 @@ impl NotificationRouter {
             queue: VecDeque::new(),
             parked: Vec::new(),
             in_flight: BTreeMap::new(),
-            queue_holds: BTreeMap::new(),
+            queue_holds: HashMap::new(),
         }
     }
 
@@ -784,16 +946,15 @@ impl NotificationRouter {
     /// [`LiveSession::adopt_continuation_key`]), so results still keyed on it
     /// stay with the tab while its profile store cannot answer, and every
     /// remembered verdict is invalidated. Returns whether the tab's key
-    /// changed.
+    /// changed; an empty key changes nothing.
     pub fn adopt_continuation_key(&mut self, session_id: &str, new_key: impl Into<String>) -> bool {
         let new_key = new_key.into();
         let Some(session) = self.sessions.get_mut(session_id) else {
             return false;
         };
-        if session.session_key == new_key {
+        if !session.adopt_continuation_key(new_key) {
             return false;
         }
-        session.adopt_continuation_key(new_key);
         self.bump_ownership_epoch();
         true
     }
@@ -883,7 +1044,8 @@ impl NotificationRouter {
         self.parked.len()
     }
 
-    /// Number of distinct raw session keys currently retained in the park.
+    /// Number of distinct park buckets, each a raw session key or the UI
+    /// origin of an event without one, currently retained in the park.
     pub fn parked_key_count(&self) -> usize {
         self.parked_key_set().len()
     }
@@ -940,23 +1102,23 @@ impl NotificationRouter {
             let sessions = &self.sessions;
             let mut resolve = LineagePass::judging(self.provider.as_ref());
             for event in &park_snapshot {
-                if poller.foreign.contains(event, now) {
+                if poller.foreign.contains(event.id, now) {
                     continue;
                 }
                 resolve.failed = false;
                 if session_owns_notification(sessions, &session, event, &mut resolve) {
-                    claimed.insert(event.identity_id());
+                    claimed.insert(event.id);
                 } else {
                     let retry = resolve.failed;
-                    let _cached = poller.foreign.add(event, now, retry);
+                    let _cached = poller.foreign.add(event.id, now, retry);
                 }
             }
         }
         self.parked
-            .retain(|entry| !claimed.contains(&entry.event.identity_id()));
+            .retain(|entry| !claimed.contains(&entry.event.id));
         let mut ready: Vec<_> = park_snapshot
             .into_iter()
-            .filter(|event| claimed.contains(&event.identity_id()))
+            .filter(|event| claimed.contains(&event.id))
             .collect();
 
         let mut mine = BTreeSet::new();
@@ -964,34 +1126,39 @@ impl NotificationRouter {
             let sessions = &self.sessions;
             let mut resolve = LineagePass::judging(self.provider.as_ref());
             for event in &self.queue {
-                if poller.foreign.contains(event, now) {
+                if poller.foreign.contains(event.id, now) {
                     continue;
                 }
-                if poller.waiting.contains(event, now) {
-                    mine.insert(event.identity_id());
+                if poller.waiting.contains(event.id, now) {
+                    mine.insert(event.id);
                     continue;
                 }
                 resolve.failed = false;
                 if notification_belongs_elsewhere(sessions, &session, event, &mut resolve) {
                     let retry = resolve.failed;
-                    let _cached = poller.foreign.add(event, now, retry);
+                    let _cached = poller.foreign.add(event.id, now, retry);
                 } else {
-                    mine.insert(event.identity_id());
+                    mine.insert(event.id);
                 }
             }
         }
 
         let needs_routing = self.queue.iter().any(|event| {
-            mine.contains(&event.identity_id())
-                && event.needs_routing_while_busy(poller.waiting.contains(event, now))
+            mine.contains(&event.id)
+                && event.needs_routing_while_busy(
+                    poller.waiting.contains(event.id, now),
+                    poller.status_emitted(event),
+                )
         });
         if !session.is_busy() || needs_routing {
             let queued = self.take_queued(&mine);
             ready.extend(queued);
         } else {
             for event in &self.queue {
-                if mine.contains(&event.identity_id()) {
-                    let _cached = poller.waiting.add(event, now, false);
+                // A remembered verdict keeps its deadline, so it expires and the
+                // event is judged again even while the session stays busy.
+                if mine.contains(&event.id) && !poller.waiting.contains(event.id, now) {
+                    let _cached = poller.waiting.add(event.id, now, false);
                 }
             }
         }
@@ -1018,17 +1185,22 @@ impl NotificationRouter {
     /// key. `routed` events in the returned [`RoutingOutcome`] can be dispatched
     /// immediately because all temporary store handles closed before their
     /// dispositions were applied.
+    ///
+    /// The poller records the status row of every event that passes the gates
+    /// for its live tab. A poller whose tab is no longer live records nothing:
+    /// what it hands back returns to the shared queue while a live session
+    /// owns it, and only an addressed event that no live session owns is parked.
     pub fn route_ready(
         &mut self,
-        session_id: &str,
+        poller: &mut NotificationPoller,
         events: Vec<NotificationEvent>,
     ) -> RoutingOutcome {
         let now = self.clock.monotonic();
         let mut actions = Vec::with_capacity(events.len());
-        if let Some(session) = self.sessions.get(session_id).cloned() {
+        if let Some(session) = self.sessions.get(&poller.session_id).cloned() {
             let sessions = &self.sessions;
             let mut resolve = LineagePass::routing(self.provider.as_ref());
-            for mut event in events {
+            for event in events {
                 let action =
                     if notification_belongs_elsewhere(sessions, &session, &event, &mut resolve) {
                         RouteAction::Requeue
@@ -1039,7 +1211,7 @@ impl NotificationRouter {
                     } else if event.kind == NotificationKind::Completion && event.consumed {
                         RouteAction::Drop
                     } else {
-                        event.status_emitted = true;
+                        poller.emitted.insert(event.id);
                         if session.is_busy() {
                             RouteAction::Requeue
                         } else {
@@ -1049,18 +1221,22 @@ impl NotificationRouter {
                 actions.push((event, action));
             }
         } else {
-            actions.extend(events.into_iter().map(|event| {
-                let action = if event.requires_owner() {
+            let sessions = &self.sessions;
+            let mut resolve = LineagePass::routing(self.provider.as_ref());
+            for event in events {
+                let orphaned = event.requires_owner()
+                    && !live_session_owns_event(sessions, &event, &mut resolve);
+                let action = if orphaned {
                     RouteAction::Park
                 } else {
                     RouteAction::Requeue
                 };
-                (event, action)
-            }));
+                actions.push((event, action));
+            }
         }
 
         let mut outcome = RoutingOutcome::default();
-        for (event, action) in actions {
+        for (mut event, action) in actions {
             match action {
                 RouteAction::Deliver => outcome.routed.push(event.clone()),
                 RouteAction::Requeue => {
@@ -1083,7 +1259,7 @@ impl NotificationRouter {
                 }
                 RouteAction::Drop => outcome.dropped.push(event.clone()),
             }
-            self.release_queue_hold(&event);
+            self.release_queue_hold(&mut event);
         }
         outcome
     }
@@ -1144,15 +1320,15 @@ impl NotificationRouter {
         self.ownership_epoch = self.ownership_epoch.wrapping_add(1);
     }
 
-    fn take_queued(&mut self, wanted: &BTreeSet<usize>) -> Vec<NotificationEvent> {
+    fn take_queued(&mut self, wanted: &BTreeSet<u64>) -> Vec<NotificationEvent> {
         let mut events = Vec::new();
         for index in (0..self.queue.len()).rev() {
             let selected = self
                 .queue
                 .get(index)
-                .is_some_and(|event| wanted.contains(&event.identity_id()));
-            if selected && let Some(event) = self.queue.remove(index) {
-                self.hold_queue_event(&event);
+                .is_some_and(|event| wanted.contains(&event.id));
+            if selected && let Some(mut event) = self.queue.remove(index) {
+                self.hold_queue_event(&mut event);
                 events.push(event);
             }
         }
@@ -1160,43 +1336,38 @@ impl NotificationRouter {
         events
     }
 
-    fn hold_queue_event(&mut self, event: &NotificationEvent) {
-        let Some(owner) = event
-            .owner_task_id
-            .as_deref()
-            .filter(|owner| !owner.is_empty())
-        else {
+    /// Take one dequeue hold for `event`'s current owner.
+    ///
+    /// The hold is keyed by a fresh token stored on the event itself, so the
+    /// exact dequeue that took it is the only one that can end it. A stale
+    /// token from an earlier dequeue of the same object is released first, so
+    /// no hold outlives the dequeue it belonged to.
+    fn hold_queue_event(&mut self, event: &mut NotificationEvent) {
+        self.release_queue_hold(event);
+        let Some(owner) = event.owner().map(str::to_owned) else {
             return;
         };
-        let identity = event.identity_id();
-        let hold = self
-            .queue_holds
-            .entry(identity)
-            .or_insert_with(|| HeldEvent {
-                owner: owner.to_owned(),
-                count: 0,
-            });
-        hold.count = hold.count.saturating_add(1);
-        let count = self.in_flight.entry(owner.to_owned()).or_insert(0);
+        let token = NEXT_HOLD_TOKEN.fetch_add(1, Ordering::Relaxed);
+        event.hold_token = Some(token);
+        self.queue_holds.insert(token, owner.clone());
+        let count = self.in_flight.entry(owner).or_insert(0);
         *count = count.saturating_add(1);
     }
 
-    fn release_queue_hold(&mut self, event: &NotificationEvent) {
-        let identity = event.identity_id();
-        let Some(owner) = self
-            .queue_holds
-            .get(&identity)
-            .map(|hold| hold.owner.clone())
-        else {
+    /// End the dequeue hold `event` carries, counting down the exact owner
+    /// that hold was taken for.
+    ///
+    /// The hold token is private and per dequeue: a clone of the event
+    /// cannot release it, and a clone whose owner was mutated after the hold
+    /// was taken still ends only the hold of its own dequeue, never another
+    /// owner's.
+    fn release_queue_hold(&mut self, event: &mut NotificationEvent) {
+        let Some(token) = event.hold_token.take() else {
             return;
         };
-        let remove = self.queue_holds.get_mut(&identity).is_some_and(|hold| {
-            hold.count = hold.count.saturating_sub(1);
-            hold.count == 0
-        });
-        if remove {
-            self.queue_holds.remove(&identity);
-        }
+        let Some(owner) = self.queue_holds.remove(&token) else {
+            return;
+        };
         let remove_owner = self.in_flight.get_mut(&owner).is_some_and(|count| {
             *count = count.saturating_sub(1);
             *count == 0
@@ -1207,10 +1378,7 @@ impl NotificationRouter {
     }
 
     fn parked_key_set(&self) -> BTreeSet<&str> {
-        self.parked
-            .iter()
-            .map(|entry| entry.event.session_key.as_str())
-            .collect()
+        self.parked.iter().map(ParkedEntry::bucket).collect()
     }
 
     fn expire_parked_at(&mut self, now: Duration) -> Vec<NotificationEvent> {
@@ -1236,50 +1404,29 @@ impl NotificationRouter {
             return change;
         }
 
-        let key = event.session_key.as_str();
+        let bucket = park_bucket(&event);
         let key_full = self
             .parked
             .iter()
-            .filter(|entry| entry.event.session_key == key)
+            .filter(|entry| entry.bucket() == bucket)
             .count()
             >= MAX_PARKED_PER_KEY;
-        let keys = self.parked_key_set();
-        let distinct_keys_at_cap = !keys.contains(key) && keys.len() >= MAX_PARKED_KEYS;
         let total_full = self.parked.len() >= MAX_PARKED_EVENTS;
-        if key_full || distinct_keys_at_cap || total_full {
+        if key_full || total_full {
             if event.is_progress() {
                 return change;
             }
-            let same_owner: Vec<usize> = self
+            let own_notice = self
                 .parked
                 .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.event.is_progress() && entry.event.session_key == key)
-                .map(|(index, _)| index)
-                .collect();
-            let candidates = if key_full || !same_owner.is_empty() {
-                same_owner
+                .position(|entry| entry.event.is_progress() && entry.bucket() == bucket);
+            let victim = if key_full || own_notice.is_some() {
+                own_notice
             } else {
                 self.parked
                     .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.event.is_progress())
-                    .map(|(index, _)| index)
-                    .collect()
+                    .position(|entry| entry.event.is_progress())
             };
-            let victim = candidates.into_iter().find(|index| {
-                if !distinct_keys_at_cap {
-                    return true;
-                }
-                self.parked.get(*index).is_some_and(|entry| {
-                    let victim_key = entry.event.session_key.as_str();
-                    self.parked
-                        .iter()
-                        .filter(|other| other.event.session_key == victim_key)
-                        .count()
-                        == 1
-                })
-            });
             let Some(victim) = victim else {
                 return change;
             };
@@ -1297,6 +1444,281 @@ impl NotificationRouter {
         });
         change.admitted = true;
         change
+    }
+}
+
+/// One pass of continuation tips resolved against the real profile stores.
+///
+/// The service installs a freshly resolved map before each poll-and-route
+/// pass, and the router's lineage reads answer from it, so no blocking
+/// SQLite read runs while the router lock is held. A key the pass did not
+/// resolve answers `Err`, which the router reads as an unknown lineage,
+/// never as a confirmed absence of continuation.
+#[derive(Debug, Default)]
+struct LineageSnapshot {
+    tips: BTreeMap<(String, String), Result<Option<String>, LineageStoreError>>,
+}
+
+impl LineageSnapshot {
+    /// Replace every resolved tip for the next pass.
+    fn install(
+        &mut self,
+        tips: BTreeMap<(String, String), Result<Option<String>, LineageStoreError>>,
+    ) {
+        self.tips = tips;
+    }
+
+    /// Read one resolved tip answer for `profile` and `key`.
+    fn tip(&self, profile: &str, key: &str) -> Result<Option<String>, LineageStoreError> {
+        match self.tips.get(&(profile.to_owned(), key.to_owned())) {
+            Some(Ok(Some(tip))) if tip != key => Ok(Some(tip.clone())),
+            Some(Ok(_)) => Ok(None),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err(LineageStoreError::new(
+                "session lineage was not resolved for this pass",
+            )),
+        }
+    }
+}
+
+/// Lock the shared snapshot, recovering a poisoned lock.
+fn lock_snapshot(snapshot: &Arc<Mutex<LineageSnapshot>>) -> MutexGuard<'_, LineageSnapshot> {
+    match snapshot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// A [`LineageStore`] handle reading one profile's slice of a
+/// [`LineageSnapshot`].
+struct SnapshotLineageStore {
+    snapshot: Arc<Mutex<LineageSnapshot>>,
+    profile: String,
+}
+
+impl LineageStore for SnapshotLineageStore {
+    fn continuation_key(&mut self, key: &str) -> Result<Option<String>, LineageStoreError> {
+        lock_snapshot(&self.snapshot).tip(&self.profile, key)
+    }
+}
+
+/// A [`LineageStoreProvider`] answering from the shared [`LineageSnapshot`].
+#[derive(Debug, Default)]
+struct SnapshotLineageProvider {
+    snapshot: Arc<Mutex<LineageSnapshot>>,
+}
+
+impl LineageStoreProvider for SnapshotLineageProvider {
+    fn open(
+        &self,
+        session: &LiveSession,
+    ) -> Result<Option<Box<dyn LineageStore>>, LineageStoreError> {
+        Ok(Some(Box::new(SnapshotLineageStore {
+            snapshot: Arc::clone(&self.snapshot),
+            profile: session.profile().to_owned(),
+        })))
+    }
+}
+
+/// Result of one service-level poll-and-route pass.
+///
+/// `expired_parked` merges the entries whose retention elapsed before
+/// judging with those that elapsed while the routed events were admitted to
+/// the park.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PollAndRouteOutcome {
+    /// Owned events admitted for turn dispatch after every store handle closed.
+    pub routed: Vec<NotificationEvent>,
+    /// Foreign, busy or ownerless events returned to the shared queue in order.
+    pub requeued: Vec<NotificationEvent>,
+    /// Addressed events newly admitted to the bounded park.
+    pub parked: Vec<NotificationEvent>,
+    /// Addressed events the park refused, consumed results, or queue overflow drops.
+    pub dropped: Vec<NotificationEvent>,
+    /// Oldest progress notices displaced by newly parked result notifications.
+    pub displaced: Vec<NotificationEvent>,
+    /// Parked events whose retention window elapsed during this pass.
+    pub expired_parked: Vec<NotificationEvent>,
+    /// Delay before the next pass when no external queue wake arrives.
+    ///
+    /// A pass that dequeued anything already routed it, so the next pass
+    /// waits the normal poll interval instead of the immediate routing
+    /// delay a bare judging pass reports.
+    pub next_poll_delay: Duration,
+}
+
+/// Gateway facade over one shared [`NotificationRouter`].
+///
+/// Every gateway surface mutates live sessions, the queue and rotation
+/// records through this service. Its cheap methods take the router lock only
+/// for in-memory work. [`GatewayNotificationService::poll_and_route`] never
+/// holds that lock across blocking SQLite lineage reads: it snapshots the
+/// queued and parked keys under the lock, resolves their continuation tips
+/// against the real profile stores outside the lock, installs the answers as
+/// the router's lineage snapshot, and only then judges and routes against
+/// that snapshot. Callers run it off the async runtime, like any other
+/// blocking storage read.
+pub struct GatewayNotificationService {
+    router: Arc<Mutex<NotificationRouter>>,
+    snapshot: Arc<Mutex<LineageSnapshot>>,
+    stores: BTreeMap<String, Arc<hermes_storage::StateStore>>,
+}
+
+impl GatewayNotificationService {
+    /// Build the service for the gateway's one shared store.
+    ///
+    /// The store is registered under [`GATEWAY_STORE_PROFILE`], the profile
+    /// every gateway-opened live session judges lineage through.
+    pub fn for_store(store: Arc<hermes_storage::StateStore>) -> Self {
+        Self::new(BTreeMap::from([(GATEWAY_STORE_PROFILE.to_owned(), store)]))
+    }
+
+    /// Build the service for a map of profile stores.
+    pub fn new(stores: BTreeMap<String, Arc<hermes_storage::StateStore>>) -> Self {
+        let snapshot = Arc::new(Mutex::new(LineageSnapshot::default()));
+        let provider = SnapshotLineageProvider {
+            snapshot: Arc::clone(&snapshot),
+        };
+        Self {
+            router: Arc::new(Mutex::new(NotificationRouter::new(
+                provider,
+                SystemNotificationClock,
+            ))),
+            snapshot,
+            stores,
+        }
+    }
+
+    /// Open or replace a live tab and invalidate every remembered verdict.
+    pub fn open_session(&self, session: LiveSession) {
+        self.lock_router().open_session(session);
+    }
+
+    /// Close a live tab, returning whether it was present.
+    pub fn close_session(&self, session_id: &str) -> bool {
+        self.lock_router().close_session(session_id)
+    }
+
+    /// Anchor a live tab on its compression continuation `new_key`.
+    ///
+    /// The key the tab leaves behind joins its rotation record, so results
+    /// still keyed on it stay with the tab while its profile store cannot
+    /// answer. Returns whether the tab's key changed.
+    pub fn adopt_continuation_key(&self, session_id: &str, new_key: impl Into<String>) -> bool {
+        self.lock_router()
+            .adopt_continuation_key(session_id, new_key)
+    }
+
+    /// Append one event, failing instead of exceeding the hard queue bound.
+    pub fn enqueue(&self, event: NotificationEvent) -> Result<(), QueueError> {
+        self.lock_router().enqueue(event)
+    }
+
+    /// Read one live session's immutable snapshot.
+    pub fn session(&self, session_id: &str) -> Option<LiveSession> {
+        self.lock_router().session(session_id).cloned()
+    }
+
+    /// Whether any named spawning owner has a queued or dequeued-unrouted
+    /// event.
+    pub fn awaits_notification<I, S>(&self, owner_task_ids: I) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.lock_router().awaits_notification(owner_task_ids)
+    }
+
+    /// Run one full poll-and-route pass for `poller`.
+    ///
+    /// Blocking SQLite lineage reads happen before the router lock is taken
+    /// for judging, and the resolved tips then serve the whole pass. A key
+    /// that entered the queue after the snapshot answers unknown for this
+    /// pass and is resolved on the next one.
+    pub fn poll_and_route(&self, poller: &mut NotificationPoller) -> PollAndRouteOutcome {
+        let keys = {
+            let router = self.lock_router();
+            let mut keys = BTreeSet::new();
+            for event in router
+                .queued_events()
+                .into_iter()
+                .chain(router.parked_events())
+            {
+                if !event.session_key.is_empty() {
+                    keys.insert(event.session_key);
+                }
+            }
+            keys
+        };
+
+        let mut resolved = BTreeMap::new();
+        for (profile, store) in &self.stores {
+            let mut handle = StateStoreLineageStore::new(Arc::clone(store));
+            for key in &keys {
+                let answer = handle.continuation_key(key);
+                resolved.insert((profile.clone(), key.clone()), answer);
+            }
+        }
+        // The walker confirms each resolved tip with one further read of it.
+        let confirmations: Vec<_> = resolved
+            .iter()
+            .filter_map(|((profile, _key), answer)| {
+                if let Ok(Some(tip)) = answer
+                    && !resolved.contains_key(&(profile.clone(), tip.clone()))
+                {
+                    Some(((profile.clone(), tip.clone()), Ok(None)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        resolved.extend(confirmations);
+
+        lock_snapshot(&self.snapshot).install(resolved);
+
+        let mut router = self.lock_router();
+        let poll = router.poll(poller);
+        let PollOutcome {
+            ready,
+            expired_parked,
+            next_poll_delay,
+        } = poll;
+        let had_ready = !ready.is_empty();
+        let routing = router.route_ready(poller, ready);
+        drop(router);
+        let mut expired_parked = expired_parked;
+        expired_parked.extend(routing.expired_parked);
+        PollAndRouteOutcome {
+            routed: routing.routed,
+            requeued: routing.requeued,
+            parked: routing.parked,
+            dropped: routing.dropped,
+            displaced: routing.displaced,
+            expired_parked,
+            next_poll_delay: if had_ready {
+                POLL_INTERVAL
+            } else {
+                next_poll_delay
+            },
+        }
+    }
+
+    /// Lock the shared router, recovering a poisoned lock.
+    fn lock_router(&self) -> MutexGuard<'_, NotificationRouter> {
+        match self.router.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+/// The park bucket of `event`: its raw session key, or else the UI origin of
+/// an event that carries no key. The per-bucket caps count events per bucket.
+fn park_bucket(event: &NotificationEvent) -> &str {
+    if event.session_key.is_empty() {
+        event.origin_ui_session_id.as_deref().unwrap_or("")
+    } else {
+        event.session_key.as_str()
     }
 }
 
@@ -1337,6 +1759,36 @@ fn notification_belongs_elsewhere(
             resolved_key_belongs_elsewhere(sessions, session, event, None, resolve)
         }
     }
+}
+
+/// Whether a live session owns `event` that a tab no longer live hands back.
+///
+/// Such an event keeps its place in the shared queue for its owner. The
+/// bounded park would keep at most [`MAX_PARKED_PER_KEY`] events of one
+/// bucket, so a longer burst parked there would lose results. A live UI
+/// origin owns the event, as does a live tab that compressed away from its
+/// key, or one that proves ownership through the lineage gate.
+fn live_session_owns_event(
+    sessions: &BTreeMap<String, LiveSession>,
+    event: &NotificationEvent,
+    resolve: &mut LineagePass<'_>,
+) -> bool {
+    if event
+        .origin_ui_session_id
+        .as_deref()
+        .filter(|origin| !origin.is_empty())
+        .is_some_and(|origin| sessions.contains_key(origin))
+    {
+        return true;
+    }
+    let event_key = event.session_key.as_str();
+    !event_key.is_empty()
+        && (sessions
+            .values()
+            .any(|candidate| candidate.rotated_away_from(event_key))
+            || sessions
+                .values()
+                .any(|candidate| session_owns_notification(sessions, candidate, event, resolve)))
 }
 
 /// Whether `event` belongs to a live tab other than `session` once its key is
@@ -1441,7 +1893,12 @@ fn session_owns_notification(
     {
         return false;
     }
-    if event.origin_ui_session_id.as_deref() == Some(session.id.as_str()) {
+    if event
+        .origin_ui_session_id
+        .as_deref()
+        .filter(|origin| !origin.is_empty())
+        == Some(session.id.as_str())
+    {
         return true;
     }
     let event_key = event.session_key.as_str();
@@ -1467,6 +1924,8 @@ fn session_owns_notification(
 #[allow(clippy::unwrap_used, clippy::too_many_lines)]
 mod tests {
     use std::sync::Mutex;
+
+    use hermes_core::{SessionId, SessionMetadata, TokenUsage};
 
     use super::*;
 
@@ -1680,7 +2139,7 @@ mod tests {
         assert_eq!(router.queued_len(), 1);
         let ready = router.poll(&mut owner).ready;
         assert_eq!(ready, events);
-        let outcome = router.route_ready("owner", ready);
+        let outcome = router.route_ready(&mut owner, ready);
         assert_eq!(outcome.routed, events);
         assert_eq!(outcome.parked.len(), 0);
         assert_eq!(stores.active_handles(), 0);
@@ -1743,7 +2202,8 @@ mod tests {
         stores.set_lineage("mine", "parent", "tip");
         router.open_session(LiveSession::new("reader", "mine", "reader"));
         let events = completions("parent", 3);
-        let parked = router.route_ready("reader", events.clone());
+        let mut reader = NotificationPoller::new("reader");
+        let parked = router.route_ready(&mut reader, events.clone());
         assert_eq!(parked.parked.len(), 3);
         assert_eq!(router.parked_len(), 3);
         stores.clear_work();
@@ -1794,14 +2254,15 @@ mod tests {
         let (mut router, stores, clock) = fixture();
         stores.set_lineage("mine", "parent", "tip");
         router.open_session(LiveSession::new("owner", "mine", "tip").with_running(true));
-        router.enqueue(completion("parent", 7)).unwrap();
+        let event = completion("parent", 7);
+        router.enqueue(event.clone()).unwrap();
         let mut owner = NotificationPoller::new("owner");
 
         let first = router.poll(&mut owner).ready;
         assert_eq!(first.len(), 1);
-        let outcome = router.route_ready("owner", first);
+        let outcome = router.route_ready(&mut owner, first);
         assert_eq!(outcome.requeued.len(), 1);
-        assert!(outcome.requeued[0].status_emitted());
+        assert!(owner.status_emitted(&event));
         assert_eq!(router.queued_len(), 1);
 
         let waiting = router.poll(&mut owner);
@@ -1817,7 +2278,7 @@ mod tests {
         assert!(router.set_session_running("owner", false));
         let ready = router.poll(&mut owner).ready;
         assert_eq!(ready.len(), 1);
-        assert_eq!(router.route_ready("owner", ready).routed.len(), 1);
+        assert_eq!(router.route_ready(&mut owner, ready).routed.len(), 1);
         assert_eq!(router.queued_len(), 0);
     }
 
@@ -1864,14 +2325,14 @@ mod tests {
                 .foreign
                 .verdicts
                 .values()
-                .all(|verdict| verdict.deadline == RETRY)
+                .all(|deadline| *deadline == RETRY)
         );
         stores.break_session("owner", false);
         clock.advance(RETRY);
         let ready = router.poll(&mut owner).ready;
         assert_eq!(ready.len(), 30);
         assert_eq!(stores.open_count("mine"), 3);
-        assert_eq!(router.route_ready("owner", ready).routed.len(), 30);
+        assert_eq!(router.route_ready(&mut owner, ready).routed.len(), 30);
 
         clock.advance(RECHECK);
         assert_eq!(router.poll(&mut stale).ready.len(), 0);
@@ -1895,7 +2356,7 @@ mod tests {
             stores.clear_work();
             stores.fail_next_open(failure);
 
-            let outcome = router.route_ready("owner", ready);
+            let outcome = router.route_ready(&mut owner, ready);
             assert_eq!(outcome.routed, events);
             assert_eq!(outcome.parked.len(), 0);
             assert_eq!(outcome.dropped.len(), 0);
@@ -1915,7 +2376,7 @@ mod tests {
         assert_eq!(ready.len(), 1);
         router.open_session(LiveSession::new("owner", "owner", "owner"));
 
-        let outcome = router.route_ready("reader", ready);
+        let outcome = router.route_ready(&mut reader, ready);
         assert_eq!(outcome.requeued.len(), 1);
         assert_eq!(outcome.parked.len(), 0);
         assert_eq!(router.parked_len(), 0);
@@ -1955,7 +2416,7 @@ mod tests {
         assert_eq!(router.parked_len(), MAX_PARKED_PER_KEY);
 
         let (mut router, _stores, _clock) = fixture();
-        for key in 0..MAX_PARKED_KEYS {
+        for key in 0..MAX_PARKED_EVENTS {
             let mut event = NotificationEvent::new(NotificationKind::Heartbeat, key.to_string());
             event.payload = key.to_string();
             assert!(router.park_at(event, Duration::ZERO).admitted);
@@ -1963,22 +2424,24 @@ mod tests {
         let result = router.park_at(completion("new-result-key", 100), Duration::ZERO);
         assert!(result.admitted);
         assert_eq!(result.displaced.len(), 1);
-        assert_eq!(router.parked_key_count(), MAX_PARKED_KEYS);
-        assert_eq!(router.parked_len(), MAX_PARKED_KEYS);
+        assert_eq!(result.displaced[0].payload, "0");
+        assert_eq!(router.parked_len(), MAX_PARKED_EVENTS);
+        assert_eq!(router.parked_key_count(), MAX_PARKED_EVENTS);
         let progress = NotificationEvent::new(NotificationKind::Heartbeat, "another-new-key");
         assert!(!router.park_at(progress, Duration::ZERO).admitted);
     }
 
     #[test]
     fn parked_total_key_and_entry_caps_reject_excess_results() {
+        let full_keys = MAX_PARKED_EVENTS / MAX_PARKED_PER_KEY;
         let (mut router, _stores, _clock) = fixture();
-        for key in 0..MAX_PARKED_KEYS {
+        for key in 0..full_keys {
             for event in completions(&key.to_string(), MAX_PARKED_PER_KEY) {
                 assert!(router.park_at(event, Duration::ZERO).admitted);
             }
         }
         assert_eq!(router.parked_len(), MAX_PARKED_EVENTS);
-        assert_eq!(router.parked_key_count(), MAX_PARKED_KEYS);
+        assert_eq!(router.parked_key_count(), full_keys);
         assert!(
             !router
                 .park_at(completion("existing-is-missing", 1), Duration::ZERO)
@@ -2008,10 +2471,10 @@ mod tests {
 
         let mut verdicts = PassedVerdicts::default();
         for event in completions("key", MAX_VERDICT_CACHE_ENTRIES) {
-            assert!(verdicts.add(&event, Duration::ZERO, false));
+            assert!(verdicts.add(event.id, Duration::ZERO, false));
         }
         assert!(!verdicts.add(
-            &completion("key", MAX_VERDICT_CACHE_ENTRIES + 1),
+            completion("key", MAX_VERDICT_CACHE_ENTRIES + 1).id,
             Duration::ZERO,
             false,
         ));
@@ -2054,11 +2517,12 @@ mod tests {
     fn startup_replay_requires_a_consumer_and_restored_results_are_not_parked() {
         let (mut router, _stores, _clock) = fixture();
         router.open_session(LiveSession::new("owner", "mine", "chat"));
+        let mut owner = NotificationPoller::new("owner");
         let mut replay = NotificationEvent::new(NotificationKind::AsyncDelegation, "chat");
         replay.origin_ui_session_id = Some("owner".to_owned());
         replay.startup_replay = true;
         replay.restored = true;
-        let outcome = router.route_ready("owner", vec![replay]);
+        let outcome = router.route_ready(&mut owner, vec![replay]);
         assert_eq!(outcome.parked.len(), 0);
         assert_eq!(outcome.dropped.len(), 1);
         assert_eq!(router.parked_len(), 0);
@@ -2067,7 +2531,7 @@ mod tests {
         let mut live = NotificationEvent::new(NotificationKind::AsyncDelegation, "chat");
         live.origin_ui_session_id = Some("owner".to_owned());
         live.startup_replay = true;
-        let outcome = router.route_ready("owner", vec![live]);
+        let outcome = router.route_ready(&mut owner, vec![live]);
         assert_eq!(outcome.routed.len(), 1);
         assert_eq!(outcome.dropped.len(), 0);
     }
@@ -2085,7 +2549,7 @@ mod tests {
         assert_eq!(ready.len(), 1);
         assert_eq!(router.queued_len(), 0);
         assert!(router.awaits_notification(["parent"]));
-        assert_eq!(router.route_ready("owner", ready).routed.len(), 1);
+        assert_eq!(router.route_ready(&mut owner, ready).routed.len(), 1);
         assert!(!router.awaits_notification(["parent"]));
         assert!(!router.awaits_notification([""]));
     }
@@ -2125,15 +2589,15 @@ mod tests {
             assert_eq!(router.poll(&mut chatter).ready, std::slice::from_ref(&chat));
 
             // A pass that took the burst before the store failed hands every event back.
-            let handed_back = router.route_ready("stale", burst.clone());
+            let handed_back = router.route_ready(&mut stale, burst.clone());
             assert_eq!(handed_back.routed.len(), 0);
             assert_eq!(handed_back.requeued, burst);
             assert_eq!(handed_back.parked.len(), 0);
             assert_eq!(handed_back.dropped.len(), 0);
 
-            assert_eq!(router.route_ready("owner", burst.clone()).routed, burst);
+            assert_eq!(router.route_ready(&mut owner, burst.clone()).routed, burst);
             assert_eq!(
-                router.route_ready("chat", vec![chat.clone()]).routed,
+                router.route_ready(&mut chatter, vec![chat.clone()]).routed,
                 [chat]
             );
             assert_eq!(router.parked_len(), 0);
@@ -2157,7 +2621,7 @@ mod tests {
         assert!(!router.session_owns_notification_event("stale", &event));
         assert!(router.session_owns_notification_event("owner", &event));
 
-        let outcome = router.route_ready("stale", vec![event.clone()]);
+        let outcome = router.route_ready(&mut stale, vec![event.clone()]);
         assert_eq!(outcome.routed.len(), 0);
         assert_eq!(outcome.parked.len(), 0);
         assert_eq!(outcome.requeued, [event]);
@@ -2197,7 +2661,7 @@ mod tests {
 
         let ready = router.poll(&mut chatter).ready;
         assert_eq!(ready, std::slice::from_ref(&event));
-        assert_eq!(router.route_ready("chat", ready).routed, [event]);
+        assert_eq!(router.route_ready(&mut chatter, ready).routed, [event]);
         assert_eq!(router.parked_len(), 0);
     }
 
@@ -2206,8 +2670,9 @@ mod tests {
         let (mut router, stores, _clock) = fixture();
         stores.set_lineage("work", "parent", "tip");
         router.open_session(LiveSession::new("stranger", "work", "stranger"));
+        let mut stranger = NotificationPoller::new("stranger");
         let parked = completions("parent", MAX_PARKED_PER_KEY);
-        let outcome = router.route_ready("stranger", parked.clone());
+        let outcome = router.route_ready(&mut stranger, parked.clone());
         assert_eq!(outcome.parked.len(), MAX_PARKED_PER_KEY);
 
         stores.break_reads("work", true);
@@ -2238,8 +2703,9 @@ mod tests {
         assert_eq!(session.rotated_from.len(), MAX_ROTATED_KEYS);
 
         let seeded = LiveSession::new("tab", "work", "tip")
-            .with_rotated_from(["", "parent", "parent", "older"]);
+            .with_rotated_from(["", "parent", "parent", "tip", "older"]);
         assert_eq!(seeded.rotated_from.len(), 2);
+        assert!(!seeded.rotated_away_from("tip"));
         assert!(seeded.rotated_away_from("parent"));
         assert!(seeded.rotated_away_from("older"));
     }
@@ -2275,5 +2741,478 @@ mod tests {
         assert!(router.close_session("tip"));
         assert!(router.session_owns_notification_event("stale", &event));
         assert_eq!(stores.read_count("work", "parent"), 1);
+    }
+
+    /// Number of [`BUSY_RECHECK`] steps in one [`RECHECK`] window.
+    const RECHECK_STEPS: u128 = RECHECK.as_millis() / BUSY_RECHECK.as_millis();
+
+    /// Leave one completion of a busy owner on the tip of `parent` waiting in
+    /// the queue, and reset the store counters.
+    fn busy_owner_with_waiting_result() -> (
+        NotificationRouter,
+        TestStores,
+        ManualClock,
+        NotificationPoller,
+        NotificationEvent,
+    ) {
+        let (mut router, stores, clock) = fixture();
+        stores.set_lineage("mine", "parent", "tip");
+        router.open_session(LiveSession::new("owner", "mine", "tip").with_running(true));
+        let event = completion("parent", 7);
+        router.enqueue(event.clone()).unwrap();
+        let mut owner = NotificationPoller::new("owner");
+        let ready = router.poll(&mut owner).ready;
+        assert_eq!(router.route_ready(&mut owner, ready).requeued.len(), 1);
+        assert_eq!(router.poll(&mut owner).ready.len(), 0);
+        assert!(owner.status_emitted(&event));
+        stores.clear_work();
+        (router, stores, clock, owner, event)
+    }
+
+    #[test]
+    fn waiting_verdict_expires_at_its_deadline_while_the_owner_stays_busy() {
+        let (mut router, stores, clock, mut owner, _) = busy_owner_with_waiting_result();
+
+        // Every pass before the deadline keeps the remembered verdict and reads no store.
+        for _ in 1..RECHECK_STEPS {
+            clock.advance(BUSY_RECHECK);
+            let outcome = router.poll(&mut owner);
+            assert_eq!(outcome.ready.len(), 0);
+            assert_eq!(outcome.next_poll_delay, BUSY_RECHECK);
+            assert!(router.session("owner").is_some_and(LiveSession::is_busy));
+        }
+        assert_eq!(stores.open_count("mine"), 0);
+
+        // The verdict expired at its deadline instead of sliding forward, so the
+        // event is judged against the store again while the owner is still busy.
+        clock.advance(BUSY_RECHECK);
+        let outcome = router.poll(&mut owner);
+        assert_eq!(outcome.ready.len(), 0);
+        assert_eq!(stores.open_count("mine"), 1);
+        assert_eq!(stores.read_count("mine", "parent"), 1);
+        assert_eq!(owner.cached_verdicts(), 1);
+        assert_eq!(router.queued_len(), 1);
+
+        // The verdict judged again starts a window of its own.
+        stores.clear_work();
+        for _ in 0..RECHECK_STEPS {
+            clock.advance(BUSY_RECHECK);
+            assert_eq!(router.poll(&mut owner).ready.len(), 0);
+        }
+        assert_eq!(stores.open_count("mine"), 1);
+    }
+
+    #[test]
+    fn consumed_result_is_dropped_once_its_waiting_verdict_expires() {
+        let (mut router, _stores, clock, mut owner, event) = busy_owner_with_waiting_result();
+
+        // The running turn read the result while the event waited for it.
+        router.queue[0].consumed = true;
+        for _ in 1..RECHECK_STEPS {
+            clock.advance(BUSY_RECHECK);
+            assert_eq!(router.poll(&mut owner).ready.len(), 0);
+        }
+        assert_eq!(router.queued_len(), 1);
+
+        clock.advance(BUSY_RECHECK);
+        let outcome = router.poll(&mut owner);
+        assert_eq!(outcome.ready.len(), 1);
+        assert_eq!(outcome.ready[0].id, event.id);
+        assert_eq!(outcome.next_poll_delay, Duration::ZERO);
+        let routing = router.route_ready(&mut owner, outcome.ready);
+        assert_eq!(routing.dropped.len(), 1);
+        assert_eq!(routing.routed.len(), 0);
+        assert_eq!(routing.requeued.len(), 0);
+        assert_eq!(router.queued_len(), 0);
+    }
+
+    #[test]
+    fn busy_bystander_parks_the_orphan_of_a_closed_busy_tab() {
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("mine", "parent", "tip");
+        router.open_session(LiveSession::new("owner", "mine", "tip").with_running(true));
+        router.open_session(LiveSession::new("bystander", "other", "chat").with_running(true));
+        let events = completions("parent", 1);
+        router.enqueue(events[0].clone()).unwrap();
+        let mut owner = NotificationPoller::new("owner");
+        let ready = router.poll(&mut owner).ready;
+        assert_eq!(router.route_ready(&mut owner, ready).requeued, events);
+        assert!(owner.status_emitted(&events[0]));
+
+        // The row the closed tab emitted is not the bystander's, so it does not wait for that tab.
+        assert!(router.close_session("owner"));
+        let mut bystander = NotificationPoller::new("bystander");
+        let outcome = router.poll(&mut bystander);
+        assert_eq!(outcome.ready, events);
+        assert_eq!(bystander.cached_verdicts(), 0);
+        let routing = router.route_ready(&mut bystander, outcome.ready);
+        assert_eq!(routing.parked, events);
+        assert_eq!(routing.requeued.len(), 0);
+        assert_eq!(routing.routed.len(), 0);
+        assert!(!bystander.status_emitted(&events[0]));
+        assert_eq!(router.parked_len(), 1);
+        assert_eq!(router.queued_len(), 0);
+    }
+
+    #[test]
+    fn busy_tab_taking_over_the_key_emits_its_own_status_row() {
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("mine", "parent", "tip");
+        router.open_session(LiveSession::new("owner", "mine", "tip").with_running(true));
+        let events = completions("parent", 1);
+        router.enqueue(events[0].clone()).unwrap();
+        let mut owner = NotificationPoller::new("owner");
+        let ready = router.poll(&mut owner).ready;
+        assert_eq!(router.route_ready(&mut owner, ready).requeued, events);
+        assert!(owner.status_emitted(&events[0]));
+
+        // The tab that takes over the key is busy too, and still shows the row to its own user.
+        assert!(router.close_session("owner"));
+        router.open_session(LiveSession::new("successor", "mine", "tip").with_running(true));
+        let mut successor = NotificationPoller::new("successor");
+        let outcome = router.poll(&mut successor);
+        assert_eq!(outcome.ready, events);
+        assert_eq!(outcome.next_poll_delay, Duration::ZERO);
+        let routing = router.route_ready(&mut successor, outcome.ready);
+        assert_eq!(routing.requeued, events);
+        assert!(successor.status_emitted(&events[0]));
+        assert_eq!(router.queued_len(), 1);
+    }
+
+    #[test]
+    fn closing_tab_hands_its_ready_burst_back_to_the_live_owner() {
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("mine", "parent", "tip");
+        router.open_session(LiveSession::new("tab_a", "mine", "tip"));
+        router.open_session(LiveSession::new("tab_b", "mine", "tip"));
+        let events = completions("parent", MAX_PARKED_PER_KEY + 2);
+        for event in events.iter().cloned() {
+            router.enqueue(event).unwrap();
+        }
+        let mut closing_tab = NotificationPoller::new("tab_a");
+        let mut live_tab = NotificationPoller::new("tab_b");
+        let ready = router.poll(&mut closing_tab).ready;
+        assert_eq!(ready, events);
+        assert!(router.close_session("tab_a"));
+
+        let outcome = router.route_ready(&mut closing_tab, ready);
+        assert_eq!(outcome.requeued, events);
+        assert_eq!(outcome.parked.len(), 0);
+        assert_eq!(outcome.dropped.len(), 0);
+        assert_eq!(router.parked_len(), 0);
+        assert_eq!(router.queued_len(), events.len());
+        assert_eq!(router.queue_holds.len(), 0);
+        assert_eq!(router.in_flight.len(), 0);
+        assert_eq!(router.poll(&mut live_tab).ready, events);
+    }
+
+    #[test]
+    fn closing_tab_parks_what_no_live_session_owns() {
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("mine", "parent", "tip");
+        router.open_session(LiveSession::new("tab_a", "mine", "tip"));
+        let events = completions("parent", 2);
+        let mut tab_a = NotificationPoller::new("tab_a");
+        assert!(router.close_session("tab_a"));
+
+        let outcome = router.route_ready(&mut tab_a, events.clone());
+        assert_eq!(outcome.parked, events);
+        assert_eq!(outcome.requeued.len(), 0);
+        assert_eq!(router.queued_len(), 0);
+    }
+
+    #[test]
+    fn empty_continuation_key_changes_nothing() {
+        let mut session = LiveSession::new("tab", "work", "parent");
+        assert!(!session.adopt_continuation_key(""));
+        assert_eq!(session.session_key(), "parent");
+        assert_eq!(session.rotated_from.len(), 0);
+
+        let (mut router, _stores, _clock) = fixture();
+        router.open_session(LiveSession::new("tab", "work", "parent"));
+        let epoch = router.ownership_epoch();
+        assert!(!router.adopt_continuation_key("tab", ""));
+        assert_eq!(router.ownership_epoch(), epoch);
+        assert!(
+            router.session("tab").is_some_and(|tab| {
+                tab.session_key() == "parent" && tab.rotated_from.is_empty()
+            })
+        );
+    }
+
+    #[test]
+    fn re_adopting_a_rotated_key_drops_it_from_the_rotation_record() {
+        let mut session = LiveSession::new("tab", "work", "parent");
+        assert!(session.adopt_continuation_key("tip"));
+        assert!(session.rotated_away_from("parent"));
+        assert!(session.adopt_continuation_key("parent"));
+        assert_eq!(session.session_key(), "parent");
+        assert!(!session.rotated_away_from("parent"));
+        assert!(session.rotated_away_from("tip"));
+        assert_eq!(session.rotated_from.len(), 1);
+
+        let (mut router, _stores, _clock) = fixture();
+        router.open_session(LiveSession::new("tab", "work", "parent"));
+        assert!(router.adopt_continuation_key("tab", "tip"));
+        assert!(router.adopt_continuation_key("tab", "parent"));
+        assert!(router.session("tab").is_some_and(|tab| {
+            tab.session_key() == "parent"
+                && !tab.rotated_away_from("parent")
+                && tab.rotated_away_from("tip")
+        }));
+    }
+
+    #[test]
+    fn event_identities_survive_cloning_and_are_never_reused() {
+        let first = completion("key", 1);
+        assert_eq!(first.clone().id, first.id);
+        let second = completion("key", 1);
+        assert_eq!(second, first);
+        assert_ne!(second.id, first.id);
+
+        let mut verdicts = PassedVerdicts::default();
+        assert!(verdicts.add(first.id, Duration::ZERO, false));
+        assert!(verdicts.contains(first.id, Duration::ZERO));
+        assert!(!verdicts.contains(second.id, Duration::ZERO));
+    }
+
+    #[test]
+    fn queue_holds_stay_with_the_owner_they_were_taken_for() {
+        let (mut router, _stores, _clock) = fixture();
+        let mut event = completion("key", 1);
+        let mut renamed = event.clone();
+        renamed.owner_task_id = Some("renamed".to_owned());
+        router.hold_queue_event(&mut event);
+        router.hold_queue_event(&mut renamed);
+        assert!(router.awaits_notification(["key"]));
+        assert!(router.awaits_notification(["renamed"]));
+
+        router.release_queue_hold(&mut event);
+        assert!(!router.awaits_notification(["key"]));
+        assert!(router.awaits_notification(["renamed"]));
+
+        // A clone whose owner changed again still ends the hold left for its event.
+        let mut cleared = renamed;
+        cleared.owner_task_id = None;
+        router.release_queue_hold(&mut cleared);
+        assert!(!router.awaits_notification(["renamed"]));
+        assert_eq!(router.queue_holds.len(), 0);
+        assert_eq!(router.in_flight.len(), 0);
+    }
+
+    #[test]
+    fn a_mutated_clone_releases_only_its_own_dequeue_hold() {
+        let (mut router, stores, _clock) = fixture();
+        stores.set_lineage("mine", "parent", "tip");
+        router.open_session(LiveSession::new("owner", "mine", "tip"));
+        let event = completion("parent", 1);
+        let mut z_clone = event.clone();
+        z_clone.owner_task_id = Some("z".to_owned());
+        let mut a_clone = event.clone();
+        a_clone.owner_task_id = Some("a".to_owned());
+        router.enqueue(z_clone).unwrap();
+        router.enqueue(a_clone).unwrap();
+        let mut owner = NotificationPoller::new("owner");
+
+        let mut ready = router.poll(&mut owner).ready;
+        assert_eq!(ready.len(), 2);
+        assert!(router.awaits_notification(["z"]));
+        assert!(router.awaits_notification(["a"]));
+
+        // The first dequeued clone's owner is cleared after the poll, and
+        // routing it must end only the hold taken for "z".
+        let mut first = ready.remove(0);
+        first.owner_task_id = None;
+        let outcome = router.route_ready(&mut owner, vec![first]);
+        assert_eq!(outcome.routed.len(), 1);
+        assert!(!router.awaits_notification(["z"]));
+        // The still-unrouted "a" clone keeps its dequeue hold: the release of
+        // the mutated clone must not clear another owner's in-flight count.
+        assert!(router.awaits_notification(["a"]));
+
+        let second = ready.remove(0);
+        let outcome = router.route_ready(&mut owner, vec![second]);
+        assert_eq!(outcome.routed.len(), 1);
+        assert!(!router.awaits_notification(["a"]));
+        assert_eq!(router.queue_holds.len(), 0);
+        assert_eq!(router.in_flight.len(), 0);
+    }
+
+    #[test]
+    fn status_record_forgets_its_oldest_rows_past_the_cap() {
+        let events = completions("key", MAX_VERDICT_CACHE_ENTRIES + 1);
+        let mut emitted = EmittedStatus::default();
+        for event in &events {
+            emitted.insert(event.id);
+        }
+        assert_eq!(emitted.ids.len(), MAX_VERDICT_CACHE_ENTRIES);
+        assert!(!emitted.contains(events[0].id));
+        assert!(emitted.contains(events[MAX_VERDICT_CACHE_ENTRIES].id));
+
+        // A row emitted again counts once and is the newest again.
+        emitted.insert(events[0].id);
+        assert_eq!(emitted.ids.len(), MAX_VERDICT_CACHE_ENTRIES);
+        assert!(emitted.contains(events[0].id));
+        assert!(!emitted.contains(events[1].id));
+    }
+
+    #[test]
+    fn results_without_a_session_key_park_under_their_ui_origin() {
+        let (mut router, _stores, _clock) = fixture();
+        for index in 0..MAX_PARKED_PER_KEY {
+            let mut event = NotificationEvent::new(NotificationKind::AsyncDelegation, "");
+            event.origin_ui_session_id = Some("tab-a".to_owned());
+            event.payload = index.to_string();
+            assert!(router.park_at(event, Duration::ZERO).admitted);
+        }
+        let mut fifth = NotificationEvent::new(NotificationKind::AsyncDelegation, "");
+        fifth.origin_ui_session_id = Some("tab-a".to_owned());
+        assert!(!router.park_at(fifth, Duration::ZERO).admitted);
+
+        // Such an event shares its slots with the events of its own origin only.
+        let mut other = NotificationEvent::new(NotificationKind::AsyncDelegation, "");
+        other.origin_ui_session_id = Some("tab-b".to_owned());
+        assert!(router.park_at(other, Duration::ZERO).admitted);
+        assert_eq!(router.parked_len(), MAX_PARKED_PER_KEY + 1);
+        assert_eq!(router.parked_key_count(), 2);
+    }
+
+    #[test]
+    fn judging_pass_opens_a_store_that_cannot_open_once() {
+        let (mut router, stores, _clock) = fixture();
+        router.open_session(LiveSession::new("reader", "reader", "reader"));
+        stores.break_session("reader", true);
+        for key in ["first", "second", "third"] {
+            router.enqueue(completion(key, 1)).unwrap();
+        }
+        let mut reader = NotificationPoller::new("reader");
+
+        let outcome = router.poll(&mut reader);
+        assert_eq!(outcome.ready.len(), 3);
+        assert_eq!(stores.open_count("reader"), 1);
+        assert_eq!(router.queued_len(), 0);
+    }
+
+    /// One session row of a real-SQLite continuation fixture.
+    fn seed_state_session(store: &hermes_storage::StateStore, id: &str, parent: Option<&str>) {
+        store
+            .create_session(&SessionMetadata {
+                id: SessionId(id.to_owned()),
+                title: format!("session {id}"),
+                platform: "fixture".to_owned(),
+                provider: "fixture".to_owned(),
+                model: "fixture".to_owned(),
+                cwd: "/".to_owned(),
+                parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+                usage: TokenUsage::default(),
+                message_count: 0,
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn state_store_lineage_reads_real_sqlite_continuations() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            hermes_storage::StateStore::open(&directory.path().join("lineage.db")).unwrap(),
+        );
+        seed_state_session(&store, "root", None);
+        seed_state_session(&store, "first", Some("root"));
+        seed_state_session(&store, "second", Some("root"));
+        seed_state_session(&store, "leaf", Some("second"));
+
+        let provider = StateStoreLineageProvider::new(BTreeMap::from([(
+            GATEWAY_STORE_PROFILE.to_owned(),
+            Arc::clone(&store),
+        )]));
+        let tab = LiveSession::new("tab", GATEWAY_STORE_PROFILE, "leaf");
+        let mut handle = provider.open(&tab).unwrap().unwrap();
+        // The whole chain resolves to its terminal tip.
+        assert_eq!(
+            handle.continuation_key("root").unwrap().as_deref(),
+            Some("leaf")
+        );
+        assert_eq!(
+            handle.continuation_key("second").unwrap().as_deref(),
+            Some("leaf")
+        );
+        // Terminal and unknown keys answer a confirmed absence.
+        assert_eq!(handle.continuation_key("leaf").unwrap(), None);
+        assert_eq!(handle.continuation_key("unknown").unwrap(), None);
+
+        // A profile with no registered store fails closed at open.
+        let unregistered = LiveSession::new("tab", "gone", "key");
+        assert!(
+            StateStoreLineageProvider::default()
+                .open(&unregistered)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn service_routes_continuation_chains_from_real_sqlite() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            hermes_storage::StateStore::open(&directory.path().join("notifications.db")).unwrap(),
+        );
+        seed_state_session(&store, "parent", None);
+        seed_state_session(&store, "tip", Some("parent"));
+        let service = GatewayNotificationService::for_store(Arc::clone(&store));
+        service.open_session(LiveSession::new("stale", GATEWAY_STORE_PROFILE, "parent"));
+        service.open_session(LiveSession::new("owner", GATEWAY_STORE_PROFILE, "tip"));
+
+        let mut event = NotificationEvent::new(NotificationKind::Completion, "parent");
+        event.owner_task_id = Some("bg-task".to_owned());
+        service.enqueue(event.clone()).unwrap();
+        let mut stale = NotificationPoller::new("stale");
+        let mut owner = NotificationPoller::new("owner");
+        assert!(service.awaits_notification(["bg-task"]));
+
+        // The stale parent tab cannot take the live continuation tab's result.
+        let bystander_pass = service.poll_and_route(&mut stale);
+        assert_eq!(bystander_pass.routed.len(), 0);
+        assert_eq!(bystander_pass.requeued.len(), 0);
+        assert_eq!(bystander_pass.parked.len(), 0);
+        assert_eq!(bystander_pass.dropped.len(), 0);
+        assert!(service.awaits_notification(["bg-task"]));
+
+        // The live continuation tab routes it.
+        let owner_pass = service.poll_and_route(&mut owner);
+        assert_eq!(owner_pass.routed, vec![event]);
+        assert!(!service.awaits_notification(["bg-task"]));
+    }
+
+    #[test]
+    fn service_fails_closed_while_a_profile_store_cannot_answer() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            hermes_storage::StateStore::open(&directory.path().join("notifications.db")).unwrap(),
+        );
+        seed_state_session(&store, "parent", None);
+        seed_state_session(&store, "tip", Some("parent"));
+        // The "work" profile has no registered store: its lineage is unknown,
+        // never a confirmed absence of continuation.
+        let service = GatewayNotificationService::for_store(Arc::clone(&store));
+        service.open_session(LiveSession::new("stale", "work", "parent"));
+        service.open_session(LiveSession::new("mover", "work", "parent"));
+        assert!(service.adopt_continuation_key("mover", "tip"));
+
+        let mut event = NotificationEvent::new(NotificationKind::Completion, "parent");
+        event.owner_task_id = Some("bg-task".to_owned());
+        service.enqueue(event.clone()).unwrap();
+        let mut stale = NotificationPoller::new("stale");
+        let mut mover = NotificationPoller::new("mover");
+
+        // The raw-key tab cannot take what the in-process rotation record
+        // still owns while the store cannot answer.
+        let stale_pass = service.poll_and_route(&mut stale);
+        assert_eq!(stale_pass.routed.len(), 0);
+        assert_eq!(stale_pass.requeued.len(), 0);
+
+        let mover_pass = service.poll_and_route(&mut mover);
+        assert_eq!(mover_pass.routed, vec![event]);
+        assert!(!service.awaits_notification(["bg-task"]));
     }
 }

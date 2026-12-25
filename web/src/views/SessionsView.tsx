@@ -378,7 +378,7 @@ export function SessionsView({
           roomsClient ? "lg:grid-rows-[minmax(0,1fr)_auto]" : ""
         }`}
       >
-        <Card className="flex min-h-0 flex-col" surface="surface">
+        <Card className="flex min-h-0 flex-col lg:col-start-1 lg:row-start-1" surface="surface">
           <CardHeader className="space-y-3 pb-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="m-0 text-base font-semibold tracking-tight text-content">Sessions</h2>
@@ -549,7 +549,7 @@ export function SessionsView({
         </Card>
 
         {roomsClient ? (
-          <div className="hermes-scroll max-h-[45%] min-h-0 shrink overflow-y-auto">
+          <div className="hermes-scroll min-h-0 shrink overflow-y-auto lg:col-start-1 lg:row-start-2 lg:max-h-[40vh]">
             <LocalRoomsPanel
               client={roomsClient}
               connectionState={connectionState}
@@ -560,7 +560,7 @@ export function SessionsView({
         ) : null}
 
         <Card
-          className={`flex min-h-0 flex-col${roomsClient ? " lg:row-span-2" : ""}`}
+          className={`flex min-h-0 flex-col${roomsClient ? " lg:col-start-2 lg:row-start-1 lg:row-span-2" : ""}`}
           surface="surface"
         >
           <CardHeader className="flex flex-row items-center justify-between gap-3 border-b border-line-subtle pb-3">

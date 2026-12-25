@@ -1172,6 +1172,10 @@ pub async fn run_subagents_parallel_with_secrets(
     cancel: watch::Receiver<bool>,
     secrets: Option<Arc<SecretScope>>,
 ) -> HermesResult<Vec<HermesResult<SubagentOutcome>>> {
+    crate::delegate_batch::refuse_overlong_task_list(
+        specs.len(),
+        agent.config().delegation.max_concurrent_children,
+    )?;
     if specs.is_empty() {
         return Err(HermesError::Validation(
             "parallel delegation requires at least one subagent spec".to_owned(),

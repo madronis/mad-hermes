@@ -7,10 +7,25 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_REDACT_INPUT_BYTES: usize = 256 * 1024;
 const MAX_REDACT_DEPTH: usize = 32;
 const MAX_WALRUS_SCANS: usize = 256;
+const MAX_FOR_SCANS: usize = 1_024;
+const MAX_BINDING_SPANS: usize = 4_096;
 const REDACTED_SNIPPET: &str = "[REDACTED_BROWSER_INPUT]";
+const REDACTED_BUDGET: &str = REDACTED_SNIPPET;
 
 type Span = (usize, usize);
-type Bindings = BTreeMap<String, Vec<Span>>;
+
+#[derive(Default)]
+struct Bindings {
+    by_name: BTreeMap<String, BTreeSet<Span>>,
+    span_count: usize,
+    exceeded: bool,
+}
+
+impl Bindings {
+    fn get(&self, name: &str) -> Option<&BTreeSet<Span>> {
+        self.by_name.get(name)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DisplayMask {
@@ -38,11 +53,19 @@ pub fn redact_browser_input(code: &str) -> String {
             .take(MAX_WALRUS_SCANS.saturating_add(1))
             .count()
             > MAX_WALRUS_SCANS
+        || code
+            .match_indices("for")
+            .take(MAX_FOR_SCANS.saturating_add(1))
+            .count()
+            > MAX_FOR_SCANS
         || !valid_source(code)
     {
         return REDACTED_SNIPPET.to_owned();
     }
     let bindings = name_bindings(code);
+    if bindings.exceeded {
+        return REDACTED_BUDGET.to_owned();
+    }
     let mut masks = Vec::new();
     collect_typing_masks(code, &bindings, &mut masks);
     collect_value_assignment_masks(code, &bindings, &mut masks);
@@ -182,11 +205,8 @@ fn mask_typing_call(
 ) {
     let arguments = split_top_level(code, open.saturating_add(1), close, b',');
     for (index, (start, end)) in arguments.into_iter().enumerate() {
-        let Some(argument) = code.get(start..end) else {
-            continue;
-        };
-        let trimmed = argument.trim_start();
-        let content_start = start.saturating_add(argument.len().saturating_sub(trimmed.len()));
+        let content_start = leading_content_start(code, start, end);
+        let trimmed = code.get(content_start..end).unwrap_or_default();
         let keyword = top_level_assignment(code, content_start, end)
             .and_then(|assignment| identifier_before(code, assignment));
         let starred = trimmed.starts_with('*');
@@ -218,6 +238,18 @@ fn mask_typing_call(
     }
 }
 
+fn leading_content_start(code: &str, start: usize, end: usize) -> usize {
+    let mut index = start;
+    while index < end {
+        index = next_non_space(code, index).min(end);
+        if code.as_bytes().get(index) != Some(&b'#') {
+            break;
+        }
+        index = line_end(code, index).min(end);
+    }
+    index
+}
+
 fn call_mentions_insert_text(code: &str, open: usize, close: usize) -> bool {
     code.get(open..close)
         .is_some_and(|arguments| arguments.contains("insertText"))
@@ -231,6 +263,9 @@ fn mask_insert_text_call(
     masks: &mut Vec<DisplayMask>,
 ) {
     for (start, end) in split_top_level(code, open.saturating_add(1), close, b',') {
+        let is_method_selector = code
+            .get(start..end)
+            .is_some_and(|argument| is_quoted_text(argument, "Input.insertText"));
         let assignment = top_level_assignment(code, start, end);
         let keyword = assignment.and_then(|position| identifier_before(code, position));
         if keyword.as_deref() == Some("text") {
@@ -244,7 +279,7 @@ fn mask_insert_text_call(
                 masks,
                 &mut BTreeSet::new(),
             );
-        } else {
+        } else if !is_method_selector {
             mask_dict_text(code, start, end, 0, bindings, masks, &mut BTreeSet::new());
         }
     }
@@ -269,8 +304,10 @@ fn mask_dict_text(
         return;
     };
     let trimmed = raw.trim();
-    if is_plain_identifier(trimmed) && visited.insert(trimmed.to_owned()) {
-        if let Some(ranges) = bindings.get(trimmed) {
+    if is_plain_identifier(trimmed) {
+        if visited.insert(trimmed.to_owned())
+            && let Some(ranges) = bindings.get(trimmed)
+        {
             for &(bound_start, bound_end) in ranges {
                 mask_dict_text(
                     code,
@@ -285,7 +322,11 @@ fn mask_dict_text(
         }
         return;
     }
-    let Some(relative_open) = raw.find('{') else {
+    let (open, trimmed_end) = trim_range(code, start, end);
+    let single_dict = code.as_bytes().get(open) == Some(&b'{')
+        && matching_delimiter(code, open, b'{', b'}')
+            .is_some_and(|close| close.saturating_add(1) == trimmed_end);
+    if !single_dict {
         mask_expression(
             code,
             start,
@@ -296,8 +337,7 @@ fn mask_dict_text(
             &mut BTreeSet::new(),
         );
         return;
-    };
-    let open = start.saturating_add(relative_open);
+    }
     let Some(close) = matching_delimiter(code, open, b'{', b'}') else {
         mask_all_literals(code, masks);
         return;
@@ -325,7 +365,7 @@ fn mask_dict_text(
             continue;
         };
         let key = code.get(entry_start..colon).map_or_default(str::trim);
-        if is_quoted_text(key, "text") {
+        if key == "text" || is_quoted_text(key, "text") {
             mask_expression(
                 code,
                 colon.saturating_add(1),
@@ -344,11 +384,12 @@ fn is_quoted_text(input: &str, expected: &str) -> bool {
     let prefix_stripped = input
         .trim_start_matches(['f', 'F', 'r', 'R', 'b', 'B', 'u', 'U'])
         .trim_start_matches(['f', 'F', 'r', 'R', 'b', 'B', 'u', 'U']);
-    let core = prefix_stripped
-        .strip_prefix(['\'', '"', '`'])
-        .and_then(|value| value.strip_suffix(['\'', '"', '`']))
-        .unwrap_or(prefix_stripped);
-    core == expected
+    ["'''", "\"\"\"", "'", "\"", "`"].into_iter().any(|quote| {
+        prefix_stripped
+            .strip_prefix(quote)
+            .and_then(|value| value.strip_suffix(quote))
+            == Some(expected)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -368,14 +409,21 @@ fn mask_expression(
     let mut index = start;
     while index < end && index < code.len() {
         if let Some(literal) = string_literal(code, index) {
+            let literal_end = literal.end;
+            let fstring = literal.fstring;
             if literal.start < end {
                 masks.push(DisplayMask {
                     start: literal.start,
-                    end: literal.end.min(end),
+                    end: literal_end.min(end),
                     replacement: literal.replacement,
                 });
             }
-            index = literal.end.max(advance(code, index));
+            if fstring {
+                for (open, close) in literal.expressions {
+                    mask_expression(code, open, close, depth + 1, bindings, masks, visited);
+                }
+            }
+            index = literal_end.max(advance(code, index));
             continue;
         }
         let Some((character, next)) = character_at(code, index) else {
@@ -457,11 +505,17 @@ fn collect_value_assignment_masks(code: &str, bindings: &Bindings, masks: &mut V
 }
 
 fn name_bindings(code: &str) -> Bindings {
-    let mut bindings = BTreeMap::new();
+    let mut bindings = Bindings::default();
     collect_statement_bindings(code, &mut bindings);
-    collect_walrus_bindings(code, 0, code.len(), 0, &mut bindings);
-    collect_for_bindings(code, 0, code.len(), 0, &mut bindings);
-    collect_function_parameter_bindings(code, &mut bindings);
+    if !bindings.exceeded {
+        collect_walrus_bindings(code, 0, code.len(), 0, &mut bindings);
+    }
+    if !bindings.exceeded {
+        collect_for_bindings(code, 0, code.len(), 0, &mut bindings);
+    }
+    if !bindings.exceeded {
+        collect_function_parameter_bindings(code, &mut bindings);
+    }
     bindings
 }
 
@@ -469,7 +523,7 @@ fn collect_statement_bindings(code: &str, bindings: &mut Bindings) {
     let mut statement_start = 0_usize;
     let mut index = 0_usize;
     let mut stack = Vec::new();
-    while index < code.len() {
+    while index < code.len() && !bindings.exceeded {
         if let Some(literal) = string_literal(code, index) {
             index = literal.end.max(advance(code, index));
             continue;
@@ -495,10 +549,13 @@ fn collect_statement_bindings(code: &str, bindings: &mut Bindings) {
             index = next;
         }
     }
-    bind_statement(code, statement_start, code.len(), bindings);
+    if !bindings.exceeded {
+        bind_statement(code, statement_start, code.len(), bindings);
+    }
 }
 
 fn bind_statement(code: &str, start: usize, end: usize, bindings: &mut Bindings) {
+    let start = leading_content_start(code, start, end);
     let (start, end) = trim_range(code, start, end);
     if start >= end {
         return;
@@ -510,23 +567,41 @@ fn bind_statement(code: &str, start: usize, end: usize, bindings: &mut Bindings)
     if statement.starts_with("with ") || statement.starts_with("async with ") {
         bind_with_statement(code, start, end, bindings);
     }
-    let assignments = assignment_chain(code, start, end);
+    let assignment_start = compound_body_start(code, start, end).unwrap_or(start);
+    let assignments = assignment_chain(code, assignment_start, end);
     let Some(&first) = assignments.first() else {
         return;
     };
     if assignments.len() == 1 {
-        let (target_start, target_end) = assignment_target(code, start, first);
+        let (target_start, target_end) = assignment_target(code, assignment_start, first);
         bind_target_value(code, target_start, target_end, first + 1, end, bindings);
         return;
     }
     let value_start = assignments.last().copied().unwrap_or(first) + 1;
-    let mut target_start = start;
+    let mut target_start = assignment_start;
     for assignment in assignments {
         let (lhs_start, target_end) = assignment_target(code, target_start, assignment);
         for target in target_names(code, lhs_start, target_end) {
             insert_binding(bindings, &target.name, value_start, end);
+            if bindings.exceeded {
+                return;
+            }
         }
         target_start = assignment.saturating_add(1);
+    }
+}
+
+fn compound_body_start(code: &str, start: usize, end: usize) -> Option<usize> {
+    let statement = code.get(start..end).unwrap_or_default();
+    let compound = ["if ", "for ", "elif ", "with ", "async for ", "async with "]
+        .into_iter()
+        .any(|prefix| statement.starts_with(prefix))
+        || statement.starts_with("try:")
+        || statement.starts_with("else:");
+    if compound {
+        top_level_colon(code, start, end).map(|colon| colon.saturating_add(1))
+    } else {
+        None
     }
 }
 
@@ -601,11 +676,15 @@ fn bind_target_value(
     if paired {
         for (target, value) in targets.iter().zip(values) {
             insert_binding(bindings, &target.name, value.0, value.1);
+            if bindings.exceeded {
+                return;
+            }
         }
     } else {
         for target in &targets {
-            for &(start, end) in &values {
-                insert_binding(bindings, &target.name, start, end);
+            insert_binding(bindings, &target.name, value_start, value_end);
+            if bindings.exceeded {
+                return;
             }
         }
     }
@@ -622,6 +701,7 @@ fn target_names(code: &str, start: usize, end: usize) -> Vec<Target> {
     let mut targets = Vec::new();
     for (item_start, item_end) in split_top_level(code, start, end, b',') {
         let (mut item_start, item_end) = trim_range(code, item_start, item_end);
+        item_start = declaration_target_start(code, item_start, item_end);
         if item_start >= item_end {
             continue;
         }
@@ -650,6 +730,21 @@ fn target_names(code: &str, start: usize, end: usize) -> Vec<Target> {
         }
     }
     targets
+}
+
+fn declaration_target_start(code: &str, start: usize, end: usize) -> usize {
+    let start = leading_content_start(code, start, end);
+    let statement = code.get(start..end).unwrap_or_default();
+    for keyword in ["const", "let", "var"] {
+        if statement
+            .strip_prefix(keyword)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(char::is_whitespace)
+        {
+            return next_non_space(code, start.saturating_add(keyword.len())).min(end);
+        }
+    }
+    start
 }
 
 fn expression_items(code: &str, start: usize, end: usize) -> Vec<Span> {
@@ -685,11 +780,28 @@ fn strip_outer_group(code: &str, start: usize, end: usize) -> Span {
 }
 
 fn insert_binding(bindings: &mut Bindings, name: &str, start: usize, end: usize) {
-    if start < end && is_plain_identifier(name) {
-        bindings
-            .entry(name.to_owned())
-            .or_default()
-            .push((start, end));
+    if bindings.exceeded || start >= end || !is_plain_identifier(name) {
+        return;
+    }
+    let span = (start, end);
+    if bindings
+        .by_name
+        .get(name)
+        .is_some_and(|spans| spans.contains(&span))
+    {
+        return;
+    }
+    if bindings.span_count >= MAX_BINDING_SPANS {
+        bindings.exceeded = true;
+        return;
+    }
+    if bindings
+        .by_name
+        .entry(name.to_owned())
+        .or_default()
+        .insert(span)
+    {
+        bindings.span_count = bindings.span_count.saturating_add(1);
     }
 }
 
@@ -701,10 +813,11 @@ fn collect_walrus_bindings(
     bindings: &mut Bindings,
 ) {
     if depth >= MAX_REDACT_DEPTH {
+        bindings.exceeded = true;
         return;
     }
     let mut index = start;
-    while index < end && index < code.len() {
+    while index < end && index < code.len() && !bindings.exceeded {
         if let Some(literal) = string_literal(code, index) {
             for (open, close) in literal.expressions {
                 collect_walrus_bindings(code, open, close, depth + 1, bindings);
@@ -730,10 +843,11 @@ fn collect_for_bindings(
     bindings: &mut Bindings,
 ) {
     if depth >= MAX_REDACT_DEPTH {
+        bindings.exceeded = true;
         return;
     }
     let mut index = start;
-    while index < end && index < code.len() {
+    while index < end && index < code.len() && !bindings.exceeded {
         if let Some(literal) = string_literal(code, index) {
             for (open, close) in literal.expressions {
                 collect_for_bindings(code, open, close, depth + 1, bindings);
@@ -755,6 +869,8 @@ fn collect_for_bindings(
                     bindings,
                 );
             }
+            index = name_end;
+            continue;
         }
         if code.as_bytes().get(index) == Some(&b'#') {
             index = line_end(code, index);
@@ -780,6 +896,9 @@ fn find_keyword(code: &str, start: usize, end: usize, keyword: &str) -> Option<u
             && let Some(keyword_end) = identifier_at(code, index, keyword)
         {
             return Some(keyword_end - keyword.len());
+        }
+        if keyword == "in" && stack.is_empty() && identifier_at(code, index, "for").is_some() {
+            return None;
         }
         match character {
             '#' => return None,
@@ -839,25 +958,55 @@ fn identifier_at(code: &str, start: usize, expected: &str) -> Option<usize> {
     (code.get(start..end) == Some(expected)).then_some(end)
 }
 
+#[derive(Debug)]
+struct FunctionParameter {
+    name: String,
+    default: Option<Span>,
+}
+
 fn collect_function_parameter_bindings(code: &str, bindings: &mut Bindings) {
     let definitions = function_definitions(code);
-    if definitions.is_empty() {
+    if !definitions.is_empty() {
+        collect_function_calls(code, 0, code.len(), 0, &definitions, bindings);
+    }
+}
+
+fn collect_function_calls(
+    code: &str,
+    start: usize,
+    end: usize,
+    depth: usize,
+    definitions: &BTreeMap<String, Vec<FunctionParameter>>,
+    bindings: &mut Bindings,
+) {
+    if depth >= MAX_REDACT_DEPTH {
+        bindings.exceeded = true;
         return;
     }
-    let mut index = 0_usize;
-    while index < code.len() {
+    let mut index = start;
+    while index < end && index < code.len() && !bindings.exceeded {
         if let Some(literal) = string_literal(code, index) {
+            if literal.fstring {
+                for (open, close) in literal.expressions {
+                    collect_function_calls(code, open, close, depth + 1, definitions, bindings);
+                }
+            }
             index = literal.end.max(advance(code, index));
             continue;
         }
         let Some((character, next)) = character_at(code, index) else {
+            bindings.exceeded = true;
             return;
         };
+        if character == '#' {
+            index = line_end(code, index).min(end);
+            continue;
+        }
         if !is_identifier_start(character) {
             index = next;
             continue;
         }
-        let name_end = identifier_end(code, index);
+        let name_end = identifier_end(code, index).min(end);
         let name = code.get(index..name_end).unwrap_or_default();
         let open = next_non_space(code, name_end);
         if let Some(parameters) = definitions.get(name)
@@ -870,12 +1019,16 @@ fn collect_function_parameter_bindings(code: &str, bindings: &mut Bindings) {
     }
 }
 
-fn function_definitions(code: &str) -> BTreeMap<String, Vec<String>> {
+fn function_definitions(code: &str) -> BTreeMap<String, Vec<FunctionParameter>> {
     let mut definitions = BTreeMap::new();
     let mut index = 0_usize;
     while index < code.len() {
         if let Some(literal) = string_literal(code, index) {
             index = literal.end.max(advance(code, index));
+            continue;
+        }
+        if code.as_bytes().get(index) == Some(&b'#') {
+            index = line_end(code, index);
             continue;
         }
         if let Some(def_end) = identifier_at(code, index, "def") {
@@ -889,7 +1042,7 @@ fn function_definitions(code: &str) -> BTreeMap<String, Vec<String>> {
             {
                 let parameters = split_top_level(code, open + 1, close, b',')
                     .into_iter()
-                    .filter_map(|(start, end)| parameter_name(code, start, end))
+                    .filter_map(|(start, end)| function_parameter(code, start, end))
                     .collect();
                 definitions.insert(name.to_owned(), parameters);
             }
@@ -899,35 +1052,45 @@ fn function_definitions(code: &str) -> BTreeMap<String, Vec<String>> {
     definitions
 }
 
-fn parameter_name(code: &str, start: usize, end: usize) -> Option<String> {
+fn function_parameter(code: &str, start: usize, end: usize) -> Option<FunctionParameter> {
+    let start = leading_content_start(code, start, end);
     let (start, end) = trim_range(code, start, end);
     let assignment = top_level_assignment(code, start, end).unwrap_or(end);
     let colon = top_level_colon(code, start, assignment).unwrap_or(assignment);
     let name = code.get(start..colon).map_or_default(str::trim);
     let name = name.trim_start_matches(['*', '/']);
-    is_plain_identifier(name).then(|| name.to_owned())
+    is_plain_identifier(name).then(|| FunctionParameter {
+        name: name.to_owned(),
+        default: (assignment < end).then_some((assignment.saturating_add(1), end)),
+    })
 }
 
 fn bind_function_arguments(
     code: &str,
     open: usize,
     close: usize,
-    parameters: &[String],
+    parameters: &[FunctionParameter],
     bindings: &mut Bindings,
 ) {
-    for (index, (start, end)) in split_top_level(code, open + 1, close, b',')
-        .into_iter()
-        .enumerate()
-    {
+    for parameter in parameters {
+        if let Some((start, end)) = parameter.default {
+            insert_binding(bindings, &parameter.name, start, end);
+            if bindings.exceeded {
+                return;
+            }
+        }
+    }
+    for (start, end) in split_top_level(code, open + 1, close, b',') {
+        if trim_range(code, start, end).0 >= trim_range(code, start, end).1 {
+            continue;
+        }
         let assignment = top_level_assignment(code, start, end);
-        let keyword = assignment.and_then(|position| identifier_before(code, position));
-        let parameter = keyword
-            .as_ref()
-            .and_then(|name| parameters.iter().find(|parameter| *parameter == name))
-            .or_else(|| parameters.get(index));
-        if let Some(parameter) = parameter {
-            let value_start = assignment.map_or(start, |position| position + 1);
-            insert_binding(bindings, parameter, value_start, end);
+        let value_start = assignment.map_or(start, |position| position + 1);
+        for parameter in parameters {
+            insert_binding(bindings, &parameter.name, value_start, end);
+            if bindings.exceeded {
+                return;
+            }
         }
     }
 }
@@ -1017,6 +1180,10 @@ fn top_level_assignment(code: &str, start: usize, end: usize) -> Option<usize> {
             continue;
         }
         let (character, next) = character_at(code, index)?;
+        if character == '#' {
+            index = line_end(code, index).min(end);
+            continue;
+        }
         match character {
             '(' => stack.push(')'),
             '[' => stack.push(']'),
@@ -1063,6 +1230,10 @@ fn top_level_colon(code: &str, start: usize, end: usize) -> Option<usize> {
             continue;
         }
         let (character, next) = character_at(code, index)?;
+        if character == '#' {
+            index = line_end(code, index).min(end);
+            continue;
+        }
         match character {
             '(' => stack.push(')'),
             '[' => stack.push(']'),

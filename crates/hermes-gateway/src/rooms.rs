@@ -65,6 +65,9 @@ pub const MAX_LOCAL_ROOMS_FILE_BYTES: usize = 512 * 1024;
 /// Layout version of the stored file.
 const LOCAL_ROOMS_FORMAT_VERSION: u32 = 1;
 
+/// Name of the advisory lock file inside the Hermes home.
+const LOCAL_ROOMS_LOCK_FILENAME: &str = "local_rooms.lock";
+
 /// Upper bound for one raw title or description before sanitization.
 const MAX_ROOM_TEXT_INPUT_BYTES: usize = 1_024;
 
@@ -239,10 +242,67 @@ fn classify_io(error: &std::io::Error) -> RoomError {
 /// link. Returns `None` when the store does not exist yet.
 #[cfg(unix)]
 fn open_store_file(home: &Path) -> Result<Option<File>, RoomError> {
-    let directory =
-        PathPolicy::open_existing_dir_nofollow(home).map_err(|error| classify_hermes(&error))?;
+    let directory = match PathPolicy::open_existing_dir_nofollow(home) {
+        Ok(directory) => directory,
+        Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(classify_hermes(&error)),
+    };
     PathPolicy::open_regular_read_in_dir(&directory, LOCAL_ROOMS_FILENAME)
         .map_err(|error| classify_io(&error))
+}
+
+/// FILE_ATTRIBUTE_REPARSE_POINT: carried by every Windows symlink, junction,
+/// mount point, and other reparse point.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Whether a Windows entry is a symlink or any other reparse point.
+#[cfg(windows)]
+fn windows_is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.file_type().is_symlink()
+}
+
+/// Refuse every component from the root down to `path` that is a symlink,
+/// junction, or other reparse point.
+///
+/// The walk judges each existing entry by its own metadata, so an ordinary
+/// directory below a junctioned ancestor is refused too, not only a linked
+/// final component. A missing entry means nothing below it exists yet; the
+/// caller's own open decides whether the store is absent.
+#[cfg(windows)]
+fn ensure_unlinked_components(path: &Path) -> Result<(), RoomError> {
+    let mut ancestry: Vec<&Path> = path.ancestors().collect();
+    ancestry.reverse();
+    for ancestor in ancestry {
+        let metadata = match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(classify_io(&error)),
+        };
+        if windows_is_reparse_point(&metadata) {
+            return Err(RoomError::UnsafeFile);
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a non-Windows, non-Unix home that is a symbolic link.
+#[cfg(all(not(unix), not(windows)))]
+fn ensure_unlinked_home(home: &Path) -> Result<(), RoomError> {
+    let metadata = match std::fs::symlink_metadata(home) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(classify_io(&error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(RoomError::UnsafeFile);
+    }
+    Ok(())
 }
 
 /// Open the store without following a symbolic link. Returns `None` when the
@@ -251,7 +311,16 @@ fn open_store_file(home: &Path) -> Result<Option<File>, RoomError> {
 fn open_store_file(home: &Path) -> Result<Option<File>, RoomError> {
     use hermes_core::open_regular_nofollow;
 
-    let opened = open_regular_nofollow(&local_rooms_path(home), "local rooms file", false)
+    let path = local_rooms_path(home);
+    // Walk every component from the root down to the store file first. The
+    // open then uses FILE_FLAG_OPEN_REPARSE_POINT and judges the opened
+    // handle, so neither a junction above the home nor a link swapped in
+    // after the walk can be followed.
+    #[cfg(windows)]
+    ensure_unlinked_components(&path)?;
+    #[cfg(not(windows))]
+    ensure_unlinked_home(home)?;
+    let opened = open_regular_nofollow(&path, "local rooms file", false)
         .map_err(|error| classify_hermes(&error))?;
     Ok(opened.map(|(file, _metadata)| file))
 }
@@ -285,11 +354,96 @@ fn write_store_file(home: &Path, bytes: &[u8]) -> Result<(), RoomError> {
 /// Publish the stored rooms as a synced file renamed over the previous one.
 #[cfg(not(unix))]
 fn write_store_file(home: &Path, bytes: &[u8]) -> Result<(), RoomError> {
-    std::fs::create_dir_all(home).map_err(|error| classify_io(&error))?;
+    hermes_core::ensure_private_dir(home).map_err(|error| classify_hermes(&error))?;
+    // The walk happens as late as possible, right before the atomic write:
+    // on Windows every component from the root down is re-checked, and the
+    // write itself refuses symlinked targets, so a junction planted above
+    // the home cannot redirect the store.
+    #[cfg(windows)]
+    ensure_unlinked_components(&local_rooms_path(home))?;
+    #[cfg(not(windows))]
+    ensure_unlinked_home(home)?;
     let policy = PathPolicy::new(home).map_err(|error| classify_hermes(&error))?;
     policy
         .write_atomic(Path::new(LOCAL_ROOMS_FILENAME), bytes, false)
         .map_err(|error| classify_hermes(&error))
+}
+
+/// Serialize in-process room mutations before taking the cross-process lock.
+fn room_process_lock() -> Result<MutexGuard<'static, ()>, RoomError> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| RoomError::Unavailable)
+}
+
+/// Open the advisory room lock entry inside `home` without following links.
+#[cfg(unix)]
+fn open_room_lock_file(home: &Path) -> Result<File, RoomError> {
+    let directory =
+        PathPolicy::open_or_create_private_dir(home).map_err(|error| classify_hermes(&error))?;
+    PathPolicy::open_lock_file_in_dir(&directory, LOCAL_ROOMS_LOCK_FILENAME)
+        .map_err(|error| classify_io(&error))
+}
+
+/// Open the advisory room lock entry inside `home` without following links.
+#[cfg(not(unix))]
+fn open_room_lock_file(home: &Path) -> Result<File, RoomError> {
+    hermes_core::ensure_private_dir(home).map_err(|error| classify_hermes(&error))?;
+    let path = home.join(LOCAL_ROOMS_LOCK_FILENAME);
+    // Walk every component from the root down to the lock entry first, so a
+    // junction above the home cannot redirect it.
+    #[cfg(windows)]
+    ensure_unlinked_components(&path)?;
+    #[cfg(not(windows))]
+    ensure_unlinked_home(home)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        // FILE_FLAG_OPEN_REPARSE_POINT: never follow a planted reparse point.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(&path).map_err(|error| classify_io(&error))?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| classify_io(&error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(RoomError::UnsafeFile);
+    }
+    #[cfg(windows)]
+    {
+        // The opened handle is pinned to the entry that was opened, so its
+        // own attributes settle whether a reparse point was followed even
+        // when the path was swapped right after the open.
+        let opened = file.metadata().map_err(|error| classify_io(&error))?;
+        if windows_is_reparse_point(&opened) {
+            return Err(RoomError::UnsafeFile);
+        }
+    }
+    Ok(file)
+}
+
+/// Advisory lock held across one read-modify-write of the room store.
+///
+/// The process guard serializes threads and the OS file lock serializes other
+/// Hermes processes sharing the same home, so `current_rooms()` and the
+/// subsequent atomic write cannot interleave with another writer's change.
+struct RoomWriteLock {
+    _process: MutexGuard<'static, ()>,
+    _file: File,
+}
+
+impl RoomWriteLock {
+    fn acquire(home: &Path) -> Result<Self, RoomError> {
+        let process = room_process_lock()?;
+        let file = open_room_lock_file(home)?;
+        file.lock().map_err(|error| classify_io(&error))?;
+        Ok(Self {
+            _process: process,
+            _file: file,
+        })
+    }
 }
 
 /// Serialize the store with a trailing newline so the file stays readable.
@@ -439,6 +593,7 @@ impl LocalRoomStore {
             _ => String::new(),
         };
         let session_ids = sanitize_members(initial_session_ids)?;
+        let _lock = RoomWriteLock::acquire(&self.home)?;
         let mut rooms = self.current_rooms()?;
         if rooms.len() >= MAX_LOCAL_ROOMS {
             return Err(RoomError::RoomLimit);
@@ -478,6 +633,21 @@ impl LocalRoomStore {
         self.change_membership(room_id, session_id, false)
     }
 
+    /// The member session IDs the file holds for `room_id` now.
+    ///
+    /// Read before a delete so the caller can refuse a room that still holds
+    /// a session owned by another connection. An absent room has no members.
+    pub fn members(&mut self, room_id: &str) -> Result<Vec<String>, RoomError> {
+        if !is_valid_room_id(room_id) {
+            return Err(RoomError::InvalidRoomId);
+        }
+        let rooms = self.current_rooms()?;
+        Ok(rooms
+            .iter()
+            .find(|room| room.id == room_id)
+            .map_or_default(|room| room.session_ids.clone()))
+    }
+
     /// Remove the room `room_id` and persist the change.
     ///
     /// Reports whether a room was removed, so deleting an absent room is not
@@ -486,6 +656,7 @@ impl LocalRoomStore {
         if !is_valid_room_id(room_id) {
             return Err(RoomError::InvalidRoomId);
         }
+        let _lock = RoomWriteLock::acquire(&self.home)?;
         let mut rooms = self.current_rooms()?;
         let Some(index) = rooms.iter().position(|room| room.id == room_id) else {
             return Ok(false);
@@ -507,6 +678,7 @@ impl LocalRoomStore {
         if !valid_session_id(session_id) {
             return Err(RoomError::InvalidSessionId);
         }
+        let _lock = RoomWriteLock::acquire(&self.home)?;
         let mut rooms = self.current_rooms()?;
         let (updated, changed) = {
             let room = rooms
@@ -673,11 +845,23 @@ fn admit_session(
     conn_id: u64,
     session_id: &str,
 ) -> Result<(), (i64, String)> {
+    admit_known_session(state, conn_id, session_id)?;
+    stored_session(state, &SessionId(session_id.to_owned())).map(|_| ())
+}
+
+/// Admit a session ID the caller may address without requiring the row.
+///
+/// `room.leave` must keep working after a session was deleted, so it checks
+/// the identifier and connection ownership only.
+fn admit_known_session(
+    state: &RuntimeState,
+    conn_id: u64,
+    session_id: &str,
+) -> Result<(), (i64, String)> {
     if !valid_session_id(session_id) {
         return Err(invalid("session_id is invalid"));
     }
-    ensure_ws_session_access(state, conn_id, session_id)?;
-    stored_session(state, &SessionId(session_id.to_owned())).map(|_| ())
+    ensure_ws_session_access(state, conn_id, session_id)
 }
 
 /// Admit each requested session ID once, keeping request order.
@@ -752,14 +936,15 @@ fn execute_room_write(state: &RuntimeState, conn_id: u64, request: RoomWrite) ->
             room_id,
             session_id,
         } => {
-            admit_session(state, conn_id, &session_id)?;
             if join {
+                admit_session(state, conn_id, &session_id)?;
                 let (room, joined) = store
                     .join(&room_id, &session_id)
                     .map_err(RoomError::ws_error)?;
                 let room = visible_room(state, conn_id, &room);
                 Ok(json!({ "room": room, "joined": joined }))
             } else {
+                admit_known_session(state, conn_id, &session_id)?;
                 let (room, left) = store
                     .leave(&room_id, &session_id)
                     .map_err(RoomError::ws_error)?;
@@ -768,6 +953,9 @@ fn execute_room_write(state: &RuntimeState, conn_id: u64, request: RoomWrite) ->
             }
         }
         RoomWrite::Delete { room_id } => {
+            for session_id in store.members(&room_id).map_err(RoomError::ws_error)? {
+                ensure_ws_session_access(state, conn_id, &session_id)?;
+            }
             let deleted = store.delete(&room_id).map_err(RoomError::ws_error)?;
             Ok(json!({ "room_id": room_id, "deleted": deleted }))
         }
@@ -821,7 +1009,7 @@ mod tests {
 
     use super::*;
     use crate::server::{
-        EventSender, GatewayAgent, TestRouterOptions, TurnOutput,
+        EventSender, GatewayAgent, TestRouterOptions, TurnOutput, WsConnectionState,
         build_runtime_for_test_with_options,
     };
 
@@ -983,6 +1171,17 @@ mod tests {
             LocalRoomStore::open(&linked_home).err(),
             Some(RoomError::UnsafeFile)
         );
+    }
+
+    #[test]
+    fn a_missing_home_reads_empty_until_the_first_change() {
+        let parent = tempdir().unwrap();
+        let home = parent.path().join("not-created-yet");
+        let mut store = LocalRoomStore::open(&home).unwrap();
+        assert_eq!(store.list().unwrap(), Vec::<LocalRoom>::new());
+        let room = store.create("Deploy", None, &NO_SESSIONS).unwrap();
+        assert!(local_rooms_path(&home).is_file());
+        assert_eq!(room.title, "Deploy");
     }
 
     #[test]
@@ -1809,5 +2008,92 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn leaving_a_room_works_after_the_session_row_was_deleted() {
+        let home = tempdir().unwrap();
+        let state = test_runtime(Some(home.path())).unwrap();
+        seed_session(&state.store, "alpha");
+        let created = write(
+            &state,
+            7,
+            "room.create",
+            object(&[
+                ("title", json!("Deploy")),
+                ("session_ids", json!(["alpha"])),
+            ]),
+        )
+        .await
+        .unwrap();
+        let room_id = created["room"]["id"].as_str().unwrap().to_owned();
+
+        assert!(
+            state
+                .store
+                .delete_session(&SessionId("alpha".to_owned()))
+                .unwrap(),
+            "fixture session was not deleted"
+        );
+
+        let left = write(
+            &state,
+            7,
+            "room.leave",
+            object(&[("room_id", json!(room_id)), ("session_id", json!("alpha"))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(left["left"], json!(true));
+        assert_eq!(left["room"]["session_ids"], json!([]));
+        assert_eq!(
+            LocalRoomStore::open(home.path()).unwrap().list().unwrap()[0].session_ids,
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn another_connection_cannot_delete_a_room_holding_its_sessions() {
+        let home = tempdir().unwrap();
+        let state = test_runtime(Some(home.path())).unwrap();
+        seed_session(&state.store, "alpha");
+        let mut owner = WsConnectionState::new(&state);
+        assert!(owner.claim(&SessionId("alpha".to_owned())).unwrap());
+
+        let created = write(
+            &state,
+            owner.conn_id,
+            "room.create",
+            object(&[("title", json!("Owned")), ("session_ids", json!(["alpha"]))]),
+        )
+        .await
+        .unwrap();
+        let room_id = created["room"]["id"].as_str().unwrap().to_owned();
+
+        let outsider = WsConnectionState::new(&state);
+        let refusal = write(
+            &state,
+            outsider.conn_id,
+            "room.delete",
+            object(&[("room_id", json!(room_id))]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refusal.0, -32001, "{}", refusal.1);
+        assert_eq!(
+            room_list(&state, owner.conn_id).unwrap()["count"],
+            json!(1),
+            "the refused delete removed the room"
+        );
+
+        let deleted = write(
+            &state,
+            owner.conn_id,
+            "room.delete",
+            object(&[("room_id", json!(room_id))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted["deleted"], json!(true));
     }
 }

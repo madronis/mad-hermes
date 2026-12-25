@@ -182,7 +182,7 @@ const UNREAD_STUB_EXCERPT_CHARS: usize = 600;
 
 /// Bounded context estimate for one raster image part, matching the provider
 /// route guidance for a large image.
-const IMAGE_CONTEXT_TOKEN_ESTIMATE: usize = 1_600;
+pub(crate) const IMAGE_CONTEXT_TOKEN_ESTIMATE: usize = 1_600;
 
 /// Maximum tool-name characters rendered in a one-line demotion stub. Bounding
 /// the name keeps every generated stub recognizable by `is_summary_stub` and
@@ -2675,7 +2675,7 @@ where
     let mut demoted = 0_usize;
     let mut demoted_indices = HashSet::new();
     let shrink_at = |result: &mut [Message], index: usize| -> Option<(usize, usize)> {
-        if spared.contains(&index) {
+        if result[index].role != Role::Tool || spared.contains(&index) {
             return None;
         }
         let before = price(&result[index]);
@@ -2931,7 +2931,9 @@ where
 }
 
 /// Replace one demotable tool result with a compact stub and drop any media
-/// payload. Returns whether the row changed.
+/// payload. Rows already carrying a compact stub or an unread excerpt keep
+/// their text (and unread-excerpt metadata) but still shed attached media.
+/// Returns whether the row changed.
 fn demote_tool_result_at<S>(
     message: &mut Message,
     call_id_to_tool: &HashMap<String, (String, String), S>,
@@ -2941,23 +2943,28 @@ fn demote_tool_result_at<S>(
 where
     S: BuildHasher,
 {
-    if message.role != Role::Tool || is_unread_excerpt(message) || is_stub_content(&message.content)
-    {
+    let had_media = has_tool_media(message);
+    let already_compact = is_stub_content(&message.content) || is_unread_excerpt(message);
+    if message.role != Role::Tool || (already_compact && !had_media) {
         return false;
     }
-    let content_was_demotable = is_demotable_text(&message.content, min_prune_chars);
+    if already_compact {
+        message.images.clear();
+        message.videos.clear();
+        message.audio.clear();
+        return true;
+    }
     let replacement = if unread {
         unread_excerpt_stub(message, call_id_to_tool, min_prune_chars)
     } else {
-        tool_result_stub(message, call_id_to_tool, min_prune_chars)
+        tool_result_stub(message, call_id_to_tool, min_prune_chars).map(|stub| (stub, false))
     };
-    let had_media = has_tool_media(message);
     if replacement.is_none() && !had_media {
         return false;
     }
-    if let Some(content) = replacement {
+    if let Some((content, is_excerpt)) = replacement {
         message.content = content;
-        if unread && content_was_demotable {
+        if is_excerpt {
             mark_unread_excerpt(message);
         }
     }
@@ -2971,43 +2978,48 @@ where
 
 /// Excerpt stub for an unread tool result: a one-line summary would invite a
 /// blind answer or the same side-effecting call again.
+///
+/// The boolean is `true` only when the returned text is a real head/tail
+/// excerpt that must be marked as an unread excerpt; a plain one-line summary
+/// is never marked.
 fn unread_excerpt_stub<S>(
     message: &Message,
     call_id_to_tool: &HashMap<String, (String, String), S>,
     min_prune_chars: usize,
-) -> Option<String>
+) -> Option<(String, bool)>
 where
     S: BuildHasher,
 {
     if message.role != Role::Tool || is_unread_excerpt(message) {
         return None;
     }
+    let had_media = has_tool_media(message);
     let original_chars = message.content.chars().count();
     let summary = summary_stub(message, call_id_to_tool);
     if !is_demotable_text(&message.content, min_prune_chars) {
-        return has_tool_media(message).then_some(summary);
+        return had_media.then_some((summary, false));
     }
     let output_text =
         decoded_tool_output(stub_tool_name(message, call_id_to_tool), &message.content);
     let output_chars = output_text.chars().count();
-    let excerpt = if output_chars > UNREAD_STUB_EXCERPT_CHARS.saturating_mul(2) {
+    if output_chars > UNREAD_STUB_EXCERPT_CHARS.saturating_mul(2) {
         let head = head_chars(&output_text, UNREAD_STUB_EXCERPT_CHARS);
         let tail = tail_chars(&output_text, UNREAD_STUB_EXCERPT_CHARS);
         let excerpt_chars = UNREAD_STUB_EXCERPT_CHARS;
-        format!(
+        let excerpt = format!(
             "{summary} - the full output was demoted unread; its first {excerpt_chars} and last \
              {excerpt_chars} chars follow. Re-read the rest from the source (or page it with a \
              narrower command) rather than re-running this call.\n--- begin excerpt ---\n{head}\n\
              --- end of head / start of tail ---\n{tail}\n--- end excerpt ---"
-        )
-    } else {
-        summary
-    };
-    if excerpt.chars().count() < original_chars || has_tool_media(message) {
-        Some(excerpt)
-    } else {
-        tool_result_stub(message, call_id_to_tool, min_prune_chars)
+        );
+        if excerpt.chars().count() < original_chars || had_media {
+            return Some((excerpt, true));
+        }
     }
+    if had_media {
+        return Some((summary, false));
+    }
+    tool_result_stub(message, call_id_to_tool, min_prune_chars).map(|stub| (stub, false))
 }
 
 /// Scale the local summary target with content size and context window.
@@ -5137,15 +5149,17 @@ pub fn prune_old_tool_results_with_secrets(
 /// This is the production entry point corresponding to upstream
 /// `_prune_old_tool_results` with a token tail budget: the ordinary oversized
 /// pass runs first, then [`pressure_demote_tail`] shortens protected-tail rows
-/// while preserving the newest three rows. `effective_input_window` is the
-/// provider window net of the output reservation; it bounds the pending tool
-/// round the ordinary and pressure passes must leave verbatim.
+/// while preserving the newest three rows. `context_window` is the provider
+/// model window and bounds the tail soft ceiling; `effective_input_window` is
+/// that window net of the output reservation and bounds the pending tool round
+/// the ordinary and pressure passes must leave verbatim.
 pub fn prune_old_tool_results_with_pressure(
     messages: &[Message],
     keep_recent_messages: usize,
     max_tool_result_bytes: usize,
     archive_dir: Option<&Path>,
     protect_tail_tokens: usize,
+    context_window: usize,
     effective_input_window: usize,
 ) -> HermesResult<PruneReport> {
     prune_old_tool_results_with_pressure_and_secrets(
@@ -5154,6 +5168,7 @@ pub fn prune_old_tool_results_with_pressure(
         max_tool_result_bytes,
         archive_dir,
         protect_tail_tokens,
+        context_window,
         effective_input_window,
         None,
     )
@@ -5166,6 +5181,7 @@ pub fn prune_old_tool_results_with_pressure_and_secrets(
     max_tool_result_bytes: usize,
     archive_dir: Option<&Path>,
     protect_tail_tokens: usize,
+    context_window: usize,
     effective_input_window: usize,
     secrets: Option<&SecretScope>,
 ) -> HermesResult<PruneReport> {
@@ -5178,6 +5194,7 @@ pub fn prune_old_tool_results_with_pressure_and_secrets(
         MAX_TOOL_ARCHIVE_BYTES,
         Some(TailPressure {
             protect_tail_tokens,
+            context_window,
             effective_input_window,
         }),
         secrets,
@@ -5284,6 +5301,7 @@ fn prune_tool_results_to_budget_with_cap(
 #[derive(Debug, Clone, Copy)]
 struct TailPressure {
     protect_tail_tokens: usize,
+    context_window: usize,
     effective_input_window: usize,
 }
 
@@ -5343,7 +5361,7 @@ fn apply_tail_pressure(
         &mut report.messages,
         boundary,
         pressure.protect_tail_tokens,
-        pressure.effective_input_window,
+        pressure.context_window,
         &call_id_to_tool,
         PRESSURE_MIN_PRUNE_CHARS,
         spared.unwrap_or(0..0),
@@ -6008,6 +6026,65 @@ mod tests {
         assert_eq!(tail_soft_ceiling(6_000, 1_000), 6_000);
     }
 
+    #[test]
+    fn tail_pressure_ceiling_uses_context_window_not_effective_input_window() {
+        let pressure = TailPressure {
+            protect_tail_tokens: 10_000,
+            context_window: 100_000,
+            effective_input_window: 60_000,
+        };
+        assert_eq!(pressure.effective_input_window, 60_000);
+        assert_eq!(
+            tail_soft_ceiling(pressure.protect_tail_tokens, pressure.context_window),
+            15_000
+        );
+        assert_eq!(
+            tail_soft_ceiling(
+                pressure.protect_tail_tokens,
+                pressure.effective_input_window
+            ),
+            12_000
+        );
+
+        let rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            Message::tool_result("c0", "terminal", "x".repeat(3_000)),
+            Message::assistant("working", None, Vec::new()),
+            Message::user("progress"),
+            Message::assistant("more", None, Vec::new()),
+            Message::user("tail"),
+            Message::assistant("", None, vec![pressure_call(1)]),
+            // About 14,000 tokens: above a 12,000 ceiling and below 15,000.
+            Message::tool_result("c1", "terminal", "y".repeat(56_000)),
+            Message::assistant("after", None, Vec::new()),
+            Message::user("a"),
+            Message::assistant("b", None, Vec::new()),
+            Message::user("c"),
+            Message::assistant("d", None, Vec::new()),
+            Message::user("e"),
+        ];
+        let report = PruneReport {
+            messages: rows.clone(),
+            ..PruneReport::default()
+        };
+        let mut roomy = report.clone();
+        apply_tail_pressure(&mut roomy, 8, pressure, None);
+        assert_eq!(roomy.pruned_count, 0);
+        let mut tight = report;
+        apply_tail_pressure(
+            &mut tight,
+            8,
+            TailPressure {
+                context_window: 60_000,
+                ..pressure
+            },
+            None,
+        );
+        assert_eq!(tight.pruned_count, 1);
+        assert!(tight.messages[8].content.starts_with("[terminal]"));
+    }
+
     fn pressure_call(index: usize) -> ToolCall {
         ToolCall {
             id: format!("c{index}"),
@@ -6233,6 +6310,96 @@ mod tests {
     }
 
     #[test]
+    fn stub_shaped_tool_text_with_media_is_cleared_without_rewriting_content() {
+        let content = "[screenshot removed]";
+        let mut tool = Message::tool_result("c0", "view", content);
+        tool.images.push(hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(64),
+            detail: None,
+        });
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            tool,
+            Message::assistant("working", None, Vec::new()),
+            Message::user("tail"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+        let targets = pressure_targets(&rows);
+
+        let demoted = pressure_demote_tail(&mut rows, 1, 100, 0, &targets, 200, 0..0);
+
+        assert_eq!(demoted, 1);
+        assert_eq!(rows[2].content, content);
+        assert_eq!(rows[2].images.len(), 0);
+        assert_eq!(rows[2].videos.len(), 0);
+        assert_eq!(rows[2].audio.len(), 0);
+        assert!(!is_unread_excerpt(&rows[2]));
+    }
+
+    #[test]
+    fn unread_excerpt_tool_row_with_media_is_cleared_without_rewriting_excerpt() {
+        let content = "[terminal] HEAD ... TAIL unread excerpt";
+        let mut tool = Message::tool_result("c0", "view", content);
+        mark_unread_excerpt(&mut tool);
+        tool.images.push(hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(64),
+            detail: None,
+        });
+        tool.videos.push(hermes_core::VideoInput {
+            media_type: "video/mp4".to_owned(),
+            data_base64: "B".repeat(64),
+        });
+        tool.audio.push(hermes_core::AudioInput {
+            media_type: "audio/wav".to_owned(),
+            data_base64: "C".repeat(64),
+        });
+        let mut rows = vec![
+            Message::user("go"),
+            Message::assistant("", None, vec![pressure_call(0)]),
+            tool,
+            Message::assistant("working", None, Vec::new()),
+            Message::user("tail"),
+            Message::assistant("done", None, Vec::new()),
+        ];
+        let targets = pressure_targets(&rows);
+
+        let demoted = pressure_demote_tail(&mut rows, 1, 100, 0, &targets, 200, 0..0);
+
+        assert_eq!(demoted, 1);
+        assert_eq!(rows[2].content, content);
+        assert!(is_unread_excerpt(&rows[2]));
+        assert_eq!(rows[2].images.len(), 0);
+        assert_eq!(rows[2].videos.len(), 0);
+        assert_eq!(rows[2].audio.len(), 0);
+    }
+
+    #[test]
+    fn unread_summary_stub_is_not_marked_as_an_excerpt() {
+        let mut message = Message::tool_result("c0", "view", "ok");
+        message.images.push(hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "A".repeat(64),
+            detail: None,
+        });
+        let call = pressure_call(0);
+        let rows = vec![Message::assistant("", None, vec![call])];
+        let targets = pressure_targets(&rows);
+
+        let Some((stub, is_excerpt)) = unread_excerpt_stub(&message, &targets, 200) else {
+            panic!("media-only summary");
+        };
+
+        assert!(!is_excerpt);
+        assert!(stub.starts_with("[terminal]"));
+        assert!(demote_tool_result_at(&mut message, &targets, 200, true));
+        assert_eq!(message.images.len(), 0);
+        assert!(!is_unread_excerpt(&message));
+    }
+
+    #[test]
     fn unread_excerpt_slices_decoded_json_envelope_output() {
         let output = format!("HEAD-MARKER {} TAIL-MARKER", "y".repeat(2_000));
         let content = serde_json::json!({
@@ -6246,10 +6413,11 @@ mod tests {
         let targets = pressure_targets(&rows);
         let message = Message::tool_result("c0", "terminal", content);
 
-        let Some(stub) = unread_excerpt_stub(&message, &targets, 200) else {
+        let Some((stub, is_excerpt)) = unread_excerpt_stub(&message, &targets, 200) else {
             panic!("decoded excerpt");
         };
 
+        assert!(is_excerpt);
         assert!(stub.contains("HEAD-MARKER"));
         assert!(stub.contains("TAIL-MARKER"));
         assert!(!stub.contains("exit_code"));
@@ -6268,7 +6436,7 @@ mod tests {
         ];
 
         let report =
-            prune_old_tool_results_with_pressure(&rows, 4, usize::MAX, None, 100, 0).unwrap();
+            prune_old_tool_results_with_pressure(&rows, 4, usize::MAX, None, 100, 0, 0).unwrap();
 
         assert_eq!(report.pruned_count, 1);
         assert!(report.messages[3].content.starts_with("[terminal]"));
@@ -6285,9 +6453,16 @@ mod tests {
             Message::tool_result("c1", "terminal", pending.clone()),
         ];
 
-        let report =
-            prune_old_tool_results_with_pressure(&rows, 4, usize::MAX, None, 10_000, 200_000)
-                .unwrap();
+        let report = prune_old_tool_results_with_pressure(
+            &rows,
+            4,
+            usize::MAX,
+            None,
+            10_000,
+            200_000,
+            200_000,
+        )
+        .unwrap();
 
         assert_eq!(report.messages[4].content, pending);
         assert!(report.messages[2].content.starts_with("[terminal]"));
@@ -6305,9 +6480,16 @@ mod tests {
             Message::tool_result("c1", "terminal", pending.clone()),
         ];
 
-        let report =
-            prune_old_tool_results_with_pressure(&rows, 4, usize::MAX, None, 10_000, 200_000)
-                .unwrap();
+        let report = prune_old_tool_results_with_pressure(
+            &rows,
+            4,
+            usize::MAX,
+            None,
+            10_000,
+            200_000,
+            200_000,
+        )
+        .unwrap();
 
         let demoted = &report.messages[4].content;
         assert_ne!(demoted, &pending);
@@ -6330,7 +6512,8 @@ mod tests {
         ];
 
         let report =
-            prune_old_tool_results_with_pressure(&rows, 1, 16_384, None, 10_000, 200_000).unwrap();
+            prune_old_tool_results_with_pressure(&rows, 1, 16_384, None, 10_000, 200_000, 200_000)
+                .unwrap();
 
         assert_eq!(report.messages[4].content, first);
         assert_eq!(report.messages[5].content, second);

@@ -67,7 +67,7 @@ use crate::compaction_state::{
 };
 use crate::compressor::{
     AutomationCarryBundle, AutomationCarryKind, COMPRESSION_TASK_ID, CompressionOutcome,
-    ContextCompressor, collect_automation_carry_records_with_secrets,
+    ContextCompressor, collect_automation_carry_records_with_secrets, prune_old_tool_results,
     prune_old_tool_results_with_pressure, tag_compression_task_note,
 };
 use crate::deferred_send::{
@@ -2358,6 +2358,7 @@ impl AIAgent {
             MAX_PRUNABLE_TOOL_RESULT_BYTES,
             None,
             protect_tail_tokens,
+            self.config.context_window,
             effective_input_window,
         )?
         .messages;
@@ -6004,7 +6005,7 @@ impl AIAgent {
         cancel: &mut watch::Receiver<bool>,
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
-        mut turn_guard: Option<&mut TurnCompactionGuard>,
+        turn_guard: Option<&mut TurnCompactionGuard>,
     ) -> HermesResult<()> {
         let Some(CompressionPreflight {
             compressor,
@@ -6016,7 +6017,7 @@ impl AIAgent {
                 cancel,
                 anchored_reading,
                 deferred,
-                turn_guard.as_deref_mut(),
+                turn_guard.as_deref(),
             )
             .await?
         else {
@@ -6033,18 +6034,13 @@ impl AIAgent {
             .keep_recent_turns
             .max(1)
             .saturating_mul(2);
-        let protect_tail_tokens = compressor.tail_token_budget(self.config.context_window);
-        let effective_input_window = ContextCompressor::effective_input_window(
-            self.config.context_window,
-            self.config.config.max_tokens,
-        );
-        let prune_report = prune_old_tool_results_with_pressure(
+        // Elective pruning must not demote the protected tail before compress()
+        // rechecks the candidate threshold and scores a committed compaction.
+        let prune_report = prune_old_tool_results(
             &snapshot,
             keep_recent_messages,
             MAX_PRUNABLE_TOOL_RESULT_BYTES,
             None,
-            protect_tail_tokens,
-            effective_input_window,
         )?;
         let pruned_count = prune_report.pruned_count;
         let bytes_saved = prune_report.bytes_saved;
@@ -6106,11 +6102,11 @@ impl AIAgent {
     async fn preflight_compression(
         &self,
         session_id: &SessionId,
-        messages: &mut [Message],
+        messages: &[Message],
         cancel: &mut watch::Receiver<bool>,
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
-        turn_guard: Option<&mut TurnCompactionGuard>,
+        turn_guard: Option<&TurnCompactionGuard>,
     ) -> HermesResult<Option<CompressionPreflight>> {
         Self::ensure_not_cancelled(cancel)?;
         *deferred = None;
@@ -6133,7 +6129,7 @@ impl AIAgent {
             let skip_request_tokens = match anchored_reading {
                 Some(tokens) => tokens,
                 None if guard.paused => {
-                    let tools = self.request_tool_definitions(session_id);
+                    let tools = self.tool_definitions(session_id);
                     estimate_assembled_request_tokens(messages, &tools)
                 }
                 None => request_tokens,
@@ -6191,12 +6187,16 @@ impl AIAgent {
     }
 
     /// The model window and output reserve this turn's elective-skip
-    /// decision uses: the configured output cap the next request carries.
+    /// decision uses: only the configured output cap the next request carries,
+    /// never a catalog or fallback-route default.
     fn turn_skip_window(&self) -> TurnWindow {
-        TurnWindow::new(
-            self.config.context_window,
-            self.planned_output_reserve(&self.current_model()),
-        )
+        let reserve = self
+            .config
+            .config
+            .max_tokens
+            .filter(|cap| *cap > 0)
+            .map_or(0, |cap| usize::try_from(cap).unwrap_or(usize::MAX));
+        TurnWindow::new(self.config.context_window, reserve)
     }
 
     /// Summarize a threshold-crossing candidate with the optional auxiliary provider.
@@ -7387,6 +7387,23 @@ impl AIAgent {
         }
     }
 
+    /// Clone one call's arguments with both the owning tool's preview policy
+    /// and the generic secret redactor applied. Execution never consumes this
+    /// value: approval prompts, refusals, and previews only ever see the clone.
+    fn redacted_tool_arguments(
+        &self,
+        session_id: &SessionId,
+        call: &ToolCall,
+    ) -> serde_json::Value {
+        let registry = self.tool_registry_for_session(session_id);
+        let mut arguments = call.arguments.clone();
+        if let Some(tool) = registry.get(&call.name) {
+            tool.redact_preview_arguments(&mut arguments);
+        }
+        redact_json_value(&mut arguments, Some(self.secrets.as_ref()));
+        arguments
+    }
+
     /// Evaluate approval, invoke interceptors, and execute one tool call.
     async fn execute_tool_call(
         &self,
@@ -7399,11 +7416,7 @@ impl AIAgent {
     ) -> HermesResult<(Message, bool)> {
         let started = Instant::now();
         let registry = self.tool_registry_for_session(session_id);
-        let mut preview_value = call.arguments.clone();
-        if let Some(tool) = registry.get(&call.name) {
-            tool.redact_preview_arguments(&mut preview_value);
-        }
-        redact_json_value(&mut preview_value, Some(self.secrets.as_ref()));
+        let preview_value = self.redacted_tool_arguments(session_id, call);
         let summary = self.redacted_preview(&preview_value.to_string(), 240);
         self.emit_for_session(
             session_id,
@@ -7907,11 +7920,12 @@ impl AIAgent {
         let summary_fields = prepared.map_or_else(serde_json::Map::new, |prepared| {
             prepared.summary_fields.clone()
         });
+        let redacted_arguments = self.redacted_tool_arguments(session_id, call);
         let mut preview_value = if summary_fields.is_empty() {
-            call.arguments.clone()
+            redacted_arguments
         } else {
             serde_json::json!({
-                "arguments": call.arguments,
+                "arguments": redacted_arguments,
                 "approval": summary_fields,
             })
         };
@@ -7958,10 +7972,11 @@ impl AIAgent {
         });
         let redacted_policy = Redactor::redact_text(policy, Some(self.secrets.as_ref()));
         let redacted_reason = Redactor::redact_text(reason, Some(self.secrets.as_ref()));
+        let redacted_args = self.redacted_tool_arguments(session_id, call);
         let policy_preview = is_tool_policy.then(|| {
             display_invocation(
                 &redacted_policy,
-                &call.arguments,
+                &redacted_args,
                 Some(self.secrets.as_ref()),
             )
         });
@@ -8014,8 +8029,6 @@ impl AIAgent {
         // original `call.arguments`. Non-secret strings are preserved
         // untouched, and the verified hashes/preview remain available through
         // `request.metadata`.
-        let mut redacted_args = call.arguments.clone();
-        redact_json_value(&mut redacted_args, Some(self.secrets.as_ref()));
         let request = ApprovalRequest::new(
             session_id.clone(),
             redacted_policy,
@@ -14340,6 +14353,60 @@ mod tests {
         }
     }
 
+    struct PreviewRedactingTool {
+        seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait::async_trait]
+    impl Tool for PreviewRedactingTool {
+        fn name(&self) -> &str {
+            "secure_fill"
+        }
+
+        fn description(&self) -> &str {
+            "Fill a form from typed source text."
+        }
+
+        fn toolset(&self) -> &str {
+            "test"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                    "password": {"type": "string"},
+                    "source": {"type": "string"}
+                }
+            })
+        }
+
+        fn redact_preview_arguments(&self, arguments: &mut serde_json::Value) {
+            let Some(arguments) = arguments.as_object_mut() else {
+                return;
+            };
+            for key in ["password", "source"] {
+                if arguments.contains_key(key) {
+                    arguments.insert(
+                        key.to_owned(),
+                        serde_json::Value::String("[REDACTED]".to_owned()),
+                    );
+                }
+            }
+        }
+
+        async fn execute(
+            &self,
+            args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> HermesResult<ToolResult> {
+            self.seen.lock().unwrap().push(args);
+            Ok(ToolResult::ok("filled"))
+        }
+    }
+
     #[tokio::test]
     async fn approval_request_arguments_are_redacted_for_external_handlers() {
         let secret = concat!("engine-approval-", "arg-secret");
@@ -14386,6 +14453,116 @@ mod tests {
             seen[0]["content"],
             serde_json::json!(format!("token {secret}"))
         );
+    }
+
+    #[tokio::test]
+    async fn tool_preview_redaction_covers_approval_events_and_preapproved_refusals() {
+        let password = "correct-horse-battery-staple";
+        let source = "document.cookie = 'session-token'";
+        let seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler = Arc::new(QueuedHumanApproval::new([
+            super::ApprovalChoice::ApproveOnce,
+        ]));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(PreviewRedactingTool {
+            seen: Arc::clone(&seen),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        config.approval.tools = vec![("secure_fill".to_owned(), super::ToolVerb::Ask)];
+        let (agent, _dir) = agent_with_tools_and_handler(
+            config,
+            registry,
+            Vec::new(),
+            handler.clone(),
+            SecretScope::in_memory(),
+        );
+        let session = SessionId("preview-tool-redaction".to_owned());
+        let call = ToolCall {
+            id: "preview-tool-call".to_owned(),
+            name: "secure_fill".to_owned(),
+            arguments: serde_json::json!({
+                "action": "fill",
+                "password": password,
+                "source": source,
+            }),
+        };
+        let mut events = agent.subscribe_session(session.clone());
+        let mut attempted = false;
+        let mut landed_writes: Vec<std::path::PathBuf> = Vec::new();
+        let mut checkpoint = None;
+        let mut checkpoint_state = super::TurnCheckpointState {
+            turn: 1,
+            attempted: &mut attempted,
+            checkpoint: &mut checkpoint,
+            landed_writes: &mut landed_writes,
+        };
+
+        let (_, ok) = agent
+            .execute_tool_call(
+                &session,
+                &call,
+                0,
+                2,
+                watch::channel(false).1,
+                &mut checkpoint_state,
+            )
+            .await
+            .unwrap();
+
+        assert!(ok);
+        let mut started_preview = None;
+        let mut approval_preview = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                super::AgentEvent::ToolStarted { summary, .. } => {
+                    started_preview = Some(summary);
+                }
+                super::AgentEvent::ApprovalRequested {
+                    command_preview, ..
+                } => approval_preview = Some(command_preview),
+                _ => {}
+            }
+        }
+        for preview in [started_preview, approval_preview] {
+            let preview = preview.expect("preview event");
+            assert!(preview.contains("[REDACTED]"), "{preview}");
+            assert!(!preview.contains(password), "{preview}");
+            assert!(!preview.contains(source), "{preview}");
+        }
+        let requests = handler.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].arguments["password"], "[REDACTED]");
+        assert_eq!(requests[0].arguments["source"], "[REDACTED]");
+        assert!(
+            !requests[0].arguments.to_string().contains(password),
+            "{}",
+            requests[0].arguments
+        );
+        {
+            let seen_raw = seen.lock().unwrap();
+            assert_eq!(seen_raw.len(), 1);
+            assert_eq!(seen_raw[0]["password"], password);
+            assert_eq!(seen_raw[0]["source"], source);
+        }
+
+        assert!(agent.enable_preapproved(&session, false).changed);
+        let refused_call = ToolCall {
+            id: "preview-tool-refused".to_owned(),
+            name: "secure_fill".to_owned(),
+            arguments: call.arguments.clone(),
+        };
+        let refused = execute_with_approval_for_test(&agent, &session, &refused_call).await;
+        assert!(refused.is_error);
+        let report = agent
+            .preapproved_skipped_report(&session)
+            .expect("skipped report");
+        let target = &report.items[0].target;
+        assert!(target.contains("[REDACTED]"), "{target}");
+        assert!(!target.contains(password), "{target}");
+        assert!(!target.contains(source), "{target}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[test]

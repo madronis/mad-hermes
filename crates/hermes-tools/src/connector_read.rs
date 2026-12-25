@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::McpToolDescriptor;
 use crate::connector_search::{
-    ConnectorGroup, MAX_QUERIES, QUERY_BATCH_TOO_LARGE, search_connectors_from_reply,
+    ConnectorGroup, MAX_QUERIES_PER_CALL, QUERY_BATCH_TOO_LARGE, search_connectors_from_reply,
     unavailable_connector_groups,
 };
 
@@ -1262,6 +1262,25 @@ pub trait HostedConnectorTransport: Send + Sync {
         arguments: Value,
         expired: &AtomicBool,
     ) -> Result<Value, ConnectorReadError>;
+
+    /// Search hosted connectors for a bounded batch of use cases.
+    ///
+    /// The default answer is an explicit unsupported failure: a transport that
+    /// cannot search must never be mistaken for one that searched and found
+    /// nothing. Implementations must reject batches larger than
+    /// [`MAX_QUERIES_PER_CALL`] with a validation error before any network
+    /// request, and must never mask a validation error as an unavailable
+    /// group.
+    async fn search_connectors(
+        &self,
+        _use_cases: &[String],
+        _settings: &ConnectorSettings,
+    ) -> Result<(Vec<ConnectorGroup>, bool), ConnectorReadError> {
+        Err(ConnectorReadError::new(
+            "UNSUPPORTED",
+            "This connector transport does not support hosted connector search.",
+        ))
+    }
 }
 
 /// Read one hosted connector tool, re-checking the freshest listing and the
@@ -1406,13 +1425,21 @@ impl HttpHostedConnectorTransport {
     ///
     /// A globally disabled surface returns the same unavailable groups as a
     /// transport failure without sending a request, and an oversized query
-    /// batch is rejected before any network call.
+    /// batch is rejected with a validation error before any network call.
     pub async fn search_connectors(
         &self,
         use_cases: &[String],
         settings: &ConnectorSettings,
     ) -> HermesResult<(Vec<ConnectorGroup>, bool)> {
-        if use_cases.len() > MAX_QUERIES {
+        self.search_connectors_batch(use_cases, settings).await
+    }
+
+    async fn search_connectors_batch(
+        &self,
+        use_cases: &[String],
+        settings: &ConnectorSettings,
+    ) -> HermesResult<(Vec<ConnectorGroup>, bool)> {
+        if use_cases.len() > MAX_QUERIES_PER_CALL {
             return Err(HermesError::Validation(QUERY_BATCH_TOO_LARGE.to_owned()));
         }
         if !settings.enabled {
@@ -1688,6 +1715,25 @@ impl HostedConnectorTransport for HttpHostedConnectorTransport {
             "INVALID_RESPONSE",
             "The connector gateway returned no result.",
         ))
+    }
+
+    async fn search_connectors(
+        &self,
+        use_cases: &[String],
+        settings: &ConnectorSettings,
+    ) -> Result<(Vec<ConnectorGroup>, bool), ConnectorReadError> {
+        self.search_connectors_batch(use_cases, settings)
+            .await
+            .map_err(hosted_search_read_error)
+    }
+}
+
+/// Convert a hosted search failure into a connector read error, keeping the
+/// batch-bound validation failure distinct from an unavailable portal.
+fn hosted_search_read_error(error: HermesError) -> ConnectorReadError {
+    match error {
+        HermesError::Validation(message) => ConnectorReadError::new("INVALID_REQUEST", message),
+        other => ConnectorReadError::new("CONNECTORS_UNAVAILABLE", other.to_string()),
     }
 }
 
@@ -2471,12 +2517,116 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert!(groups[0].is_connectors_degraded());
 
-        let too_many: Vec<String> = (0..=MAX_QUERIES).map(|index| format!("q{index}")).collect();
+        let too_many: Vec<String> = (0..=MAX_QUERIES_PER_CALL)
+            .map(|index| format!("q{index}"))
+            .collect();
         let error = transport
             .search_connectors(&too_many, &ConnectorSettings::default())
             .await
             .unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn hosted_search_enforces_the_seven_query_bound_before_any_request() {
+        use std::sync::Arc;
+
+        use axum::{Router, extract::Json as AxumJson, routing::post};
+        use tokio::sync::Mutex;
+
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let state = requests.clone();
+        let app = Router::new().route(
+            "/api/v1/connectors/search",
+            post(move |AxumJson(body): AxumJson<Value>| {
+                let state = state.clone();
+                async move {
+                    let use_cases =
+                        if let Some(items) = body.get("useCases").and_then(Value::as_array) {
+                            items.clone()
+                        } else {
+                            Vec::new()
+                        };
+                    state.lock().await.push(body);
+                    let results: Vec<Value> = use_cases
+                        .iter()
+                        .enumerate()
+                        .map(|(index, use_case)| {
+                            json!({"index": index, "useCase": use_case, "tools": []})
+                        })
+                        .collect();
+                    AxumJson(json!({"results": results}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let transport = HttpHostedConnectorTransport::new(
+            &format!("http://127.0.0.1:{}/", address.port()),
+            "token",
+        )
+        .unwrap();
+
+        // A full seven-query batch is sent once and answered group per query.
+        let seven: Vec<String> = (0..MAX_QUERIES_PER_CALL)
+            .map(|index| format!("q{index}"))
+            .collect();
+        let (groups, hosted_failure) = transport
+            .search_connectors(&seven, &ConnectorSettings::default())
+            .await
+            .unwrap();
+        assert!(!hosted_failure);
+        assert_eq!(groups.len(), MAX_QUERIES_PER_CALL);
+        assert!(groups.iter().all(|group| group.degraded.is_empty()));
+        assert_eq!(requests.lock().await.len(), 1);
+
+        // An eight-query batch is rejected upfront without any further request.
+        let eight: Vec<String> = (0..=MAX_QUERIES_PER_CALL)
+            .map(|index| format!("q{index}"))
+            .collect();
+        let error = transport
+            .search_connectors(&eight, &ConnectorSettings::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)));
+        assert_eq!(
+            requests.lock().await.len(),
+            1,
+            "the oversized batch must never reach the portal"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn trait_search_connectors_defaults_to_unsupported_and_validates_upfront() {
+        let fake = FakeHosted {
+            listings: std::sync::Mutex::new(Vec::new()),
+            executed: std::sync::Mutex::new(Vec::new()),
+        };
+        let error = fake
+            .search_connectors(&["send mail".to_owned()], &ConnectorSettings::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED");
+
+        // Port 9 refuses connections, so a validation failure proves no
+        // request was attempted for the oversized batch.
+        let http = HttpHostedConnectorTransport::new("http://127.0.0.1:9/", "token").unwrap();
+        let too_many: Vec<String> = (0..=MAX_QUERIES_PER_CALL)
+            .map(|index| format!("q{index}"))
+            .collect();
+        let error = <HttpHostedConnectorTransport as HostedConnectorTransport>::search_connectors(
+            &http,
+            &too_many,
+            &ConnectorSettings::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "INVALID_REQUEST");
+        assert!(error.message.contains("batch exceeds maximum size"));
     }
 
     #[tokio::test]

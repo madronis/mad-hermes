@@ -11,7 +11,7 @@ pub mod compaction_state;
 pub mod compressor;
 pub mod deferred_send;
 pub mod delegate;
-pub mod delegate_waves;
+pub mod delegate_batch;
 pub mod dispatch_receipts;
 pub mod engine;
 pub mod error_surface;
@@ -69,12 +69,10 @@ pub use delegate::{
     run_subagent_with_receipt_and_secrets, run_subagents_parallel,
     run_subagents_parallel_with_secrets, validate_subagent_output_schema,
 };
-pub use delegate_waves::{
-    FailFastTrigger, FanoutCall, FanoutCallOutcome, FanoutControl, FanoutManifest,
-    FanoutRosterEntry, FanoutStop, FanoutTaskIdentity, FanoutTaskOutcome, FanoutTaskSpec,
-    FanoutTaskStatus, FanoutTerminal, FanoutWorkerContext, FanoutWorkerOutcome,
-    MAX_FANOUT_GOAL_BYTES, MAX_FANOUT_IDENTIFIER_BYTES, MAX_FANOUT_TEXT_CHARS, ValidatedFanout,
-    spawn_fanout, spawn_fanout_with_config,
+pub use delegate_batch::{
+    FanoutCallOutcome, FanoutTaskIdentity, FanoutTaskOutcome, FanoutTaskStatus, FanoutTerminal,
+    MAX_FANOUT_GOAL_BYTES, MAX_FANOUT_IDENTIFIER_BYTES, MAX_FANOUT_TEXT_CHARS,
+    refuse_overlong_task_list,
 };
 pub use dispatch_receipts::{
     Admission, AutoResumePolicy, AutoResumeReceipt, AutoResumeVerdict, ClaimOutcome,

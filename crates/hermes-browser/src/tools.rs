@@ -706,14 +706,18 @@ impl BrowserTool {
         };
         let max_items =
             optional_usize(args, "max_items")?.unwrap_or(crate::page_refs::DEFAULT_PAGE_LIST_ITEMS);
-        let listing = crate::page_refs::page_list_with_limit(
-            self.ensure_transport(ctx.session_id.as_str(), &tab)
-                .await?
-                .as_ref(),
-            find,
-            max_items,
-        )
-        .await?;
+        let listing = if let Some(dialog) = self.absorbed_dialog_notice(ctx.session_id.as_str()) {
+            dialog
+        } else {
+            crate::page_refs::page_list_with_limit(
+                self.ensure_transport(ctx.session_id.as_str(), &tab)
+                    .await?
+                    .as_ref(),
+                find,
+                max_items,
+            )
+            .await?
+        };
         self.redacted_output(
             json!({
                 "action": "page_list",
@@ -729,13 +733,17 @@ impl BrowserTool {
         ensure_fields(args, &["action", "tab", "ref"])?;
         let tab = tab_name(args)?;
         let reference = required_string(args, "ref")?;
-        let report = crate::page_refs::click_ref(
-            self.ensure_transport(ctx.session_id.as_str(), &tab)
-                .await?
-                .as_ref(),
-            reference,
-        )
-        .await?;
+        let report = if let Some(dialog) = self.absorbed_dialog_notice(ctx.session_id.as_str()) {
+            format!("{reference} was not clicked\n{dialog}")
+        } else {
+            crate::page_refs::click_ref(
+                self.ensure_transport(ctx.session_id.as_str(), &tab)
+                    .await?
+                    .as_ref(),
+                reference,
+            )
+            .await?
+        };
         self.redacted_output(
             json!({
                 "action": "click_ref",
@@ -760,14 +768,18 @@ impl BrowserTool {
                 "'text' exceeds {MAX_DOM_SNAPSHOT_CHARS} bytes"
             )));
         }
-        let report = crate::page_refs::fill_ref(
-            self.ensure_transport(ctx.session_id.as_str(), &tab)
-                .await?
-                .as_ref(),
-            reference,
-            text,
-        )
-        .await?;
+        let report = if let Some(dialog) = self.absorbed_dialog_notice(ctx.session_id.as_str()) {
+            format!("{reference} was not filled\n{dialog}")
+        } else {
+            crate::page_refs::fill_ref(
+                self.ensure_transport(ctx.session_id.as_str(), &tab)
+                    .await?
+                    .as_ref(),
+                reference,
+                text,
+            )
+            .await?
+        };
         self.redacted_output(
             json!({
                 "action": "fill_ref",
@@ -961,6 +973,15 @@ impl BrowserTool {
             }),
             ctx,
         )
+    }
+
+    fn absorbed_dialog_notice(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .dialog_registry()
+            .pending_dialogs(session_id)
+            .into_iter()
+            .next()
+            .map(|dialog| crate::page_refs::dialog_line(&dialog))
     }
 
     fn redacted_output(&self, value: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -2896,6 +2917,9 @@ pub(crate) fn scrub_url_credentials(message: &str) -> String {
 }
 
 pub(crate) fn scrub_url_value(value: &str) -> String {
+    if value == "about:blank" {
+        return "about:blank".to_owned();
+    }
     match Url::parse(value) {
         Ok(mut url) if url.host_str().is_some() => {
             if url.set_username("").is_err() || url.set_password(None).is_err() {
@@ -4817,6 +4841,11 @@ mod tests {
         assert!(!rendered.contains("q=1"), "{rendered}");
         assert!(rendered.contains("https://one.invalid"), "{rendered}");
         assert!(rendered.contains("https://two.invalid:8443"), "{rendered}");
+    }
+
+    #[test]
+    fn scrub_url_value_preserves_about_blank() {
+        assert_eq!(scrub_url_value("about:blank"), "about:blank");
     }
 
     #[test]

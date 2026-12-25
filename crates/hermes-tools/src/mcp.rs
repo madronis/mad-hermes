@@ -1458,6 +1458,150 @@ impl McpClient for McpHttpClient {
     }
 }
 
+/// Environment key carrying the spawn tag that identifies one MCP stdio child.
+///
+/// Every client spawn receives a tag of its own, so a child is known by a value only
+/// its own transport received, never by its timing or by its command line.
+pub const MCP_STDIO_SPAWN_ID_ENV: &str = "HERMES_MCP_SPAWN_ID";
+
+/// Largest child environment read from `/proc`; a larger one is read only in part.
+const MAX_CHILD_ENVIRONMENT_BYTES: u64 = 256 * 1024;
+
+/// Waits between reads of a child environment that came back empty.
+///
+/// Linux can expose an empty environment while the child is still in `exec`. One
+/// budget of these delays is shared by every candidate of one spawn.
+const CHILD_ENVIRONMENT_RETRY_DELAYS: &[Duration] = &[
+    Duration::ZERO,
+    Duration::from_millis(5),
+    Duration::from_millis(20),
+    Duration::from_millis(50),
+];
+
+/// Unique tag of one stdio spawn, carried only by the child that spawn started.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StdioSpawnTag(String);
+
+impl StdioSpawnTag {
+    /// A tag no earlier spawn received.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(uuid::Uuid::new_v4().simple().to_string())
+    }
+
+    /// The tag exactly as it appears in the child's environment.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for StdioSpawnTag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One stdio child, identified by the spawn tag only its own transport received.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StdioChild {
+    pid: u32,
+    spawn_tag: StdioSpawnTag,
+}
+
+impl StdioChild {
+    /// Process id of the child.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Tag carried by this child and by no other.
+    #[must_use]
+    pub fn spawn_tag(&self) -> &StdioSpawnTag {
+        &self.spawn_tag
+    }
+}
+
+/// The children of one stdio spawn, among the processes that appeared since `before`.
+///
+/// A process belongs to the spawn only when its environment carries `spawn_tag`.
+/// `environment` returns the environment it could read of one process, or `None`
+/// when it could read none, which is never proof of ownership. An empty environment
+/// is read again after each delay of `CHILD_ENVIRONMENT_RETRY_DELAYS`, handing each
+/// delay to `pause` first; `pause` should sleep on a blocking worker. Nothing is
+/// claimed unless exactly one candidate carries the tag, and the candidates are never
+/// widened: a process that appears later is not this spawn's.
+pub fn claim_stdio_children(
+    before: &BTreeSet<u32>,
+    spawn_tag: &StdioSpawnTag,
+    candidates: impl FnOnce() -> BTreeSet<u32>,
+    mut environment: impl FnMut(u32) -> Option<BTreeMap<String, String>>,
+    mut pause: impl FnMut(Duration),
+) -> BTreeSet<u32> {
+    let appeared = candidates();
+    let mut pending = appeared
+        .difference(before)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut matched = BTreeSet::new();
+    for delay in CHILD_ENVIRONMENT_RETRY_DELAYS {
+        if pending.is_empty() {
+            break;
+        }
+        if !delay.is_zero() {
+            pause(*delay);
+        }
+        pending = pending
+            .into_iter()
+            .filter_map(|pid| match environment(pid) {
+                None => None,
+                Some(vars) if vars.is_empty() => Some(pid),
+                Some(vars) => {
+                    if vars
+                        .get(MCP_STDIO_SPAWN_ID_ENV)
+                        .is_some_and(|tag| tag.as_str() == spawn_tag.as_str())
+                    {
+                        matched.insert(pid);
+                    }
+                    None
+                }
+            })
+            .collect();
+    }
+    if matched.len() == 1 {
+        matched
+    } else {
+        BTreeSet::new()
+    }
+}
+
+/// Environment of process `pid`, read from `/proc`.
+///
+/// `None` means the environment could not be read, which is no proof that the process
+/// belongs to any spawn. A process without an environment reads as an empty map, and
+/// one larger than `MAX_CHILD_ENVIRONMENT_BYTES` is read only in part.
+#[cfg(target_os = "linux")]
+pub fn proc_child_environment(pid: u32) -> Option<BTreeMap<String, String>> {
+    use std::io::Read;
+
+    let path = format!("/proc/{pid}/environ");
+    let file = std::fs::File::open(path).ok()?;
+    let mut bounded = file.take(MAX_CHILD_ENVIRONMENT_BYTES);
+    let mut bytes = Vec::new();
+    bounded.read_to_end(&mut bytes).ok()?;
+    Some(parse_child_environment(&bytes))
+}
+
+/// Split a `KEY=VALUE` environment, as `/proc` carries it, into its entries.
+fn parse_child_environment(bytes: &[u8]) -> BTreeMap<String, String> {
+    String::from_utf8_lossy(bytes)
+        .split('\0')
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
+
 /// Persistent newline-delimited JSON-RPC MCP client over a child process.
 pub struct McpStdioClient {
     command: String,
@@ -1496,6 +1640,8 @@ struct StdioSession {
     /// Set only after `initialize` and `notifications/initialized` succeed on
     /// this exact child, so dropping a failed session resets initialization.
     initialized: bool,
+    /// Identity of the child this session started, by its spawn tag.
+    identity: StdioChild,
 }
 
 impl Drop for StdioSession {
@@ -1634,6 +1780,9 @@ impl McpStdioClient {
             .iter()
             .filter_map(|key| std::env::var_os(*key).map(|value| (*key, value)));
         apply_stdio_environment(&mut process, &self.environment, inherited);
+        let spawn_tag = StdioSpawnTag::new();
+        // Set last, so a configured entry can never choose the identity of a spawn.
+        process.env(MCP_STDIO_SPAWN_ID_ENV, spawn_tag.as_str());
         #[cfg(unix)]
         process.process_group(0);
         let mut child = process
@@ -1665,12 +1814,25 @@ impl McpStdioClient {
             ));
         };
         Ok(StdioSession {
+            identity: StdioChild {
+                pid: child.id().unwrap_or_default(),
+                spawn_tag,
+            },
             child,
             pgid,
             stdin,
             stdout: BufReader::new(stdout),
             initialized: false,
         })
+    }
+
+    /// Identity of the tagged child of the live session, if the session has started one.
+    pub async fn stdio_child(&self) -> Option<StdioChild> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .map(|session| session.identity.clone())
     }
 
     async fn request_on_session(
@@ -4129,7 +4291,12 @@ sleep 60
         let pid = child.id().unwrap().to_string();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
+        let identity = StdioChild {
+            pid: child.id().unwrap(),
+            spawn_tag: StdioSpawnTag::new(),
+        };
         drop(StdioSession {
+            identity,
             child,
             pgid: None,
             stdin,

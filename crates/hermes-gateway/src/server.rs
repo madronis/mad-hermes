@@ -59,6 +59,9 @@ use crate::detached::{
 };
 use crate::lost_turn::{BootRecovery, DiscardTiming, LostTurnOutcome, LostTurnRecovery};
 use crate::protocol::{OpenAiChatResponse, PROTOCOL_VERSION};
+use crate::session_notifications::{
+    GATEWAY_STORE_PROFILE, GatewayNotificationService, LiveSession,
+};
 use crate::telegram_poller::TelegramPollerHealth;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -2367,6 +2370,8 @@ pub(crate) struct RuntimeState {
     pub(crate) agent: Arc<dyn GatewayAgent>,
     delivery_ledger: Option<Arc<Mutex<DurableDeliveryLedger>>>,
     pub(crate) store: Arc<StateStore>,
+    /// Session notification ownership service shared by every gateway surface.
+    pub(crate) notifications: Arc<GatewayNotificationService>,
     pub(crate) cron: Arc<CronScheduler>,
     _coordinator: Option<Arc<crate::guard::SessionTurnCoordinator>>,
     pub(crate) pairing: Arc<Mutex<PairingGate>>,
@@ -2476,7 +2481,7 @@ pub(crate) struct WsConnectionState {
 }
 
 impl WsConnectionState {
-    fn new(state: &RuntimeState) -> Self {
+    pub(crate) fn new(state: &RuntimeState) -> Self {
         Self {
             conn_id: NEXT_WS_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             owned_sessions: HashSet::new(),
@@ -2583,6 +2588,11 @@ impl GatewayWriteRefusal {
 }
 
 impl RuntimeState {
+    /// The shared session notification ownership service.
+    pub fn notifications(&self) -> &Arc<GatewayNotificationService> {
+        &self.notifications
+    }
+
     /// Resolve the profile home used by managed-installation checks.
     pub(crate) fn write_guard_home(&self) -> Option<PathBuf> {
         self.hermes_home.clone().or_else(|| {
@@ -5942,6 +5952,15 @@ pub fn build_router_strict_session_create(
     router_from_runtime(runtime_from_gateway(&state, hermes_home, None, true))
 }
 
+fn resolve_state_home(state: &GatewayState, hermes_home: Option<&std::path::Path>) -> Option<PathBuf> {
+    hermes_home.map(std::path::Path::to_path_buf).or_else(|| {
+        state
+            .agent
+            .hermes_home()
+            .map(|home| home.root().to_path_buf())
+    })
+}
+
 fn runtime_from_gateway(
     state: &Arc<GatewayState>,
     hermes_home: Option<PathBuf>,
@@ -6009,18 +6028,16 @@ fn runtime_from_gateway(
             home_assistant_webhook_token.as_ref(),
         ),
     ]));
-    let state_home = hermes_home.clone().or_else(|| {
-        state
-            .agent
-            .hermes_home()
-            .map(|home| home.root().to_path_buf())
-    });
+    let state_home = resolve_state_home(state, hermes_home.as_deref());
     let delivery_ledger = DurableDeliveryLedger::for_home(state_home.clone());
     let local_rooms = crate::rooms::LocalRooms::for_home(state_home);
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
         delivery_ledger,
         store: state.store.clone(),
+        notifications: Arc::new(GatewayNotificationService::for_store(Arc::clone(
+            &state.store,
+        ))),
         cron: state.cron.clone(),
         _coordinator: Some(state.coordinator.clone()),
         pairing: state.pairing.clone(),
@@ -8574,7 +8591,15 @@ async fn handle_ws_request(
                     }
                 };
                 match ensure_session_for_agent(state, &session_id, &request.source, model).await {
-                    Ok(metadata) => to_value(&metadata),
+                    Ok(metadata) => {
+                        // The new tab is live for notification ownership.
+                        state.notifications.open_session(LiveSession::new(
+                            session_id.as_str(),
+                            GATEWAY_STORE_PROFILE,
+                            session_id.as_str(),
+                        ));
+                        to_value(&metadata)
+                    }
                     Err(error) => {
                         if newly_claimed {
                             connection.release_claim(&session_id);
@@ -8615,6 +8640,7 @@ async fn handle_ws_request(
                 Ok(newly_claimed) => match cancel_ws_turn(state, &session_id).await {
                     Ok(_) => {
                         connection.release_claim(&session_id);
+                        state.notifications.close_session(session_id.as_str());
                         Ok(json!({ "session_id": session_id, "closed": true }))
                     }
                     Err(error) => {
@@ -15482,6 +15508,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         agent,
         delivery_ledger,
         store: store.clone(),
+        notifications: Arc::new(GatewayNotificationService::for_store(Arc::clone(&store))),
         cron,
         _coordinator: None,
         pairing,
@@ -15571,6 +15598,7 @@ pub(crate) async fn serve_for_test(
     let runtime = Arc::new(RuntimeState {
         agent,
         delivery_ledger,
+        notifications: Arc::new(GatewayNotificationService::for_store(Arc::clone(&store))),
         store,
         cron,
         _coordinator: None,
@@ -23430,6 +23458,70 @@ mod security_hardening_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ws_session_lifecycle_is_live_in_the_notification_service() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        let mut connection = WsConnectionState::new(&runtime);
+
+        let created = ws_direct_write(
+            &runtime,
+            &mut connection,
+            1,
+            "session.create",
+            json!({"session_id": "notify-tab"}),
+        )
+        .await;
+        assert_eq!(created["result"]["id"], "notify-tab", "{created}");
+        assert!(
+            runtime
+                .notifications()
+                .session("notify-tab")
+                .is_some_and(|tab| tab.session_key() == "notify-tab")
+        );
+
+        // A resumed compression segment anchors the tab on the logical
+        // owner conversation the segment continues.
+        seed_local_segment_conversation(&runtime.store, "local-gw-owner", "bot_room");
+        let resumed = ws_direct_write(
+            &runtime,
+            &mut connection,
+            2,
+            "session.resume",
+            json!({"session_id": "gw-reset-segment"}),
+        )
+        .await;
+        assert_eq!(
+            resumed["result"]["session_id"], "local-gw-owner",
+            "{resumed}"
+        );
+        assert!(
+            runtime
+                .notifications()
+                .session("local-gw-owner")
+                .is_some_and(|tab| tab.session_key() == "local-gw-owner")
+        );
+
+        let closed = ws_direct_write(
+            &runtime,
+            &mut connection,
+            3,
+            "session.close",
+            json!({"session_id": "notify-tab"}),
+        )
+        .await;
+        assert_eq!(
+            closed["result"],
+            json!({"session_id": "notify-tab", "closed": true}),
+            "{closed}"
+        );
+        assert!(runtime.notifications().session("notify-tab").is_none());
     }
 
     #[tokio::test]

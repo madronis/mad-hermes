@@ -520,39 +520,6 @@ impl PreparedCompaction {
         state.rewind_epoch = state.rewind_epoch.saturating_add(1);
     }
 
-    /// Check a held candidate once against the live transcript and drop a
-    /// completed summary or cancel a running pass that no longer matches it.
-    ///
-    /// A candidate the rewind did not touch (the cut landed after its window)
-    /// is kept. The check is one-shot: later pass hooks plan normally.
-    /// Returns whether a held window was inspected.
-    fn check_held(&self, messages: &[Message], session_id: &SessionId) -> bool {
-        let held = {
-            let mut state = lock(&self.state);
-            if !state.unchecked {
-                return false;
-            }
-            state.unchecked = false;
-            state
-                .entry
-                .as_ref()
-                .map(|entry| (entry.window.clone(), entry.pass_id))
-                .or_else(|| {
-                    state
-                        .pending
-                        .as_ref()
-                        .map(|pending| (pending.window.clone(), pending.pass_id))
-                })
-        };
-        let Some((window, pass_id)) = held else {
-            return false;
-        };
-        if !window.matches(messages, session_id, window.compress_start) {
-            self.discard_stale_held(pass_id);
-        }
-        true
-    }
-
     /// Drop the held candidate only while it is still the exact pass `expired`.
     ///
     /// Authorizing by the unique pass id, never by window value, means a pass
@@ -600,9 +567,67 @@ impl PreparedCompaction {
         session_id: &SessionId,
         wait_timeout: Duration,
     ) -> Option<Arc<PendingPass>> {
-        let start_epoch = lock(&self.state).rewind_epoch;
-        self.check_held(messages, session_id);
-        let window = PreparedWindow::plan(messages, session_id)?;
+        self.begin_pass_with_plan(messages, session_id, wait_timeout, PreparedWindow::plan)
+    }
+
+    fn begin_pass_with_plan(
+        &self,
+        messages: &[Message],
+        session_id: &SessionId,
+        wait_timeout: Duration,
+        plan: fn(&[Message], &SessionId) -> Option<PreparedWindow>,
+    ) -> Option<Arc<PendingPass>> {
+        // One lock settles the rewind epoch, the one-shot unchecked marker, and
+        // any candidate already in hand. A matching held window returns without
+        // planning; a stale one is dropped before the only planning attempt.
+        let (start_epoch, held) = {
+            let mut state = lock(&self.state);
+            let start_epoch = state.rewind_epoch;
+            if state.unchecked {
+                state.unchecked = false;
+                let held = state
+                    .entry
+                    .as_ref()
+                    .map(|entry| (entry.window.clone(), entry.pass_id))
+                    .or_else(|| {
+                        state
+                            .pending
+                            .as_ref()
+                            .filter(|pending| !pending.is_finished())
+                            .map(|pending| (pending.window.clone(), pending.pass_id))
+                    });
+                (start_epoch, held)
+            } else {
+                if state.needs_provider_context
+                    || state.entry.is_some()
+                    || state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| !pending.is_finished())
+                {
+                    return None;
+                }
+                (start_epoch, None)
+            }
+        };
+        if let Some((window, pass_id)) = held {
+            if window.matches(messages, session_id, window.compress_start) {
+                return None;
+            }
+            self.discard_stale_held(pass_id);
+        }
+        let window = plan(messages, session_id)?;
+        self.admit_planned_pass(window, start_epoch, wait_timeout)
+    }
+
+    /// Install a planned window only if no rewind or newer work landed while it
+    /// was being planned.
+    fn admit_planned_pass(
+        &self,
+        window: PreparedWindow,
+        start_epoch: u64,
+        wait_timeout: Duration,
+    ) -> Option<Arc<PendingPass>> {
         let mut state = lock(&self.state);
         // A rewind cut the transcript after this plan started: the caller's
         // snapshot may already be stale, so refuse and let the next pass hook
@@ -1475,7 +1500,14 @@ mod tests {
     }
 
     #[test]
-    fn rewind_that_cuts_only_the_tail_keeps_the_candidate_and_checks_once() {
+    fn rewind_that_cuts_only_the_tail_keeps_the_candidate_without_replanning() {
+        static PLAN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counted_plan(messages: &[Message], session_id: &SessionId) -> Option<PreparedWindow> {
+            PLAN_CALLS.fetch_add(1, Ordering::Relaxed);
+            PreparedWindow::plan(messages, session_id)
+        }
+
+        PLAN_CALLS.store(0, Ordering::Relaxed);
         let session_id = session("rewind-tail");
         let candidate = messages(12);
         let prepared = PreparedCompaction::new();
@@ -1494,19 +1526,105 @@ mod tests {
 
         prepared.revalidate();
         assert!(
-            prepared.check_held(&live, &session_id),
-            "the first pass hook inspects the held candidate"
+            prepared
+                .begin_pass_with_plan(&live, &session_id, PREPARED_WAIT_TIMEOUT, counted_plan)
+                .is_none(),
+            "a matching held candidate returns without planning"
         );
-        assert!(
-            !prepared.check_held(&live, &session_id),
-            "later pass hooks do not re-plan or re-check"
-        );
+        assert_eq!(PLAN_CALLS.load(Ordering::Relaxed), 0);
         let state = lock(&prepared.state);
         assert!(state.entry.is_some(), "an untouched candidate is kept");
         assert!(!state.unchecked);
         assert!(state.pending.is_none());
         drop(state);
-        assert!(prepared.begin_pass(&live, &session_id).is_none());
+        assert!(
+            prepared
+                .begin_pass_with_plan(&live, &session_id, PREPARED_WAIT_TIMEOUT, counted_plan)
+                .is_none(),
+            "later pass hooks neither replan nor re-check"
+        );
+        assert_eq!(PLAN_CALLS.load(Ordering::Relaxed), 0);
+        assert!(lock(&prepared.state).entry.is_some());
+    }
+
+    #[test]
+    fn revalidate_during_planning_is_never_lost() {
+        static PLAN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counted_plan(messages: &[Message], session_id: &SessionId) -> Option<PreparedWindow> {
+            PLAN_CALLS.fetch_add(1, Ordering::Relaxed);
+            PreparedWindow::plan(messages, session_id)
+        }
+
+        PLAN_CALLS.store(0, Ordering::Relaxed);
+        let session_id = session("rewind-plan-race");
+        let candidate = messages(12);
+        let prepared = PreparedCompaction::new();
+
+        // Plant a genuinely held candidate over the whole candidate window.
+        let held = prepared
+            .begin_pass(&candidate, &session_id)
+            .expect("held pass");
+        prepared.finish_pass(&held, compressed_outcome(&candidate));
+        assert!(
+            lock(&prepared.state)
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.window == *held.window()),
+            "a compressed candidate is held"
+        );
+
+        // A rewind bumps the epoch and marks the held candidate unchecked, but
+        // a candidate that still matches the live transcript keeps the next
+        // pass hook from replanning.
+        prepared.revalidate();
+        assert_eq!(lock(&prepared.state).rewind_epoch, 1);
+        assert!(
+            prepared
+                .begin_pass_with_plan(&candidate, &session_id, PREPARED_WAIT_TIMEOUT, counted_plan)
+                .is_none(),
+            "a valid held candidate prevents replanning"
+        );
+        assert_eq!(PLAN_CALLS.load(Ordering::Relaxed), 0);
+        let state = lock(&prepared.state);
+        assert!(state.entry.is_some(), "the untouched candidate is kept");
+        assert!(!state.unchecked);
+        assert!(state.pending.is_none());
+        drop(state);
+
+        // Model a rewind that lands between planning and admission: the
+        // epoch captured before planning is invalidated, so admission of the
+        // freshly planned window is refused.
+        let start_epoch = lock(&prepared.state).rewind_epoch;
+        let window = PreparedWindow::plan(&candidate, &session_id).expect("window");
+        prepared.revalidate();
+        assert!(
+            prepared
+                .admit_planned_pass(window, start_epoch, PREPARED_WAIT_TIMEOUT)
+                .is_none(),
+            "an invalidated epoch refuses admission"
+        );
+        let state = lock(&prepared.state);
+        assert!(
+            state.unchecked,
+            "the revalidation survives the refused admission"
+        );
+        assert!(state.pending.is_none());
+        assert!(state.entry.is_some(), "the held candidate survives refusal");
+        drop(state);
+
+        // A rewound transcript no longer matches the held window: the next
+        // hook discards the stale candidate and plans from the live transcript.
+        let rewound = candidate[..candidate.len().saturating_sub(2)].to_vec();
+        let next = prepared
+            .begin_pass_with_plan(&rewound, &session_id, PREPARED_WAIT_TIMEOUT, counted_plan)
+            .expect("the next hook plans from the live transcript");
+        assert_eq!(PLAN_CALLS.load(Ordering::Relaxed), 1);
+        let state = lock(&prepared.state);
+        assert!(state.entry.is_none(), "the stale candidate is discarded");
+        assert!(state.pending.is_some());
+        drop(state);
+        prepared.discard();
+        assert!(next.is_cancelled());
     }
 
     #[test]

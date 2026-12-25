@@ -575,6 +575,7 @@ type CdpSocketStream = futures_util::stream::SplitStream<CdpSocket>;
 /// after the pending entry is claimed but before the response is delivered.
 struct PendingCommand {
     method: String,
+    session_id: Option<String>,
     sender: tokio::sync::oneshot::Sender<CdpCommandResult<Value>>,
 }
 
@@ -650,6 +651,7 @@ struct CdpShared {
     dialog_queue: StdMutex<DialogQueue>,
     auto_dismissed_dialogs: StdMutex<HashMap<String, u64>>,
     attached_sessions: StdMutex<HashMap<String, BTreeSet<String>>>,
+    detached_sessions: StdMutex<BTreeSet<String>>,
     dialog_registry: StdMutex<Option<DialogRegistryBinding>>,
     /// Unique dialog-owner tag of this connection; see
     /// [`NEXT_DIALOG_OWNER_ID`].
@@ -918,6 +920,7 @@ impl CdpClient {
             dialog_queue: StdMutex::new(DialogQueue::new()),
             auto_dismissed_dialogs: StdMutex::new(HashMap::new()),
             attached_sessions: StdMutex::new(HashMap::new()),
+            detached_sessions: StdMutex::new(BTreeSet::new()),
             dialog_registry: StdMutex::new(None),
             dialog_owner_id: NEXT_DIALOG_OWNER_ID.fetch_add(1, Ordering::SeqCst),
             next_dialog_id: AtomicU64::new(1),
@@ -1649,6 +1652,11 @@ impl CdpShared {
                     "CDP WebSocket is already closed".to_owned(),
                 )));
             }
+            if session_id.is_some_and(|session| self.session_is_detached(session)) {
+                return Err(CdpCommandError::before_send(HermesError::Cancelled(
+                    "CDP target detached while handling command".to_owned(),
+                )));
+            }
             if pending.len() >= MAX_IN_FLIGHT_COMMANDS {
                 return Err(CdpCommandError::before_send(HermesError::Conflict(
                     "too many concurrent CDP commands".to_owned(),
@@ -1658,6 +1666,7 @@ impl CdpShared {
                 id,
                 PendingCommand {
                     method: method.to_owned(),
+                    session_id: session_id.map(str::to_owned),
                     sender,
                 },
             );
@@ -1842,6 +1851,18 @@ impl CdpShared {
             Ok(queue) => queue.snapshot(),
             Err(poisoned) => poisoned.into_inner().snapshot(),
         }
+    }
+
+    fn pending_dialogs_for_target(&self, target_id: Option<&str>) -> Vec<PendingDialog> {
+        let targets = target_id.map(|target| self.dialog_targets(target));
+        self.pending_dialogs()
+            .into_iter()
+            .filter(|dialog| {
+                targets
+                    .as_ref()
+                    .is_none_or(|targets| targets.contains(&dialog.target_id))
+            })
+            .collect()
     }
 
     fn enqueue_dialog(&self, dialog: PendingDialog) -> HermesResult<()> {
@@ -2084,6 +2105,72 @@ impl CdpShared {
             children.insert(child.to_owned());
         } else {
             tracing::warn!(parent, "auto-attached CDP child session limit reached");
+        }
+    }
+
+    fn session_is_detached(&self, session_id: &str) -> bool {
+        let detached = match self.detached_sessions.lock() {
+            Ok(detached) => detached,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        detached.contains(session_id)
+    }
+
+    fn record_detached_target(&self, session_id: &str, target_id: Option<&str>) {
+        let mut targets = self.dialog_targets(session_id);
+        targets.extend(target_id.map(str::to_owned));
+        let maximum = MAX_ATTACHED_PARENTS.saturating_mul(MAX_CHILD_SESSIONS_PER_TARGET + 1);
+        let overflow = {
+            let mut detached = match self.detached_sessions.lock() {
+                Ok(detached) => detached,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let additions = targets
+                .iter()
+                .filter(|target| !detached.contains(*target))
+                .count();
+            let overflow = detached.len().saturating_add(additions) > maximum;
+            if !overflow {
+                detached.extend(targets.iter().cloned());
+            }
+            overflow
+        };
+        if overflow {
+            self.terminate(HermesError::Protocol(
+                "CDP detached-target tracking capacity exhausted".to_owned(),
+            ));
+            return;
+        }
+        self.fail_detached_target_commands(&targets);
+        self.reap_target(session_id);
+    }
+
+    fn fail_detached_target_commands(&self, targets: &BTreeSet<String>) {
+        let commands = {
+            let mut pending = match self.pending.lock() {
+                Ok(pending) => pending,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let ids = pending
+                .iter()
+                .filter(|(_, command)| {
+                    command
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|session| targets.contains(session))
+                })
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            ids.into_iter()
+                .filter_map(|id| pending.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for command in commands {
+            let _ = command
+                .sender
+                .send(Err(CdpCommandError::sent(HermesError::Cancelled(
+                    "CDP target detached while handling command".to_owned(),
+                ))));
         }
     }
 
@@ -2585,38 +2672,7 @@ async fn read_socket(mut reader: CdpSocketStream, shared: Weak<CdpShared>) {
         };
         match parse_socket_message(&text) {
             Ok(SocketMessage::Response { id, result }) => {
-                let pending_command = {
-                    let mut pending = match shared.pending.lock() {
-                        Ok(pending) => pending,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    pending.remove(&id)
-                };
-                if let Some(PendingCommand { method, sender }) = pending_command {
-                    if let Err(unsent) = sender.send(result.map_err(CdpCommandError::sent))
-                        && method == "Target.createTarget"
-                    {
-                        // The caller disappeared in the race window after this
-                        // reader claimed the pending id but before the response
-                        // was delivered. The guard cannot see the removal, so
-                        // reap the created target from the unsent result here.
-                        reap_cancelled_create_target(
-                            &shared,
-                            unsent.map_err(CdpCommandError::into_error),
-                        );
-                    }
-                } else if let Some(method) = shared.take_cancelled_command_method(id) {
-                    // The caller was cancelled while awaiting this reply. A late
-                    // `Target.createTarget` result is reaped by closing the
-                    // orphaned target so no browser target is left behind.
-                    if method == "Target.createTarget" {
-                        reap_cancelled_create_target(&shared, result);
-                    }
-                } else if id >= shared.next_id.load(Ordering::SeqCst) {
-                    shared.fail_pending(&CdpCommandError::sent(HermesError::Protocol(format!(
-                        "CDP response id {id} does not match any outstanding request"
-                    ))));
-                }
+                handle_socket_response(&shared, id, result);
             }
             Ok(SocketMessage::Event(InboundMessage::FetchPaused(paused))) => {
                 let request_id = paused.request_id.clone();
@@ -2649,6 +2705,12 @@ async fn read_socket(mut reader: CdpSocketStream, shared: Weak<CdpShared>) {
                     return;
                 }
             }
+            Ok(SocketMessage::Event(InboundMessage::TargetDetached {
+                session_id,
+                target_id,
+            })) => {
+                shared.record_detached_target(&session_id, target_id.as_deref());
+            }
             Ok(SocketMessage::Event(InboundMessage::DialogOpened(opened))) => {
                 handle_dialog_opened(&shared, opened);
             }
@@ -2658,6 +2720,33 @@ async fn read_socket(mut reader: CdpSocketStream, shared: Weak<CdpShared>) {
             Ok(SocketMessage::Event(InboundMessage::Ignored | InboundMessage::Response(_))) => {}
             Err(error) => shared.fail_pending(&CdpCommandError::sent(error)),
         }
+    }
+}
+
+fn handle_socket_response(shared: &Arc<CdpShared>, id: u64, result: HermesResult<Value>) {
+    let pending_command = {
+        let mut pending = match shared.pending.lock() {
+            Ok(pending) => pending,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.remove(&id)
+    };
+    if let Some(PendingCommand { method, sender, .. }) = pending_command {
+        if let Err(unsent) = sender.send(result.map_err(CdpCommandError::sent))
+            && method == "Target.createTarget"
+        {
+            // The caller disappeared after this reader claimed the pending id
+            // but before it delivered the response, so reclaim the new target.
+            reap_cancelled_create_target(shared, unsent.map_err(CdpCommandError::into_error));
+        }
+    } else if let Some(method) = shared.take_cancelled_command_method(id) {
+        if method == "Target.createTarget" {
+            reap_cancelled_create_target(shared, result);
+        }
+    } else if id >= shared.next_id.load(Ordering::SeqCst) {
+        shared.fail_pending(&CdpCommandError::sent(HermesError::Protocol(format!(
+            "CDP response id {id} does not match any outstanding request"
+        ))));
     }
 }
 
@@ -2737,6 +2826,11 @@ pub trait CdpTransport: Send + Sync {
     /// Scripted transports default to an empty queue; real CDP clients retain
     /// at most [`MAX_PENDING_DIALOGS`] entries per connection.
     fn take_pending_dialogs(&self) -> Vec<PendingDialog> {
+        Vec::new()
+    }
+
+    /// Clone dialogs for this target and its children without draining them.
+    fn peek_pending_dialogs(&self) -> Vec<PendingDialog> {
         Vec::new()
     }
 
@@ -3033,7 +3127,13 @@ impl CdpTransport for CdpClient {
     }
 
     async fn page_targets(&self) -> HermesResult<Vec<CdpTarget>> {
-        self.list_targets().await
+        let browser_context_id = self
+            .owned_target
+            .lock()
+            .await
+            .as_ref()
+            .map(|owned| owned.browser_context_id.clone());
+        page_targets_for_context(self, browser_context_id.as_deref()).await
     }
 
     async fn navigate(&self, url: &str) -> HermesResult<Value> {
@@ -3053,10 +3153,19 @@ impl CdpTransport for CdpClient {
 
     fn is_closed(&self) -> bool {
         self.shared.closed.load(Ordering::SeqCst)
+            || self
+                .default_session_id
+                .as_deref()
+                .is_some_and(|session| self.shared.session_is_detached(session))
     }
 
     fn take_pending_dialogs(&self) -> Vec<PendingDialog> {
         self.take_pending_dialogs_for_target(None)
+    }
+
+    fn peek_pending_dialogs(&self) -> Vec<PendingDialog> {
+        self.shared
+            .pending_dialogs_for_target(self.default_session_id.as_deref())
     }
 
     fn dialog_target_id(&self) -> Option<&str> {
@@ -3403,6 +3512,46 @@ struct RawTargetInfo {
     opener_id: Option<String>,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+}
+
+async fn page_targets_for_context(
+    client: &CdpClient,
+    browser_context_id: Option<&str>,
+) -> HermesResult<Vec<CdpTarget>> {
+    let response = client
+        .command_with_session(None, "Target.getTargets", json!({}))
+        .await?;
+    decode_page_targets(response, browser_context_id)
+}
+
+fn decode_page_targets(
+    response: Value,
+    browser_context_id: Option<&str>,
+) -> HermesResult<Vec<CdpTarget>> {
+    let infos: RawTargetInfos = serde_json::from_value(response).map_err(|error| {
+        let detail = sanitize_cdp_error_text(&error.to_string());
+        HermesError::Protocol(format!("invalid CDP Target.getTargets response: {detail}"))
+    })?;
+    Ok(infos
+        .target_infos
+        .into_iter()
+        .filter(|info| {
+            info.kind == "page"
+                && browser_context_id
+                    .is_none_or(|expected| info.browser_context_id.as_deref() == Some(expected))
+        })
+        .map(|info| CdpTarget {
+            id: info.target_id,
+            kind: info.kind,
+            title: crate::url_policy::redact_display_text(&info.title),
+            url: redact_target_url(&info.url),
+            web_socket_debugger_url: None,
+        })
+        .collect())
 }
 
 async fn create_and_attach_target(
@@ -3890,7 +4039,7 @@ impl CdpTransport for CdpTargetTransport {
     }
 
     async fn page_targets(&self) -> HermesResult<Vec<CdpTarget>> {
-        self.context.client.list_targets().await
+        page_targets_for_context(&self.context.client, Some(&self.context.browser_context_id)).await
     }
 
     async fn navigate(&self, url: &str) -> HermesResult<Value> {
@@ -3916,13 +4065,31 @@ impl CdpTransport for CdpTargetTransport {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst) || self.context.client.is_closed()
+        self.closed.load(Ordering::SeqCst)
+            || self.context.client.is_closed()
+            || self
+                .context
+                .client
+                .shared
+                .session_is_detached(&self.cdp_session_id)
+            || self
+                .context
+                .client
+                .shared
+                .session_is_detached(&self.target_id)
     }
 
     fn take_pending_dialogs(&self) -> Vec<PendingDialog> {
         self.context
             .client
             .take_pending_dialogs_for_target(Some(&self.cdp_session_id))
+    }
+
+    fn peek_pending_dialogs(&self) -> Vec<PendingDialog> {
+        self.context
+            .client
+            .shared
+            .pending_dialogs_for_target(Some(&self.cdp_session_id))
     }
 
     fn dialog_target_id(&self) -> Option<&str> {
@@ -4509,6 +4676,10 @@ enum InboundMessage {
         parent_session_id: Option<String>,
         browser_context_id: Option<String>,
     },
+    TargetDetached {
+        session_id: String,
+        target_id: Option<String>,
+    },
     DialogOpened(DialogOpenedEvent),
     DialogClosed {
         session_id: Option<String>,
@@ -4642,6 +4813,27 @@ fn parse_socket_message(text: &str) -> HermesResult<SocketMessage> {
             browser_context_id,
         }));
     }
+    if message.method.as_deref() == Some("Target.detachedFromTarget")
+        && let Some(session_id) = message
+            .params
+            .as_ref()
+            .and_then(|params| params.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|session_id| !session_id.trim().is_empty())
+    {
+        let target_id = message
+            .params
+            .as_ref()
+            .and_then(|params| params.get("targetId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|target_id| !target_id.is_empty())
+            .map(str::to_owned);
+        return Ok(SocketMessage::Event(InboundMessage::TargetDetached {
+            session_id: session_id.to_owned(),
+            target_id,
+        }));
+    }
     Ok(SocketMessage::Event(InboundMessage::Ignored))
 }
 
@@ -4711,6 +4903,7 @@ fn parse_response(text: &str, expected_id: u64) -> HermesResult<Option<Value>> {
         InboundMessage::Response(value) => Ok(Some(value)),
         InboundMessage::FetchPaused(_)
         | InboundMessage::TargetAttached { .. }
+        | InboundMessage::TargetDetached { .. }
         | InboundMessage::DialogOpened(_)
         | InboundMessage::DialogClosed { .. }
         | InboundMessage::Ignored => Ok(None),
@@ -5335,6 +5528,89 @@ mod tests {
     }
 
     #[test]
+    fn page_target_decoding_keeps_same_context_popups_only() {
+        let response = json!({
+            "targetInfos": [
+                {"targetId": "page-a", "type": "page", "browserContextId": "ctx-a", "title": "Main", "url": "https://example.test/start?secret=hidden"},
+                {"targetId": "popup-a", "type": "page", "browserContextId": "ctx-a", "openerId": "page-a", "title": "Popup", "url": "https://example.test/popup"},
+                {"targetId": "page-b", "type": "page", "browserContextId": "ctx-b", "title": "Other", "url": "https://other.test/private"},
+                {"targetId": "worker-a", "type": "worker", "browserContextId": "ctx-a", "url": "https://example.test/worker"}
+            ]
+        });
+        let pages = decode_page_targets(response, Some("ctx-a")).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].id, "page-a");
+        assert_eq!(pages[1].id, "popup-a");
+        assert_eq!(pages[0].url, "https://example.test/start");
+        assert!(!pages.iter().any(|page| page.url.contains("other.test")));
+        assert!(pages.iter().all(|page| page.kind == "page"));
+    }
+
+    #[test]
+    fn detached_target_event_parses_session_and_target_ids() {
+        let mut ignored = BTreeSet::new();
+        let detached = parse_inbound_message(
+            r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"child-1","targetId":"target-1"}}"#,
+            7,
+            &mut ignored,
+        )
+        .unwrap();
+        assert!(matches!(
+            detached,
+            InboundMessage::TargetDetached {
+                session_id,
+                target_id: Some(target_id),
+            } if session_id == "child-1" && target_id == "target-1"
+        ));
+        let malformed = parse_inbound_message(
+            r#"{"method":"Target.detachedFromTarget","params":{"targetId":"target-1"}}"#,
+            7,
+            &mut ignored,
+        )
+        .unwrap();
+        assert!(matches!(malformed, InboundMessage::Ignored));
+    }
+
+    #[test]
+    fn detach_fails_only_matching_inflight_commands() {
+        let shared = shared_for_dialog_routing();
+        shared.record_attached_session(Some("root"), "child");
+        let (detached_sender, mut detached_receiver) = tokio::sync::oneshot::channel();
+        let (other_sender, _other_receiver) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = shared.pending.lock().unwrap();
+            pending.insert(
+                8,
+                PendingCommand {
+                    method: "Runtime.evaluate".to_owned(),
+                    session_id: Some("child".to_owned()),
+                    sender: detached_sender,
+                },
+            );
+            pending.insert(
+                9,
+                PendingCommand {
+                    method: "Target.getTargets".to_owned(),
+                    session_id: None,
+                    sender: other_sender,
+                },
+            );
+        }
+        shared.record_detached_target("child", Some("target-1"));
+        let error = detached_receiver.try_recv().unwrap().unwrap_err();
+        assert!(
+            error
+                .error
+                .to_string()
+                .contains("detached while handling command")
+        );
+        assert!(shared.session_is_detached("child"));
+        assert!(shared.session_is_detached("target-1"));
+        assert!(shared.pending.lock().unwrap().contains_key(&9));
+        assert!(!shared.pending.lock().unwrap().contains_key(&8));
+    }
+
+    #[test]
     fn dom_truncation_preserves_utf8_and_limit() {
         let text = truncate_chars(&"é".repeat(100), 20);
         assert_eq!(text.chars().count(), 20);
@@ -5537,6 +5813,7 @@ mod tests {
             dialog_queue: StdMutex::new(DialogQueue::new()),
             auto_dismissed_dialogs: StdMutex::new(HashMap::new()),
             attached_sessions: StdMutex::new(HashMap::new()),
+            detached_sessions: StdMutex::new(BTreeSet::new()),
             dialog_registry: StdMutex::new(None),
             dialog_owner_id: NEXT_DIALOG_OWNER_ID.fetch_add(1, Ordering::SeqCst),
             next_dialog_id: AtomicU64::new(1),
@@ -8591,6 +8868,7 @@ mod tests {
                 7,
                 PendingCommand {
                     method: "Target.createTarget".to_owned(),
+                    session_id: None,
                     sender: create_sender,
                 },
             );
@@ -8598,6 +8876,7 @@ mod tests {
                 8,
                 PendingCommand {
                     method: "Hermes.ping".to_owned(),
+                    session_id: None,
                     sender: other_sender,
                 },
             );
@@ -8621,6 +8900,7 @@ mod tests {
             9,
             PendingCommand {
                 method: "Target.createTarget".to_owned(),
+                session_id: None,
                 sender: closed_sender,
             },
         );

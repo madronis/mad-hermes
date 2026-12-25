@@ -75,6 +75,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
@@ -140,6 +142,16 @@ const RAW_OVERFLOW_GUARD_BYTES: usize = 4096;
 /// Directory created under the workspace root to hold per-session scratch
 /// directories.
 const SCRATCH_DIR_NAME: &str = "hermes-kernel-sessions";
+
+/// Directory created under the workspace root to keep full outputs that were
+/// too large for one inline result.
+const SPILL_DIR_NAME: &str = ".hermes-kernel-spills";
+
+/// Width at or above which `read_file` cuts one physical line.
+const SAVED_OUTPUT_LINE_WIDTH: usize = 2_000;
+
+/// Characters returned by the suggested `execute_code` paging slice.
+const SAVED_OUTPUT_SLICE_CHARS: usize = 12_000;
 
 /// Grace period for draining stream readers after a child reaches a terminal
 /// state; readers still live afterwards (for example when the snippet left a
@@ -346,6 +358,87 @@ pub struct CodeExecutionOutput {
     pub truncated: bool,
     /// Language the snippet was executed as.
     pub language: CodeLanguage,
+    /// Path where the full redacted standard output was saved when capture
+    /// truncated it and the spill could be published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_spill_path: Option<String>,
+    /// Human-readable notice explaining where the full output went and how to
+    /// page lines that `read_file` would cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Nested tool call that had not answered when this execution ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_in_flight: Option<String>,
+    /// Warning that the tool named by [`Self::tool_in_flight`] may already
+    /// have taken effect and may still be running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_in_flight_note: Option<String>,
+}
+
+/// Tracks one nested tool call so teardown can name a call it left unanswered.
+///
+/// Call [`Self::start`] before dispatching the nested tool and
+/// [`Self::finish`] only after the answer is recorded. A snapshot taken before
+/// teardown therefore still names a call whose answer raced the teardown,
+/// which is exactly when re-running it could duplicate an effect.
+#[derive(Debug, Default)]
+pub struct NestedToolCalls {
+    in_flight: Option<String>,
+}
+
+impl NestedToolCalls {
+    /// Create an empty tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { in_flight: None }
+    }
+
+    /// Record that `tool` was dispatched and has not answered yet.
+    pub fn start(&mut self, tool: impl Into<String>) {
+        self.in_flight = Some(tool.into());
+    }
+
+    /// Clear the tracked call after its answer has been recorded.
+    pub fn finish(&mut self) {
+        self.in_flight = None;
+    }
+
+    /// The unanswered call as of this read, if any.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<String> {
+        self.in_flight.clone()
+    }
+
+    /// Snapshot the unanswered call before teardown and shape its result
+    /// fields. Successful executions never report a call in flight.
+    #[must_use]
+    pub fn take_fields(&self, succeeded: bool) -> BTreeMap<&'static str, String> {
+        if succeeded {
+            return BTreeMap::new();
+        }
+        in_flight_fields(self.in_flight.as_deref())
+    }
+}
+
+/// Result fields naming a nested tool call a torn-down cell left unanswered.
+///
+/// `tool_calls_made` counts answered calls only; this helper supplies the
+/// separate name and effect warning for a dispatched call whose answer never
+/// arrived.
+#[must_use]
+pub fn in_flight_fields(tool: Option<&str>) -> BTreeMap<&'static str, String> {
+    let Some(tool) = tool.filter(|tool| !tool.is_empty()) else {
+        return BTreeMap::new();
+    };
+    let mut fields = BTreeMap::new();
+    fields.insert("tool_in_flight", tool.to_owned());
+    fields.insert(
+        "tool_in_flight_note",
+        format!(
+            "A {tool} call had not returned when this cell ended. It may have taken effect and may still be running; check its effects before repeating it."
+        ),
+    );
+    fields
 }
 
 #[derive(Default)]
@@ -566,10 +659,19 @@ impl CodeExecutionKernel {
                 session.take(),
             )
             .await?;
-            let (stdout, stdout_truncated) =
-                finish_stream(&captured.stdout_sink, max_output_bytes, secrets);
+            let (stdout, stdout_truncated, stdout_full) =
+                finish_stream_with_full(&captured.stdout_sink, max_output_bytes, secrets);
             let (stderr_text, stderr_truncated) =
                 finish_stream(&captured.stderr_sink, max_output_bytes, secrets);
+            let (stdout_spill_path, warning) = stdout_full.map_or((None, None), |full| {
+                publish_stdout_spill(&self.workspace_root, &session_dir, &full).map_or(
+                    (None, None),
+                    |path| {
+                        let warning = saved_output_warning(&path, &full);
+                        (Some(path), Some(warning))
+                    },
+                )
+            });
             let mut stderr = stderr_text;
             if captured.timed_out {
                 let marker = format!(
@@ -602,6 +704,10 @@ impl CodeExecutionKernel {
                 duration_ms: captured.duration_ms,
                 truncated: stdout_truncated || stderr_truncated,
                 language,
+                stdout_spill_path,
+                warning,
+                tool_in_flight: None,
+                tool_in_flight_note: None,
             })
         }
         .await;
@@ -2786,6 +2892,17 @@ fn finish_stream(
     max_output_bytes: usize,
     secrets: Option<&SecretScope>,
 ) -> (String, bool) {
+    let (effective, overflowed) = redacted_stream(sink, secrets);
+    let (captured, truncated) = capture_bounded(effective.as_bytes(), max_output_bytes);
+    (captured, truncated || overflowed)
+}
+
+/// Redacted stream text before the inline capture bound is applied.
+///
+/// The returned text is the complete retained stream when it did not overflow
+/// the raw ceiling, or the guarded retained window when it did. The bool says
+/// whether the raw stream overflowed.
+fn redacted_stream(sink: &Mutex<CapturedStream>, secrets: Option<&SecretScope>) -> (String, bool) {
     // A panic in a concurrent stream reader poisons this lock but leaves the
     // already-captured bytes intact; recovering the guard keeps that output
     // from being silently discarded.
@@ -2795,13 +2912,143 @@ fn finish_stream(
     };
     let raw = String::from_utf8_lossy(&capture.retained);
     let redacted = Redactor::redact_text(&raw, secrets);
-    let effective = if capture.overflow {
-        trim_overflow_tail(&redacted, overflow_guard_bytes(secrets))
+    if capture.overflow {
+        (
+            trim_overflow_tail(&redacted, overflow_guard_bytes(secrets)).to_owned(),
+            true,
+        )
     } else {
-        redacted.as_str()
-    };
+        (redacted, false)
+    }
+}
+
+/// Capture one stream and retain the full redacted text when the inline bound
+/// truncates it, so the caller can publish a spill before teardown.
+fn finish_stream_with_full(
+    sink: &Mutex<CapturedStream>,
+    max_output_bytes: usize,
+    secrets: Option<&SecretScope>,
+) -> (String, bool, Option<String>) {
+    let (effective, overflowed) = redacted_stream(sink, secrets);
     let (captured, truncated) = capture_bounded(effective.as_bytes(), max_output_bytes);
-    (captured, truncated || capture.overflow)
+    let truncated = truncated || overflowed;
+    let full = truncated.then_some(effective);
+    (captured, truncated, full)
+}
+
+/// Advice appended to a saved-output notice.
+///
+/// The usual guidance names `read_file` paging. When any physical line is
+/// wider than `read_file` returns, offset paging cannot reach the rest of that
+/// line, so the advice switches to an `execute_code` slice that reads the
+/// saved file directly and can advance its range. The text is inspected
+/// without unescaping anything, so literal Windows paths stay literal.
+#[must_use]
+pub fn saved_output_advice(path: &str, text: Option<&str>) -> String {
+    let advice =
+        format!("page it with read_file(path=\"{path}\", offset=...) instead of re-running.");
+    let overlong = match text {
+        Some(text) => has_overlong_line(text),
+        None => file_has_overlong_line(Path::new(path)),
+    };
+    if !overlong {
+        return advice;
+    }
+    let source = if path.starts_with('~') {
+        format!(
+            "__import__('os').path.expanduser({})",
+            python_string_literal(path)
+        )
+    } else {
+        python_string_literal(path)
+    };
+    format!(
+        "it has lines over {} characters, which read_file cuts and offset cannot reach. Instead of re-running, use execute_code: print(open({source}, encoding=\"utf-8-sig\", newline=\"\").read()[0:{}]) and advance the range.",
+        grouped_thousands(SAVED_OUTPUT_LINE_WIDTH),
+        SAVED_OUTPUT_SLICE_CHARS
+    )
+}
+
+/// The warning that accompanies a published stdout spill.
+fn saved_output_warning(path: &str, text: &str) -> String {
+    format!(
+        "execute_code stdout was truncated (head/tail shown); the script did run. FULL output saved to {path} - {}",
+        saved_output_advice(path, Some(text))
+    )
+}
+
+/// Whether any LF-separated line (ignoring a trailing CR) is wider than
+/// `read_file` returns.
+fn has_overlong_line(text: &str) -> bool {
+    text.split('\n').any(|line| {
+        line.strip_suffix('\r').unwrap_or(line).chars().count() > SAVED_OUTPUT_LINE_WIDTH
+    })
+}
+
+/// Whether any line of an on-disk spill is wider than `read_file` returns.
+fn file_has_overlong_line(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(read) = reader.read_line(&mut line) else {
+            return false;
+        };
+        if read == 0 {
+            return false;
+        }
+        let body = line.strip_suffix('\n').unwrap_or(line.as_str());
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        if body.chars().count() > SAVED_OUTPUT_LINE_WIDTH {
+            return true;
+        }
+    }
+}
+
+/// Group an integer with commas for the model-facing notice.
+fn grouped_thousands(value: usize) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len().saturating_add(digits.len() / 3));
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// A single-quoted Python string literal for a spill path.
+fn python_string_literal(value: &str) -> String {
+    let mut literal = String::with_capacity(value.len().saturating_add(2));
+    literal.push('\'');
+    for character in value.chars() {
+        match character {
+            '\\' => literal.push_str("\\\\"),
+            '\'' => literal.push_str("\\'"),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            other => literal.push(other),
+        }
+    }
+    literal.push('\'');
+    literal
+}
+
+/// Publish a full redacted stdout beside the kernel scratch tree and return
+/// its path. Publishing is best-effort: a failed write just leaves the inline
+/// truncated result without a spill notice.
+fn publish_stdout_spill(workspace_root: &Path, session_dir: &Path, full: &str) -> Option<String> {
+    let directory = workspace_root.join(SPILL_DIR_NAME);
+    hermes_core::ensure_private_dir(&directory).ok()?;
+    let session = session_dir.file_name()?.to_string_lossy();
+    let path = directory.join(format!("{session}-stdout.txt"));
+    write_private_snippet(&path, full.as_bytes()).ok()?;
+    Some(path.display().to_string())
 }
 
 /// Compute the trailing byte window dropped after redacting an overflowed
@@ -3719,6 +3966,104 @@ mod tests {
     }
 
     #[test]
+    fn saved_output_advice_switches_only_when_a_line_exceeds_read_file_width() {
+        let exact = "x".repeat(SAVED_OUTPUT_LINE_WIDTH);
+        let exact_advice = saved_output_advice("/tmp/out.txt", Some(exact.as_str()));
+        assert!(
+            exact_advice.ends_with(
+                "page it with read_file(path=\"/tmp/out.txt\", offset=...) instead of re-running."
+            ),
+            "{exact_advice}"
+        );
+
+        let short = "x\n".repeat(1_000);
+        assert!(
+            !saved_output_advice("/tmp/out.txt", Some(short.as_str())).contains("lines over"),
+            "short lines keep the read_file advice"
+        );
+
+        let long = format!("{}\nlast", "x".repeat(SAVED_OUTPUT_LINE_WIDTH + 1));
+        let long_advice = saved_output_advice("/tmp/out.txt", Some(long.as_str()));
+        assert!(
+            long_advice.contains("lines over 2,000 characters"),
+            "{long_advice}"
+        );
+        assert!(
+            long_advice.contains("execute_code: print(open('/tmp/out.txt'"),
+            "{long_advice}"
+        );
+        assert!(long_advice.contains("[0:12000]"), "{long_advice}");
+
+        let cjk = format!("{}\nlast", "世界😀 abc".repeat(9_000));
+        assert!(
+            saved_output_advice("/tmp/cjk.txt", Some(cjk.as_str())).contains("lines over 2,000"),
+            "wide characters must count as line width"
+        );
+
+        let long_line = "x".repeat(SAVED_OUTPUT_LINE_WIDTH + 1);
+        let windows = saved_output_advice(r"C:\reports\out.txt", Some(long_line.as_str()));
+        assert!(
+            windows.contains(r"'C:\\reports\\out.txt'"),
+            "a literal Windows path must stay doubled for Python: {windows}"
+        );
+        assert!(!windows.contains('\t'), "{windows}");
+
+        let home = saved_output_advice("~/out.txt", Some(long_line.as_str()));
+        assert!(
+            home.contains("__import__('os').path.expanduser('~/out.txt')"),
+            "{home}"
+        );
+    }
+
+    #[test]
+    fn publishing_a_stdout_spill_keeps_the_full_text_and_hides_it_from_the_scratch_tree() {
+        let directory = tempdir().unwrap();
+        let session = directory.path().join("session-1");
+        std::fs::create_dir(&session).unwrap();
+        let text = "x".repeat(SAVED_OUTPUT_LINE_WIDTH + 1);
+        let path = publish_stdout_spill(directory.path(), &session, &text).unwrap();
+
+        assert!(
+            path.ends_with("session-1-stdout.txt"),
+            "unexpected spill path: {path}"
+        );
+        assert!(!path.contains(SCRATCH_DIR_NAME), "{path}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(
+            saved_output_advice(&path, None).contains("lines over 2,000 characters"),
+            "reading the saved file must reach the same advice"
+        );
+    }
+
+    #[test]
+    fn in_flight_snapshot_names_the_unanswered_call_only_after_success_is_ruled_out() {
+        let mut calls = NestedToolCalls::new();
+        assert_eq!(calls.snapshot(), None);
+
+        calls.start("terminal");
+        assert_eq!(calls.snapshot().as_deref(), Some("terminal"));
+        let fields = calls.take_fields(false);
+        assert_eq!(
+            fields.get("tool_in_flight").map(String::as_str),
+            Some("terminal")
+        );
+        assert!(
+            fields
+                .get("tool_in_flight_note")
+                .is_some_and(|note| note.contains("may have taken effect")),
+            "{fields:?}"
+        );
+        assert!(
+            calls.take_fields(true).is_empty(),
+            "a successful cell never reports a call in flight"
+        );
+
+        calls.finish();
+        assert_eq!(calls.snapshot(), None);
+        assert!(calls.take_fields(false).is_empty());
+    }
+
+    #[test]
     fn request_and_output_roundtrip_through_serde_json() {
         let mut request = request(CodeLanguage::Bash, "echo hi");
         request.stdin = Some("payload".to_owned());
@@ -3738,6 +4083,10 @@ mod tests {
             duration_ms: 12,
             truncated: true,
             language: CodeLanguage::RustScript,
+            stdout_spill_path: Some("/tmp/spill.txt".to_owned()),
+            warning: Some("saved".to_owned()),
+            tool_in_flight: Some("terminal".to_owned()),
+            tool_in_flight_note: Some("check its effects".to_owned()),
         };
         let encoded = serde_json::to_string(&output).unwrap();
         let decoded: CodeExecutionOutput = serde_json::from_str(&encoded).unwrap();

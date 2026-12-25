@@ -198,39 +198,26 @@ impl BrowserConfig {
     }
 }
 
-/// Maximum rolling-worker lanes accepted for one fan-out call.
+/// Maximum concurrent children accepted for one fan-out call.
 pub const MAX_FANOUT_LANE_WIDTH: usize = 128;
 
-/// Maximum accepted and queued tasks in one fan-out manifest.
+/// Maximum accepted task identities in one fan-out card.
 pub const MAX_FANOUT_TASKS: usize = 1_024;
 
-/// Validated, immutable limits used by one fan-out call.
+/// Validated, immutable concurrency cap used by one fan-out call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DelegationFanoutLimits {
-    /// Number of worker slots, including timed-out workers that have not exited.
+    /// Hard cap of concurrent children for one delegate_task call.
     pub lane_width: usize,
-    /// Maximum manifest length, including tasks waiting for a worker.
-    pub max_tasks: usize,
-    /// Optional exact spend ceiling in millionths of a US dollar.
-    pub max_spend_micros: Option<u64>,
 }
 
 /// Typed fan-out controls from the upstream `delegation:` section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DelegationConfig {
-    /// Rolling-worker lane width. Zero has the upstream meaning of one lane.
+    /// Hard limit of concurrent children for one delegate_task call. Zero has
+    /// the upstream meaning of one lane; a longer task list is refused.
     pub max_concurrent_children: usize,
-    /// Longest accepted task list. Zero means `max_concurrent_children`.
-    pub max_tasks_per_call: usize,
-    /// Spend ceiling in US dollars. Zero or a negative value disables it.
-    #[serde(
-        rename = "max_cost_usd_per_call",
-        alias = "max_spend_usd",
-        default,
-        deserialize_with = "deserialize_usd"
-    )]
-    pub max_spend_usd: f64,
     /// Other delegation settings retained without fan-out semantics.
     #[serde(flatten)]
     pub upstream: BTreeMap<String, serde_json::Value>,
@@ -240,69 +227,21 @@ impl Default for DelegationConfig {
     fn default() -> Self {
         Self {
             max_concurrent_children: 10,
-            max_tasks_per_call: 0,
-            max_spend_usd: 0.0,
             upstream: BTreeMap::new(),
         }
     }
 }
 
-fn deserialize_usd<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
-    let parsed = match value {
-        serde_json::Value::Number(number) => number.as_f64(),
-        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
-        serde_json::Value::Null => Some(0.0),
-        _ => None,
-    };
-    parsed
-        .filter(|value| value.is_finite())
-        .ok_or_else(|| D::Error::custom("delegation.max_cost_usd_per_call must be a finite number"))
-}
-
 impl DelegationConfig {
-    /// Validate and freeze every fan-out limit from this one section snapshot.
+    /// Validate and freeze the hard concurrency cap from this one section snapshot.
     pub fn fanout_limits(&self) -> HermesResult<DelegationFanoutLimits> {
-        if !self.max_spend_usd.is_finite() {
-            return Err(HermesError::Config(
-                "delegation.max_cost_usd_per_call must be finite".to_owned(),
-            ));
-        }
         let lane_width = self.max_concurrent_children.max(1);
         if lane_width > MAX_FANOUT_LANE_WIDTH {
             return Err(HermesError::Config(format!(
                 "delegation.max_concurrent_children must be within 1..={MAX_FANOUT_LANE_WIDTH}"
             )));
         }
-        let max_tasks = if self.max_tasks_per_call == 0 {
-            lane_width
-        } else {
-            self.max_tasks_per_call.max(lane_width)
-        };
-        if max_tasks > MAX_FANOUT_TASKS {
-            return Err(HermesError::Config(format!(
-                "delegation.max_tasks_per_call must not exceed {MAX_FANOUT_TASKS}"
-            )));
-        }
-        let max_spend_micros = if self.max_spend_usd > 0.0 {
-            let scaled = self.max_spend_usd * 1_000_000.0;
-            let micros = scaled.round().to_string().parse::<u64>().map_err(|_| {
-                HermesError::Config(
-                    "delegation.max_cost_usd_per_call exceeds the supported ceiling".to_owned(),
-                )
-            })?;
-            Some(micros.max(1))
-        } else {
-            None
-        };
-        Ok(DelegationFanoutLimits {
-            lane_width,
-            max_tasks,
-            max_spend_micros,
-        })
+        Ok(DelegationFanoutLimits { lane_width })
     }
 }
 
@@ -4766,31 +4705,47 @@ mod fanout_config_tests {
     use super::*;
 
     #[test]
-    fn fanout_limits_freeze_lane_queue_and_exact_spend() {
-        let config: HermesConfig = serde_yaml_ng::from_str(
-            "delegation:\n  max_concurrent_children: 2\n  max_tasks_per_call: 40\n  max_cost_usd_per_call: 0.1\n",
-        )
-        .unwrap();
+    fn fanout_limits_freeze_the_hard_concurrency_cap() {
+        let config: HermesConfig =
+            serde_yaml_ng::from_str("delegation:\n  max_concurrent_children: 2\n").unwrap();
         let limits = config.delegation.fanout_limits().unwrap();
         assert_eq!(limits.lane_width, 2);
-        assert_eq!(limits.max_tasks, 40);
-        assert_eq!(limits.max_spend_micros, Some(100_000));
-        let spent = (0..10).fold(0_u64, |total, _| total.saturating_add(100_000));
-        assert_eq!(spent, 1_000_000);
+        let zero: HermesConfig =
+            serde_yaml_ng::from_str("delegation:\n  max_concurrent_children: 0\n").unwrap();
+        assert_eq!(zero.delegation.fanout_limits().unwrap().lane_width, 1);
     }
 
     #[test]
-    fn fanout_spend_alias_and_other_delegation_keys_round_trip() {
+    fn retired_delegation_knobs_are_ignored_gracefully() {
         let config: HermesConfig = serde_yaml_ng::from_str(
-            "delegation:\n  max_spend_usd: '0.25'\n  prefix_stagger_seconds: 2\n",
+            "delegation:\n  max_concurrent_children: 3\n  max_tasks_per_call: 40\n  \
+             max_cost_usd_per_call: 0.1\n  max_spend_usd: '0.25'\n  prefix_stagger_seconds: 2\n",
         )
         .unwrap();
-        assert_eq!(
-            config.delegation.fanout_limits().unwrap().max_spend_micros,
-            Some(250_000)
+        assert_eq!(config.delegation.fanout_limits().unwrap().lane_width, 3);
+        assert!(
+            config
+                .delegation
+                .upstream
+                .contains_key("max_tasks_per_call")
+        );
+        assert!(
+            config
+                .delegation
+                .upstream
+                .contains_key("max_cost_usd_per_call")
+        );
+        assert!(config.delegation.upstream.contains_key("max_spend_usd"));
+        let non_number: HermesConfig =
+            serde_yaml_ng::from_str("delegation:\n  max_cost_usd_per_call: not-a-number\n")
+                .unwrap();
+        assert!(
+            non_number
+                .delegation
+                .upstream
+                .contains_key("max_cost_usd_per_call")
         );
         let encoded = serde_yaml_ng::to_string(&config).unwrap();
-        assert!(encoded.contains("max_cost_usd_per_call: 0.25"));
         assert!(encoded.contains("prefix_stagger_seconds: 2"));
         let reloaded: HermesConfig = serde_yaml_ng::from_str(&encoded).unwrap();
         assert_eq!(reloaded.delegation, config.delegation);
@@ -4804,30 +4759,27 @@ mod fanout_config_tests {
             reads.set(reads.get().saturating_add(1));
             let mut config = HermesConfig::default();
             config.delegation.max_concurrent_children = 3;
-            config.delegation.max_tasks_per_call = 9;
             Ok(config)
         })
         .unwrap();
         assert_eq!(limits.lane_width, 3);
-        assert_eq!(limits.max_tasks, 9);
         assert_eq!(reads.get(), 1);
     }
 
     #[test]
-    fn unreadable_or_malformed_fanout_limits_fail_closed() {
+    fn unreadable_or_oversized_fanout_limits_fail_closed() {
         let unreadable = read_fanout_limits(|| {
             Err(HermesError::Config(
                 "simulated unreadable config".to_owned(),
             ))
         });
         assert!(unreadable.is_err());
-        let malformed = serde_yaml_ng::from_str::<HermesConfig>(
-            "delegation:\n  max_cost_usd_per_call: not-a-number\n",
+        let yaml = format!(
+            "delegation:\n  max_concurrent_children: {}\n",
+            MAX_FANOUT_LANE_WIDTH + 1
         );
-        assert!(malformed.is_err());
-        let mut nonfinite = HermesConfig::default();
-        nonfinite.delegation.max_spend_usd = f64::NAN;
-        assert!(nonfinite.delegation.fanout_limits().is_err());
+        let oversized: HermesConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert!(oversized.delegation.fanout_limits().is_err());
     }
 
     #[test]
@@ -4835,14 +4787,12 @@ mod fanout_config_tests {
         let config = HermesConfig::default();
         let limits = config.delegation.fanout_limits().unwrap();
         assert_eq!(limits.lane_width, 10);
-        assert_eq!(limits.max_tasks, 10);
-        assert_eq!(limits.max_spend_micros, None);
         let encoded = serde_yaml_ng::to_string(&config).unwrap();
         assert!(!encoded.contains("delegation:"));
-        assert!(is_known_upstream_config_key(
+        assert!(!is_known_upstream_config_key(
             "delegation.max_tasks_per_call"
         ));
-        assert!(is_known_upstream_config_key(
+        assert!(!is_known_upstream_config_key(
             "delegation.max_cost_usd_per_call"
         ));
     }
