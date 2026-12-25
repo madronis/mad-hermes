@@ -10,6 +10,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 
+use hermes_core::SessionMetadata;
+use hermes_storage::StateStore;
+
 /// Recent-row window used when fingerprints are read from a large store.
 pub const MAX_TRACKED_ROWS: usize = 10_000;
 
@@ -413,6 +416,195 @@ fn has_compression_end_reason(fingerprint: &SessionFingerprint) -> bool {
         .is_some_and(|reason| reason.trim().eq_ignore_ascii_case(COMPRESSION_END_REASON))
 }
 
+/// Lock wait, in milliseconds, one watcher signature read tolerates on a busy
+/// store.
+///
+/// Port of the upstream shared-watcher patience (`_WATCH_READ_TIMEOUT_S`):
+/// every profile shares one watcher thread, so opening a reader or reading
+/// rooms must never wait out a whole connection's default lock patience
+/// (seconds) behind one busy store. The snapshot reader this crate watches
+/// through is bounded even tighter - it takes the last committed snapshot
+/// without waiting for the writer at all - so one busy profile cannot hold up
+/// every other profile's read.
+pub const WATCH_READ_BUSY_TIMEOUT_MS: u64 = 50;
+
+/// Message fragments a storage failure is recognized as lock contention by.
+///
+/// A folded storage error carries only SQLite's rendered text, so the watcher
+/// classifies contention the same way the store's own recovery paths do.
+const LOCK_CONTENTION_MARKERS: [&str; 6] = [
+    "database is locked",
+    "database table is locked",
+    "database schema is locked",
+    "database is busy",
+    "sqlite_busy",
+    "sqlite_locked",
+];
+
+/// Outcome of one watcher signature read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchRead {
+    /// The store answered within the watcher's bounded wait.
+    Fresh(ProfileSessionSig),
+    /// The store stayed busy past the watcher's bounded wait.
+    Busy,
+    /// The read failed for a reason other than contention.
+    Failed(String),
+}
+
+/// One profile's watcher state: the last signature a read returned.
+///
+/// A busy or failed read keeps the previous signature, so a locked or
+/// unreadable moment after a good read broadcasts nothing - flipping to a
+/// fallback signature and back would wake consumers twice for nothing. Read
+/// failures are recorded on the watch itself, never on the store: a background
+/// watcher failure must not replace the foreground store diagnostic.
+#[derive(Debug, Default)]
+pub struct SessionWatch {
+    last: Option<ProfileSessionSig>,
+    last_read_error: Option<String>,
+    busy_reads: u64,
+}
+
+impl SessionWatch {
+    /// A watch that has not read yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The last signature a successful read returned.
+    #[must_use]
+    pub fn last(&self) -> Option<&ProfileSessionSig> {
+        self.last.as_ref()
+    }
+
+    /// The watcher-local reason the last read failed, when one did.
+    #[must_use]
+    pub fn last_read_error(&self) -> Option<&str> {
+        self.last_read_error.as_deref()
+    }
+
+    /// Reads that found the store busy so far; contention is expected and
+    /// never counted as a failure.
+    #[must_use]
+    pub fn busy_reads(&self) -> u64 {
+        self.busy_reads
+    }
+
+    /// Refresh the watch with one bounded read and return the notice to
+    /// broadcast, if any.
+    ///
+    /// `read` must answer within [`WATCH_READ_BUSY_TIMEOUT_MS`] of lock
+    /// patience (see [`watch_session_sig`], which never waits on the writer
+    /// connection at all). A busy or failed read keeps the previous
+    /// signature and broadcasts nothing; a fresh read is diffed against the
+    /// previous one, so a recovered store broadcasts exactly the change that
+    /// happened while it was unreadable.
+    pub fn refresh<F>(
+        &mut self,
+        profile: &str,
+        read: F,
+        log: &ChangeNoticeLog,
+    ) -> Option<ProfileSessionsChange>
+    where
+        F: FnOnce() -> WatchRead,
+    {
+        match read() {
+            WatchRead::Busy => {
+                self.busy_reads = self.busy_reads.saturating_add(1);
+                None
+            }
+            WatchRead::Failed(reason) => {
+                self.last_read_error = Some(reason);
+                None
+            }
+            WatchRead::Fresh(signature) => {
+                self.last_read_error = None;
+                let change =
+                    diff_profile_sessions(profile, self.last.as_ref(), Some(&signature), log);
+                self.last = Some(signature);
+                change
+            }
+        }
+    }
+}
+
+/// Read one watcher signature from a state store's committed snapshot.
+///
+/// The watcher must never queue behind the writer connection a held write or
+/// an in-flight token-accounting update can block, so the listing is read
+/// through the store's query-only snapshot reader, which takes SQLite's last
+/// committed snapshot without waiting for the writer. Contention-class
+/// storage failures map to [`WatchRead::Busy`]; every other failure maps to
+/// [`WatchRead::Failed`] with the rendered reason.
+///
+/// # Errors
+///
+/// The read result never errors: both failure classes are carried in the
+/// [`WatchRead`] the watch records or skips.
+pub fn watch_session_sig(store: &StateStore, track: usize) -> WatchRead {
+    match store.list_sessions_snapshot(track, 0) {
+        Ok(sessions) => WatchRead::Fresh(session_sig_from_rows(&sessions, track)),
+        Err(error) => {
+            let reason = error.to_string();
+            if is_lock_contention_message(&reason) {
+                WatchRead::Busy
+            } else {
+                WatchRead::Failed(reason)
+            }
+        }
+    }
+}
+
+/// Build a profile signature from listed session rows.
+///
+/// A listing that filled the whole tracked window may have cut rows, so it is
+/// marked truncated and the diff orders a full refresh rather than computing
+/// a delta over a cut window.
+fn session_sig_from_rows(sessions: &[SessionMetadata], track: usize) -> ProfileSessionSig {
+    let mut fingerprints = BTreeMap::new();
+    for session in sessions {
+        let parent = session
+            .parent_session_id
+            .as_ref()
+            .map_or("", |id| id.as_str());
+        fingerprints.insert(
+            session.id.as_str().to_owned(),
+            SessionFingerprint {
+                content: format!(
+                    "{}|{}|{}",
+                    session.title,
+                    session.message_count,
+                    session.updated_at.unix_timestamp()
+                ),
+                placement: format!("{}|{parent}", session.platform),
+                end_reason: None,
+                parent_session_id: session
+                    .parent_session_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned()),
+                source: session.platform.clone(),
+                is_branch: false,
+                updated_at: session.updated_at.unix_timestamp(),
+            },
+        );
+    }
+    ProfileSessionSig {
+        fingerprints: Some(fingerprints),
+        revision: None,
+        truncated: sessions.len() >= track.max(1),
+    }
+}
+
+/// Whether a rendered storage failure reads as transient lock contention.
+fn is_lock_contention_message(reason: &str) -> bool {
+    let lowered = reason.to_ascii_lowercase();
+    LOCK_CONTENTION_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -423,6 +615,9 @@ mod tests {
     )]
 
     use std::sync::Arc;
+
+    use hermes_core::{SessionId, TokenUsage};
+    use time::OffsetDateTime;
 
     use super::*;
 
@@ -1039,5 +1234,174 @@ mod tests {
         });
         assert!(handle.join().is_err());
         assert_eq!(log.next_sessions_seq("alpha"), 1);
+    }
+
+    fn changed(session_id: &str, placement: &str) -> SessionFingerprint {
+        SessionFingerprint {
+            source: "cli".to_owned(),
+            placement: placement.to_owned(),
+            updated_at: 7,
+            ..SessionFingerprint::default()
+        }
+    }
+
+    #[test]
+    fn a_busy_store_does_not_stall_the_watch_or_replace_its_last_digest() {
+        let log = ChangeNoticeLog::default();
+        let mut watch = SessionWatch::new();
+
+        let first = watch
+            .refresh(
+                "shared",
+                || WatchRead::Fresh(signature(&[("s1", changed("s1", "p1"))])),
+                &log,
+            )
+            .expect("a watch's first read broadcasts a full refresh");
+        assert!(first.full_refresh);
+
+        // The store stays busy: the read answers within its bounded wait and
+        // the previous signature stays authoritative, so nothing broadcasts.
+        let busy = watch.refresh("shared", || WatchRead::Busy, &log);
+        assert!(busy.is_none());
+        assert!(watch.last().is_some(), "a busy read keeps the last digest");
+        assert!(watch.last_read_error().is_none());
+        assert_eq!(watch.busy_reads(), 1);
+
+        // A store that cannot answer records the reason on the watch itself
+        // and still broadcasts nothing.
+        let failed = watch.refresh(
+            "shared",
+            || WatchRead::Failed("unreadable snapshot".to_owned()),
+            &log,
+        );
+        assert!(failed.is_none());
+        assert_eq!(watch.last_read_error(), Some("unreadable snapshot"));
+        assert!(
+            watch.last().is_some(),
+            "a failed read keeps the last digest"
+        );
+
+        // Recovery: the real change broadcasts exactly once, never a fallback
+        // flip first (digest -> fallback -> digest would broadcast twice).
+        let recovered = watch
+            .refresh(
+                "shared",
+                || WatchRead::Fresh(signature(&[("s1", changed("s1", "p2"))])),
+                &log,
+            )
+            .expect("the recovered read broadcasts the real change");
+        assert!(!recovered.full_refresh);
+        assert_eq!(recovered.session_ids, vec!["s1".to_owned()]);
+        assert_eq!(watch.last_read_error(), None);
+    }
+
+    #[test]
+    fn a_first_busy_or_failed_read_broadcasts_nothing_and_keeps_no_signature() {
+        let log = ChangeNoticeLog::default();
+        let mut watch = SessionWatch::new();
+
+        assert!(watch.refresh("shared", || WatchRead::Busy, &log).is_none());
+        assert!(watch.last().is_none());
+        assert!(
+            watch
+                .refresh("shared", || WatchRead::Failed("no store".to_owned()), &log)
+                .is_none()
+        );
+        assert!(watch.last().is_none());
+
+        // The first good read after that is a first snapshot: a full refresh.
+        let first = watch
+            .refresh(
+                "shared",
+                || WatchRead::Fresh(signature(&[("s1", changed("s1", "p1"))])),
+                &log,
+            )
+            .expect("a first good read broadcasts");
+        assert!(first.full_refresh);
+    }
+
+    #[test]
+    fn a_watch_read_never_touches_the_store_it_watches() {
+        // The bounded read answers for itself: a store the watch cannot read
+        // still serves its own callers, so the failure stays on the watch.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&directory.path().join("watch.db")).expect("open store");
+        let fresh = watch_session_sig(&store, 100);
+        assert!(
+            matches!(fresh, WatchRead::Fresh(signature) if signature.fingerprints.as_ref().is_some_and(
+                BTreeMap::is_empty
+            )),
+            "an empty store reads as a fresh empty signature"
+        );
+
+        // A store whose database file disappears reads as a failure carried
+        // by the watch, never as a store-side mutation: the next listing still
+        // answers through the writer connection.
+        let gone = directory.path().join("gone.db");
+        let failed_store = StateStore::open(&gone).expect("open store");
+        std::fs::remove_file(&gone).expect("remove database");
+        let failed = watch_session_sig(&failed_store, 100);
+        assert!(matches!(failed, WatchRead::Failed(_)));
+        let mut watch = SessionWatch::new();
+        assert!(
+            watch
+                .refresh(
+                    "shared",
+                    || watch_session_sig(&failed_store, 100),
+                    &log_none()
+                )
+                .is_none()
+        );
+        assert!(watch.last_read_error().is_some());
+    }
+
+    #[test]
+    fn watch_session_sig_maps_rows_and_marks_a_full_window_truncated() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&directory.path().join("rows.db")).expect("open store");
+        let session = |id: &str| SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("session {id}"),
+            platform: "cli".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 2,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        store.create_session(&session("root-a")).expect("seed a");
+        store.create_session(&session("root-b")).expect("seed b");
+
+        let WatchRead::Fresh(signature) = watch_session_sig(&store, 100) else {
+            panic!("an open store reads fresh");
+        };
+        let fingerprints = signature.fingerprints.expect("fingerprints");
+        assert_eq!(fingerprints.len(), 2);
+        assert!(fingerprints.contains_key("root-a"));
+        assert_eq!(signature.revision, None);
+        assert!(!signature.truncated);
+
+        // A listing that fills the whole tracked window may have cut rows.
+        let WatchRead::Fresh(full) = watch_session_sig(&store, 2) else {
+            panic!("an open store reads fresh");
+        };
+        assert!(full.truncated);
+    }
+
+    #[test]
+    fn lock_contention_messages_read_as_busy() {
+        assert!(is_lock_contention_message(
+            "storage error: database is locked"
+        ));
+        assert!(is_lock_contention_message("storage error: SQLITE_BUSY"));
+        assert!(!is_lock_contention_message("storage error: no such table"));
+    }
+
+    /// A log with no counters read, so assertions need no setup.
+    fn log_none() -> ChangeNoticeLog {
+        ChangeNoticeLog::default()
     }
 }

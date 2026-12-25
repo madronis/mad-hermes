@@ -48,9 +48,10 @@ pub use adapters::*;
 pub use change_notice::{
     ALWAYS_EXCLUDED_TREE_WORKER_SOURCES, ChangeNoticeLog, DELEGATE_CHILD_WORKER_SOURCES,
     MAX_DELTA_SESSION_IDS, MAX_PROFILE_NAME_BYTES, MAX_TRACKED_PROFILES, MAX_TRACKED_ROWS,
-    ProfileSessionSig, ProfileSessionsChange, SessionFingerprint, affects_project_tree,
-    diff_profile_sessions, filter_session_listing, has_lineage_transition,
-    include_session_in_listing, is_tree_excluded_worker,
+    ProfileSessionSig, ProfileSessionsChange, SessionFingerprint, SessionWatch,
+    WATCH_READ_BUSY_TIMEOUT_MS, WatchRead, affects_project_tree, diff_profile_sessions,
+    filter_session_listing, has_lineage_transition, include_session_in_listing,
+    is_tree_excluded_worker, watch_session_sig,
 };
 pub use compression_lock::{
     CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
