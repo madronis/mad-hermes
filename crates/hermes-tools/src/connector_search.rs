@@ -44,6 +44,17 @@ pub const MAX_KNOWN_CONNECTORS: usize = 256;
 pub const MAX_SOURCES: usize = 64;
 /// Maximum number of slugs across every result group in one reply.
 pub const MAX_TOTAL_SLUGS: usize = 4096;
+/// Maximum accepted raw JSON size for one hosted connector search reply.
+pub const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of top-level keys in one tool `inputSchema`.
+const MAX_INPUT_SCHEMA_KEYS: usize = 256;
+/// Maximum number of JSON nodes in one tool `inputSchema`.
+const MAX_INPUT_SCHEMA_NODES: usize = 2048;
+/// Maximum nesting depth in one tool `inputSchema`.
+const MAX_INPUT_SCHEMA_DEPTH: usize = 16;
+
+/// Failure returned when a query batch is larger than [`MAX_QUERIES`].
+pub const QUERY_BATCH_TOO_LARGE: &str = "connector search query batch exceeds maximum size";
 
 /// Maximum number of characters retained from untrusted text in a log field.
 const MAX_LOG_TOKEN_CHARS: usize = 64;
@@ -118,7 +129,11 @@ pub struct ConnectorToolSchema {
     #[serde(default)]
     pub description: String,
     /// JSON Schema for the tool arguments.
-    #[serde(default, alias = "input_schema")]
+    #[serde(
+        default,
+        alias = "input_schema",
+        deserialize_with = "deserialize_input_schema"
+    )]
     pub input_schema: Map<String, Value>,
     /// Whether the tool accepts a staged file input.
     #[serde(
@@ -248,6 +263,7 @@ pub struct ConnectorSearchSourceStatus {
 /// when the field is absent or renamed; the merge treats an omitted map as an
 /// empty definition set, while an explicit null is rejected as unreadable.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::manual_non_exhaustive)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectorSearchResponse {
     /// Result groups in the order the gateway returned them.
@@ -277,6 +293,14 @@ pub struct ConnectorSearchResponse {
     /// Connected account rows.
     #[serde(default, deserialize_with = "deserialize_connections")]
     pub connections: Vec<ConnectorConnection>,
+    /// Rejects any top-level `error` key, including an explicit JSON null.
+    #[serde(
+        default,
+        rename = "error",
+        deserialize_with = "reject_top_level_error",
+        skip_serializing
+    )]
+    _reject_error: (),
 }
 
 /// Parse one hosted connector search reply from its raw JSON text.
@@ -291,11 +315,246 @@ pub struct ConnectorSearchResponse {
 pub fn parse_connector_search_response(
     raw: &str,
 ) -> Result<ConnectorSearchResponse, serde_json::Error> {
+    if raw.len() > MAX_SEARCH_RESPONSE_BYTES {
+        return Err(<serde_json::Error as serde::de::Error>::custom(
+            "connector search reply exceeds the maximum byte size",
+        ));
+    }
     let response: ConnectorSearchResponse = serde_json::from_str(raw)?;
     if let Err(reason) = validate_response_bounds(&response) {
         return Err(<serde_json::Error as serde::de::Error>::custom(reason));
     }
     Ok(response)
+}
+
+fn reject_top_level_error<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::IgnoredAny;
+
+    let _: IgnoredAny = IgnoredAny::deserialize(deserializer)?;
+    Err(D::Error::custom(
+        "connector search reply must not contain a top-level error field",
+    ))
+}
+
+struct JsonBudget {
+    nodes: usize,
+    depth: usize,
+}
+
+impl JsonBudget {
+    fn bump<E>(&mut self) -> Result<(), E>
+    where
+        E: DeError,
+    {
+        self.nodes = self
+            .nodes
+            .checked_add(1)
+            .ok_or_else(|| E::custom("inputSchema node count overflowed"))?;
+        if self.nodes > MAX_INPUT_SCHEMA_NODES {
+            return Err(E::custom("inputSchema exceeds the maximum node count"));
+        }
+        Ok(())
+    }
+
+    fn enter<E>(&mut self) -> Result<(), E>
+    where
+        E: DeError,
+    {
+        self.depth += 1;
+        if self.depth > MAX_INPUT_SCHEMA_DEPTH {
+            return Err(E::custom("inputSchema exceeds the maximum nesting depth"));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+struct BoundedJsonSeed<'a> {
+    budget: &'a mut JsonBudget,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedJsonSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(BoundedJsonVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct BoundedJsonVisitor<'a> {
+    budget: &'a mut JsonBudget,
+}
+
+impl<'de> Visitor<'de> for BoundedJsonVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a bounded JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        self.budget.bump()?;
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        self.budget.bump()?;
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        self.budget.bump()?;
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        self.budget.bump()?;
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("inputSchema contains a non-finite number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        self.budget.bump()?;
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        self.budget.bump()?;
+        Ok(Value::String(value))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        self.budget.bump()?;
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: DeError,
+    {
+        self.budget.bump()?;
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.budget.bump()?;
+        self.budget.enter()?;
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element_seed(BoundedJsonSeed {
+            budget: &mut *self.budget,
+        })? {
+            values.push(value);
+        }
+        self.budget.leave();
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.budget.bump()?;
+        self.budget.enter()?;
+        let mut values = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            self.budget.bump()?;
+            let value = map.next_value_seed(BoundedJsonSeed {
+                budget: &mut *self.budget,
+            })?;
+            values.insert(key, value);
+        }
+        self.budget.leave();
+        Ok(Value::Object(values))
+    }
+}
+
+struct InputSchemaVisitor;
+
+impl<'de> Visitor<'de> for InputSchemaVisitor {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object with at most 256 keys")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        if map
+            .size_hint()
+            .is_some_and(|hint| hint > MAX_INPUT_SCHEMA_KEYS)
+        {
+            return Err(<A::Error as DeError>::custom(
+                "inputSchema exceeds the maximum key count",
+            ));
+        }
+        let mut budget = JsonBudget { nodes: 0, depth: 0 };
+        let mut values = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if values.len() == MAX_INPUT_SCHEMA_KEYS {
+                return Err(<A::Error as DeError>::custom(
+                    "inputSchema exceeds the maximum key count",
+                ));
+            }
+            budget.bump::<A::Error>()?;
+            let value = map.next_value_seed(BoundedJsonSeed {
+                budget: &mut budget,
+            })?;
+            values.insert(key, value);
+        }
+        Ok(values)
+    }
+}
+
+fn deserialize_input_schema<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_map(InputSchemaVisitor)
 }
 
 struct BoundedVecVisitor<T> {
@@ -583,11 +842,59 @@ where
     })
 }
 
+struct ResultsVisitor;
+
+impl<'de> Visitor<'de> for ResultsVisitor {
+    type Value = Vec<ConnectorSearchResult>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "an array with at most {MAX_RESULTS} results and {MAX_TOTAL_SLUGS} slugs"
+        )
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        if seq.size_hint().is_some_and(|hint| hint > MAX_RESULTS) {
+            return Err(<A::Error as DeError>::custom(format_args!(
+                "results exceeds the maximum of {MAX_RESULTS} entries"
+            )));
+        }
+        let mut results = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_RESULTS));
+        let mut total_slugs = 0usize;
+        while let Some(result) = seq.next_element::<ConnectorSearchResult>()? {
+            if results.len() == MAX_RESULTS {
+                return Err(<A::Error as DeError>::custom(format_args!(
+                    "results exceeds the maximum of {MAX_RESULTS} entries"
+                )));
+            }
+            let tools = result.tools.as_ref().map_or(0, Vec::len);
+            let related = result.related_tools.as_ref().map_or(0, Vec::len);
+            let connectors = result.connectors.len();
+            total_slugs = total_slugs
+                .checked_add(tools)
+                .and_then(|total| total.checked_add(related))
+                .and_then(|total| total.checked_add(connectors))
+                .ok_or_else(|| <A::Error as DeError>::custom("total slug count overflowed"))?;
+            if total_slugs > MAX_TOTAL_SLUGS {
+                return Err(<A::Error as DeError>::custom(format_args!(
+                    "total slug count exceeds {MAX_TOTAL_SLUGS}"
+                )));
+            }
+            results.push(result);
+        }
+        Ok(results)
+    }
+}
+
 fn deserialize_results<'de, D>(deserializer: D) -> Result<Vec<ConnectorSearchResult>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    deserialize_bounded_vec(deserializer, MAX_RESULTS, "results")
+    deserializer.deserialize_seq(ResultsVisitor)
 }
 
 fn deserialize_known_connectors<'de, D>(deserializer: D) -> Result<Vec<ConnectorKnown>, D::Error>
@@ -835,22 +1142,27 @@ pub fn unavailable_connector_groups(query_count: usize) -> Vec<ConnectorGroup> {
 /// `schemas` map is treated as empty during entry lookup; an absent or null
 /// `tools` list, a missing definition, or a disagreeing name degrades only its
 /// own query while every usable sibling definition is kept.
-#[must_use]
+///
+/// A query batch larger than [`MAX_QUERIES`] is rejected instead of being
+/// silently truncated, so the returned group count always matches the request.
 pub fn search_connectors(
     queries: &[String],
     hits: &ConnectorSearchResponse,
     disabled_connectors: &BTreeSet<String>,
-) -> Vec<ConnectorGroup> {
-    if queries.len() > MAX_QUERIES || validate_response_bounds(hits).is_err() {
-        return unavailable_connector_groups(queries.len());
+) -> Result<Vec<ConnectorGroup>, &'static str> {
+    if queries.len() > MAX_QUERIES {
+        return Err(QUERY_BATCH_TOO_LARGE);
+    }
+    if validate_response_bounds(hits).is_err() {
+        return Ok(unavailable_connector_groups(queries.len()));
     }
     let disabled = normalized_disabled(disabled_connectors);
     if disabled.is_empty() {
-        return merge_search_response(queries, hits, &disabled);
+        return Ok(merge_search_response(queries, hits, &disabled));
     }
     let mut masked = hits.clone();
     mask_disabled_with_off(&mut masked, &disabled);
-    merge_search_response(queries, &masked, &disabled)
+    Ok(merge_search_response(queries, &masked, &disabled))
 }
 
 /// Parse one hosted search reply from raw JSON text and merge it into one
@@ -862,50 +1174,69 @@ pub fn search_connectors(
 /// every query is marked [`CONNECTORS_DEGRADED`] and the returned flag is
 /// `true`. Pass that flag to [`tool_search_metric_outcome`] so an unreadable
 /// reply is reported as `connector_unavailable`, never `no_hits`.
-#[must_use]
 pub fn search_connectors_from_reply(
     queries: &[String],
     raw: &str,
     disabled_connectors: &BTreeSet<String>,
-) -> (Vec<ConnectorGroup>, bool) {
+) -> Result<(Vec<ConnectorGroup>, bool), &'static str> {
     if queries.len() > MAX_QUERIES {
-        return (unavailable_connector_groups(queries.len()), true);
+        return Err(QUERY_BATCH_TOO_LARGE);
     }
     if let Ok(response) = parse_connector_search_response(raw) {
-        (
-            search_connectors(queries, &response, disabled_connectors),
-            false,
-        )
+        let groups = search_connectors(queries, &response, disabled_connectors)?;
+        Ok((groups, false))
     } else {
         tracing::warn!("hosted connector search reply could not be read");
-        (unavailable_connector_groups(queries.len()), true)
+        Ok((unavailable_connector_groups(queries.len()), true))
     }
+}
+
+fn clear_hosted_entries(hits: &mut ConnectorSearchResponse) {
+    hits.results.clear();
+    if let Some(schemas) = hits.schemas.as_mut() {
+        schemas.clear();
+    }
+    hits.connections.clear();
+    hits.known_connectors.clear();
+    hits.sources.clear();
 }
 
 /// Filter every disabled hosted app out of one search reply.
 ///
 /// The absent-versus-empty distinction is preserved for `tools`,
 /// `relatedTools`, and `schemas`, including while a nonempty disable list is
-/// being applied.
+/// being applied. A reply that exceeds the response bounds is cleared and
+/// reported as an error so no unusable entry can survive the filter.
 pub fn mask_disabled_apps(
     hits: &mut ConnectorSearchResponse,
     disabled_connectors: &BTreeSet<String>,
-) {
+) -> Result<(), &'static str> {
     if validate_response_bounds(hits).is_err() {
-        return;
+        clear_hosted_entries(hits);
+        return Err("connector search reply exceeds response bounds");
     }
     let disabled = normalized_disabled(disabled_connectors);
     if disabled.is_empty() {
-        return;
+        return Ok(());
     }
     mask_disabled_with_off(hits, &disabled);
+    Ok(())
 }
 
 /// Filter every disabled hosted app using the active profile's connector settings.
 ///
 /// The same absent-versus-empty preservation as [`mask_disabled_apps`] applies.
-pub fn mask_disabled_settings(hits: &mut ConnectorSearchResponse, settings: &ConnectorSettings) {
-    mask_disabled_apps(hits, &settings.disabled_connectors);
+/// When the hosted surface is globally disabled the reply is cleared, even when
+/// the per-profile disable list is empty.
+pub fn mask_disabled_settings(
+    hits: &mut ConnectorSearchResponse,
+    settings: &ConnectorSettings,
+) -> Result<(), &'static str> {
+    if !settings.enabled {
+        clear_hosted_entries(hits);
+        return Ok(());
+    }
+    mask_disabled_apps(hits, &settings.disabled_connectors)
 }
 
 fn normalized_disabled(disabled: &BTreeSet<String>) -> BTreeSet<String> {
@@ -921,7 +1252,7 @@ fn mask_disabled_with_off(hits: &mut ConnectorSearchResponse, off: &BTreeSet<Str
     let mut known = off.clone();
     if let Some(schemas) = hits.schemas.as_mut() {
         for (slug, schema) in schemas.iter() {
-            let connector = schema.connector.to_lowercase();
+            let connector = schema.connector.trim().to_lowercase();
             if connector.is_empty() {
                 continue;
             }
@@ -930,11 +1261,11 @@ fn mask_disabled_with_off(hits: &mut ConnectorSearchResponse, off: &BTreeSet<Str
                 hidden.insert(slug.clone());
             }
         }
-        schemas.retain(|_, schema| !off.contains(&schema.connector.to_lowercase()));
+        schemas.retain(|_, schema| !off.contains(&schema.connector.trim().to_lowercase()));
     }
     for result in &hits.results {
         for connector in &result.connectors {
-            let connector = connector.to_lowercase();
+            let connector = connector.trim().to_lowercase();
             if !connector.is_empty() {
                 known.insert(connector);
             }
@@ -958,6 +1289,7 @@ fn mask_disabled_with_off(hits: &mut ConnectorSearchResponse, off: &BTreeSet<Str
             .chars()
             .count()
             .cmp(&left.1.chars().count())
+            .then_with(|| right.2.cmp(&left.2))
             .then_with(|| left.1.cmp(&right.1))
             .then_with(|| left.0.cmp(&right.0))
     });
@@ -980,10 +1312,14 @@ fn mask_disabled_with_off(hits: &mut ConnectorSearchResponse, off: &BTreeSet<Str
         }
         result
             .connectors
-            .retain(|connector| !off.contains(&connector.to_lowercase()));
+            .retain(|connector| !off.contains(&connector.trim().to_lowercase()));
     }
     hits.connections
-        .retain(|row| !off.contains(&row.connector.to_lowercase()));
+        .retain(|row| !off.contains(&row.connector.trim().to_lowercase()));
+    hits.known_connectors.retain(|known| match known {
+        ConnectorKnown::Name(name) => !off.contains(&name.trim().to_lowercase()),
+        ConnectorKnown::Row(row) => !off.contains(&row.connector.trim().to_lowercase()),
+    });
 }
 
 fn connector_services(
@@ -1029,7 +1365,7 @@ fn service_from_parts(
     connected: Option<bool>,
     off: &BTreeSet<String>,
 ) -> Option<ConnectorService> {
-    let name = connector.to_lowercase();
+    let name = connector.trim().to_lowercase();
     if name.is_empty() || off.contains(&name) {
         return None;
     }
@@ -1110,6 +1446,13 @@ fn echo_answer(group: &ConnectorSearchResult, query: &str) -> Option<bool> {
         .map(|echo| trim_query_echo(echo) == trim_query_echo(query))
 }
 
+fn has_unsafe_component(value: &str) -> bool {
+    value.is_empty()
+        || value.chars().any(|character| {
+            character.is_whitespace() || character == '\u{FEFF}' || character.is_control()
+        })
+}
+
 fn connector_entries(
     slugs: &[String],
     schemas: Option<&BTreeMap<String, ConnectorToolSchema>>,
@@ -1118,16 +1461,33 @@ fn connector_entries(
     let mut picked: Vec<(String, String, ConnectorToolEntry)> = Vec::new();
     let mut picked_index: HashMap<String, usize> = HashMap::new();
     for slug in slugs {
+        if has_unsafe_component(slug) {
+            complete = false;
+            continue;
+        }
         let Some(schema) = schemas.and_then(|schemas| schemas.get(slug)) else {
             complete = false;
             continue;
         };
-        let connector = schema.connector.to_lowercase();
-        if connector.is_empty() {
+        let raw_connector = schema.connector.as_str();
+        if has_unsafe_component(raw_connector) || raw_connector.contains("__") {
+            complete = false;
+            continue;
+        }
+        let connector = raw_connector.to_lowercase();
+        if has_unsafe_component(&schema.tool) {
             complete = false;
             continue;
         }
         let name = format_connector_name(&connector, slug);
+        let Some(tool_part) = name.splitn(3, "__").nth(2) else {
+            complete = false;
+            continue;
+        };
+        if has_unsafe_component(tool_part) {
+            complete = false;
+            continue;
+        }
         if format_connector_name(&connector, schema.tool.as_str()) != name {
             complete = false;
             continue;
@@ -1322,6 +1682,24 @@ mod tests {
         group.degraded.iter().map(String::as_str).collect()
     }
 
+    fn merge(
+        query_list: &[String],
+        hits: &ConnectorSearchResponse,
+        disabled_connectors: &BTreeSet<String>,
+    ) -> Vec<ConnectorGroup> {
+        search_connectors(query_list, hits, disabled_connectors)
+            .expect("bounded connector search must succeed")
+    }
+
+    fn from_reply(
+        query_list: &[String],
+        raw: &str,
+        disabled_connectors: &BTreeSet<String>,
+    ) -> (Vec<ConnectorGroup>, bool) {
+        search_connectors_from_reply(query_list, raw, disabled_connectors)
+            .expect("bounded connector reply must succeed")
+    }
+
     fn schema_map(entries: &[(&str, Value)]) -> Value {
         let mut schemas = Map::new();
         for (slug, schema) in entries {
@@ -1415,7 +1793,7 @@ mod tests {
 
     #[test]
     fn readable_reply_does_not_report_a_hosted_failure() {
-        let (groups, hosted_failure) = search_connectors_from_reply(
+        let (groups, hosted_failure) = from_reply(
             &queries(&["send mail"]),
             &json_text(&json!({
                 "results": [{"index": 0, "useCase": "send mail", "tools": []}],
@@ -1498,8 +1876,7 @@ mod tests {
             let mut body = json!({"results": [case.group]});
             body[case.schemas_key] = gmail_schemas();
             let response = parse(&body);
-            let groups =
-                search_connectors(&queries(&["send mail"]), &response, &disabled(&["slack"]));
+            let groups = merge(&queries(&["send mail"]), &response, &disabled(&["slack"]));
             assert_eq!(groups.len(), 1, "{}", case.name);
             let group = &groups[0];
             assert!(group.entries.is_empty(), "{}", case.name);
@@ -1555,7 +1932,7 @@ mod tests {
             "both mail tools",
             "zebra",
         ]);
-        let groups = search_connectors(&query_list, &response, &disabled(&["slack"]));
+        let groups = merge(&query_list, &response, &disabled(&["slack"]));
         assert_eq!(groups.len(), 4);
         let mail = "connectors__gmail__SEND_EMAIL".to_owned();
         assert_eq!(entry_names(&groups[0]), Vec::<String>::new());
@@ -1599,7 +1976,7 @@ mod tests {
             ],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(&query_list, &aligned, &BTreeSet::new());
+        let groups = merge(&query_list, &aligned, &BTreeSet::new());
         assert_eq!(groups[0].degraded, Vec::<String>::new());
         assert_eq!(groups[1].degraded, Vec::<String>::new());
         assert_eq!(entry_names(&groups[0]), Vec::<String>::new());
@@ -1616,7 +1993,7 @@ mod tests {
             "results": [{"index": 0, "tools": ["GMAIL_SEND_EMAIL"]}],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(&query_list, &short, &BTreeSet::new());
+        let groups = merge(&query_list, &short, &BTreeSet::new());
         assert_eq!(degraded_names(&groups[0]), vec!["connectors"]);
         assert_eq!(degraded_names(&groups[1]), vec!["connectors"]);
         assert!(groups.iter().all(|group| group.entries.is_empty()));
@@ -1633,7 +2010,7 @@ mod tests {
             ],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(&query_list, &long, &BTreeSet::new());
+        let groups = merge(&query_list, &long, &BTreeSet::new());
         assert_eq!(degraded_names(&groups[0]), vec!["connectors"]);
         assert_eq!(degraded_names(&groups[1]), vec!["connectors"]);
         assert!(groups.iter().all(|group| group.entries.is_empty()));
@@ -1648,7 +2025,7 @@ mod tests {
             ],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(
+        let groups = merge(
             &queries(&["read calendar", "send mail"]),
             &response,
             &BTreeSet::new(),
@@ -1671,7 +2048,7 @@ mod tests {
             ],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(
+        let groups = merge(
             &queries(&["read calendar", "send mail"]),
             &response,
             &BTreeSet::new(),
@@ -1704,7 +2081,7 @@ mod tests {
         });
         let raw_text = json_text(&raw);
         assert!(parse_connector_search_response(&raw_text).is_err());
-        let (groups, hosted_failure) = search_connectors_from_reply(
+        let (groups, hosted_failure) = from_reply(
             &queries(&["read calendar", "send mail"]),
             &raw_text,
             &BTreeSet::new(),
@@ -1739,14 +2116,14 @@ mod tests {
             enabled: true,
             disabled_connectors: disabled(&["slack"]),
         };
-        mask_disabled_settings(&mut renamed, &settings);
+        mask_disabled_settings(&mut renamed, &settings).expect("bounded mask must succeed");
         assert!(renamed.schemas.is_none());
         assert_eq!(
             renamed.results[0].tools,
             Some(vec!["GMAIL_SEND_EMAIL".to_owned()])
         );
         assert!(renamed.results[0].related_tools.is_none());
-        let groups = search_connectors(
+        let groups = merge(
             &queries(&["send mail"]),
             &renamed,
             &settings.disabled_connectors,
@@ -1766,7 +2143,7 @@ mod tests {
             "results": [{"index": 0, "useCase": "send mail"}],
             "schemas": {}
         }));
-        mask_disabled_apps(&mut absent, &disabled(&["slack"]));
+        mask_disabled_apps(&mut absent, &disabled(&["slack"])).expect("bounded mask must succeed");
         assert_eq!(absent.schemas, Some(BTreeMap::new()));
         assert!(absent.results[0].tools.is_none());
         assert!(absent.results[0].related_tools.is_none());
@@ -1775,11 +2152,11 @@ mod tests {
             "results": [{"index": 0, "useCase": "send mail", "tools": [], "relatedTools": []}],
             "schemas": {}
         }));
-        mask_disabled_apps(&mut empty, &disabled(&["slack"]));
+        mask_disabled_apps(&mut empty, &disabled(&["slack"])).expect("bounded mask must succeed");
         assert_eq!(empty.schemas, Some(BTreeMap::new()));
         assert_eq!(empty.results[0].tools, Some(Vec::new()));
         assert_eq!(empty.results[0].related_tools, Some(Vec::new()));
-        let groups = search_connectors(
+        let groups = merge(
             &queries(&["send mail"]),
             &empty,
             &settings.disabled_connectors,
@@ -1819,7 +2196,8 @@ mod tests {
             ],
             "knownConnectors": ["gmail", "slack"]
         }));
-        mask_disabled_apps(&mut response, &disabled(&["slack"]));
+        mask_disabled_apps(&mut response, &disabled(&["slack"]))
+            .expect("bounded mask must succeed");
         let schemas = response.schemas.as_ref().expect("schemas stay present");
         assert_eq!(schemas.len(), 1);
         assert!(schemas.contains_key("GMAIL_SEND_EMAIL"));
@@ -1831,7 +2209,7 @@ mod tests {
         assert_eq!(response.connections.len(), 1);
         assert_eq!(response.connections[0].connector, "gmail");
 
-        let groups = search_connectors(
+        let groups = merge(
             &queries(&["send a message"]),
             &response,
             &disabled(&["slack"]),
@@ -1858,7 +2236,8 @@ mod tests {
             }]
         }));
         assert!(response.schemas.is_none());
-        mask_disabled_apps(&mut response, &disabled(&["slack"]));
+        mask_disabled_apps(&mut response, &disabled(&["slack"]))
+            .expect("bounded mask must succeed");
         assert!(response.schemas.is_none());
         assert_eq!(
             response.results[0].tools,
@@ -1889,7 +2268,8 @@ mod tests {
             },
             "knownConnectors": ["slack", "slack_pro"]
         }));
-        mask_disabled_apps(&mut response, &disabled(&["slack"]));
+        mask_disabled_apps(&mut response, &disabled(&["slack"]))
+            .expect("bounded mask must succeed");
 
         // Disabled `slack` owns only `SLACK_`; enabled `slack_pro` owns the
         // longer `SLACK_PRO_` prefix and keeps its own tool.
@@ -1905,7 +2285,7 @@ mod tests {
         assert_eq!(schemas.len(), 1);
         assert!(schemas.contains_key("SLACK_PRO_SEND"));
 
-        let groups = search_connectors(
+        let groups = merge(
             &queries(&["send a message"]),
             &response,
             &disabled(&["slack"]),
@@ -1931,7 +2311,7 @@ mod tests {
                 "gmail": {"status": "ok"}
             }
         }));
-        let groups = search_connectors(&queries(&["send mail"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["send mail"]), &response, &BTreeSet::new());
         assert_eq!(degraded_names(&groups[0]), vec!["composio"]);
         assert_eq!(groups[0].entries, Vec::new());
         assert_eq!(
@@ -1947,7 +2327,7 @@ mod tests {
             "results": [{"index": 0, "useCase": "send mail", "tools": [], "error": "vendor failed"}],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(&queries(&["send mail"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["send mail"]), &response, &BTreeSet::new());
         assert_eq!(degraded_names(&groups[0]), vec!["composio"]);
         assert_eq!(
             tool_search_metric_outcome(false, 0, &groups),
@@ -1958,7 +2338,7 @@ mod tests {
             "results": [{"index": 0, "useCase": "send mail", "tools": [], "error": ""}],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(&queries(&["send mail"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["send mail"]), &response, &BTreeSet::new());
         assert_eq!(groups[0].degraded, Vec::<String>::new());
         assert_eq!(
             tool_search_metric_outcome(false, 0, &groups),
@@ -1972,7 +2352,7 @@ mod tests {
             "results": [{"index": 0, "useCase": "send mail", "tools": ["GMAIL_SEND_EMAIL"]}],
             "sources": {"composio": {"status": "error"}}
         }));
-        let groups = search_connectors(&queries(&["send mail"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["send mail"]), &response, &BTreeSet::new());
         assert_eq!(degraded_names(&groups[0]), vec!["composio", "connectors"]);
         assert_eq!(groups[0].entries, Vec::new());
         assert_eq!(
@@ -1987,7 +2367,7 @@ mod tests {
             "results": [{"index": 0, "useCase": "send mail", "tools": []}],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(&queries(&["send mail"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["send mail"]), &response, &BTreeSet::new());
         assert_eq!(groups[0].degraded, Vec::<String>::new());
         assert_eq!(
             tool_search_metric_outcome(true, 3, &groups),
@@ -2017,7 +2397,7 @@ mod tests {
                 }
             }
         }));
-        let groups = search_connectors(&queries(&["custom_x read"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["custom_x read"]), &response, &BTreeSet::new());
         assert_eq!(
             entry_names(&groups[0]),
             vec!["connectors__custom_x__READ".to_owned()]
@@ -2045,7 +2425,7 @@ mod tests {
                 "results": [{"index": 0, "useCase": "send mail", "tools": [slug]}],
                 "schemas": schemas
             }));
-            let groups = search_connectors(&queries(&["send mail"]), &response, &BTreeSet::new());
+            let groups = merge(&queries(&["send mail"]), &response, &BTreeSet::new());
             assert_eq!(
                 entry_names(&groups[0]),
                 vec!["connectors__gmail__SEND_EMAIL".to_owned()],
@@ -2076,7 +2456,7 @@ mod tests {
                     }
                 }
             }));
-            let groups = search_connectors(
+            let groups = merge(
                 &queries(&["gmail fetch profile"]),
                 &response,
                 &BTreeSet::new(),
@@ -2124,7 +2504,7 @@ mod tests {
             .and_then(|schemas| schemas.get("X_TOOL"))
             .expect("schema without source must parse");
         assert_eq!(absent_schema.source, ConnectorToolSource::Composio);
-        let groups = search_connectors(&queries(&["x tool"]), &absent, &BTreeSet::new());
+        let groups = merge(&queries(&["x tool"]), &absent, &BTreeSet::new());
         assert_eq!(groups[0].entries[0].source, "composio");
         assert!(groups[0].entries[0].semantic);
 
@@ -2168,7 +2548,7 @@ mod tests {
         );
 
         let raw_text = json_text(&raw);
-        let (groups, hosted_failure) = search_connectors_from_reply(
+        let (groups, hosted_failure) = from_reply(
             &queries(&["read mail", "send mail"]),
             &raw_text,
             &BTreeSet::new(),
@@ -2214,11 +2594,8 @@ mod tests {
                 parse_connector_search_response(&body_text).is_err(),
                 "{name}"
             );
-            let (groups, hosted_failure) = search_connectors_from_reply(
-                &queries(&["send mail"]),
-                &body_text,
-                &BTreeSet::new(),
-            );
+            let (groups, hosted_failure) =
+                from_reply(&queries(&["send mail"]), &body_text, &BTreeSet::new());
             assert!(hosted_failure, "{name}");
             assert_eq!(groups.len(), 1, "{name}");
             assert_eq!(degraded_names(&groups[0]), vec!["connectors"], "{name}");
@@ -2288,17 +2665,22 @@ mod tests {
                 parse_connector_search_response(&body_text).is_err(),
                 "{name}"
             );
-            let (_, hosted_failure) =
-                search_connectors_from_reply(&queries(&["q"]), &body_text, &BTreeSet::new());
+            let (_, hosted_failure) = from_reply(&queries(&["q"]), &body_text, &BTreeSet::new());
             assert!(hosted_failure, "{name}");
         }
 
         let too_many_queries: Vec<String> =
             (0..=MAX_QUERIES).map(|index| format!("q{index}")).collect();
-        let (groups, hosted_failure) =
-            search_connectors_from_reply(&too_many_queries, "{}", &BTreeSet::new());
-        assert!(hosted_failure);
-        assert_eq!(groups.len(), MAX_QUERIES);
+        let error = search_connectors_from_reply(&too_many_queries, "{}", &BTreeSet::new())
+            .expect_err("an oversized query batch must be rejected");
+        assert_eq!(error, QUERY_BATCH_TOO_LARGE);
+        let error = search_connectors(
+            &too_many_queries,
+            &ConnectorSearchResponse::default(),
+            &BTreeSet::new(),
+        )
+        .expect_err("an oversized query batch must be rejected");
+        assert_eq!(error, QUERY_BATCH_TOO_LARGE);
     }
 
     #[test]
@@ -2312,12 +2694,173 @@ mod tests {
                 .collect(),
             ..ConnectorSearchResponse::default()
         };
-        let groups = search_connectors(&queries(&["q"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["q"]), &response, &BTreeSet::new());
         assert_eq!(groups.len(), 1);
         assert_eq!(degraded_names(&groups[0]), vec!["connectors"]);
 
-        mask_disabled_apps(&mut response, &disabled(&["slack"]));
-        assert_eq!(response.results.len(), MAX_RESULTS + 1);
+        let error = mask_disabled_apps(&mut response, &disabled(&["slack"]))
+            .expect_err("an oversized reply must not survive masking");
+        assert_eq!(error, "connector search reply exceeds response bounds");
+        assert_eq!(response.results.len(), 0);
+        assert!(response.schemas.as_ref().is_none_or(BTreeMap::is_empty));
+        assert_eq!(response.connections.len(), 0);
+        assert_eq!(response.known_connectors.len(), 0);
+        assert_eq!(response.sources.len(), 0);
+    }
+
+    #[test]
+    fn disabled_settings_with_empty_disable_list_clear_every_hosted_entry() {
+        let mut response = parse(&json!({
+            "results": [{
+                "index": 0,
+                "useCase": "send mail",
+                "tools": ["GMAIL_SEND_EMAIL"],
+                "relatedTools": ["GMAIL_READ_EMAIL"],
+                "connectors": ["gmail"]
+            }],
+            "schemas": gmail_schemas(),
+            "connections": [{"connector": "gmail"}],
+            "knownConnectors": ["gmail"],
+            "sources": {"composio": {"status": "ok"}}
+        }));
+        let settings = ConnectorSettings {
+            enabled: false,
+            disabled_connectors: BTreeSet::new(),
+        };
+        mask_disabled_settings(&mut response, &settings).expect("fail-closed masking must succeed");
+        assert_eq!(response.results.len(), 0);
+        assert!(response.schemas.as_ref().is_none_or(BTreeMap::is_empty));
+        assert_eq!(response.connections.len(), 0);
+        assert_eq!(response.known_connectors.len(), 0);
+        assert_eq!(response.sources.len(), 0);
+    }
+
+    #[test]
+    fn disabled_matching_normalizes_surrounding_whitespace() {
+        let mut response = parse(&json!({
+            "results": [{
+                "index": 0,
+                "useCase": "send a message",
+                "tools": ["SLACK_SEND", "GMAIL_SEND"],
+                "relatedTools": ["SLACK_RELATED"],
+                "connectors": [" slack ", "gmail"]
+            }],
+            "schemas": {
+                "SLACK_SEND": {"connector": " slack ", "tool": "SLACK_SEND"},
+                "SLACK_RELATED": {"connector": "slack", "tool": "SLACK_RELATED"},
+                "GMAIL_SEND": {"connector": "gmail", "tool": "GMAIL_SEND"}
+            },
+            "connections": [{"connector": " slack "}, {"connector": "gmail"}],
+            "knownConnectors": [" slack ", "gmail"]
+        }));
+        mask_disabled_apps(&mut response, &disabled(&["slack"]))
+            .expect("bounded mask must succeed");
+        assert_eq!(
+            response.results[0].tools,
+            Some(vec!["GMAIL_SEND".to_owned()])
+        );
+        assert_eq!(response.results[0].related_tools, Some(Vec::new()));
+        assert_eq!(response.results[0].connectors, vec!["gmail".to_owned()]);
+        let schemas = response.schemas.as_ref().expect("schemas stay present");
+        assert_eq!(schemas.len(), 1);
+        assert!(schemas.contains_key("GMAIL_SEND"));
+        assert_eq!(response.connections.len(), 1);
+        assert_eq!(response.connections[0].connector, "gmail");
+        assert_eq!(response.known_connectors.len(), 1);
+    }
+
+    #[test]
+    fn spoofed_connector_components_are_rejected() {
+        let double_delimiter = parse(&json!({
+            "results": [{"index": 0, "useCase": "q", "tools": ["SLACK_SEND"]}],
+            "schemas": {
+                "SLACK_SEND": {"connector": "gmail__slack", "tool": "SLACK_SEND"}
+            }
+        }));
+        let groups = merge(&queries(&["q"]), &double_delimiter, &BTreeSet::new());
+        assert_eq!(groups[0].entries, Vec::new());
+        assert_eq!(degraded_names(&groups[0]), vec!["connectors"]);
+
+        let empty_suffix = parse(&json!({
+            "results": [{"index": 0, "useCase": "q", "tools": ["GMAIL_"]}],
+            "schemas": {
+                "GMAIL_": {"connector": "gmail", "tool": "GMAIL_"}
+            }
+        }));
+        let groups = merge(&queries(&["q"]), &empty_suffix, &BTreeSet::new());
+        assert_eq!(groups[0].entries, Vec::new());
+        assert_eq!(degraded_names(&groups[0]), vec!["connectors"]);
+    }
+
+    #[test]
+    fn top_level_error_key_is_rejected_and_reported_as_hosted_failure() {
+        for raw in [
+            r#"{"error": {"code": "INTERNAL"}}"#,
+            r#"{"error": "partial", "results": [{"index": 0, "tools": []}]}"#,
+            r#"{"error": null, "results": []}"#,
+        ] {
+            assert!(parse_connector_search_response(raw).is_err(), "{raw}");
+            let (groups, hosted_failure) = from_reply(&queries(&["q"]), raw, &BTreeSet::new());
+            assert!(hosted_failure, "{raw}");
+            assert_eq!(groups.len(), 1, "{raw}");
+            assert_eq!(degraded_names(&groups[0]), vec!["connectors"], "{raw}");
+        }
+    }
+
+    #[test]
+    fn oversized_raw_reply_is_rejected_before_deserialization() {
+        let oversized = format!(
+            "{{\"padding\":\"{}\"}}",
+            "x".repeat(MAX_SEARCH_RESPONSE_BYTES)
+        );
+        assert!(parse_connector_search_response(&oversized).is_err());
+        let (groups, hosted_failure) = from_reply(&queries(&["q"]), &oversized, &BTreeSet::new());
+        assert!(hosted_failure);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(degraded_names(&groups[0]), vec!["connectors"]);
+    }
+
+    #[test]
+    fn oversized_input_schemas_are_rejected_during_deserialization() {
+        let mut too_many_keys = Map::new();
+        for index in 0..=MAX_INPUT_SCHEMA_KEYS {
+            too_many_keys.insert(format!("key_{index}"), json!({"type": "string"}));
+        }
+        let mut nested = json!({"type": "object"});
+        for _ in 0..=MAX_INPUT_SCHEMA_DEPTH {
+            nested = json!({"nested": nested});
+        }
+        let too_many_nodes: Vec<Value> = (0..=MAX_INPUT_SCHEMA_NODES).map(|_| json!(1)).collect();
+        let schemas = [
+            Value::Object(too_many_keys),
+            nested,
+            json!({"items": too_many_nodes}),
+        ];
+        for schema in schemas {
+            let body = json!({
+                "schemas": {
+                    "X_TOOL": {"connector": "x", "tool": "X_TOOL", "inputSchema": schema}
+                }
+            });
+            assert!(parse_connector_search_response(&json_text(&body)).is_err());
+        }
+    }
+
+    #[test]
+    fn results_deserialization_aborts_above_the_total_slug_limit() {
+        let total_groups: Vec<Value> = (0..17)
+            .map(|index| {
+                let tools: Vec<String> = (0..241).map(|n| format!("G{index}_{n}")).collect();
+                json!({
+                    "index": i64::from(index),
+                    "tools": tools
+                })
+            })
+            .collect();
+        let body = json_text(&json!({"results": total_groups}));
+        let error = parse_connector_search_response(&body)
+            .expect_err("more than MAX_TOTAL_SLUGS must abort during parsing");
+        assert!(error.to_string().contains("total slug"), "{error}");
     }
 
     #[test]
@@ -2341,7 +2884,7 @@ mod tests {
             "connections": [{"connector": "Ä"}],
             "knownConnectors": ["Ä"]
         }));
-        mask_disabled_apps(&mut response, &disabled(&["Ä"]));
+        mask_disabled_apps(&mut response, &disabled(&["Ä"])).expect("bounded mask must succeed");
 
         assert!(response.schemas.as_ref().is_some_and(BTreeMap::is_empty));
         assert_eq!(response.results[0].tools, Some(Vec::new()));
@@ -2363,7 +2906,7 @@ mod tests {
             }],
             "knownConnectors": ["ß"]
         }));
-        mask_disabled_apps(&mut eszett, &disabled(&["ß"]));
+        mask_disabled_apps(&mut eszett, &disabled(&["ß"])).expect("bounded mask must succeed");
         assert_eq!(eszett.results[0].tools, Some(Vec::new()));
         assert_eq!(eszett.results[0].related_tools, Some(Vec::new()));
 
@@ -2392,7 +2935,7 @@ mod tests {
                     }
                 }
             }));
-            let groups = search_connectors(&queries(&["send"]), &response, &BTreeSet::new());
+            let groups = merge(&queries(&["send"]), &response, &BTreeSet::new());
             assert_eq!(groups[0].entries.len(), 1, "{direction}");
             assert_eq!(
                 groups[0].entries[0].name,
@@ -2450,7 +2993,7 @@ mod tests {
             ],
             "schemas": gmail_schemas()
         }));
-        let groups = search_connectors(&queries(&["first", "second"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["first", "second"]), &response, &BTreeSet::new());
         assert_eq!(groups[0].entries, Vec::<ConnectorToolEntry>::new());
         assert_eq!(
             entry_names(&groups[1]),
@@ -2478,7 +3021,7 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["zeta", "alpha", "mike"]);
 
-        let groups = search_connectors(&queries(&["q"]), &response, &BTreeSet::new());
+        let groups = merge(&queries(&["q"]), &response, &BTreeSet::new());
         assert_eq!(degraded_names(&groups[0]), vec!["zeta", "alpha"]);
 
         let duplicate = r#"{
@@ -2504,8 +3047,7 @@ mod tests {
             .expect_err("duplicate source keys must be rejected");
         assert!(error.to_string().contains("duplicate"), "{error}");
 
-        let (groups, hosted_failure) =
-            search_connectors_from_reply(&queries(&["q"]), duplicate, &BTreeSet::new());
+        let (groups, hosted_failure) = from_reply(&queries(&["q"]), duplicate, &BTreeSet::new());
         assert!(hosted_failure);
         assert_eq!(groups.len(), 1);
         assert_eq!(degraded_names(&groups[0]), vec!["connectors"]);
@@ -2534,8 +3076,7 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["zeta", "alpha", "mike"]);
 
-        let (groups, hosted_failure) =
-            search_connectors_from_reply(&queries(&["q"]), raw, &BTreeSet::new());
+        let (groups, hosted_failure) = from_reply(&queries(&["q"]), raw, &BTreeSet::new());
         assert!(!hosted_failure);
         assert_eq!(groups.len(), 1);
         assert_eq!(degraded_names(&groups[0]), vec!["zeta", "alpha"]);

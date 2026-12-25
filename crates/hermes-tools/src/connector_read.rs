@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_core::{
-    DEFAULT_PROFILE, HermesConfig, HermesError, HermesHome, McpServerConfig, SecretScope,
+    DEFAULT_PROFILE, HermesConfig, HermesError, HermesHome, HermesResult, McpServerConfig,
+    SecretScope,
 };
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::redirect::Policy;
@@ -30,6 +31,10 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::McpToolDescriptor;
+use crate::connector_search::{
+    ConnectorGroup, MAX_QUERIES, QUERY_BATCH_TOO_LARGE, search_connectors_from_reply,
+    unavailable_connector_groups,
+};
 
 /// Prefix selecting a configured MCP server instead of a hosted connector.
 pub const MCP_CONNECTOR_PREFIX: &str = "mcp:";
@@ -1397,6 +1402,42 @@ impl HttpHostedConnectorTransport {
         })
     }
 
+    /// Search hosted connectors for a bounded batch of use cases.
+    ///
+    /// A globally disabled surface returns the same unavailable groups as a
+    /// transport failure without sending a request, and an oversized query
+    /// batch is rejected before any network call.
+    pub async fn search_connectors(
+        &self,
+        use_cases: &[String],
+        settings: &ConnectorSettings,
+    ) -> HermesResult<(Vec<ConnectorGroup>, bool)> {
+        if use_cases.len() > MAX_QUERIES {
+            return Err(HermesError::Validation(QUERY_BATCH_TOO_LARGE.to_owned()));
+        }
+        if !settings.enabled {
+            return Ok((unavailable_connector_groups(use_cases.len()), true));
+        }
+        let body = json!({"useCases": use_cases});
+        let raw = match self
+            .send_raw(
+                reqwest::Method::POST,
+                "/api/v1/connectors/search",
+                Some(&body),
+                "CONNECTORS_UNAVAILABLE",
+            )
+            .await
+        {
+            Ok(raw) => raw,
+            Err(error) => {
+                tracing::warn!(code = %error.code, "hosted connector search request failed");
+                return Ok((unavailable_connector_groups(use_cases.len()), true));
+            }
+        };
+        search_connectors_from_reply(use_cases, &raw, &settings.disabled_connectors)
+            .map_err(|reason| HermesError::Validation(reason.to_owned()))
+    }
+
     async fn pinned_client(&self) -> Result<reqwest::Client, ConnectorReadError> {
         if matches!(self.origin.host(), Some(url::Host::Domain(_))) {
             let (origin, addresses) =
@@ -1428,6 +1469,22 @@ impl HttpHostedConnectorTransport {
         body: Option<&Value>,
         not_found_code: &str,
     ) -> Result<Value, ConnectorReadError> {
+        let raw = self.send_raw(method, path, body, not_found_code).await?;
+        serde_json::from_str::<Value>(&raw).map_err(|_| {
+            ConnectorReadError::new(
+                "INVALID_RESPONSE",
+                "The connector portal returned invalid JSON.",
+            )
+        })
+    }
+
+    async fn send_raw(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        not_found_code: &str,
+    ) -> Result<String, ConnectorReadError> {
         let url = self.url_for(path);
         let client = self.pinned_client().await?;
         let mut request = client
@@ -1470,14 +1527,14 @@ impl HttpHostedConnectorTransport {
             }
             bytes.extend_from_slice(chunk.as_ref());
         }
-        let payload = serde_json::from_slice::<Value>(&bytes).ok();
         if !status.is_success() {
+            let payload = serde_json::from_slice::<Value>(&bytes).ok();
             return Err(self.status_error(status, payload.as_ref(), not_found_code));
         }
-        payload.ok_or_else(|| {
+        String::from_utf8(bytes).map_err(|_| {
             ConnectorReadError::new(
                 "INVALID_RESPONSE",
-                "The connector portal returned invalid JSON.",
+                "The connector portal returned non-UTF-8 JSON.",
             )
         })
     }
@@ -2397,5 +2454,122 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "TIMEOUT");
         assert_eq!(transport.executed.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn hosted_search_short_circuits_when_disabled_or_oversized() {
+        let transport = HttpHostedConnectorTransport::new("http://127.0.0.1:9/", "token").unwrap();
+        let disabled = ConnectorSettings {
+            enabled: false,
+            disabled_connectors: BTreeSet::new(),
+        };
+        let (groups, hosted_failure) = transport
+            .search_connectors(&["send mail".to_owned()], &disabled)
+            .await
+            .unwrap();
+        assert!(hosted_failure);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].is_connectors_degraded());
+
+        let too_many: Vec<String> = (0..=MAX_QUERIES).map(|index| format!("q{index}")).collect();
+        let error = transport
+            .search_connectors(&too_many, &ConnectorSettings::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn hosted_search_posts_use_cases_and_parses_the_reply() {
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        use axum::{Router, extract::Json as AxumJson, http::HeaderMap, routing::post};
+
+        let captured: Arc<Mutex<Option<(HeaderMap, Value)>>> = Arc::new(Mutex::new(None));
+        let state = captured.clone();
+        let app = Router::new().route(
+            "/api/v1/connectors/search",
+            post(move |headers: HeaderMap, AxumJson(body): AxumJson<Value>| {
+                let state = state.clone();
+                async move {
+                    *state.lock().await = Some((headers, body));
+                    AxumJson(json!({
+                        "results": [{
+                            "index": 0,
+                            "useCase": "send mail",
+                            "tools": ["GMAIL_SEND_EMAIL"]
+                        }],
+                        "schemas": {
+                            "GMAIL_SEND_EMAIL": {
+                                "connector": "gmail",
+                                "tool": "GMAIL_SEND_EMAIL"
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let transport = HttpHostedConnectorTransport::new(
+            &format!("http://127.0.0.1:{}/", address.port()),
+            "token",
+        )
+        .unwrap();
+        let (groups, hosted_failure) = transport
+            .search_connectors(&["send mail".to_owned()], &ConnectorSettings::default())
+            .await
+            .unwrap();
+        assert!(!hosted_failure);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].entries[0].name,
+            "connectors__gmail__SEND_EMAIL".to_owned()
+        );
+
+        let (headers, body) = captured.lock().await.take().expect("request captured");
+        assert_eq!(
+            headers
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer token")
+        );
+        assert_eq!(body, json!({"useCases": ["send mail"]}));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hosted_search_turns_http_errors_into_unavailable_groups() {
+        use axum::{Router, http::StatusCode, routing::post};
+
+        let app = Router::new().route(
+            "/api/v1/connectors/search",
+            post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let transport = HttpHostedConnectorTransport::new(
+            &format!("http://127.0.0.1:{}/", address.port()),
+            "token",
+        )
+        .unwrap();
+        let (groups, hosted_failure) = transport
+            .search_connectors(
+                &["send mail".to_owned(), "read mail".to_owned()],
+                &ConnectorSettings::default(),
+            )
+            .await
+            .unwrap();
+        assert!(hosted_failure);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(ConnectorGroup::is_connectors_degraded));
+        server.abort();
     }
 }
