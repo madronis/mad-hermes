@@ -375,8 +375,23 @@ pub(crate) async fn dispatch_action(
             }
         }
         UiAction::Steer(prompt) => {
-            if let Err(error) = driver.steer(prompt).await {
-                report_driver_error(state, &error);
+            // A steer the running turn provably cannot take (it is past its
+            // last tool call, or is busy asking itself a follow-up question)
+            // used to be lost with an error banner. The text is the person's
+            // words, so it is queued as the next message instead - exactly as
+            // plain typing during steer mode already is.
+            if let Err(error) = driver.steer(prompt.clone()).await {
+                match driver.submit_prompt(prompt).await {
+                    Ok(()) => report_driver_notice(
+                        state,
+                        "info",
+                        "Steer was not taken; queued as the next message.",
+                    ),
+                    Err(submit_error) => {
+                        report_driver_error(state, &error);
+                        report_driver_error(state, &submit_error);
+                    }
+                }
             }
         }
         UiAction::CancelTurn => {
@@ -719,6 +734,87 @@ mod tests {
             let (_tx, rx) = mpsc::channel(1);
             Box::pin(async move { Ok(rx) })
         }
+    }
+
+    /// A driver that refuses every steer but records what it ran: the steer
+    /// text must come back as the next submitted prompt.
+    struct RefusingSteerDriver {
+        operations: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TuiDriver for RefusingSteerDriver {
+        fn submit_prompt(&self, prompt: String) -> DriverFuture<'_, ()> {
+            self.operations
+                .lock()
+                .unwrap()
+                .push(format!("submit:{prompt}"));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn steer(&self, prompt: String) -> DriverFuture<'_, ()> {
+            self.operations
+                .lock()
+                .unwrap()
+                .push(format!("steer:{prompt}"));
+            Box::pin(async {
+                Err(HermesError::Validation(
+                    "the turn can no longer take steering".to_owned(),
+                ))
+            })
+        }
+
+        fn cancel(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn new_session(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn switch_session(&self, _session_id: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn respond_approval(&self, _choice: ApprovalChoice) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> DriverFuture<'_, TuiEventReceiver> {
+            let (_tx, rx) = mpsc::channel(1);
+            Box::pin(async move { Ok(rx) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_steer_is_queued_as_the_next_message_instead_of_lost() {
+        let mut state = notice_state();
+        let driver = std::sync::Arc::new(RefusingSteerDriver {
+            operations: std::sync::Mutex::new(Vec::new()),
+        });
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        let quit = dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::Steer("also check the calendar".to_owned()),
+        )
+        .await;
+        assert!(!quit);
+        // The steer was refused and then the same words ran as the next
+        // message, so nothing the person typed was dropped.
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec![
+                "steer:also check the calendar".to_owned(),
+                "submit:also check the calendar".to_owned(),
+            ]
+        );
+        let (level, message) = state.status_banner.clone().unwrap();
+        assert_eq!(level, "info");
+        assert!(
+            message.contains("queued as the next message"),
+            "expected a queued notice, got: {message}"
+        );
     }
 
     #[tokio::test]

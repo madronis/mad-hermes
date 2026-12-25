@@ -178,6 +178,18 @@ const MAX_WITHDRAWN_STEERS: usize = 4_096;
 const MAX_PENDING_APPROVALS: usize = 512;
 const MAX_APPROVAL_ALIASES: usize = 1_024;
 
+/// Withdrawal cause recorded when a session's queued input withdraws an
+/// optional suggestion prompt whose card the person had already typed past.
+///
+/// A card withdrawn this way never reaches the person, so it is not counted or
+/// remembered as turned down: nobody got to answer it. Sibling of
+/// [`hermes_security::DISMISSED_BY_INPUT`], which names the person typing over
+/// an open card.
+pub const INPUT_CAME_FIRST: &str = "the user's next message was already waiting";
+
+/// Most withdrawn optional prompts remembered per broker, oldest first.
+const MAX_WITHDRAWN_SUGGESTIONS: usize = 256;
+
 /// Default and maximum row/byte bounds for `session.history` RPC reads.
 const SESSION_HISTORY_DEFAULT_LIMIT: usize = 200;
 const SESSION_HISTORY_MAX_LIMIT: usize = 1_000;
@@ -218,10 +230,28 @@ struct BrokerEntry {
     approval_id: String,
     allow_always: bool,
     allow_session: bool,
+    /// A job-suggestion prompt: the person may dismiss it by sending a
+    /// message, so waiting input withdraws it instead of holding the turn.
+    optional: bool,
     audience: String,
     audience_policy: ApprovalAudience,
     binding: Option<ApprovalTurnBinding>,
     sender: oneshot::Sender<ApprovalChoice>,
+}
+
+/// One optional prompt withdrawn because the person's input was waiting.
+///
+/// The record keeps the withdrawal cause so a card the person never saw
+/// (`INPUT_CAME_FIRST`) is never counted or remembered as a refusal, while a
+/// card typed over while open (`hermes_security::DISMISSED_BY_INPUT`) is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithdrawnSuggestion {
+    /// Session whose queued input withdrew the prompt.
+    pub session_id: String,
+    /// Per-request identifier of the withdrawn prompt.
+    pub approval_id: String,
+    /// Why the prompt was withdrawn.
+    pub cause: String,
 }
 
 impl BrokerEntry {
@@ -278,6 +308,9 @@ struct BrokerInner {
     aliases: HashMap<String, String>,
     /// Authenticated caller and turn currently owning each session.
     turn_bindings: HashMap<String, ApprovalTurnBinding>,
+    /// Optional prompts (job suggestions) withdrawn for waiting input, oldest
+    /// first, so a card nobody answered is never read as a refusal.
+    withdrawn: VecDeque<WithdrawnSuggestion>,
 }
 
 impl BrokerInner {
@@ -590,6 +623,7 @@ impl GatewayApprovalBroker {
             allow_session,
             audience,
             ApprovalAudience::default(),
+            false,
         )
     }
 
@@ -610,6 +644,35 @@ impl GatewayApprovalBroker {
             allow_session,
             audience,
             audience_policy,
+            false,
+        )
+    }
+
+    /// Register a pending approval scoped to `session_id` as a job
+    /// suggestion.
+    ///
+    /// An optional prompt is one the person may answer by typing a message
+    /// instead: waiting input withdraws it through
+    /// [`Self::withdraw_optional_for_session`] so the queued message runs
+    /// next. `allow_always`/`allow_session` stay whatever the request offered
+    /// - an offered job that can act beyond the chat carries neither choice
+    /// and is still a suggestion.
+    pub fn register_scoped_optional(
+        &self,
+        approval_id: impl Into<String>,
+        session_id: impl Into<String>,
+        allow_always: bool,
+        allow_session: bool,
+        audience: impl Into<String>,
+    ) -> oneshot::Receiver<ApprovalChoice> {
+        self.register_scoped_with_policy(
+            approval_id,
+            session_id,
+            allow_always,
+            allow_session,
+            audience,
+            ApprovalAudience::default(),
+            true,
         )
     }
 
@@ -621,6 +684,7 @@ impl GatewayApprovalBroker {
         allow_session: bool,
         audience: impl Into<String>,
         audience_policy: ApprovalAudience,
+        optional: bool,
     ) -> oneshot::Receiver<ApprovalChoice> {
         let (sender, receiver) = oneshot::channel();
         let entry_id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -648,6 +712,7 @@ impl GatewayApprovalBroker {
                 approval_id,
                 allow_always,
                 allow_session,
+                optional,
                 audience: audience.into(),
                 audience_policy,
                 binding: None,
@@ -655,6 +720,74 @@ impl GatewayApprovalBroker {
             },
         );
         receiver
+    }
+
+    /// Withdraw every optional prompt parked for `session_id`.
+    ///
+    /// Called when the person's input is already waiting - a message queued
+    /// before the card opened, or one typed over an open card - so the queued
+    /// input runs next instead of being held up by a routine offer. Only
+    /// optional prompts (job suggestions) go: a required approval, a job that
+    /// acts outward, and an edit stay open for their own answer. Each waiter
+    /// settles fail-closed to [`ApprovalChoice::Deny`] (a withdrawal never
+    /// approves) outside the lock, and the withdrawal is recorded with
+    /// `cause` so a card nobody answered is never counted or remembered as
+    /// turned down.
+    pub fn withdraw_optional_for_session(
+        &self,
+        session_id: &str,
+        cause: &str,
+    ) -> Vec<WithdrawnSuggestion> {
+        let (entries, records) = {
+            let mut inner = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            inner.prune_closed_pending();
+            let keys = inner
+                .pending
+                .iter()
+                .filter(|(_, entry)| entry.session_id == session_id && entry.optional)
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            let entries = keys
+                .into_iter()
+                .filter_map(|key| inner.remove_entry(&key))
+                .collect::<Vec<_>>();
+            let records = entries
+                .iter()
+                .map(|entry| WithdrawnSuggestion {
+                    session_id: entry.session_id.clone(),
+                    approval_id: entry.approval_id.clone(),
+                    cause: cause.to_owned(),
+                })
+                .collect::<Vec<_>>();
+            inner.withdrawn.extend(records.iter().cloned());
+            while inner.withdrawn.len() > MAX_WITHDRAWN_SUGGESTIONS {
+                inner.withdrawn.pop_front();
+            }
+            (entries, records)
+        };
+        for entry in entries {
+            let settled = entry.settled(ApprovalChoice::Deny);
+            let _ = entry.sender.send(settled);
+        }
+        records
+    }
+
+    /// The optional prompts withdrawn for `session_id`, oldest first.
+    #[must_use]
+    pub fn withdrawn_suggestions(&self, session_id: &str) -> Vec<WithdrawnSuggestion> {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner
+            .withdrawn
+            .iter()
+            .filter(|record| record.session_id == session_id)
+            .cloned()
+            .collect()
     }
 
     /// Associate a live `call_id` with this session's parked approval.
@@ -1736,6 +1869,7 @@ impl GatewayApprovalBroker {
                     approval_id,
                     allow_always,
                     allow_session,
+                    optional: false,
                     audience,
                     audience_policy,
                     binding,
@@ -15868,6 +16002,70 @@ mod approval_tests {
         assert_eq!(choice, ApprovalChoice::Deny);
         assert_eq!(broker.pending_count(), MAX_PENDING_APPROVALS);
         drop(live);
+    }
+
+    #[test]
+    fn waiting_input_withdraws_only_optional_prompts_and_records_the_cause() {
+        let broker = GatewayApprovalBroker::new();
+
+        // A suggestion the person may type past, offered without any
+        // standing choice (a job that can act beyond the chat): still
+        // withdrawn, because withdrawal reads the optional marking, never the
+        // "allow for this chat" choice.
+        let mut once_only = broker.register_scoped_optional("jobs", "s1", false, false, "viewer");
+        // A required approval (a job that acts outward) stays open.
+        let mut outward = broker.register_scoped("outward", "s1", false, false, "viewer");
+        // A plain command approval is required and stays open too.
+        let mut command = broker.register_scoped("command", "s1", true, true, "viewer");
+        // Another session's suggestion is untouched.
+        let mut other = broker.register_scoped_optional("other", "s2", true, true, "viewer");
+        assert_eq!(broker.pending_count(), 4);
+
+        let withdrawn = broker.withdraw_optional_for_session("s1", INPUT_CAME_FIRST);
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].session_id, "s1");
+        assert_eq!(withdrawn[0].approval_id, "jobs");
+        assert_eq!(withdrawn[0].cause, INPUT_CAME_FIRST);
+        assert_eq!(broker.pending_count(), 3);
+
+        // The withdrawn waiter settles fail-closed - a withdrawal never
+        // approves - while every required prompt still waits.
+        assert!(matches!(once_only.try_recv(), Ok(ApprovalChoice::Deny)));
+        assert!(outward.try_recv().is_err());
+        assert!(command.try_recv().is_err());
+        assert!(other.try_recv().is_err());
+
+        // The card nobody answered is remembered by its cause, never as a
+        // refusal the person gave.
+        assert_eq!(
+            broker.withdrawn_suggestions("s1"),
+            vec![WithdrawnSuggestion {
+                session_id: "s1".to_owned(),
+                approval_id: "jobs".to_owned(),
+                cause: INPUT_CAME_FIRST.to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn withdrawing_optional_prompts_is_idempotent_and_keeps_each_cause() {
+        let broker = GatewayApprovalBroker::new();
+        let mut card = broker.register_scoped_optional("card", "chat", true, true, "viewer");
+
+        let typed_over =
+            broker.withdraw_optional_for_session("chat", hermes_security::DISMISSED_BY_INPUT);
+        assert_eq!(typed_over.len(), 1);
+        assert!(
+            broker
+                .withdraw_optional_for_session("chat", INPUT_CAME_FIRST)
+                .is_empty()
+        );
+        assert!(matches!(card.try_recv(), Ok(ApprovalChoice::Deny)));
+
+        // The one withdrawal keeps the cause it was made with.
+        let records = broker.withdrawn_suggestions("chat");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].cause, hermes_security::DISMISSED_BY_INPUT);
     }
 
     async fn wait_until_pending(broker: &GatewayApprovalBroker, expected: usize) {
