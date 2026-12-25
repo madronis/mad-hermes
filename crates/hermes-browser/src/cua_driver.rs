@@ -475,11 +475,29 @@ fn contains_no_overlay_flag(args: &[String]) -> bool {
     false
 }
 
+/// Reject raw `.` and `..` path segments before structural normalization.
+///
+/// `Path::components()` normalizes some textual forms, so the raw separator
+/// stream is inspected first and the caller's label is preserved in the error.
+pub(crate) fn reject_raw_dot_segments(path: &Path, label: &str) -> HermesResult<()> {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw
+        .split(['/', '\\'])
+        .any(|segment| matches!(segment, "." | ".."))
+    {
+        return Err(HermesError::Validation(format!(
+            "{label} must not contain '.' or '..' path segments"
+        )));
+    }
+    Ok(())
+}
+
 /// Derive the application bundle strictly from its canonical executable path.
 ///
 /// No application-directory search or `/Applications` fallback is performed.
 pub fn resolve_cua_driver_app_bundle_path(canonical_driver_path: &Path) -> HermesResult<PathBuf> {
     const MARKER: &str = ".app/Contents/MacOS/";
+    reject_raw_dot_segments(canonical_driver_path, "CuaDriver executable path")?;
     if !canonical_driver_path.is_absolute()
         || canonical_driver_path.components().any(|component| {
             matches!(
@@ -522,6 +540,174 @@ pub fn resolve_cua_driver_app_bundle_path(canonical_driver_path: &Path) -> Herme
         ));
     }
     Ok(PathBuf::from(bundle))
+}
+
+/// Reject on-disk driver paths another account can redirect or modify.
+///
+/// Symbolic links are refused for the executable and the application bundle.
+/// The executable, bundle, and their immediate parent directories must not be
+/// group- or other-writable. Paths that do not exist are left to the code
+/// signature and manifest checks so deterministic runners can exercise policy
+/// without a real application bundle on disk.
+#[cfg(unix)]
+pub(crate) fn verify_cua_driver_path_security(
+    driver_command: &Path,
+    macos_bundle: Option<&Path>,
+) -> HermesResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn reject_group_or_other_writable(label: &str, metadata: &fs::Metadata) -> HermesResult<()> {
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err(HermesError::Security(format!(
+                "{label} must not be group- or other-writable"
+            )));
+        }
+        Ok(())
+    }
+
+    fn reject_symlink(path: &Path, label: &str) -> HermesResult<Option<fs::Metadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(HermesError::Security(format!(
+                        "{label} must not be a symbolic link"
+                    )));
+                }
+                Ok(Some(metadata))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn reject_symlinked_directory(path: &Path, label: &str) -> HermesResult<()> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(HermesError::Security(format!(
+                        "{label} must not be a symbolic link"
+                    )));
+                }
+                if !metadata.is_dir() {
+                    return Err(HermesError::Security(format!(
+                        "{label} must be a directory"
+                    )));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn reject_writable_parent(path: &Path, label: &str) -> HermesResult<()> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        match fs::symlink_metadata(parent) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(HermesError::Security(format!(
+                        "{label} must not be a symbolic link"
+                    )));
+                }
+                if !metadata.is_dir() {
+                    return Err(HermesError::Security(format!(
+                        "{label} must be a directory"
+                    )));
+                }
+                reject_group_or_other_writable(label, &metadata)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    if let Some(metadata) = reject_symlink(driver_command, "cua-driver executable")? {
+        if !metadata.is_file() {
+            return Err(HermesError::Security(
+                "cua-driver executable must be a regular file".to_owned(),
+            ));
+        }
+        reject_group_or_other_writable("cua-driver executable", &metadata)?;
+        reject_writable_parent(driver_command, "cua-driver executable parent directory")?;
+    }
+    if let Some(bundle) = macos_bundle
+        && let Some(metadata) = reject_symlink(bundle, "CuaDriver application bundle")?
+    {
+        if !metadata.is_dir() {
+            return Err(HermesError::Security(
+                "CuaDriver application bundle must be a directory".to_owned(),
+            ));
+        }
+        reject_group_or_other_writable("CuaDriver application bundle", &metadata)?;
+        reject_writable_parent(bundle, "CuaDriver application bundle parent directory")?;
+        reject_symlinked_directory(
+            &bundle.join("Contents"),
+            "CuaDriver application bundle Contents directory",
+        )?;
+        reject_symlinked_directory(
+            &bundle.join("Contents").join("MacOS"),
+            "CuaDriver application bundle Contents/MacOS directory",
+        )?;
+    }
+    Ok(())
+}
+
+/// Non-Unix hosts do not expose portable device and inode identity.
+#[cfg(not(unix))]
+pub(crate) fn verify_cua_driver_path_security(
+    _driver_command: &Path,
+    _macos_bundle: Option<&Path>,
+) -> HermesResult<()> {
+    Ok(())
+}
+
+/// On-disk identity of a driver executable captured before verification.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CuaDriverFingerprint {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: SystemTime,
+}
+
+/// Capture the identity fields used to detect an executable replacement.
+#[cfg(unix)]
+pub(crate) fn capture_executable_fingerprint(
+    path: &Path,
+) -> HermesResult<Option<CuaDriverFingerprint>> {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(CuaDriverFingerprint {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: metadata.modified()?,
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Re-verify a captured fingerprint and fail closed on any change.
+#[cfg(unix)]
+pub(crate) fn verify_executable_fingerprint(
+    path: &Path,
+    expected: Option<&CuaDriverFingerprint>,
+    phase: &str,
+) -> HermesResult<()> {
+    match capture_executable_fingerprint(path) {
+        Ok(current) if current.as_ref() == expected => Ok(()),
+        Ok(_) => Err(HermesError::Security(format!(
+            "cua-driver executable changed {phase}"
+        ))),
+        Err(error) => Err(HermesError::Security(format!(
+            "cua-driver executable could not be re-verified {phase}: {error}"
+        ))),
+    }
 }
 
 /// The authoritative fields extracted from `codesign -dv` standard error.
@@ -1090,13 +1276,15 @@ impl CuaDriverChild for SystemCuaDriverChild {
     }
 
     fn kill_and_wait(&mut self) -> HermesResult<()> {
-        let Some(mut child) = self.child.take() else {
+        let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
         if child.try_wait()?.is_none() {
             child.kill()?;
+            child.wait()?;
         }
-        child.wait().map(|_| ()).map_err(HermesError::from)
+        self.child = None;
+        Ok(())
     }
 }
 
@@ -1219,6 +1407,22 @@ fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
+fn reject_hostile_socket_path(socket_path: &Path) -> HermesResult<()> {
+    match fs::symlink_metadata(socket_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || metadata.is_dir() {
+                Err(HermesError::Security(
+                    "daemon socket path must not be a symbolic link or directory".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn retire_socket_and_marker_with<R: CuaDriverProcessRunner + ?Sized>(
     runner: &R,
     driver_command: &Path,
@@ -1228,6 +1432,7 @@ fn retire_socket_and_marker_with<R: CuaDriverProcessRunner + ?Sized>(
     budget: &CuaDaemonProbeBudget,
     remove_marker: bool,
 ) -> HermesResult<bool> {
+    reject_hostile_socket_path(socket_path)?;
     let started = Instant::now();
     if socket_exists(socket_path)
         && runner.socket_listening(
@@ -1317,27 +1522,54 @@ fn remove_plain_entry(path: &Path, require_file: bool) -> HermesResult<bool> {
 
 /// A running private daemon and its ownership marker.
 pub struct EmbeddedCuaDaemon {
-    /// Validated token bound to this daemon.
-    pub token: String,
-    /// Private socket path.
-    pub socket_path: PathBuf,
-    /// Owner-lock marker path.
-    pub marker_path: PathBuf,
+    token: String,
+    socket_path: PathBuf,
+    marker_path: PathBuf,
     driver_command: PathBuf,
+    platform: CuaDriverPlatform,
     ever_ready: bool,
+    socket_retired: bool,
     child: Option<Box<dyn CuaDriverChild>>,
     owner_lock: Option<fs::File>,
+}
+
+impl EmbeddedCuaDaemon {
+    /// Return the validated token bound to this daemon.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Return the private socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Return the owner-lock marker path.
+    #[must_use]
+    pub fn marker_path(&self) -> &Path {
+        &self.marker_path
+    }
+
+    /// Return the verified driver executable bound to this daemon.
+    #[must_use]
+    pub fn driver_command(&self) -> &Path {
+        &self.driver_command
+    }
 }
 
 impl std::fmt::Debug for EmbeddedCuaDaemon {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("EmbeddedCuaDaemon")
-            .field("token", &self.token)
-            .field("socket_path", &self.socket_path)
-            .field("marker_path", &self.marker_path)
+            .field("token", &"<redacted>")
+            .field("socket_path", &"<redacted>")
+            .field("marker_path", &"<redacted>")
             .field("driver_command", &self.driver_command)
+            .field("platform", &self.platform)
             .field("ever_ready", &self.ever_ready)
+            .field("socket_retired", &self.socket_retired)
             .finish_non_exhaustive()
     }
 }
@@ -1425,6 +1657,21 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
     }
 
     /// Cryptographically verify the exact bundle carrying the selected executable.
+    ///
+    /// The selected executable and resolved `.app` bundle must not be symbolic
+    /// links, and neither they nor their immediate parent directories may be
+    /// group- or other-writable. Verification runs `/usr/bin/codesign --verify
+    /// --strict`; `--requirement` is included unless `allow_unsigned_driver`
+    /// selects the local ad-hoc signing opt-in. Bundle identifier, signing team
+    /// when a requirement is enforced, and the reported executable path remain
+    /// mandatory in both modes.
+    ///
+    /// macOS LaunchServices is a same-owner boundary: `/usr/bin/open -a`
+    /// resolves and launches the bundle through LaunchServices instead of
+    /// executing this path directly. The signature, bundle containment,
+    /// executable binding, and post-verification fingerprint re-check constrain
+    /// the selected bundle, but another process owned by the same macOS user
+    /// can still participate in that LaunchServices launch.
     pub fn verify_macos_app_bundle(
         &self,
         canonical_driver_path: &Path,
@@ -1433,6 +1680,7 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
         const REQUIREMENT: &str = r#"=anchor apple generic and identifier "com.trycua.driver" and (certificate leaf[subject.OU] = "4YEC26S9KF" or certificate leaf[subject.OU] = "YCK386LBJ7" or certificate leaf[subject.OU] = "763K57MW7Z")"#;
 
         let bundle = resolve_cua_driver_app_bundle_path(canonical_driver_path)?;
+        verify_cua_driver_path_security(canonical_driver_path, Some(bundle.as_path()))?;
         let mut verify_argv = vec![
             OsString::from("/usr/bin/codesign"),
             OsString::from("--verify"),
@@ -1515,11 +1763,20 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
     ) -> HermesResult<EmbeddedCuaDaemon> {
         let socket_path = cua_socket_path_for_token(base_dir, token)?;
         let marker_path = cua_lock_path_for_token(base_dir, token)?;
+        #[cfg(unix)]
+        let fingerprint = capture_executable_fingerprint(driver_command)?;
         let macos_bundle = if self.platform == CuaDriverPlatform::MacOs {
             Some(self.verify_macos_app_bundle(driver_command, allow_unsigned_driver)?)
         } else {
+            verify_cua_driver_path_security(driver_command, None)?;
             None
         };
+        #[cfg(unix)]
+        verify_executable_fingerprint(
+            driver_command,
+            fingerprint.as_ref(),
+            "during code-signature verification",
+        )?;
         let status = self.check_runtime_contract(driver_command);
         if !status.ready {
             return Err(HermesError::Security(status.reason.unwrap_or_else(|| {
@@ -1533,6 +1790,7 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
         )?;
         let command = driver_command.to_path_buf();
         ensure_owner_directory(base_dir)?;
+        reject_hostile_socket_path(&socket_path)?;
         let _reap_report = self.reap_orphaned_daemons(&command, base_dir, SystemTime::now())?;
         let serve_args = config.serve_args(&socket_path);
         let argv = if let Some(bundle) = macos_bundle {
@@ -1552,6 +1810,16 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
             argv
         };
         let owner_lock = create_owner_lock(&marker_path)?;
+        #[cfg(unix)]
+        if let Err(error) = verify_executable_fingerprint(
+            driver_command,
+            fingerprint.as_ref(),
+            "between verification and launch",
+        ) {
+            drop(owner_lock);
+            let _marker_removed = remove_plain_entry(&marker_path, true);
+            return Err(error);
+        }
         let child = match self.runner.spawn_argv(&argv, &self.environment) {
             Ok(child) => child,
             Err(error) => {
@@ -1565,7 +1833,9 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
             socket_path,
             marker_path,
             driver_command: command,
+            platform: self.platform,
             ever_ready: false,
+            socket_retired: false,
             child: Some(child),
             owner_lock: Some(owner_lock),
         };
@@ -1584,16 +1854,22 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
                 ));
                 return Err(self.finish_failed_start(daemon, failure));
             }
-            if self
-                .runner
-                .socket_listening(
-                    &daemon.driver_command,
-                    &daemon.socket_path,
-                    &self.environment,
-                    remaining.min(SOCKET_PROBE_TIMEOUT),
-                )
-                .unwrap_or(false)
-            {
+            if let Err(error) = reject_hostile_socket_path(daemon.socket_path()) {
+                return Err(self.finish_failed_start(daemon, error));
+            }
+            let listening = match self.runner.socket_listening(
+                daemon.driver_command(),
+                daemon.socket_path(),
+                &self.environment,
+                remaining.min(SOCKET_PROBE_TIMEOUT),
+            ) {
+                Ok(listening) => listening,
+                Err(error @ HermesError::Security(_)) => {
+                    return Err(self.finish_failed_start(daemon, error));
+                }
+                Err(_) => false,
+            };
+            if listening {
                 daemon.ever_ready = true;
                 return Ok(daemon);
             }
@@ -1619,9 +1895,9 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
         failure: HermesError,
     ) -> HermesError {
         let _retired = self.runner.retire_socket_and_marker(
-            &daemon.driver_command,
-            &daemon.socket_path,
-            &daemon.marker_path,
+            daemon.driver_command(),
+            daemon.socket_path(),
+            daemon.marker_path(),
             &self.environment,
             &self.budget,
             false,
@@ -1636,25 +1912,46 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
 
     /// Stop a private daemon and remove its marker only after a verified retirement.
     pub fn stop_embedded_daemon(&self, daemon: &mut EmbeddedCuaDaemon) -> HermesResult<bool> {
-        let retired_result = self.runner.retire_socket_and_marker(
-            &daemon.driver_command,
-            &daemon.socket_path,
-            &daemon.marker_path,
-            &self.environment,
-            &self.budget,
-            daemon.ever_ready,
-        );
+        if daemon.ever_ready
+            && daemon.platform == CuaDriverPlatform::MacOs
+            && !daemon.socket_retired
+            && !socket_exists(daemon.socket_path())
+        {
+            // A ready macOS daemon launched through LaunchServices may have
+            // detached from the retained child while still owning the marker.
+            // Removing the marker here would silently disown a live process.
+            return Ok(false);
+        }
+        if !daemon.socket_retired {
+            // The marker and owner lock survive until the retained child is
+            // terminated, so a failed kill can be retried without disowning it.
+            let retired = self.runner.retire_socket_and_marker(
+                daemon.driver_command(),
+                daemon.socket_path(),
+                daemon.marker_path(),
+                &self.environment,
+                &self.budget,
+                false,
+            )?;
+            if retired {
+                daemon.socket_retired = true;
+            }
+        }
         let child_result = match daemon.child.as_mut() {
             Some(child) => child.kill_and_wait(),
             None => Ok(()),
         };
-        daemon.child = None;
-        daemon.owner_lock = None;
-        let retired = retired_result?;
-        if retired {
+        if child_result.is_ok() {
+            daemon.child = None;
+        }
+        if daemon.socket_retired && child_result.is_ok() {
+            if daemon.ever_ready && !remove_plain_entry(&daemon.marker_path, true)? {
+                return Ok(false);
+            }
+            daemon.owner_lock = None;
             daemon.ever_ready = false;
         }
-        child_result.map(|()| retired)
+        child_result.map(|()| daemon.socket_retired)
     }
 
     /// Reap unowned daemons without guessing socket paths or deleting live markers.
@@ -1666,12 +1963,7 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
     ) -> HermesResult<CuaOrphanReaperReport> {
         let mut report = CuaOrphanReaperReport::default();
         match fs::symlink_metadata(base_dir) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => {
-                return Err(HermesError::Security(
-                    "daemon reaper base must be a real directory, not a symbolic link".to_owned(),
-                ));
-            }
+            Ok(metadata) => validate_owner_directory(&metadata)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
             Err(error) => return Err(error.into()),
         }
@@ -1744,7 +2036,7 @@ impl<R: CuaDriverProcessRunner> EmbeddedCuaDaemonController<R> {
     }
 }
 
-fn verify_manifest_command(
+pub(crate) fn verify_manifest_command(
     driver_command: &Path,
     advertised_command: Option<&Path>,
     macos_bundle: Option<&Path>,
@@ -1806,9 +2098,9 @@ fn validate_owner_directory(metadata: &fs::Metadata) -> HermesResult<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o022 != 0 {
+        if metadata.permissions().mode() & 0o077 != 0 {
             return Err(HermesError::Security(
-                "daemon owner directory must not be group- or other-writable".to_owned(),
+                "daemon owner directory must be accessible only by its owner".to_owned(),
             ));
         }
     }
@@ -1865,6 +2157,9 @@ mod tests {
         socket_probes: usize,
         listen_results: Vec<bool>,
         default_listening: bool,
+        replace_driver_on_manifest: Option<PathBuf>,
+        replace_driver_on_codesign: Option<PathBuf>,
+        kill_failures: usize,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -1915,6 +2210,8 @@ mod tests {
     #[derive(Debug)]
     struct MockChild {
         status: Arc<Mutex<Option<i32>>>,
+        kill_attempts: Arc<Mutex<usize>>,
+        kill_failures: usize,
     }
 
     impl CuaDriverChild for MockChild {
@@ -1926,6 +2223,16 @@ mod tests {
         }
 
         fn kill_and_wait(&mut self) -> HermesResult<()> {
+            let mut attempts = self
+                .kill_attempts
+                .lock()
+                .map_err(|_| HermesError::Tool("child state is unavailable".to_owned()))?;
+            *attempts = attempts.saturating_add(1);
+            if *attempts <= self.kill_failures {
+                return Err(HermesError::Tool(
+                    "mock child termination failed".to_owned(),
+                ));
+            }
             *self
                 .status
                 .lock()
@@ -1946,27 +2253,42 @@ mod tests {
             state.run_argvs.push(argv.to_vec());
             state.run_timeouts.push(timeout);
             match argv.get(1).and_then(|arg| arg.to_str()) {
-                Some("manifest") => Ok(CuaDriverRunOutput {
-                    exit_code: Some(0),
-                    stdout: state.manifest.clone(),
-                    stderr: Vec::new(),
-                    truncated: false,
-                    timed_out: false,
-                }),
-                Some("--verify") => Ok(CuaDriverRunOutput {
-                    exit_code: Some(i32::from(!state.codesign_success)),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                    truncated: false,
-                    timed_out: false,
-                }),
-                Some("-dv") => Ok(CuaDriverRunOutput {
-                    exit_code: Some(i32::from(!state.codesign_success)),
-                    stdout: Vec::new(),
-                    stderr: state.codesign_stderr.as_bytes().to_vec(),
-                    truncated: false,
-                    timed_out: false,
-                }),
+                Some("manifest") => {
+                    if let Some(path) = state.replace_driver_on_manifest.take() {
+                        fs::write(&path, b"replacement driver after verification")?;
+                    }
+                    Ok(CuaDriverRunOutput {
+                        exit_code: Some(0),
+                        stdout: state.manifest.clone(),
+                        stderr: Vec::new(),
+                        truncated: false,
+                        timed_out: false,
+                    })
+                }
+                Some("--verify") => {
+                    if let Some(path) = state.replace_driver_on_codesign.take() {
+                        fs::write(&path, b"replacement driver during codesign")?;
+                    }
+                    Ok(CuaDriverRunOutput {
+                        exit_code: Some(i32::from(!state.codesign_success)),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        truncated: false,
+                        timed_out: false,
+                    })
+                }
+                Some("-dv") => {
+                    if let Some(path) = state.replace_driver_on_codesign.take() {
+                        fs::write(&path, b"replacement driver during codesign")?;
+                    }
+                    Ok(CuaDriverRunOutput {
+                        exit_code: Some(i32::from(!state.codesign_success)),
+                        stdout: Vec::new(),
+                        stderr: state.codesign_stderr.as_bytes().to_vec(),
+                        truncated: false,
+                        timed_out: false,
+                    })
+                }
                 Some("stop") => {
                     state.stop_commands += 1;
                     state.stop_run_timeouts.push(timeout);
@@ -1994,9 +2316,15 @@ mod tests {
             argv: &[OsString],
             _source_env: &BTreeMap<String, String>,
         ) -> HermesResult<Box<dyn CuaDriverChild>> {
-            self.lock()?.spawn_argvs.push(argv.to_vec());
+            let kill_failures = {
+                let mut state = self.lock()?;
+                state.spawn_argvs.push(argv.to_vec());
+                state.kill_failures
+            };
             Ok(Box::new(MockChild {
                 status: Arc::new(Mutex::new(None)),
+                kill_attempts: Arc::new(Mutex::new(0)),
+                kill_failures,
             }))
         }
 
@@ -2063,6 +2391,36 @@ mod tests {
             false,
             &BTreeMap::new(),
         ))
+    }
+
+    /// Ensure `path` is a directory accessible only by its owner.
+    ///
+    /// Missing directories are created with mode `0o700`; existing ones have
+    /// their mode tightened, because temp roots are created with umask
+    /// defaults and the daemon contract rejects wider owner directories.
+    fn create_private_test_dir(path: &Path) -> TestResult {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new().mode(0o700).create(path)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(path)?;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     #[test]
@@ -2200,6 +2558,8 @@ mod tests {
             "/usr/local/bin/cua-driver",
             "relative/CuaDriver.app/Contents/MacOS/cua-driver",
             "/tmp/CuaDriver.app/Contents/MacOS/",
+            "/tmp/./CuaDriver.app/Contents/MacOS/cua-driver",
+            "/tmp/../CuaDriver.app/Contents/MacOS/cua-driver",
         ] {
             assert!(
                 resolve_cua_driver_app_bundle_path(Path::new(invalid)).is_err(),
@@ -2440,6 +2800,7 @@ mod tests {
         runner.set_listening(&[true], false)?;
         let controller = controller(runner.clone(), CuaDriverPlatform::MacOs)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let config =
             EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
         let daemon = controller.start_embedded_daemon(
@@ -2448,7 +2809,7 @@ mod tests {
             TOKEN,
             &config,
         )?;
-        assert_eq!(daemon.driver_command, Path::new(TEST_DRIVER));
+        assert_eq!(daemon.driver_command(), Path::new(TEST_DRIVER));
         let state = runner.lock()?;
         assert_eq!(
             state.run_argvs.first().cloned(),
@@ -2558,6 +2919,7 @@ mod tests {
         runner.lock()?.codesign_success = false;
         let controller = controller(runner.clone(), CuaDriverPlatform::MacOs)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let config =
             EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
         let result = controller.start_embedded_daemon(
@@ -2581,6 +2943,7 @@ mod tests {
         runner.set_manifest_command("/tmp/evil")?;
         let controller = controller(runner.clone(), CuaDriverPlatform::MacOs)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let config =
             EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
         let result = controller.start_embedded_daemon(
@@ -2608,6 +2971,7 @@ mod tests {
         runner.set_manifest_command("/tmp/evil")?;
         let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let config =
             EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
         let result = controller.start_embedded_daemon(
@@ -2630,6 +2994,7 @@ mod tests {
         runner.set_listening(&[], false)?;
         let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let config =
             EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
         let error = controller.start_embedded_daemon(
@@ -2653,6 +3018,7 @@ mod tests {
         runner.set_listening(&[true, true, true, true, true], true)?;
         let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let socket = cua_socket_path_for_token(directory.path(), TOKEN)?;
         fs::write(&socket, b"mock socket")?;
         let config =
@@ -2679,6 +3045,7 @@ mod tests {
         runner.set_listening(&[true, true, false], false)?;
         let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let socket = cua_socket_path_for_token(directory.path(), TOKEN)?;
         fs::write(&socket, b"mock socket")?;
         let config =
@@ -2716,6 +3083,7 @@ mod tests {
         let runner = MockRunner::default();
         let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let marker = cua_lock_path_for_token(directory.path(), TOKEN)?;
         fs::write(&marker, b"owner")?;
         let modified = fs::metadata(&marker)?.modified()?;
@@ -2755,6 +3123,7 @@ mod tests {
         runner.set_listening(&[], false)?;
         let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let marker = cua_lock_path_for_token(directory.path(), TOKEN)?;
         let socket = cua_socket_path_for_token(directory.path(), TOKEN)?;
         fs::write(&marker, b"owner")?;
@@ -2852,6 +3221,355 @@ mod tests {
             verify_manifest_command(&driver, Some(&other), None),
             Err(HermesError::Security(_))
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_disk_driver_contract_rejects_symlinks_and_writable_entries() -> TestResult {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempdir()?;
+        let bundle = directory.path().join("CuaDriver.app");
+        let macos = bundle.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos)?;
+        let driver = macos.join("cua-driver");
+        fs::write(&driver, b"driver")?;
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(bundle.join("Contents"), fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&macos, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o644))?;
+        verify_cua_driver_path_security(&driver, Some(bundle.as_path()))?;
+
+        let first = capture_executable_fingerprint(&driver)?.ok_or("missing driver fingerprint")?;
+        fs::write(&driver, b"replaced driver with different bytes")?;
+        let second =
+            capture_executable_fingerprint(&driver)?.ok_or("missing replacement fingerprint")?;
+        assert_ne!(first, second);
+
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o664))?;
+        assert!(matches!(
+            verify_cua_driver_path_security(&driver, Some(bundle.as_path())),
+            Err(HermesError::Security(_))
+        ));
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o644))?;
+
+        let linked = macos.join("driver-link");
+        symlink(&driver, &linked)?;
+        assert!(matches!(
+            verify_cua_driver_path_security(&linked, Some(bundle.as_path())),
+            Err(HermesError::Security(_))
+        ));
+
+        let linked_bundle = directory.path().join("Linked.app");
+        symlink(&bundle, &linked_bundle)?;
+        assert!(matches!(
+            verify_cua_driver_path_security(&driver, Some(linked_bundle.as_path())),
+            Err(HermesError::Security(_))
+        ));
+
+        fs::set_permissions(&macos, fs::Permissions::from_mode(0o775))?;
+        assert!(matches!(
+            verify_cua_driver_path_security(&driver, Some(bundle.as_path())),
+            Err(HermesError::Security(_))
+        ));
+        fs::set_permissions(&macos, fs::Permissions::from_mode(0o755))?;
+
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o775))?;
+        assert!(matches!(
+            verify_cua_driver_path_security(&driver, Some(bundle.as_path())),
+            Err(HermesError::Security(_))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_security_rejects_symlinked_bundle_parent_and_contents_macos() -> TestResult {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempdir()?;
+        let real_apps = directory.path().join("real-apps");
+        let real_bundle = real_apps.join("CuaDriver.app");
+        let real_macos = real_bundle.join("Contents").join("MacOS");
+        fs::create_dir_all(&real_macos)?;
+        let real_driver = real_macos.join("cua-driver");
+        fs::write(&real_driver, b"driver")?;
+        fs::set_permissions(&real_apps, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&real_bundle, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(
+            real_bundle.join("Contents"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        fs::set_permissions(&real_macos, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&real_driver, fs::Permissions::from_mode(0o644))?;
+        let apps_link = directory.path().join("apps");
+        symlink(&real_apps, &apps_link)?;
+        let linked_bundle = apps_link.join("CuaDriver.app");
+        let linked_driver = linked_bundle
+            .join("Contents")
+            .join("MacOS")
+            .join("cua-driver");
+        assert!(matches!(
+            verify_cua_driver_path_security(&linked_driver, Some(linked_bundle.as_path())),
+            Err(HermesError::Security(_))
+        ));
+
+        let bundle = directory.path().join("LinkedMacOs.app");
+        let contents = bundle.join("Contents");
+        let macos_target = contents.join("MacOS-target");
+        fs::create_dir_all(&macos_target)?;
+        let driver = contents.join("cua-driver");
+        fs::write(&driver, b"driver")?;
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&contents, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&macos_target, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o644))?;
+        symlink(&macos_target, contents.join("MacOS"))?;
+        assert!(matches!(
+            verify_cua_driver_path_security(&driver, Some(bundle.as_path())),
+            Err(HermesError::Security(_))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_refuses_executable_replaced_after_verification() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
+        let driver = directory.path().join("cua-driver");
+        fs::write(&driver, b"driver")?;
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o644))?;
+        let runner = MockRunner::default();
+        runner.ready_manifest()?;
+        runner.set_manifest_command(&driver.to_string_lossy())?;
+        runner.lock()?.replace_driver_on_manifest = Some(driver.clone());
+        let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
+        let config =
+            EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
+
+        let started = controller.start_embedded_daemon(&driver, directory.path(), TOKEN, &config);
+        let Err(HermesError::Security(message)) = &started else {
+            panic!("driver replacement after verification must fail closed, got {started:?}");
+        };
+        assert!(
+            message.contains("executable changed between verification and launch"),
+            "unexpected security refusal: {message}"
+        );
+        assert_eq!(runner.lock()?.spawn_argvs, Vec::<Vec<OsString>>::new());
+        assert!(!cua_lock_path_for_token(directory.path(), TOKEN)?.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_refuses_executable_replaced_during_codesign_before_manifest() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
+        let bundle = directory.path().join("CuaDriver.app");
+        let macos = bundle.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos)?;
+        let driver = macos.join("cua-driver");
+        fs::write(&driver, b"driver")?;
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(bundle.join("Contents"), fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&macos, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o644))?;
+        let runner = MockRunner::default();
+        runner.ready_manifest()?;
+        runner.set_manifest_command(&driver.to_string_lossy())?;
+        runner.lock()?.codesign_stderr = format!(
+            "Executable={}\nIdentifier=com.trycua.driver\nTeamIdentifier=4YEC26S9KF\n",
+            driver.to_string_lossy()
+        );
+        runner.lock()?.replace_driver_on_codesign = Some(driver.clone());
+        let controller = controller(runner.clone(), CuaDriverPlatform::MacOs)?;
+        let config =
+            EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
+
+        let started = controller.start_embedded_daemon(&driver, directory.path(), TOKEN, &config);
+        let Err(HermesError::Security(message)) = &started else {
+            panic!("driver replacement during codesign must fail closed, got {started:?}");
+        };
+        assert!(
+            message.contains("changed during code-signature verification"),
+            "unexpected security refusal: {message}"
+        );
+        let state = runner.lock()?;
+        assert_eq!(state.run_argvs.len(), 2);
+        assert_eq!(state.spawn_argvs, Vec::<Vec<OsString>>::new());
+        assert_eq!(state.probe_commands, Vec::<PathBuf>::new());
+        assert!(
+            !state
+                .run_argvs
+                .iter()
+                .any(|argv| argv.get(1).and_then(|arg| arg.to_str()) == Some("manifest")),
+            "the manifest ran despite a changed executable"
+        );
+        drop(state);
+        assert!(!cua_lock_path_for_token(directory.path(), TOKEN)?.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_refuses_hostile_socket_paths_before_spawn_and_probes() -> TestResult {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        for create_directory in [false, true] {
+            let runner = MockRunner::default();
+            runner.ready_manifest()?;
+            let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
+            let directory = tempdir()?;
+            create_private_test_dir(directory.path())?;
+            let socket = cua_socket_path_for_token(directory.path(), TOKEN)?;
+            if create_directory {
+                fs::create_dir(&socket)?;
+            } else {
+                let target = directory.path().join("socket-target");
+                fs::write(&target, b"target")?;
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+                symlink(&target, &socket)?;
+            }
+            let config =
+                EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
+            let started = controller.start_embedded_daemon(
+                Path::new("/opt/cua-driver"),
+                directory.path(),
+                TOKEN,
+                &config,
+            );
+            assert!(
+                matches!(started, Err(HermesError::Security(_))),
+                "accepted hostile socket directory={create_directory}"
+            );
+            let state = runner.lock()?;
+            assert_eq!(state.spawn_argvs, Vec::<Vec<OsString>>::new());
+            assert_eq!(state.probe_commands, Vec::<PathBuf>::new());
+            assert_eq!(state.stop_commands, 0);
+            drop(state);
+            assert!(!cua_lock_path_for_token(directory.path(), TOKEN)?.exists());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_directory_requires_0700_for_start_and_direct_reaping() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o755, 0o777] {
+            let runner = MockRunner::default();
+            runner.ready_manifest()?;
+            let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
+            let directory = tempdir()?;
+            let owner = directory.path().join("daemon");
+            fs::create_dir(&owner)?;
+            fs::set_permissions(&owner, fs::Permissions::from_mode(mode))?;
+            let config =
+                EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
+
+            let started = controller.start_embedded_daemon(
+                Path::new("/opt/cua-driver"),
+                &owner,
+                TOKEN,
+                &config,
+            );
+            assert!(
+                matches!(started, Err(HermesError::Security(_))),
+                "accepted owner mode {mode:o}"
+            );
+            assert_eq!(runner.lock()?.spawn_argvs, Vec::<Vec<OsString>>::new());
+
+            let reaped = controller.reap_orphaned_daemons(
+                Path::new("/opt/cua-driver"),
+                &owner,
+                SystemTime::now(),
+            );
+            assert!(
+                matches!(reaped, Err(HermesError::Security(_))),
+                "reaper accepted owner mode {mode:o}"
+            );
+            assert_eq!(runner.lock()?.probe_commands, Vec::<PathBuf>::new());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_retains_child_and_owner_lock_until_termination_succeeds() -> TestResult {
+        let runner = MockRunner::default();
+        runner.ready_manifest()?;
+        runner.set_listening(&[true], false)?;
+        runner.lock()?.kill_failures = 1;
+        let controller = controller(runner.clone(), CuaDriverPlatform::Linux)?;
+        let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
+        let config =
+            EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
+        let mut daemon = controller.start_embedded_daemon(
+            Path::new("/opt/cua-driver"),
+            directory.path(),
+            TOKEN,
+            &config,
+        )?;
+        assert!(daemon.child.is_some());
+        assert!(daemon.owner_lock.is_some());
+
+        let first = controller.stop_embedded_daemon(&mut daemon);
+        assert!(matches!(&first, Err(HermesError::Tool(_))), "{first:?}");
+        assert!(daemon.child.is_some());
+        assert!(daemon.owner_lock.is_some());
+        assert!(daemon.socket_retired);
+        assert!(daemon.marker_path().exists(), "{daemon:?}");
+
+        assert!(controller.stop_embedded_daemon(&mut daemon)?);
+        assert!(daemon.child.is_none());
+        assert!(daemon.owner_lock.is_none());
+        assert!(!daemon.marker_path().exists(), "{daemon:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn macos_stop_retries_after_socket_retirement_when_kill_fails() -> TestResult {
+        let runner = MockRunner::default();
+        runner.ready_manifest()?;
+        runner.set_manifest_command(TEST_DRIVER)?;
+        runner.set_listening(&[true, false], false)?;
+        runner.lock()?.kill_failures = 1;
+        let controller = controller(runner.clone(), CuaDriverPlatform::MacOs)?;
+        let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
+        let socket = cua_socket_path_for_token(directory.path(), TOKEN)?;
+        fs::write(&socket, b"mock socket")?;
+        let config =
+            EmbeddedCuaDaemonConfig::new(EmbeddedCuaPermissionMode::Unrestricted, None, false)?;
+        let mut daemon = controller.start_embedded_daemon(
+            Path::new(TEST_DRIVER),
+            directory.path(),
+            TOKEN,
+            &config,
+        )?;
+        assert!(socket.exists());
+        assert!(daemon.ever_ready);
+        assert!(daemon.marker_path().exists());
+
+        let first = controller.stop_embedded_daemon(&mut daemon);
+        assert!(matches!(&first, Err(HermesError::Tool(_))), "{first:?}");
+        assert!(daemon.socket_retired);
+        assert!(daemon.child.is_some());
+        assert!(daemon.owner_lock.is_some());
+        assert!(daemon.marker_path().exists(), "{daemon:?}");
+        assert!(!socket.exists());
+
+        assert!(controller.stop_embedded_daemon(&mut daemon)?);
+        assert!(daemon.child.is_none());
+        assert!(daemon.owner_lock.is_none());
+        assert!(!daemon.marker_path().exists(), "{daemon:?}");
         Ok(())
     }
 }

@@ -2,8 +2,11 @@
 
 #![allow(clippy::unnecessary_literal_bound)]
 
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, SecretScope};
@@ -16,6 +19,14 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
+use crate::cua_driver::{
+    CuaDaemonProbeBudget, CuaDriverContractStatus, CuaDriverPlatform, CuaDriverProcessRunner,
+    CuaOrphanReaperReport, EmbeddedCuaDaemon, EmbeddedCuaDaemonConfig, EmbeddedCuaDaemonController,
+    SystemCuaDriverRunner, reject_raw_dot_segments, sanitize_cua_driver_env, validate_daemon_token,
+    verify_cua_driver_path_security, verify_manifest_command,
+};
+#[cfg(unix)]
+use crate::cua_driver::{capture_executable_fingerprint, verify_executable_fingerprint};
 use crate::real_profile::ensure_real_profile_route;
 use crate::run_steps::{
     BatchStep, LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepBatch,
@@ -1291,7 +1302,420 @@ impl Drop for AnnotationCleanupGuard {
     }
 }
 
+/// Object-safe lifecycle seam for one attached embedded `cua-driver`.
+///
+/// The tool never executes a driver command itself: it asks a host to
+/// preflight, start, stop, and reap. [`CuaDriverRuntime`] is the production
+/// host over [`SystemCuaDriverRunner`]; a deterministic runner can be injected
+/// through [`CuaDriverRuntime::new`] instead.
+pub trait CuaDriverHost: Send + Sync {
+    /// Verify code identity and the advertised runtime contract.
+    ///
+    /// On macOS the `.app` bundle must pass `/usr/bin/codesign --verify
+    /// --strict` before the driver manifest is executed at all. The
+    /// `--requirement` argument is included unless the local ad-hoc signing
+    /// opt-in is enabled; `--verify`, `--strict`, the bundle identifier, and
+    /// the executable binding remain mandatory in both modes. The advertised
+    /// version must be at least `0.20.0`, every required `mcp`/`serve`/`stop`
+    /// flag must be present, and the advertised command must bind to the
+    /// selected executable inside the verified `Contents/MacOS` directory.
+    fn preflight(&self) -> HermesResult<CuaDriverContractStatus>;
+
+    /// Start one private embedded daemon bound to `token`.
+    ///
+    /// The daemon owns a `0700` owner directory and runs with a sanitized
+    /// environment under a bounded probe budget.
+    fn start_daemon(&self, token: &str) -> HermesResult<EmbeddedCuaDaemon>;
+
+    /// Stop a daemon returned by [`Self::start_daemon`].
+    ///
+    /// The daemon is borrowed mutably because stopping retires its socket and
+    /// owner marker and releases its retained child handle and owner lock in
+    /// place. The host must verify daemon ownership and driver identity before
+    /// any status or stop command is attempted.
+    fn stop_daemon(&self, daemon: &mut EmbeddedCuaDaemon) -> HermesResult<()>;
+
+    /// Retire daemons whose owner markers are stale at `now`.
+    fn reap_orphans(&self, now: SystemTime) -> HermesResult<CuaOrphanReaperReport>;
+
+    /// Return the exact driver executable bound to this host.
+    fn driver_command(&self) -> &Path;
+}
+
+/// Validated static configuration for one embedded `cua-driver` runtime.
+///
+/// The driver executable and the owner directory must be absolute and free of
+/// `.`/`..` segments. The environment captured here is sanitized on
+/// construction, so an instance never retains a credential-bearing process
+/// variable, and the daemon controller sanitizes it again before every spawn.
+#[derive(Clone)]
+pub struct CuaDriverToolConfig {
+    driver_command: PathBuf,
+    owner_directory: PathBuf,
+    daemon_config: EmbeddedCuaDaemonConfig,
+    platform: CuaDriverPlatform,
+    is_wsl: bool,
+    budget: CuaDaemonProbeBudget,
+    allow_unsigned_driver: bool,
+    environment: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for CuaDriverToolConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CuaDriverToolConfig")
+            .field("driver_command", &self.driver_command)
+            .field("owner_directory", &self.owner_directory)
+            .field("daemon_config", &self.daemon_config)
+            .field("platform", &self.platform)
+            .field("is_wsl", &self.is_wsl)
+            .field("budget", &self.budget)
+            .field("allow_unsigned_driver", &self.allow_unsigned_driver)
+            .field("environment_entries", &self.environment.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CuaDriverToolConfig {
+    /// Validate the driver executable, owner directory, and daemon profile.
+    pub fn new(
+        driver_command: PathBuf,
+        owner_directory: PathBuf,
+        daemon_config: EmbeddedCuaDaemonConfig,
+    ) -> HermesResult<Self> {
+        validate_cua_absolute_path("cua-driver executable", &driver_command)?;
+        validate_cua_absolute_path("cua-driver owner directory", &owner_directory)?;
+        Ok(Self {
+            driver_command,
+            owner_directory,
+            daemon_config,
+            platform: CuaDriverPlatform::current(),
+            is_wsl: false,
+            budget: CuaDaemonProbeBudget::default(),
+            allow_unsigned_driver: false,
+            environment: sanitize_cua_driver_env(&process_environment()),
+        })
+    }
+
+    /// Select the host family used for manifest timing and launch behavior.
+    ///
+    /// Production configuration always follows [`CuaDriverPlatform::current`].
+    /// The override exists only for deterministic cross-platform tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_platform(mut self, platform: CuaDriverPlatform) -> Self {
+        self.platform = platform;
+        self
+    }
+
+    /// Mark the host as Windows Subsystem for Linux.
+    #[must_use]
+    pub fn with_wsl(mut self, is_wsl: bool) -> Self {
+        self.is_wsl = is_wsl;
+        self
+    }
+
+    /// Replace the bounded daemon lifecycle budget.
+    #[must_use]
+    pub fn with_budget(mut self, budget: CuaDaemonProbeBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Accept an ad-hoc signed local build of the driver bundle.
+    ///
+    /// This option omits the `--requirement` argument from the codesign
+    /// verification command. The `/usr/bin/codesign --verify --strict`
+    /// arguments, the exact bundle identifier, `Contents/MacOS` bundle
+    /// containment, and the executable binding remain mandatory; this only
+    /// relaxes the team-requirement check for an explicitly local build.
+    #[must_use]
+    pub fn with_allow_unsigned_driver(mut self, allow_unsigned_driver: bool) -> Self {
+        self.allow_unsigned_driver = allow_unsigned_driver;
+        self
+    }
+
+    /// Replace the captured parent environment with sanitized `source_env`.
+    #[must_use]
+    pub fn with_environment(mut self, source_env: &BTreeMap<String, String>) -> Self {
+        self.environment = sanitize_cua_driver_env(source_env);
+        self
+    }
+
+    /// Return the verified driver executable.
+    #[must_use]
+    pub fn driver_command(&self) -> &Path {
+        &self.driver_command
+    }
+
+    /// Return the private owner directory holding sockets and owner markers.
+    #[must_use]
+    pub fn owner_directory(&self) -> &Path {
+        &self.owner_directory
+    }
+
+    /// Return the validated embedded daemon profile.
+    #[must_use]
+    pub const fn daemon_config(&self) -> &EmbeddedCuaDaemonConfig {
+        &self.daemon_config
+    }
+
+    /// Return the host family used for manifest timing and launch behavior.
+    #[must_use]
+    pub const fn platform(&self) -> CuaDriverPlatform {
+        self.platform
+    }
+
+    /// Return whether the host is Windows Subsystem for Linux.
+    #[must_use]
+    pub const fn is_wsl(&self) -> bool {
+        self.is_wsl
+    }
+
+    /// Return the bounded daemon lifecycle budget.
+    #[must_use]
+    pub const fn budget(&self) -> CuaDaemonProbeBudget {
+        self.budget
+    }
+
+    /// Return whether an ad-hoc signed local build is accepted.
+    #[must_use]
+    pub const fn allow_unsigned_driver(&self) -> bool {
+        self.allow_unsigned_driver
+    }
+}
+
+/// Embedded `cua-driver` lifecycle over an injected process runner.
+///
+/// The runtime is the production [`CuaDriverHost`]. It never shells out: every
+/// command is a direct argument vector with a freshly sanitized environment,
+/// and every decision that could start or stop a daemon is gated on a verified
+/// code identity plus the driver's advertised runtime contract.
+///
+/// On macOS, `/usr/bin/open -a` hands the verified bundle to LaunchServices,
+/// which is a same-owner boundary: another process owned by the same user can
+/// participate in that launch even though this runtime verifies the selected
+/// bundle and re-checks its executable fingerprint immediately before spawn.
+pub struct CuaDriverRuntime<R = SystemCuaDriverRunner> {
+    controller: EmbeddedCuaDaemonController<R>,
+    config: CuaDriverToolConfig,
+}
+
+impl<R> std::fmt::Debug for CuaDriverRuntime<R> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CuaDriverRuntime")
+            .field("driver_command", &self.config.driver_command)
+            .field("owner_directory", &self.config.owner_directory)
+            .field("platform", &self.config.platform)
+            .field("is_wsl", &self.config.is_wsl)
+            .field("allow_unsigned_driver", &self.config.allow_unsigned_driver)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CuaDriverRuntime<SystemCuaDriverRunner> {
+    /// Build the production runtime from validated configuration.
+    ///
+    /// On macOS the configured platform must remain the detected canonical
+    /// platform so production configuration can never disable bundle and code
+    /// signature verification.
+    pub fn system(config: CuaDriverToolConfig) -> HermesResult<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            if config.platform != CuaDriverPlatform::MacOs {
+                return Err(HermesError::Security(
+                    "cua-driver runtime platform must match the macOS host".to_owned(),
+                ));
+            }
+        }
+        Ok(Self::new(SystemCuaDriverRunner, config))
+    }
+}
+
+impl<R: CuaDriverProcessRunner> CuaDriverRuntime<R> {
+    /// Build a runtime over `runner` from validated configuration.
+    ///
+    /// Production callers should use [`CuaDriverRuntime::system`]. This
+    /// constructor remains available so deterministic runners can exercise the
+    /// same lifecycle on every host, including cross-platform macOS CI.
+    #[must_use]
+    pub fn new(runner: R, config: CuaDriverToolConfig) -> Self {
+        let controller = EmbeddedCuaDaemonController::new(
+            runner,
+            config.budget,
+            config.platform,
+            config.is_wsl,
+            &config.environment,
+        );
+        Self { controller, config }
+    }
+
+    /// Return the configuration this runtime was built from.
+    #[must_use]
+    pub const fn config(&self) -> &CuaDriverToolConfig {
+        &self.config
+    }
+
+    /// Return the injected process runner.
+    #[must_use]
+    pub const fn runner(&self) -> &R {
+        self.controller.runner()
+    }
+
+    /// Verify code identity and the advertised runtime contract.
+    pub fn preflight(&self) -> HermesResult<CuaDriverContractStatus> {
+        self.verify_driver()
+    }
+
+    /// Start one private embedded daemon bound to `token`.
+    pub fn start_daemon(&self, token: &str) -> HermesResult<EmbeddedCuaDaemon> {
+        self.launch_daemon(token)
+    }
+
+    /// Stop a daemon returned by `start_daemon`.
+    ///
+    /// The daemon is borrowed mutably because stopping retires its socket and
+    /// owner marker and releases its retained child handle and owner lock in
+    /// place.
+    pub fn stop_daemon(&self, daemon: &mut EmbeddedCuaDaemon) -> HermesResult<()> {
+        self.retire_daemon(daemon)
+    }
+
+    /// Retire daemons whose owner markers are stale at `now`.
+    pub fn reap_orphans(&self, now: SystemTime) -> HermesResult<CuaOrphanReaperReport> {
+        self.reap_stale(now)
+    }
+
+    fn verify_driver(&self) -> HermesResult<CuaDriverContractStatus> {
+        #[cfg(unix)]
+        let fingerprint = capture_executable_fingerprint(&self.config.driver_command)?;
+        let macos_bundle = if self.config.platform == CuaDriverPlatform::MacOs {
+            // Code identity is established before the driver is executed at
+            // all, so a tampered bundle never reaches its own manifest.
+            Some(self.controller.verify_macos_app_bundle(
+                &self.config.driver_command,
+                self.config.allow_unsigned_driver,
+            )?)
+        } else {
+            verify_cua_driver_path_security(&self.config.driver_command, None)?;
+            None
+        };
+        #[cfg(unix)]
+        verify_executable_fingerprint(
+            &self.config.driver_command,
+            fingerprint.as_ref(),
+            "during code-signature verification",
+        )?;
+        let status = self
+            .controller
+            .check_runtime_contract(&self.config.driver_command);
+        if !status.ready {
+            return Err(HermesError::Security(status.reason.clone().unwrap_or_else(
+                || "cua-driver runtime contract is incomplete".to_owned(),
+            )));
+        }
+        verify_manifest_command(
+            &self.config.driver_command,
+            status.command.as_deref(),
+            macos_bundle.as_deref(),
+        )?;
+        Ok(status)
+    }
+
+    fn launch_daemon(&self, token: &str) -> HermesResult<EmbeddedCuaDaemon> {
+        validate_daemon_token(token)?;
+        // Refuse an incomplete or mismatched driver before any filesystem or
+        // process work; the controller repeats both checks on its own path.
+        self.verify_driver()?;
+        self.controller.start_embedded_daemon_with_unsigned(
+            &self.config.driver_command,
+            &self.config.owner_directory,
+            token,
+            &self.config.daemon_config,
+            self.config.allow_unsigned_driver,
+        )
+    }
+
+    fn retire_daemon(&self, daemon: &mut EmbeddedCuaDaemon) -> HermesResult<()> {
+        if daemon.driver_command() != self.config.driver_command() {
+            return Err(HermesError::Security(
+                "daemon does not belong to this cua-driver runtime".to_owned(),
+            ));
+        }
+        // Codesign, manifest, and bundle checks run before any status or stop
+        // command can reach a possibly replaced executable.
+        self.verify_driver()?;
+        if self.controller.stop_embedded_daemon(daemon)? {
+            return Ok(());
+        }
+        Err(HermesError::Conflict(
+            "embedded cua-driver did not retire its socket and owner marker within the stop budget"
+                .to_owned(),
+        ))
+    }
+
+    fn reap_stale(&self, now: SystemTime) -> HermesResult<CuaOrphanReaperReport> {
+        self.verify_driver()?;
+        self.controller.reap_orphaned_daemons(
+            &self.config.driver_command,
+            &self.config.owner_directory,
+            now,
+        )
+    }
+}
+
+impl<R: CuaDriverProcessRunner> CuaDriverHost for CuaDriverRuntime<R> {
+    fn preflight(&self) -> HermesResult<CuaDriverContractStatus> {
+        self.verify_driver()
+    }
+
+    fn start_daemon(&self, token: &str) -> HermesResult<EmbeddedCuaDaemon> {
+        self.launch_daemon(token)
+    }
+
+    fn stop_daemon(&self, daemon: &mut EmbeddedCuaDaemon) -> HermesResult<()> {
+        self.retire_daemon(daemon)
+    }
+
+    fn reap_orphans(&self, now: SystemTime) -> HermesResult<CuaOrphanReaperReport> {
+        self.reap_stale(now)
+    }
+
+    fn driver_command(&self) -> &Path {
+        &self.config.driver_command
+    }
+}
+
+/// Reject a path that is relative or carries a traversal segment.
+fn validate_cua_absolute_path(label: &str, path: &Path) -> HermesResult<()> {
+    reject_raw_dot_segments(path, label)?;
+    let absolute_without_dot_segments = path.is_absolute()
+        && path
+            .components()
+            .all(|component| !matches!(component, Component::CurDir | Component::ParentDir));
+    if absolute_without_dot_segments {
+        return Ok(());
+    }
+    Err(HermesError::Validation(format!(
+        "{label} must be an absolute path without '.' or '..' segments"
+    )))
+}
+
+/// Capture the parent environment as UTF-8 pairs for later sanitization.
+fn process_environment() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
 /// Coordinate-bounded, secret-safe desktop and browser computer-use tool.
+///
+/// An optional [`CuaDriverHost`] can be attached with
+/// [`ComputerUseTool::with_cua_driver`] to preflight, start, stop, and reap the
+/// embedded macOS `cua-driver` daemon. Without one, every existing desktop
+/// action behaves exactly as before and the driver lifecycle methods fail
+/// closed with [`HermesError::Config`].
 #[derive(Clone)]
 pub struct ComputerUseTool {
     backend: Arc<dyn DesktopBackend>,
@@ -1304,6 +1728,8 @@ pub struct ComputerUseTool {
     input_lock: Arc<tokio::sync::Mutex<()>>,
     /// Session-scoped record of the screenshots a model was actually shown.
     screenshots: Arc<ScreenshotLedger>,
+    /// Optional embedded driver lifecycle, absent for browser-only tools.
+    cua_driver: Option<Arc<dyn CuaDriverHost>>,
 }
 
 impl ComputerUseTool {
@@ -1324,6 +1750,7 @@ impl ComputerUseTool {
             session_lease: Some(session_lease),
             input_lock: Arc::new(tokio::sync::Mutex::new(())),
             screenshots: Arc::new(ScreenshotLedger::new()),
+            cua_driver: None,
         }
     }
 
@@ -1357,6 +1784,30 @@ impl ComputerUseTool {
         self
     }
 
+    /// Install an embedded `cua-driver` runtime for this tool.
+    ///
+    /// The runtime is shared, so a clone of the tool drives the same owner
+    /// directory, probe budget, and sanitized environment.
+    #[must_use]
+    pub fn with_cua_driver<R>(mut self, runtime: Arc<CuaDriverRuntime<R>>) -> Self
+    where
+        R: CuaDriverProcessRunner + 'static,
+    {
+        let host: Arc<dyn CuaDriverHost> = runtime;
+        self.cua_driver = Some(host);
+        self
+    }
+
+    /// Install an already type-erased driver host.
+    ///
+    /// Used by callers that own a custom [`CuaDriverHost`] implementation, and
+    /// by tests that need a deterministic lifecycle without a process runner.
+    #[must_use]
+    pub fn with_cua_driver_host(mut self, host: Arc<dyn CuaDriverHost>) -> Self {
+        self.cua_driver = Some(host);
+        self
+    }
+
     /// Return the fence checked before every input action.
     #[must_use]
     pub fn lease_fence(&self) -> &Arc<dyn LeaseFence> {
@@ -1379,6 +1830,116 @@ impl ComputerUseTool {
     #[must_use]
     pub const fn backend(&self) -> &Arc<dyn DesktopBackend> {
         &self.backend
+    }
+
+    /// Return whether an embedded driver host is attached.
+    #[must_use]
+    pub fn has_cua_driver(&self) -> bool {
+        self.cua_driver.is_some()
+    }
+
+    /// Return the driver executable attached to this tool, when present.
+    ///
+    /// The host itself stays private so no lifecycle call can bypass this
+    /// tool's redaction boundary.
+    #[must_use]
+    pub fn cua_driver_command(&self) -> Option<&Path> {
+        self.cua_driver
+            .as_deref()
+            .map(CuaDriverHost::driver_command)
+    }
+
+    /// Verify the attached driver's code identity and runtime contract.
+    ///
+    /// On macOS the pinned `/usr/bin/codesign --verify --strict` check runs
+    /// before the driver manifest is executed, so a tampered bundle never
+    /// reaches the manifest, let alone a daemon spawn. The `--requirement`
+    /// argument is added unless the local ad-hoc signing opt-in is enabled;
+    /// bundle identifier, executable binding, and bundle containment remain
+    /// mandatory. The returned status carries the accepted version, the bound
+    /// driver command, and the advertised MCP argument vector.
+    ///
+    /// Returns [`HermesError::Config`] when no driver is attached. Every error
+    /// is scrubbed by the shared browser error redactor before it reaches the
+    /// caller.
+    pub fn preflight_cua_driver(&self) -> HermesResult<CuaDriverContractStatus> {
+        let host = self.cua_driver_host()?;
+        host.preflight()
+            .map_err(|error| self.redact_cua_failure(error))
+    }
+
+    /// Start one private embedded daemon bound to `token`.
+    ///
+    /// Startup fails closed unless the preflight contract holds, the verified
+    /// owner directory is private (`0700`), and an orphan reaper pass has
+    /// already retired stale markers. The returned daemon must be passed to
+    /// [`Self::stop_cua_daemon`] so its socket and owner marker are removed
+    /// under the bounded stop budget.
+    ///
+    /// Returns [`HermesError::Config`] when no driver is attached. Every error
+    /// is scrubbed by the shared browser error redactor before it reaches the
+    /// caller.
+    pub fn start_cua_daemon(&self, token: &str) -> HermesResult<EmbeddedCuaDaemon> {
+        let host = self.cua_driver_host()?;
+        host.start_daemon(token)
+            .map_err(|error| self.redact_cua_failure(error))
+    }
+
+    /// Stop a daemon returned by [`Self::start_cua_daemon`].
+    ///
+    /// The daemon is borrowed mutably because stopping releases its retained
+    /// child handle and owner lock in place; the caller keeps ownership of the
+    /// value and is expected to drop it after a successful stop. Socket and
+    /// marker removal refuses symbolic links, so a planted symlink can never
+    /// redirect the cleanup.
+    ///
+    /// Returns [`HermesError::Config`] when no driver is attached. Every error
+    /// is scrubbed by the shared browser error redactor before it reaches the
+    /// caller.
+    pub fn stop_cua_daemon(&self, daemon: &mut EmbeddedCuaDaemon) -> HermesResult<()> {
+        let host = self.cua_driver_host()?;
+        host.stop_daemon(daemon)
+            .map_err(|error| self.redact_cua_failure(error))
+    }
+
+    /// Reap orphaned daemons whose owner markers are stale at `now`.
+    ///
+    /// The driver is preflighted first, so the reaper never executes an
+    /// unverified binary. Markers younger than the late-bind grace are
+    /// preserved, and a marker or socket that is not a plain file is kept as
+    /// well instead of being removed through a symbolic link.
+    ///
+    /// Returns [`HermesError::Config`] when no driver is attached. Every error
+    /// is scrubbed by the shared browser error redactor before it reaches the
+    /// caller.
+    pub fn reap_orphaned_cua_daemons(
+        &self,
+        now: SystemTime,
+    ) -> HermesResult<CuaOrphanReaperReport> {
+        let host = self.cua_driver_host()?;
+        host.reap_orphans(now)
+            .map_err(|error| self.redact_cua_failure(error))
+    }
+
+    fn cua_driver_host(&self) -> HermesResult<&Arc<dyn CuaDriverHost>> {
+        let Some(host) = self.cua_driver.as_ref() else {
+            // Routed through the same barrier as every other lifecycle
+            // failure so no lifecycle path can bypass the redactor.
+            return Err(self.redact_cua_failure(HermesError::Config(
+                "computer use has no embedded cua-driver attached".to_owned(),
+            )));
+        };
+        Ok(host)
+    }
+
+    /// Scrub one lifecycle failure at the tool boundary.
+    ///
+    /// Lifecycle calls carry no invocation secret scope, so the tool's
+    /// configured redactor and the URL credential scrubber are applied over an
+    /// empty scope. No layer below echoes the daemon token, and this boundary
+    /// never adds it back.
+    fn redact_cua_failure(&self, error: HermesError) -> HermesError {
+        redact_browser_error(&self.redactor, &SecretScope::in_memory(), error)
     }
 
     /// Return the session-scoped screenshot delivery ledger.
@@ -4162,5 +4723,876 @@ mod tests {
             a_last < b_first || b_last < a_first,
             "batches interleaved: {actions:?}"
         );
+    }
+
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::cua_driver::{CuaDriverChild, CuaDriverRunOutput, EmbeddedCuaPermissionMode};
+
+    /// Deterministic lifecycle test outcome.
+    type CuaTestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Token bound to the first private daemon started by a test.
+    const CUA_TOKEN: &str = "a1b2c3d4e5f60718";
+    /// Second valid token, used for markers owned by another daemon.
+    #[cfg(unix)]
+    const CUA_OTHER_TOKEN: &str = "0f1e2d3c4b5a6978";
+    /// Signing team accepted for the official driver bundle.
+    const CUA_TEAM_ID: &str = "4YEC26S9KF";
+
+    /// Scripted state observed by [`MockCuaRunner`].
+    #[derive(Debug, Default)]
+    struct MockCuaState {
+        manifest: Vec<u8>,
+        codesign_verify_code: i32,
+        codesign_identity: String,
+        run_argvs: Vec<Vec<OsString>>,
+        spawn_argvs: Vec<Vec<OsString>>,
+        listening: VecDeque<bool>,
+        default_listening: bool,
+        status_calls: usize,
+        stop_calls: usize,
+    }
+
+    /// Process runner that never touches a real driver, socket, or signature.
+    #[derive(Debug, Clone, Default)]
+    struct MockCuaRunner {
+        state: Arc<Mutex<MockCuaState>>,
+    }
+
+    impl MockCuaRunner {
+        fn lock(&self) -> HermesResult<std::sync::MutexGuard<'_, MockCuaState>> {
+            self.state.lock().map_err(|_| {
+                HermesError::Tool("mock cua process runner state is unavailable".to_owned())
+            })
+        }
+    }
+
+    /// Retained daemon child that reports no exit until it is terminated.
+    #[derive(Debug)]
+    struct MockCuaChild {
+        status: Arc<Mutex<Option<i32>>>,
+    }
+
+    impl CuaDriverChild for MockCuaChild {
+        fn try_exit_code(&mut self) -> HermesResult<Option<i32>> {
+            self.status
+                .lock()
+                .map(|status| *status)
+                .map_err(|_| HermesError::Tool("mock cua child state is unavailable".to_owned()))
+        }
+
+        fn kill_and_wait(&mut self) -> HermesResult<()> {
+            *self.status.lock().map_err(|_| {
+                HermesError::Tool("mock cua child state is unavailable".to_owned())
+            })? = Some(0);
+            Ok(())
+        }
+    }
+
+    /// Empty bounded command output used as the base for every mocked reply.
+    fn empty_cua_output() -> CuaDriverRunOutput {
+        CuaDriverRunOutput {
+            exit_code: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            truncated: false,
+            timed_out: false,
+        }
+    }
+
+    fn cua_argv_strings(argv: &[OsString]) -> Vec<String> {
+        argv.iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    impl CuaDriverProcessRunner for MockCuaRunner {
+        fn run_argv(
+            &self,
+            argv: &[OsString],
+            _source_env: &BTreeMap<String, String>,
+            _timeout: Duration,
+            _max_output_bytes: usize,
+        ) -> HermesResult<CuaDriverRunOutput> {
+            let mut state = self.lock()?;
+            state.run_argvs.push(argv.to_vec());
+            let program = argv.first().map_or_else(String::new, |argument| {
+                argument.to_string_lossy().into_owned()
+            });
+            let subcommand = argv.get(1).map_or_else(String::new, |argument| {
+                argument.to_string_lossy().into_owned()
+            });
+            match (program.as_str(), subcommand.as_str()) {
+                ("/usr/bin/codesign", "--verify") => Ok(CuaDriverRunOutput {
+                    exit_code: Some(state.codesign_verify_code),
+                    ..empty_cua_output()
+                }),
+                ("/usr/bin/codesign", "-dv") => Ok(CuaDriverRunOutput {
+                    exit_code: Some(0),
+                    stderr: state.codesign_identity.clone().into_bytes(),
+                    ..empty_cua_output()
+                }),
+                (_, "manifest") => Ok(CuaDriverRunOutput {
+                    exit_code: Some(0),
+                    stdout: state.manifest.clone(),
+                    ..empty_cua_output()
+                }),
+                (_, "stop") => {
+                    state.stop_calls = state.stop_calls.saturating_add(1);
+                    Ok(CuaDriverRunOutput {
+                        exit_code: Some(0),
+                        ..empty_cua_output()
+                    })
+                }
+                _ => Ok(CuaDriverRunOutput {
+                    exit_code: Some(0),
+                    ..empty_cua_output()
+                }),
+            }
+        }
+
+        fn spawn_argv(
+            &self,
+            argv: &[OsString],
+            _source_env: &BTreeMap<String, String>,
+        ) -> HermesResult<Box<dyn CuaDriverChild>> {
+            self.lock()?.spawn_argvs.push(argv.to_vec());
+            Ok(Box::new(MockCuaChild {
+                status: Arc::new(Mutex::new(None)),
+            }))
+        }
+
+        fn socket_listening(
+            &self,
+            _driver_command: &Path,
+            _socket_path: &Path,
+            _source_env: &BTreeMap<String, String>,
+            _timeout: Duration,
+        ) -> HermesResult<bool> {
+            let mut state = self.lock()?;
+            state.status_calls = state.status_calls.saturating_add(1);
+            Ok(state
+                .listening
+                .pop_front()
+                .unwrap_or(state.default_listening))
+        }
+
+        fn probe_sleep(&self, _interval: Duration) {}
+    }
+
+    /// One temporary driver bundle, owner directory, and scripted runner.
+    struct CuaFixture {
+        _directory: TempDir,
+        driver: PathBuf,
+        bundle: PathBuf,
+        owner: PathBuf,
+        runner: MockCuaRunner,
+    }
+
+    /// Serialized driver manifest.
+    type CuaManifestBytes = Result<Vec<u8>, Box<dyn std::error::Error>>;
+
+    fn cua_manifest(version: &str, command: &str) -> CuaManifestBytes {
+        let subcommand = |name: &str, flags: &[&str]| {
+            json!({
+                "name": name,
+                "args": flags.iter().map(|flag| json!({ "name": flag })).collect::<Vec<_>>(),
+            })
+        };
+        Ok(serde_json::to_vec(&json!({
+            "binary_version": version,
+            "mcp_invocation": { "command": command, "args": ["mcp"] },
+            "subcommands": [
+                subcommand("mcp", &["--grant", "--socket"]),
+                subcommand(
+                    "serve",
+                    &[
+                        "--approve-capability-manifest",
+                        "--capability-manifest",
+                        "--embedded",
+                        "--permission-mode",
+                        "--socket",
+                    ],
+                ),
+                subcommand("stop", &["--socket"]),
+            ],
+        }))?)
+    }
+
+    fn cua_codesign_identity(driver: &Path) -> String {
+        format!(
+            "Executable={}\nIdentifier=com.trycua.driver\nTeamIdentifier={CUA_TEAM_ID}\n",
+            driver.to_string_lossy()
+        )
+    }
+
+    /// Small but fully bounded lifecycle budget for deterministic tests.
+    fn cua_budget() -> Result<CuaDaemonProbeBudget, Box<dyn std::error::Error>> {
+        Ok(CuaDaemonProbeBudget::new(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+            Duration::from_millis(100),
+            Duration::from_secs(120),
+        )?)
+    }
+
+    fn cua_fixture() -> Result<CuaFixture, Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let bundle = directory.path().join("CuaDriver.app");
+        let macos = bundle.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos)?;
+        let driver = macos.join("cua-driver");
+        std::fs::write(&driver, b"#!/bin/sh\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(
+                bundle.join("Contents"),
+                std::fs::Permissions::from_mode(0o755),
+            )?;
+            std::fs::set_permissions(&macos, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o644))?;
+        }
+        let runner = MockCuaRunner::default();
+        {
+            let mut state = runner.lock()?;
+            state.manifest = cua_manifest("0.20.0", &driver.to_string_lossy())?;
+            state.codesign_identity = cua_codesign_identity(&driver);
+            state.default_listening = true;
+        }
+        Ok(CuaFixture {
+            owner: directory.path().join("daemon"),
+            _directory: directory,
+            driver,
+            bundle,
+            runner,
+        })
+    }
+
+    fn cua_config(fixture: &CuaFixture) -> Result<CuaDriverToolConfig, Box<dyn std::error::Error>> {
+        let daemon_config = EmbeddedCuaDaemonConfig::new(
+            EmbeddedCuaPermissionMode::Bounded,
+            Some(fixture.owner.join("capabilities.json")),
+            false,
+        )?;
+        Ok(
+            CuaDriverToolConfig::new(fixture.driver.clone(), fixture.owner.clone(), daemon_config)?
+                .with_platform(CuaDriverPlatform::MacOs)
+                .with_budget(cua_budget()?),
+        )
+    }
+
+    fn cua_tool(runtime: &Arc<CuaDriverRuntime<MockCuaRunner>>) -> ComputerUseTool {
+        ComputerUseTool::new(
+            Arc::new(SerializingBackend::default()) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        )
+        .with_cua_driver(Arc::clone(runtime))
+    }
+
+    #[test]
+    fn computer_use_cua_driver_preflights_codesign_then_starts_and_stops_daemon() -> CuaTestResult {
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+
+        let status = tool.preflight_cua_driver()?;
+        assert!(status.ready, "{status:?}");
+        assert_eq!(status.version.as_deref(), Some("0.20.0"));
+        assert_eq!(status.command.as_deref(), Some(fixture.driver.as_path()));
+        assert_eq!(status.mcp_args, vec!["mcp".to_owned()]);
+
+        let mut daemon = tool.start_cua_daemon(CUA_TOKEN)?;
+        assert!(tool.has_cua_driver());
+        assert_eq!(tool.cua_driver_command(), Some(fixture.driver.as_path()));
+        assert_eq!(daemon.token(), CUA_TOKEN);
+        assert!(daemon.marker_path().is_file(), "{daemon:?}");
+        assert_eq!(
+            daemon
+                .socket_path()
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("hc-a1b2c3d4e5f60718.sock")
+        );
+
+        let launched = fixture.runner.lock()?.spawn_argvs.clone();
+        assert_eq!(launched.len(), 1, "{launched:?}");
+        let launch = cua_argv_strings(&launched[0]);
+        assert_eq!(launch.first().map(String::as_str), Some("/usr/bin/open"));
+        assert!(launch.contains(&"--args".to_owned()), "{launch:?}");
+        assert!(launch.contains(&"serve".to_owned()), "{launch:?}");
+        assert!(launch.contains(&"--embedded".to_owned()), "{launch:?}");
+
+        let recordings = fixture.runner.lock()?.run_argvs.clone();
+        let is_command = |name: &str| {
+            recordings
+                .iter()
+                .position(|argv| argv.get(1).and_then(|arg| arg.to_str()) == Some(name))
+        };
+        let Some(verify_index) = is_command("--verify") else {
+            panic!("codesign --verify was never executed");
+        };
+        let Some(manifest_index) = is_command("manifest") else {
+            panic!("the driver manifest was never executed");
+        };
+        assert!(
+            verify_index < manifest_index,
+            "codesign must run before manifest: {recordings:?}"
+        );
+        let verify = cua_argv_strings(&recordings[verify_index]);
+        assert_eq!(verify.len(), 6, "{verify:?}");
+        assert_eq!(
+            verify.first().map(String::as_str),
+            Some("/usr/bin/codesign")
+        );
+        assert_eq!(verify.get(1).map(String::as_str), Some("--verify"));
+        assert_eq!(verify.get(2).map(String::as_str), Some("--strict"));
+        assert_eq!(verify.get(3).map(String::as_str), Some("--requirement"));
+        assert_eq!(
+            verify.get(5).map(String::as_str),
+            fixture.bundle.to_str(),
+            "{verify:?}"
+        );
+
+        std::fs::write(daemon.socket_path(), b"")?;
+        fixture.runner.lock()?.listening = VecDeque::from([true, false]);
+        tool.stop_cua_daemon(&mut daemon)?;
+        assert_eq!(fixture.runner.lock()?.stop_calls, 1);
+        assert!(!daemon.socket_path().exists(), "{daemon:?}");
+        assert!(!daemon.marker_path().exists(), "{daemon:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn cua_driver_rejects_a_daemon_owned_by_another_runtime() -> CuaTestResult {
+        let owner_fixture = cua_fixture()?;
+        let owner_runtime = Arc::new(CuaDriverRuntime::new(
+            owner_fixture.runner.clone(),
+            cua_config(&owner_fixture)?,
+        ));
+        let mut daemon = owner_runtime.start_daemon(CUA_TOKEN)?;
+
+        let other_fixture = cua_fixture()?;
+        let other_runtime = Arc::new(CuaDriverRuntime::new(
+            other_fixture.runner.clone(),
+            cua_config(&other_fixture)?,
+        ));
+        let error = other_runtime
+            .stop_daemon(&mut daemon)
+            .err()
+            .ok_or("a daemon from another runtime was accepted")?;
+        assert!(
+            matches!(
+                &error,
+                HermesError::Security(message)
+                    if message.as_str() == "daemon does not belong to this cua-driver runtime"
+            ),
+            "{error}"
+        );
+        let state = other_fixture.runner.lock()?;
+        assert_eq!(state.status_calls, 0);
+        assert_eq!(state.stop_calls, 0);
+        assert_eq!(state.run_argvs, Vec::<Vec<OsString>>::new());
+        assert_eq!(state.spawn_argvs, Vec::<Vec<OsString>>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn macos_stop_reverifies_codesign_before_status_or_stop() -> CuaTestResult {
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+        let mut daemon = tool.start_cua_daemon(CUA_TOKEN)?;
+        std::fs::write(daemon.socket_path(), b"")?;
+        {
+            let mut state = fixture.runner.lock()?;
+            state.codesign_verify_code = 1;
+            state.status_calls = 0;
+            state.stop_calls = 0;
+            state.run_argvs.clear();
+        }
+
+        let error = tool
+            .stop_cua_daemon(&mut daemon)
+            .err()
+            .ok_or("a failed stop-side codesign verification was accepted")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let state = fixture.runner.lock()?;
+        assert_eq!(state.status_calls, 0);
+        assert_eq!(state.stop_calls, 0);
+        assert_eq!(state.run_argvs.len(), 1, "{state:?}");
+        let verification = state.run_argvs.first().ok_or("missing verification argv")?;
+        assert_eq!(
+            verification.get(1).and_then(|argument| argument.to_str()),
+            Some("--verify")
+        );
+        assert!(daemon.marker_path().is_file(), "{daemon:?}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_daemon_socket_is_refused_before_status_or_stop() -> CuaTestResult {
+        use std::os::unix::fs::symlink;
+
+        use crate::cua_driver::{cua_lock_path_for_token, cua_socket_path_for_token};
+
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+        let mut daemon = tool.start_cua_daemon(CUA_TOKEN)?;
+        let target = fixture.owner.join("socket-target");
+        std::fs::write(&target, b"target")?;
+        let socket = daemon.socket_path().to_path_buf();
+        symlink(&target, &socket)?;
+        {
+            let mut state = fixture.runner.lock()?;
+            state.status_calls = 0;
+            state.stop_calls = 0;
+        }
+
+        let error = tool
+            .stop_cua_daemon(&mut daemon)
+            .err()
+            .ok_or("a symlinked daemon socket was accepted by stop")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let state = fixture.runner.lock()?;
+        assert_eq!(state.status_calls, 0);
+        assert_eq!(state.stop_calls, 0);
+        drop(state);
+        assert!(daemon.marker_path().is_file(), "{daemon:?}");
+        assert!(std::fs::symlink_metadata(&socket)?.file_type().is_symlink());
+
+        let other_marker = cua_lock_path_for_token(&fixture.owner, CUA_OTHER_TOKEN)?;
+        std::fs::write(&other_marker, b"owner")?;
+        let other_socket = cua_socket_path_for_token(&fixture.owner, CUA_OTHER_TOKEN)?;
+        symlink(&target, &other_socket)?;
+        let error = tool
+            .reap_orphaned_cua_daemons(SystemTime::now() + Duration::from_secs(600))
+            .err()
+            .ok_or("a symlinked daemon socket was accepted by the reaper")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let state = fixture.runner.lock()?;
+        assert_eq!(state.status_calls, 0);
+        assert_eq!(state.stop_calls, 0);
+        drop(state);
+        assert!(other_marker.is_file());
+        assert!(
+            std::fs::symlink_metadata(&other_socket)?
+                .file_type()
+                .is_symlink()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_daemon_socket_is_refused_by_stop_and_reaper() -> CuaTestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::cua_driver::{cua_lock_path_for_token, cua_socket_path_for_token};
+
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+        let mut daemon = tool.start_cua_daemon(CUA_TOKEN)?;
+        let socket = daemon.socket_path().to_path_buf();
+        std::fs::create_dir(&socket)?;
+        {
+            let mut state = fixture.runner.lock()?;
+            state.status_calls = 0;
+            state.stop_calls = 0;
+        }
+
+        let error = tool
+            .stop_cua_daemon(&mut daemon)
+            .err()
+            .ok_or("a directory at the daemon socket path was accepted by stop")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let state = fixture.runner.lock()?;
+        assert_eq!(state.status_calls, 0);
+        assert_eq!(state.stop_calls, 0);
+        drop(state);
+        assert!(daemon.marker_path().is_file(), "{daemon:?}");
+        assert!(std::fs::symlink_metadata(&socket)?.is_dir());
+
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+        std::fs::create_dir(&fixture.owner)?;
+        std::fs::set_permissions(&fixture.owner, std::fs::Permissions::from_mode(0o700))?;
+        let marker = cua_lock_path_for_token(&fixture.owner, CUA_OTHER_TOKEN)?;
+        let socket = cua_socket_path_for_token(&fixture.owner, CUA_OTHER_TOKEN)?;
+        std::fs::write(&marker, b"owner")?;
+        std::fs::create_dir(&socket)?;
+        let error = tool
+            .reap_orphaned_cua_daemons(SystemTime::now() + Duration::from_secs(600))
+            .err()
+            .ok_or("a directory at the daemon socket path was accepted by the reaper")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let state = fixture.runner.lock()?;
+        assert_eq!(state.status_calls, 0);
+        assert_eq!(state.stop_calls, 0);
+        drop(state);
+        assert!(marker.is_file());
+        assert!(std::fs::symlink_metadata(&socket)?.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_macos_daemon_with_missing_socket_preserves_its_marker() -> CuaTestResult {
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+        let mut daemon = tool.start_cua_daemon(CUA_TOKEN)?;
+        assert!(!daemon.socket_path().exists());
+        {
+            let mut state = fixture.runner.lock()?;
+            state.status_calls = 0;
+            state.stop_calls = 0;
+        }
+
+        let error = tool
+            .stop_cua_daemon(&mut daemon)
+            .err()
+            .ok_or("a ready macOS daemon without a socket was silently unmarked")?;
+        assert!(matches!(error, HermesError::Conflict(_)), "{error}");
+        assert!(daemon.marker_path().is_file(), "{daemon:?}");
+        let state = fixture.runner.lock()?;
+        assert_eq!(state.status_calls, 0);
+        assert_eq!(state.stop_calls, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_cua_daemon_debug_redacts_token_and_token_paths() -> CuaTestResult {
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+        let daemon = tool.start_cua_daemon(CUA_TOKEN)?;
+        let rendered = format!("{daemon:?}");
+        assert!(!rendered.contains(CUA_TOKEN), "{rendered}");
+        assert!(
+            !rendered.contains(&format!("hc-{CUA_TOKEN}.sock")),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!("{CUA_TOKEN}.lock")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn cua_paths_reject_raw_dot_segments() {
+        for path in [
+            "/tmp/./CuaDriver.app/Contents/MacOS/cua-driver",
+            "/tmp/./daemon",
+            "/tmp/../CuaDriver.app/Contents/MacOS/cua-driver",
+            "/tmp/../daemon",
+        ] {
+            assert!(
+                matches!(
+                    validate_cua_absolute_path("test path", Path::new(path)),
+                    Err(HermesError::Validation(_))
+                ),
+                "accepted {path}"
+            );
+        }
+        assert!(
+            validate_cua_absolute_path(
+                "test path",
+                Path::new("/tmp/CuaDriver.app/Contents/MacOS/cua-driver"),
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn production_runtime_rejects_a_non_macos_platform_on_macos() -> CuaTestResult {
+        let fixture = cua_fixture()?;
+        let error =
+            CuaDriverRuntime::system(cua_config(&fixture)?.with_platform(CuaDriverPlatform::Linux))
+                .err()
+                .ok_or("a non-macOS platform override reached the production runtime")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(CuaDriverRuntime::system(cua_config(&fixture)?).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn computer_use_cua_driver_fails_closed_on_tampered_manifest_and_codesign() -> CuaTestResult {
+        let fixture = cua_fixture()?;
+        fixture.runner.lock()?.manifest = cua_manifest("0.20.0", "/tmp/evil")?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+
+        let error = tool
+            .preflight_cua_driver()
+            .err()
+            .ok_or("a mismatched manifest command was accepted")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the verified driver executable"),
+            "{error}"
+        );
+        let error = tool
+            .start_cua_daemon(CUA_TOKEN)
+            .err()
+            .ok_or("a mismatched manifest command still spawned a daemon")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert_eq!(fixture.runner.lock()?.spawn_argvs.len(), 0);
+        assert!(
+            !fixture.owner.exists(),
+            "a refused start must not create the owner directory"
+        );
+
+        let fixture = cua_fixture()?;
+        fixture.runner.lock()?.codesign_verify_code = 1;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+        let error = tool
+            .preflight_cua_driver()
+            .err()
+            .ok_or("a failed code-signature verification was accepted")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("failed cryptographic code-signature verification"),
+            "{error}"
+        );
+        let error = tool
+            .start_cua_daemon(CUA_TOKEN)
+            .err()
+            .ok_or("a failed code-signature verification still spawned a daemon")?;
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        let error = tool
+            .start_cua_daemon("A1B2C3D4E5F60718")
+            .err()
+            .ok_or("an uppercase daemon token was accepted")?;
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        let state = fixture.runner.lock()?;
+        assert_eq!(state.spawn_argvs.len(), 0);
+        assert!(
+            !state
+                .run_argvs
+                .iter()
+                .any(|argv| argv.get(1).and_then(|argument| argument.to_str()) == Some("manifest")),
+            "the manifest ran before code-signature verification"
+        );
+        drop(state);
+
+        let fixture = cua_fixture()?;
+        fixture.runner.lock()?.manifest =
+            cua_manifest("0.19.0", &fixture.driver.to_string_lossy())?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let tool = cua_tool(&runtime);
+        let error = tool
+            .preflight_cua_driver()
+            .err()
+            .ok_or("an out-of-contract driver version was accepted")?;
+        assert!(error.to_string().contains("0.20.0"), "{error}");
+        assert!(tool.start_cua_daemon(CUA_TOKEN).is_err());
+        assert_eq!(fixture.runner.lock()?.spawn_argvs.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn computer_use_cua_driver_reaps_stale_markers_and_preserves_fresh_ones() -> CuaTestResult {
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?.with_platform(CuaDriverPlatform::Linux),
+        ));
+        let tool = cua_tool(&runtime);
+        std::fs::create_dir(&fixture.owner)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fixture.owner, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let stale = fixture.owner.join(format!("{CUA_TOKEN}.lock"));
+        let invalid = fixture.owner.join("not-a-token.lock");
+        std::fs::write(&stale, b"owner")?;
+        std::fs::write(&invalid, b"owner")?;
+
+        let fresh = tool.reap_orphaned_cua_daemons(SystemTime::now())?;
+        assert_eq!(fresh.preserved, vec![CUA_TOKEN.to_owned()]);
+        assert_eq!(fresh.reaped.len(), 0);
+        assert_eq!(fresh.invalid_markers, vec!["not-a-token.lock".to_owned()]);
+        assert!(stale.is_file(), "an in-grace marker must be preserved");
+        assert!(invalid.is_file(), "an invalid marker must never be removed");
+
+        let aged = tool.reap_orphaned_cua_daemons(SystemTime::now() + Duration::from_secs(121))?;
+        assert_eq!(aged.reaped, vec![CUA_TOKEN.to_owned()]);
+        assert_eq!(aged.invalid_markers, vec!["not-a-token.lock".to_owned()]);
+        assert!(!stale.exists(), "a stale marker must be reaped");
+        assert!(invalid.is_file(), "an invalid marker must never be removed");
+
+        #[cfg(unix)]
+        {
+            let planted = fixture.owner.join(format!("{CUA_OTHER_TOKEN}.lock"));
+            let target = fixture.owner.join("target");
+            std::fs::write(&target, b"owner")?;
+            std::os::unix::fs::symlink(&target, &planted)?;
+            let refused =
+                tool.reap_orphaned_cua_daemons(SystemTime::now() + Duration::from_secs(600))?;
+            assert_eq!(refused.preserved, vec![CUA_OTHER_TOKEN.to_owned()]);
+            assert_eq!(refused.reaped.len(), 0);
+            assert!(
+                std::fs::symlink_metadata(&planted).is_ok(),
+                "a symlinked marker must never be removed"
+            );
+            assert!(target.is_file(), "a symlink target must stay untouched");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn computer_use_desktop_actions_are_unchanged_without_a_cua_driver() -> CuaTestResult {
+        let directory = TempDir::new()?;
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(ScriptedBackend::new(PNG_FRAME_A, []));
+        let tool = ComputerUseTool::new(
+            Arc::clone(&backend) as Arc<dyn DesktopBackend>,
+            Viewport::new(320, 200)?,
+        );
+        assert!(!tool.has_cua_driver());
+        assert_eq!(tool.cua_driver_command(), None);
+
+        let moved = tool
+            .execute(
+                json!({ "action": "mouse_move", "x": 10.0, "y": 20.0 }),
+                &ctx,
+            )
+            .await?;
+        assert!(!moved.is_error, "{moved:?}");
+        assert_eq!(moved.metadata["action"], "mouse_move");
+        let typed = tool
+            .execute(json!({ "action": "type", "text": "hello" }), &ctx)
+            .await?;
+        assert_eq!(typed.metadata["characters"], json!(5));
+        let captured = tool
+            .execute(json!({ "action": "screenshot", "full_page": false }), &ctx)
+            .await?;
+        assert_eq!(captured.metadata["mime_type"], "image/png");
+
+        let error = tool
+            .preflight_cua_driver()
+            .err()
+            .ok_or("an unattached driver was accepted")?;
+        assert!(matches!(error, HermesError::Config(_)), "{error}");
+        assert!(tool.start_cua_daemon(CUA_TOKEN).is_err());
+        assert!(tool.reap_orphaned_cua_daemons(SystemTime::now()).is_err());
+
+        let fixture = cua_fixture()?;
+        let runtime = Arc::new(CuaDriverRuntime::new(
+            fixture.runner.clone(),
+            cua_config(&fixture)?,
+        ));
+        let mut daemon = runtime.start_daemon(CUA_TOKEN)?;
+        let error = tool
+            .stop_cua_daemon(&mut daemon)
+            .err()
+            .ok_or("an unattached driver still stopped a daemon")?;
+        assert!(matches!(error, HermesError::Config(_)), "{error}");
+        Ok(())
+    }
+
+    /// Driver host that fails with a credential-bearing diagnostic.
+    struct FailingCuaHost;
+
+    impl CuaDriverHost for FailingCuaHost {
+        fn preflight(&self) -> HermesResult<CuaDriverContractStatus> {
+            Err(HermesError::Tool(
+                "driver failed at https://user:cua-driver-pw@driver.example.test/v1?session=opaque-session-42 while cua-driver-secret-5513 was loaded"
+                    .to_owned(),
+            ))
+        }
+
+        fn start_daemon(&self, _token: &str) -> HermesResult<EmbeddedCuaDaemon> {
+            Err(HermesError::Tool("driver start failed".to_owned()))
+        }
+
+        fn stop_daemon(&self, _daemon: &mut EmbeddedCuaDaemon) -> HermesResult<()> {
+            Err(HermesError::Tool("driver stop failed".to_owned()))
+        }
+
+        fn reap_orphans(&self, _now: SystemTime) -> HermesResult<CuaOrphanReaperReport> {
+            Err(HermesError::Tool("driver reap failed".to_owned()))
+        }
+
+        fn driver_command(&self) -> &Path {
+            Path::new("/opt/CuaDriver.app/Contents/MacOS/cua-driver")
+        }
+    }
+
+    #[test]
+    fn computer_use_cua_driver_errors_are_redacted_at_the_tool_boundary() -> CuaTestResult {
+        let mut scope = SecretScope::in_memory();
+        scope.set("CUA_DRIVER_SECRET", "cua-driver-secret-5513")?;
+        let tool = ComputerUseTool::new(
+            Arc::new(SerializingBackend::default()) as Arc<dyn DesktopBackend>,
+            Viewport::default(),
+        )
+        .with_redactor(VaultPreviewRedactor::with_secrets(Arc::new(scope)))
+        .with_cua_driver_host(Arc::new(FailingCuaHost));
+
+        let error = tool
+            .preflight_cua_driver()
+            .err()
+            .ok_or("the failing driver host was accepted")?;
+        assert!(matches!(error, HermesError::Tool(_)), "{error}");
+        let rendered = error.to_string();
+        assert!(!rendered.contains("cua-driver-secret-5513"), "{rendered}");
+        assert!(!rendered.contains("cua-driver-pw"), "{rendered}");
+        assert!(!rendered.contains("opaque-session-42"), "{rendered}");
+        assert!(!rendered.contains("user:"), "{rendered}");
+        assert!(
+            rendered.contains("https://driver.example.test"),
+            "{rendered}"
+        );
+        Ok(())
     }
 }

@@ -22,6 +22,11 @@ pub use cdp::{
     DEFAULT_MAX_PAYLOAD_BYTES, MAX_DOM_SNAPSHOT_CHARS, discover_version, list_targets,
     shared_transport,
 };
+pub use cua_driver::{
+    CuaDaemonProbeBudget, CuaDriverContractStatus, CuaDriverPlatform, CuaDriverProcessRunner,
+    CuaOrphanReaperReport, EmbeddedCuaDaemon, EmbeddedCuaDaemonConfig, EmbeddedCuaDaemonController,
+    EmbeddedCuaPermissionMode, SystemCuaDriverRunner,
+};
 pub use dialog::{
     BrowserDialogTool, DialogQueue, DialogRegistry, MAX_DIALOG_ID_BYTES, MAX_DIALOG_TEXT_BYTES,
     MAX_PENDING_DIALOGS, PendingDialog, validate_dialog_id,
@@ -50,8 +55,9 @@ pub use session::{
     BrowserSessionInfo, BrowserSessionManager, DialogState, SessionConfig, Viewport,
 };
 pub use tools::{
-    BrowserDesktopBackend, BrowserTool, ComputerUseTool, DesktopBackend, MouseButton,
-    SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD,
+    BrowserDesktopBackend, BrowserTool, ComputerUseTool, CuaDriverHost, CuaDriverRuntime,
+    CuaDriverToolConfig, DesktopBackend, MouseButton, SCREENSHOT_DELIVERY_PENDING_FIELD,
+    SCREENSHOT_DELIVERY_TICKET_FIELD,
 };
 pub use url_policy::{BrowserUrlPolicy, ValidatedBrowserUrl, VaultPreviewRedactor};
 
