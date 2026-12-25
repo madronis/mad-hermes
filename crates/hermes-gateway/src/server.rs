@@ -1616,6 +1616,13 @@ impl GatewayApprovalBroker {
                 if let Some(binding) = entry.binding.as_ref() {
                     summary.insert("turn_id".to_owned(), json!(binding.turn_id));
                 }
+                // A job suggestion is marked optional on the prompt itself,
+                // so every surface reads that one flag instead of guessing
+                // from the choice list (an offered job that can act beyond
+                // the chat carries no standing choice at all).
+                if entry.optional {
+                    summary.insert("optional".to_owned(), json!(true));
+                }
                 summary.insert(
                     "restricted_approvers".to_owned(),
                     json!(restricted_approvers),
@@ -16066,6 +16073,25 @@ mod approval_tests {
         let records = broker.withdrawn_suggestions("chat");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].cause, hermes_security::DISMISSED_BY_INPUT);
+    }
+
+    #[test]
+    fn pending_summary_marks_suggestions_optional_for_every_surface() {
+        let broker = GatewayApprovalBroker::new();
+        let _required = broker.register_scoped("command", "s1", true, true, "viewer");
+        let _suggestion = broker.register_scoped_optional("jobs", "s1", false, false, "viewer");
+
+        let summaries = broker.pending_summary(|_| true);
+        let by_id = |approval_id: &str| {
+            summaries
+                .iter()
+                .find(|summary| summary["approval_id"] == json!(approval_id))
+                .unwrap_or_else(|| panic!("missing summary for {approval_id}"))
+        };
+        // A required prompt carries no optional key; a suggestion carries
+        // exactly one optional flag, whatever choices it offered.
+        assert_eq!(by_id("command").get("optional"), None);
+        assert_eq!(by_id("jobs").get("optional"), Some(&json!(true)));
     }
 
     async fn wait_until_pending(broker: &GatewayApprovalBroker, expected: usize) {

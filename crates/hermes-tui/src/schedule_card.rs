@@ -278,6 +278,10 @@ pub struct ScheduleCard {
     pub jobs: Vec<ScheduleJob>,
     /// Choices offered by the card.
     pub choices: Vec<ScheduleChoice>,
+    /// A job Hermes suggested: a message typed over the card is sent instead
+    /// of answering it. Required cards (commands, jobs that act outward,
+    /// edits) keep their keys.
+    pub optional: bool,
     /// Highlighted choice.
     pub selected: usize,
     /// Current checklist page when the card pages.
@@ -350,6 +354,47 @@ impl ScheduleCard {
         self.description = sanitize_card_text(&description);
     }
 
+    /// Mark (or unmark) the card as a job suggestion.
+    ///
+    /// A suggestion card lets the person's typing dismiss it (nothing saved)
+    /// and send the message as usual, so no key press can allow a job the
+    /// person never chose. Required cards keep their keys.
+    pub fn with_optional(mut self, optional: bool) -> Self {
+        self.optional = optional;
+        self
+    }
+
+    /// Mark (or unmark) the card as a job suggestion in place.
+    pub fn set_optional(&mut self, optional: bool) {
+        self.optional = optional;
+    }
+
+    /// Whether typing a message over this card dismisses it instead of
+    /// answering.
+    #[must_use]
+    pub fn is_optional(&self) -> bool {
+        self.optional
+    }
+
+    /// Whether a typed message over this card is the person's own words, so
+    /// answering is optional: the text goes to the message box, digits and all.
+    ///
+    /// Recognition is the card's own suggestion marking, or - for a gateway
+    /// that predates it - a schedule card offering "allow for this chat",
+    /// which only Hermes's own suggestions do. A required card (a job that
+    /// acts outward, an edit, a command) is never typed past.
+    #[must_use]
+    pub fn typing_past_suggestion(&self, typed: &str) -> bool {
+        typing_past_suggestion(
+            self.optional,
+            self.kind == CardKind::Schedule || self.kind == CardKind::ScheduleBatch,
+            self.choices
+                .iter()
+                .any(|choice| matches!(choice, ScheduleChoice::Session)),
+            typed,
+        )
+    }
+
     /// Build a card from a wire job array, or `None` when it names no valid jobs
     /// or violates the card kind's required job count.
     pub fn from_wire(description: impl Into<String>, raw: &Value, kind: CardKind) -> Option<Self> {
@@ -398,6 +443,7 @@ impl ScheduleCard {
             description: sanitize_card_text(description),
             jobs,
             choices,
+            optional: false,
             selected: 0,
             page: 0,
             page_size: 0,
@@ -1265,6 +1311,23 @@ fn fit_batch_page(
     (size, rows, hint)
 }
 
+/// Whether a message typed over a schedule card is the person's own words, so
+/// answering the card is optional.
+///
+/// `optional` is the gateway's own suggestion marking (a gateway that
+/// predates it is recognized by `schedule_kind` plus a standing "allow for
+/// this chat" choice, which only Hermes's own suggestions offer). Nothing
+/// typed, a required card, and non-schedule cards are never typed past.
+#[must_use]
+pub fn typing_past_suggestion(
+    optional: bool,
+    schedule_kind: bool,
+    offers_session_choice: bool,
+    typed: &str,
+) -> bool {
+    !typed.trim().is_empty() && schedule_kind && (optional || offers_session_choice)
+}
+
 /// Strip ANSI escapes, C0/C1 controls, bidi overrides, and invisible format
 /// characters from card text while preserving line breaks.
 pub fn sanitize_card_text(text: &str) -> String {
@@ -1893,5 +1956,48 @@ mod tests {
         assert!(paged.toggle_page_digit(1));
         assert!(!paged.is_kept(4));
         assert!(!paged.toggle_page_digit(9));
+    }
+
+    #[test]
+    fn typing_a_message_dismisses_a_job_suggestion_and_sends_it() {
+        // Port of the classic-panel table: a typed message over a suggestion
+        // is the person's own words, whatever choices the card offered.
+        let cases = [
+            // A suggestion card offering the standing choice: optional.
+            (true, true, "what about Friday?", true),
+            // An offered job that can act beyond the chat: no standing choice,
+            // still a suggestion and still typed past.
+            (true, false, "what about Friday?", true),
+            // An older gateway's suggestion, recognized by its standing
+            // choice alone.
+            (false, true, "what about Friday?", true),
+            // Nothing typed: Enter answers the card as before.
+            (true, true, "", false),
+            (true, true, "   ", false),
+            // A required card keeps its keys.
+            (false, false, "what about Friday?", false),
+        ];
+        for (optional, offers_session, typed, dismissed) in cases {
+            let mut suggestion = card(1);
+            suggestion.set_optional(optional);
+            if !offers_session {
+                suggestion
+                    .choices
+                    .retain(|choice| !matches!(choice, ScheduleChoice::Session));
+            }
+            assert_eq!(
+                suggestion.typing_past_suggestion(typed),
+                dismissed,
+                "optional={optional} offers_session={offers_session} typed={typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_card_is_never_typed_past() {
+        let mut command = card(1);
+        command.kind = CardKind::Command;
+        command.set_optional(true);
+        assert!(!command.typing_past_suggestion("what about Friday?"));
     }
 }
