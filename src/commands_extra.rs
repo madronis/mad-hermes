@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use hermes_core::{HermesError, HermesResult, SecretScope};
 use hermes_ecosystem::evolve::{
-    EVOLVE_BIN_ENV, EvolveBridgeConfig, EvolveSubcommand, resolve_evolve_binary, run_evolve,
+    EVOLVE_BIN_ENV, EvolveBridgeConfig, EvolveRunOutcome, EvolveSubcommand, resolve_evolve_binary,
+    run_evolve,
 };
 use hermes_ecosystem::skills_hub::MAX_SKILL_SCAN_FILE_BYTES;
 use hermes_ecosystem::{
@@ -1647,24 +1648,48 @@ pub(crate) fn run_evolve_command(
         },
     };
     let outcome = run_evolve(&config, &subcommand, printer.json)?;
-    let stdout = redact_display_text(&outcome.stdout, &environment.secrets);
-    let stderr = redact_display_text(&outcome.stderr, &environment.secrets);
-    if printer.json {
+    render_evolve_outcome(&environment.secrets, &outcome, printer)
+}
+
+/// Render a captured evolve outcome, preserving the child's exit status.
+///
+/// When stdout disappears mid-render (a closed pipe or terminal EIO), the
+/// child's already-captured exit status is returned instead of an error, so a
+/// lost reader can neither mask a nonzero evolve result with success nor
+/// replace it with a generic failure. Every other rendering failure propagates.
+fn render_evolve_outcome(
+    secrets: &SecretScope,
+    outcome: &EvolveRunOutcome,
+    printer: &mut Printer<'_>,
+) -> HermesResult<i32> {
+    let stdout = redact_display_text(&outcome.stdout, secrets);
+    let stderr = redact_display_text(&outcome.stderr, secrets);
+    let rendered = if printer.json {
         printer.value(&json!({
             "exit_code": outcome.exit_code,
             "stdout": stdout,
             "stderr": stderr,
             "truncated": outcome.truncated,
-        }))?;
+        }))
     } else {
-        if !stdout.is_empty() {
-            printer.text(&stdout)?;
-        }
-        if !stderr.is_empty() {
-            printer.text(&stderr)?;
-        }
+        render_evolve_text(&stdout, &stderr, printer)
+    };
+    match rendered {
+        Ok(()) => Ok(outcome.status.code()),
+        Err(error) if crate::is_lost_stdout_error(&error) => Ok(outcome.status.code()),
+        Err(error) => Err(error),
     }
-    Ok(outcome.status.code())
+}
+
+/// Write the captured evolve output streams as human-readable text.
+fn render_evolve_text(stdout: &str, stderr: &str, printer: &mut Printer<'_>) -> HermesResult<()> {
+    if !stdout.is_empty() {
+        printer.text(stdout)?;
+    }
+    if !stderr.is_empty() {
+        printer.text(stderr)?;
+    }
+    Ok(())
 }
 
 fn audit_one_line(text: &str) -> String {
@@ -3200,21 +3225,73 @@ pub(crate) fn load_delivery_ledger(path: &Path) -> HermesResult<(DeliveryLedger,
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hermes_ecosystem::evolve::EvolveExitStatus;
+    use std::io::Write;
+
+    use hermes_ecosystem::evolve::{EvolveExitStatus, EvolveRunOutcome};
 
     use super::{
         Cli, EvalCommand, HermesError, Printer, SecretScope, SkillHubEntry, UpdateCommand,
         agents_summary, audit_one_line, filter_agent_rows_to_lineage, format_gateway_url,
-        import_fragment, inspect_msgraph, inspect_whatsapp, run_connectors_cli, run_eval,
-        run_gateway_platforms, run_update, skills_hub_client, skills_hub_entry_line,
-        skills_hub_search_value, update_signature_policy, validate_manifest_download_url,
-        validate_worktree_ref,
+        import_fragment, inspect_msgraph, inspect_whatsapp, render_evolve_outcome,
+        run_connectors_cli, run_eval, run_gateway_platforms, run_update, skills_hub_client,
+        skills_hub_entry_line, skills_hub_search_value, update_signature_policy,
+        validate_manifest_download_url, validate_worktree_ref,
     };
     #[cfg(unix)]
     use super::{count_assets, web_bundle_available};
     use crate::Command;
     use clap::Parser as _;
     use serde_json::{Value, json};
+
+    /// Writer that fails every write the way a vanished stdout reader does.
+    struct LostStdoutWriter {
+        kind: std::io::ErrorKind,
+        raw_os_error: Option<i32>,
+    }
+
+    impl LostStdoutWriter {
+        fn broken_pipe() -> Self {
+            Self {
+                kind: std::io::ErrorKind::BrokenPipe,
+                raw_os_error: None,
+            }
+        }
+
+        #[cfg(unix)]
+        fn unix_eio() -> Self {
+            Self {
+                kind: std::io::ErrorKind::Other,
+                raw_os_error: Some(crate::UNIX_EIO),
+            }
+        }
+
+        fn io_error(&self) -> std::io::Error {
+            match self.raw_os_error {
+                Some(code) => std::io::Error::from_raw_os_error(code),
+                None => std::io::Error::new(self.kind, "lost stdout"),
+            }
+        }
+    }
+
+    impl Write for LostStdoutWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(self.io_error())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(self.io_error())
+        }
+    }
+
+    fn captured_outcome(exit_code: i32) -> EvolveRunOutcome {
+        EvolveRunOutcome {
+            exit_code,
+            status: EvolveExitStatus::from_code(exit_code).unwrap(),
+            stdout: "evolve stdout\n".to_owned(),
+            stderr: "evolve stderr\n".to_owned(),
+            truncated: false,
+        }
+    }
 
     #[test]
     fn preserves_evolve_statuses_at_process_boundary() {
@@ -3228,6 +3305,73 @@ mod tests {
         ] {
             assert_eq!(i32::from(crate::process_exit_code(status.code())), expected);
         }
+    }
+
+    #[test]
+    fn text_lost_stdout_preserves_zero_evolve_exit_code() {
+        let secrets = SecretScope::in_memory();
+        let mut writer = LostStdoutWriter::broken_pipe();
+        let mut printer = Printer::new(&mut writer, false);
+        let code = render_evolve_outcome(&secrets, &captured_outcome(0), &mut printer).unwrap();
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn text_lost_stdout_preserves_nonzero_evolve_exit_code() {
+        let secrets = SecretScope::in_memory();
+        let mut writer = LostStdoutWriter::broken_pipe();
+        let mut printer = Printer::new(&mut writer, false);
+        let code = render_evolve_outcome(&secrets, &captured_outcome(3), &mut printer).unwrap();
+        assert_eq!(code, 3);
+    }
+
+    #[test]
+    fn json_lost_stdout_preserves_zero_evolve_exit_code() {
+        let secrets = SecretScope::in_memory();
+        let mut writer = LostStdoutWriter::broken_pipe();
+        let mut printer = Printer::new(&mut writer, true);
+        let code = render_evolve_outcome(&secrets, &captured_outcome(0), &mut printer).unwrap();
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn json_lost_stdout_preserves_nonzero_evolve_exit_code() {
+        let secrets = SecretScope::in_memory();
+        let mut writer = LostStdoutWriter::broken_pipe();
+        let mut printer = Printer::new(&mut writer, true);
+        let code = render_evolve_outcome(&secrets, &captured_outcome(3), &mut printer).unwrap();
+        assert_eq!(code, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_eio_lost_stdout_preserves_nonzero_evolve_exit_code() {
+        let secrets = SecretScope::in_memory();
+        for json in [false, true] {
+            let mut writer = LostStdoutWriter::unix_eio();
+            let mut printer = Printer::new(&mut writer, json);
+            let code = render_evolve_outcome(&secrets, &captured_outcome(3), &mut printer).unwrap();
+            assert_eq!(code, 3);
+        }
+    }
+
+    #[test]
+    fn rendering_failures_that_are_not_lost_stdout_still_propagate() {
+        let secrets = SecretScope::in_memory();
+        let mut writer = LostStdoutWriter {
+            kind: std::io::ErrorKind::PermissionDenied,
+            raw_os_error: None,
+        };
+        let mut printer = Printer::new(&mut writer, false);
+        let error =
+            render_evolve_outcome(&secrets, &captured_outcome(3), &mut printer).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                HermesError::Io(io_error) if io_error.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "{error}"
+        );
     }
 
     #[test]

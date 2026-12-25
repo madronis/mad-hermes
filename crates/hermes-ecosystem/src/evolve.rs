@@ -382,7 +382,10 @@ fn search_path_binary(path_var: &OsStr) -> HermesResult<EvolveBinaryInfo> {
         if has_nul(candidate.as_os_str()) {
             continue;
         }
-        let Ok(metadata) = std::fs::metadata(&candidate) else {
+        // The candidate leaf is inspected without following a symlink, so a
+        // symlinked `evolve` is refused exactly like an explicit override
+        // while symlinked parent directories keep resolving.
+        let Ok(metadata) = std::fs::symlink_metadata(&candidate) else {
             continue;
         };
         if is_regular_executable(&metadata) {
@@ -401,7 +404,9 @@ fn search_path_binary(path_var: &OsStr) -> HermesResult<EvolveBinaryInfo> {
 ///
 /// Explicit overrides reject empty paths, NUL bytes, symlinks, missing paths,
 /// non-regular files, and non-executable files. `PATH` searches skip empty or
-/// NUL-containing entries and select the first regular executable file.
+/// NUL-containing entries and select the first regular executable file,
+/// refusing a symlinked `evolve` leaf exactly like an override while symlinked
+/// parent directories of a candidate remain valid.
 pub fn resolve_evolve_binary(
     override_path: Option<&Path>,
     path_var: Option<&OsStr>,
@@ -1431,6 +1436,44 @@ mod tests {
 
         let error = resolve_evolve_binary(Some(&link), None).unwrap_err();
         assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_discovery_refuses_symlinked_evolve_binary() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("real-evolve");
+        write_script(&target, "#!/bin/sh\nexit 0\n");
+        let link = dir.path().join(DEFAULT_EVOLVE_BIN_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let path_var = dir.path().as_os_str().to_os_string();
+        let error = resolve_evolve_binary(None, Some(path_var.as_os_str())).unwrap_err();
+        assert!(matches!(error, HermesError::NotFound(_)), "{error}");
+
+        let later = tempdir().unwrap();
+        let later_script = later.path().join(DEFAULT_EVOLVE_BIN_NAME);
+        write_script(&later_script, "#!/bin/sh\nexit 0\n");
+        let joined = std::env::join_paths([dir.path(), later.path()]).unwrap();
+        let found = resolve_evolve_binary(None, Some(joined.as_os_str())).unwrap();
+        assert_eq!(found.path, later_script);
+        assert_eq!(found.source, "path");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_discovery_allows_symlinked_parent_directories() {
+        let real = tempdir().unwrap();
+        let script = real.path().join(DEFAULT_EVOLVE_BIN_NAME);
+        write_script(&script, "#!/bin/sh\nexit 0\n");
+        let dir = tempdir().unwrap();
+        let linked = dir.path().join("linked-bin");
+        std::os::unix::fs::symlink(real.path(), &linked).unwrap();
+
+        let path_var = std::env::join_paths([linked.as_os_str()]).unwrap();
+        let found = resolve_evolve_binary(None, Some(path_var.as_os_str())).unwrap();
+        assert_eq!(found.path, linked.join(DEFAULT_EVOLVE_BIN_NAME));
+        assert_eq!(found.source, "path");
     }
 
     #[test]

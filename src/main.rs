@@ -1326,7 +1326,7 @@ fn init_tracing(no_color: bool) {
 const UNIX_EIO: i32 = 5;
 
 /// Return whether an error means stdout disappeared (closed pipe or terminal).
-fn is_lost_stdout_error(error: &HermesError) -> bool {
+pub(crate) fn is_lost_stdout_error(error: &HermesError) -> bool {
     let HermesError::Io(io_err) = error else {
         return false;
     };

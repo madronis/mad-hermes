@@ -36,8 +36,14 @@ impl<'a> Printer<'a> {
     }
 
     /// Write a serializable value as pretty JSON.
+    ///
+    /// The document is fully serialized before the first byte is written, so a
+    /// writer failure (a closed stdout, for example) surfaces as a
+    /// `HermesError::Io` carrying the original error instead of being
+    /// misclassified as a serialization failure.
     pub(crate) fn value<T: Serialize + ?Sized>(&mut self, value: &T) -> HermesResult<()> {
-        serde_json::to_writer_pretty(&mut self.output, value)?;
+        let serialized = serde_json::to_string_pretty(value)?;
+        self.output.write_all(serialized.as_bytes())?;
         self.output.write_all(b"\n")?;
         Ok(())
     }
