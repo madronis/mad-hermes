@@ -70,9 +70,10 @@
       "rust_crate": "hermes-platforms",
       "entrypoint": "hermes gateway serve; POST /webhooks/email (fail-closed 403 unless EMAIL_TRUST_FROM_HEADER=true)",
       "disposition": "diverged",
-      "reason": "Gateway relay route POST /webhooks/email (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::email with live TCP E2E coverage in platform_webhooks.rs, but fails closed with HTTP 403 unless EMAIL_TRUST_FROM_HEADER=true is explicitly opted in; the Email PlatformAdapter remains unit-tested in hermes-platforms and native IMAP/SMTP transport parity is not claimed; the gateway also mounts a supervised native Email loop (bearer-authenticated callbacks on POST /native/webhooks/email, threaded replies through the HTTP email gateway) with loopback coverage in native_loops.rs, not yet verified against the live vendor service.",
+      "reason": "Gateway relay route POST /webhooks/email (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::email with live TCP E2E coverage in platform_webhooks.rs, but fails closed with HTTP 403 unless EMAIL_TRUST_FROM_HEADER=true is explicitly opted in; the Email PlatformAdapter remains unit-tested in hermes-platforms; the gateway also mounts a supervised native Email loop with a pure-Rust TLS IMAP4rev1 polling and SMTP reply mailbox (RFC 8601 Authentication-Results DMARC verification or the explicit isolated-mailbox opt-in, UIDVALIDITY-scoped deferred \\Seen updates with skipped UIDs, mutually exclusive with HTTP mode) and loopback TCP IMAP/SMTP coverage in native_loops.rs, not yet verified against the live vendor service.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/native_loops.rs",
         "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::email::tests",
         "hermes-platforms::tests"
@@ -88,9 +89,10 @@
       "rust_crate": "hermes-platforms",
       "entrypoint": "hermes gateway serve; POST /webhooks/feishu",
       "disposition": "diverged",
-      "reason": "Gateway relay route POST /webhooks/feishu (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::feishu with live TCP E2E coverage in platform_webhooks.rs; the Feishu PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and the gateway also mounts a supervised native Feishu loop (X-Lark-Signature callbacks and the URL challenge on POST /native/webhooks/feishu, replies through the IM API; encrypted event bodies are not decrypted) with loopback coverage in native_loops.rs, not yet verified against the live vendor service.",
+      "reason": "Gateway relay route POST /webhooks/feishu (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::feishu with live TCP E2E coverage in platform_webhooks.rs; the Feishu PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and the gateway also mounts a supervised native Feishu loop (X-Lark-Signature callbacks and the URL challenge on POST /native/webhooks/feishu, encrypted event bodies decrypted with AES-256-CBC through hermes_platforms::aes_cbc, replies through the IM API) with loopback coverage in native_loops.rs, not yet verified against the live vendor service.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/native_loops.rs",
         "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::feishu::tests",
         "hermes-platforms::tests"
@@ -107,9 +109,10 @@
       "rust_crate": "hermes-platforms",
       "entrypoint": "hermes gateway serve; POST /webhooks/google_chat",
       "disposition": "diverged",
-      "reason": "Gateway relay route POST /webhooks/google_chat (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::google_chat with live TCP E2E coverage in platform_webhooks.rs; the Google Chat PlatformAdapter remains unit-tested in hermes-platforms, and native Google Chat JWT verification remains tracked follow-up work rather than claimed native parity.",
+      "reason": "Gateway relay route POST /webhooks/google_chat (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::google_chat with live TCP E2E coverage in platform_webhooks.rs; the Google Chat PlatformAdapter remains unit-tested in hermes-platforms, and the gateway also mounts supervised native callbacks on POST /native/webhooks/google_chat with RS256 PKCS#8 service-account JWT OAuth2 (Google origin pinning, a single-flight token cache, and static plus service-account conflict rejection) and loopback coverage in native_loops.rs, not yet verified against the live vendor service.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/native_loops.rs",
         "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::google_chat::tests",
         "hermes-platforms::tests"
@@ -275,9 +278,10 @@
       "rust_crate": "hermes-platforms",
       "entrypoint": "hermes gateway serve; POST /webhooks/signal",
       "disposition": "diverged",
-      "reason": "Signal PlatformAdapter in hermes-platforms is dispatched by the live authenticated POST /webhooks/signal gateway route with live TCP E2E coverage in platform_webhooks.rs; webhook ingress is wired while the upstream native signal-cli SSE transport remains a tracked follow-up.",
+      "reason": "Signal PlatformAdapter in hermes-platforms is dispatched by the live authenticated POST /webhooks/signal gateway route with live TCP E2E coverage in platform_webhooks.rs; webhook ingress is wired and the gateway also mounts a supervised native signal-cli SSE /v1/events loop with frame-atomic Last-Event-ID cursor resume, permit-first replay handling, and conflict rejection against SIGNAL_WEBHOOK_TOKEN, with loopback coverage in native_loops.rs, not yet verified against the live vendor service.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/native_loops.rs",
         "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::signal::tests",
         "hermes-platforms::tests"
@@ -399,9 +403,10 @@
       "rust_crate": "hermes-platforms",
       "entrypoint": "hermes gateway serve; POST /webhooks/wecom",
       "disposition": "diverged",
-      "reason": "Gateway relay route POST /webhooks/wecom (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::wecom with live TCP E2E coverage in platform_webhooks.rs; the WeCom PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry, and native WeCom XML/AES message encryption remains tracked follow-up work rather than claimed native parity; the gateway also mounts a supervised native WeCom loop (msg_signature SHA-1 plaintext JSON callbacks on POST /native/webhooks/wecom, replies through the message send API) with loopback coverage in native_loops.rs, not yet verified against the live vendor service.",
+      "reason": "Gateway relay route POST /webhooks/wecom (gateway_relay: bearer or Hermes HMAC signature) dispatches hermes_platforms::wecom with live TCP E2E coverage in platform_webhooks.rs; the WeCom PlatformAdapter remains unit-tested in hermes-platforms while upstream pins it as an external plugin catalog entry; the gateway also mounts a supervised native WeCom loop (msg_signature SHA-1 plaintext JSON callbacks alongside AES-256-CBC encrypted XML callback decryption through hermes_platforms::aes_cbc on POST /native/webhooks/wecom, replies through the message send API) with loopback coverage in native_loops.rs, not yet verified against the live vendor service.",
       "golden_fixtures": [],
       "test_targets": [
+        "crates/hermes-gateway/tests/native_loops.rs",
         "crates/hermes-gateway/tests/platform_webhooks.rs",
         "hermes-platforms::tests",
         "hermes-platforms::wecom::tests"
