@@ -8,10 +8,20 @@
 //!
 //! A compress therefore runs in a lane of its own session: later frames of
 //! that chat queue behind it in arrival order, while everything else keeps
-//! moving. The lane shares the held lanes' bound and teardown in the caller:
+//! moving. Reopening the compressing chat sends an attach and two snapshots
+//! that change nothing, so those read-only frames may overtake the running
+//! summary - without that, a person who leaves the chat and comes back finds
+//! it refusing to open - but behind any other queued frame they keep their
+//! place. The lane shares the held lanes' bound and teardown in the caller:
 //! at most one lane task per session, released when its last frame drains.
 
 use std::collections::{BTreeMap, VecDeque};
+
+/// Methods whose frames change nothing about the compressing chat: opening it
+/// again (an attach and two snapshots). They may overtake the running
+/// compress, never a change that is already queued behind it.
+pub const COMPRESS_OVERTAKE_METHODS: &[&str] =
+    &["session.resume", "session.control.read", "approval.pending"];
 
 /// Whether a frame starts a manual compress: the one mutation that waits for
 /// a model, because its summary takes minutes.
@@ -94,16 +104,39 @@ impl CompressLanes {
             .is_some_and(|session_id| self.lanes.contains_key(session_id))
     }
 
+    /// Whether `frame` may overtake its session's running compress: it is one
+    /// of [`COMPRESS_OVERTAKE_METHODS`] and the lane holds nothing but the
+    /// compress itself.
+    #[must_use]
+    pub fn overtakes(&self, frame: &LaneFrame) -> bool {
+        let Some(session_id) = frame.session_id.as_deref() else {
+            return false;
+        };
+        if !COMPRESS_OVERTAKE_METHODS.contains(&frame.method.as_str()) {
+            return false;
+        }
+        self.lanes.get(session_id).is_some_and(|lane| {
+            lane.len() == 1
+                && lane
+                    .front()
+                    .is_some_and(|compress| starts_compress_frame(compress))
+        })
+    }
+
     /// Start a session's compress lane, or queue `frame` on the one its
     /// session has.
     ///
     /// Returns whether the frame was held; a frame that is not held keeps
     /// moving on the connection's other lanes. A frame without a session id
-    /// is never held.
+    /// is never held, and an overtaker with only the compress ahead of it
+    /// never waits.
     pub fn hold(&mut self, frame: LaneFrame) -> bool {
         let Some(session_id) = frame.session_id.clone() else {
             return false;
         };
+        if self.overtakes(&frame) {
+            return false;
+        }
         let starts = starts_compress_frame(&frame);
         if !self.lanes.contains_key(&session_id) && !starts {
             return false;
@@ -192,11 +225,22 @@ mod tests {
         let mut lanes = CompressLanes::new();
         assert!(lanes.hold(LaneFrame::compress("A", "compress")));
 
+        // Reopening the chat changes nothing: the attach and its snapshots
+        // overtake the running summary instead of timing out behind it.
+        let reopen = LaneFrame::frame("session.resume", Some("A"), "reopen-A");
+        assert!(lanes.overtakes(&reopen));
+        assert!(!lanes.hold(reopen));
+
         // Changes to that chat wait for the summary and run in the order
         // they were sent.
         assert!(lanes.hold(LaneFrame::frame("prompt.submit", Some("A"), "send-A")));
         assert!(lanes.hold(LaneFrame::mutate("A", "rename", "rename-A")));
-        assert!(lanes.hold(LaneFrame::frame("session.resume", Some("A"), "resume-A")));
+
+        // Behind a queued change, a reopen keeps its place like every other
+        // frame of the chat.
+        let second_resume = LaneFrame::frame("session.resume", Some("A"), "resume-A");
+        assert!(!lanes.overtakes(&second_resume));
+        assert!(lanes.hold(second_resume));
 
         // Another chat's send keeps moving the whole time.
         assert!(!lanes.hold(LaneFrame::frame("prompt.submit", Some("B"), "send-B")));
@@ -205,5 +249,23 @@ mod tests {
             owned_ids(&lanes.release("A")),
             vec!["compress", "send-A", "rename-A", "resume-A"]
         );
+    }
+
+    #[test]
+    fn reads_that_change_nothing_overtake_only_the_summary() {
+        let mut lanes = CompressLanes::new();
+        assert!(lanes.hold(LaneFrame::compress("A", "compress")));
+        for method in COMPRESS_OVERTAKE_METHODS {
+            let frame = LaneFrame::frame(method, Some("A"), "reopen");
+            assert!(lanes.overtakes(&frame), "{method} may reopen the chat");
+            assert!(!lanes.hold(frame));
+        }
+        // A write of the same chat is not an overtaker: it waits.
+        assert!(lanes.hold(LaneFrame::mutate("A", "rename", "rename-A")));
+        // Once a change is queued, even the read-only reopen keeps its
+        // place.
+        let late = LaneFrame::frame("session.control.read", Some("A"), "late-read");
+        assert!(!lanes.overtakes(&late));
+        assert!(lanes.hold(late));
     }
 }
