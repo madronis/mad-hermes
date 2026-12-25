@@ -1,30 +1,52 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
+and this project follows the Semantic Versioning policy in
+[`VERSIONING.md`](VERSIONING.md). Upstream synchronization history is tracked
+separately in [`UPSTREAM_CHANGELOG.md`](UPSTREAM_CHANGELOG.md).
 
 ## [Unreleased]
 
-This is the initial unreleased state of the standalone project: an unofficial
-Rust port of [Hermes Agent](https://github.com/NousResearch/hermes-agent). No
-version tag has been published yet.
+The first public release is planned as `v0.1.0`. No `v0.1.0` tag or GitHub
+release has been published; publication is pending owner sign-off in
+[`docs/OWNER_ACTIONS.md`](docs/OWNER_ACTIONS.md).
 
 ### Added
 
-- A 17-crate Edition 2024 Rust workspace pinned to Rust `1.100.1`, with
-  `#![forbid(unsafe_code)]` across every first-party crate.
-- 5,315 listed tests across the workspace (1 ignored).
-- 47 deterministic golden parity fixture families covering 1,979 cases, with
-  provenance checks for the fixtures under `tests/parity/`.
-- A gateway with 23 mounted platform webhook routes: 4 built-in, 5 core routed,
-  and 14 relay routes.
-- Supervised native gateway loops for DingTalk, Feishu, WeCom, SMS, Email, IRC,
-  and SimpleX, mounted beside their relay routes when configured and failing
-  startup closed on partial configuration.
-- Pure-Rust `xtask` helpers for deterministic release archive packaging and
-  CycloneDX 1.5 SBOM generation and verification.
-- Renovate dependency-update configuration and hardened, SHA-pinned GitHub
-  Actions CI workflows.
-- A Rust runtime core with zero Python runtime components.
+- A 17-crate Edition 2024 Rust workspace built with the pinned Rust `1.100.1`
+  toolchain: the `hermes` binary and 16 library crates, with every first-party
+  crate enforcing `#![forbid(unsafe_code)]`.
+- Zero Python runtime components. Python files remain only as bundled skill
+  assets and are not part of the executable runtime.
+- Native interfaces for the same runtime: the `hermes` CLI, a Ratatui TUI, and
+  a React web dashboard served by the gateway.
+- A 23-platform registry: 1 native bidirectional platform, 3 built-in gateway
+  adapters, 5 core webhook routes, 14 native gateway loops, and 0 relay-only
+  routes.
+- Live workspace test counts in
+  [`docs/generated/stats.json`](docs/generated/stats.json) and deterministic
+  golden parity fixture families under [`tests/parity/`](tests/parity/).
+  Counts are generated from the workspace and are not duplicated here, so they
+  cannot drift.
+- Renovate dependency-update configuration and SHA-pinned GitHub Actions CI.
+- A release pipeline that produces deterministic CycloneDX SBOMs, keyless
+  cosign signatures, checksums, and SLSA build-provenance attestations, then
+  verifies them before publication.
+
+### Security
+
+- Fail-closed shell, path, SSRF, and sandbox security boundaries: command and
+  code execution are approval-gated and environment-scrubbed; `PathPolicy`
+  canonicalizes and confines file access; outbound requests reject loopback,
+  private, link-local, and related targets with redirects disabled and DNS
+  pinning; sandbox isolation fails closed when a required backend is
+  unavailable.
+
+### Changed
+
+- Release identity is derived from `[workspace.package].version`, and the
+  release workflow fails closed when a tag does not match the embedded version.
+- Upstream synchronization is tracked separately in `UPSTREAM_CHANGELOG.md`;
+  upstream numbering does not determine this project's release version.
