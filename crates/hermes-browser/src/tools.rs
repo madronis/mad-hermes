@@ -2406,23 +2406,23 @@ impl ComputerUseTool {
             "requested_chars": requested,
             "delivered_chars": delivered,
         });
-        if delivered == 0 {
-            if let Value::Object(fields) = &mut value {
-                fields.insert(
-                    "code".to_owned(),
-                    Value::String("type_text_incomplete".to_owned()),
-                );
-                fields.insert(
-                    "verdict".to_owned(),
-                    json!({
-                        "decision": "escalate",
-                        "recommended": "set_value",
-                        "hint": format!(
-                            "{delivered} characters landed of {requested} requested; use set_value."
-                        ),
-                    }),
-                );
-            }
+        if delivered == 0
+            && let Value::Object(fields) = &mut value
+        {
+            fields.insert(
+                "code".to_owned(),
+                Value::String("type_text_incomplete".to_owned()),
+            );
+            fields.insert(
+                "verdict".to_owned(),
+                json!({
+                    "decision": "escalate",
+                    "recommended": "set_value",
+                    "hint": format!(
+                        "{delivered} characters landed of {requested} requested; use set_value."
+                    ),
+                }),
+            );
         }
         self.redacted_output(value, ctx)
     }
@@ -2439,13 +2439,13 @@ impl ComputerUseTool {
             "requested_chars": requested,
             "delivered_chars": delivered,
         });
-        if delivered == 0 {
-            if let Value::Object(fields) = &mut value {
-                fields.insert(
-                    "code".to_owned(),
-                    Value::String("set_value_incomplete".to_owned()),
-                );
-            }
+        if delivered == 0
+            && let Value::Object(fields) = &mut value
+        {
+            fields.insert(
+                "code".to_owned(),
+                Value::String("set_value_incomplete".to_owned()),
+            );
         }
         self.redacted_output(value, ctx)
     }
