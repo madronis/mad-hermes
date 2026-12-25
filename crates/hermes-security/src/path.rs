@@ -105,21 +105,14 @@ fn windows_reparse_bits(attributes: u32) -> bool {
     attributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Whether metadata describes a symbolic link or another Windows reparse
-/// point (a junction or mount point among them) that path-name-based
-/// fallback operations must not traverse, open, or replace.
-#[cfg(any(not(unix), test))]
-fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-
-        meta.file_type().is_symlink() || windows_reparse_bits(meta.file_attributes())
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+/// Whether a Windows file identity can distinguish an open file.
+///
+/// Both the volume serial number and the file index must be present; a zero
+/// in either half is not a usable identity and must fail closed rather than
+/// yield a comparable value that every missing field would share.
+#[cfg(any(windows, test))]
+fn windows_identity_is_usable(volume_serial_number: u64, file_index: u64) -> bool {
+    volume_serial_number != 0 && file_index != 0
 }
 
 /// Stable operating-system identity of an open file, used to detect a
@@ -179,10 +172,10 @@ pub fn file_identity(file: &File) -> std::io::Result<FileIdentity> {
         }
         let volume_serial_number = information.volume_serial_number();
         let file_index = information.file_index();
-        if volume_serial_number == 0 && file_index == 0 {
+        if !windows_identity_is_usable(volume_serial_number, file_index) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "file identity unavailable: no volume serial number or file index",
+                "file identity unavailable: missing volume serial number or file index",
             ));
         }
         Ok(FileIdentity {
@@ -338,6 +331,30 @@ impl PathPolicy {
     /// The canonical workspace root every checked path must stay under.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Report whether metadata describes a symbolic link or another Windows
+    /// reparse point (a junction or mount point among them).
+    ///
+    /// Windows junctions and mount points are directories carrying the
+    /// reparse-point attribute rather than symlink file types, so the
+    /// attribute bit is inspected alongside `is_symlink()` to refuse them
+    /// identically. Every other platform, Unix included, has no reparse
+    /// points and reports plain symlink metadata only. Callers use this for
+    /// path-name-based fallback operations that must not traverse, open, or
+    /// replace such an entry.
+    #[must_use]
+    pub fn metadata_is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+
+            meta.file_type().is_symlink() || windows_reparse_bits(meta.file_attributes())
+        }
+        #[cfg(not(windows))]
+        {
+            meta.file_type().is_symlink()
+        }
     }
 
     /// Resolve `path` for reading and return its canonical, confined form.
@@ -942,6 +959,79 @@ impl PathPolicy {
             Ok(()) => Ok(true),
             Err(Errno::NOENT) => Ok(false),
             Err(error) => Err(std::io::Error::from(error)),
+        }
+    }
+
+    /// Unlink a regular file beneath a pinned directory only while it still
+    /// carries a pinned device and inode identity.
+    ///
+    /// The entry is inspected with `fstatat(..., AT_SYMLINK_NOFOLLOW)` and the
+    /// unlink runs only when the entry is still a regular file whose device
+    /// and inode match an identity captured from a still-open descriptor, so
+    /// an entry replaced after that descriptor was opened is left untouched
+    /// instead of being removed by mistake. Holding the descriptor open across
+    /// the call keeps the kernel from recycling the pinned inode while the
+    /// comparison runs. The comparison and the `unlinkat` remain two separate
+    /// kernel calls, and neither POSIX nor a pinned descriptor offers an
+    /// unlink-by-inode primitive: a process that does not cooperate with the
+    /// caller's cross-process lock and swaps the entry between them still
+    /// has the replacement unlinked by name. Processes that do cooperate are
+    /// serialized by that lock and cannot interleave such a swap. Returns
+    /// `false` when the entry is absent or no longer carries the pinned
+    /// identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `file_name` is invalid, metadata cannot be read, the
+    /// entry is not a regular file, or the descriptor-relative unlink fails.
+    #[cfg(unix)]
+    pub fn unlink_matching_regular_in_dir(
+        dir_fd: &OwnedFd,
+        file_name: &str,
+        expected_dev: u64,
+        expected_ino: u64,
+    ) -> std::io::Result<bool> {
+        validate_at_file_name(file_name, "unlink file name")?;
+        let stat = match statat(dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(error) => return Err(std::io::Error::from(error)),
+        };
+        if RustixFileType::from_raw_mode(stat.st_mode) != RustixFileType::RegularFile {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "pinned unlink entry is not a regular file",
+            ));
+        }
+        if stat_device_and_inode(&stat) != (expected_dev, expected_ino) {
+            return Ok(false);
+        }
+        match unlinkat(dir_fd, file_name, AtFlags::empty()) {
+            Ok(()) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(std::io::Error::from(error)),
+        }
+    }
+
+    /// Report whether `file_name` is positively absent directly beneath a
+    /// pinned directory.
+    ///
+    /// The entry is inspected with `fstatat(..., AT_SYMLINK_NOFOLLOW)`; only a
+    /// reported `ENOENT` proves absence. Any entry that is present (a
+    /// directory, regular file, or symbolic link alike) reports `false`, and
+    /// every inspection failure other than `ENOENT` (such as `EACCES` or
+    /// `EIO`) also reports `false`, so a caller never mistakes an unreadable
+    /// entry for proof that nothing is there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when `file_name` is not one normal file name.
+    #[cfg(unix)]
+    pub fn entry_missing_in_dir(dir_fd: &OwnedFd, file_name: &str) -> std::io::Result<bool> {
+        validate_at_file_name(file_name, "entry name")?;
+        match statat(dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(true),
+            Err(_) | Ok(_) => Ok(false),
         }
     }
 
@@ -1632,7 +1722,7 @@ impl PathPolicy {
             validate_raw_path(path, true, "write target")?;
             let resolved = self.check_write(path)?;
             let meta = std::fs::symlink_metadata(&resolved)?;
-            if is_link_or_reparse(&meta) {
+            if Self::metadata_is_link_or_reparse(&meta) {
                 return Err(SecurityViolation::PathEscape(format!(
                     "write target '{}' is a symbolic link or reparse point",
                     resolved.display()
@@ -1771,7 +1861,7 @@ impl PathPolicy {
         validate_raw_path(path, false, "read target")?;
         let start = self.check_read(path)?;
         let start_meta = std::fs::symlink_metadata(&start)?;
-        if is_link_or_reparse(&start_meta) {
+        if Self::metadata_is_link_or_reparse(&start_meta) {
             return Err(SecurityViolation::PathEscape(format!(
                 "read target '{}' is a symbolic link or reparse point",
                 start.display()
@@ -1783,7 +1873,7 @@ impl PathPolicy {
             // Re-verify the entry itself immediately before the handle is
             // opened, so a link swapped in front of the open is not followed.
             match std::fs::symlink_metadata(&start) {
-                Ok(meta) if is_link_or_reparse(&meta) => {
+                Ok(meta) if Self::metadata_is_link_or_reparse(&meta) => {
                     return Err(SecurityViolation::PathEscape(format!(
                         "read target '{}' is a symbolic link or reparse point",
                         start.display()
@@ -1813,7 +1903,7 @@ impl PathPolicy {
             // so a link swapped in front of the read is not traversed. A
             // directory whose metadata cannot be read is skipped fail-closed.
             match std::fs::symlink_metadata(&dir) {
-                Ok(meta) if is_link_or_reparse(&meta) || !meta.is_dir() => {
+                Ok(meta) if Self::metadata_is_link_or_reparse(&meta) || !meta.is_dir() => {
                     tracing::warn!(
                         path = %dir.display(),
                         "skipping linked or non-directory search entry"
@@ -1850,7 +1940,7 @@ impl PathPolicy {
                 let Ok(meta) = std::fs::symlink_metadata(&child) else {
                     continue;
                 };
-                if is_link_or_reparse(&meta) {
+                if Self::metadata_is_link_or_reparse(&meta) {
                     continue;
                 }
                 if meta.is_dir() {
@@ -1862,7 +1952,10 @@ impl PathPolicy {
                     // handle is opened, so a link swapped in front of the
                     // open is not followed.
                     match std::fs::symlink_metadata(&child) {
-                        Ok(recheck) if is_link_or_reparse(&recheck) || !recheck.is_file() => {
+                        Ok(recheck)
+                            if Self::metadata_is_link_or_reparse(&recheck)
+                                || !recheck.is_file() =>
+                        {
                             continue;
                         }
                         Ok(_) => {}
@@ -3374,6 +3467,21 @@ fn is_symlink_at(parent_fd: BorrowedFd<'_>, name: &OsStr) -> bool {
         .is_ok_and(|stat| RustixFileType::from_raw_mode(stat.st_mode) == RustixFileType::Symlink)
 }
 
+/// Extract the device and inode identity of a pinned no-follow stat result.
+///
+/// Platform `dev_t` and `ino_t` widths differ, so both values are widened
+/// to `u64` exactly as [`stat_identity`] does for identity comparisons.
+#[cfg(unix)]
+#[allow(
+    clippy::cast_lossless,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::unnecessary_cast
+)]
+fn stat_device_and_inode(stat: &rustix::fs::Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
 #[cfg(unix)]
 #[allow(
     clippy::cast_lossless,
@@ -3419,7 +3527,7 @@ fn verify_rename_target_fallback(
 ) -> HermesResult<bool> {
     match std::fs::symlink_metadata(resolved) {
         Ok(meta) => {
-            if is_link_or_reparse(&meta) {
+            if PathPolicy::metadata_is_link_or_reparse(&meta) {
                 return Err(SecurityViolation::PathEscape(format!(
                     "write target '{}' is a symbolic link or reparse point",
                     resolved.display()
@@ -3480,7 +3588,7 @@ fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> 
         ancestor.push(component);
         match std::fs::symlink_metadata(&ancestor) {
             Ok(meta) => {
-                if is_link_or_reparse(&meta) {
+                if PathPolicy::metadata_is_link_or_reparse(&meta) {
                     return Err(SecurityViolation::PathEscape(format!(
                         "write path '{}' traverses a symbolic link or reparse point",
                         ancestor.display()
@@ -3507,7 +3615,7 @@ fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> 
                     Err(create_err) => return Err(create_err.into()),
                 }
                 let meta = std::fs::symlink_metadata(&ancestor)?;
-                if is_link_or_reparse(&meta) {
+                if PathPolicy::metadata_is_link_or_reparse(&meta) {
                     return Err(SecurityViolation::PathEscape(format!(
                         "write path '{}' traverses a symbolic link or reparse point",
                         ancestor.display()
@@ -3529,7 +3637,7 @@ fn atomic_write_fallback(path: &Path, contents: &[u8], create_parents: bool) -> 
     // before any temporary file is written.
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if is_link_or_reparse(&meta) {
+            if PathPolicy::metadata_is_link_or_reparse(&meta) {
                 return Err(SecurityViolation::PathEscape(format!(
                     "write target '{}' is a symbolic link or reparse point",
                     path.display()
@@ -4014,6 +4122,178 @@ mod tests {
                 .unwrap_or_else(|error| panic!("read written file: {error}"))
                 .as_slice(),
             b"fresh contents".as_slice()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_matching_regular_in_dir_refuses_a_replaced_entry() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let dir_fd = openat(
+            CWD,
+            directory.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap_or_else(|error| panic!("open temporary directory: {error}"));
+        let target = directory.path().join("clip.mp4");
+        std::fs::write(&target, b"original")
+            .unwrap_or_else(|error| panic!("write pinned file: {error}"));
+        let handle =
+            File::open(&target).unwrap_or_else(|error| panic!("open pinned file: {error}"));
+        let pinned = handle
+            .metadata()
+            .unwrap_or_else(|error| panic!("stat pinned file: {error}"));
+
+        // Replace the entry with a different regular file while the original
+        // descriptor stays open, so the pinned inode cannot be recycled.
+        std::fs::remove_file(&target).unwrap_or_else(|error| panic!("remove pinned file: {error}"));
+        std::fs::write(&target, b"replacement")
+            .unwrap_or_else(|error| panic!("write replacement file: {error}"));
+
+        let removed = PathPolicy::unlink_matching_regular_in_dir(
+            &dir_fd,
+            "clip.mp4",
+            pinned.dev(),
+            pinned.ino(),
+        )
+        .unwrap_or_else(|error| panic!("unlink with the pinned identity: {error}"));
+        assert!(!removed, "a replaced entry must not be unlinked");
+        assert_eq!(
+            std::fs::read(&target)
+                .unwrap_or_else(|error| panic!("read replacement file: {error}"))
+                .as_slice(),
+            b"replacement".as_slice()
+        );
+
+        // The replacement itself carries a different identity and unlinks fine.
+        let replacement =
+            File::open(&target).unwrap_or_else(|error| panic!("open replacement file: {error}"));
+        let replaced_meta = replacement
+            .metadata()
+            .unwrap_or_else(|error| panic!("stat replacement file: {error}"));
+        drop(replacement);
+        let removed = PathPolicy::unlink_matching_regular_in_dir(
+            &dir_fd,
+            "clip.mp4",
+            replaced_meta.dev(),
+            replaced_meta.ino(),
+        )
+        .unwrap_or_else(|error| panic!("unlink the replacement identity: {error}"));
+        assert!(
+            removed,
+            "an entry with the pinned identity must be unlinked"
+        );
+        assert!(!target.exists());
+
+        let removed = PathPolicy::unlink_matching_regular_in_dir(&dir_fd, "absent.mp4", 0, 0)
+            .unwrap_or_else(|error| panic!("unlink an absent entry: {error}"));
+        assert!(!removed, "an absent entry must report no removal");
+        assert!(
+            PathPolicy::unlink_matching_regular_in_dir(&dir_fd, "a/b", 0, 0).is_err(),
+            "an invalid file name must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_empty_dir_in_dir_distinguishes_absent_removed_and_busy_entries() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let dir_fd = openat(
+            CWD,
+            directory.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap_or_else(|error| panic!("open temporary directory: {error}"));
+
+        let removed = PathPolicy::remove_empty_dir_in_dir(&dir_fd, "absent")
+            .unwrap_or_else(|error| panic!("remove an absent directory: {error}"));
+        assert!(!removed, "an absent entry must report no removal");
+
+        std::fs::create_dir(directory.path().join("empty"))
+            .unwrap_or_else(|error| panic!("create empty directory: {error}"));
+        let removed = PathPolicy::remove_empty_dir_in_dir(&dir_fd, "empty")
+            .unwrap_or_else(|error| panic!("remove an empty directory: {error}"));
+        assert!(removed, "an empty directory must be removed");
+        assert!(!directory.path().join("empty").exists());
+
+        std::fs::create_dir(directory.path().join("busy"))
+            .unwrap_or_else(|error| panic!("create busy directory: {error}"));
+        std::fs::write(directory.path().join("busy/kept.txt"), b"kept")
+            .unwrap_or_else(|error| panic!("write busy directory entry: {error}"));
+        let error = PathPolicy::remove_empty_dir_in_dir(&dir_fd, "busy")
+            .err()
+            .unwrap_or_else(|| panic!("a non-empty directory must not be removed"));
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::DirectoryNotEmpty,
+            "a busy directory must report its own error kind, not another: {error}"
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("busy/kept.txt"))
+                .unwrap_or_else(|error| panic!("read busy directory entry: {error}"))
+                .as_slice(),
+            b"kept".as_slice()
+        );
+
+        std::fs::write(directory.path().join("plain.txt"), b"plain")
+            .unwrap_or_else(|error| panic!("write plain file: {error}"));
+        let error = PathPolicy::remove_empty_dir_in_dir(&dir_fd, "plain.txt")
+            .err()
+            .unwrap_or_else(|| panic!("a non-directory entry must be refused"));
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidData,
+            "a non-directory entry must report its own error kind, not another: {error}"
+        );
+        assert!(
+            PathPolicy::remove_empty_dir_in_dir(&dir_fd, "a/b").is_err(),
+            "an invalid directory name must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_missing_in_dir_reports_only_positive_absence() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let dir_fd = openat(
+            CWD,
+            directory.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap_or_else(|error| panic!("open temporary directory: {error}"));
+
+        assert!(
+            PathPolicy::entry_missing_in_dir(&dir_fd, "absent.txt")
+                .unwrap_or_else(|error| panic!("check an absent entry: {error}")),
+            "an absent entry must report absence"
+        );
+        std::fs::create_dir(directory.path().join("folder"))
+            .unwrap_or_else(|error| panic!("create directory entry: {error}"));
+        let plain = directory.path().join("plain.txt");
+        std::fs::write(&plain, b"plain")
+            .unwrap_or_else(|error| panic!("write plain file: {error}"));
+        symlink(&plain, directory.path().join("linked"))
+            .unwrap_or_else(|error| panic!("create symlink entry: {error}"));
+        for name in ["folder", "plain.txt", "linked"] {
+            assert!(
+                !PathPolicy::entry_missing_in_dir(&dir_fd, name)
+                    .unwrap_or_else(|error| panic!("check present entry {name}: {error}")),
+                "a present entry must never report absence"
+            );
+        }
+        assert!(
+            PathPolicy::entry_missing_in_dir(&dir_fd, "a/b").is_err(),
+            "an invalid entry name must be refused"
         );
     }
 
@@ -4671,6 +4951,50 @@ mod tests {
         let created = verify_rename_target_fallback(&missing, None)
             .unwrap_or_else(|error| panic!("missing unpinned target refused: {error}"));
         assert!(created, "an unpinned write may create its target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_is_link_or_reparse_refuses_links_and_accepts_plain_entries() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let plain = directory.path().join("plain.txt");
+        std::fs::write(&plain, b"plain")
+            .unwrap_or_else(|error| panic!("write plain file: {error}"));
+        let folder = directory.path().join("folder");
+        std::fs::create_dir(&folder)
+            .unwrap_or_else(|error| panic!("create plain directory: {error}"));
+        symlink(&plain, directory.path().join("linked"))
+            .unwrap_or_else(|error| panic!("create symlink entry: {error}"));
+
+        let plain_meta = std::fs::symlink_metadata(&plain)
+            .unwrap_or_else(|error| panic!("stat plain file: {error}"));
+        let folder_meta = std::fs::symlink_metadata(&folder)
+            .unwrap_or_else(|error| panic!("stat plain directory: {error}"));
+        let linked_meta = std::fs::symlink_metadata(directory.path().join("linked"))
+            .unwrap_or_else(|error| panic!("stat symlink entry: {error}"));
+        assert!(
+            !PathPolicy::metadata_is_link_or_reparse(&plain_meta),
+            "a plain regular file must be accepted"
+        );
+        assert!(
+            !PathPolicy::metadata_is_link_or_reparse(&folder_meta),
+            "a plain directory must be accepted"
+        );
+        assert!(
+            PathPolicy::metadata_is_link_or_reparse(&linked_meta),
+            "a symbolic link must be refused like a reparse point"
+        );
+    }
+
+    #[test]
+    fn windows_identity_rejects_a_missing_volume_serial_or_file_index() {
+        assert!(!windows_identity_is_usable(0, 0));
+        assert!(!windows_identity_is_usable(1, 0));
+        assert!(!windows_identity_is_usable(0, 1));
+        assert!(windows_identity_is_usable(1, 1));
     }
 
     #[test]

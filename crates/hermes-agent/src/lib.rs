@@ -94,12 +94,13 @@ pub use hermes_providers::types::{ChatRequest, ChatResponse, ChunkSender, LlmPro
 pub use hooks::{HookDecision, HookEvent, MAX_SHELL_HOOKS, ShellHookConfig, ShellHookInterceptor};
 pub use image_replay::{
     AUDIO_CONTEXT_TOKEN_ESTIMATE, AUDIO_HINT_PREFIX, AUDIO_OMITTED_MARKER, ClipKind,
-    ClipReplayOutcome, ClipReplayState, KEPT_ENCODE_NAME, MAX_REPLAY_EXCLUSIONS, MAX_REPLAY_ROUTES,
-    MAX_REPLAY_SESSIONS, MAX_RETAINED_CLIPS, NOT_VISIBLE, PreparedClip, ReplayRoute, RetainedClip,
-    SavedVideoGroup, VIDEO_GROUP_LABEL_PREFIX, audio_hint_path, audio_marker, audio_saved_text,
-    clip_note, is_photo_marker, photo_marker_count, recover_replay_too_large, replay_newest_clips,
-    safe_basename, saved_video_groups, video_group_path, video_label, video_label_fields,
-    video_marker, video_saved_text,
+    ClipReplayOutcome, ClipReplayState, KEPT_ENCODE_NAME, KEPT_ENCODE_SUFFIX,
+    MAX_REPLAY_EXCLUSIONS, MAX_REPLAY_ROUTES, MAX_REPLAY_SESSIONS, MAX_RETAINED_CLIPS, NOT_VISIBLE,
+    PreparedClip, ReplayRoute, RetainedClip, SavedVideoGroup, VIDEO_GROUP_LABEL_PREFIX,
+    audio_hint_path, audio_marker, audio_saved_text, clip_note, is_photo_marker,
+    photo_marker_count, recover_replay_too_large, replay_newest_clips, safe_basename,
+    saved_video_groups, video_group_path, video_label, video_label_fields, video_marker,
+    video_saved_text,
 };
 pub use inline_images::{
     INLINE_IMAGE_FILE_LIMIT_MIB, InlineImageFallbackCache, MAX_INLINE_IMAGE_BASE64_BYTES,

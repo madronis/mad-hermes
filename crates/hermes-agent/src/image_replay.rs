@@ -18,22 +18,32 @@
 //! 413 for a re-sent clip latches that clip out for the route, so later turns
 //! do not rebuild the same oversized request.
 //!
-//! Re-encoded copies use one fixed name beside the retained file and are
-//! written once with a tight bound. Later turns reuse the exact bytes, which
-//! keeps the provider prompt-cache prefix stable, and cleanup removes the copy
-//! together with its retained source.
+//! Re-encoded copies live beside the retained digest directory, never inside
+//! it, and are written once with a tight bound. Later turns reuse the exact
+//! bytes, which keeps the provider prompt-cache prefix stable. A shared encode
+//! stays until the last retained name of those bytes is removed and the digest
+//! directory itself becomes empty. Captures, encode writes, removals, and
+//! sweeps all serialize on an advisory `.media.lock` file inside the root, so
+//! independent processes operating the same root cannot interleave those
+//! steps with each other or with this process.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use hermes_core::{
     AudioInput, HermesError, HermesResult, MAX_AUDIO_BYTES, MAX_VIDEO_BYTES, Message, Role,
     SessionId, VideoInput,
 };
-use hermes_security::{PathPolicy, Redactor};
+use hermes_security::{PathPolicy, Redactor, Sha256Writer};
 
 use crate::native_video::NativeVideoRoute;
 
@@ -49,8 +59,186 @@ pub const VIDEO_GROUP_LABEL_PREFIX: &str = "[Video frames from ";
 /// Opening text of a saved audio hint.
 pub const AUDIO_HINT_PREFIX: &str = "[Audio attached at: ";
 
-/// Fixed name of the cached re-encode kept beside a retained video.
-pub const KEPT_ENCODE_NAME: &str = ".sent.mp4";
+/// Suffix appended to a retained video's `<sha256>` digest directory name for
+/// the cached re-encode at `<root>/<sha256>.sent.mp4`.
+pub const KEPT_ENCODE_SUFFIX: &str = ".sent.mp4";
+
+/// Historical name of the cached re-encode.
+///
+/// The encode now lives beside the digest directory, so this value is the
+/// suffix appended to that directory name. New code should use
+/// [`KEPT_ENCODE_SUFFIX`].
+pub const KEPT_ENCODE_NAME: &str = KEPT_ENCODE_SUFFIX;
+
+/// Maximum directory entries inspected by one orphan-encode sweep.
+const MAX_KEPT_ENCODE_SWEEP_ENTRIES: usize = 65_536;
+
+/// Serializes retained-media publication, encode writes, cleanup, and sweeps
+/// inside one process.
+///
+/// A sweep checks a digest directory and unlinks its sibling while holding this
+/// lock, so a capture that is creating that same digest directory cannot have
+/// its freshly written encode collected before the directory becomes visible.
+/// The mutex is always acquired before the cross-process `.media.lock`
+/// advisory lock taken through [`RetainedMediaGuard`], so the two lock layers
+/// can never be acquired in opposite orders.
+static RETAINED_MEDIA_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_retained_media() -> MutexGuard<'static, ()> {
+    match RETAINED_MEDIA_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Name of the advisory lock file created inside the retained-media root.
+///
+/// The name is neither a SHA-256 digest directory nor a `<digest>.sent.mp4`
+/// sibling, so the orphan sweep and the digest-directory bookkeeping never
+/// inspect or remove it.
+const MEDIA_LOCK_NAME: &str = ".media.lock";
+
+/// Cross-process guard over one retained-media critical section.
+///
+/// The guard owns the exclusive advisory lock over `<root>/.media.lock` and
+/// the process-wide mutex guard that was acquired before it. When the guard is
+/// dropped, the lock file handle closes first, releasing the advisory lock,
+/// and the process mutex is released after it. The strict acquisition order
+/// (process mutex first, lock file second, never reversed) means no thread
+/// ever waits on the process mutex while holding the file lock, so
+/// cooperating processes cannot deadlock. Holding the lock serializes
+/// capture, encode publication, removal, and sweeps across every process
+/// that operates the same root, so a legacy encode cannot be replaced or an
+/// orphan sibling recreated between two cooperating critical sections.
+struct RetainedMediaGuard {
+    /// Handle holding the exclusive `.media.lock` advisory lock.
+    _file: File,
+    /// Process-wide serialization acquired before `_file` was locked.
+    _process: MutexGuard<'static, ()>,
+    /// Policy anchored at the verified plain retained-media root.
+    policy: PathPolicy,
+    /// Pinned descriptor for the verified plain retained-media root.
+    #[cfg(unix)]
+    root_fd: OwnedFd,
+}
+
+impl RetainedMediaGuard {
+    /// Acquire the process-wide mutex and then the root's advisory lock.
+    ///
+    /// See [`Self::lock_under`] for the lock ordering contract.
+    fn lock(root: &Path) -> HermesResult<Self> {
+        Self::lock_under(lock_retained_media(), root)
+    }
+
+    /// Acquire the root's cross-process advisory lock while already holding
+    /// the process-wide mutex.
+    ///
+    /// `process` must come from [`lock_retained_media`], so the process mutex
+    /// always precedes the `<root>/.media.lock` advisory lock and the two
+    /// layers are never taken in opposite orders. The root must already exist
+    /// and is verified as a plain directory (refusing symbolic links and
+    /// reparse points) before the lock file is opened inside it, so the lock
+    /// is never taken through a redirected root. The returned guard holds the
+    /// policy anchored at that root and, on Unix, the pinned root descriptor
+    /// used by descriptor-relative media operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the root is missing or not a plain directory,
+    /// the lock file entry is not a plain regular file, or the advisory lock
+    /// cannot be taken.
+    fn lock_under(process: MutexGuard<'static, ()>, root: &Path) -> HermesResult<Self> {
+        ensure_plain_root_dir(root)?;
+        let policy = PathPolicy::new(root)?;
+        #[cfg(unix)]
+        let root_fd = open_pinned_plain_root(root, &policy)?;
+        #[cfg(unix)]
+        let file = open_media_lock_file(&root_fd)?;
+        #[cfg(not(unix))]
+        let file = open_media_lock_file(root)?;
+        file.lock()?;
+        Ok(Self {
+            _file: file,
+            _process: process,
+            policy,
+            #[cfg(unix)]
+            root_fd,
+        })
+    }
+
+    /// The policy anchored at the verified retained-media root.
+    fn policy(&self) -> &PathPolicy {
+        &self.policy
+    }
+
+    /// The pinned descriptor of the verified retained-media root.
+    #[cfg(unix)]
+    fn root_fd(&self) -> &OwnedFd {
+        &self.root_fd
+    }
+}
+
+/// Open or create `<root>/.media.lock` beneath the pinned root descriptor.
+///
+/// The entry is opened without following a symbolic link and is verified to
+/// be a regular file, so the advisory lock is taken on exactly the entry the
+/// pinned root names.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] when the entry is a symbolic link or
+/// not a regular file, and propagates every other open failure.
+#[cfg(unix)]
+fn open_media_lock_file(root_fd: &OwnedFd) -> HermesResult<File> {
+    PathPolicy::open_lock_file_in_dir(root_fd, MEDIA_LOCK_NAME).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            HermesError::Security(
+                "retained-media lock entry must be a plain regular file, not a symbolic link"
+                    .to_owned(),
+            )
+        } else {
+            error.into()
+        }
+    })
+}
+
+/// Open or create `<root>/.media.lock` on platforms without pinned
+/// descriptors.
+///
+/// An existing lock entry that is a symbolic link, another reparse point, or
+/// not a regular file is refused before the open, and the file is opened
+/// read-write without truncation so every cooperating process locks the same
+/// entry. The inspection and the open remain separate operations on a path
+/// name: a process that does not cooperate with the root lock and swaps the
+/// entry between them can redirect the open, which is the kernel syscall
+/// boundary every path-name-based operation has on these platforms.
+///
+/// # Errors
+///
+/// Returns [`HermesError::Security`] when the entry is a link, a reparse
+/// point, or not a regular file, and propagates every other inspection or
+/// open failure.
+#[cfg(not(unix))]
+fn open_media_lock_file(root: &Path) -> HermesResult<File> {
+    let path = root.join(MEDIA_LOCK_NAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if PathPolicy::metadata_is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(HermesError::Security(
+                    "retained-media lock entry must be a plain regular file".to_owned(),
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(HermesError::from)
+}
 
 /// Maximum retained clips tracked by one replay state.
 pub const MAX_RETAINED_CLIPS: usize = 256;
@@ -550,7 +738,10 @@ impl ClipReplayState {
     ///
     /// The path is `<root>/<sha256>/clip.<extension>`, written atomically with
     /// a `0600` mode and the exact bytes whose digest names the folder. The
-    /// clip is registered and its path admitted in the same session.
+    /// clip is registered and its path admitted in the same session. The
+    /// leaf root is verified as a plain directory on every capture, including
+    /// a repeated one whose file is already present, and on Unix the policy
+    /// is bound to that verified root before anything is written.
     pub fn retain_media_bytes(
         &mut self,
         session_id: &SessionId,
@@ -576,17 +767,41 @@ impl ClipReplayState {
         let path = root
             .join(&digest)
             .join(retained_file_name(kind, media_type));
+        let process = lock_retained_media();
         let already_registered = self.session(session_id).is_some_and(|session| {
             session
                 .retained
                 .iter()
                 .any(|clip| clip.path == path && clip.sha256.eq_ignore_ascii_case(&digest))
         });
-        let regular_file = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
-        if !already_registered || !regular_file {
+        // Create the root only when it is positively absent. A root that
+        // already exists is never passed to `ensure_private_dir`, which would
+        // traverse path-name components, so a root swapped for a symbolic
+        // link or a reparse point is always left for the plain-root refusal
+        // inside the guard instead of being followed or skipped here.
+        if matches!(
+            std::fs::symlink_metadata(&root),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
             hermes_core::ensure_private_dir(&root)?;
-            let policy = PathPolicy::new(&root)?;
-            policy.write_atomic(path_for_policy(&root, &policy, &path), bytes, true)?;
+        }
+        // The plain-root refusal inside the guard runs on every capture,
+        // including a repeated one whose file is already present, so a root
+        // swapped for a symbolic link or a reparse point since the first
+        // capture is refused before anything is pinned, and the advisory
+        // lock serializes this capture against every cooperating process.
+        let guard = RetainedMediaGuard::lock_under(process, &root)?;
+        drop_misplaced_legacy_encode(guard.policy(), &root, &digest);
+        // Re-check the retained entry under the lock rather than trusting an
+        // earlier pre-lock observation. The registered clip can be removed on
+        // disk by another actor while the lock is held or between captures, so
+        // an already-registered clip whose digest directory or file is gone is
+        // re-published instead of being reported as present.
+        let digest_dir = root.join(&digest);
+        let retained_present = plain_directory_at(&digest_dir) && plain_regular_file_at(&path);
+        if !already_registered || !retained_present {
+            let relative = path_for_policy(&root, guard.policy(), &path);
+            guard.policy().write_atomic(relative, bytes, true)?;
         }
         let clip = match kind {
             ClipKind::Video => RetainedClip::video(&path, &digest, media_type, frames),
@@ -601,17 +816,13 @@ impl ClipReplayState {
         read_verified_bytes(self.root.as_deref(), clip)
     }
 
-    /// Path of the cached re-encode kept beside `clip`.
+    /// Path of the cached re-encode kept beside `clip`'s digest directory.
+    ///
+    /// The sibling is returned only when the digest directory is a plain
+    /// directory. A symbolic link is never accepted as that directory.
     #[must_use]
     pub fn kept_encode_path(&self, clip: &RetainedClip) -> Option<PathBuf> {
-        if clip.path.file_name().and_then(|name| name.to_str()) == Some(KEPT_ENCODE_NAME) {
-            return None;
-        }
-        let root = self.root.as_deref()?;
-        is_sha256_hex(&clip.sha256).then(|| {
-            root.join(clip.sha256.to_ascii_lowercase())
-                .join(KEPT_ENCODE_NAME)
-        })
+        kept_encode_path_from(self.root.as_deref()?, clip)
     }
 
     /// Read the cached re-encode when it is a bounded regular file.
@@ -651,21 +862,37 @@ impl ClipReplayState {
         store_kept_encode_at(self.root.as_deref(), clip, bytes, cap)
     }
 
-    /// Remove a retained clip together with its cached re-encode.
+    /// Remove a retained clip together with any cached re-encode that is no
+    /// longer shared.
     ///
-    /// The clip is verified through the policy first, then unlinked relative
-    /// to a pinned parent directory on Unix, so a symlink swapped in after
-    /// the check is never followed to the removal.
+    /// The removal holds the root's cross-process `.media.lock` across the
+    /// clip unlink, the digest-directory removal, and the sibling unlink, so
+    /// a cooperating capture, encode publication, or sweep (in this or any
+    /// other process) can never interleave with it. The clip is verified
+    /// through the policy first, then unlinked relative to a pinned parent
+    /// directory on Unix, so a symlink swapped in after the check is never
+    /// followed to the removal. On Unix the pinned root is also proven to be
+    /// the configured plain root before anything is unlinked; elsewhere the
+    /// root and the sibling are re-verified as plain entries immediately
+    /// before the sibling is unlinked. A legacy `.sent.mp4` left inside the
+    /// digest directory by an earlier version is removed only when it is a
+    /// regular file whose SHA-256 is not the directory's digest, and only
+    /// while it still carries the identity of the file that was opened and
+    /// hashed. The digest directory is then removed when it is empty: a
+    /// directory that is still occupied, because another retained name of the
+    /// same bytes keeps it, leaves the shared sibling encode in place and
+    /// finishes cleanly, while every unexpected directory-removal failure is
+    /// returned as an error instead of being swallowed.
     pub fn remove_retained_clip(&self, clip: &RetainedClip) -> HermesResult<()> {
         let root = self.root.as_deref().ok_or_else(|| {
             HermesError::Security("clip replay has no retained-media root".to_owned())
         })?;
-        ensure_plain_root_dir(root)?;
-        let policy = PathPolicy::new(root)?;
-        let (_, resolved) =
-            policy.open_read_resolved(path_for_policy(root, &policy, &clip.path))?;
+        let guard = RetainedMediaGuard::lock(root)?;
+        let policy = guard.policy();
+        let (_, resolved) = policy.open_read_resolved(path_for_policy(root, policy, &clip.path))?;
         #[cfg(unix)]
         {
+            let root_fd = guard.root_fd();
             let rel_clip = resolved.strip_prefix(policy.root()).map_err(|_| {
                 HermesError::Security("retained clip resolves outside its root".to_owned())
             })?;
@@ -681,30 +908,191 @@ impl ClipReplayState {
                 })?;
             let (parent_fd, _) = policy.open_dir(parent)?;
             PathPolicy::unlink_regular_in_dir(&parent_fd, file_name)?;
-            if is_sha256_hex(&clip.sha256) {
-                match policy.open_dir(Path::new(&clip.sha256.to_ascii_lowercase())) {
-                    Ok((digest_fd, _)) => {
-                        PathPolicy::unlink_regular_in_dir(&digest_fd, KEPT_ENCODE_NAME)?;
+            let Some(digest) = digest_directory_name(parent) else {
+                return Ok(());
+            };
+            drop_misplaced_legacy_encode_in_dir(&parent_fd, &digest);
+            match PathPolicy::remove_empty_dir_in_dir(root_fd, &digest) {
+                Ok(true) => {
+                    let sibling = sibling_encode_name(&digest);
+                    match PathPolicy::unlink_regular_in_dir(root_fd, &sibling) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) if hermes_error_is_not_found(&error) => {}
-                    Err(error) => return Err(error),
                 }
+                // The directory is already absent, so the sibling is left for
+                // a later orphan sweep rather than unlinked by this call.
+                Ok(false) => {}
+                // Another retained name of the same bytes still occupies the
+                // directory, so the shared sibling encode must stay.
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(error.into()),
             }
         }
         #[cfg(not(unix))]
         {
             std::fs::remove_file(&resolved)?;
-            if let Some(kept) = self.kept_encode_path(clip) {
-                match policy.open_read_resolved(path_for_policy(root, &policy, &kept)) {
-                    Ok((_, kept_resolved)) => {
-                        std::fs::remove_file(&kept_resolved)?;
+            let parent = resolved
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let Some(digest) = digest_directory_name(parent) else {
+                return Ok(());
+            };
+            drop_misplaced_legacy_encode_at(root, &parent.join(KEPT_ENCODE_NAME));
+            let empty = std::fs::symlink_metadata(&parent).is_ok_and(|meta| meta.is_dir())
+                && std::fs::read_dir(&parent).is_ok_and(|mut entries| entries.next().is_none());
+            if empty {
+                std::fs::remove_dir(&parent)?;
+                let sibling = parent.with_file_name(sibling_encode_name(&digest));
+                // Re-verify the root and the sibling immediately before the
+                // unlink so a symbolic link swapped in front of either is
+                // never followed to the removal.
+                if ensure_plain_root_dir(root).is_ok() && plain_regular_file_at(&sibling) {
+                    match std::fs::remove_file(&sibling) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) if hermes_error_is_not_found(&error) => {}
-                    Err(error) => return Err(error),
                 }
             }
         }
         Ok(())
+    }
+
+    /// Remove cached re-encodes whose digest directory no longer exists.
+    ///
+    /// Only a regular sibling named `<sha256>.sent.mp4` is considered, and a
+    /// legacy `.sent.mp4` inside a digest directory is dropped only when its
+    /// bytes are not that directory's digest. The digest entry must be
+    /// positively absent before its sibling is removed: on Unix it is checked
+    /// with no-follow metadata relative to the pinned root, and elsewhere
+    /// with `symlink_metadata`, so an unreadable or non-directory digest entry
+    /// preserves the sibling. The sweep runs under the root's cross-process
+    /// `.media.lock`, so a capture that is publishing `<sha256>` in this or
+    /// any other cooperating process cannot have its freshly written encode
+    /// collected before the directory becomes visible. The lock file itself
+    /// is neither a digest directory nor a `<digest>.sent.mp4` sibling, so it
+    /// is never inspected or removed. Returns the number of sibling files
+    /// removed.
+    pub fn sweep_orphan_kept_encodes(&self) -> HermesResult<usize> {
+        let Some(root) = self.root.as_deref() else {
+            return Ok(0);
+        };
+        match std::fs::symlink_metadata(root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+            Ok(meta) if PathPolicy::metadata_is_link_or_reparse(&meta) || !meta.is_dir() => {
+                return Err(HermesError::Security(
+                    "retained-media root must be a plain directory".to_owned(),
+                ));
+            }
+            Ok(_) => {}
+        }
+        let guard = RetainedMediaGuard::lock(root)?;
+        let policy = guard.policy();
+        #[cfg(unix)]
+        {
+            let root_fd = guard.root_fd();
+            let (entries, _) = PathPolicy::read_dir_entries_in_dir_bounded(
+                root_fd,
+                MAX_KEPT_ENCODE_SWEEP_ENTRIES,
+            )?;
+            let mut removed = 0_usize;
+            for entry in entries {
+                if entry.is_dir() {
+                    let Some(name) = entry.name().to_str() else {
+                        continue;
+                    };
+                    if !is_sha256_hex(name) {
+                        continue;
+                    }
+                    if let Ok((digest_fd, _)) = policy.open_dir(Path::new(name)) {
+                        drop_misplaced_legacy_encode_in_dir(&digest_fd, name);
+                    }
+                    continue;
+                }
+                if !entry.is_regular_file() {
+                    continue;
+                }
+                let Some(name) = entry.name().to_str() else {
+                    continue;
+                };
+                let Some(digest) = name.strip_suffix(KEPT_ENCODE_SUFFIX) else {
+                    continue;
+                };
+                if !is_sha256_hex(digest) {
+                    continue;
+                }
+                if !PathPolicy::entry_missing_in_dir(root_fd, digest)? {
+                    continue;
+                }
+                match PathPolicy::unlink_regular_in_dir(root_fd, name) {
+                    Ok(true) => removed = removed.saturating_add(1),
+                    Ok(false) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(removed)
+        }
+        #[cfg(not(unix))]
+        {
+            let entries = match std::fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(error) => return Err(error.into()),
+            };
+            let mut removed = 0_usize;
+            for entry in entries.take(MAX_KEPT_ENCODE_SWEEP_ENTRIES) {
+                let entry = entry?;
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if !is_sha256_hex(&name) {
+                        continue;
+                    }
+                    drop_misplaced_legacy_encode(policy, root, &name);
+                    continue;
+                }
+                if !file_type.is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(digest) = name.strip_suffix(KEPT_ENCODE_SUFFIX) else {
+                    continue;
+                };
+                if !is_sha256_hex(digest) {
+                    continue;
+                }
+                // Only a positively absent digest directory lets the sibling
+                // go: an entry of any other kind, or metadata that cannot be
+                // read at all, keeps it.
+                match std::fs::symlink_metadata(root.join(digest)) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) | Ok(_) => continue,
+                }
+                let sibling = entry.path();
+                // Re-verify the root and the sibling immediately before the
+                // unlink so a symbolic link swapped in front of either is
+                // never followed to the removal.
+                if ensure_plain_root_dir(root).is_err() || !plain_regular_file_at(&sibling) {
+                    continue;
+                }
+                match std::fs::remove_file(&sibling) {
+                    Ok(()) => removed = removed.saturating_add(1),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(removed)
+        }
     }
 
     /// Return a native video part rebuilt from retained bytes or a cached encode.
@@ -712,7 +1100,7 @@ impl ClipReplayState {
     /// The source bytes are verified first. A source that already fits `cap`
     /// and is an MP4 is used directly. Otherwise the one cached re-encode is
     /// reused when present; only when it is absent is `encode` called once and
-    /// its bounded output stored beside the retained file.
+    /// its bounded output stored beside the retained digest directory.
     pub fn prepare_video_from_retained<F>(
         &self,
         clip: &RetainedClip,
@@ -1041,15 +1429,18 @@ fn path_for_policy<'a>(root: &Path, policy: &PathPolicy, path: &'a Path) -> &'a 
         .unwrap_or(path)
 }
 
-/// Reject a retained-media root that is itself a link or not a directory.
+/// Reject a retained-media root that is itself a link, a Windows reparse point
+/// (a junction or mount point among them), or not a directory.
 ///
 /// Only the leaf is inspected, so an OS-level symlink ancestor above the
 /// root (macOS `/var` is a symlink to `/private/var`) still works. A leaf
-/// symlink is refused so a saved root can never redirect policy-checked
-/// retained media toward a directory the caller never chose.
+/// symlink or junction is refused, because a junction reports directory
+/// metadata while redirecting every later path-name-based operation, so a
+/// saved root can never redirect retained media toward a directory the
+/// caller never chose.
 fn ensure_plain_root_dir(root: &Path) -> HermesResult<()> {
     let meta = std::fs::symlink_metadata(root)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if PathPolicy::metadata_is_link_or_reparse(&meta) || !meta.is_dir() {
         return Err(HermesError::Security(
             "retained-media root must be a plain directory".to_owned(),
         ));
@@ -1057,12 +1448,232 @@ fn ensure_plain_root_dir(root: &Path) -> HermesResult<()> {
     Ok(())
 }
 
-/// Whether a policy error reports its target as already absent.
-fn hermes_error_is_not_found(error: &HermesError) -> bool {
-    matches!(
-        error,
-        HermesError::Io(io) if io.kind() == std::io::ErrorKind::NotFound
-    )
+/// Pin the retained-media root through the policy and prove the policy
+/// anchors at exactly the configured directory.
+///
+/// [`ensure_plain_root_dir`] refuses a leaf symlink at the configured root,
+/// while [`PathPolicy::new`] canonicalizes the root; a swap of the configured
+/// path between those two steps would otherwise re-anchor the policy at a
+/// directory the caller never chose. The policy's pinned root descriptor is
+/// therefore compared by device and inode against the no-follow metadata of
+/// the configured root, failing closed on any mismatch. Ancestor symlinks
+/// above the root (macOS `/var` is a link to `/private/var`) still resolve
+/// through the canonicalized policy root and keep matching.
+#[cfg(unix)]
+fn open_pinned_plain_root(root: &Path, policy: &PathPolicy) -> HermesResult<OwnedFd> {
+    let configured = std::fs::symlink_metadata(root)?;
+    if configured.file_type().is_symlink() || !configured.is_dir() {
+        return Err(HermesError::Security(
+            "retained-media root must be a plain directory".to_owned(),
+        ));
+    }
+    let (root_fd, _) = policy.open_dir(Path::new("."))?;
+    let pinned = File::from(root_fd);
+    let pinned_meta = pinned.metadata()?;
+    if (pinned_meta.dev(), pinned_meta.ino()) != (configured.dev(), configured.ino()) {
+        return Err(HermesError::Security(
+            "retained-media root changed while being pinned".to_owned(),
+        ));
+    }
+    Ok(OwnedFd::from(pinned))
+}
+
+/// Whether `path` names a plain directory rather than a symbolic link or
+/// another Windows reparse point such as a junction.
+fn plain_directory_at(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !PathPolicy::metadata_is_link_or_reparse(&meta) && meta.is_dir())
+}
+
+/// Whether `path` names a plain regular file rather than a symbolic link or
+/// another Windows reparse point.
+fn plain_regular_file_at(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !PathPolicy::metadata_is_link_or_reparse(&meta) && meta.is_file())
+}
+
+fn sibling_encode_name(digest: &str) -> String {
+    format!("{digest}{KEPT_ENCODE_SUFFIX}")
+}
+
+fn digest_directory_name(parent: &Path) -> Option<String> {
+    parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_sha256_hex(name))
+        .map(str::to_owned)
+}
+
+fn kept_encode_sibling_path(root: &Path, clip: &RetainedClip) -> Option<PathBuf> {
+    is_sha256_hex(&clip.sha256).then(|| {
+        let digest = clip.sha256.to_ascii_lowercase();
+        root.join(sibling_encode_name(&digest))
+    })
+}
+
+/// Whether the digest entry is a plain directory rather than a symbolic link
+/// or another Windows reparse point.
+///
+/// A junction would satisfy a bare `is_dir` check while redirecting the
+/// sibling encode's path-based reads and writes, so it is refused here.
+fn digest_directory_is_plain(root: &Path, digest: &str) -> bool {
+    std::fs::symlink_metadata(root.join(digest))
+        .is_ok_and(|meta| !PathPolicy::metadata_is_link_or_reparse(&meta) && meta.is_dir())
+}
+
+fn kept_encode_path_from(root: &Path, clip: &RetainedClip) -> Option<PathBuf> {
+    if !is_sha256_hex(&clip.sha256) {
+        return None;
+    }
+    let digest = clip.sha256.to_ascii_lowercase();
+    digest_directory_is_plain(root, &digest).then(|| root.join(sibling_encode_name(&digest)))
+}
+
+/// Drop a legacy `.sent.mp4` left inside `digest` by an earlier version.
+///
+/// The caller holds the root's cross-process `.media.lock` through
+/// [`RetainedMediaGuard`], so no cooperating capture, sweep, or removal can
+/// interleave with this check-and-unlink. Only a regular non-symlink file
+/// whose SHA-256 differs from the directory name is removed, so a real
+/// attachment with that name and those bytes is preserved. The removal is
+/// bound to the exact file that was opened and hashed, so an entry replaced
+/// in between is left alone.
+fn drop_misplaced_legacy_encode(policy: &PathPolicy, root: &Path, digest: &str) {
+    #[cfg(unix)]
+    {
+        let _ = root;
+        let Ok((digest_fd, _)) = policy.open_dir(Path::new(digest)) else {
+            return;
+        };
+        drop_misplaced_legacy_encode_in_dir(&digest_fd, digest);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = policy;
+        drop_misplaced_legacy_encode_at(root, &root.join(digest).join(KEPT_ENCODE_NAME));
+    }
+}
+
+/// Drop a legacy `.sent.mp4` inside the pinned digest directory on Unix.
+///
+/// The caller holds the root's cross-process lock. The candidate is opened
+/// without following a symbolic link and its device and inode identity is
+/// captured from that descriptor before hashing; the unlink runs through
+/// [`PathPolicy::unlink_matching_regular_in_dir`] only while the entry still
+/// carries that identity, with the descriptor held open so the kernel cannot
+/// recycle the inode first. The identity comparison and the unlink remain
+/// two separate kernel calls and POSIX offers no unlink-by-inode primitive,
+/// so a process outside the root lock that swaps the entry between them
+/// still has the replacement unlinked by name.
+#[cfg(unix)]
+fn drop_misplaced_legacy_encode_in_dir(dir_fd: &OwnedFd, digest: &str) {
+    let Ok(Some(mut file)) = PathPolicy::open_regular_read_in_dir(dir_fd, KEPT_ENCODE_NAME) else {
+        return;
+    };
+    // Capture the opened file's identity before hashing so the unlink below
+    // removes exactly these bytes' entry; the descriptor stays open across
+    // the unlink, which keeps the kernel from recycling the inode first.
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let (dev, ino) = (meta.dev(), meta.ino());
+    let Some(actual) = bounded_regular_sha256(&mut file) else {
+        return;
+    };
+    if actual.eq_ignore_ascii_case(digest) {
+        return;
+    }
+    let _ = PathPolicy::unlink_matching_regular_in_dir(dir_fd, KEPT_ENCODE_NAME, dev, ino);
+}
+
+/// Drop a legacy `.sent.mp4` left inside the digest directory of
+/// `legacy_path` on platforms without pinned descriptors.
+///
+/// The caller holds the root's cross-process lock. The candidate is inspected
+/// without following symbolic links at every step and opened by its own path
+/// (never a canonicalized target). The operating-system file identity is
+/// captured from that open handle before hashing, and the handle stays open
+/// across the hash and the removal, which keeps the kernel from recycling
+/// the identity while the entry could be replaced. Immediately before the
+/// unlink, the root and digest directory are re-verified as plain entries,
+/// the path is re-opened, and the fresh handle must carry the captured
+/// identity; a changed entry is left in place instead of deleted. Handles
+/// opened on this platform share delete access, so the unlink can run while
+/// the original handle is still open. The final identity comparison and the
+/// unlink remain separate operations on a path name: a process that does not
+/// cooperate with the root lock and swaps the entry between them can still
+/// redirect the unlink, which is the kernel syscall boundary every
+/// path-name-based operation has here.
+#[cfg(not(unix))]
+fn drop_misplaced_legacy_encode_at(root: &Path, legacy_path: &Path) {
+    let Some(digest_dir) = legacy_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return;
+    };
+    if ensure_plain_root_dir(root).is_err() || !plain_directory_at(digest_dir) {
+        return;
+    }
+    if !plain_regular_file_at(legacy_path) {
+        return;
+    }
+    let Ok(mut file) = std::fs::File::open(legacy_path) else {
+        return;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return;
+    }
+    // Capture the opened handle's identity before hashing; the handle stays
+    // open across the hash and the unlink so its identity cannot be recycled
+    // by a replacement in between. Platforms without a stable identity for
+    // open files fail closed here and never remove the entry.
+    let Ok(expected_identity) = hermes_security::file_identity(&file) else {
+        return;
+    };
+    let Some(actual) = bounded_regular_sha256(&mut file) else {
+        return;
+    };
+    let Some(digest) = digest_directory_name(digest_dir) else {
+        return;
+    };
+    if actual.eq_ignore_ascii_case(&digest) {
+        return;
+    }
+    if ensure_plain_root_dir(root).is_err()
+        || !plain_directory_at(digest_dir)
+        || !plain_regular_file_at(legacy_path)
+    {
+        return;
+    }
+    // Re-open the entry and require the captured identity immediately before
+    // the unlink, so an entry replaced since the hash is left in place.
+    let Ok(reopened) = std::fs::File::open(legacy_path) else {
+        return;
+    };
+    let still_pinned = hermes_security::file_identity(&reopened)
+        .is_ok_and(|identity| identity == expected_identity);
+    if !still_pinned {
+        return;
+    }
+    let _ = std::fs::remove_file(legacy_path);
+}
+
+fn bounded_regular_sha256(file: &mut File) -> Option<String> {
+    let length = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if length > MAX_VIDEO_BYTES {
+        return None;
+    }
+    let mut hasher = Sha256Writer::new(MAX_VIDEO_BYTES);
+    let mut buffer = [0_u8; 8 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.write_all(&buffer[..read]).ok()?;
+    }
+    Some(hasher.finish())
 }
 
 fn store_kept_encode_at(
@@ -1079,12 +1690,37 @@ fn store_kept_encode_at(
     let root = root.ok_or_else(|| {
         HermesError::Security("clip replay has no retained-media root".to_owned())
     })?;
-    let path = kept_encode_path_from(root, clip).ok_or_else(|| {
+    let path = kept_encode_sibling_path(root, clip).ok_or_else(|| {
         HermesError::Security("clip replay digest is not a SHA-256 hex value".to_owned())
     })?;
-    ensure_plain_root_dir(root)?;
-    let policy = PathPolicy::new(root)?;
-    policy.write_atomic(path_for_policy(root, &policy, &path), bytes, true)?;
+    let digest = clip.sha256.to_ascii_lowercase();
+    // The guard serializes the publication against every cooperating capture,
+    // removal, and sweep of the same root.
+    let guard = RetainedMediaGuard::lock(root)?;
+    let policy = guard.policy();
+    #[cfg(unix)]
+    {
+        let root_fd = guard.root_fd();
+        // The digest directory is checked through the pinned policy walk, so
+        // the encode is only ever published beside a plain directory of the
+        // root the caller configured.
+        if policy.open_dir(Path::new(digest.as_str())).is_err() {
+            return Err(HermesError::Security(
+                "retained clip digest directory is missing".to_owned(),
+            ));
+        }
+        let encode_name = sibling_encode_name(&digest);
+        PathPolicy::write_atomic_in_dir(root_fd, &encode_name, bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        if !digest_directory_is_plain(root, &digest) {
+            return Err(HermesError::Security(
+                "retained clip digest directory is missing".to_owned(),
+            ));
+        }
+        policy.write_atomic(path_for_policy(root, policy, &path), bytes, false)?;
+    }
     Ok(path)
 }
 
@@ -1157,16 +1793,6 @@ fn read_kept_encode_from(root: Option<&Path>, clip: &RetainedClip, cap: usize) -
     let mut bounded = file.take(u64::try_from(cap).ok()?.saturating_add(1));
     bounded.read_to_end(&mut bytes).ok()?;
     (bytes.len() <= cap).then_some(bytes)
-}
-
-fn kept_encode_path_from(root: &Path, clip: &RetainedClip) -> Option<PathBuf> {
-    if clip.path.file_name().and_then(|name| name.to_str()) == Some(KEPT_ENCODE_NAME) {
-        return None;
-    }
-    is_sha256_hex(&clip.sha256).then(|| {
-        root.join(clip.sha256.to_ascii_lowercase())
-            .join(KEPT_ENCODE_NAME)
-    })
 }
 
 fn retained_file_name(kind: ClipKind, media_type: &str) -> String {
@@ -1960,15 +2586,498 @@ mod tests {
             .expect("second encode");
         assert_eq!(first, second);
         let kept = state.kept_encode_path(&clip).unwrap();
+        assert_eq!(
+            kept,
+            fixture
+                .root
+                .join(format!("{}{KEPT_ENCODE_SUFFIX}", fixture.digest))
+        );
         assert_eq!(fs::read(&kept).unwrap(), encoded);
+        assert_eq!(
+            state.read_kept_encode(&clip, encoded.len()),
+            Some(encoded.clone())
+        );
+        assert!(state.read_kept_encode(&clip, 0).is_none());
+        assert!(
+            state
+                .read_kept_encode(&clip, encoded.len().saturating_sub(1))
+                .is_none()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert!(
             state
                 .store_kept_encode(&clip, &vec![0_u8; 5_000], 4_096)
                 .is_err()
         );
+        assert!(state.store_kept_encode(&clip, b"", 4_096).is_err());
+        state.remove_retained_clip(&clip).unwrap();
+        assert!(!fixture.path.exists());
+        assert!(!fixture.path.parent().unwrap().exists());
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn a_real_attachment_named_like_the_encode_is_never_overwritten_or_removed() {
+        let fixture = fixture(KEPT_ENCODE_NAME, MP4);
+        let state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mov", 0);
+        let kept = state
+            .kept_encode_path(&clip)
+            .expect("the digest directory makes the sibling encode addressable");
+        assert_eq!(
+            kept,
+            fixture
+                .root
+                .join(format!("{}{KEPT_ENCODE_SUFFIX}", fixture.digest))
+        );
+        assert_eq!(fixture.digest, Redactor::sha256_hex(MP4));
+        let encoded = b"\x00\x00\x00\x18ftypmp42encoded".to_vec();
+        let first = state
+            .prepare_video_from_retained(&clip, 4_096, |_| Some(encoded.clone()))
+            .expect("first encode");
+        assert_eq!(fs::read(&fixture.path).unwrap(), MP4);
+        assert_eq!(fs::read(&kept).unwrap(), encoded);
+        let second = state
+            .prepare_video_from_retained(&clip, 4_096, |_| panic!("cached bytes must be reused"))
+            .expect("second encode");
+        assert_eq!(first, second);
         state.remove_retained_clip(&clip).unwrap();
         assert!(!fixture.path.exists());
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn aliases_of_one_digest_keep_the_shared_encode_until_the_last_is_removed() {
+        let bytes = b"one digest shared by two retained names";
+        let first = fixture("phone.mov", bytes);
+        let folder = first.path.parent().unwrap().to_path_buf();
+        let second_path = folder.join("phone-2.mov");
+        fs::write(&second_path, bytes).unwrap();
+        let state = ClipReplayState::new(&first.root);
+        let first_clip = RetainedClip::video(&first.path, &first.digest, "video/mov", 0);
+        let second_clip = RetainedClip::video(&second_path, &first.digest, "video/mov", 0);
+        let kept = state.kept_encode_path(&first_clip).unwrap();
+        state
+            .store_kept_encode(&first_clip, b"shared encode", 4_096)
+            .unwrap();
+
+        state.remove_retained_clip(&first_clip).unwrap();
+        assert!(!first.path.exists());
+        assert!(second_path.exists());
+        assert!(folder.exists());
+        assert!(kept.exists());
+
+        state.remove_retained_clip(&second_clip).unwrap();
+        assert!(!second_path.exists());
+        assert!(!folder.exists());
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn a_still_occupied_digest_directory_keeps_the_sibling_without_error() {
+        let fixture = fixture("phone.mov", MP4);
+        let folder = fixture.path.parent().unwrap().to_path_buf();
+        fs::write(folder.join("second.mov"), b"another retained name").unwrap();
+        let state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mov", 0);
+        let kept = state.kept_encode_path(&clip).unwrap();
+        fs::write(&kept, b"cached encode").unwrap();
+
+        // A directory that another retained name still occupies is reported
+        // by its own error kind and tolerated: the removal finishes cleanly
+        // and the shared sibling encode stays.
+        state.remove_retained_clip(&clip).unwrap();
+        assert!(!fixture.path.exists());
+        assert!(folder.join("second.mov").exists());
+        assert!(folder.exists());
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn a_legacy_encode_inside_the_digest_folder_goes_only_when_it_is_not_the_digest() {
+        let fixture = fixture("phone.mov", MP4);
+        let folder = fixture.path.parent().unwrap().to_path_buf();
+        let legacy = folder.join(KEPT_ENCODE_NAME);
+        fs::write(&legacy, b"legacy encode").unwrap();
+        let state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mov", 0);
+        let kept = state.kept_encode_path(&clip).unwrap();
+        fs::write(&kept, b"cached encode").unwrap();
+
+        state.remove_retained_clip(&clip).unwrap();
+        assert!(!legacy.exists());
+        assert!(!folder.exists());
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn capture_cleans_only_mismatched_legacy_encodes_in_its_digest_folder() {
+        let (_directory, root) = shared_fixture_root();
+        let legacy_bytes: &[u8] = b"\x00\x00\x00\x18ftypmp42legacy-folder";
+        let legacy = fixture_at(&root, "clip.mp4", legacy_bytes);
+        let legacy_encode = legacy.path.parent().unwrap().join(KEPT_ENCODE_NAME);
+        fs::write(&legacy_encode, b"legacy encode").unwrap();
+        let real_bytes: &[u8] = b"\x00\x00\x00\x18ftypmp42real-folder";
+        let real = fixture_at(&root, "clip.mp4", real_bytes);
+        let real_named = real.path.parent().unwrap().join(KEPT_ENCODE_NAME);
+        fs::write(&real_named, real_bytes).unwrap();
+        let mut state = ClipReplayState::new(&root);
+
+        state
+            .retain_native_video(&session(), &video_input(legacy_bytes), 0)
+            .expect("capture beside a legacy encode");
+        assert!(!legacy_encode.exists());
+        assert!(legacy.path.exists());
+
+        state
+            .retain_native_video(&session(), &video_input(real_bytes), 0)
+            .expect("capture beside a real sent attachment");
+        assert_eq!(fs::read(&real_named).unwrap(), real_bytes);
+        assert!(real.path.exists());
+    }
+
+    #[test]
+    fn capture_takes_and_releases_the_cross_process_media_lock() {
+        let (_directory, root) = shared_fixture_root();
+        let mut state = ClipReplayState::new(&root);
+        let clip = state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect("capture under the media lock");
+        let lock_path = root.join(MEDIA_LOCK_NAME);
+        assert!(
+            fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.is_file()),
+            "capture must create the advisory lock file inside the root"
+        );
+
+        // The lock is opened read-write without truncation, so bytes parked
+        // in the lock file by an earlier critical section survive later ones.
+        fs::write(&lock_path, b"lock sentinel").unwrap();
+        state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect("repeated capture under the media lock");
+        state.remove_retained_clip(&clip).unwrap();
+        assert_eq!(
+            fs::read(&lock_path).unwrap(),
+            b"lock sentinel".to_vec(),
+            "critical sections must never truncate the lock file"
+        );
+        assert_eq!(state.sweep_orphan_kept_encodes().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_registered_clip_removed_on_disk_is_republished_by_a_repeated_capture() {
+        let (_directory, root) = shared_fixture_root();
+        let mut state = ClipReplayState::new(&root);
+        let clip = state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect("first capture");
+        assert!(clip.path.exists());
+
+        // Another actor removes the file after it was registered but before a
+        // later capture. The stale registration must not make the capture
+        // report success while no bytes remain on disk.
+        fs::remove_file(&clip.path).unwrap();
+        assert!(!clip.path.exists());
+
+        let again = state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect("repeated capture must re-publish the removed file");
+        assert_eq!(again.path, clip.path);
+        assert!(again.path.exists());
+        assert_eq!(fs::read(&again.path).unwrap(), MP4);
+
+        // The same holds when the whole digest directory vanished, not just
+        // the retained file.
+        fs::remove_dir_all(clip.path.parent().unwrap()).unwrap();
+        assert!(!clip.path.exists());
+        state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect("repeated capture must re-publish a removed digest directory");
+        assert!(clip.path.exists());
+        assert_eq!(fs::read(&clip.path).unwrap(), MP4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repeated_capture_refuses_a_digest_directory_swapped_for_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("native-inputs");
+        fs::create_dir_all(&root).unwrap();
+        let mut state = ClipReplayState::new(&root);
+        let clip = state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect("first capture");
+        let digest_dir = clip.path.parent().unwrap().to_path_buf();
+        let file_name = clip.path.file_name().unwrap().to_owned();
+
+        let decoy = directory.path().join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        fs::write(decoy.join(&file_name), MP4).unwrap();
+        fs::remove_dir_all(&digest_dir).unwrap();
+        symlink(&decoy, &digest_dir).unwrap();
+
+        let error = state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect_err("a repeated capture must refuse a symlinked digest directory");
+        assert!(matches!(error, HermesError::Security(_)));
+        assert_eq!(fs::read(decoy.join(&file_name)).unwrap(), MP4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_media_lock_entry_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let (directory, root) = shared_fixture_root();
+        let outside = directory.path().join("outside.lock");
+        fs::write(&outside, b"outside lock").unwrap();
+        symlink(&outside, root.join(MEDIA_LOCK_NAME)).unwrap();
+        let mut state = ClipReplayState::new(&root);
+
+        let error = state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect_err("a symbolic lock entry must be refused");
+        assert!(matches!(error, HermesError::Security(_)));
+        assert!(state.sweep_orphan_kept_encodes().is_err());
+
+        let mut names = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, vec![MEDIA_LOCK_NAME.to_owned()]);
+        assert_eq!(fs::read(&outside).unwrap(), b"outside lock".to_vec());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repeated_capture_refuses_a_root_replaced_by_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("native-inputs");
+        fs::create_dir_all(&root).unwrap();
+        let mut state = ClipReplayState::new(&root);
+        let clip = state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect("first capture under the plain root");
+
+        // Move the real tree away and park the same digest directory under a
+        // decoy, then replace the configured root with a symlink to that
+        // decoy, so the repeated capture would still find its file present
+        // through the link if the plain-root refusal were skipped.
+        fs::rename(&root, directory.path().join("stashed")).unwrap();
+        let decoy = directory.path().join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        fs::rename(
+            directory.path().join("stashed").join(&clip.sha256),
+            decoy.join(&clip.sha256),
+        )
+        .unwrap();
+        symlink(&decoy, &root).unwrap();
+
+        let error = state
+            .retain_native_video(&session(), &video_input(MP4), 0)
+            .expect_err("a repeated capture must refuse a swapped root");
+        assert!(matches!(error, HermesError::Security(_)));
+        assert!(decoy.join(&clip.sha256).join("clip.mp4").exists());
+    }
+
+    #[test]
+    fn a_real_sent_named_attachment_survives_cleanup_when_its_digest_matches() {
+        let fixture = fixture("clip.mp4", MP4);
+        let folder = fixture.path.parent().unwrap().to_path_buf();
+        let named = folder.join(KEPT_ENCODE_NAME);
+        fs::write(&named, MP4).unwrap();
+        let state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mov", 0);
+        let named_clip = RetainedClip::video(&named, &fixture.digest, "video/mov", 0);
+        let kept = state.kept_encode_path(&clip).unwrap();
+        assert_eq!(state.kept_encode_path(&named_clip), Some(kept.clone()));
+        fs::write(&kept, b"cached encode").unwrap();
+
+        state.remove_retained_clip(&clip).unwrap();
+        assert!(!fixture.path.exists());
+        assert_eq!(fs::read(&named).unwrap(), MP4);
+        assert!(folder.exists());
+        assert!(kept.exists());
+
+        state.remove_retained_clip(&named_clip).unwrap();
+        assert!(!named.exists());
+        assert!(!folder.exists());
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn the_orphan_encode_sweep_removes_only_siblings_without_a_digest_directory() {
+        let fixture = fixture("clip.mp4", MP4);
+        let state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mov", 0);
+        let kept = state.kept_encode_path(&clip).unwrap();
+        fs::write(&kept, b"cached encode").unwrap();
+        let real_named = fixture.path.parent().unwrap().join(KEPT_ENCODE_NAME);
+        fs::write(&real_named, MP4).unwrap();
+        let other = fixture_at(&fixture.root, "clip.mp4", b"another digest");
+        let legacy = other.path.parent().unwrap().join(KEPT_ENCODE_NAME);
+        fs::write(&legacy, b"legacy encode").unwrap();
+        let orphan = fixture
+            .root
+            .join(format!("{}{KEPT_ENCODE_SUFFIX}", "b".repeat(64)));
+        fs::write(&orphan, b"orphan encode").unwrap();
+        let not_a_digest = fixture
+            .root
+            .join(format!("not-a-digest{KEPT_ENCODE_SUFFIX}"));
+        fs::write(&not_a_digest, b"not ours").unwrap();
+        let nested_suffix =
+            fixture
+                .root
+                .join(format!("{}{}.tmp", "c".repeat(64), KEPT_ENCODE_SUFFIX));
+        fs::write(&nested_suffix, b"not ours either").unwrap();
+
+        assert_eq!(state.sweep_orphan_kept_encodes().unwrap(), 1);
+        assert!(kept.exists());
+        assert!(real_named.exists());
+        assert!(!legacy.exists());
+        assert!(!orphan.exists());
+        assert!(not_a_digest.exists());
+        assert!(nested_suffix.exists());
+    }
+
+    #[test]
+    fn the_orphan_sweep_keeps_a_sibling_whose_digest_entry_is_not_a_directory() {
+        let (_directory, root) = shared_fixture_root();
+        let state = ClipReplayState::new(&root);
+        let digest = "d".repeat(64);
+        let digest_entry = root.join(&digest);
+        let sibling = root.join(format!("{digest}{KEPT_ENCODE_SUFFIX}"));
+        fs::write(&digest_entry, b"not a directory").unwrap();
+        fs::write(&sibling, b"orphan encode").unwrap();
+
+        // A digest entry that is present but not a directory preserves the
+        // sibling; only its positive absence lets the sibling go.
+        assert_eq!(state.sweep_orphan_kept_encodes().unwrap(), 0);
+        assert!(sibling.exists());
+
+        fs::remove_file(&digest_entry).unwrap();
+        assert_eq!(state.sweep_orphan_kept_encodes().unwrap(), 1);
+        assert!(!sibling.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_orphan_sweep_keeps_a_sibling_whose_digest_entry_is_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let (directory, root) = shared_fixture_root();
+        let state = ClipReplayState::new(&root);
+        let digest = "e".repeat(64);
+        let outside = directory.path().join("elsewhere");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, root.join(&digest)).unwrap();
+        let sibling = root.join(format!("{digest}{KEPT_ENCODE_SUFFIX}"));
+        fs::write(&sibling, b"orphan encode").unwrap();
+
+        assert_eq!(state.sweep_orphan_kept_encodes().unwrap(), 0);
+        assert!(sibling.exists());
+    }
+
+    #[test]
+    fn a_media_lock_file_never_interferes_with_sweeps_or_cleanup() {
+        let fixture = fixture("clip.mp4", MP4);
+        let state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mov", 0);
+        let kept = state.kept_encode_path(&clip).unwrap();
+        fs::write(&kept, b"cached encode").unwrap();
+        fs::write(fixture.root.join(MEDIA_LOCK_NAME), b"lock sentinel").unwrap();
+        let orphan = fixture
+            .root
+            .join(format!("{}{KEPT_ENCODE_SUFFIX}", "b".repeat(64)));
+        fs::write(&orphan, b"orphan encode").unwrap();
+
+        // The lock file is neither a digest directory nor a `.sent.mp4`
+        // sibling, so the sweep ignores it, still removes real orphans, and
+        // keeps the encode whose digest directory exists.
+        assert_eq!(state.sweep_orphan_kept_encodes().unwrap(), 1);
+        assert!(!orphan.exists());
+        assert!(kept.exists());
+        assert_eq!(
+            fs::read(fixture.root.join(MEDIA_LOCK_NAME)).unwrap(),
+            b"lock sentinel".to_vec()
+        );
+
+        // Cleanup still empties and removes the digest directory beside the
+        // lock file, and the lock file itself is never removed.
+        state.remove_retained_clip(&clip).unwrap();
+        assert!(!fixture.path.exists());
+        assert!(!fixture.path.parent().unwrap().exists());
+        assert!(!kept.exists());
+        assert_eq!(
+            fs::read(fixture.root.join(MEDIA_LOCK_NAME)).unwrap(),
+            b"lock sentinel".to_vec()
+        );
+    }
+
+    #[test]
+    fn a_cached_encode_is_never_published_without_its_digest_directory() {
+        let fixture = fixture("clip.mp4", MP4);
+        fs::remove_file(&fixture.path).unwrap();
+        fs::remove_dir(fixture.path.parent().unwrap()).unwrap();
+        let state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mov", 0);
+        let sibling = fixture
+            .root
+            .join(format!("{}{KEPT_ENCODE_SUFFIX}", fixture.digest));
+        assert!(state.kept_encode_path(&clip).is_none());
+        assert!(
+            state
+                .store_kept_encode(&clip, b"cached encode", 4_096)
+                .is_err()
+        );
+        assert!(!sibling.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_and_legacy_encodes_never_follow_symbolic_links() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = fixture("clip.mp4", MP4);
+        let folder = fixture.path.parent().unwrap().to_path_buf();
+        let outside = fixture.root.parent().unwrap().join("outside-encode.mp4");
+        fs::write(&outside, b"outside bytes").unwrap();
+        let legacy = folder.join(KEPT_ENCODE_NAME);
+        symlink(&outside, &legacy).unwrap();
+        let state = ClipReplayState::new(&fixture.root);
+        let clip = RetainedClip::video(&fixture.path, &fixture.digest, "video/mov", 0);
+
+        let sibling = fixture
+            .root
+            .join(format!("{}{KEPT_ENCODE_SUFFIX}", fixture.digest));
+        symlink(&outside, &sibling).unwrap();
+        assert_eq!(state.read_kept_encode(&clip, 4_096), None);
+        assert!(
+            state
+                .store_kept_encode(&clip, b"cached encode", 4_096)
+                .is_err()
+        );
+        assert_eq!(state.sweep_orphan_kept_encodes().unwrap(), 0);
+        assert_eq!(fs::read(&outside).unwrap(), b"outside bytes");
+        assert!(sibling.symlink_metadata().unwrap().file_type().is_symlink());
+
+        state.remove_retained_clip(&clip).unwrap();
+        assert!(!fixture.path.exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside bytes");
+        assert!(legacy.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(sibling.symlink_metadata().unwrap().file_type().is_symlink());
     }
 
     #[test]
@@ -2140,7 +3249,13 @@ mod tests {
         let kept = state
             .store_kept_encode(&clip, &encoded, 4_096)
             .expect("kept encode under the aliased root");
+        assert_eq!(
+            kept,
+            alias_root.join(format!("{}{KEPT_ENCODE_SUFFIX}", fixture.digest))
+        );
         assert_eq!(state.read_kept_encode(&clip, 4_096), Some(encoded.clone()));
+        assert_eq!(state.sweep_orphan_kept_encodes().unwrap(), 0);
+        assert!(kept.exists());
 
         // A symlink inside the root is still refused by the policy walk, and
         // an absolute path outside both root spellings is still an escape.
@@ -2175,6 +3290,7 @@ mod tests {
         );
         assert!(leaf_state.read_verified_bytes(&leaf_clip).is_err());
         assert_eq!(leaf_state.read_kept_encode(&leaf_clip, 4_096), None);
+        assert!(leaf_state.sweep_orphan_kept_encodes().is_err());
         assert!(leaf_state.remove_retained_clip(&leaf_clip).is_err());
         assert!(fixture.path.exists());
 
