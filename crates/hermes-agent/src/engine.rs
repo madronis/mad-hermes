@@ -521,6 +521,10 @@ pub struct TurnOutcome {
     pub final_response: String,
     /// Number of model calls, including an optional grace turn.
     pub iterations: usize,
+    /// Whether the turn finished with a normal final reply. A run that hit its
+    /// iteration limit and completed the tools-disabled grace handoff reports
+    /// `false` while still carrying the usable summary.
+    pub completed: bool,
     /// Token usage accrued during this turn only.
     pub usage: TokenUsage,
     /// Whether context compression ran during the turn.
@@ -536,6 +540,15 @@ pub struct TurnOutcome {
     /// changed this turn (the landed-write ledger; failed edits record
     /// nothing).
     pub landed_writes: Vec<PathBuf>,
+}
+
+impl TurnOutcome {
+    /// Whether a usable summary was written at the iteration limit rather than
+    /// failing or being interrupted.
+    #[must_use]
+    pub fn is_max_iteration_handoff(&self) -> bool {
+        !self.completed && !self.final_response.trim().is_empty()
+    }
 }
 
 /// Per-turn checkpoint state threaded through approval and tool execution.
@@ -1820,9 +1833,12 @@ impl AIAgent {
     ///
     /// Returns an error for an invalid snapshot, a missing session, or a storage failure.
     pub fn persist_session_tool_pin(&self, session_id: &SessionId) -> HermesResult<()> {
-        let pin = self
+        let mut pin = self
             .tool_runtime_for_session(session_id)
             .pin(crate::CRATE_VERSION)?;
+        if let hermes_storage::ToolPin::Snapshot(snapshot) = &mut pin {
+            snapshot.owed_output_schema = self.store.get_session_owed_output_schema(session_id)?;
+        }
         if self.store.set_session_tool_pin(session_id, Some(&pin))? {
             Ok(())
         } else {
@@ -2423,7 +2439,7 @@ impl AIAgent {
         if shape == ArchivePromptShape::Separate {
             annotations.apply(|| {
                 let prompt = self
-                    .render_system_prompt()
+                    .render_system_prompt_for_session(session_id)
                     .map_err(|error| error.to_string())?;
                 worker.store_prompt_after_commit(&prompt)
             });
@@ -2739,6 +2755,38 @@ impl AIAgent {
         self.create_session_with_parent(title, platform, None)
     }
 
+    /// Create a new root session for an explicit surface and render its
+    /// byte-stable system prompt with the matching prompt audience.
+    ///
+    /// A scripted single-shot surface marks the session as unattended so it
+    /// receives the shorter non-widening follow-through guidance.
+    pub fn new_session_with_surface(
+        &self,
+        title: &str,
+        platform: &str,
+        scripted_surface: bool,
+    ) -> HermesResult<SessionMetadata> {
+        self.create_session_record(
+            SessionId::generate(),
+            title,
+            platform,
+            None,
+            scripted_surface,
+        )
+    }
+
+    /// Create a root session with a caller-supplied identifier and surface
+    /// audience. Existing identifiers are never overwritten by this method.
+    pub fn create_session_with_id(
+        &self,
+        session_id: SessionId,
+        title: &str,
+        platform: &str,
+        scripted_surface: bool,
+    ) -> HermesResult<SessionMetadata> {
+        self.create_session_record(session_id, title, platform, None, scripted_surface)
+    }
+
     /// Ensure a caller-supplied session exists with the real rendered system
     /// prompt, creating it when absent.
     ///
@@ -2763,7 +2811,9 @@ impl AIAgent {
             created_at: now,
             updated_at: now,
         };
-        let mut system_message = Message::system(self.render_system_prompt()?);
+        let audience = self.prompt_audience_for_new_session(platform, None, false);
+        let mut system_message =
+            Message::system(self.render_system_prompt_for_audience(&audience)?);
         system_message.ensure_uid();
         let (metadata, created) = self
             .store
@@ -3160,6 +3210,7 @@ impl AIAgent {
     /// turn's pinned approval audience. Idle-session cleanup also releases that
     /// audience and every approval ledger entry owned by the session.
     pub fn evict_session_state(&self, session_id: &SessionId) {
+        self.delegations.clear_owed_output_schema(session_id);
         self.session_tool_runtimes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3249,6 +3300,7 @@ impl AIAgent {
     /// Delete a session from persistent storage and evict its in-memory state.
     pub fn delete_session(&self, session_id: &SessionId) -> HermesResult<bool> {
         let deleted = self.store.delete_session(session_id)?;
+        self.delegations.clear_owed_output_schema(session_id);
         self.evict_session_state(session_id);
         if deleted {
             self.clear_approval_audience(session_id);
@@ -4530,6 +4582,7 @@ impl AIAgent {
             session_id: session_id.clone(),
             final_response,
             iterations,
+            completed,
             usage,
             compressed,
             checkpoint: turn_checkpoint,
@@ -4592,11 +4645,33 @@ impl AIAgent {
         platform: &str,
         parent_session_id: Option<SessionId>,
     ) -> HermesResult<SessionMetadata> {
+        self.create_session_record(
+            SessionId::generate(),
+            title,
+            platform,
+            parent_session_id,
+            false,
+        )
+    }
+
+    fn create_session_record(
+        &self,
+        session_id: SessionId,
+        title: &str,
+        platform: &str,
+        parent_session_id: Option<SessionId>,
+        scripted_surface: bool,
+    ) -> HermesResult<SessionMetadata> {
         let now = OffsetDateTime::now_utc();
-        let mut system = Message::system(self.render_system_prompt()?);
+        let audience = self.prompt_audience_for_new_session(
+            platform,
+            parent_session_id.as_ref(),
+            scripted_surface,
+        );
+        let mut system = Message::system(self.render_system_prompt_for_audience(&audience)?);
         system.ensure_uid();
         let metadata = SessionMetadata {
-            id: SessionId::generate(),
+            id: session_id,
             title: title.to_owned(),
             platform: platform.to_owned(),
             provider: self.provider.name().to_owned(),
@@ -4639,11 +4714,11 @@ impl AIAgent {
     fn ensure_system_prompt(&self, session_id: &SessionId) -> HermesResult<()> {
         let mut messages = self.store.load_messages(session_id)?;
         if messages.is_empty() {
-            let mut system = Message::system(self.render_system_prompt()?);
+            let mut system = Message::system(self.render_system_prompt_for_session(session_id)?);
             system.ensure_uid();
             self.store.append_message(session_id, &system)?;
         } else if messages[0].role != Role::System {
-            let mut system = Message::system(self.render_system_prompt()?);
+            let mut system = Message::system(self.render_system_prompt_for_session(session_id)?);
             system.ensure_uid();
             let mut repaired = Vec::with_capacity(messages.len().saturating_add(1));
             repaired.push(system);
@@ -4663,12 +4738,12 @@ impl AIAgent {
     fn load_or_init_messages(&self, session_id: &SessionId) -> HermesResult<Vec<Message>> {
         let mut messages = self.store.load_messages(session_id)?;
         if messages.is_empty() {
-            let mut system = Message::system(self.render_system_prompt()?);
+            let mut system = Message::system(self.render_system_prompt_for_session(session_id)?);
             system.ensure_uid();
             self.store.append_message(session_id, &system)?;
             messages.push(system);
         } else if messages[0].role != Role::System {
-            let mut system = Message::system(self.render_system_prompt()?);
+            let mut system = Message::system(self.render_system_prompt_for_session(session_id)?);
             system.ensure_uid();
             let mut repaired = Vec::with_capacity(messages.len() + 1);
             repaired.push(system);
@@ -4718,15 +4793,57 @@ impl AIAgent {
         )
     }
 
-    /// Render the canonical system prompt for a new session.
-    fn render_system_prompt(&self) -> HermesResult<String> {
-        prompt::build_system_prompt_with_secrets(
+    /// Build the prompt audience for a session that is not stored yet.
+    fn prompt_audience_for_new_session(
+        &self,
+        platform: &str,
+        parent_session_id: Option<&SessionId>,
+        scripted_surface: bool,
+    ) -> prompt::PromptAudience {
+        let has_tools = parent_session_id.map_or_else(
+            || self.default_tool_runtime().has_tools(),
+            |parent| self.tool_runtime_for_session(parent).has_tools(),
+        );
+        prompt::PromptAudience::for_session(
+            self.current_model(),
+            Some(platform),
+            usize::from(parent_session_id.is_some()),
+            has_tools,
+        )
+        .with_unattended(scripted_surface)
+    }
+
+    /// Build the prompt audience from persisted session metadata and tools.
+    fn render_system_prompt_for_session(&self, session_id: &SessionId) -> HermesResult<String> {
+        let metadata = self.store.get_session(session_id)?;
+        let platform = metadata.as_ref().map(|value| value.platform.as_str());
+        let delegation_depth = usize::from(
+            metadata
+                .as_ref()
+                .is_some_and(|value| value.parent_session_id.is_some()),
+        );
+        let audience = prompt::PromptAudience::for_session(
+            self.current_model(),
+            platform,
+            delegation_depth,
+            self.tool_runtime_for_session(session_id).has_tools(),
+        );
+        self.render_system_prompt_for_audience(&audience)
+    }
+
+    /// Render the canonical system prompt for an explicit audience.
+    fn render_system_prompt_for_audience(
+        &self,
+        audience: &prompt::PromptAudience,
+    ) -> HermesResult<String> {
+        prompt::build_system_prompt_with_secrets_and_audience(
             &self.config.config,
             &self.config.home,
             &self.config.workspace_root,
             self.skills.as_ref(),
             self.store.as_ref(),
             Some(self.secrets.as_ref()),
+            audience,
         )
     }
 
@@ -11037,8 +11154,16 @@ mod tests {
             assert!(audiences.entries.contains_key(&retained));
         }
 
-        agent.evict_session_state(&evicted);
+        let owed = SessionId("evict-owed-schema".to_owned());
+        agent
+            .delegations
+            .remember_owed_output_schema(&owed, Some(&serde_json::json!({"type": "object"})));
+        assert!(agent.delegations.owed_output_schema(&owed).is_some());
 
+        agent.evict_session_state(&evicted);
+        agent.evict_session_state(&owed);
+
+        assert!(agent.delegations.owed_output_schema(&owed).is_none());
         let audiences = agent.approval_audiences.lock().unwrap();
         assert!(!audiences.entries.contains_key(&evicted));
         assert!(audiences.entries.contains_key(&retained));
@@ -13224,6 +13349,114 @@ mod tests {
         );
     }
 
+    #[test]
+    fn session_prompts_select_follow_through_by_family_platform_and_depth() {
+        let matched = format!(
+            "vendor/{}-next",
+            crate::model_guidance::FOLLOW_THROUGH_MODELS[0]
+        );
+        let excluded = format!(
+            "vendor/{}-next",
+            crate::model_guidance::UNATTENDED_DEFAULT_EXCLUDED_FAMILY
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedStubTool("probe")));
+        let mut config = HermesConfig::default();
+        config.model.clone_from(&matched);
+        config.toolsets.enabled = vec!["test".to_owned()];
+        let (agent, _dir) = agent_with_tools(config, registry, Vec::new());
+
+        let cli = agent.new_session("attended session", "cli").unwrap();
+        let prompt = agent.store.load_messages(&cli.id).unwrap()[0]
+            .content
+            .clone();
+        assert!(prompt.contains("is a request to fix it"), "{prompt}");
+        assert!(!prompt.contains("Do not widen it"), "{prompt}");
+        let scripted = agent
+            .new_session_with_surface("scripted session", "cli", true)
+            .unwrap();
+        let scripted_prompt = agent.store.load_messages(&scripted.id).unwrap()[0]
+            .content
+            .clone();
+        assert!(
+            scripted_prompt.contains("Do not widen it"),
+            "{scripted_prompt}"
+        );
+        assert!(
+            !scripted_prompt.contains("is a request to fix it"),
+            "{scripted_prompt}"
+        );
+        let forked = agent.fork_session(&cli.id, Some("forked session")).unwrap();
+        assert_eq!(
+            agent.store.load_messages(&forked.id).unwrap()[0].content,
+            prompt
+        );
+        for platform in ["cron", "subagent", "webhook", "msgraph_webhook"] {
+            let session = agent.new_session("unattended session", platform).unwrap();
+            let prompt = agent.store.load_messages(&session.id).unwrap()[0]
+                .content
+                .clone();
+            assert!(prompt.contains("Do not widen it"), "{platform}: {prompt}");
+            assert!(
+                !prompt.contains("is a request to fix it"),
+                "{platform}: {prompt}"
+            );
+        }
+        let api_client = agent.new_session("client session", "api_server").unwrap();
+        assert!(
+            agent.store.load_messages(&api_client.id).unwrap()[0]
+                .content
+                .contains("is a request to fix it")
+        );
+        let child = agent
+            .create_child_session("delegated child", "cli", &cli.id)
+            .unwrap();
+        let child_prompt = agent.store.load_messages(&child.id).unwrap()[0]
+            .content
+            .clone();
+        assert!(child_prompt.contains("Do not widen it"), "{child_prompt}");
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedStubTool("probe")));
+        let mut excluded_config = HermesConfig {
+            model: excluded,
+            ..Default::default()
+        };
+        excluded_config.toolsets.enabled = vec!["test".to_owned()];
+        let (excluded_agent, _dir1) =
+            agent_with_tools(excluded_config.clone(), registry, Vec::new());
+        let attended = excluded_agent
+            .new_session("excluded attended", "cli")
+            .unwrap();
+        assert!(
+            excluded_agent.store.load_messages(&attended.id).unwrap()[0]
+                .content
+                .contains("is a request to fix it")
+        );
+        let unattended = excluded_agent
+            .new_session("excluded unattended", "cron")
+            .unwrap();
+        assert!(
+            !excluded_agent.store.load_messages(&unattended.id).unwrap()[0]
+                .content
+                .contains("# Following through")
+        );
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NamedStubTool("probe")));
+        excluded_config
+            .agent
+            .upstream
+            .insert("tool_use_enforcement".to_owned(), serde_json::json!(true));
+        let (opted_in, _dir2) = agent_with_tools(excluded_config, registry, Vec::new());
+        let opted = opted_in.new_session("excluded opt-in", "cron").unwrap();
+        assert!(
+            opted_in.store.load_messages(&opted.id).unwrap()[0]
+                .content
+                .contains("Do not widen it")
+        );
+    }
+
     fn structured_schema() -> serde_json::Value {
         serde_json::json!({
             "type": "object",
@@ -13405,6 +13638,7 @@ mod tests {
             usage: TokenUsage::default(),
             ok: false,
             structured_output: None,
+            partial_response: None,
             checks: None,
         };
         let error =
@@ -13425,6 +13659,7 @@ mod tests {
             usage: TokenUsage::default(),
             ok: true,
             structured_output: None,
+            partial_response: None,
             checks: None,
         };
 

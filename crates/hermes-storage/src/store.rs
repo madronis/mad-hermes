@@ -38,7 +38,7 @@ use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history};
 use crate::models::{
     CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessageEnds,
     MessagePage, SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
-    ToolPin,
+    ToolPin, ToolSnapshotPin,
 };
 use crate::schema;
 
@@ -1701,6 +1701,87 @@ impl StateStore {
     pub fn get_session_tool_pin(&self, session_id: &SessionId) -> HermesResult<Option<ToolPin>> {
         let connection = self.lock()?;
         get_session_tool_pin_on(&connection, session_id)
+    }
+
+    /// Persist or clear the output schema an unfinished child session still owes.
+    ///
+    /// The schema is stored inside the session's frozen tool pin metadata, so
+    /// it survives process restarts without changing the database schema. A
+    /// missing session returns `false`; a legacy name-only pin without a
+    /// snapshot is rejected because it cannot carry the contract safely.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a legacy pin without snapshot metadata,
+    /// and a storage error when the transaction fails.
+    pub fn set_session_owed_output_schema(
+        &self,
+        session_id: &SessionId,
+        schema: Option<&serde_json::Value>,
+    ) -> HermesResult<bool> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let stored: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT tools FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .storage()?;
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let mut pin = match stored.as_deref() {
+            Some(encoded) => ToolPin::from_json(encoded)?,
+            None => ToolPin::Snapshot(ToolSnapshotPin {
+                version: String::new(),
+                tools: Vec::new(),
+                delegation_backend: None,
+                memory_provider_tool_names: None,
+                owed_output_schema: None,
+            }),
+        };
+        match &mut pin {
+            ToolPin::Snapshot(snapshot) => {
+                snapshot.owed_output_schema = schema.cloned();
+            }
+            ToolPin::Legacy(_) => {
+                return Err(HermesError::Validation(
+                    "session tool pin has no snapshot for delegated output schema".to_owned(),
+                ));
+            }
+        }
+        let encoded = pin.to_json()?;
+        transaction
+            .execute(
+                "UPDATE sessions SET tools = ?2 WHERE id = ?1",
+                params![session_id.as_str(), encoded],
+            )
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(true)
+    }
+
+    /// Read the output schema an unfinished child session still owes, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the read fails or the persisted pin is
+    /// malformed.
+    pub fn get_session_owed_output_schema(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<Option<serde_json::Value>> {
+        let Some(pin) = self.get_session_tool_pin(session_id)? else {
+            return Ok(None);
+        };
+        Ok(match pin {
+            ToolPin::Snapshot(snapshot) => snapshot.owed_output_schema,
+            ToolPin::Legacy(_) => None,
+        })
     }
 
     /// Look up a session by ID on the exact writer connection.

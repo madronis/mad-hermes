@@ -20,6 +20,7 @@ pub mod hooks;
 pub mod image_replay;
 pub mod inline_images;
 pub mod interceptor;
+pub mod model_guidance;
 pub mod native_video;
 pub mod observer;
 pub mod plan;
@@ -125,7 +126,10 @@ pub use prepared_compaction::{
     defer_for_running_prepared, deferred_prepared_send_decision, has_deferred_prepared_guard,
     scope_prepared_deferral,
 };
-pub use prompt::{DEFAULT_SKILL_INDEX_LIMIT, build_system_prompt, render_system_prompt};
+pub use prompt::{
+    DEFAULT_SKILL_INDEX_LIMIT, PromptAudience, build_system_prompt,
+    build_system_prompt_with_audience, render_system_prompt, render_system_prompt_with_audience,
+};
 pub use receipts::{
     CHECK_RECEIPT_NOTE, CheckReceipt, CheckReceiptStatus, CheckTranscriptCall, CheckTranscriptRow,
     MAX_CHECK_RECEIPT_FILES, MAX_CHECK_RECEIPT_PATH_CHARS, MAX_CHECK_RECEIPTS,

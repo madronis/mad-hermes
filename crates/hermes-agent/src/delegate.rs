@@ -26,7 +26,7 @@ use crate::compressor::format_child_brief;
 use crate::dispatch_receipts::{
     Admission, ClaimOutcome, DispatchReceipt, DispatchReceipts, ReceiptOwner,
 };
-use crate::engine::AIAgent;
+use crate::engine::{AIAgent, TurnOutcome};
 use crate::receipts::{self, SharedWorkspaceEntry, SubagentChecksSummary};
 
 /// Maximum number of subagent tasks accepted by one parallel delegation batch.
@@ -52,6 +52,9 @@ const MAX_CONCURRENT_SUBAGENTS_GLOBAL: usize = 32;
 
 /// Maximum number of direct subagent delegations running concurrently per parent session.
 const MAX_CONCURRENT_SUBAGENTS_PER_PARENT: usize = 8;
+
+/// Maximum in-memory owed output schema entries retained by one delegation registry.
+const MAX_OWED_OUTPUT_SCHEMAS: usize = 1_024;
 
 /// Maximum persisted ancestor hops inspected for a durable session stop.
 ///
@@ -169,6 +172,11 @@ pub struct SubagentOutcome {
     /// renders only `"<redacted>"` so logging an outcome cannot leak the
     /// structured payload.
     pub structured_output: Option<Value>,
+    /// Redacted, bounded partial answer preserved when a schema correction fails.
+    ///
+    /// The returned summary carries the validator error; this field keeps the
+    /// original answer evidence alongside it for the caller.
+    pub partial_response: Option<String>,
     /// Checks the child actually ran, read from its own tool results rather than
     /// its summary, together with the files it changed.
     ///
@@ -220,6 +228,7 @@ impl fmt::Debug for SubagentOutcome {
                 "structured_output",
                 &self.structured_output.as_ref().map(|_| "<redacted>"),
             )
+            .field("partial_response", &self.partial_response)
             .field("checks", &self.checks)
             .finish()
     }
@@ -602,6 +611,131 @@ fn schema_validation(message: &str) -> HermesError {
     HermesError::Validation(message.to_owned())
 }
 
+/// Human-readable text for one schema validation failure.
+fn schema_error_message(error: &HermesError) -> String {
+    match error {
+        HermesError::Validation(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Explicit machine-validated output contract block.
+fn output_contract_block(schema: &Value) -> String {
+    let schema_text = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+    format!(
+        "OUTPUT CONTRACT (machine-validated):\n\
+Your FINAL response must be ONLY the JSON value that validates against this JSON Schema - no prose before or after it, no code fence, no explanation. Anything else costs a correction turn and, if it fails again, is handed to the caller unvalidated.\n\
+{schema_text}"
+    )
+}
+
+/// Append the output contract to a child prompt or correction message.
+fn append_output_contract(context: &str, schema: &Value) -> String {
+    let block = output_contract_block(schema);
+    let base = context.trim_end();
+    if base.is_empty() {
+        block
+    } else {
+        format!("{base}\n\n{block}")
+    }
+}
+
+/// Single bounded correction message carrying the validation errors verbatim.
+fn build_schema_retry_message(errors: &[String]) -> String {
+    let error_block = errors
+        .iter()
+        .map(|error| format!("- {error}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Your previous final response was rejected by the output contract validator. Validation errors:\n\
+{error_block}\n\n\
+Reply with ONLY the corrected JSON object matching the OUTPUT CONTRACT schema from your task context. No prose, no explanations."
+    )
+}
+
+/// Result of validating a child answer with at most one correction turn.
+struct SchemaAttempt {
+    parsed: Result<Value, Vec<String>>,
+    retries: usize,
+}
+
+/// A failed or truncated turn is not a replacement answer, even when it gives
+/// provider error text; a usable iteration-limit summary is still an answer to
+/// correct.
+fn schema_answer_allows_retry(outcome: &TurnOutcome) -> bool {
+    outcome.completed || outcome.is_max_iteration_handoff()
+}
+
+/// Validate one child answer, sending at most one correction turn when it is an
+/// answer that fails the contract. A failed retry never replaces the original
+/// answer evidence.
+#[allow(clippy::too_many_arguments)]
+async fn validate_child_output_schema_with_retry(
+    agent: &AIAgent,
+    child_session_id: &SessionId,
+    schema: &Value,
+    outcome: &mut TurnOutcome,
+    max_iterations: usize,
+    depth: usize,
+    max_depth: usize,
+    cancel: &watch::Receiver<bool>,
+    token: &DelegateCancelToken,
+    secrets: Option<&SecretScope>,
+) -> SchemaAttempt {
+    let first_text = outcome.final_response.clone();
+    let first_error = match validate_subagent_output_schema(&first_text, schema) {
+        Ok(parsed) => {
+            return SchemaAttempt {
+                parsed: Ok(parsed),
+                retries: 0,
+            };
+        }
+        Err(error) => schema_error_message(&error),
+    };
+    if first_text.trim().is_empty()
+        || first_text.trim_start().starts_with("BLOCKED:")
+        || !schema_answer_allows_retry(outcome)
+    {
+        return SchemaAttempt {
+            parsed: Err(vec![first_error]),
+            retries: 0,
+        };
+    }
+
+    let retry_prompt = Redactor::redact_text(
+        &append_output_contract(&build_schema_retry_message(&[first_error]), schema),
+        secrets,
+    );
+    let retry_future = agent.run_turn_with_delegation_limit(
+        child_session_id,
+        &retry_prompt,
+        token.subscribe(),
+        max_iterations.max(1),
+        depth,
+        max_depth,
+    );
+    match await_child_turn(retry_future, cancel.clone(), token).await {
+        Ok(retry_outcome) => {
+            outcome.usage.add_assign(retry_outcome.usage);
+            let retry_text = retry_outcome.final_response;
+            if retry_outcome.completed && !retry_text.trim().is_empty() {
+                outcome.final_response = retry_text;
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                child_session_id = %child_session_id,
+                error = %Redactor::redact_text(&error.to_string(), secrets),
+                "subagent schema-retry turn failed"
+            );
+        }
+    }
+    let parsed = validate_subagent_output_schema(&outcome.final_response, schema)
+        .map_err(|error| vec![schema_error_message(&error)]);
+    SchemaAttempt { parsed, retries: 1 }
+}
+
 /// Result of committing one parent-session stop and interrupting its descendants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationStop {
@@ -642,6 +776,45 @@ impl DeliveryGate {
     }
 }
 
+/// Bounded FIFO map of output schemas owed by unfinished child sessions.
+#[derive(Debug, Default)]
+struct OwedOutputSchemas {
+    entries: HashMap<SessionId, Value>,
+    order: VecDeque<SessionId>,
+}
+
+impl OwedOutputSchemas {
+    fn insert(&mut self, child_session_id: SessionId, schema: Value) {
+        if let Some(existing) = self.entries.get_mut(&child_session_id) {
+            *existing = schema;
+            return;
+        }
+        while self.entries.len() >= MAX_OWED_OUTPUT_SCHEMAS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(child_session_id.clone());
+        self.entries.insert(child_session_id, schema);
+    }
+
+    fn remove(&mut self, child_session_id: &SessionId) {
+        if self.entries.remove(child_session_id).is_some() {
+            self.order.retain(|id| id != child_session_id);
+        }
+    }
+
+    fn get(&self, child_session_id: &SessionId) -> Option<&Value> {
+        self.entries.get(child_session_id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Live child lineage and per-parent delivery synchronization for one agent.
 #[derive(Debug)]
 pub(crate) struct DelegateRegistry {
@@ -652,6 +825,8 @@ pub(crate) struct DelegateRegistry {
     /// root ancestor of any active delegation can always be found.
     parent_of: Mutex<HashMap<SessionId, SessionId>>,
     delivery_gates: Mutex<HashMap<SessionId, Weak<DeliveryGate>>>,
+    /// Output schema an unfinished child still owes on its next continuation.
+    owed_output_schemas: Mutex<OwedOutputSchemas>,
     max_concurrent_global: usize,
     max_concurrent_per_parent: usize,
 }
@@ -663,6 +838,7 @@ impl Default for DelegateRegistry {
             running: Mutex::new(HashMap::new()),
             parent_of: Mutex::new(HashMap::new()),
             delivery_gates: Mutex::new(HashMap::new()),
+            owed_output_schemas: Mutex::new(OwedOutputSchemas::default()),
             max_concurrent_global: MAX_CONCURRENT_SUBAGENTS_GLOBAL,
             max_concurrent_per_parent: MAX_CONCURRENT_SUBAGENTS_PER_PARENT,
         }
@@ -677,6 +853,32 @@ impl DelegateRegistry {
             max_concurrent_per_parent,
             ..Self::default()
         }
+    }
+
+    /// Remember (or clear) the in-memory output schema an unfinished child owes.
+    pub(crate) fn remember_owed_output_schema(
+        &self,
+        child_session_id: &SessionId,
+        schema: Option<&Value>,
+    ) {
+        let mut owed = lock_unpoisoned(&self.owed_output_schemas);
+        if let Some(schema) = schema {
+            owed.insert(child_session_id.clone(), schema.clone());
+        } else {
+            owed.remove(child_session_id);
+        }
+    }
+
+    /// Drop one session's in-memory owed output schema entry.
+    pub(crate) fn clear_owed_output_schema(&self, child_session_id: &SessionId) {
+        lock_unpoisoned(&self.owed_output_schemas).remove(child_session_id);
+    }
+
+    /// Return the output schema a continued child still owes, when unfinished.
+    pub(crate) fn owed_output_schema(&self, child_session_id: &SessionId) -> Option<Value> {
+        lock_unpoisoned(&self.owed_output_schemas)
+            .get(child_session_id)
+            .cloned()
     }
 
     pub(crate) fn delivery_gate(&self, parent_session_id: &SessionId) -> Arc<DeliveryGate> {
@@ -2054,6 +2256,21 @@ where
     A: AsRef<AIAgent>,
     P: IntoSessionId,
 {
+    let agent_ref = agent.as_ref();
+    let owed_output_schema =
+        if let Some(schema) = agent_ref.delegations().owed_output_schema(child_session_id) {
+            Some(schema)
+        } else {
+            let stored = agent_ref
+                .store_handle()
+                .get_session_owed_output_schema(child_session_id)?;
+            if let Some(schema) = stored.as_ref() {
+                agent_ref
+                    .delegations()
+                    .remember_owed_output_schema(child_session_id, Some(schema));
+            }
+            stored
+        };
     run_subagent_gated_with_secrets(
         agent,
         parent_session_id,
@@ -2061,7 +2278,7 @@ where
             role: "continued subagent".to_owned(),
             prompt: prompt.to_owned(),
             max_iterations,
-            output_schema: None,
+            output_schema: owed_output_schema,
         },
         depth,
         max_depth,
@@ -2073,6 +2290,25 @@ where
     )
     .await
 }
+
+/// Remember an unfinished child's owed output schema both in memory and in its
+/// persisted session metadata so a fresh agent still enforces the contract.
+fn persist_owed_output_schema(
+    agent: &AIAgent,
+    child_session_id: &SessionId,
+    schema: Option<&Value>,
+) -> HermesResult<()> {
+    agent
+        .store_handle()
+        .set_session_owed_output_schema(child_session_id, schema)?;
+    agent
+        .delegations()
+        .remember_owed_output_schema(child_session_id, schema);
+    Ok(())
+}
+
+type ChildTurnResult =
+    Result<(TurnOutcome, Option<Value>), (HermesError, TokenUsage, Option<String>)>;
 
 /// [`run_subagent_with_secrets`] with a prompt-cache cohort release signal and
 /// an optional held dispatch claim.
@@ -2146,12 +2382,22 @@ where
         spawn_first_response_watcher(agent, &child_session_id, signal);
     }
 
+    if let Some(schema) = spec.output_schema.as_ref() {
+        persist_owed_output_schema(agent, &child_session_id, Some(schema))?;
+    }
+
     // The turn stores its input as the child's user message, so the role and
     // the prompt are redacted here - before the transcript, not after - to keep
     // a scoped or shape-matching credential out of the child session rows.
-    let child_prompt =
-        Redactor::redact_text(&build_child_prompt(&spec.role, &spec.prompt), secrets);
-    let result = await_child_turn(
+    let child_prompt = {
+        let brief = build_child_prompt(&spec.role, &spec.prompt);
+        let with_contract = match spec.output_schema.as_ref() {
+            Some(schema) => append_output_contract(&brief, schema),
+            None => brief,
+        };
+        Redactor::redact_text(&with_contract, secrets)
+    };
+    let first_turn = await_child_turn(
         agent.run_turn_with_delegation_limit(
             &child_session_id,
             &child_prompt,
@@ -2165,23 +2411,71 @@ where
     )
     .await;
 
-    let result = match result {
-        Ok(outcome) => match spec.output_schema.as_ref() {
-            Some(schema) => {
-                match validate_subagent_output_schema(&outcome.final_response, schema) {
-                    Ok(mut parsed) => {
-                        // Validate raw JSON first, then redact the parsed string
-                        // leaves and keys without changing the payload structure.
-                        redact_json_value(&mut parsed, secrets, MAX_OUTPUT_SCHEMA_DEPTH);
-                        Ok((outcome, Some(parsed)))
+    let mut first_completed = false;
+    let result: ChildTurnResult = match first_turn {
+        Ok(mut outcome) => {
+            first_completed = outcome.completed;
+            match spec.output_schema.as_ref() {
+                Some(schema) => {
+                    let attempt = validate_child_output_schema_with_retry(
+                        agent,
+                        &child_session_id,
+                        schema,
+                        &mut outcome,
+                        spec.max_iterations.max(1),
+                        depth.saturating_add(1),
+                        max_depth,
+                        &cancel,
+                        &token,
+                        secrets,
+                    )
+                    .await;
+                    tracing::debug!(
+                        child_session_id = %child_session_id,
+                        retries = attempt.retries,
+                        "subagent output schema validated"
+                    );
+                    match attempt.parsed {
+                        Ok(mut parsed) => {
+                            // Validate raw JSON first, then redact the parsed string
+                            // leaves and keys without changing the payload structure.
+                            redact_json_value(&mut parsed, secrets, MAX_OUTPUT_SCHEMA_DEPTH);
+                            Ok((outcome, Some(parsed)))
+                        }
+                        Err(errors) => {
+                            let partial_response = if outcome.final_response.trim().is_empty() {
+                                None
+                            } else {
+                                Some(format_subagent_summary(&outcome.final_response, secrets))
+                            };
+                            Err((
+                                schema_validation(&errors.join("; ")),
+                                outcome.usage,
+                                partial_response,
+                            ))
+                        }
                     }
-                    Err(error) => Err((error, outcome.usage)),
                 }
+                None => Ok((outcome, None)),
             }
-            None => Ok((outcome, None)),
-        },
-        Err(error) => Err((error, TokenUsage::default())),
+        }
+        Err(error) => Err((error, TokenUsage::default(), None)),
     };
+    if let Some(schema) = spec.output_schema.as_ref() {
+        let delivered = first_completed && matches!(&result, Ok((_, Some(_))));
+        let persisted = if delivered {
+            persist_owed_output_schema(agent, &child_session_id, None)
+        } else {
+            persist_owed_output_schema(agent, &child_session_id, Some(schema))
+        };
+        if let Err(error) = persisted {
+            tracing::warn!(
+                child_session_id = %child_session_id,
+                error = %Redactor::redact_text(&error.to_string(), secrets),
+                "failed to persist subagent owed output schema"
+            );
+        }
+    }
 
     // Best effort: receipts describe what the child actually ran, read from its
     // persisted tool results rather than its summary. Extraction never changes a
@@ -2228,11 +2522,18 @@ where
                 usage: outcome.usage,
                 ok: true,
                 structured_output,
+                partial_response: None,
                 checks,
             })
         }
-        Err((error, usage)) => {
-            let summary = format_subagent_summary(&error.to_string(), secrets);
+        Err((error, usage, partial_response)) => {
+            let error_summary = format_subagent_summary(&error.to_string(), secrets);
+            let summary = match partial_response.as_deref() {
+                Some(partial) if !partial.trim().is_empty() => {
+                    format!("{error_summary}\n\nPartial answer preserved:\n{partial}")
+                }
+                _ => error_summary,
+            };
             if let Err(record_error) = record_failure_transcript(
                 agent,
                 &child_session_id,
@@ -2273,6 +2574,7 @@ where
                 usage,
                 ok: false,
                 structured_output: None,
+                partial_response,
                 checks,
             })
         }
@@ -2449,6 +2751,9 @@ fn continue_child_session(
 /// as a child the parent never drove. A deletion that fails is reported but
 /// never replaces the refusal the caller is already returning.
 fn discard_child_session(agent: &AIAgent, child_session_id: &SessionId) {
+    agent
+        .delegations()
+        .clear_owed_output_schema(child_session_id);
     if let Err(error) = agent.store_handle().delete_session(child_session_id) {
         tracing::warn!(
             child_session_id = %child_session_id,
@@ -2652,6 +2957,7 @@ fn receipted_outcome(receipt: DispatchReceipt) -> SubagentOutcome {
         usage: TokenUsage::default(),
         ok: receipt.ok,
         structured_output: None,
+        partial_response: None,
         checks: None,
     }
 }
@@ -2900,6 +3206,7 @@ mod tests {
     use hermes_skills::SkillManager;
     use hermes_terminal::{BackgroundProcessRegistry, ExecOutput, ExecRequest, TerminalBackend};
     use hermes_tools::registry::ToolRegistry;
+    use hermes_tools::trait_def::{Tool, ToolContext, ToolResult};
 
     use super::*;
     use crate::compressor::extract_child_brief;
@@ -3430,6 +3737,30 @@ mod tests {
         parallel_harness_with_provider(provider)
     }
 
+    fn fresh_agent_for_harness(
+        harness: &ParallelHarness,
+        provider: Arc<dyn LlmProvider>,
+    ) -> Arc<AIAgent> {
+        let agent_config = harness.agent.agent_config().clone();
+        let skills = Arc::new(SkillManager::new(&agent_config.home, Vec::new()));
+        let background = Arc::new(BackgroundProcessRegistry::new(&agent_config.workspace_root));
+        Arc::new(
+            AIAgent::new(
+                agent_config,
+                provider,
+                Arc::new(ToolRegistry::new()),
+                Arc::clone(&harness.store),
+                skills,
+                Arc::new(SecretScope::in_memory()),
+                Arc::new(AllowAllApprovalHandler),
+                Arc::new(TestTerminal),
+                background,
+                Vec::new(),
+            )
+            .unwrap(),
+        )
+    }
+
     fn schema_harness(
         response: &str,
     ) -> (ParallelHarness, Arc<hermes_providers::types::MockProvider>) {
@@ -3446,7 +3777,79 @@ mod tests {
         (harness, provider)
     }
 
+    struct ProbeTool;
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait::async_trait]
+    impl Tool for ProbeTool {
+        fn name(&self) -> &str {
+            "probe"
+        }
+
+        fn description(&self) -> &str {
+            "Synthetic probe tool."
+        }
+
+        fn toolset(&self) -> &str {
+            "test"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "additionalProperties": true})
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> HermesResult<ToolResult> {
+            Ok(ToolResult::ok("probed"))
+        }
+    }
+
+    fn schema_chat_response(text: &str) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(text, None, Vec::new()),
+            usage: TokenUsage::default(),
+            finish_reason: "stop".to_owned(),
+            model: "schema-model".to_owned(),
+        }
+    }
+
+    fn schema_tool_call_response(call_id: &str) -> ChatResponse {
+        ChatResponse {
+            message: Message::assistant(
+                "checking",
+                None,
+                vec![hermes_core::ToolCall {
+                    id: call_id.to_owned(),
+                    name: "probe".to_owned(),
+                    arguments: json!({}),
+                }],
+            ),
+            usage: TokenUsage::default(),
+            finish_reason: "tool_calls".to_owned(),
+            model: "schema-model".to_owned(),
+        }
+    }
+
+    fn last_user_text(request: &ChatRequest) -> String {
+        request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map_or_else(String::new, |message| message.content.clone())
+    }
+
     fn parallel_harness_with_provider(provider: Arc<dyn LlmProvider>) -> ParallelHarness {
+        parallel_harness_with_registry_provider(provider, ToolRegistry::new())
+    }
+
+    fn parallel_harness_with_registry_provider(
+        provider: Arc<dyn LlmProvider>,
+        registry: ToolRegistry,
+    ) -> ParallelHarness {
         let dir = tempfile::tempdir().unwrap();
         let home = hermes_core::HermesHome::new(dir.path().join("home"), "default").unwrap();
         home.ensure_layout().unwrap();
@@ -3456,16 +3859,18 @@ mod tests {
         let skills = Arc::new(SkillManager::new(&home, Vec::new()));
         let terminal: Arc<dyn TerminalBackend> = Arc::new(TestTerminal);
         let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
+        let mut config = hermes_core::HermesConfig::default();
+        config.toolsets.enabled = vec!["test".to_owned()];
         let agent = Arc::new(
             AIAgent::new(
                 AgentConfig {
-                    config: hermes_core::HermesConfig::default(),
+                    config,
                     context_window: 128_000,
                     workspace_root: workspace,
                     home: home.clone(),
                 },
                 provider,
-                Arc::new(ToolRegistry::new()),
+                Arc::new(registry),
                 Arc::clone(&store),
                 skills,
                 Arc::new(SecretScope::in_memory()),
@@ -4344,6 +4749,409 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_retry_corrects_invalid_answer_and_pastes_contract_again() {
+        let provider = Arc::new(hermes_providers::types::MockProvider::new(vec![
+            schema_chat_response("prose only"),
+            schema_chat_response(r#"{"count":3}"#),
+        ]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let harness = parallel_harness_with_provider(provider_dyn);
+        let parent = harness.agent.new_session("Retry parent", "cli").unwrap();
+        let mut spec = parallel_spec(0);
+        spec.output_schema = Some(json!({
+            "type": "object",
+            "required": ["count"],
+            "properties": {"count": {"type": "integer"}}
+        }));
+
+        let outcome = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id,
+            spec,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.ok, "{}", outcome.summary);
+        assert_eq!(outcome.structured_output, Some(json!({"count": 3})));
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            last_user_text(&requests[0]).contains("OUTPUT CONTRACT (machine-validated):"),
+            "{}",
+            last_user_text(&requests[0])
+        );
+        let retry_prompt = last_user_text(&requests[1]);
+        assert!(
+            retry_prompt.contains("rejected by the output contract validator"),
+            "{retry_prompt}"
+        );
+        assert!(
+            retry_prompt.contains("OUTPUT CONTRACT (machine-validated):"),
+            "{retry_prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_schema_retry_preserves_partial_answer_and_original_error() {
+        let provider = Arc::new(hermes_providers::types::MockProvider::new(vec![
+            schema_chat_response("partial answer"),
+        ]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let harness = parallel_harness_with_provider(provider_dyn);
+        let parent = harness
+            .agent
+            .new_session("Retry fail parent", "cli")
+            .unwrap();
+        let mut spec = parallel_spec(0);
+        spec.output_schema = Some(json!({}));
+
+        let outcome = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id,
+            spec,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.ok);
+        assert!(outcome.structured_output.is_none());
+        assert!(
+            outcome.summary.contains("not valid JSON"),
+            "{}",
+            outcome.summary
+        );
+        assert!(
+            outcome.summary.contains("partial answer"),
+            "{}",
+            outcome.summary
+        );
+        assert_eq!(outcome.partial_response.as_deref(), Some("partial answer"));
+        assert!(
+            !outcome.summary.contains("no queued response"),
+            "{}",
+            outcome.summary
+        );
+        assert_eq!(provider.recorded_requests().len(), 2);
+        let messages = harness
+            .store
+            .load_messages(&outcome.child_session_id)
+            .unwrap();
+        assert!(
+            messages.iter().any(|message| {
+                message.role == Role::Assistant && message.content.contains("partial answer")
+            }),
+            "the original answer must stay in the transcript"
+        );
+    }
+
+    #[tokio::test]
+    async fn restarted_agent_still_enforces_unfinished_child_output_schema() {
+        let schema = json!({
+            "type": "object",
+            "required": ["count"],
+            "properties": {"count": {"type": "integer"}}
+        });
+        let provider = Arc::new(hermes_providers::types::MockProvider::new(vec![
+            schema_chat_response("partial answer"),
+            schema_chat_response("still not json"),
+        ]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let harness = parallel_harness_with_provider(provider_dyn);
+        let parent = harness.agent.new_session("Restart parent", "cli").unwrap();
+        let mut spec = parallel_spec(0);
+        spec.output_schema = Some(schema.clone());
+        let first = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            spec,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(!first.ok);
+        assert_eq!(provider.recorded_requests().len(), 2);
+        assert_eq!(
+            harness
+                .store
+                .get_session_owed_output_schema(&first.child_session_id)
+                .unwrap(),
+            Some(schema)
+        );
+
+        let restarted_provider = Arc::new(hermes_providers::types::MockProvider::new(vec![
+            schema_chat_response("continued prose"),
+            schema_chat_response(r#"{"count":2}"#),
+        ]));
+        let restarted_dyn: Arc<dyn LlmProvider> = restarted_provider.clone();
+        let restarted = fresh_agent_for_harness(&harness, restarted_dyn);
+        assert!(
+            restarted
+                .delegations()
+                .owed_output_schema(&first.child_session_id)
+                .is_none(),
+            "the fresh registry starts empty and must reload persisted state"
+        );
+        let continued = continue_subagent_in_workspace(
+            Arc::clone(&restarted),
+            parent.id,
+            &first.child_session_id,
+            "go on",
+            2,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(continued.ok, "{}", continued.summary);
+        assert_eq!(continued.structured_output, Some(json!({"count": 2})));
+        let requests = restarted_provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            last_user_text(&requests[0]).contains("OUTPUT CONTRACT (machine-validated):"),
+            "{}",
+            last_user_text(&requests[0])
+        );
+        assert!(
+            last_user_text(&requests[1]).contains("rejected by the output contract validator"),
+            "{}",
+            last_user_text(&requests[1])
+        );
+        assert_eq!(
+            harness
+                .store
+                .get_session_owed_output_schema(&first.child_session_id)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn owed_output_schema_map_evicts_oldest_and_clears_explicitly() {
+        let registry = DelegateRegistry::default();
+        let schema = json!({"type": "object"});
+        for index in 0..=MAX_OWED_OUTPUT_SCHEMAS {
+            let child = SessionId(format!("owed-{index}"));
+            registry.remember_owed_output_schema(&child, Some(&schema));
+        }
+        assert_eq!(
+            lock_unpoisoned(&registry.owed_output_schemas).len(),
+            MAX_OWED_OUTPUT_SCHEMAS
+        );
+        assert!(
+            registry
+                .owed_output_schema(&SessionId("owed-0".to_owned()))
+                .is_none()
+        );
+        assert!(
+            registry
+                .owed_output_schema(&SessionId(format!("owed-{MAX_OWED_OUTPUT_SCHEMAS}")))
+                .is_some()
+        );
+        registry.clear_owed_output_schema(&SessionId("owed-1".to_owned()));
+        assert!(
+            registry
+                .owed_output_schema(&SessionId("owed-1".to_owned()))
+                .is_none()
+        );
+        registry.remember_owed_output_schema(
+            &SessionId("owed-2".to_owned()),
+            Some(&json!({"type": "string"})),
+        );
+        assert_eq!(
+            registry.owed_output_schema(&SessionId("owed-2".to_owned())),
+            Some(json!({"type": "string"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_blocked_report_skips_the_schema_retry_turn() {
+        let provider = Arc::new(hermes_providers::types::MockProvider::new(vec![
+            schema_chat_response("BLOCKED: could not confirm the last write"),
+        ]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let harness = parallel_harness_with_provider(provider_dyn);
+        let parent = harness.agent.new_session("Blocked parent", "cli").unwrap();
+        let mut spec = parallel_spec(0);
+        spec.output_schema = Some(json!({}));
+
+        let outcome = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id,
+            spec,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.ok);
+        assert!(
+            outcome.summary.contains("not valid JSON"),
+            "{}",
+            outcome.summary
+        );
+        assert_eq!(provider.recorded_requests().len(), 1);
+        let messages = harness
+            .store
+            .load_messages(&outcome.child_session_id)
+            .unwrap();
+        assert!(messages.iter().any(|message| {
+            message.role == Role::Assistant && message.content.starts_with("BLOCKED:")
+        }));
+    }
+
+    #[tokio::test]
+    async fn finished_structured_answer_is_not_revalidated_on_continue() {
+        let provider = Arc::new(hermes_providers::types::MockProvider::new(vec![
+            schema_chat_response(r#"{"count":1}"#),
+            schema_chat_response("three of them"),
+        ]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let harness = parallel_harness_with_provider(provider_dyn);
+        let parent = harness.agent.new_session("Finished parent", "cli").unwrap();
+        let mut spec = parallel_spec(0);
+        spec.output_schema = Some(json!({
+            "type": "object",
+            "required": ["count"],
+            "properties": {"count": {"type": "integer"}}
+        }));
+
+        let first = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            spec,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(first.ok, "{}", first.summary);
+        assert_eq!(first.structured_output, Some(json!({"count": 1})));
+        assert_eq!(provider.recorded_requests().len(), 1);
+        assert!(
+            harness
+                .agent
+                .delegations()
+                .owed_output_schema(&first.child_session_id)
+                .is_none()
+        );
+
+        let continued = continue_subagent_in_workspace(
+            Arc::clone(&harness.agent),
+            parent.id,
+            &first.child_session_id,
+            "go on",
+            2,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+
+        assert!(continued.ok, "{}", continued.summary);
+        assert!(continued.structured_output.is_none());
+        assert!(
+            continued.summary.contains("three of them"),
+            "{}",
+            continued.summary
+        );
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(last_user_text(&requests[1]).contains("go on"));
+        assert!(!last_user_text(&requests[1]).contains("OUTPUT CONTRACT"));
+    }
+
+    #[tokio::test]
+    async fn iteration_limit_structured_answer_is_corrected_on_first_run_and_continue() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ProbeTool));
+        let provider = Arc::new(hermes_providers::types::MockProvider::new(vec![
+            schema_tool_call_response("probe-call-1"),
+            schema_chat_response("still counting"),
+            schema_chat_response(r#"{"count":1}"#),
+            schema_tool_call_response("probe-call-2"),
+            schema_chat_response("three of them"),
+            schema_chat_response(r#"{"count":3}"#),
+        ]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let harness = parallel_harness_with_registry_provider(provider_dyn, registry);
+        let parent = harness.agent.new_session("Limit parent", "cli").unwrap();
+        let mut spec = parallel_spec(0);
+        spec.max_iterations = 1;
+        spec.output_schema = Some(json!({
+            "type": "object",
+            "required": ["count"],
+            "properties": {"count": {"type": "integer"}}
+        }));
+
+        let first = run_subagent(
+            Arc::clone(&harness.agent),
+            parent.id.clone(),
+            spec,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(first.ok, "{}", first.summary);
+        assert_eq!(first.structured_output, Some(json!({"count": 1})));
+        assert!(
+            harness
+                .agent
+                .delegations()
+                .owed_output_schema(&first.child_session_id)
+                .is_some()
+        );
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            last_user_text(&requests[2]).contains("rejected by the output contract validator"),
+            "{}",
+            last_user_text(&requests[2])
+        );
+
+        let continued = continue_subagent_in_workspace(
+            Arc::clone(&harness.agent),
+            parent.id,
+            &first.child_session_id,
+            "go on",
+            1,
+            0,
+            2,
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        assert!(continued.ok, "{}", continued.summary);
+        assert_eq!(continued.structured_output, Some(json!({"count": 3})));
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 6);
+        let retry_prompt = last_user_text(&requests[5]);
+        assert!(
+            retry_prompt.contains("rejected by the output contract validator"),
+            "{retry_prompt}"
+        );
+        assert!(
+            retry_prompt.contains("OUTPUT CONTRACT (machine-validated):"),
+            "{retry_prompt}"
+        );
+    }
+
+    #[tokio::test]
     async fn parallel_delegation_rejects_invalid_batches_before_spawning() {
         let harness = parallel_harness();
         let parent = harness.agent.new_session("Parallel parent", "cli").unwrap();
@@ -4452,6 +5260,7 @@ mod tests {
                         usage: TokenUsage::default(),
                         ok: true,
                         structured_output: None,
+                        partial_response: None,
                         checks: None,
                     }),
                 )
@@ -4543,6 +5352,7 @@ mod tests {
                 "note": secret,
                 "nested": {"api_key": "ak-plain-value"},
             })),
+            partial_response: None,
             checks: None,
         };
         let rendered = format!("{outcome:?}");
@@ -4597,6 +5407,7 @@ mod tests {
             usage: TokenUsage::default(),
             ok: true,
             structured_output: None,
+            partial_response: None,
             checks,
         }
     }
