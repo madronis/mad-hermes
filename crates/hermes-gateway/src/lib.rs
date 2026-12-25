@@ -11,6 +11,7 @@ pub mod acp;
 pub mod adapters;
 pub(crate) mod api_server;
 pub mod change_notice;
+pub mod compress_lane;
 pub mod compression_lock;
 pub mod dashboard_api;
 pub mod detached;
@@ -55,6 +56,7 @@ pub use change_notice::{
     filter_session_listing, has_lineage_transition, include_session_in_listing,
     is_tree_excluded_worker, watch_session_sig,
 };
+pub use compress_lane::{CompressLanes, LaneFrame, starts_compress};
 pub use compression_lock::{
     CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
     ConstHoldBudget, DECISION_PROBE_TIMEOUT, DEFAULT_TURN_HOLD_BUDGET, DetachedHygiene,
