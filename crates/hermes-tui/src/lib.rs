@@ -13,6 +13,7 @@ pub mod render;
 pub mod runner;
 pub mod schedule_card;
 pub mod state;
+pub mod stream_output;
 pub mod theme;
 pub mod widgets;
 
@@ -21,6 +22,7 @@ pub use reasoning::*;
 pub use render::*;
 pub use runner::*;
 pub use state::*;
+pub use stream_output::*;
 pub use theme::*;
 pub use widgets::*;
 
