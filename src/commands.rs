@@ -193,7 +193,7 @@ async fn run_chat(
     // conflicting `global = true` option is parsed before the subcommand
     // (`hermes -p a chat -q b`, including the `--oneshot` / `-z` aliases), so
     // re-check the combination here.
-    if cli.prompt.is_some() && arguments.is_some_and(|args| args.query.is_some()) {
+    if cli.headless_prompt().is_some() && arguments.is_some_and(|args| args.query.is_some()) {
         return Err(HermesError::Validation(
             "cannot combine --prompt with chat -q/--query".to_owned(),
         ));
@@ -214,8 +214,7 @@ async fn run_chat_loaded(
         (arguments.session.as_deref(), arguments.title.as_deref())
     });
     let prompt = cli
-        .prompt
-        .as_deref()
+        .headless_prompt()
         .or_else(|| arguments.and_then(|args| args.query.as_deref()));
 
     if let Some(prompt) = prompt {
@@ -225,15 +224,13 @@ async fn run_chat_loaded(
             ));
         }
         let runtime = environment.build_agent(cli).await?;
-        let workspace_root = runtime.agent.agent_config().workspace_root.clone();
         let session = ensure_session(
             &runtime.agent,
             &runtime.store,
             session_id,
             title,
             "cli",
-            &runtime.config,
-            &workspace_root,
+            cli.scripted_surface(),
         )?;
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let cancel_check = cancel_rx.clone();
@@ -284,15 +281,13 @@ async fn run_chat_loaded(
         let runtime = environment
             .build_agent_with_approval(cli, approval_handler)
             .await?;
-        let workspace_root = runtime.agent.agent_config().workspace_root.clone();
         let session = ensure_session(
             &runtime.agent,
             &runtime.store,
             session_id,
             title,
             "cli",
-            &runtime.config,
-            &workspace_root,
+            false,
         )?;
         let state = initial_tui_state(
             &environment.home,
@@ -1875,7 +1870,7 @@ async fn run_cron_loaded(
         .with_secret_scope((*environment.secrets).clone());
     match command {
         CronCommand::Add { name, schedule } => {
-            let prompt = cli.prompt.as_deref().ok_or_else(|| {
+            let prompt = cli.headless_prompt().ok_or_else(|| {
                 HermesError::Validation("cron add requires --prompt <TEXT>".to_owned())
             })?;
             let normalized = parse_schedule_input(schedule)?;

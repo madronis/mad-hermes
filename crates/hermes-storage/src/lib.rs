@@ -229,6 +229,7 @@ mod tests {
             })],
             delegation_backend: Some("local".to_owned()),
             memory_provider_tool_names: Some(vec!["mem_recall".to_owned()]),
+            owed_output_schema: None,
         });
         assert!(store.set_session_tool_pin(&session_id, Some(&pin)).unwrap());
         assert_eq!(

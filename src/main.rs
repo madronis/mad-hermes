@@ -70,15 +70,18 @@ pub(crate) struct Cli {
     pub(crate) json: bool,
 
     /// Run one headless prompt, or provide the prompt for `cron add`.
-    #[arg(
-        short = 'p',
-        long,
-        visible_alias = "oneshot",
-        visible_short_alias = 'z',
-        global = true,
-        value_name = "TEXT"
-    )]
+    #[arg(short = 'p', long, global = true, value_name = "TEXT")]
     pub(crate) prompt: Option<String>,
+
+    /// Run one unattended scripted prompt (`-z`/`--oneshot`) and exit.
+    #[arg(
+        short = 'z',
+        long = "oneshot",
+        global = true,
+        value_name = "TEXT",
+        conflicts_with = "prompt"
+    )]
+    pub(crate) scripted_prompt: Option<String>,
 
     /// Override the tool approval policy for this invocation.
     #[arg(long, global = true, value_enum, value_name = "MODE")]
@@ -90,6 +93,17 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    /// Return the headless prompt from either `--prompt` or the unattended
+    /// `-z`/`--oneshot` scripted surface.
+    pub(crate) fn headless_prompt(&self) -> Option<&str> {
+        self.scripted_prompt.as_deref().or(self.prompt.as_deref())
+    }
+
+    /// Whether `-z`/`--oneshot` selected the unattended scripted surface.
+    pub(crate) fn scripted_surface(&self) -> bool {
+        self.scripted_prompt.is_some()
+    }
+
     /// Return whether color output is disabled via `--no-color` or a non-empty `NO_COLOR` env var.
     pub(crate) fn effective_no_color(&self) -> bool {
         self.no_color || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
@@ -237,7 +251,12 @@ pub(crate) struct ChatArguments {
     pub(crate) title: Option<String>,
 
     /// Headless one-shot query alias for the global `--prompt` option.
-    #[arg(short = 'q', long, value_name = "TEXT", conflicts_with = "prompt")]
+    #[arg(
+        short = 'q',
+        long,
+        value_name = "TEXT",
+        conflicts_with_all = ["prompt", "scripted_prompt"]
+    )]
     pub(crate) query: Option<String>,
 }
 

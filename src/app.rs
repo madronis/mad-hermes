@@ -19,7 +19,7 @@ use hermes_browser::{
 use hermes_core::{
     AgentEvent, ApprovalMode, DEFAULT_PROFILE, HermesConfig, HermesError, HermesHome, HermesResult,
     I18nCatalog, Message, Role, SecretScope, SessionId, SessionMetadata, TerminalBackendKind,
-    ThemeName, TokenUsage, ToolsetsConfig, normalize_language,
+    ThemeName, ToolsetsConfig, normalize_language,
 };
 use hermes_cron::{JobDispatchResult, JobExecutor, JobFuture};
 use hermes_ecosystem::KanbanTool;
@@ -39,7 +39,6 @@ use hermes_tools::{
     build_default_registry, sanitize_mcp_error_text,
 };
 use hermes_tui::{AppState, ToolCard, TranscriptEntry};
-use time::OffsetDateTime;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::Cli;
@@ -1552,37 +1551,24 @@ pub(crate) fn ensure_session(
     requested_id: Option<&str>,
     title: Option<&str>,
     platform: &str,
-    config: &HermesConfig,
-    workspace_root: &Path,
+    scripted_surface: bool,
 ) -> HermesResult<SessionMetadata> {
     let title = title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("Hermes chat");
     let Some(requested_id) = requested_id else {
-        return agent.new_session(title, platform);
+        return if scripted_surface {
+            agent.new_session_with_surface(title, platform, true)
+        } else {
+            agent.new_session(title, platform)
+        };
     };
     validate_session_id(requested_id)?;
     let id = SessionId(requested_id.to_owned());
     if let Some(session) = store.get_session(&id)? {
         return Ok(session);
     }
-
-    let now = OffsetDateTime::now_utc();
-    let session = SessionMetadata {
-        id,
-        title: title.to_owned(),
-        platform: platform.to_owned(),
-        provider: config.provider.clone(),
-        model: config.model.clone(),
-        cwd: workspace_root.display().to_string(),
-        parent_session_id: None,
-        usage: TokenUsage::default(),
-        message_count: 0,
-        created_at: now,
-        updated_at: now,
-    };
-    store.create_session(&session)?;
-    Ok(session)
+    agent.create_session_with_id(id, title, platform, scripted_surface)
 }
 
 /// Approximate the persisted size of one transcript row using the same
@@ -1757,7 +1743,6 @@ fn attach_tui_i18n_catalog(
 pub(crate) struct AgentJobExecutor {
     agent: Arc<AIAgent>,
     store: Arc<StateStore>,
-    config: HermesConfig,
 }
 
 impl AgentJobExecutor {
@@ -1767,7 +1752,6 @@ impl AgentJobExecutor {
         Self {
             agent,
             store: Arc::clone(&runtime.store),
-            config: runtime.config.clone(),
         }
     }
 }
@@ -1792,18 +1776,15 @@ impl JobExecutor for AgentJobExecutor {
     ) -> JobFuture<'_> {
         let agent = Arc::clone(&self.agent);
         let store = Arc::clone(&self.store);
-        let config = self.config.clone();
         Box::pin(async move {
             let session_id = cron_run_session_id(&job.id)?;
-            let workspace_root = agent.agent_config().workspace_root.clone();
             let session = ensure_session(
                 &agent,
                 &store,
                 Some(session_id.as_str()),
                 Some(&job.name),
                 "cron",
-                &config,
-                &workspace_root,
+                false,
             )?;
             let outcome = agent.run_turn(&session.id, &job.prompt, cancel_rx).await?;
             Ok(JobDispatchResult {

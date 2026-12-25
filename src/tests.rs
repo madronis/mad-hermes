@@ -391,18 +391,24 @@ mod cli_tests {
     fn parses_oneshot_and_short_prompt_aliases_identically() {
         let baseline = Cli::try_parse_from(["hermes", "-p", "hi"]).unwrap();
         assert_eq!(baseline.prompt.as_deref(), Some("hi"));
+        assert!(!baseline.scripted_surface());
         assert!(baseline.command.is_none());
 
-        for args in [
-            vec!["hermes", "--prompt", "hi"],
-            vec!["hermes", "--oneshot", "hi"],
-            vec!["hermes", "-z", "hi"],
+        for (args, scripted) in [
+            (vec!["hermes", "--prompt", "hi"], false),
+            (vec!["hermes", "--oneshot", "hi"], true),
+            (vec!["hermes", "-z", "hi"], true),
         ] {
             let cli = Cli::try_parse_from(args.clone()).unwrap();
             assert_eq!(
-                cli.prompt.as_deref(),
+                cli.headless_prompt(),
                 Some("hi"),
                 "prompt mismatch for {args:?}"
+            );
+            assert_eq!(
+                cli.scripted_surface(),
+                scripted,
+                "surface mismatch for {args:?}"
             );
             assert!(
                 cli.command.is_none(),
@@ -411,16 +417,21 @@ mod cli_tests {
             );
         }
 
-        for args in [
-            vec!["hermes", "chat", "--prompt", "hi"],
-            vec!["hermes", "chat", "--oneshot", "hi"],
-            vec!["hermes", "chat", "-z", "hi"],
+        for (args, scripted) in [
+            (vec!["hermes", "chat", "--prompt", "hi"], false),
+            (vec!["hermes", "chat", "--oneshot", "hi"], true),
+            (vec!["hermes", "chat", "-z", "hi"], true),
         ] {
             let cli = Cli::try_parse_from(args.clone()).unwrap();
             assert_eq!(
-                cli.prompt.as_deref(),
+                cli.headless_prompt(),
                 Some("hi"),
                 "prompt mismatch for {args:?}"
+            );
+            assert_eq!(
+                cli.scripted_surface(),
+                scripted,
+                "surface mismatch for {args:?}"
             );
             assert!(
                 matches!(
@@ -430,6 +441,52 @@ mod cli_tests {
                 "unexpected command for {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn scripted_short_prompt_surface_is_tracked_for_unattended_audience() {
+        for args in [
+            vec!["hermes", "-z", "check the service"],
+            vec!["hermes", "--oneshot", "check the service"],
+            vec!["hermes", "chat", "-z", "check the service"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            assert_eq!(cli.headless_prompt(), Some("check the service"));
+            assert!(
+                cli.scripted_surface(),
+                "expected scripted surface for {args:?}"
+            );
+        }
+        for args in [
+            vec!["hermes", "-p", "check the service"],
+            vec!["hermes", "--prompt", "check the service"],
+            vec!["hermes", "chat", "-q", "check the service"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            assert!(
+                !cli.scripted_surface(),
+                "unexpected scripted surface for {args:?}"
+            );
+        }
+
+        let scripted = Cli::try_parse_from(["hermes", "-z", "check the service"]).unwrap();
+        let model = format!("vendor/{}-next", ["g", "p", "t"].concat());
+        let config = HermesConfig {
+            model: model.clone(),
+            ..Default::default()
+        };
+        let audience = hermes_agent::PromptAudience::for_session(model, Some("cli"), 0, true)
+            .with_unattended(scripted.scripted_surface());
+        let prompt = hermes_agent::render_system_prompt_with_audience(
+            &config,
+            &hermes_core::LoadedContext::default(),
+            Path::new("work"),
+            "",
+            "",
+            &audience,
+        );
+        assert!(prompt.contains("Do not widen it"), "{prompt}");
+        assert!(!prompt.contains("is a request to fix it"), "{prompt}");
     }
 
     #[tokio::test]

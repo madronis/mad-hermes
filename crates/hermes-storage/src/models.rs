@@ -156,6 +156,12 @@ pub struct ToolSnapshotPin {
         deserialize_with = "deserialize_memory_names"
     )]
     pub memory_provider_tool_names: Option<Vec<String>>,
+    /// Output schema an unfinished delegated child still owes on continuation.
+    ///
+    /// Travels with the persisted session metadata so a fresh process still
+    /// enforces the child's machine-validated output contract after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_output_schema: Option<serde_json::Value>,
 }
 
 impl ToolPin {
@@ -460,6 +466,7 @@ mod tool_pin_tests {
             tools: Vec::new(),
             delegation_backend: Some("b\u{00e9}".repeat(32)),
             memory_provider_tool_names: Some(vec!["m\u{00e9}".repeat(128)]),
+            owed_output_schema: None,
         };
         assert!(ToolPin::Snapshot(valid.clone()).to_json().is_ok());
 
@@ -507,6 +514,7 @@ mod tool_pin_tests {
             tools: vec![serde_json::Value::String("x".repeat(MAX_TOOL_PIN_BYTES))],
             delegation_backend: None,
             memory_provider_tool_names: Some(vec!["mem_recall".to_owned()]),
+            owed_output_schema: None,
         });
         assert!(pin.to_json().is_err());
     }
