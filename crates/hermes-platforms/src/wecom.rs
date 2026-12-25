@@ -6,6 +6,10 @@
 //! - `msg_signature` is a pure-Rust RFC 3174 SHA-1 digest over the sorted
 //!   token, timestamp, nonce, and encrypted message, compared with
 //!   [`Redactor::constant_time_eq`];
+//! - encrypted XML callbacks authenticate `<Encrypt>` before AES-256-CBC
+//!   decryption with the configured `encoding_aes_key`, verify the inner
+//!   receive id in constant time, and use the vendor's 32-byte PKCS#7 frame;
+//!   plaintext JSON callbacks remain available when no encoding key is set;
 //! - timestamps are bounded to `WECOM_MAX_CLOCK_SKEW_SECS` seconds, verified
 //!   callbacks are deduplicated through a bounded replay cache, and callback
 //!   XML is scanned by a strict depth-1 parser that skips comments and CDATA
@@ -24,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
+use base64::Engine as _;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::HeaderValue;
@@ -115,8 +120,9 @@ pub struct WecomEncryptedEnvelope {
 
 /// Configuration for the WeCom adapter.
 ///
-/// The corp secret, callback token, and optional access token live in
-/// [`Zeroizing`] buffers and never appear in [`Debug`] output.
+/// The corp secret, callback token, optional EncodingAESKey, and optional
+/// access token live in [`Zeroizing`] buffers and never appear in [`Debug`]
+/// output.
 #[derive(Clone)]
 pub struct WecomConfig {
     /// Validated API base URL without a trailing slash.
@@ -129,6 +135,8 @@ pub struct WecomConfig {
     agent_id: String,
     /// Callback signature token.
     callback_token: Zeroizing<String>,
+    /// Optional callback EncodingAESKey for encrypted XML envelopes.
+    encoding_aes_key: Option<Zeroizing<String>>,
     /// Optional pre-acquired API access token.
     access_token: Option<Zeroizing<String>>,
     /// Whether private/loopback destinations are allowed (tests only).
@@ -176,6 +184,7 @@ impl WecomConfig {
             corp_secret,
             agent_id,
             callback_token,
+            encoding_aes_key: None,
             access_token: None,
             allow_private,
         })
@@ -208,6 +217,21 @@ impl WecomConfig {
         Ok(self)
     }
 
+    /// Attach the optional callback EncodingAESKey used by encrypted XML.
+    ///
+    /// The key must be exactly 43 canonical standard Base64 characters that
+    /// decode to 32 bytes. A malformed key fails closed during configuration.
+    pub fn with_encoding_aes_key(mut self, key: impl AsRef<str>) -> HermesResult<Self> {
+        let key = crate::aes_cbc::validate_encoding_aes_key(key.as_ref(), "wecom EncodingAESKey")?;
+        self.encoding_aes_key = Some(Zeroizing::new(key));
+        Ok(self)
+    }
+
+    /// Whether encrypted XML callback decoding is configured.
+    pub fn has_encoding_aes_key(&self) -> bool {
+        self.encoding_aes_key.is_some()
+    }
+
     /// Validated API base URL.
     pub fn api_base(&self) -> &str {
         &self.api_base
@@ -237,6 +261,9 @@ impl WecomConfig {
     pub fn register_redaction(&self, scope: &mut hermes_core::SecretScope) -> HermesResult<()> {
         scope.set("WECOM_SECRET", self.corp_secret.as_str())?;
         scope.set("WECOM_CALLBACK_TOKEN", self.callback_token.as_str())?;
+        if let Some(key) = self.encoding_aes_key.as_ref() {
+            scope.set("WECOM_ENCODING_AES_KEY", key.as_str())?;
+        }
         if let Some(token) = self.access_token.as_ref() {
             scope.set("WECOM_ACCESS_TOKEN", token.as_str())?;
         }
@@ -253,6 +280,7 @@ impl fmt::Debug for WecomConfig {
             .field("corp_secret", &"[REDACTED]")
             .field("agent_id", &self.agent_id)
             .field("callback_token", &"[REDACTED]")
+            .field("encoding_aes_key", &"[REDACTED]")
             .field("access_token", &"[REDACTED]")
             .field("allow_private", &self.allow_private)
             .finish()
@@ -692,12 +720,23 @@ fn scan_xml_children(xml: &str) -> HermesResult<Vec<(String, String)>> {
 }
 
 /// Unwrap a full CDATA section from a scanned element value.
-fn cdata_value(raw: &str) -> &str {
-    raw.trim()
+///
+/// Returns the value and whether it was CDATA-encoded. Entity decoding must
+/// not run on CDATA content.
+fn cdata_parts(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim();
+    match trimmed
         .strip_prefix("<![CDATA[")
         .and_then(|inner| inner.strip_suffix("]]>"))
-        .unwrap_or(raw.trim())
-        .trim()
+    {
+        Some(inner) => (inner.trim(), true),
+        None => (trimmed, false),
+    }
+}
+
+/// Unwrap a full CDATA section from a scanned element value.
+fn cdata_value(raw: &str) -> &str {
+    cdata_parts(raw).0
 }
 
 /// Find the first scanned value for `tag`.
@@ -706,6 +745,189 @@ fn xml_child<'a>(children: &'a [(String, String)], tag: &str) -> Option<&'a str>
         .iter()
         .find(|(name, _)| name == tag)
         .map(|(_, value)| value.as_str())
+}
+
+/// Decode the five XML entities used by WeCom callbacks.
+fn decode_xml_text(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Decode one scanned child value, leaving CDATA content verbatim.
+fn decoded_child(children: &[(String, String)], tag: &str) -> Option<String> {
+    let (value, was_cdata) = cdata_parts(xml_child(children, tag)?);
+    Some(if was_cdata {
+        value.to_owned()
+    } else {
+        decode_xml_text(value)
+    })
+}
+
+/// Bind the decrypted inner XML to the configured corp and agent.
+fn validate_inner_envelope_binding(
+    children: &[(String, String)],
+    config: &WecomConfig,
+) -> HermesResult<()> {
+    let to_user_name = decoded_child(children, "ToUserName").ok_or_else(|| {
+        HermesError::Security("wecom decrypted callback is missing ToUserName".to_owned())
+    })?;
+    let agent_id = decoded_child(children, "AgentID").ok_or_else(|| {
+        HermesError::Security("wecom decrypted callback is missing AgentID".to_owned())
+    })?;
+    if !Redactor::constant_time_eq(to_user_name.as_bytes(), config.corp_id.as_bytes())
+        || !Redactor::constant_time_eq(agent_id.as_bytes(), config.agent_id.as_bytes())
+    {
+        return Err(HermesError::Security(
+            "wecom decrypted callback ToUserName or AgentID does not match this adapter".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse one decrypted WeCom text message from its inner XML children.
+fn message_from_encrypted_children(
+    children: &[(String, String)],
+    corp_id: &str,
+) -> Option<InboundMessage> {
+    if decoded_child(children, "MsgType")? != "text" {
+        return None;
+    }
+    let sender = decoded_child(children, "FromUserName")?;
+    let sender = validate_wecom_user_id(&sender).ok()?;
+    let text = decoded_child(children, "Content")?;
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_INBOUND_TEXT_BYTES {
+        return None;
+    }
+    let timestamp = decoded_child(children, "CreateTime")
+        .and_then(|value| value.parse::<i64>().ok())
+        .and_then(|value| OffsetDateTime::from_unix_timestamp(value).ok())
+        .unwrap_or_else(OffsetDateTime::now_utc);
+    Some(InboundMessage {
+        platform: WECOM_PLATFORM.to_owned(),
+        channel_id: corp_id.to_owned(),
+        sender_id: sender.to_owned(),
+        text: text.to_owned(),
+        timestamp,
+    })
+}
+
+/// Decrypt and validate one WeCom framed callback payload.
+///
+/// The key's first 16 bytes form the CBC IV. The decrypted frame is
+/// `[16-byte random][u32 big-endian message length][message][receiveid]`, with
+/// 32-byte PKCS#7 padding. The receive id must equal the configured corp id in
+/// constant time.
+fn decrypt_callback_frame(
+    key: &[u8; crate::aes_cbc::AES256_KEY_BYTES],
+    corp_id: &str,
+    encrypted: &str,
+) -> Option<Zeroizing<Vec<u8>>> {
+    if encrypted.is_empty() || encrypted.len() > MAX_ENCRYPTED_CHARS {
+        return None;
+    }
+    let ciphertext = base64::engine::general_purpose::STANDARD
+        .decode(encrypted)
+        .ok()?;
+    if ciphertext.len() < 32 || ciphertext.len() % crate::aes_cbc::AES_BLOCK_BYTES != 0 {
+        return None;
+    }
+    let iv: [u8; crate::aes_cbc::AES_BLOCK_BYTES] = key
+        .get(..crate::aes_cbc::AES_BLOCK_BYTES)?
+        .try_into()
+        .ok()?;
+    let padded = crate::aes_cbc::decrypt_cbc_pkcs7(
+        key,
+        &iv,
+        &ciphertext,
+        crate::aes_cbc::VENDOR_PKCS7_BLOCK_BYTES,
+    )?;
+    let frame = padded.as_slice();
+    let message_length =
+        usize::try_from(u32::from_be_bytes(frame.get(16..20)?.try_into().ok()?)).ok()?;
+    if message_length > WECOM_MAX_WEBHOOK_BYTES {
+        return None;
+    }
+    let message_end = 20_usize.checked_add(message_length)?;
+    let receive_id = frame.get(message_end..)?;
+    if !Redactor::constant_time_eq(receive_id, corp_id.as_bytes()) {
+        return None;
+    }
+    Some(Zeroizing::new(frame.get(20..message_end)?.to_vec()))
+}
+
+/// Build the random-prefix, length, XML, and corp-id frame.
+fn callback_frame(random: &[u8; 16], corp_id: &str, xml: &[u8]) -> HermesResult<Vec<u8>> {
+    let xml_length = u32::try_from(xml.len()).map_err(|_| {
+        HermesError::Validation("wecom callback XML is too large to encrypt".to_owned())
+    })?;
+    let mut frame = Vec::with_capacity(xml.len().saturating_add(corp_id.len() + 20));
+    frame.extend_from_slice(random);
+    frame.extend_from_slice(&xml_length.to_be_bytes());
+    frame.extend_from_slice(xml);
+    frame.extend_from_slice(corp_id.as_bytes());
+    Ok(frame)
+}
+
+/// Encrypt one framed payload with the vendor AES layout.
+fn encrypt_callback_payload(
+    key: &[u8; crate::aes_cbc::AES256_KEY_BYTES],
+    random: &[u8; 16],
+    corp_id: &str,
+    xml: &[u8],
+) -> HermesResult<String> {
+    let frame = callback_frame(random, corp_id, xml)?;
+    let iv: [u8; crate::aes_cbc::AES_BLOCK_BYTES] = key
+        .get(..crate::aes_cbc::AES_BLOCK_BYTES)
+        .and_then(|value| value.try_into().ok())
+        .ok_or_else(|| HermesError::Validation("wecom EncodingAESKey is invalid".to_owned()))?;
+    let ciphertext = crate::aes_cbc::encrypt_cbc_pkcs7(
+        key,
+        &iv,
+        &frame,
+        crate::aes_cbc::VENDOR_PKCS7_BLOCK_BYTES,
+    )
+    .ok_or_else(|| {
+        HermesError::Validation("wecom callback XML is too large to encrypt".to_owned())
+    })?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(ciphertext))
+}
+
+/// Build an encrypted callback fixture with the vendor wire format.
+#[doc(hidden)]
+pub fn encrypt_callback_xml_for_test(
+    encryption_key: &str,
+    corp_id: &str,
+    xml: &[u8],
+    random: &[u8; 16],
+) -> HermesResult<String> {
+    let key = Zeroizing::new(
+        crate::aes_cbc::decode_encoding_aes_key(encryption_key)
+            .ok_or_else(|| HermesError::Validation("wecom EncodingAESKey is invalid".to_owned()))?,
+    );
+    let corp_id = validate_corp_id(corp_id)?;
+    encrypt_callback_payload(&key, random, &corp_id, xml)
+}
+
+/// Encrypt an already padded callback frame for negative padding tests.
+#[doc(hidden)]
+pub fn encrypt_callback_blocks_for_test(
+    encryption_key: &str,
+    frame: &[u8],
+) -> HermesResult<String> {
+    let key = crate::aes_cbc::decode_encoding_aes_key(encryption_key)
+        .ok_or_else(|| HermesError::Validation("wecom EncodingAESKey is invalid".to_owned()))?;
+    let iv: [u8; crate::aes_cbc::AES_BLOCK_BYTES] = key
+        .get(..crate::aes_cbc::AES_BLOCK_BYTES)
+        .and_then(|value| value.try_into().ok())
+        .ok_or_else(|| HermesError::Validation("wecom EncodingAESKey is invalid".to_owned()))?;
+    let ciphertext = crate::aes_cbc::encrypt_cbc_blocks(&key, &iv, frame).ok_or_else(|| {
+        HermesError::Validation("wecom callback frame is not block aligned".to_owned())
+    })?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(ciphertext))
 }
 
 /// Parse a bounded encrypted callback envelope without XML entity expansion.
@@ -864,6 +1086,11 @@ impl WecomAdapter {
         config.agent_id = validate_agent_id(&config.agent_id)?;
         config.callback_token =
             Zeroizing::new(validate_callback_secret(config.callback_token.as_str())?);
+        if let Some(key) = config.encoding_aes_key.as_ref() {
+            let validated =
+                crate::aes_cbc::validate_encoding_aes_key(key.as_str(), "wecom EncodingAESKey")?;
+            config.encoding_aes_key = Some(Zeroizing::new(validated));
+        }
         if let Some(token) = config.access_token.as_ref() {
             let validated = validate_header_secret("wecom access token", token.as_str())?;
             config.access_token = Some(Zeroizing::new(validated));
@@ -895,11 +1122,8 @@ impl WecomAdapter {
         true
     }
 
-    /// Verify a `msg_signature` over an explicit encrypted message at `now`.
-    ///
-    /// Verification also rejects nonces containing control characters and
-    /// replays of an already-verified `(timestamp, nonce, signature)` tuple.
-    pub fn verify_webhook_signature_at(
+    /// Verify a `msg_signature` without recording replay state.
+    fn check_webhook_signature_at(
         &self,
         timestamp: &str,
         nonce: &str,
@@ -926,10 +1150,25 @@ impl WecomAdapter {
             nonce,
             encrypted,
         );
-        if !Redactor::constant_time_eq(expected.as_bytes(), signature.as_bytes()) {
+        Redactor::constant_time_eq(expected.as_bytes(), signature.as_bytes())
+    }
+
+    /// Verify a `msg_signature` over an explicit encrypted message at `now`.
+    ///
+    /// Verification also rejects nonces containing control characters and
+    /// replays of an already-verified `(timestamp, nonce, signature)` tuple.
+    pub fn verify_webhook_signature_at(
+        &self,
+        timestamp: &str,
+        nonce: &str,
+        encrypted: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> bool {
+        if !self.check_webhook_signature_at(timestamp, nonce, encrypted, signature, now) {
             return false;
         }
-        self.accept_callback(timestamp, nonce, signature)
+        self.accept_callback(timestamp.trim(), nonce.trim(), signature.trim())
     }
 
     /// Verify a `msg_signature` using the current clock.
@@ -1038,12 +1277,60 @@ impl WecomAdapter {
         )
     }
 
-    /// Verify and parse an encrypted callback body.
+    /// Verify and decrypt a URL-verification `echostr` at an explicit clock.
     ///
-    /// After signature verification, the envelope must be bound to the
-    /// configured corp (`ToUserName`) and agent (`AgentID`), rejecting
-    /// cross-tenant callbacks.
-    pub fn verify_and_parse_webhook_at(
+    /// The signature is checked before the AES key is loaded or any
+    /// ciphertext is decoded. The handshake remains idempotent and never
+    /// records replay state.
+    pub fn verify_and_decrypt_echo_at(
+        &self,
+        timestamp: &str,
+        nonce: &str,
+        echostr: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<String> {
+        self.verify_callback_echo_at(timestamp, nonce, echostr, signature, now)?;
+        let key = self.encryption_key()?;
+        let plaintext =
+            decrypt_callback_frame(&key, &self.config.corp_id, echostr).ok_or_else(|| {
+                HermesError::Security(
+                    "wecom callback echo framing, padding, or receiveid is invalid".to_owned(),
+                )
+            })?;
+        let text = std::str::from_utf8(plaintext.as_slice()).map_err(|_| {
+            HermesError::Security("wecom callback echo plaintext is not UTF-8".to_owned())
+        })?;
+        crate::webhook::validate_echo_token(text).map_err(|_| {
+            HermesError::Security("wecom callback echo plaintext is invalid".to_owned())
+        })
+    }
+
+    /// Verify and decrypt a URL-verification `echostr` using the current clock.
+    pub fn verify_and_decrypt_echo(
+        &self,
+        timestamp: &str,
+        nonce: &str,
+        echostr: &str,
+        signature: &str,
+    ) -> HermesResult<String> {
+        self.verify_and_decrypt_echo_at(
+            timestamp,
+            nonce,
+            echostr,
+            signature,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Verify and bind an encrypted callback envelope without recording
+    /// replay state or decrypting its payload.
+    ///
+    /// `msg_signature` authenticates the exact `<Encrypt>` value first. The
+    /// envelope is then bound to the configured corp (`ToUserName`) and agent
+    /// (`AgentID`) in constant time, rejecting cross-tenant callbacks before
+    /// any AES operation.
+    pub fn check_encrypted_webhook_envelope_at(
         &self,
         body: &[u8],
         timestamp: &str,
@@ -1052,16 +1339,51 @@ impl WecomAdapter {
         now: OffsetDateTime,
     ) -> HermesResult<WecomEncryptedEnvelope> {
         let envelope = parse_encrypted_envelope(body)?;
-        if !self.verify_webhook_signature_at(timestamp, nonce, &envelope.encrypt, signature, now) {
+        if !self.check_webhook_signature_at(timestamp, nonce, &envelope.encrypt, signature, now) {
             return Err(HermesError::Security(
                 "wecom callback signature verification failed".to_owned(),
             ));
         }
-        if envelope.to_user_name != self.config.corp_id || envelope.agent_id != self.config.agent_id
-        {
+        self.bind_envelope(&envelope)?;
+        Ok(envelope)
+    }
+
+    /// Verify and bind an encrypted callback envelope with the current clock.
+    pub fn check_encrypted_webhook_envelope(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> HermesResult<WecomEncryptedEnvelope> {
+        self.check_encrypted_webhook_envelope_at(
+            body,
+            timestamp,
+            nonce,
+            signature,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Verify and parse an encrypted callback body.
+    ///
+    /// After signature verification, the envelope must be bound to the
+    /// configured corp (`ToUserName`) and agent (`AgentID`), rejecting
+    /// cross-tenant callbacks. The verified tuple is recorded in the adapter
+    /// replay cache.
+    pub fn verify_and_parse_webhook_at(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<WecomEncryptedEnvelope> {
+        let envelope =
+            self.check_encrypted_webhook_envelope_at(body, timestamp, nonce, signature, now)?;
+        if !self.accept_callback(timestamp.trim(), nonce.trim(), signature.trim()) {
             return Err(HermesError::Security(
-                "wecom callback envelope ToUserName or AgentID does not match this adapter"
-                    .to_owned(),
+                "wecom callback was already verified and cannot be replayed".to_owned(),
             ));
         }
         Ok(envelope)
@@ -1082,6 +1404,133 @@ impl WecomAdapter {
             signature,
             OffsetDateTime::now_utc(),
         )
+    }
+
+    /// Bind a verified envelope to this adapter's corp and agent.
+    fn bind_envelope(&self, envelope: &WecomEncryptedEnvelope) -> HermesResult<()> {
+        if !Redactor::constant_time_eq(
+            envelope.to_user_name.as_bytes(),
+            self.config.corp_id.as_bytes(),
+        ) || !Redactor::constant_time_eq(
+            envelope.agent_id.as_bytes(),
+            self.config.agent_id.as_bytes(),
+        ) {
+            return Err(HermesError::Security(
+                "wecom callback envelope ToUserName or AgentID does not match this adapter"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decrypt one authenticated envelope and parse its inner text message.
+    ///
+    /// The caller must verify `msg_signature` and bind the outer envelope
+    /// before invoking this method. The inner receive id and agent id are
+    /// checked again in constant time, and malformed padding, UTF-8, or XML
+    /// fail closed without exposing key material or plaintext in errors.
+    pub fn decrypt_encrypted_webhook_xml(
+        &self,
+        envelope: &WecomEncryptedEnvelope,
+    ) -> HermesResult<(Vec<InboundMessage>, Option<String>)> {
+        let key = self.encryption_key()?;
+        let plaintext = decrypt_callback_frame(&key, &self.config.corp_id, &envelope.encrypt)
+            .ok_or_else(|| {
+                HermesError::Security(
+                    "wecom encrypted callback framing, padding, or receiveid is invalid".to_owned(),
+                )
+            })?;
+        let xml = std::str::from_utf8(plaintext.as_slice()).map_err(|_| {
+            HermesError::Validation("wecom decrypted callback is not UTF-8".to_owned())
+        })?;
+        reject_unsafe_xml(xml)?;
+        let children = scan_xml_children(xml)?;
+        validate_inner_envelope_binding(&children, &self.config)?;
+        let message_id = decoded_child(&children, "MsgId").and_then(|id| {
+            let id = id.trim();
+            (!id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
+                .then(|| id.to_owned())
+        });
+        Ok((
+            message_from_encrypted_children(&children, &self.config.corp_id)
+                .into_iter()
+                .collect(),
+            message_id,
+        ))
+    }
+
+    /// Check and decrypt an encrypted XML callback without recording replay
+    /// state in the adapter.
+    pub fn check_and_parse_encrypted_webhook_xml_at(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<(Vec<InboundMessage>, Option<String>)> {
+        let envelope =
+            self.check_encrypted_webhook_envelope_at(body, timestamp, nonce, signature, now)?;
+        self.decrypt_encrypted_webhook_xml(&envelope)
+    }
+
+    /// Verify, record replay state, and decrypt an encrypted XML callback.
+    pub fn verify_and_parse_encrypted_webhook_xml_at(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<(Vec<InboundMessage>, Option<String>)> {
+        let envelope = self.verify_and_parse_webhook_at(body, timestamp, nonce, signature, now)?;
+        self.decrypt_encrypted_webhook_xml(&envelope)
+    }
+
+    /// Check and decrypt an encrypted XML callback using the current clock.
+    pub fn check_and_parse_encrypted_webhook_xml(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> HermesResult<(Vec<InboundMessage>, Option<String>)> {
+        self.check_and_parse_encrypted_webhook_xml_at(
+            body,
+            timestamp,
+            nonce,
+            signature,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Verify and decrypt an encrypted XML callback using the current clock.
+    pub fn verify_and_parse_encrypted_webhook_xml(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> HermesResult<(Vec<InboundMessage>, Option<String>)> {
+        self.verify_and_parse_encrypted_webhook_xml_at(
+            body,
+            timestamp,
+            nonce,
+            signature,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Decode the configured callback encryption key into a zeroizing buffer.
+    fn encryption_key(&self) -> HermesResult<Zeroizing<[u8; crate::aes_cbc::AES256_KEY_BYTES]>> {
+        let configured = self.config.encoding_aes_key.as_ref().ok_or_else(|| {
+            HermesError::Config(
+                "encrypted WeCom callbacks require WECOM_ENCODING_AES_KEY".to_owned(),
+            )
+        })?;
+        crate::aes_cbc::decode_encoding_aes_key(configured.as_str())
+            .map(Zeroizing::new)
+            .ok_or_else(|| HermesError::Config("wecom EncodingAESKey is invalid".to_owned()))
     }
 
     /// Parse a plain JSON callback used by internal relays into inbound text.
@@ -1485,9 +1934,14 @@ fn wecom_transport_error(
 /// string echoing `corpsecret` cannot leak it in encoded shape.
 fn scrub_wecom_error(raw: &str, config: &WecomConfig, access_token: &str) -> String {
     let mut stripped = raw.to_owned();
+    let encoding_key = config
+        .encoding_aes_key
+        .as_ref()
+        .map_or("", |key| key.as_str());
     for secret in [
         config.corp_secret.as_str(),
         config.callback_token.as_str(),
+        encoding_key,
         access_token,
     ] {
         if !secret.is_empty() {
@@ -1606,6 +2060,13 @@ mod tests {
         value
     }
 
+    /// Build a canonical synthetic EncodingAESKey without a credential.
+    fn test_encoding_aes_key() -> String {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode((0_u8..32).collect::<Vec<_>>());
+        encoded.trim_end_matches('=').to_owned()
+    }
+
     /// Adapter with valid public defaults for parsing and pairing tests.
     fn default_adapter() -> WecomAdapter {
         let config = WecomConfig::new(
@@ -1614,6 +2075,20 @@ mod tests {
             "100001",
             test_secret("callback"),
         )
+        .unwrap();
+        WecomAdapter::new(config, test_secret("pairing")).unwrap()
+    }
+
+    /// Adapter configured for encrypted XML callbacks.
+    fn encrypted_adapter() -> WecomAdapter {
+        let config = WecomConfig::new(
+            "ww_corp",
+            test_secret("corp-secret"),
+            "100001",
+            test_secret("callback"),
+        )
+        .unwrap()
+        .with_encoding_aes_key(test_encoding_aes_key())
         .unwrap();
         WecomAdapter::new(config, test_secret("pairing")).unwrap()
     }
@@ -2088,6 +2563,299 @@ mod tests {
                 "XML accepted: {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn encoding_aes_key_is_canonical_and_redacted() {
+        let key = test_encoding_aes_key();
+        assert_eq!(key.len(), 43);
+        let config = WecomConfig::new(
+            "ww_corp",
+            test_secret("corp-secret"),
+            "100001",
+            test_secret("callback"),
+        )
+        .unwrap()
+        .with_encoding_aes_key(&key)
+        .unwrap();
+        assert!(config.has_encoding_aes_key());
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains(key.as_str()), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        let mut scope = hermes_core::SecretScope::in_memory();
+        config.register_redaction(&mut scope).unwrap();
+        assert!(!scope.redact(&key).contains(key.as_str()));
+        for bad in [
+            key[..42].to_owned(),
+            format!("{key}="),
+            format!("-{}", &key[1..]),
+            "not-a-canonical-key".to_owned(),
+        ] {
+            assert!(
+                WecomConfig::new(
+                    "ww_corp",
+                    test_secret("corp-secret"),
+                    "100001",
+                    test_secret("callback"),
+                )
+                .unwrap()
+                .with_encoding_aes_key(&bad)
+                .is_err(),
+                "EncodingAESKey accepted: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_callbacks_round_trip_and_reject_replay() {
+        let adapter = encrypted_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let nonce = "encrypted-1";
+        let xml = "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><FromUserName><![CDATA[user_1]]></FromUserName><CreateTime>1700000000</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[hello encrypted]]></Content><MsgId>9001</MsgId><AgentID>100001</AgentID></xml>";
+        let encrypt = encrypt_callback_xml_for_test(
+            &test_encoding_aes_key(),
+            "ww_corp",
+            xml.as_bytes(),
+            &[7_u8; 16],
+        )
+        .unwrap();
+        let body = format!(
+            "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[{encrypt}]]></Encrypt></xml>"
+        );
+        let signature = signature_for(&adapter, &timestamp, nonce, &encrypt);
+        let (messages, message_id) = adapter
+            .check_and_parse_encrypted_webhook_xml_at(
+                body.as_bytes(),
+                &timestamp,
+                nonce,
+                &signature,
+                now,
+            )
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "hello encrypted");
+        assert_eq!(messages[0].sender_id, "user_1");
+        assert_eq!(message_id.as_deref(), Some("9001"));
+        let (messages, _) = adapter
+            .verify_and_parse_encrypted_webhook_xml_at(
+                body.as_bytes(),
+                &timestamp,
+                nonce,
+                &signature,
+                now,
+            )
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        let replay = adapter
+            .verify_and_parse_encrypted_webhook_xml_at(
+                body.as_bytes(),
+                &timestamp,
+                nonce,
+                &signature,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(replay, HermesError::Security(_)), "{replay}");
+    }
+
+    #[test]
+    fn encrypted_callbacks_reject_wrong_key_receiveid_and_forged_signatures() {
+        let adapter = encrypted_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let xml = "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><FromUserName><![CDATA[user_1]]></FromUserName><CreateTime>1700000000</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[hello encrypted]]></Content><MsgId>9001</MsgId><AgentID>100001</AgentID></xml>";
+
+        let mut wrong_key_bytes = (1_u8..33).collect::<Vec<_>>();
+        wrong_key_bytes[0] = 0xff;
+        let wrong_key = base64::engine::general_purpose::STANDARD
+            .encode(wrong_key_bytes)
+            .trim_end_matches('=')
+            .to_owned();
+        let wrong_key_encrypt =
+            encrypt_callback_xml_for_test(&wrong_key, "ww_corp", xml.as_bytes(), &[8_u8; 16])
+                .unwrap();
+        let wrong_key_body = format!(
+            "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[{wrong_key_encrypt}]]></Encrypt></xml>"
+        );
+        let signature = signature_for(&adapter, &timestamp, "wrong-key", &wrong_key_encrypt);
+        let error = adapter
+            .check_and_parse_encrypted_webhook_xml_at(
+                wrong_key_body.as_bytes(),
+                &timestamp,
+                "wrong-key",
+                &signature,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+        assert!(!error.to_string().contains(test_encoding_aes_key().as_str()));
+
+        let wrong_receiveid_encrypt = encrypt_callback_xml_for_test(
+            &test_encoding_aes_key(),
+            "ww_other",
+            xml.as_bytes(),
+            &[9_u8; 16],
+        )
+        .unwrap();
+        let wrong_receiveid_body = format!(
+            "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[{wrong_receiveid_encrypt}]]></Encrypt></xml>"
+        );
+        let signature = signature_for(
+            &adapter,
+            &timestamp,
+            "wrong-receiveid",
+            &wrong_receiveid_encrypt,
+        );
+        let error = adapter
+            .check_and_parse_encrypted_webhook_xml_at(
+                wrong_receiveid_body.as_bytes(),
+                &timestamp,
+                "wrong-receiveid",
+                &signature,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+
+        let forged = "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[not-base64]]></Encrypt></xml>";
+        let error = adapter
+            .check_encrypted_webhook_envelope_at(
+                forged.as_bytes(),
+                &timestamp,
+                "forged",
+                &signature_for(&adapter, &timestamp, "forged", "different"),
+                now,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("signature verification failed")),
+            "{error}"
+        );
+        let authentic = signature_for(&adapter, &timestamp, "authentic", "not-base64");
+        let error = adapter
+            .check_and_parse_encrypted_webhook_xml_at(
+                forged.as_bytes(),
+                &timestamp,
+                "authentic",
+                &authentic,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[test]
+    fn encrypted_callbacks_reject_inner_xxe() {
+        let adapter = encrypted_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+
+        let xxe = "<!DOCTYPE xml [<!ENTITY xxe SYSTEM \"https://example.invalid/x\">]><xml><ToUserName>ww_corp</ToUserName><FromUserName>user_1</FromUserName><MsgType>text</MsgType><Content>&xxe;</Content><AgentID>100001</AgentID></xml>";
+        let xxe_encrypt = encrypt_callback_xml_for_test(
+            &test_encoding_aes_key(),
+            "ww_corp",
+            xxe.as_bytes(),
+            &[10_u8; 16],
+        )
+        .unwrap();
+        let xxe_body = format!(
+            "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[{xxe_encrypt}]]></Encrypt></xml>"
+        );
+        let signature = signature_for(&adapter, &timestamp, "xxe", &xxe_encrypt);
+        let error = adapter
+            .check_and_parse_encrypted_webhook_xml_at(
+                xxe_body.as_bytes(),
+                &timestamp,
+                "xxe",
+                &signature,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[test]
+    fn encrypted_callbacks_reject_corrupt_padding() {
+        let adapter = encrypted_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let xml = "<xml><ToUserName>ww_corp</ToUserName><FromUserName>user_1</FromUserName><MsgType>text</MsgType><Content>padded</Content><MsgId>7</MsgId><AgentID>100001</AgentID></xml>";
+        let mut frame = callback_frame(&[0x19_u8; 16], "ww_corp", xml.as_bytes()).unwrap();
+        let padding = 32 - (frame.len() % 32);
+        frame.resize(frame.len() + padding, u8::try_from(padding).unwrap());
+        let last = frame.len() - 1;
+        frame[last] ^= 0x01;
+        let encrypt = encrypt_callback_blocks_for_test(&test_encoding_aes_key(), &frame).unwrap();
+        let body = format!(
+            "<xml><ToUserName><![CDATA[ww_corp]]></ToUserName><AgentID>100001</AgentID><Encrypt><![CDATA[{encrypt}]]></Encrypt></xml>"
+        );
+        let signature = signature_for(&adapter, &timestamp, "padding", &encrypt);
+        let error = adapter
+            .check_and_parse_encrypted_webhook_xml_at(
+                body.as_bytes(),
+                &timestamp,
+                "padding",
+                &signature,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+    }
+
+    #[test]
+    fn encrypted_echo_verification_is_idempotent_and_bounded() {
+        let adapter = encrypted_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let nonce = "echo-nonce";
+        let echostr = encrypt_callback_xml_for_test(
+            &test_encoding_aes_key(),
+            "ww_corp",
+            b"echo-plaintext",
+            &[0x31_u8; 16],
+        )
+        .unwrap();
+        let signature = signature_for(&adapter, &timestamp, nonce, &echostr);
+        for _ in 0..2 {
+            assert_eq!(
+                adapter
+                    .verify_and_decrypt_echo_at(&timestamp, nonce, &echostr, &signature, now)
+                    .unwrap(),
+                "echo-plaintext"
+            );
+        }
+        let forged = signature_for(&adapter, &timestamp, "other", &echostr);
+        assert!(
+            adapter
+                .verify_and_decrypt_echo_at(&timestamp, nonce, &echostr, &forged, now)
+                .is_err()
+        );
+        let wrong_receiveid = encrypt_callback_xml_for_test(
+            &test_encoding_aes_key(),
+            "ww_other",
+            b"echo-plaintext",
+            &[0x32_u8; 16],
+        )
+        .unwrap();
+        let signature = signature_for(&adapter, &timestamp, nonce, &wrong_receiveid);
+        assert!(
+            adapter
+                .verify_and_decrypt_echo_at(&timestamp, nonce, &wrong_receiveid, &signature, now)
+                .is_err()
+        );
+        let missing_key_signature = signature_for(&adapter, &timestamp, "missing-key", &echostr);
+        assert!(
+            default_adapter()
+                .verify_and_decrypt_echo_at(
+                    &timestamp,
+                    "missing-key",
+                    &echostr,
+                    &missing_key_signature,
+                    now
+                )
+                .is_err()
+        );
     }
 
     #[test]

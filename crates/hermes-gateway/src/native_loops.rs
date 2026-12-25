@@ -20,7 +20,7 @@
 //! registry and `allow_from`, run through the shared turn controls, and every
 //! loop stops when the gateway shutdown signal flips.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
@@ -40,6 +40,7 @@ use hermes_core::{
     ApprovalAudience, ApprovalChoice, HermesError, HermesResult, SecretScope, SessionId,
 };
 use hermes_platforms::email::EmailRfc5322Message;
+use hermes_platforms::feishu::FeishuReservedWebhook;
 use hermes_platforms::irc::{IrcNativeClient, validate_irc_target, validate_nick};
 use hermes_platforms::simplex::{
     SIMPLEX_MAX_MESSAGE_CHARS, SIMPLEX_MAX_RPC_FRAME_BYTES, build_simplex_jsonrpc_send,
@@ -47,11 +48,11 @@ use hermes_platforms::simplex::{
 use hermes_platforms::sms::{SMS_SIGNATURE_HEADER, SmsInbound};
 use hermes_platforms::{
     BlueBubblesAdapter, BlueBubblesConfig, DeliveryLedger, DingTalkAdapter, DingTalkConfig,
-    EmailAdapter, EmailConfig, EmailInbound, FeishuAdapter, FeishuConfig, GoogleChatAdapter,
-    GoogleChatConfig, HomeAssistantAdapter, HomeAssistantConfig, InboundMessage, IrcConfig,
-    IrcMessage, LineAdapter, LineConfig, NtfyAdapter, NtfyConfig, QqAdapter, QqCallbackReplay,
-    QqConfig, SimpleXAdapter, SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter, WecomConfig,
-    WeixinAdapter, WeixinCallbackReplay, WeixinConfig,
+    EmailAdapter, EmailConfig, EmailInbound, FeishuAdapter, FeishuCallbackReplay, FeishuConfig,
+    GoogleChatAdapter, GoogleChatConfig, HomeAssistantAdapter, HomeAssistantConfig, InboundMessage,
+    IrcConfig, IrcMessage, LineAdapter, LineConfig, NtfyAdapter, NtfyConfig, QqAdapter,
+    QqCallbackReplay, QqConfig, SimpleXAdapter, SimpleXConfig, SmsAdapter, SmsConfig, WecomAdapter,
+    WecomConfig, WeixinAdapter, WeixinCallbackReplay, WeixinConfig,
 };
 use hermes_security::{PairingGate, Redactor};
 use serde_json::{Value, json};
@@ -287,10 +288,10 @@ impl NativeLoopPlatform {
             Self::GoogleChat => &["GOOGLE_CHAT_API_BASE"],
             Self::Line => &["LINE_API_BASE"],
             Self::Ntfy => &["NTFY_AUTH_TOKEN"],
+            Self::Wecom => &["WECOM_ENCODING_AES_KEY"],
             Self::Weixin => &["WEIXIN_API_BASE", "WEIXIN_ACCOUNT_ID"],
             Self::Qq => &["QQ_API_BASE", "QQ_TOKEN_URL"],
             Self::DingTalk
-            | Self::Wecom
             | Self::Sms
             | Self::Email
             | Self::Simplex
@@ -323,6 +324,7 @@ impl NativeLoopPlatform {
                 "WECOM_SECRET",
                 "WECOM_AGENT_ID",
                 "WECOM_CALLBACK_TOKEN",
+                "WECOM_ENCODING_AES_KEY",
             ],
             Self::Sms => &["SMS_WEBHOOK_URL"],
             Self::Email => &["EMAIL_API_BASE", "EMAIL_API_KEY", "EMAIL_FROM_ADDRESS"],
@@ -454,7 +456,11 @@ impl NativeLoopPlatform {
                 "FEISHU_VERIFICATION_TOKEN",
                 "FEISHU_ENCRYPT_KEY",
             ],
-            Self::Wecom => &["WECOM_SECRET", "WECOM_CALLBACK_TOKEN"],
+            Self::Wecom => &[
+                "WECOM_SECRET",
+                "WECOM_CALLBACK_TOKEN",
+                "WECOM_ENCODING_AES_KEY",
+            ],
             Self::Sms => &["TWILIO_AUTH_TOKEN"],
             Self::Email => &["EMAIL_API_KEY", "EMAIL_WEBHOOK_TOKEN"],
             Self::Irc => &["IRC_SERVER_PASSWORD", "IRC_SASL_PASSWORD"],
@@ -962,40 +968,146 @@ enum NativePushAdapter {
     HomeAssistant(Box<NativeHomeAssistant>),
 }
 
-/// WeCom adapter plus the replay guard its signed plaintext callbacks need.
+/// Committed and in-flight WeCom callback replay digests.
+struct WeComReplayCache {
+    /// Committed digests with their recording time.
+    seen: HashMap<[u8; 32], Instant>,
+    /// Digests reserved while their callbacks undergo admission.
+    in_flight: HashSet<[u8; 32]>,
+}
+
+impl WeComReplayCache {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+            in_flight: HashSet::new(),
+        }
+    }
+
+    /// Remove committed entries beyond the replay TTL.
+    fn prune(&mut self, now: Instant) {
+        self.seen
+            .retain(|_, recorded| now.saturating_duration_since(*recorded) < WECOM_REPLAY_TTL);
+    }
+
+    /// Reserve a digest atomically unless it is committed or already reserved.
+    fn reserve(&mut self, digest: [u8; 32]) -> bool {
+        self.prune(Instant::now());
+        if self.seen.contains_key(&digest)
+            || self.in_flight.contains(&digest)
+            || self.in_flight.len() >= WECOM_REPLAY_CAPACITY
+        {
+            return false;
+        }
+        self.in_flight.insert(digest)
+    }
+
+    /// Promote a reservation into the committed cache without a lock gap.
+    fn commit(&mut self, digest: [u8; 32]) {
+        self.in_flight.remove(&digest);
+        self.record(digest);
+    }
+
+    /// Release an uncommitted reservation for a legitimate retry.
+    fn rollback(&mut self, digest: &[u8; 32]) {
+        self.in_flight.remove(digest);
+    }
+
+    /// Record a digest, evicting expired and oldest entries beyond capacity.
+    fn record(&mut self, digest: [u8; 32]) {
+        let now = Instant::now();
+        self.prune(now);
+        while self.seen.len() >= WECOM_REPLAY_CAPACITY {
+            let Some(oldest) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, recorded)| **recorded)
+                .map(|(digest, _)| *digest)
+            else {
+                break;
+            };
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(digest, now);
+    }
+}
+
+/// Atomic in-flight replay reservation for one verified WeCom callback.
+///
+/// Dropping the guard without calling [`NativeWecomReplay::commit`]
+/// releases the reservation, so decryption, receive-id binding, XML
+/// parsing, sender authorization, or queue backpressure failures never
+/// consume the callback's replay key and the vendor's legitimate retry
+/// can still be admitted.
+struct NativeWecomReplay {
+    /// Shared cache holding this guard's in-flight reservation.
+    cache: Arc<Mutex<WeComReplayCache>>,
+    /// SHA-256 digest of the verified `(timestamp, nonce, signature)` tuple.
+    digest: [u8; 32],
+    /// Whether the reservation has been promoted into the committed cache.
+    committed: std::cell::Cell<bool>,
+}
+
+impl NativeWecomReplay {
+    /// Promote the reservation into the committed replay cache.
+    ///
+    /// Repeated calls are no-ops, so shared admission code may commit safely.
+    fn commit(&self) {
+        if self.committed.replace(true) {
+            return;
+        }
+        lock_wecom_replay_cache(&self.cache).commit(self.digest);
+    }
+}
+
+impl Drop for NativeWecomReplay {
+    fn drop(&mut self) {
+        if !self.committed.get() {
+            lock_wecom_replay_cache(&self.cache).rollback(&self.digest);
+        }
+    }
+}
+
+/// WeCom adapter plus the replay guard its signed callbacks need.
 struct NativeWecom {
     adapter: WecomAdapter,
-    replay: Mutex<HashMap<[u8; 32], Instant>>,
+    replay: Arc<Mutex<WeComReplayCache>>,
 }
 
 impl NativeWecom {
     fn new(adapter: WecomAdapter) -> Self {
         Self {
             adapter,
-            replay: Mutex::new(HashMap::new()),
+            replay: Arc::new(Mutex::new(WeComReplayCache::new())),
         }
     }
 
-    /// Record a verified callback tuple, refusing one already seen.
-    fn first_use(&self, timestamp: &str, nonce: &str, signature: &str) -> bool {
-        let key = wecom_replay_key(timestamp, nonce, signature);
-        let now = Instant::now();
-        let mut seen = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.retain(|_, recorded| now.saturating_duration_since(*recorded) < WECOM_REPLAY_TTL);
-        if seen.contains_key(&key) {
-            return false;
+    /// Atomically reserve a verified callback against committed and in-flight
+    /// replay state.
+    fn reserve_callback_replay(
+        &self,
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> Option<NativeWecomReplay> {
+        let digest = wecom_replay_key(timestamp, nonce, signature);
+        let reserved = lock_wecom_replay_cache(&self.replay).reserve(digest);
+        if !reserved {
+            return None;
         }
-        if seen.len() >= WECOM_REPLAY_CAPACITY
-            && let Some(oldest) = seen
-                .iter()
-                .min_by_key(|(_, recorded)| **recorded)
-                .map(|(digest, _)| *digest)
-        {
-            seen.remove(&oldest);
-        }
-        seen.insert(key, now);
-        true
+        Some(NativeWecomReplay {
+            cache: Arc::clone(&self.replay),
+            digest,
+            committed: std::cell::Cell::new(false),
+        })
     }
+}
+
+/// Lock the WeCom replay cache, recovering from lock poisoning.
+fn lock_wecom_replay_cache(
+    cache: &Mutex<WeComReplayCache>,
+) -> std::sync::MutexGuard<'_, WeComReplayCache> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn wecom_replay_key(timestamp: &str, nonce: &str, signature: &str) -> [u8; 32] {
@@ -1214,32 +1326,56 @@ impl NativePushAdapter {
 
     /// Answer an idempotent URL-verification GET challenge, when the platform
     /// has one. The challenge never consumes replay state; POST callbacks do.
+    ///
+    /// Weixin verifies the handshake signature before returning `echostr`.
+    /// WeCom verifies `msg_signature` before decrypting `echostr` and checks
+    /// the embedded receive id against the configured corp.
     fn accept_challenge(
         &self,
         query: &HashMap<String, String>,
     ) -> Option<Result<String, NativeRejection>> {
-        let Self::Weixin(weixin) = self else {
-            return None;
-        };
         let field = |name: &str| query.get(name).map_or("", String::as_str);
-        let Ok(echostr) = hermes_platforms::webhook::validate_echo_token(field("echostr")) else {
-            return Some(Err(NativeRejection::unauthorized()));
-        };
-        let verified =
-            weixin.verify_url_challenge(field("timestamp"), field("nonce"), field("signature"));
-        Some(if verified {
-            Ok(echostr)
-        } else {
-            Err(NativeRejection::unauthorized())
-        })
+        match self {
+            Self::Weixin(weixin) => {
+                let Ok(echostr) = hermes_platforms::webhook::validate_echo_token(field("echostr"))
+                else {
+                    return Some(Err(NativeRejection::unauthorized()));
+                };
+                let verified = weixin.verify_url_challenge(
+                    field("timestamp"),
+                    field("nonce"),
+                    field("signature"),
+                );
+                Some(if verified {
+                    Ok(echostr)
+                } else {
+                    Err(NativeRejection::unauthorized())
+                })
+            }
+            Self::Wecom(wecom) => Some(
+                wecom
+                    .adapter
+                    .verify_and_decrypt_echo(
+                        field("timestamp"),
+                        field("nonce"),
+                        field("echostr"),
+                        field("msg_signature"),
+                    )
+                    .map_err(|_| NativeRejection::unauthorized()),
+            ),
+            _ => None,
+        }
     }
 
-    /// Commit the deferred replay key of one verified Weixin or QQ callback
-    /// after its items cleared sender authorization and reserved an
-    /// ingress queue slot. The callback kind always matches the loop that
-    /// verified it, so the unmatched arm stays unreachable in practice.
+    /// Commit the deferred replay key of one verified Feishu, WeCom, Weixin,
+    /// or QQ callback after its items cleared sender authorization and
+    /// reserved an ingress queue slot. The callback kind always matches the
+    /// loop that verified it, so the unmatched arm stays unreachable in
+    /// practice.
     fn commit_callback_replay(&self, replay: NativeCallbackReplay) {
         match (self, replay) {
+            (Self::Feishu(_), NativeCallbackReplay::Feishu(replay)) => replay.commit(),
+            (Self::Wecom(_), NativeCallbackReplay::Wecom(replay)) => replay.commit(),
             (Self::Weixin(weixin), NativeCallbackReplay::Weixin(replay)) => {
                 weixin.commit_callback_replay(&replay);
             }
@@ -1365,12 +1501,18 @@ impl NativeLoopConfig {
                 }
                 self.insert_feishu(feishu)
             }
-            NativeLoopPlatform::Wecom => self.insert_wecom(WecomConfig::new(
-                value("WECOM_CORP_ID")?.as_str(),
-                value("WECOM_SECRET")?.as_str(),
-                value("WECOM_AGENT_ID")?.as_str(),
-                value("WECOM_CALLBACK_TOKEN")?.as_str(),
-            )?),
+            NativeLoopPlatform::Wecom => {
+                let mut wecom = WecomConfig::new(
+                    value("WECOM_CORP_ID")?.as_str(),
+                    value("WECOM_SECRET")?.as_str(),
+                    value("WECOM_AGENT_ID")?.as_str(),
+                    value("WECOM_CALLBACK_TOKEN")?.as_str(),
+                )?;
+                if let Some(key) = secrets.get("WECOM_ENCODING_AES_KEY") {
+                    wecom = wecom.with_encoding_aes_key(key.as_str())?;
+                }
+                self.insert_wecom(wecom)
+            }
             NativeLoopPlatform::Sms => self.insert_sms(
                 SmsConfig::new(
                     value("TWILIO_ACCOUNT_SID")?.as_str(),
@@ -2761,12 +2903,17 @@ struct NativeCallbackIngress {
     replay: NativeCallbackReplay,
 }
 
-/// In-flight replay reservation of one verified Weixin or QQ callback.
+/// In-flight replay reservation of one verified Feishu, WeCom, Weixin, or QQ
+/// callback.
 ///
 /// Signature verification atomically reserves adapter-owned replay state.
 /// The reservation commits only after sender authorization and queue
 /// admission; every early return drops and rolls it back.
 enum NativeCallbackReplay {
+    /// A Feishu `(timestamp, nonce, signature)` replay digest.
+    Feishu(FeishuCallbackReplay),
+    /// A WeCom `(timestamp, nonce, signature)` replay digest.
+    Wecom(NativeWecomReplay),
     /// A Weixin `(timestamp, nonce, signature)` replay digest.
     Weixin(WeixinCallbackReplay),
     /// A QQ `(timestamp, body, signature)` replay digest.
@@ -2911,7 +3058,8 @@ fn weixin_items(
         .into_iter()
         .filter_map(|message| {
             let account = message.channel_id.clone();
-            let event_id = weixin_event_id(&account, message_id.unwrap_or(replay_event_id))?;
+            let event_id =
+                scoped_message_event_id(&account, message_id.unwrap_or(replay_event_id))?;
             let turn = NativeInboundTurn::from_inbound(NativeLoopPlatform::Weixin, message)
                 .with_event_id(event_id);
             let target = turn.sender_id.clone();
@@ -2923,11 +3071,32 @@ fn weixin_items(
         .collect()
 }
 
-/// Length-prefix a Weixin event id by its account scope so distinct accounts
+/// Length-prefix a message event id by its account scope so distinct accounts
 /// cannot collide by concatenation.
-fn weixin_event_id(account: &str, message_id: &str) -> Option<String> {
+fn scoped_message_event_id(account: &str, message_id: &str) -> Option<String> {
     let event_id = format!("{}:{account}:{message_id}", account.len());
     (event_id.len() <= 256 && !event_id.chars().any(char::is_control)).then_some(event_id)
+}
+
+/// Convert verified WeCom XML messages. `MsgId` scopes the durable ledger
+/// event id when the vendor supplies one.
+fn wecom_items(messages: Vec<InboundMessage>, message_id: Option<&str>) -> Vec<NativePushItem> {
+    messages
+        .into_iter()
+        .map(|message| {
+            let event_id = message_id
+                .and_then(|message_id| scoped_message_event_id(&message.channel_id, message_id));
+            let mut turn = NativeInboundTurn::from_inbound(NativeLoopPlatform::Wecom, message);
+            if let Some(event_id) = event_id {
+                turn = turn.with_event_id(event_id);
+            }
+            let target = format!("touser:{}", turn.sender_id);
+            NativePushItem {
+                turn,
+                reply: NativeReplyTarget::Text(target),
+            }
+        })
+        .collect()
 }
 
 fn sms_items(platform: NativeLoopPlatform, messages: Vec<SmsInbound>) -> Vec<NativePushItem> {
@@ -2986,33 +3155,64 @@ impl NativePushAdapter {
                 )
             }
             Self::Feishu(adapter) => {
-                let payload = parse_json_body(body)?;
-                match adapter.handle_url_verification(&payload) {
-                    Ok(Some(challenge)) => return Ok(NativeIngress::Challenge(challenge)),
-                    Ok(None) => {}
-                    Err(error) => return Err(NativeRejection::from_error(&error)),
-                }
-                adapter.verify_and_parse_webhook(
+                match adapter.check_and_parse_webhook(
                     body,
                     header_text(headers, "x-lark-request-timestamp"),
                     header_text(headers, "x-lark-request-nonce"),
                     header_text(headers, "x-lark-signature"),
-                )
+                ) {
+                    Ok(FeishuReservedWebhook::Challenge(challenge)) => {
+                        return Ok(NativeIngress::Challenge(challenge));
+                    }
+                    Ok(FeishuReservedWebhook::Reserved { messages, replay }) => {
+                        return Ok(NativeIngress::Callback(NativeCallbackIngress {
+                            items: text_items(platform, messages),
+                            replay: NativeCallbackReplay::Feishu(replay),
+                        }));
+                    }
+                    Err(error) => return Err(NativeRejection::from_error(&error)),
+                }
             }
             Self::Wecom(wecom) => {
-                let text =
-                    std::str::from_utf8(body).map_err(|_| NativeRejection::malformed_json())?;
                 let field = |name: &str| query.get(name).map_or("", String::as_str);
                 let (timestamp, nonce, signature) =
                     (field("timestamp"), field("nonce"), field("msg_signature"));
+                if wecom.adapter.config().has_encoding_aes_key() {
+                    let envelope = wecom
+                        .adapter
+                        .check_encrypted_webhook_envelope(body, timestamp, nonce, signature)
+                        .map_err(|error| NativeRejection::from_error(&error))?;
+                    let Some(replay) = wecom.reserve_callback_replay(timestamp, nonce, signature)
+                    else {
+                        return Err(NativeRejection::unauthorized());
+                    };
+                    let (messages, message_id) = wecom
+                        .adapter
+                        .decrypt_encrypted_webhook_xml(&envelope)
+                        .map_err(|error| NativeRejection::from_error(&error))?;
+                    return Ok(NativeIngress::Callback(NativeCallbackIngress {
+                        items: wecom_items(messages, message_id.as_deref()),
+                        replay: NativeCallbackReplay::Wecom(replay),
+                    }));
+                }
+                let text =
+                    std::str::from_utf8(body).map_err(|_| NativeRejection::malformed_json())?;
                 if !wecom
                     .adapter
                     .verify_webhook_signature(timestamp, nonce, text, signature)
-                    || !wecom.first_use(timestamp, nonce, signature)
                 {
                     return Err(NativeRejection::unauthorized());
                 }
-                wecom.adapter.parse_inbound_events(&parse_json_body(body)?)
+                let Some(replay) = wecom.reserve_callback_replay(timestamp, nonce, signature)
+                else {
+                    return Err(NativeRejection::unauthorized());
+                };
+                let messages = wecom
+                    .adapter
+                    .parse_inbound_events(&parse_json_body(body)?)
+                    .map_err(|error| NativeRejection::from_error(&error))?;
+                replay.commit();
+                return Ok(NativeIngress::Items(text_items(platform, messages)));
             }
             Self::Sms(adapter) => {
                 let messages = adapter
@@ -3268,8 +3468,8 @@ fn native_error(status: StatusCode, message: &'static str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-/// Answer a platform's URL-verification GET challenge. Only the Weixin loop
-/// carries one; every other mounted loop rejects the request.
+/// Answer a platform's URL-verification GET challenge. Weixin and WeCom carry
+/// one; every other mounted loop rejects the request.
 async fn native_webhook_challenge(
     State(state): State<NativeIngressState>,
     Path(platform): Path<String>,
@@ -3837,14 +4037,17 @@ mod tests {
     #[test]
     fn weixin_event_ids_use_msgid_or_verified_replay_fallback() {
         assert_eq!(
-            weixin_event_id("gh_abc", "1001").as_deref(),
+            scoped_message_event_id("gh_abc", "1001").as_deref(),
             Some("6:gh_abc:1001")
         );
         assert_ne!(
-            weixin_event_id("gh_abc", "1001"),
-            weixin_event_id("gh_def", "1001")
+            scoped_message_event_id("gh_abc", "1001"),
+            scoped_message_event_id("gh_def", "1001")
         );
-        assert_ne!(weixin_event_id("a", "bc"), weixin_event_id("ab", "c"));
+        assert_ne!(
+            scoped_message_event_id("a", "bc"),
+            scoped_message_event_id("ab", "c")
+        );
         let message = || {
             InboundMessage::new(
                 NativeLoopPlatform::Weixin.slug(),
@@ -3864,7 +4067,7 @@ mod tests {
         let items = weixin_items(vec![message()], None, "verified-digest");
         assert_eq!(
             items[0].turn.event_id,
-            weixin_event_id("gh_abc", "verified-digest")
+            scoped_message_event_id("gh_abc", "verified-digest")
         );
         assert!(items[0].turn.event_id.is_some());
     }
@@ -4251,8 +4454,13 @@ mod tests {
             .replay
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .seen
             .insert(key, recorded);
-        assert!(!wecom.first_use("1700000000", "nonce", "signature"));
+        assert!(
+            wecom
+                .reserve_callback_replay("1700000000", "nonce", "signature")
+                .is_none()
+        );
     }
 
     struct PausedTurnHandler {

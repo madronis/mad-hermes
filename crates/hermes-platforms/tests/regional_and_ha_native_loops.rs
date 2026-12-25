@@ -631,6 +631,7 @@ async fn feishu_challenge_signed_webhook_and_reply_loop() {
     let payload = json!({
         "schema": "2.0",
         "header": {
+            "token": test_secret("verification"),
             "event_type": "im.message.receive_v1",
             "create_time": "1700000000000"
         },

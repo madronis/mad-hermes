@@ -43,9 +43,11 @@
 //! - [`dingtalk`]: DingTalk custom robots with timestamped HMAC-SHA256
 //!   signatures, replay bounds, and validated conversation identifiers;
 //! - [`feishu`]: Feishu / Lark event callbacks with SHA-256 signatures,
-//!   verification-token checks, challenge handling, and tenant-token sends;
+//!   AES-256-CBC encrypted payloads, verification-token checks, challenge
+//!   handling, and tenant-token sends;
 //! - [`wecom`]: WeCom callbacks with pure-Rust SHA-1 `msg_signature`
-//!   verification, DOCTYPE-free XML parsing, and recipient validation;
+//!   verification, AES-256-CBC XML envelopes, DOCTYPE-free XML parsing, and
+//!   recipient validation;
 //! - [`weixin`]: Weixin Official Account callbacks with SHA-1 signatures,
 //!   bounded entity-free XML parsing, and custom-message delivery;
 //! - [`qq`]: QQ Bot v2 delivery with pure-Rust Ed25519 or HMAC-SHA256
@@ -81,6 +83,7 @@
 #![warn(missing_docs)]
 
 pub mod adapter;
+mod aes_cbc;
 /// BlueBubbles Private/REST outbound adapter.
 pub mod bluebubbles;
 pub mod delivery;
@@ -148,7 +151,9 @@ pub use delivery::{
 };
 pub use dingtalk::{DingTalkAdapter, DingTalkConfig};
 pub use email::{EmailAdapter, EmailConfig, EmailInbound};
-pub use feishu::{FeishuAdapter, FeishuConfig};
+pub use feishu::{
+    FeishuAdapter, FeishuCallbackReplay, FeishuConfig, FeishuReservedWebhook, FeishuWebhookPayload,
+};
 pub use google_chat::{GoogleChatAdapter, GoogleChatConfig};
 pub use home_assistant::{HomeAssistantAdapter, HomeAssistantConfig};
 pub use irc::{IrcAdapter, IrcConfig, IrcMessage};

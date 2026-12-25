@@ -31,9 +31,9 @@ use hermes_core::{
 use hermes_cron::{CronScheduler, MissedRunPolicy};
 use hermes_gateway::{
     GatewayApprovalBroker, GatewayNativeTurnHandler, GatewayState, IrcLoopConfig,
-    NativeInboundTurn, NativeLoopConfig, NativeLoopPlatform, NativeLoopSupervisor,
-    NativeSenderPolicy, NativeTurnHandler, SessionTurnCoordinator, SimplexLoopConfig, TurnControls,
-    serve_with_native_loops,
+    NATIVE_INGRESS_QUEUE_CAPACITY, NativeInboundTurn, NativeLoopConfig, NativeLoopPlatform,
+    NativeLoopSupervisor, NativeSenderPolicy, NativeTurnHandler, SessionTurnCoordinator,
+    SimplexLoopConfig, TurnControls, serve_with_native_loops,
 };
 use hermes_platforms::{
     BlueBubblesConfig, DingTalkConfig, EmailConfig, FeishuConfig, GoogleChatConfig,
@@ -67,6 +67,7 @@ const WECOM_CORP_ID: &str = "wwnativeloop";
 const WECOM_SECRET: &str = "wecom-loopback-corp-secret";
 const WECOM_AGENT_ID: &str = "1000002";
 const WECOM_CALLBACK_TOKEN: &str = "wecomLoopbackToken";
+const WECOM_ENCODING_AES_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 const WECOM_ACCESS_TOKEN: &str = "wecom-loopback-access-token";
 const SMS_ACCOUNT_SID: &str = concat!("AC", "0123456789abcdef", "0123456789abcdef");
 const SMS_AUTH_TOKEN: &str = "sms-loopback-auth-token";
@@ -112,7 +113,7 @@ const IRC_SASL_PASSWORD: &str = "irc-loopback-sasl-password-sentinel";
 const GATEWAY_BEARER: &str = "native-loop-gateway-bearer";
 const SECRET_SENTINEL: &str = "native-loop-secret-sentinel-5521";
 
-fn push_secrets() -> [&'static str; 26] {
+fn push_secrets() -> [&'static str; 27] {
     [
         DINGTALK_ACCESS_TOKEN,
         DINGTALK_SECRET,
@@ -121,6 +122,7 @@ fn push_secrets() -> [&'static str; 26] {
         FEISHU_ENCRYPT_KEY,
         WECOM_SECRET,
         WECOM_CALLBACK_TOKEN,
+        WECOM_ENCODING_AES_KEY,
         SMS_AUTH_TOKEN,
         EMAIL_API_KEY,
         EMAIL_WEBHOOK_TOKEN,
@@ -464,6 +466,44 @@ fn wecom_signature(timestamp: &str, nonce: &str, body: &str) -> String {
     let mut parts = [WECOM_CALLBACK_TOKEN, timestamp, nonce, body];
     parts.sort_unstable();
     hex::encode(sha1(parts.concat().as_bytes()))
+}
+
+fn wecom_encrypted_signature(timestamp: &str, nonce: &str, encrypt: &str) -> String {
+    wecom_signature(timestamp, nonce, encrypt)
+}
+
+fn feishu_encrypted_body(plaintext: &str) -> String {
+    let encrypted = hermes_platforms::feishu::encrypt_webhook_payload_for_test(
+        FEISHU_ENCRYPT_KEY,
+        plaintext.as_bytes(),
+        &[0x5a_u8; 16],
+    )
+    .unwrap();
+    json!({ "encrypt": encrypted }).to_string()
+}
+
+fn wecom_encrypted_envelope(xml: &str, corp_id: &str) -> (String, String) {
+    let encrypted = hermes_platforms::wecom::encrypt_callback_xml_for_test(
+        WECOM_ENCODING_AES_KEY,
+        corp_id,
+        xml.as_bytes(),
+        &[0x6b_u8; 16],
+    )
+    .unwrap();
+    let body = format!(
+        "<xml><ToUserName><![CDATA[{WECOM_CORP_ID}]]></ToUserName><AgentID>{WECOM_AGENT_ID}</AgentID><Encrypt><![CDATA[{encrypted}]]></Encrypt></xml>"
+    );
+    (body, encrypted)
+}
+
+fn wecom_encrypted_message(text: &str, message_id: &str) -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    format!(
+        "<xml><ToUserName><![CDATA[{WECOM_CORP_ID}]]></ToUserName><FromUserName><![CDATA[alice]]></FromUserName><CreateTime>{timestamp}</CreateTime><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[{text}]]></Content><MsgId>{message_id}</MsgId><AgentID>{WECOM_AGENT_ID}</AgentID></xml>"
+    )
 }
 
 /// RFC 3174 SHA-1, needed only to sign WeCom and Twilio test callbacks.
@@ -1537,6 +1577,7 @@ fn full_secret_entries() -> Vec<(&'static str, &'static str)> {
         ("WECOM_SECRET", WECOM_SECRET),
         ("WECOM_AGENT_ID", WECOM_AGENT_ID),
         ("WECOM_CALLBACK_TOKEN", WECOM_CALLBACK_TOKEN),
+        ("WECOM_ENCODING_AES_KEY", WECOM_ENCODING_AES_KEY),
         ("TWILIO_ACCOUNT_SID", SMS_ACCOUNT_SID),
         ("TWILIO_AUTH_TOKEN", SMS_AUTH_TOKEN),
         ("TWILIO_PHONE_NUMBER", SMS_NUMBER),
@@ -1808,9 +1849,10 @@ async fn push_loops_round_trip_signed_callbacks_and_stop_on_signal() {
     let sent = provider
         .wait_for_call("/open-apis/im/v1/messages", "echo: hello feishu")
         .await;
+    let expected_authorization = format!("Bearer {FEISHU_TENANT_TOKEN}");
     assert_eq!(
         sent.authorization.as_deref(),
-        Some(format!("Bearer {FEISHU_TENANT_TOKEN}").as_str())
+        Some(expected_authorization.as_str())
     );
     assert!(
         sent.query.contains("receive_id_type=chat_id"),
@@ -2054,17 +2096,24 @@ async fn push_ingress_rejects_forged_callbacks_without_leaking_secrets() {
         StatusCode::UNAUTHORIZED,
         forged.send().await.unwrap(),
     ));
+    let body = json!({
+        "type": "url_verification",
+        "token": "not-the-verification-token",
+        "challenge": "challenge-native-loop",
+    })
+    .to_string();
+    let timestamp = unix_secs();
+    let nonce = "feishu-wrong-token";
     let wrong_token = ingress
         .client
         .post(ingress.url("/native/webhooks/feishu"))
-        .body(
-            json!({
-                "type": "url_verification",
-                "token": "not-the-verification-token",
-                "challenge": "challenge-native-loop",
-            })
-            .to_string(),
-        );
+        .header("x-lark-request-timestamp", &timestamp)
+        .header("x-lark-request-nonce", nonce)
+        .header(
+            "x-lark-signature",
+            feishu_signature(&timestamp, nonce, &body),
+        )
+        .body(body);
     rejected.push((
         "feishu url verification",
         StatusCode::UNAUTHORIZED,
@@ -2147,17 +2196,24 @@ async fn push_ingress_rejects_forged_callbacks_without_leaking_secrets() {
         assert_no_secret(&text, &push_secrets());
     }
 
+    let body = json!({
+        "type": "url_verification",
+        "token": FEISHU_VERIFY_TOKEN,
+        "challenge": "challenge-native-loop",
+    })
+    .to_string();
+    let timestamp = unix_secs();
+    let nonce = "feishu-verification";
     let verification = ingress
         .client
         .post(ingress.url("/native/webhooks/feishu"))
-        .body(
-            json!({
-                "type": "url_verification",
-                "token": FEISHU_VERIFY_TOKEN,
-                "challenge": "challenge-native-loop",
-            })
-            .to_string(),
+        .header("x-lark-request-timestamp", &timestamp)
+        .header("x-lark-request-nonce", nonce)
+        .header(
+            "x-lark-signature",
+            feishu_signature(&timestamp, nonce, &body),
         )
+        .body(body)
         .send()
         .await
         .unwrap();
@@ -2176,6 +2232,539 @@ async fn push_ingress_rejects_forged_callbacks_without_leaking_secrets() {
         .unwrap();
     assert_eq!(handler.turns().len(), 0);
     assert_eq!(provider.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn encrypted_feishu_and_wecom_callbacks_round_trip() {
+    let provider = ProviderMock::spawn().await;
+    let feishu = FeishuConfig::new_with_private_access(
+        provider.base.as_str(),
+        FEISHU_APP_ID,
+        FEISHU_APP_SECRET,
+        FEISHU_VERIFY_TOKEN,
+        FEISHU_ENCRYPT_KEY,
+        true,
+    )
+    .unwrap()
+    .with_tenant_access_token(FEISHU_TENANT_TOKEN)
+    .unwrap();
+    let wecom = WecomConfig::new_with_private_access(
+        provider.base.as_str(),
+        WECOM_CORP_ID,
+        WECOM_SECRET,
+        WECOM_AGENT_ID,
+        WECOM_CALLBACK_TOKEN,
+        true,
+    )
+    .unwrap()
+    .with_encoding_aes_key(WECOM_ENCODING_AES_KEY)
+    .unwrap()
+    .with_access_token(WECOM_ACCESS_TOKEN)
+    .unwrap();
+    let config = NativeLoopConfig::new()
+        .with_feishu(feishu)
+        .unwrap()
+        .with_wecom(wecom)
+        .unwrap();
+    let mut loopback = LoopbackLoop::spawn(config, &["feishu:ou_sender_1", "wecom:alice"]).await;
+
+    let challenge_payload = json!({
+        "type": "url_verification",
+        "token": FEISHU_VERIFY_TOKEN,
+        "challenge": "encrypted-native-loop",
+    })
+    .to_string();
+    let challenge_body = feishu_encrypted_body(&challenge_payload);
+    let timestamp = unix_secs();
+    let nonce = "feishu-encrypted-challenge";
+    let signature = feishu_signature(&timestamp, nonce, &challenge_body);
+    let response = loopback
+        .ingress
+        .client
+        .post(loopback.ingress.url("/native/webhooks/feishu"))
+        .header("x-lark-request-timestamp", &timestamp)
+        .header("x-lark-request-nonce", nonce)
+        .header("x-lark-signature", &signature)
+        .body(challenge_body.clone())
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "challenge": "encrypted-native-loop" })
+    );
+    // The URL-verification handshake is idempotent: retrying the exact same
+    // signed encrypted challenge must answer the challenge again instead of
+    // refusing the replay, and it must not consume any replay state that the
+    // following event callback needs.
+    let response = loopback
+        .ingress
+        .client
+        .post(loopback.ingress.url("/native/webhooks/feishu"))
+        .header("x-lark-request-timestamp", &timestamp)
+        .header("x-lark-request-nonce", nonce)
+        .header("x-lark-signature", &signature)
+        .body(challenge_body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "challenge": "encrypted-native-loop" })
+    );
+
+    let event_body = feishu_encrypted_body(&feishu_body("hello encrypted feishu"));
+    let timestamp = unix_secs();
+    let nonce = "feishu-encrypted-event";
+    let signature = feishu_signature(&timestamp, nonce, &event_body);
+    let response = loopback
+        .ingress
+        .client
+        .post(loopback.ingress.url("/native/webhooks/feishu"))
+        .header("x-lark-request-timestamp", &timestamp)
+        .header("x-lark-request-nonce", nonce)
+        .header("x-lark-signature", &signature)
+        .body(event_body.clone())
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    wait_for_turns(&loopback.handler, 1).await;
+    let sent = provider
+        .wait_for_call("/open-apis/im/v1/messages", "echo: hello encrypted feishu")
+        .await;
+    assert_eq!(
+        sent.authorization.as_deref(),
+        Some(format!("Bearer {FEISHU_TENANT_TOKEN}").as_str())
+    );
+
+    let timestamp = unix_secs();
+    let nonce = "feishu-forged-encrypted";
+    let forged = loopback
+        .ingress
+        .client
+        .post(loopback.ingress.url("/native/webhooks/feishu"))
+        .header("x-lark-request-timestamp", &timestamp)
+        .header("x-lark-request-nonce", nonce)
+        .header(
+            "x-lark-signature",
+            feishu_signature(&timestamp, "other-nonce", &event_body),
+        )
+        .body(event_body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(forged).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(loopback.handler.turns().len(), 1);
+
+    let timestamp = unix_secs();
+    let nonce = "wecom-echo";
+    let echo_plaintext = "wecom-echo-handshake-42";
+    let echostr = hermes_platforms::wecom::encrypt_callback_xml_for_test(
+        WECOM_ENCODING_AES_KEY,
+        WECOM_CORP_ID,
+        echo_plaintext.as_bytes(),
+        &[0x7c_u8; 16],
+    )
+    .unwrap();
+    let signature = wecom_encrypted_signature(&timestamp, nonce, &echostr);
+    let echo_url = loopback.ingress.url(&format!(
+        "/native/webhooks/wecom?timestamp={timestamp}&nonce={nonce}&msg_signature={}&echostr={}",
+        form_encode(&signature),
+        form_encode(&echostr),
+    ));
+    for _ in 0..2 {
+        let response = loopback.ingress.client.get(&echo_url).send().await.unwrap();
+        let (status, text) = read_response(response).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(text, echo_plaintext);
+    }
+    let forged_echo = loopback.ingress.url(&format!(
+        "/native/webhooks/wecom?timestamp={timestamp}&nonce={nonce}&msg_signature={}&echostr={}",
+        "0".repeat(40),
+        form_encode(&echostr),
+    ));
+    let response = loopback
+        .ingress
+        .client
+        .get(forged_echo)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let message_xml = wecom_encrypted_message("hello encrypted wecom", "2001");
+    let (body, encrypt) = wecom_encrypted_envelope(&message_xml, WECOM_CORP_ID);
+    let timestamp = unix_secs();
+    let nonce = "wecom-encrypted-message";
+    let signature = wecom_encrypted_signature(&timestamp, nonce, &encrypt);
+    let wecom_url = loopback.ingress.url(&format!(
+        "/native/webhooks/wecom?timestamp={timestamp}&nonce={nonce}&msg_signature={signature}"
+    ));
+    let forged_message_url = loopback.ingress.url(&format!(
+        "/native/webhooks/wecom?timestamp={timestamp}&nonce={nonce}&msg_signature={}",
+        "0".repeat(40),
+    ));
+    let response = loopback
+        .ingress
+        .client
+        .post(forged_message_url)
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = loopback
+        .ingress
+        .client
+        .post(&wecom_url)
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    wait_for_turns(&loopback.handler, 2).await;
+    provider
+        .wait_for_call("/cgi-bin/message/send", "echo: hello encrypted wecom")
+        .await;
+    let response = loopback
+        .ingress
+        .client
+        .post(&wecom_url)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong_xml = wecom_encrypted_message("wrong receive id", "2002");
+    let (wrong_body, wrong_encrypt) = wecom_encrypted_envelope(&wrong_xml, "ww_other");
+    let timestamp = unix_secs();
+    let nonce = "wecom-wrong-receive-id";
+    let signature = wecom_encrypted_signature(&timestamp, nonce, &wrong_encrypt);
+    let response = loopback
+        .ingress
+        .client
+        .post(loopback.ingress.url(&format!(
+            "/native/webhooks/wecom?timestamp={timestamp}&nonce={nonce}&msg_signature={signature}"
+        )))
+        .body(wrong_body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+
+    let tampered_xml = wecom_encrypted_message("tampered padding", "2003");
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0x7d_u8; 16]);
+    frame.extend_from_slice(&u32::try_from(tampered_xml.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(tampered_xml.as_bytes());
+    frame.extend_from_slice(WECOM_CORP_ID.as_bytes());
+    let padding = 32 - (frame.len() % 32);
+    frame.resize(frame.len() + padding, u8::try_from(padding).unwrap());
+    let last = frame.len() - 1;
+    frame[last] ^= 0x01;
+    let tampered_encrypt =
+        hermes_platforms::wecom::encrypt_callback_blocks_for_test(WECOM_ENCODING_AES_KEY, &frame)
+            .unwrap();
+    let tampered_body = format!(
+        "<xml><ToUserName><![CDATA[{WECOM_CORP_ID}]]></ToUserName><AgentID>{WECOM_AGENT_ID}</AgentID><Encrypt><![CDATA[{tampered_encrypt}]]></Encrypt></xml>"
+    );
+    let timestamp = unix_secs();
+    let nonce = "wecom-tampered-padding";
+    let signature = wecom_encrypted_signature(&timestamp, nonce, &tampered_encrypt);
+    let response = loopback
+        .ingress
+        .client
+        .post(loopback.ingress.url(&format!(
+            "/native/webhooks/wecom?timestamp={timestamp}&nonce={nonce}&msg_signature={signature}"
+        )))
+        .body(tampered_body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    let xxe_xml = "<!DOCTYPE xml [<!ENTITY xxe SYSTEM \"https://example.invalid/x\">]><xml><ToUserName>ww_corp</ToUserName><FromUserName>alice</FromUserName><MsgType>text</MsgType><Content>&xxe;</Content><AgentID>100001</AgentID></xml>";
+    let xxe_encrypt = hermes_platforms::wecom::encrypt_callback_xml_for_test(
+        WECOM_ENCODING_AES_KEY,
+        WECOM_CORP_ID,
+        xxe_xml.as_bytes(),
+        &[0x7e_u8; 16],
+    )
+    .unwrap();
+    let xxe_body = format!(
+        "<xml><ToUserName><![CDATA[{WECOM_CORP_ID}]]></ToUserName><AgentID>{WECOM_AGENT_ID}</AgentID><Encrypt><![CDATA[{xxe_encrypt}]]></Encrypt></xml>"
+    );
+    let timestamp = unix_secs();
+    let nonce = "wecom-inner-xxe";
+    let signature = wecom_encrypted_signature(&timestamp, nonce, &xxe_encrypt);
+    let response = loopback
+        .ingress
+        .client
+        .post(loopback.ingress.url(&format!(
+            "/native/webhooks/wecom?timestamp={timestamp}&nonce={nonce}&msg_signature={signature}"
+        )))
+        .body(xxe_body)
+        .send()
+        .await
+        .unwrap();
+    let (status, text) = read_response(response).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_no_secret(&text, &push_secrets());
+    assert_eq!(loopback.handler.turns().len(), 2);
+    loopback.stop_and_join().await;
+}
+
+/// Encrypted WeCom and Feishu callbacks refused by a full ingress queue must
+/// roll their replay reservation back: once queue space frees up the exact
+/// same signed callback is admitted and processed exactly once, and only a
+/// later replay is refused as a duplicate.
+#[tokio::test]
+async fn backpressured_encrypted_callbacks_roll_back_and_retry_exactly_once() {
+    let provider = ProviderMock::spawn().await;
+    let feishu = FeishuConfig::new_with_private_access(
+        provider.base.as_str(),
+        FEISHU_APP_ID,
+        FEISHU_APP_SECRET,
+        FEISHU_VERIFY_TOKEN,
+        FEISHU_ENCRYPT_KEY,
+        true,
+    )
+    .unwrap()
+    .with_tenant_access_token(FEISHU_TENANT_TOKEN)
+    .unwrap();
+    let wecom = WecomConfig::new_with_private_access(
+        provider.base.as_str(),
+        WECOM_CORP_ID,
+        WECOM_SECRET,
+        WECOM_AGENT_ID,
+        WECOM_CALLBACK_TOKEN,
+        true,
+    )
+    .unwrap()
+    .with_encoding_aes_key(WECOM_ENCODING_AES_KEY)
+    .unwrap()
+    .with_access_token(WECOM_ACCESS_TOKEN)
+    .unwrap();
+    let config = NativeLoopConfig::new()
+        .with_feishu(feishu)
+        .unwrap()
+        .with_wecom(wecom)
+        .unwrap();
+    let handler = Arc::new(EchoHandler::default());
+    let supervisor = NativeLoopSupervisor::new(
+        config,
+        Arc::clone(&handler) as Arc<dyn NativeTurnHandler>,
+        sender_policy(&pairing_gate(), &["feishu:ou_sender_1", "wecom:alice"]),
+    );
+    let ingress = IngressServer::spawn(supervisor.ingress_router().expect("push ingress")).await;
+    // The push loops stay stopped while these queues fill, so backpressure is
+    // deterministic: nothing drains admitted callbacks until the supervisor
+    // starts running below.
+    let wecom_post = |body: &str, timestamp: &str, nonce: &str, signature: &str| {
+        ingress
+            .client
+            .post(ingress.url(&format!(
+                "/native/webhooks/wecom?timestamp={timestamp}&nonce={nonce}&msg_signature={signature}"
+            )))
+            .body(body.to_owned())
+    };
+    let feishu_post = |body: &str, timestamp: &str, nonce: &str, signature: &str| {
+        ingress
+            .client
+            .post(ingress.url("/native/webhooks/feishu"))
+            .header("x-lark-request-timestamp", timestamp)
+            .header("x-lark-request-nonce", nonce)
+            .header("x-lark-signature", signature)
+            .body(body.to_owned())
+    };
+    for index in 0..NATIVE_INGRESS_QUEUE_CAPACITY {
+        let inner =
+            wecom_encrypted_message(&format!("wecom-filler-{index}"), &format!("3{index:03}"));
+        let (body, encrypt) = wecom_encrypted_envelope(&inner, WECOM_CORP_ID);
+        let timestamp = unix_secs();
+        let nonce = format!("wecom-filler-{index}");
+        let signature = wecom_encrypted_signature(&timestamp, &nonce, &encrypt);
+        let (status, text) = read_response(
+            wecom_post(&body, &timestamp, &nonce, &signature)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({ "accepted": 1 })
+        );
+        let body = feishu_encrypted_body(&feishu_body(&format!("feishu-filler-{index}")));
+        let timestamp = unix_secs();
+        let nonce = format!("feishu-filler-{index}");
+        let signature = feishu_signature(&timestamp, &nonce, &body);
+        let (status, text) = read_response(
+            feishu_post(&body, &timestamp, &nonce, &signature)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({ "accepted": 1 })
+        );
+    }
+
+    let wecom_inner = wecom_encrypted_message("wecom-retry-exactly-once", "1099");
+    let (wecom_body, wecom_encrypt) = wecom_encrypted_envelope(&wecom_inner, WECOM_CORP_ID);
+    let wecom_timestamp = unix_secs();
+    let wecom_nonce = "wecom-retry-exactly-once";
+    let wecom_signature = wecom_encrypted_signature(&wecom_timestamp, wecom_nonce, &wecom_encrypt);
+    let feishu_event = feishu_encrypted_body(&feishu_body("feishu-retry-exactly-once"));
+    let feishu_timestamp = unix_secs();
+    let feishu_nonce = "feishu-retry-exactly-once";
+    let feishu_signature = feishu_signature(&feishu_timestamp, feishu_nonce, &feishu_event);
+
+    // Both queues are full, so the signed callbacks are refused with 429 and
+    // their replay reservations roll back with the refused admission.
+    let (status, text) = read_response(
+        wecom_post(&wecom_body, &wecom_timestamp, wecom_nonce, &wecom_signature)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "error": "Native platform loop is busy" })
+    );
+    let (status, text) = read_response(
+        feishu_post(
+            &feishu_event,
+            &feishu_timestamp,
+            feishu_nonce,
+            &feishu_signature,
+        )
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "error": "Native platform loop is busy" })
+    );
+
+    let (stop, stop_receiver) = watch::channel(false);
+    let running = tokio::spawn(supervisor.run(stop_receiver));
+    // Every queued fill must leave its loop before the retried callbacks rely
+    // on freed queue space; each admitted turn replies through the mocked
+    // vendor API whether or not it kept a turn permit.
+    wait_for_provider_count(
+        &provider.calls,
+        "/cgi-bin/message/send",
+        NATIVE_INGRESS_QUEUE_CAPACITY,
+    )
+    .await;
+    wait_for_provider_count(
+        &provider.calls,
+        "/open-apis/im/v1/messages",
+        NATIVE_INGRESS_QUEUE_CAPACITY,
+    )
+    .await;
+
+    // Queue space has freed up: the identical signed callbacks are admitted
+    // and processed exactly once.
+    let (status, text) = read_response(
+        wecom_post(&wecom_body, &wecom_timestamp, wecom_nonce, &wecom_signature)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 1 })
+    );
+    let (status, text) = read_response(
+        feishu_post(
+            &feishu_event,
+            &feishu_timestamp,
+            feishu_nonce,
+            &feishu_signature,
+        )
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({ "accepted": 1 })
+    );
+    provider
+        .wait_for_call("/cgi-bin/message/send", "echo: wecom-retry-exactly-once")
+        .await;
+    provider
+        .wait_for_call(
+            "/open-apis/im/v1/messages",
+            "echo: feishu-retry-exactly-once",
+        )
+        .await;
+
+    // Only after admission may each tuple be refused as a replay.
+    let (status, text) = read_response(
+        wecom_post(&wecom_body, &wecom_timestamp, wecom_nonce, &wecom_signature)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    let (status, text) = read_response(
+        feishu_post(
+            &feishu_event,
+            &feishu_timestamp,
+            feishu_nonce,
+            &feishu_signature,
+        )
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+
+    stop.send(true).unwrap();
+    tokio::time::timeout(STOP_TIMEOUT, running)
+        .await
+        .expect("native loops stop on the shutdown signal")
+        .unwrap()
+        .unwrap();
+    for needle in ["wecom-retry-exactly-once", "feishu-retry-exactly-once"] {
+        assert_eq!(
+            handler
+                .turns()
+                .iter()
+                .filter(|turn| turn.text == needle)
+                .count(),
+            1,
+            "{needle} must be processed exactly once"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4398,7 +4987,7 @@ fn fully_configured_secret_scope_mounts_every_native_loop() {
 #[test]
 fn partially_configured_native_loops_fail_closed_without_leaking_secrets() {
     type PartialConfigCase<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a [&'a str]);
-    let cases: [PartialConfigCase<'_>; 11] = [
+    let cases: [PartialConfigCase<'_>; 12] = [
         (
             &[("DINGTALK_ACCESS_TOKEN", SECRET_SENTINEL)],
             "DingTalk",
@@ -4420,6 +5009,16 @@ fn partially_configured_native_loops_fail_closed_without_leaking_secrets() {
             ],
             "WeCom",
             &["WECOM_AGENT_ID", "WECOM_CALLBACK_TOKEN"],
+        ),
+        (
+            &[("WECOM_ENCODING_AES_KEY", SECRET_SENTINEL)],
+            "WeCom",
+            &[
+                "WECOM_CORP_ID",
+                "WECOM_SECRET",
+                "WECOM_AGENT_ID",
+                "WECOM_CALLBACK_TOKEN",
+            ],
         ),
         (
             &[
@@ -4649,6 +5248,10 @@ fn invalid_native_loop_values_fail_closed_without_leaking_secrets() {
         (replace("SIMPLEX_WS_URL", "wss://127.0.0.1:5225"), "SimpleX"),
         (replace("SIMPLEX_WS_URL", "ws://127.0.0.1"), "SimpleX"),
         (replace("WECOM_AGENT_ID", "agent"), "WeCom"),
+        (
+            replace("WECOM_ENCODING_AES_KEY", "not-a-canonical-key"),
+            "WeCom",
+        ),
         (replace("LINE_API_BASE", "http://10.0.0.8"), "LINE"),
         (
             replace("BLUEBUBBLES_SERVER_URL", "http://10.0.0.8"),

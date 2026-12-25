@@ -362,33 +362,8 @@ fn validate_callback_secret(raw: &str) -> HermesResult<String> {
     Ok(raw.trim().to_owned())
 }
 
-const AES_BLOCK_BYTES: usize = 16;
-
-/// Weixin Official Account PKCS#7 padding multiple, in bytes.
-///
-/// AES-CBC still processes 16-byte blocks; the vendor pads the framed
-/// plaintext to a multiple of 32 bytes.
-const WEIXIN_PKCS7_BLOCK_BYTES: usize = 32;
-
-const AES256_ROUND_KEY_WORDS: usize = 60;
-const AES_SBOX: [u8; 256] = [
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
-];
+/// A Weixin callback AES key, decoded from a canonical EncodingAESKey.
+type CallbackEncryptionKey = [u8; crate::aes_cbc::AES256_KEY_BYTES];
 
 /// Validate a 43-character Official Account EncodingAESKey.
 ///
@@ -396,172 +371,17 @@ const AES_SBOX: [u8; 256] = [
 /// (`[A-Za-z0-9+/]`); padding, whitespace, control characters, and
 /// non-canonical trailing bits fail closed.
 fn validate_callback_encryption_key(raw: &str) -> HermesResult<String> {
-    if raw.len() != 43
-        || !raw
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
-    {
-        return Err(HermesError::Validation(
-            "weixin EncodingAESKey must contain exactly 43 standard Base64 characters".to_owned(),
-        ));
-    }
-    let decoded = decode_callback_encryption_key(raw).ok_or_else(|| {
-        HermesError::Validation("weixin EncodingAESKey must decode to 32 bytes".to_owned())
-    })?;
-    let canonical = base64::engine::general_purpose::STANDARD.encode(decoded);
-    if canonical.trim_end_matches('=') != raw {
-        return Err(HermesError::Validation(
-            "weixin EncodingAESKey must be canonical standard Base64".to_owned(),
-        ));
-    }
-    Ok(raw.to_owned())
+    crate::aes_cbc::validate_encoding_aes_key(raw, "weixin EncodingAESKey")
 }
 
 /// Decode the padded Base64 representation of an EncodingAESKey.
-fn decode_callback_encryption_key(raw: &str) -> Option<[u8; 32]> {
-    base64::engine::general_purpose::STANDARD
-        .decode(format!("{raw}="))
-        .ok()?
-        .try_into()
-        .ok()
-}
-
-/// Multiply two bytes in the AES finite field.
-fn aes_gf_multiply(mut left: u8, mut right: u8) -> u8 {
-    let mut product = 0_u8;
-    for _ in 0..8 {
-        if right & 1 != 0 {
-            product ^= left;
-        }
-        left = (left << 1) ^ if left & 0x80 == 0 { 0 } else { 0x1b };
-        right >>= 1;
-    }
-    product
-}
-
-/// Expand a 32-byte key into AES-256 round-key words.
-fn aes256_round_keys(key: &[u8; 32]) -> [u32; AES256_ROUND_KEY_WORDS] {
-    let mut words = [0_u32; AES256_ROUND_KEY_WORDS];
-    for (index, chunk) in key.as_chunks::<4>().0.iter().enumerate() {
-        words[index] = u32::from_be_bytes(*chunk);
-    }
-    let mut round_constant = 1_u8;
-    for index in 8..AES256_ROUND_KEY_WORDS {
-        let mut temporary = words[index - 1];
-        if index % 8 == 0 {
-            temporary = aes_sub_word(temporary.rotate_left(8)) ^ (u32::from(round_constant) << 24);
-            round_constant = aes_gf_multiply(round_constant, 2);
-        } else if index % 8 == 4 {
-            temporary = aes_sub_word(temporary);
-        }
-        words[index] = words[index - 8] ^ temporary;
-    }
-    words
-}
-
-/// Apply the AES S-box to one key-schedule word.
-fn aes_sub_word(word: u32) -> u32 {
-    let bytes = word.to_be_bytes().map(|byte| AES_SBOX[usize::from(byte)]);
-    u32::from_be_bytes(bytes)
-}
-
-/// Derive the inverse S-box from the canonical forward table.
-fn aes_inverse_sbox() -> [u8; 256] {
-    let mut inverse = [0_u8; 256];
-    for (index, value) in AES_SBOX.iter().enumerate() {
-        inverse[usize::from(*value)] = u8::try_from(index).unwrap_or(0);
-    }
-    inverse
-}
-
-/// XOR one round key into a column-major AES state.
-fn aes_add_round_key(state: &mut [u8; 16], words: &[u32; 60], round: usize) {
-    for (column, word) in words.iter().skip(round * 4).take(4).enumerate() {
-        for (row, byte) in word.to_be_bytes().iter().enumerate() {
-            state[column * 4 + row] ^= byte;
-        }
-    }
-}
-
-/// Substitute state bytes with a forward or inverse S-box.
-fn aes_substitute(state: &mut [u8; 16], table: &[u8; 256]) {
-    for byte in state {
-        *byte = table[usize::from(*byte)];
-    }
-}
-
-/// Shift AES rows, optionally in the inverse direction.
-fn aes_shift_rows(state: &mut [u8; 16], inverse: bool) {
-    let initial = *state;
-    for row in 1..4 {
-        for column in 0..4 {
-            let source = if inverse {
-                (column + 4 - row) % 4
-            } else {
-                (column + row) % 4
-            };
-            state[column * 4 + row] = initial[source * 4 + row];
-        }
-    }
-}
-
-/// Mix one AES column with the forward or inverse matrix.
-fn aes_mix_columns(state: &mut [u8; 16], inverse: bool) {
-    let coefficients = if inverse {
-        [
-            [14, 11, 13, 9],
-            [9, 14, 11, 13],
-            [13, 9, 14, 11],
-            [11, 13, 9, 14],
-        ]
-    } else {
-        [[2, 3, 1, 1], [1, 2, 3, 1], [1, 1, 2, 3], [3, 1, 1, 2]]
-    };
-    for column in state.as_chunks_mut::<4>().0 {
-        let initial: [u8; 4] = *column;
-        for (row, output) in column.iter_mut().enumerate() {
-            *output = (0..4).fold(0_u8, |value, factor| {
-                value ^ aes_gf_multiply(initial[factor], coefficients[row][factor])
-            });
-        }
-    }
-}
-
-/// Encrypt one AES-256 block.
-fn aes256_encrypt_block(block: [u8; 16], words: &[u32; 60]) -> [u8; 16] {
-    let mut state = block;
-    aes_add_round_key(&mut state, words, 0);
-    for round in 1..14 {
-        aes_substitute(&mut state, &AES_SBOX);
-        aes_shift_rows(&mut state, false);
-        aes_mix_columns(&mut state, false);
-        aes_add_round_key(&mut state, words, round);
-    }
-    aes_substitute(&mut state, &AES_SBOX);
-    aes_shift_rows(&mut state, false);
-    aes_add_round_key(&mut state, words, 14);
-    state
-}
-
-/// Decrypt one AES-256 block.
-fn aes256_decrypt_block(block: [u8; 16], words: &[u32; 60], inverse_sbox: &[u8; 256]) -> [u8; 16] {
-    let mut state = block;
-    aes_add_round_key(&mut state, words, 14);
-    for round in (1..14).rev() {
-        aes_shift_rows(&mut state, true);
-        aes_substitute(&mut state, inverse_sbox);
-        aes_add_round_key(&mut state, words, round);
-        aes_mix_columns(&mut state, true);
-    }
-    aes_shift_rows(&mut state, true);
-    aes_substitute(&mut state, inverse_sbox);
-    aes_add_round_key(&mut state, words, 0);
-    state
+fn decode_callback_encryption_key(raw: &str) -> Option<CallbackEncryptionKey> {
+    crate::aes_cbc::decode_encoding_aes_key(raw)
 }
 
 /// Encode the Official Account random-prefix, length, XML, and AppID frame.
 fn encrypt_callback_payload(
-    key: &[u8; 32],
+    key: &CallbackEncryptionKey,
     random: &[u8; 16],
     app_id: &str,
     xml: &[u8],
@@ -569,62 +389,47 @@ fn encrypt_callback_payload(
     let xml_length = u32::try_from(xml.len()).map_err(|_| {
         HermesError::Validation("weixin callback XML is too large to encrypt".to_owned())
     })?;
-    let mut padded = Vec::with_capacity(xml.len().saturating_add(app_id.len() + 48));
-    padded.extend_from_slice(random);
-    padded.extend_from_slice(&xml_length.to_be_bytes());
-    padded.extend_from_slice(xml);
-    padded.extend_from_slice(app_id.as_bytes());
-    let padding = WEIXIN_PKCS7_BLOCK_BYTES - (padded.len() % WEIXIN_PKCS7_BLOCK_BYTES);
-    padded.resize(
-        padded.len().saturating_add(padding),
-        u8::try_from(padding).unwrap_or(32),
-    );
-    let words = aes256_round_keys(key);
-    let mut previous: [u8; 16] = key[..AES_BLOCK_BYTES].try_into().unwrap_or([0; 16]);
-    for chunk in padded.as_chunks_mut::<AES_BLOCK_BYTES>().0 {
-        for (byte, prior) in chunk.iter_mut().zip(previous) {
-            *byte ^= prior;
-        }
-        let block: [u8; 16] = *chunk;
-        previous = aes256_encrypt_block(block, &words);
-        chunk.copy_from_slice(&previous);
-    }
-    Ok(base64::engine::general_purpose::STANDARD.encode(padded))
+    let mut frame = Vec::with_capacity(xml.len().saturating_add(app_id.len() + 48));
+    frame.extend_from_slice(random);
+    frame.extend_from_slice(&xml_length.to_be_bytes());
+    frame.extend_from_slice(xml);
+    frame.extend_from_slice(app_id.as_bytes());
+    let iv: [u8; crate::aes_cbc::AES_BLOCK_BYTES] = key
+        .get(..crate::aes_cbc::AES_BLOCK_BYTES)
+        .and_then(|value| value.try_into().ok())
+        .ok_or_else(|| HermesError::Validation("weixin AES key is invalid".to_owned()))?;
+    let ciphertext = crate::aes_cbc::encrypt_cbc_pkcs7(
+        key,
+        &iv,
+        &frame,
+        crate::aes_cbc::VENDOR_PKCS7_BLOCK_BYTES,
+    )
+    .ok_or_else(|| {
+        HermesError::Validation("weixin callback XML is too large to encrypt".to_owned())
+    })?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(ciphertext))
 }
 
 /// Decrypt and validate one signed Official Account `<Encrypt>` payload.
-fn decrypt_callback_payload(key: &[u8; 32], app_id: &str, encrypted: &str) -> Option<Vec<u8>> {
+fn decrypt_callback_payload(
+    key: &CallbackEncryptionKey,
+    app_id: &str,
+    encrypted: &str,
+) -> Option<Vec<u8>> {
     let ciphertext = base64::engine::general_purpose::STANDARD
         .decode(encrypted)
         .ok()?;
-    if ciphertext.is_empty() || ciphertext.len() % AES_BLOCK_BYTES != 0 {
-        return None;
-    }
-    let words = aes256_round_keys(key);
-    let inverse_sbox = aes_inverse_sbox();
-    let mut previous: [u8; 16] = key[..AES_BLOCK_BYTES].try_into().ok()?;
-    let mut padded = Vec::with_capacity(ciphertext.len());
-    for chunk in ciphertext.as_chunks::<AES_BLOCK_BYTES>().0 {
-        let block: [u8; 16] = *chunk;
-        let mut plaintext = aes256_decrypt_block(block, &words, &inverse_sbox);
-        for (byte, prior) in plaintext.iter_mut().zip(previous) {
-            *byte ^= prior;
-        }
-        padded.extend_from_slice(&plaintext);
-        previous = block;
-    }
-    let padding = usize::from(*padded.last()?);
-    if padding == 0 || padding > WEIXIN_PKCS7_BLOCK_BYTES || padding > padded.len() {
-        return None;
-    }
-    let padding_byte = u8::try_from(padding).ok()?;
-    let valid_padding = padded[padded.len() - padding..]
-        .iter()
-        .fold(0_u8, |difference, byte| difference | (*byte ^ padding_byte));
-    if valid_padding != 0 {
-        return None;
-    }
-    let frame = &padded[..padded.len() - padding];
+    let iv: [u8; crate::aes_cbc::AES_BLOCK_BYTES] = key
+        .get(..crate::aes_cbc::AES_BLOCK_BYTES)?
+        .try_into()
+        .ok()?;
+    let padded = crate::aes_cbc::decrypt_cbc_pkcs7(
+        key,
+        &iv,
+        &ciphertext,
+        crate::aes_cbc::VENDOR_PKCS7_BLOCK_BYTES,
+    )?;
+    let frame = padded.as_slice();
     let xml_length =
         usize::try_from(u32::from_be_bytes(frame.get(16..20)?.try_into().ok()?)).ok()?;
     let xml_end = 20_usize.checked_add(xml_length)?;
@@ -645,11 +450,12 @@ pub fn encrypt_callback_xml_for_test(
     xml: &[u8],
     random: &[u8; 16],
 ) -> HermesResult<String> {
-    let key =
+    let key = Zeroizing::new(
         decode_callback_encryption_key(validate_callback_encryption_key(encryption_key)?.as_str())
             .ok_or_else(|| {
                 HermesError::Validation("weixin EncodingAESKey is invalid".to_owned())
-            })?;
+            })?,
+    );
     let app_id = validate_app_id(app_id)?;
     encrypt_callback_payload(&key, random, &app_id, xml)
 }
@@ -1620,8 +1426,10 @@ impl WeixinAdapter {
                     "encrypted Weixin callbacks require WEIXIN_ENCODING_AES_KEY".to_owned(),
                 )
             })?;
-        let key = decode_callback_encryption_key(key.as_str())
-            .ok_or_else(|| HermesError::Config("weixin EncodingAESKey is invalid".to_owned()))?;
+        let key =
+            Zeroizing::new(decode_callback_encryption_key(key.as_str()).ok_or_else(|| {
+                HermesError::Config("weixin EncodingAESKey is invalid".to_owned())
+            })?);
         decrypt_callback_payload(&key, &self.config.app_id, &envelope.encrypt).ok_or_else(|| {
             HermesError::Security(
                 "weixin encrypted callback payload framing, padding, or app id is invalid"
@@ -2301,20 +2109,13 @@ mod tests {
     /// Encrypt whole AES blocks with CBC directly, independent of the frame
     /// builder under test.
     fn cbc_encrypt_blocks(key: &[u8; 32], plaintext: &[u8]) -> String {
-        assert_eq!(plaintext.len() % AES_BLOCK_BYTES, 0);
-        let words = aes256_round_keys(key);
-        let mut previous: [u8; AES_BLOCK_BYTES] = key[..AES_BLOCK_BYTES]
-            .try_into()
+        assert_eq!(plaintext.len() % crate::aes_cbc::AES_BLOCK_BYTES, 0);
+        let iv: [u8; crate::aes_cbc::AES_BLOCK_BYTES] = key
+            .get(..crate::aes_cbc::AES_BLOCK_BYTES)
+            .and_then(|value| value.try_into().ok())
             .expect("AES-256 key has a first block");
-        let mut ciphertext = Vec::with_capacity(plaintext.len());
-        for chunk in plaintext.as_chunks::<AES_BLOCK_BYTES>().0 {
-            let mut block: [u8; AES_BLOCK_BYTES] = *chunk;
-            for (byte, prior) in block.iter_mut().zip(previous) {
-                *byte ^= prior;
-            }
-            previous = aes256_encrypt_block(block, &words);
-            ciphertext.extend_from_slice(&previous);
-        }
+        let ciphertext = crate::aes_cbc::encrypt_cbc_blocks(key, &iv, plaintext)
+            .expect("test plaintext is block aligned");
         base64::engine::general_purpose::STANDARD.encode(ciphertext)
     }
 
@@ -2469,23 +2270,6 @@ mod tests {
     }
 
     #[test]
-    fn aes256_matches_the_independent_fips197_block_vector() {
-        let key: [u8; 32] = (0_u8..32).collect::<Vec<_>>().try_into().unwrap();
-        let block = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-            0xee, 0xff,
-        ];
-        let expected = hex::decode("8ea2b7ca516745bfeafc49904b496089").unwrap();
-        let words = aes256_round_keys(&key);
-        let encrypted = aes256_encrypt_block(block, &words);
-        assert_eq!(encrypted.as_slice(), expected.as_slice());
-        assert_eq!(
-            aes256_decrypt_block(encrypted, &words, &aes_inverse_sbox()),
-            block
-        );
-    }
-
-    #[test]
     fn encrypted_callback_decrypts_weixin_32_byte_pkcs7_padding() {
         let key: [u8; 32] = (0_u8..32).collect::<Vec<_>>().try_into().unwrap();
         let app_id = "wx_test_app";
@@ -2507,7 +2291,7 @@ mod tests {
         }
 
         let mut no_pad = callback_frame(&random, app_id, b"x");
-        no_pad.extend_from_slice(&[0_u8; AES_BLOCK_BYTES]);
+        no_pad.extend_from_slice(&[0_u8; crate::aes_cbc::AES_BLOCK_BYTES]);
         assert_eq!(no_pad.last().copied(), Some(0_u8));
         assert_eq!(
             decrypt_callback_payload(&key, app_id, &cbc_encrypt_blocks(&key, &no_pad)),
@@ -2515,7 +2299,7 @@ mod tests {
         );
 
         let mut oversize = callback_frame(&random, app_id, b"x");
-        oversize.extend_from_slice(&[33_u8; AES_BLOCK_BYTES]);
+        oversize.extend_from_slice(&[33_u8; crate::aes_cbc::AES_BLOCK_BYTES]);
         assert_eq!(oversize.last().copied(), Some(33_u8));
         assert_eq!(
             decrypt_callback_payload(&key, app_id, &cbc_encrypt_blocks(&key, &oversize)),

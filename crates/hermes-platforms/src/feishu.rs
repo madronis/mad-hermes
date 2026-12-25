@@ -5,22 +5,28 @@
 //!
 //! - `X-Lark-Signature` is the lowercase SHA-256 digest of timestamp, nonce,
 //!   encrypt key, and raw body, compared with [`Redactor::constant_time_eq`];
+//!   it is verified before any encrypted payload is decoded;
+//! - encrypted event bodies use AES-256-CBC with a SHA-256 derived key,
+//!   first-block IV, and standard 16-byte PKCS#7 padding;
 //! - a verification-token check and a bounded timestamp window protect
-//!   `url_verification` challenges and event callbacks from replay, and
-//!   verified callbacks are deduplicated through a bounded replay cache;
+//!   `url_verification` challenges and event callbacks from replays:
+//!   challenges are answered idempotently without recording replay state,
+//!   while event callbacks reserve their verified tuple atomically and hold
+//!   it until admission commits or failure rolls it back;
 //! - `receive_id_type` is restricted to the four documented values, and every
 //!   recipient identifier has a strict bounded grammar;
 //! - the API base is SSRF-validated, resolved, and address-pinned with
 //!   redirects disabled; the app secret and tenant token are [`zeroize::Zeroizing`];
 //! - inbound senders are admitted only through a [`hermes_security::PairingGate`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::adapter::{InboundMessage, IntoPairingGate, OutboundMessage, PlatformAdapter};
 use async_trait::async_trait;
+use base64::Engine as _;
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -89,6 +95,15 @@ const REPLAY_CACHE_TTL: Duration =
 
 /// Supported `receive_id_type` values.
 const RECEIVE_ID_TYPES: [&str; 4] = ["open_id", "user_id", "union_id", "chat_id"];
+
+/// One authenticated Feishu webhook payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeishuWebhookPayload {
+    /// A `url_verification` challenge that must be returned to the platform.
+    Challenge(String),
+    /// Zero or more verified inbound event messages.
+    Messages(Vec<InboundMessage>),
+}
 
 /// Configuration for the Feishu / Lark adapter.
 ///
@@ -408,10 +423,39 @@ fn callback_signature(encrypt_key: &str, timestamp: &str, nonce: &str, body: &[u
     hex::encode(digest.finalize())
 }
 
-/// Bounded TTL cache of verified callback digests for replay defense.
+/// Encrypt a Feishu callback payload for tests without adding dependencies.
+///
+/// The returned value is the Base64 `encrypt` string, with the caller's IV
+/// prepended to the AES-256-CBC ciphertext and standard 16-byte PKCS#7
+/// padding applied.
+#[doc(hidden)]
+pub fn encrypt_webhook_payload_for_test(
+    encrypt_key: &str,
+    plaintext: &[u8],
+    iv: &[u8; 16],
+) -> HermesResult<String> {
+    let key = crate::aes_cbc::sha256_aes_key(encrypt_key);
+    let ciphertext = crate::aes_cbc::encrypt_cbc_pkcs7(
+        &key,
+        iv,
+        plaintext,
+        crate::aes_cbc::STANDARD_PKCS7_BLOCK_BYTES,
+    )
+    .ok_or_else(|| {
+        HermesError::Validation("feishu callback payload is too large to encrypt".to_owned())
+    })?;
+    let mut blob = Vec::with_capacity(iv.len().saturating_add(ciphertext.len()));
+    blob.extend_from_slice(iv);
+    blob.extend_from_slice(&ciphertext);
+    Ok(base64::engine::general_purpose::STANDARD.encode(blob))
+}
+
+/// Bounded TTL cache of committed and in-flight callback replay digests.
 struct ReplayCache {
-    /// Verified digests with their recording time.
+    /// Committed digests with their recording time.
     seen: HashMap<[u8; 32], Instant>,
+    /// Digests reserved while their callbacks undergo admission.
+    in_flight: HashSet<[u8; 32]>,
     /// Test-only clock override for exercising TTL boundaries.
     #[cfg(test)]
     clock: Option<Instant>,
@@ -430,11 +474,40 @@ impl ReplayCache {
         Instant::now()
     }
 
+    /// Remove committed entries beyond the replay TTL.
+    fn prune(&mut self, now: Instant) {
+        self.seen
+            .retain(|_, recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL);
+    }
+
+    /// Reserve a digest atomically unless it is committed or already reserved.
+    fn reserve(&mut self, digest: [u8; 32]) -> bool {
+        let now = self.now();
+        self.prune(now);
+        if self.seen.contains_key(&digest)
+            || self.in_flight.contains(&digest)
+            || self.in_flight.len() >= MAX_REPLAY_CACHE_ENTRIES
+        {
+            return false;
+        }
+        self.in_flight.insert(digest)
+    }
+
+    /// Promote a reservation into the committed cache without a lock gap.
+    fn commit(&mut self, digest: [u8; 32]) {
+        self.in_flight.remove(&digest);
+        self.record(digest);
+    }
+
+    /// Release an uncommitted reservation for a legitimate retry.
+    fn rollback(&mut self, digest: &[u8; 32]) {
+        self.in_flight.remove(digest);
+    }
+
     /// Record a digest, evicting expired and oldest entries beyond capacity.
     fn record(&mut self, digest: [u8; 32]) {
         let now = self.now();
-        self.seen
-            .retain(|_, recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL);
+        self.prune(now);
         while self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
             let Some(oldest) = self
                 .seen
@@ -448,14 +521,70 @@ impl ReplayCache {
         }
         self.seen.insert(digest, now);
     }
+}
 
-    /// Whether a digest was recorded and is still inside the TTL.
-    fn contains(&self, digest: &[u8; 32]) -> bool {
-        let now = self.now();
-        self.seen
-            .get(digest)
-            .is_some_and(|recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL)
+/// Atomic in-flight replay reservation for one verified Feishu callback.
+///
+/// Dropping the guard without calling [`FeishuCallbackReplay::commit`]
+/// releases the reservation. This blocks concurrent duplicates while
+/// allowing a legitimate retry after sender rejection, malformed content,
+/// or queue backpressure.
+pub struct FeishuCallbackReplay {
+    /// Shared cache holding this guard's in-flight reservation.
+    replay_cache: Arc<Mutex<ReplayCache>>,
+    /// SHA-256 digest of the verified `(timestamp, nonce, signature)` tuple.
+    digest: [u8; 32],
+    /// Whether the reservation has been promoted into the committed cache.
+    committed: std::cell::Cell<bool>,
+}
+
+impl FeishuCallbackReplay {
+    /// Promote the reservation into the committed replay cache.
+    ///
+    /// Repeated calls are no-ops, so shared admission code may commit safely.
+    pub fn commit(&self) {
+        if self.committed.replace(true) {
+            return;
+        }
+        lock_replay_cache(&self.replay_cache).commit(self.digest);
     }
+}
+
+impl fmt::Debug for FeishuCallbackReplay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FeishuCallbackReplay")
+            .field("digest", &"[REDACTED]")
+            .field("committed", &self.committed.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for FeishuCallbackReplay {
+    fn drop(&mut self) {
+        if !self.committed.get() {
+            lock_replay_cache(&self.replay_cache).rollback(&self.digest);
+        }
+    }
+}
+
+/// One verified Feishu callback offered for admission.
+///
+/// A `url_verification` challenge is answered idempotently without any
+/// replay state. Event callbacks arrive with an in-flight replay reservation
+/// that ownership-based admission must commit only after the callback is
+/// accepted; dropping it rolls the reservation back so the provider may retry.
+#[derive(Debug)]
+pub enum FeishuReservedWebhook {
+    /// A `url_verification` challenge to return to the platform.
+    Challenge(String),
+    /// Verified events with their deferred replay reservation.
+    Reserved {
+        /// Parsed inbound messages carried by the callback.
+        messages: Vec<InboundMessage>,
+        /// In-flight replay reservation for the verified callback tuple.
+        replay: FeishuCallbackReplay,
+    },
 }
 
 /// SHA-256 replay digest over the normalized fields of a verified callback.
@@ -517,6 +646,7 @@ impl FeishuAdapter {
             auth: PairingAuth::new(pairing)?,
             replay_cache: Arc::new(Mutex::new(ReplayCache {
                 seen: HashMap::new(),
+                in_flight: HashSet::new(),
                 #[cfg(test)]
                 clock: None,
             })),
@@ -528,15 +658,24 @@ impl FeishuAdapter {
         &self.config
     }
 
-    /// Record a verified callback, returning false when it is a replay.
-    fn accept_callback(&self, timestamp: &str, nonce: &str, signature: &str) -> bool {
-        let digest = replay_digest(timestamp, nonce, signature);
-        let mut cache = lock_replay_cache(&self.replay_cache);
-        if cache.contains(&digest) {
-            return false;
+    /// Atomically reserve a verified callback against committed and in-flight
+    /// replay state.
+    fn reserve_callback_replay(
+        &self,
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> Option<FeishuCallbackReplay> {
+        let digest = replay_digest(timestamp.trim(), nonce.trim(), signature.trim());
+        let reserved = lock_replay_cache(&self.replay_cache).reserve(digest);
+        if !reserved {
+            return None;
         }
-        cache.record(digest);
-        true
+        Some(FeishuCallbackReplay {
+            replay_cache: Arc::clone(&self.replay_cache),
+            digest,
+            committed: std::cell::Cell::new(false),
+        })
     }
 
     /// Verify a Lark callback signature against the raw request body at an
@@ -653,16 +792,235 @@ impl FeishuAdapter {
         self.handle_url_verification(payload)
     }
 
+    /// Verify a Lark callback over the raw body and hold its replay key in
+    /// reserve at an explicit clock value.
+    ///
+    /// This is the native signed-webhook entry point. The
+    /// `X-Lark-Signature` digest over `timestamp + nonce + encrypt_key +
+    /// body` is verified first (authentication before decryption), then the
+    /// verified `(timestamp, nonce, signature)` tuple is reserved atomically
+    /// before an encrypted body is decoded and parsed. A `url_verification`
+    /// payload (plaintext or encrypted) is answered idempotently: its token
+    /// is verified in constant time and the reservation is rolled back, so
+    /// no replay state is ever recorded and the handshake may be retried.
+    /// Event callbacks return their messages with the reservation still in
+    /// flight: the caller must call [`FeishuCallbackReplay::commit`] only
+    /// after the callback is admitted, and any error or early return - a
+    /// decryption failure, a validation refusal, sender rejection, or a full
+    /// ingress queue - drops the guard and rolls the reservation back so a
+    /// legitimate retry is never refused as a replay.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature, verification token, or
+    /// replay check fails, and a validation refusal for malformed, oversized,
+    /// or undecryptable bodies.
+    pub fn check_and_parse_webhook_at(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<FeishuReservedWebhook> {
+        if body.len() > MAX_WEBHOOK_BODY_BYTES {
+            return Err(HermesError::Validation(format!(
+                "feishu callback body must be at most {MAX_WEBHOOK_BODY_BYTES} bytes"
+            )));
+        }
+        if !self.verify_webhook_signature_at(timestamp, nonce, body, signature, now) {
+            return Err(HermesError::Security(
+                "feishu callback signature verification failed".to_owned(),
+            ));
+        }
+        let replay = self
+            .reserve_callback_replay(timestamp.trim(), nonce.trim(), signature.trim())
+            .ok_or_else(|| {
+                HermesError::Security(
+                    "feishu callback was already verified and cannot be replayed".to_owned(),
+                )
+            })?;
+        let payload = self.decode_webhook_payload(body)?;
+        if let Some(challenge) = self.handle_url_verification(&payload)? {
+            return Ok(FeishuReservedWebhook::Challenge(challenge));
+        }
+        self.verify_payload_token(&payload)?;
+        Ok(FeishuReservedWebhook::Reserved {
+            messages: self.parse_inbound_events(&payload)?,
+            replay,
+        })
+    }
+
+    /// Verify a Lark callback over the raw body and hold its replay key in
+    /// reserve using the current clock.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature, verification token, or
+    /// replay check fails, and a validation refusal for malformed, oversized,
+    /// or undecryptable bodies.
+    pub fn check_and_parse_webhook(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> HermesResult<FeishuReservedWebhook> {
+        self.check_and_parse_webhook_at(
+            body,
+            timestamp,
+            nonce,
+            signature,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Verify a Lark callback signature over the raw body and return its
+    /// challenge or events at an explicit clock value.
+    ///
+    /// A `url_verification` payload is answered without recording replay
+    /// state, so repeated handshakes stay idempotent. Event callbacks commit
+    /// their replay reservation once they are fully verified and parsed;
+    /// callers that admit a callback through a queue should prefer
+    /// [`FeishuAdapter::check_and_parse_webhook_at`] and commit after
+    /// admission instead.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature, verification token, or
+    /// replay check fails, and a validation refusal for malformed, oversized,
+    /// or undecryptable bodies.
+    pub fn verify_webhook_at(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<FeishuWebhookPayload> {
+        match self.check_and_parse_webhook_at(body, timestamp, nonce, signature, now)? {
+            FeishuReservedWebhook::Challenge(challenge) => {
+                Ok(FeishuWebhookPayload::Challenge(challenge))
+            }
+            FeishuReservedWebhook::Reserved { messages, replay } => {
+                replay.commit();
+                Ok(FeishuWebhookPayload::Messages(messages))
+            }
+        }
+    }
+
+    /// Verify a Lark callback signature over the raw body and return its
+    /// challenge or events using the current clock.
+    pub fn verify_webhook(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> HermesResult<FeishuWebhookPayload> {
+        self.verify_webhook_at(body, timestamp, nonce, signature, OffsetDateTime::now_utc())
+    }
+
+    /// Verify and decrypt a Lark callback at an explicit clock value.
+    pub fn verify_and_decrypt_webhook_at(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<FeishuWebhookPayload> {
+        self.verify_webhook_at(body, timestamp, nonce, signature, now)
+    }
+
+    /// Verify and decrypt a Lark callback using the current clock.
+    pub fn verify_and_decrypt_webhook(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+    ) -> HermesResult<FeishuWebhookPayload> {
+        self.verify_webhook(body, timestamp, nonce, signature)
+    }
+
+    /// Decode a signed body, decrypting the `encrypt` field when present.
+    fn decode_webhook_payload(&self, body: &[u8]) -> HermesResult<Value> {
+        let text = std::str::from_utf8(body)
+            .map_err(|_| HermesError::Validation("feishu callback body is not UTF-8".to_owned()))?;
+        let outer = serde_json::from_str::<Value>(text).map_err(|_| {
+            HermesError::Validation("feishu callback body is not valid JSON".to_owned())
+        })?;
+        let Some(encrypted) = outer.get("encrypt") else {
+            return Ok(outer);
+        };
+        let encrypted = encrypted.as_str().ok_or_else(|| {
+            HermesError::Validation("feishu encrypted callback field is invalid".to_owned())
+        })?;
+        if encrypted.is_empty()
+            || encrypted.len() > MAX_WEBHOOK_BODY_BYTES
+            || encrypted.chars().any(char::is_control)
+        {
+            return Err(HermesError::Validation(
+                "feishu encrypted callback payload is invalid".to_owned(),
+            ));
+        }
+        let ciphertext = base64::engine::general_purpose::STANDARD
+            .decode(encrypted)
+            .map_err(|_| {
+                HermesError::Validation(
+                    "feishu encrypted callback payload is not valid Base64".to_owned(),
+                )
+            })?;
+        if ciphertext.len() < 32 || ciphertext.len() % crate::aes_cbc::AES_BLOCK_BYTES != 0 {
+            return Err(HermesError::Validation(
+                "feishu encrypted callback ciphertext has an invalid length".to_owned(),
+            ));
+        }
+        let (iv, ciphertext) = ciphertext.split_at(crate::aes_cbc::AES_BLOCK_BYTES);
+        let iv: [u8; crate::aes_cbc::AES_BLOCK_BYTES] = iv.try_into().map_err(|_| {
+            HermesError::Validation("feishu encrypted callback IV is invalid".to_owned())
+        })?;
+        let key = crate::aes_cbc::sha256_aes_key(self.config.encrypt_key.as_str());
+        let plaintext = crate::aes_cbc::decrypt_cbc_pkcs7(
+            &key,
+            &iv,
+            ciphertext,
+            crate::aes_cbc::STANDARD_PKCS7_BLOCK_BYTES,
+        )
+        .ok_or_else(|| {
+            HermesError::Validation(
+                "feishu encrypted callback padding or ciphertext is invalid".to_owned(),
+            )
+        })?;
+        let text = std::str::from_utf8(plaintext.as_slice()).map_err(|_| {
+            HermesError::Validation("feishu decrypted callback is not UTF-8".to_owned())
+        })?;
+        serde_json::from_str::<Value>(text).map_err(|_| {
+            HermesError::Validation("feishu decrypted callback is not valid JSON".to_owned())
+        })
+    }
+
+    /// Verify the payload verification token in constant time.
+    fn verify_payload_token(&self, payload: &Value) -> HermesResult<()> {
+        let token = payload
+            .get("token")
+            .or_else(|| payload.pointer("/header/token"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                HermesError::Security("feishu callback verification token is missing".to_owned())
+            })?;
+        if !self.verify_verification_token(token) {
+            return Err(HermesError::Security(
+                "feishu callback verification token mismatch".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Verify a Lark callback signature over the raw body and parse its
     /// events at an explicit clock value.
     ///
-    /// This is the native signed-webhook entry point: the
-    /// `X-Lark-Signature` digest over `timestamp + nonce + encrypt_key +
-    /// body` is verified first, the verified `(timestamp, nonce, signature)`
-    /// tuple is recorded in a bounded replay cache, and only a verified,
-    /// non-replayed, bounded, UTF-8 JSON body is parsed into inbound
-    /// messages. `url_verification` challenges yield no messages here;
-    /// answer them with [`FeishuAdapter::handle_url_verification`].
+    /// A `url_verification` challenge yields no messages here; use
+    /// [`FeishuAdapter::verify_webhook_at`] when the challenge response is
+    /// needed.
     ///
     /// # Errors
     /// Returns a security refusal when the signature does not verify or the
@@ -676,27 +1034,10 @@ impl FeishuAdapter {
         signature: &str,
         now: OffsetDateTime,
     ) -> HermesResult<Vec<InboundMessage>> {
-        if body.len() > MAX_WEBHOOK_BODY_BYTES {
-            return Err(HermesError::Validation(format!(
-                "feishu callback body must be at most {MAX_WEBHOOK_BODY_BYTES} bytes"
-            )));
+        match self.verify_webhook_at(body, timestamp, nonce, signature, now)? {
+            FeishuWebhookPayload::Challenge(_) => Ok(Vec::new()),
+            FeishuWebhookPayload::Messages(messages) => Ok(messages),
         }
-        if !self.verify_webhook_signature_at(timestamp, nonce, body, signature, now) {
-            return Err(HermesError::Security(
-                "feishu callback signature verification failed".to_owned(),
-            ));
-        }
-        if !self.accept_callback(timestamp.trim(), nonce.trim(), signature.trim()) {
-            return Err(HermesError::Security(
-                "feishu callback was already verified and cannot be replayed".to_owned(),
-            ));
-        }
-        let text = std::str::from_utf8(body)
-            .map_err(|_| HermesError::Validation("feishu callback body is not UTF-8".to_owned()))?;
-        let payload = serde_json::from_str::<Value>(text).map_err(|_| {
-            HermesError::Validation("feishu callback body is not valid JSON".to_owned())
-        })?;
-        self.parse_inbound_events(&payload)
     }
 
     /// Verify a Lark callback signature over the raw body and parse its
@@ -1179,6 +1520,7 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+    use crate::aes_cbc::sha256_aes_key;
     use crate::testutil::MockServer;
 
     /// Build a synthetic credential without resembling a production key.
@@ -1415,7 +1757,7 @@ mod tests {
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let timestamp = now.unix_timestamp().to_string();
         let nonce = "nonce-1";
-        let body = br#"{"header":{"event_type":"im.message.receive_v1","create_time":"1700000000000"},"event":{"sender":{"sender_id":{"open_id":"ou_sender_1"}},"message":{"message_type":"text","chat_id":"oc_chat_1","content":"{\"text\":\"hello\"}"}}}"#;
+        let body = br#"{"header":{"token":"test-verification-placeholder","event_type":"im.message.receive_v1","create_time":"1700000000000"},"event":{"sender":{"sender_id":{"open_id":"ou_sender_1"}},"message":{"message_type":"text","chat_id":"oc_chat_1","content":"{\"text\":\"hello\"}"}}}"#;
         let signature =
             callback_signature(test_secret("encrypt").as_str(), &timestamp, nonce, body);
         let messages = adapter
@@ -1443,7 +1785,7 @@ mod tests {
     #[test]
     fn replay_ttl_covers_the_full_inclusive_timestamp_window() {
         let adapter = default_adapter();
-        let body = br#"{"header":{"event_type":"im.message.receive_v1","create_time":"1700000000000"},"event":{"sender":{"sender_id":{"open_id":"ou_sender_1"}},"message":{"message_type":"text","chat_id":"oc_chat_1","content":"{\"text\":\"hello\"}"}}}"#;
+        let body = br#"{"header":{"token":"test-verification-placeholder","event_type":"im.message.receive_v1","create_time":"1700000000000"},"event":{"sender":{"sender_id":{"open_id":"ou_sender_1"}},"message":{"message_type":"text","chat_id":"oc_chat_1","content":"{\"text\":\"hello\"}"}}}"#;
         let timestamp_secs = 1_700_000_000_i64;
         let timestamp = timestamp_secs.to_string();
         let nonce = "nonce-1";
@@ -1574,6 +1916,215 @@ mod tests {
             "challenge": "   ",
         });
         assert!(adapter.handle_url_verification(&empty).is_err());
+    }
+
+    #[test]
+    fn encrypted_challenge_and_event_payloads_verify_and_parse() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let iv = [0x42_u8; 16];
+        let challenge = "encrypted-challenge-42";
+        let challenge_payload = serde_json::json!({
+            "type": "url_verification",
+            "token": test_secret("verification"),
+            "challenge": challenge,
+        })
+        .to_string();
+        let encrypted = encrypt_webhook_payload_for_test(
+            test_secret("encrypt").as_str(),
+            challenge_payload.as_bytes(),
+            &iv,
+        )
+        .unwrap();
+        let body = serde_json::json!({ "encrypt": encrypted }).to_string();
+        let signature = callback_signature(
+            test_secret("encrypt").as_str(),
+            &timestamp,
+            "encrypted-challenge",
+            body.as_bytes(),
+        );
+        assert_eq!(
+            adapter
+                .verify_webhook_at(
+                    body.as_bytes(),
+                    &timestamp,
+                    "encrypted-challenge",
+                    &signature,
+                    now,
+                )
+                .unwrap(),
+            FeishuWebhookPayload::Challenge(challenge.to_owned())
+        );
+
+        let event_payload = serde_json::json!({
+            "schema": "2.0",
+            "header": {
+                "token": test_secret("verification"),
+                "event_type": "im.message.receive_v1",
+                "create_time": "1700000000000",
+            },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_sender_1" } },
+                "message": {
+                    "message_type": "text",
+                    "chat_id": "oc_chat_1",
+                    "content": "{\"text\":\"hello encrypted\"}",
+                },
+            },
+        })
+        .to_string();
+        let encrypted = encrypt_webhook_payload_for_test(
+            test_secret("encrypt").as_str(),
+            event_payload.as_bytes(),
+            &iv,
+        )
+        .unwrap();
+        let body = serde_json::json!({ "encrypt": encrypted }).to_string();
+        let signature = callback_signature(
+            test_secret("encrypt").as_str(),
+            &timestamp,
+            "encrypted-event",
+            body.as_bytes(),
+        );
+        let payload = adapter
+            .verify_webhook_at(
+                body.as_bytes(),
+                &timestamp,
+                "encrypted-event",
+                &signature,
+                now,
+            )
+            .unwrap();
+        let FeishuWebhookPayload::Messages(messages) = payload else {
+            panic!("encrypted event did not produce messages");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "hello encrypted");
+        let replay = adapter
+            .verify_webhook_at(
+                body.as_bytes(),
+                &timestamp,
+                "encrypted-event",
+                &signature,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(replay, HermesError::Security(_)), "{replay}");
+    }
+
+    #[test]
+    fn encrypted_payloads_authenticate_before_decryption_and_redact_secrets() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let key = test_secret("encrypt");
+        let invalid = br#"{"encrypt":"not-base64"}"#;
+        let forged = callback_signature(
+            test_secret("wrong-encrypt").as_str(),
+            &timestamp,
+            "forged",
+            invalid,
+        );
+        let error = adapter
+            .verify_webhook_at(invalid, &timestamp, "forged", &forged, now)
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("signature verification failed")),
+            "{error}"
+        );
+        assert!(!error.to_string().contains(key.as_str()), "{error}");
+
+        let signed = callback_signature(&key, &timestamp, "signed", invalid);
+        let error = adapter
+            .verify_webhook_at(invalid, &timestamp, "signed", &signed, now)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+
+        let iv = [0x24_u8; 16];
+        let wrong_token_payload = serde_json::json!({
+            "type": "url_verification",
+            "token": "not-the-verification-token",
+            "challenge": "challenge",
+        })
+        .to_string();
+        let encrypted =
+            encrypt_webhook_payload_for_test(&key, wrong_token_payload.as_bytes(), &iv).unwrap();
+        let body = serde_json::json!({ "encrypt": encrypted }).to_string();
+        let signature = callback_signature(&key, &timestamp, "wrong-token", body.as_bytes());
+        let error = adapter
+            .verify_webhook_at(body.as_bytes(), &timestamp, "wrong-token", &signature, now)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Security(_)), "{error}");
+
+        let invalid_utf8 = encrypt_webhook_payload_for_test(&key, &[0xff_u8; 8], &iv).unwrap();
+        let body = serde_json::json!({ "encrypt": invalid_utf8 }).to_string();
+        let signature = callback_signature(&key, &timestamp, "invalid-utf8", body.as_bytes());
+        let error = adapter
+            .verify_webhook_at(body.as_bytes(), &timestamp, "invalid-utf8", &signature, now)
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Validation(message) if message.contains("UTF-8")),
+            "{error}"
+        );
+
+        let wrong_key_payload = serde_json::json!({
+            "type": "url_verification",
+            "token": test_secret("verification"),
+            "challenge": "challenge",
+        })
+        .to_string();
+        let wrong_key_ciphertext = encrypt_webhook_payload_for_test(
+            test_secret("wrong-encrypt").as_str(),
+            wrong_key_payload.as_bytes(),
+            &iv,
+        )
+        .unwrap();
+        let body = serde_json::json!({ "encrypt": wrong_key_ciphertext }).to_string();
+        let signature = callback_signature(&key, &timestamp, "wrong-key", body.as_bytes());
+        let error = adapter
+            .verify_webhook_at(body.as_bytes(), &timestamp, "wrong-key", &signature, now)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+    }
+
+    #[test]
+    fn encrypted_payloads_reject_invalid_padding_and_block_lengths() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let key = sha256_aes_key(test_secret("encrypt").as_str());
+        let iv = [0x11_u8; 16];
+        let ciphertext = crate::aes_cbc::encrypt_cbc_blocks(&key, &iv, &[0_u8; 16]).unwrap();
+        let mut blob = iv.to_vec();
+        blob.extend_from_slice(&ciphertext);
+        let encrypted = base64::engine::general_purpose::STANDARD.encode(blob);
+        let body = serde_json::json!({ "encrypt": encrypted }).to_string();
+        let signature = callback_signature(
+            test_secret("encrypt").as_str(),
+            &timestamp,
+            "padding",
+            body.as_bytes(),
+        );
+        let error = adapter
+            .verify_webhook_at(body.as_bytes(), &timestamp, "padding", &signature, now)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+
+        let block = serde_json::json!({
+            "encrypt": base64::engine::general_purpose::STANDARD.encode([0_u8; 16]),
+        })
+        .to_string();
+        let signature = callback_signature(
+            test_secret("encrypt").as_str(),
+            &timestamp,
+            "block",
+            block.as_bytes(),
+        );
+        let error = adapter
+            .verify_webhook_at(block.as_bytes(), &timestamp, "block", &signature, now)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
     }
 
     #[test]
