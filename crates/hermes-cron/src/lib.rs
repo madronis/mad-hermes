@@ -8,6 +8,7 @@ pub mod expr;
 pub mod external;
 pub mod natural;
 pub mod plugin_sdk;
+pub mod routine_offer;
 pub mod scheduler;
 pub mod session_notes;
 pub mod store;
@@ -31,6 +32,9 @@ pub use plugin_sdk::{
     COMPLETED_RETENTION_DAYS, CronBackendError, CronCreateOptions, CronServiceError,
     CronServiceResult, MemoryCronBackend, PluginCronBackend, PluginCronJob, PluginCronService,
     StandaloneSendResult,
+};
+pub use routine_offer::{
+    MAX_ROUTINE_OFFER_SESSIONS, ROUTINE_OFFER_MAX_ASKS, RoutineOfferLedger, RoutineOfferState,
 };
 pub use scheduler::{
     CronScheduler, CronSpreadConfig, DEFAULT_JOB_TIMEOUT, JobDispatchResult, JobExecutor,
