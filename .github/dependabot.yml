@@ -1,0 +1,63 @@
+# Weekly dependency updates for the Rust workspaces, the dashboard, and the
+# SHA-pinned GitHub Actions. Minor and patch bumps are grouped into a single
+# pull request per ecosystem so the required checks review them in batches;
+# major bumps stay ungrouped. Every pull request Dependabot opens goes through
+# the same required checks as any other change.
+version: 2
+updates:
+  # Root Rust workspace crates and Cargo.lock.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # Standalone xtask helper workspace.
+  - package-ecosystem: cargo
+    directory: "/xtask"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # Dashboard dependencies.
+  - package-ecosystem: npm
+    directory: "/web"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # SHA-pinned workflow actions; Dependabot rewrites the pins and keeps the
+  # version comments in place.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
