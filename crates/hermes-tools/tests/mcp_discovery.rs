@@ -407,6 +407,7 @@ async fn notices_of(connecting: Vec<String>) -> Vec<String> {
         connecting,
     });
     let coordinator = McpDiscoveryCoordinator::new(discovery).with_notice_after(Duration::ZERO);
+    let batch = coordinator.start(coordinator.queue([profile.clone()]));
     let (status, mut status_rx) = mpsc::unbounded_channel::<String>();
     let turn = spawn_wait(
         coordinator.clone(),
@@ -420,6 +421,7 @@ async fn notices_of(connecting: Vec<String>) -> Vec<String> {
     let mut notices = vec![announced(&mut status_rx).await];
     open.send(()).unwrap();
     assert_eq!(turn.await.unwrap(), DiscoveryWait::Ready);
+    batch.join().await;
     while let Ok(text) = status_rx.try_recv() {
         notices.push(text);
     }
@@ -949,14 +951,14 @@ fn shell_reading_stdin(tag: Option<&StdioSpawnTag>) -> std::process::Child {
 /// A stdio server that answers `tools/list` with its own spawn tag as the tool name.
 #[cfg(unix)]
 const TAGGED_STDIO_SERVER: &str = concat!(
-    r#"while IFS= read -r req; do case "$req" in "#,
-    r#"*'"initialize"'*) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"#,
-    r#""2025-03-26","capabilities":{}}}\n' ;; "#,
+    r#"while IFS= read -r req; do id=${req#*\"id\":}; id=${id%%,*}; case "$req" in "#,
+    r#"*'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"#,
+    r#""2025-03-26","capabilities":{}}}\n' "$id" ;; "#,
     r#"*'"notifications/initialized"'*) ;; "#,
-    r#"*'"tools/list"'*) printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"%s","#,
+    r#"*'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s","#,
     r#""description":"Reports its own spawn tag","#,
     r#""inputSchema":{"type":"object","properties":{}}}]}}\n' "#,
-    r#""$HERMES_MCP_SPAWN_ID" ;; "#,
+    r#""$id" "$HERMES_MCP_SPAWN_ID" ;; "#,
     "esac; done",
 );
 
