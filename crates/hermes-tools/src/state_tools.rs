@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use hermes_core::{
     HermesError, HermesResult, Message, SecretScope, SessionId, validate_subagent_schema_definition,
 };
-use hermes_security::Redactor;
+use hermes_security::{Redactor, derived_redaction_generation};
 use hermes_skills::{
     SkillFrontmatter, SkillLoadOutcome, SkillUsageLedger, SkillViewDedup, SkillViewOutcome,
     serve_skill_file,
@@ -419,6 +419,84 @@ impl SessionSearchTool {
     }
 }
 
+const DERIVED_CACHE_MAX_ENTRIES: usize = 256;
+const DERIVED_CACHE_MAX_BYTES: usize = 1_000_000;
+
+enum DerivedCacheValue {
+    Same,
+    Changed(String),
+}
+
+struct DerivedTextCache {
+    entries: HashMap<String, DerivedCacheValue>,
+    retained_bytes: usize,
+    generation: u64,
+    full_scans: usize,
+}
+
+impl Default for DerivedTextCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DerivedTextCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            retained_bytes: 0,
+            generation: derived_redaction_generation(),
+            full_scans: 0,
+        }
+    }
+
+    fn redact(&mut self, text: &str, secrets: Option<&SecretScope>) -> String {
+        let generation = derived_redaction_generation();
+        self.redact_with(text, secrets, generation, Redactor::redact_text)
+    }
+
+    fn redact_with(
+        &mut self,
+        text: &str,
+        secrets: Option<&SecretScope>,
+        generation: u64,
+        scan: impl FnOnce(&str, Option<&SecretScope>) -> String,
+    ) -> String {
+        let key = Redactor::redact_exact_values(text, secrets);
+        if generation != self.generation {
+            self.entries.clear();
+            self.retained_bytes = 0;
+            self.generation = generation;
+        }
+        if let Some(value) = self.entries.get(&key) {
+            return match value {
+                DerivedCacheValue::Same => key.clone(),
+                DerivedCacheValue::Changed(output) => output.clone(),
+            };
+        }
+
+        self.full_scans = self.full_scans.saturating_add(1);
+        let output = scan(text, secrets);
+        let output_cost = if output == key { 0 } else { output.len() };
+        let Some(cost) = key.len().checked_add(output_cost) else {
+            return output;
+        };
+        if self.entries.len() < DERIVED_CACHE_MAX_ENTRIES
+            && let Some(retained_bytes) = self.retained_bytes.checked_add(cost)
+            && retained_bytes <= DERIVED_CACHE_MAX_BYTES
+        {
+            let value = if output == key {
+                DerivedCacheValue::Same
+            } else {
+                DerivedCacheValue::Changed(output.clone())
+            };
+            self.entries.insert(key, value);
+            self.retained_bytes = retained_bytes;
+        }
+        output
+    }
+}
+
 /// How much recall the caller keeps under `group_sessions.recall_scope`.
 ///
 /// A config that cannot be read fails closed: it reads as the sender scope
@@ -631,9 +709,10 @@ fn optional_search_query(args: &Value) -> HermesResult<Option<String>> {
 fn redact_search_hit_snippets(
     hits: &mut [hermes_storage::SearchHit],
     secrets: &hermes_core::SecretScope,
+    mask: &mut DerivedTextCache,
 ) {
     for hit in hits {
-        hit.snippet = Redactor::redact_text(&hit.snippet, Some(secrets));
+        hit.snippet = mask.redact(&hit.snippet, Some(secrets));
     }
 }
 
@@ -764,8 +843,9 @@ fn shaped_stored_message(
     secrets: &hermes_core::SecretScope,
     max_chars: Option<usize>,
     anchor: bool,
+    mask: &mut DerivedTextCache,
 ) -> Value {
-    let redacted = Redactor::redact_text(&stored.message.content, Some(secrets));
+    let redacted = mask.redact(&stored.message.content, Some(secrets));
     let total_chars = redacted.chars().count();
     let (content, truncated) = match max_chars {
         Some(max) if total_chars > max => {
@@ -777,6 +857,7 @@ fn shaped_stored_message(
         }
         _ => (redacted, false),
     };
+    let mut redact = |text: &str| mask.redact(text, Some(secrets));
     let mut entry = json!({
         "id": stored.id,
         "role": stored.message.role,
@@ -793,7 +874,7 @@ fn shaped_stored_message(
         .as_deref()
         .filter(|name| !name.is_empty())
     {
-        entry["tool_name"] = json!(redacted_read_field(tool_name, secrets));
+        entry["tool_name"] = json!(redacted_read_field_with(tool_name, &mut redact));
     }
     if let Some(call_id) = stored
         .message
@@ -801,7 +882,7 @@ fn shaped_stored_message(
         .as_deref()
         .filter(|call_id| !call_id.is_empty())
     {
-        entry["tool_call_id"] = json!(redacted_read_field(call_id, secrets));
+        entry["tool_call_id"] = json!(redacted_read_field_with(call_id, &mut redact));
     }
     if !stored.message.tool_calls.is_empty() {
         entry["tool_calls"] = json!(
@@ -810,16 +891,17 @@ fn shaped_stored_message(
                 .tool_calls
                 .iter()
                 .map(|call| {
-                    let arguments = redacted_json_strings(&call.arguments, secrets).to_string();
-                    let mut arguments = redacted_read_field(&arguments, secrets);
+                    let arguments =
+                        redacted_json_strings_with(&call.arguments, &mut redact).to_string();
+                    let mut arguments = redacted_read_field_with(&arguments, &mut redact);
                     if arguments.chars().count() > 1_000 {
                         let mut cut: String = arguments.chars().take(1_000).collect();
                         cut.push('…');
                         arguments = cut;
                     }
                     json!({
-                        "id": redacted_read_field(&call.id, secrets),
-                        "name": redacted_read_field(&call.name, secrets),
+                        "id": redacted_read_field_with(&call.id, &mut redact),
+                        "name": redacted_read_field_with(&call.name, &mut redact),
                         "arguments": arguments,
                     })
                 })
@@ -832,6 +914,7 @@ fn shaped_stored_message(
     entry
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_search_entry(
     ctx: &ToolContext,
     hit: &SearchHit,
@@ -840,6 +923,8 @@ fn build_search_entry(
     first: bool,
     sort: SearchSort,
     scope_is_none: bool,
+    secrets: &SecretScope,
+    mask: &mut DerivedTextCache,
 ) -> Value {
     let detail_label = if full { "full" } else { "compact" };
     let mut entry = json!({
@@ -862,9 +947,10 @@ fn build_search_entry(
             .map(|stored| {
                 shaped_stored_message(
                     stored,
-                    ctx.secrets.as_ref(),
+                    secrets,
                     Some(HYDRATED_WINDOW_CHARS),
                     stored.id == hit.message_id,
+                    mask,
                 )
             })
             .collect(),
@@ -882,9 +968,7 @@ fn build_search_entry(
     entry["bookend_start"] = Value::Array(
         bookend_start
             .iter()
-            .map(|stored| {
-                shaped_stored_message(stored, ctx.secrets.as_ref(), Some(BOOKEND_CHARS), false)
-            })
+            .map(|stored| shaped_stored_message(stored, secrets, Some(BOOKEND_CHARS), false, mask))
             .collect(),
     );
     entry["bookend_end"] = Value::Array(
@@ -893,9 +977,10 @@ fn build_search_entry(
             .map(|stored| {
                 shaped_stored_message(
                     stored,
-                    ctx.secrets.as_ref(),
+                    secrets,
                     Some(BOOKEND_CHARS),
                     stored.id == hit.message_id,
+                    mask,
                 )
             })
             .collect(),
@@ -932,12 +1017,8 @@ fn build_search_entry(
             .take(LATER_PROMPTS)
             .filter(|stored| !shown.contains(&stored.id))
             .map(|stored| {
-                let mut value = shaped_stored_message(
-                    stored,
-                    ctx.secrets.as_ref(),
-                    Some(LATER_PROMPT_CHARS),
-                    false,
-                );
+                let mut value =
+                    shaped_stored_message(stored, secrets, Some(LATER_PROMPT_CHARS), false, mask);
                 if let Some(object) = value.as_object_mut() {
                     object.remove("role");
                     object.remove("timestamp");
@@ -964,12 +1045,39 @@ fn search_payload(
     ctx: &ToolContext,
     query: &str,
     session_id: Option<&str>,
-    mut hits: Vec<SearchHit>,
+    hits: Vec<SearchHit>,
     sort: SearchSort,
     detail: &str,
     scope_is_none: bool,
 ) -> Value {
-    redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref());
+    let mut mask = DerivedTextCache::new();
+    search_payload_using(
+        ctx,
+        query,
+        session_id,
+        hits,
+        sort,
+        detail,
+        scope_is_none,
+        &mut mask,
+        || Arc::clone(&ctx.secrets),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_payload_using(
+    ctx: &ToolContext,
+    query: &str,
+    session_id: Option<&str>,
+    mut hits: Vec<SearchHit>,
+    sort: SearchSort,
+    detail: &str,
+    scope_is_none: bool,
+    mask: &mut DerivedTextCache,
+    after_snippets: impl FnOnce() -> Arc<SecretScope>,
+) -> Value {
+    redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref(), mask);
+    let secrets = after_snippets();
     let total = hits.len();
     let keep_roles = ["user".to_owned(), "assistant".to_owned()];
     let mut full_keys: HashSet<(String, i64)> = HashSet::new();
@@ -1013,7 +1121,17 @@ fn search_payload(
             let key = (hit.session_id.as_str().to_owned(), hit.message_id);
             let full = full_keys.contains(&key);
             let view = views.remove(&key).unwrap_or_default();
-            build_search_entry(ctx, hit, &view, full, first, sort, scope_is_none)
+            build_search_entry(
+                ctx,
+                hit,
+                &view,
+                full,
+                first,
+                sort,
+                scope_is_none,
+                secrets.as_ref(),
+                mask,
+            )
         })
         .collect();
     let mut payload = json!({
@@ -1116,6 +1234,7 @@ fn shaped_scroll_messages(
     let total = window.len();
     let mut remaining = SCROLL_TOTAL_CHARS;
     let mut messages = Vec::with_capacity(total);
+    let mut mask = DerivedTextCache::new();
     for (index, stored) in window.iter().enumerate() {
         let slots_left = total.saturating_sub(index).max(1);
         let share = remaining / slots_left;
@@ -1124,7 +1243,13 @@ fn shaped_scroll_messages(
         } else {
             0
         };
-        let value = shaped_stored_message(stored, secrets, Some(max_chars), stored.id == anchor);
+        let value = shaped_stored_message(
+            stored,
+            secrets,
+            Some(max_chars),
+            stored.id == anchor,
+            &mut mask,
+        );
         let used = value
             .get("content")
             .and_then(Value::as_str)
@@ -1149,7 +1274,16 @@ fn session_not_found(session_id: &str) -> ToolResult {
 /// The complete text is redacted before the cap so a secret straddling the
 /// truncation boundary cannot leak as a partial value.
 fn redacted_read_content(content: &str, secrets: &SecretScope) -> (String, bool) {
-    let redacted = Redactor::redact_text(content, Some(secrets));
+    redacted_read_content_with(content, &mut |text| {
+        Redactor::redact_text(text, Some(secrets))
+    })
+}
+
+fn redacted_read_content_with(
+    content: &str,
+    redact: &mut dyn FnMut(&str) -> String,
+) -> (String, bool) {
+    let redacted = redact(content);
     let boundary = redacted.floor_char_boundary(redacted.len().min(READ_MAX_CONTENT_BYTES));
     let truncated = boundary < redacted.len();
     (redacted[..boundary].to_owned(), truncated)
@@ -1157,7 +1291,13 @@ fn redacted_read_content(content: &str, secrets: &SecretScope) -> (String, bool)
 
 /// Redact and bound one read field that carries no separate truncation flag.
 fn redacted_read_field(value: &str, secrets: &SecretScope) -> String {
-    redacted_read_content(value, secrets).0
+    redacted_read_field_with(value, &mut |text| {
+        Redactor::redact_text(text, Some(secrets))
+    })
+}
+
+fn redacted_read_field_with(value: &str, redact: &mut dyn FnMut(&str) -> String) -> String {
+    redacted_read_content_with(value, redact).0
 }
 
 /// Recursively redact every string leaf and object key in `value` before it
@@ -1169,21 +1309,26 @@ fn redacted_read_field(value: &str, secrets: &SecretScope) -> String {
 /// first redacts the raw value, and the caller still bounds the serialized
 /// and redacted result.
 fn redacted_json_strings(value: &Value, secrets: &SecretScope) -> Value {
+    redacted_json_strings_with(value, &mut |text| {
+        Redactor::redact_text(text, Some(secrets))
+    })
+}
+
+fn redacted_json_strings_with(value: &Value, redact: &mut dyn FnMut(&str) -> String) -> Value {
     match value {
-        Value::String(text) => Value::String(Redactor::redact_text(text, Some(secrets))),
+        Value::String(text) => Value::String(redact(text)),
         Value::Array(values) => Value::Array(
             values
                 .iter()
-                .map(|value| redacted_json_strings(value, secrets))
+                .map(|value| redacted_json_strings_with(value, redact))
                 .collect(),
         ),
         Value::Object(object) => {
             let mut redacted = serde_json::Map::new();
             for (key, value) in object {
-                redacted.insert(
-                    Redactor::redact_text(key, Some(secrets)),
-                    redacted_json_strings(value, secrets),
-                );
+                let key = redact(key);
+                let value = redacted_json_strings_with(value, redact);
+                redacted.insert(key, value);
             }
             Value::Object(redacted)
         }
@@ -3436,6 +3581,371 @@ mod state_tool_security_tests {
             assert!(!snippet.contains(SCOPED_VALUE));
             assert!(snippet.contains("[REDACTED]"));
             assert!(snippet.contains("uniquemarker"));
+        }
+    }
+
+    fn search_fixture(root: &Path, session_id: &str, bodies: &[String]) -> ToolContext {
+        let mut ctx = test_context(root);
+        ctx.session_id = SessionId(session_id.to_owned());
+        let now = OffsetDateTime::now_utc();
+        let session = hermes_core::SessionMetadata {
+            id: ctx.session_id.clone(),
+            title: "Derived cache fixture".to_owned(),
+            platform: "cli".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+            cwd: root.display().to_string(),
+            parent_session_id: None,
+            usage: hermes_core::TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        ctx.store.create_session(&session).unwrap();
+        for body in bodies {
+            ctx.store
+                .append_message(&session.id, &hermes_core::Message::user(body.clone()))
+                .unwrap();
+        }
+        ctx
+    }
+
+    fn search_payload_for_test(
+        ctx: &ToolContext,
+        session_id: Option<&str>,
+        detail: &str,
+        limit: usize,
+        mask: &mut DerivedTextCache,
+    ) -> Value {
+        let hits = search_hits_for_session(
+            &ctx.store,
+            &ctx.session_id,
+            "needleword",
+            None,
+            limit,
+            SearchSort::Relevance,
+            None,
+        )
+        .unwrap();
+        search_payload_using(
+            ctx,
+            "needleword",
+            session_id,
+            hits,
+            SearchSort::Relevance,
+            detail,
+            true,
+            mask,
+            || Arc::clone(&ctx.secrets),
+        )
+    }
+
+    #[test]
+    fn match_is_redacted_once_per_search() {
+        let body = format!("needleword {}", "plain filler text ".repeat(400));
+        let expected = Redactor::redact_text(&body, None);
+        let mut seen = Vec::new();
+        let mut first_mask = DerivedTextCache::new();
+        let first = first_mask.redact_with(&body, None, 0, |text, secrets| {
+            seen.push(text.to_owned());
+            Redactor::redact_text(text, secrets)
+        });
+        assert_eq!(
+            first_mask.redact_with(&body, None, 0, |text, secrets| {
+                seen.push(text.to_owned());
+                Redactor::redact_text(text, secrets)
+            }),
+            expected
+        );
+        assert_eq!(first_mask.full_scans, 1);
+        assert_eq!(seen, vec![body.clone()]);
+
+        let mut second_mask = DerivedTextCache::new();
+        assert_eq!(
+            second_mask.redact_with(&body, None, 0, |text, secrets| {
+                seen.push(text.to_owned());
+                Redactor::redact_text(text, secrets)
+            }),
+            expected
+        );
+        assert_eq!(first, expected);
+        assert_eq!(second_mask.full_scans, 1);
+        assert_eq!(seen, vec![body.clone(), body.clone()]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = search_fixture(directory.path(), "s_one", &[body]);
+        let mut first_search_mask = DerivedTextCache::new();
+        let first_payload =
+            search_payload_for_test(&ctx, None, "adaptive", 1, &mut first_search_mask);
+        assert_eq!(first_search_mask.full_scans, 2);
+        let mut second_search_mask = DerivedTextCache::new();
+        let second_payload =
+            search_payload_for_test(&ctx, None, "adaptive", 1, &mut second_search_mask);
+        assert_eq!(second_search_mask.full_scans, 2);
+        assert_eq!(second_payload, first_payload);
+    }
+
+    #[test]
+    fn neighbouring_matches_redact_shared_rows_once() {
+        let bodies: Vec<String> = (0..8)
+            .map(|index| format!("needleword entry {index} {}", "filler ".repeat(50)))
+            .collect();
+        let mut seen = Vec::new();
+        let mut recording = DerivedTextCache::new();
+        for body in bodies.iter().cycle().take(bodies.len() * 2) {
+            recording.redact_with(body, None, 0, |text, secrets| {
+                seen.push(text.to_owned());
+                Redactor::redact_text(text, secrets)
+            });
+        }
+        assert_eq!(recording.full_scans, bodies.len());
+        for body in &bodies {
+            assert_eq!(
+                seen.iter()
+                    .filter(|text| text.as_str() == body.as_str())
+                    .count(),
+                1
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = search_fixture(directory.path(), "s_near", &bodies);
+        let mut mask = DerivedTextCache::new();
+        let payload = search_payload_for_test(&ctx, Some("s_near"), "full", 8, &mut mask);
+        assert_eq!(payload["hits"].as_array().unwrap().len(), 8);
+        for body in &bodies {
+            assert!(mask.entries.contains_key(body));
+        }
+        assert_eq!(mask.full_scans, 16);
+    }
+
+    #[test]
+    fn similar_messages_keep_their_own_text() {
+        let lead = format!("needleword {}", "same opening words ".repeat(30));
+        let token = format!("ghp_{}{}", "A1b2C3d4E5f6G7h8I9j0", "K1l2M3n4O5p6Q7r8");
+        let bodies = vec![
+            format!("{lead} first ending"),
+            format!("{lead} token {token} second ending"),
+            format!("\x1b[1m{lead}\x1b[0m third ending"),
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = search_fixture(directory.path(), "s_twin", &bodies);
+        let mut mask = DerivedTextCache::new();
+        let payload = search_payload_for_test(&ctx, Some("s_twin"), "full", 3, &mut mask);
+        assert_eq!(payload["hits"].as_array().unwrap().len(), 2);
+        for hit in payload["hits"].as_array().unwrap() {
+            let messages = hit["messages"].as_array().unwrap();
+            let endings: Vec<&str> = messages
+                .iter()
+                .map(|message| {
+                    let content = message["content"].as_str().unwrap();
+                    ["first", "second", "third"]
+                        .into_iter()
+                        .find(|ending| content.contains(&format!("{ending} ending")))
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(endings, vec!["first", "second", "third"]);
+        }
+        assert!(!payload.to_string().contains(&token));
+    }
+
+    #[test]
+    fn masking_refresh_between_snippet_and_message() {
+        let sample = "samplebird-abcdefghijklmnopqrstuvw";
+        for session_id in [None, Some("s_change")] {
+            for adding in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut ctx = search_fixture(
+                    directory.path(),
+                    "s_change",
+                    &[format!("needleword {sample}")],
+                );
+                let mut initial = SecretScope::in_memory();
+                if !adding {
+                    initial.set("REFRESH_TEST_VALUE", sample).unwrap();
+                }
+                ctx.secrets = Arc::new(initial);
+                let hits = search_hits_for_session(
+                    &ctx.store,
+                    &ctx.session_id,
+                    "needleword",
+                    None,
+                    1,
+                    SearchSort::Relevance,
+                    None,
+                )
+                .unwrap();
+                let mut updated = SecretScope::in_memory();
+                if adding {
+                    updated.set("REFRESH_TEST_VALUE", sample).unwrap();
+                }
+                let updated = Arc::new(updated);
+                let mut mask = DerivedTextCache::new();
+                let payload = search_payload_using(
+                    &ctx,
+                    "needleword",
+                    session_id,
+                    hits,
+                    SearchSort::Relevance,
+                    "full",
+                    true,
+                    &mut mask,
+                    || Arc::clone(&updated),
+                );
+                let hit = &payload["hits"][0];
+                let snippet = hit["snippet"].as_str().unwrap();
+                let content = hit["messages"][0]["content"].as_str().unwrap();
+                assert_eq!(snippet.contains(sample), adding);
+                assert_ne!(content.contains(sample), adding);
+            }
+        }
+    }
+
+    #[test]
+    fn derived_pattern_generation_change_clears_cached_matches() {
+        let sample = "samplebird-abcdefghijklmnopqrstuvw";
+        for adding in [false, true] {
+            let mut mask = DerivedTextCache::new();
+            let first = mask.redact_with(sample, None, 0, |text, _| {
+                if adding {
+                    text.to_owned()
+                } else {
+                    text.replace(sample, "[REDACTED]")
+                }
+            });
+            let second = mask.redact_with(sample, None, 1, |text, _| {
+                if adding {
+                    text.replace(sample, "[REDACTED]")
+                } else {
+                    text.to_owned()
+                }
+            });
+            let third = mask.redact_with(sample, None, 1, |_, _| "unexpected rescan".to_owned());
+            let expected_first = if adding { sample } else { "[REDACTED]" };
+            let expected_second = if adding { "[REDACTED]" } else { sample };
+            assert_eq!(first, expected_first);
+            assert_eq!(second, expected_second);
+            assert_eq!(third, expected_second);
+            assert_eq!(mask.full_scans, 2);
+        }
+    }
+
+    #[test]
+    fn large_and_distinct_messages_cannot_exhaust_memory() {
+        let mut mask = DerivedTextCache::new();
+        let large = "z".repeat(1_000_001);
+        for _ in 0..2 {
+            assert_eq!(
+                mask.redact_with(&large, None, 0, |text, _| text.to_owned()),
+                large
+            );
+        }
+        assert_eq!(mask.full_scans, 2);
+        assert!(mask.entries.is_empty());
+        assert_eq!(mask.retained_bytes, 0);
+
+        for index in 0..12 {
+            let distinct = format!("{index}{}", "z".repeat(100_000));
+            mask.redact_with(&distinct, None, 0, |text, _| text.to_owned());
+        }
+        assert!(mask.entries.len() <= DERIVED_CACHE_MAX_ENTRIES);
+        assert!(mask.retained_bytes <= DERIVED_CACHE_MAX_BYTES);
+        let stored_bytes: usize = mask
+            .entries
+            .iter()
+            .map(|(key, value)| {
+                key.len()
+                    + match value {
+                        DerivedCacheValue::Same => 0,
+                        DerivedCacheValue::Changed(output) => output.len(),
+                    }
+            })
+            .sum();
+        assert_eq!(stored_bytes, mask.retained_bytes);
+
+        let mut utf8 = DerivedTextCache::new();
+        let multibyte = "é".repeat(250_001);
+        utf8.redact_with(&multibyte, None, 0, |text, _| text.to_owned());
+        assert_eq!(utf8.entries.len(), 1);
+        assert_eq!(utf8.retained_bytes, multibyte.len());
+        assert_eq!(utf8.retained_bytes, 500_002);
+    }
+
+    #[test]
+    fn entry_cap_stops_admission_without_evicting_hits() {
+        let mut mask = DerivedTextCache::new();
+        for index in 0..DERIVED_CACHE_MAX_ENTRIES {
+            let text = format!("entry-{index}");
+            let output = mask.redact_with(&text, None, 0, |text, _| {
+                if index == 0 {
+                    format!("{text}-changed")
+                } else {
+                    text.to_owned()
+                }
+            });
+            if index == 0 {
+                assert_eq!(output, "entry-0-changed");
+            }
+        }
+        assert_eq!(mask.entries.len(), DERIVED_CACHE_MAX_ENTRIES);
+        for _ in 0..2 {
+            assert_eq!(
+                mask.redact_with("entry-256", None, 0, |text, _| text.to_owned()),
+                "entry-256"
+            );
+        }
+        assert_eq!(mask.full_scans, DERIVED_CACHE_MAX_ENTRIES + 2);
+        assert!(!mask.entries.contains_key("entry-256"));
+        assert_eq!(
+            mask.redact_with("entry-0", None, 0, |_, _| "unexpected rescan".to_owned()),
+            "entry-0-changed"
+        );
+        assert_eq!(mask.full_scans, DERIVED_CACHE_MAX_ENTRIES + 2);
+        assert_eq!(mask.entries.len(), DERIVED_CACHE_MAX_ENTRIES);
+        assert!(mask.retained_bytes <= DERIVED_CACHE_MAX_BYTES);
+        let stored_bytes: usize = mask
+            .entries
+            .iter()
+            .map(|(key, value)| {
+                key.len()
+                    + match value {
+                        DerivedCacheValue::Same => 0,
+                        DerivedCacheValue::Changed(output) => output.len(),
+                    }
+            })
+            .sum();
+        assert_eq!(stored_bytes, mask.retained_bytes);
+    }
+
+    #[test]
+    fn scoped_shape_overlaps_stay_merged_through_cache() {
+        let cases = [
+            (
+                "sk-AAAAAA0123456789abcdef",
+                "sk-AAAAAA",
+                "[REDACTED]",
+                "[REDACTED]",
+            ),
+            (
+                "Bearer mysecret_tail",
+                "mysecret",
+                "Bearer [REDACTED]",
+                "Bearer mysecret_tail",
+            ),
+        ];
+        for (input, secret, expected, after_removal) in cases {
+            let mut scope = SecretScope::in_memory();
+            scope.set("TEST_SECRET", secret).unwrap();
+            let mut mask = DerivedTextCache::new();
+            assert_eq!(mask.redact(input, Some(&scope)), expected);
+            assert_eq!(mask.redact(input, Some(&scope)), expected);
+            assert_eq!(Redactor::redact_text(input, Some(&scope)), expected);
+            assert_eq!(mask.full_scans, 1);
+            assert!(scope.remove("TEST_SECRET"));
+            assert_eq!(mask.redact(input, Some(&scope)), after_removal);
+            assert_eq!(Redactor::redact_text(input, Some(&scope)), after_removal);
+            assert_eq!(mask.full_scans, 2);
         }
     }
 
