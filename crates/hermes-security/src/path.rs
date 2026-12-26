@@ -78,6 +78,21 @@ const MKDIR_RACE_MAX_ATTEMPTS: usize = 4;
 /// Process-local monotonic counter disambiguating atomic-write temp files.
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
+fn nofollow_dir_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(unix)]
+fn nofollow_read_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+
+#[cfg(unix)]
+fn nofollow_error_is_link(error: Errno) -> bool {
+    error == Errno::LOOP
+}
+
 /// Result metadata produced by [`PathPolicy::write_atomic_with_status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteOutcome {
@@ -298,18 +313,13 @@ impl PathPolicy {
         let canonical = strip_windows_verbatim_drive(&canonical);
         #[cfg(unix)]
         {
-            let root_dir = openat(
-                CWD,
-                &canonical,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|err| {
-                SecurityViolation::PathEscape(format!(
-                    "workspace root '{}' cannot be opened as a directory: {err}",
-                    canonical.display()
-                ))
-            })?;
+            let root_dir =
+                openat(CWD, &canonical, nofollow_dir_flags(), Mode::empty()).map_err(|err| {
+                    SecurityViolation::PathEscape(format!(
+                        "workspace root '{}' cannot be opened as a directory: {err}",
+                        canonical.display()
+                    ))
+                })?;
             Ok(Self {
                 root: canonical,
                 root_dir: Arc::new(root_dir),
@@ -364,6 +374,8 @@ impl PathPolicy {
     /// chains) that escape the workspace.
     pub fn check_read(&self, path: &Path) -> HermesResult<PathBuf> {
         let resolved = self.root.join(path);
+        #[cfg(not(unix))]
+        self.reject_symlinked_components_under_root(&resolved)?;
         let canonical = std::fs::canonicalize(&resolved).map_err(|err| {
             SecurityViolation::PathEscape(format!(
                 "read target '{}' cannot be resolved: {err}",
@@ -390,9 +402,11 @@ impl PathPolicy {
         }
 
         let resolved = self.root.join(path);
+        #[cfg(not(unix))]
+        self.reject_symlinked_components_under_root(&resolved)?;
         // The target already exists.
         if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
-            if meta.file_type().is_symlink() {
+            if Self::metadata_is_link_or_reparse(&meta) {
                 tracing::warn!(target = %resolved.display(), "write to symlink target refused");
                 return Err(SecurityViolation::PathEscape(format!(
                     "write target '{}' is a symlink",
@@ -442,7 +456,7 @@ impl PathPolicy {
         for component in tail.components() {
             probe.push(component);
             if let Ok(meta) = std::fs::symlink_metadata(&probe)
-                && meta.file_type().is_symlink()
+                && Self::metadata_is_link_or_reparse(&meta)
             {
                 tracing::warn!(target = %probe.display(), "symlink in write path refused");
                 return Err(SecurityViolation::PathEscape(format!(
@@ -501,7 +515,7 @@ impl PathPolicy {
                 .into()
             };
             let meta = std::fs::symlink_metadata(&resolved)?;
-            if meta.file_type().is_symlink() {
+            if Self::metadata_is_link_or_reparse(&meta) {
                 return Err(SecurityViolation::PathEscape(format!(
                     "read target '{}' is a symlink",
                     resolved.display()
@@ -545,7 +559,7 @@ impl PathPolicy {
         let steps = self.parse_steps(path, true, false, "directory target")?;
         let (mut stack, final_name) = self.walk_read_parent(&steps, path, "directory target")?;
         let resolved = self.path_from_stack(&stack, final_name.as_deref());
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let flags = nofollow_dir_flags();
         let dir_fd = if let Some(name) = final_name {
             let parent_fd = stack
                 .last()
@@ -663,7 +677,7 @@ impl PathPolicy {
             _ => Path::new("."),
         };
 
-        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir_flags = nofollow_dir_flags();
         let (anchor, parent_tail) = split_trusted_os_prefix(parent);
         let mut ancestor_fd =
             openat(CWD, &anchor, dir_flags, Mode::empty()).map_err(std::io::Error::from)?;
@@ -771,10 +785,10 @@ impl PathPolicy {
             trimmed_len -= 1;
         }
         let cleaned = Path::new(OsStr::from_bytes(&bytes[..trimmed_len]));
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let flags = nofollow_dir_flags();
         let dir_fd = match openat(CWD, cleaned, flags, Mode::empty()) {
             Ok(dir_fd) => dir_fd,
-            Err(Errno::LOOP) => {
+            Err(error) if nofollow_error_is_link(error) => {
                 return Err(SecurityViolation::PathEscape(format!(
                     "path '{}' names a symlink",
                     path.display()
@@ -787,7 +801,7 @@ impl PathPolicy {
                 // still reports a security refusal. The pin already failed,
                 // so this inspection cannot introduce a use-after-check race.
                 let is_symlink = std::fs::symlink_metadata(cleaned)
-                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                    .is_ok_and(|meta| Self::metadata_is_link_or_reparse(&meta));
                 if is_symlink {
                     return Err(SecurityViolation::PathEscape(format!(
                         "path '{}' names a symlink",
@@ -831,7 +845,7 @@ impl PathPolicy {
             Mode::from_raw_mode(0o600),
         ) {
             Ok(fd) => fd,
-            Err(Errno::LOOP) => {
+            Err(error) if nofollow_error_is_link(error) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "pinned lock file entry is a symlink",
@@ -857,7 +871,8 @@ impl PathPolicy {
     /// # Errors
     ///
     /// Returns an error when the directory cannot be scanned or an entry cannot
-    /// be inspected through the pinned descriptor.
+    /// be inspected through the pinned descriptor. Entries removed between
+    /// enumeration and inspection are skipped.
     #[cfg(unix)]
     pub fn read_dir_entries_in_dir(dir_fd: &OwnedFd) -> std::io::Result<Vec<PinnedDirEntry>> {
         Self::read_dir_entries_in_dir_bounded(dir_fd, usize::MAX)
@@ -878,7 +893,8 @@ impl PathPolicy {
     /// # Errors
     ///
     /// Returns an error when the directory cannot be scanned or an entry cannot
-    /// be inspected through the pinned descriptor.
+    /// be inspected through the pinned descriptor. Entries removed between
+    /// enumeration and inspection are skipped.
     #[cfg(unix)]
     pub fn read_dir_entries_in_dir_bounded(
         dir_fd: &OwnedFd,
@@ -905,8 +921,11 @@ impl PathPolicy {
                 break;
             }
             let name = OsStr::from_bytes(name_bytes);
-            let stat =
-                statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+            let stat = match statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(std::io::Error::from(error)),
+            };
             let byte_len = u64::try_from(stat.st_size).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1123,15 +1142,10 @@ impl PathPolicy {
         file_name: &str,
     ) -> std::io::Result<Option<File>> {
         validate_at_file_name(file_name, "read file name")?;
-        let fd = match openat(
-            dir_fd,
-            file_name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
+        let fd = match openat(dir_fd, file_name, nofollow_read_flags(), Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(None),
-            Err(Errno::LOOP) => {
+            Err(error) if nofollow_error_is_link(error) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "pinned read entry is a symlink",
@@ -1280,6 +1294,7 @@ impl PathPolicy {
                 file.sync_all()?;
                 drop(file);
                 rename_noreplace_os_at(parent_fd, &temp_name, &file_name)?;
+                fsync(parent_fd).map_err(std::io::Error::from)?;
                 Ok(())
             })();
             if result.is_err() {
@@ -1292,7 +1307,7 @@ impl PathPolicy {
             validate_raw_path(path, true, "write target")?;
             let resolved = self.check_write(path)?;
             match std::fs::symlink_metadata(&resolved) {
-                Ok(meta) if meta.file_type().is_symlink() => {
+                Ok(meta) if Self::metadata_is_link_or_reparse(&meta) => {
                     return Err(SecurityViolation::PathEscape(format!(
                         "write target '{}' is a symlink",
                         resolved.display()
@@ -1387,7 +1402,7 @@ impl PathPolicy {
             let resolved = self.check_write(path)?;
             let existed = match std::fs::symlink_metadata(&resolved) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
+                    if Self::metadata_is_link_or_reparse(&meta) {
                         return Err(SecurityViolation::PathEscape(format!(
                             "write target '{}' is a symlink",
                             resolved.display()
@@ -1519,7 +1534,7 @@ impl PathPolicy {
             self.reject_symlinked_components_under_root(&resolved)?;
             let previous_handle = match std::fs::symlink_metadata(&resolved) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
+                    if Self::metadata_is_link_or_reparse(&meta) {
                         return Err(SecurityViolation::PathEscape(format!(
                             "write target '{}' is a symlink",
                             resolved.display()
@@ -1603,7 +1618,7 @@ impl PathPolicy {
                 .into());
             }
             let meta = std::fs::symlink_metadata(&resolved)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if Self::metadata_is_link_or_reparse(&meta) || !meta.is_dir() {
                 return Err(SecurityViolation::PathEscape(format!(
                     "removal target '{}' is not a real directory",
                     resolved.display()
@@ -1791,15 +1806,9 @@ impl PathPolicy {
                 let parent_fd = stack
                     .last()
                     .map_or_else(|| self.root_dir.as_fd(), |(_, fd)| fd.as_fd());
-                let fd = openat(
-                    parent_fd,
-                    &name,
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|err| {
-                    classify_open_error(parent_fd, &name, &resolved, "read target", err)
-                })?;
+                let fd = openat(parent_fd, &name, nofollow_read_flags(), Mode::empty()).map_err(
+                    |err| classify_open_error(parent_fd, &name, &resolved, "read target", err),
+                )?;
                 let file = File::from(fd);
                 let meta = file.metadata()?;
                 if meta.is_file() {
@@ -2035,7 +2044,7 @@ impl PathPolicy {
             let fd = match openat(
                 frame.dir.as_fd(),
                 &name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                nofollow_read_flags(),
                 Mode::empty(),
             ) {
                 Ok(fd) => fd,
@@ -2136,7 +2145,7 @@ impl PathPolicy {
             };
             probe.push(name);
             match std::fs::symlink_metadata(&probe) {
-                Ok(meta) if meta.file_type().is_symlink() => {
+                Ok(meta) if Self::metadata_is_link_or_reparse(&meta) => {
                     return Err(SecurityViolation::PathEscape(format!(
                         "write path '{}' traverses a symlink",
                         probe.display()
@@ -2164,7 +2173,7 @@ impl PathPolicy {
             .into());
         };
         let meta = std::fs::symlink_metadata(parent)?;
-        if meta.file_type().is_symlink() {
+        if Self::metadata_is_link_or_reparse(&meta) {
             return Err(SecurityViolation::PathEscape(format!(
                 "write target parent '{}' is a symbolic link or reparse point",
                 parent.display()
@@ -2244,7 +2253,7 @@ impl PathPolicy {
     #[cfg(any(not(unix), test))]
     fn verify_confined_component(&self, probe: &Path) -> HermesResult<()> {
         let meta = std::fs::symlink_metadata(probe)?;
-        if meta.file_type().is_symlink() {
+        if Self::metadata_is_link_or_reparse(&meta) {
             return Err(SecurityViolation::PathEscape(format!(
                 "write path '{}' traverses a symlink",
                 probe.display()
@@ -2274,7 +2283,7 @@ impl PathPolicy {
     fn verify_renamed_target(&self, resolved: &Path) -> HermesResult<()> {
         self.reject_symlinked_components_under_root(resolved)?;
         let meta = std::fs::symlink_metadata(resolved)?;
-        if meta.file_type().is_symlink() {
+        if Self::metadata_is_link_or_reparse(&meta) {
             return Err(SecurityViolation::PathEscape(format!(
                 "write target '{}' is a symlink",
                 resolved.display()
@@ -2462,13 +2471,10 @@ impl PathPolicy {
                         .last()
                         .map_or_else(|| self.root_dir.as_fd(), |(_, fd)| fd.as_fd());
                     let step_path = self.path_from_stack(&stack, Some(name));
-                    let dir_fd = openat(
-                        parent_fd,
-                        name,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )
-                    .map_err(|err| classify_open_error(parent_fd, name, &step_path, label, err))?;
+                    let dir_fd = openat(parent_fd, name, nofollow_dir_flags(), Mode::empty())
+                        .map_err(|err| {
+                            classify_open_error(parent_fd, name, &step_path, label, err)
+                        })?;
                     stack.push((name.clone(), dir_fd));
                 }
                 WalkStep::Parent => {
@@ -2657,7 +2663,7 @@ fn remove_dir_bounded(path: &Path, base_depth: usize, depth: usize) -> HermesRes
                     .into());
                 }
                 let metadata = std::fs::symlink_metadata(&current)?;
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                if PathPolicy::metadata_is_link_or_reparse(&metadata) || !metadata.is_dir() {
                     return Err(SecurityViolation::PathEscape(format!(
                         "removal target '{}' is not a real directory",
                         current.display()
@@ -2668,16 +2674,12 @@ fn remove_dir_bounded(path: &Path, base_depth: usize, depth: usize) -> HermesRes
                 for entry in std::fs::read_dir(&current)? {
                     let child = entry?.path();
                     let child_metadata = std::fs::symlink_metadata(&child)?;
-                    let file_type = child_metadata.file_type();
-                    #[cfg(windows)]
-                    let is_symlink_dir =
-                        std::os::windows::fs::FileTypeExt::is_symlink_dir(&file_type);
-                    #[cfg(not(windows))]
-                    let is_symlink_dir = false;
-                    if is_symlink_dir {
-                        std::fs::remove_dir(&child)?;
-                    } else if file_type.is_symlink() {
-                        std::fs::remove_file(&child)?;
+                    if PathPolicy::metadata_is_link_or_reparse(&child_metadata) {
+                        if child_metadata.is_dir() {
+                            std::fs::remove_dir(&child)?;
+                        } else {
+                            std::fs::remove_file(&child)?;
+                        }
                     } else if child_metadata.is_dir() {
                         subdirs.push(child);
                     } else {
@@ -2717,13 +2719,8 @@ fn remove_open_dir_at(
         ))
         .into());
     }
-    let directory = openat(
-        parent_fd,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|err| classify_open_error(parent_fd, name, resolved, "removal target", err))?;
+    let directory = openat(parent_fd, name, nofollow_dir_flags(), Mode::empty())
+        .map_err(|err| classify_open_error(parent_fd, name, resolved, "removal target", err))?;
     remove_dir_contents_at(directory.as_fd(), resolved, stack_len, depth)?;
     drop(directory);
     unlinkat(parent_fd, name, AtFlags::REMOVEDIR).map_err(std::io::Error::from)?;
@@ -3005,7 +3002,7 @@ fn open_or_create_dir_at(
     create_parents: bool,
     label: &str,
 ) -> HermesResult<OwnedFd> {
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_flags = nofollow_dir_flags();
     for _ in 0..MKDIR_RACE_MAX_ATTEMPTS {
         match openat(parent_fd, name, dir_flags, Mode::empty()) {
             Ok(fd) => return Ok(fd),
@@ -3030,7 +3027,7 @@ fn open_or_create_private_parent_at(
     name: &OsStr,
     display_path: &Path,
 ) -> std::io::Result<OwnedFd> {
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_flags = nofollow_dir_flags();
     let mut created = false;
     let fd = match openat(parent_fd, name, dir_flags, Mode::empty()) {
         Ok(fd) => fd,
@@ -3097,11 +3094,8 @@ fn private_dir_component_error(
     display_path: &Path,
     error: Errno,
 ) -> std::io::Error {
-    let is_symlink = match error {
-        Errno::LOOP => true,
-        Errno::NOTDIR => is_symlink_at(parent_fd, name),
-        _ => false,
-    };
+    let is_symlink =
+        nofollow_error_is_link(error) || (error == Errno::NOTDIR && is_symlink_at(parent_fd, name));
     if is_symlink {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -3135,13 +3129,8 @@ fn open_regular_file_at(
     resolved: &Path,
     label: &str,
 ) -> HermesResult<File> {
-    let fd = openat(
-        parent_fd,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|err| classify_open_error(parent_fd, name, resolved, label, err))?;
+    let fd = openat(parent_fd, name, nofollow_read_flags(), Mode::empty())
+        .map_err(|err| classify_open_error(parent_fd, name, resolved, label, err))?;
     let file = File::from(fd);
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -3168,12 +3157,7 @@ fn open_existing_regular_file_at(
     resolved: &Path,
     label: &str,
 ) -> HermesResult<Option<File>> {
-    let fd = match openat(
-        parent_fd,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
+    let fd = match openat(parent_fd, name, nofollow_read_flags(), Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(None),
         Err(err) => return Err(classify_open_error(parent_fd, name, resolved, label, err)),
@@ -3388,7 +3372,7 @@ fn write_temp_and_rename_at(
         file.sync_all()?;
         drop(file);
 
-        match intent {
+        let created = match intent {
             PublishIntent::Replace(expected) => {
                 let current = inspect_write_target_at(parent_fd, file_name, resolved)?;
                 match current {
@@ -3403,20 +3387,22 @@ fn write_temp_and_rename_at(
                 }
                 renameat(parent_fd, &temp_name, parent_fd, file_name)
                     .map_err(std::io::Error::from)?;
-                Ok(false)
+                false
             }
             PublishIntent::CreateOrReplace => {
                 let created = inspect_write_target_at(parent_fd, file_name, resolved)?.is_none();
                 renameat(parent_fd, &temp_name, parent_fd, file_name)
                     .map_err(std::io::Error::from)?;
-                Ok(created)
+                created
             }
             PublishIntent::CreateExclusive => {
                 // The write must create the entry rather than clobber one.
                 publish_exclusive_at(parent_fd, &temp_name, file_name, resolved)?;
-                Ok(true)
+                true
             }
-        }
+        };
+        fsync(parent_fd).map_err(std::io::Error::from)?;
+        Ok(created)
     })();
 
     if result.is_err() {
@@ -3450,7 +3436,7 @@ fn classify_open_error(
     label: &str,
     err: Errno,
 ) -> HermesError {
-    if err == Errno::LOOP || is_symlink_at(parent_fd, name) {
+    if nofollow_error_is_link(err) || is_symlink_at(parent_fd, name) {
         tracing::warn!(target = %resolved.display(), "symlink traversal refused");
         return SecurityViolation::PathEscape(format!(
             "{label} '{}' traverses or names a symlink",
@@ -5077,5 +5063,69 @@ mod tests {
             std::fs::read(&target).unwrap_or_else(|error| panic!("read updated target: {error}")),
             b"updated\n".to_vec()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_path_interfaces_refuse_symlink_confinement_bypasses() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create workspace directory: {error}"));
+        let outside =
+            tempfile::tempdir().unwrap_or_else(|error| panic!("create outside directory: {error}"));
+        let policy = PathPolicy::new(root.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let outside_file = outside.path().join("private.txt");
+        std::fs::write(&outside_file, b"outside")
+            .unwrap_or_else(|error| panic!("write outside file: {error}"));
+        symlink(&outside_file, root.path().join("linked-file"))
+            .unwrap_or_else(|error| panic!("create file link: {error}"));
+        symlink(outside.path(), root.path().join("linked-dir"))
+            .unwrap_or_else(|error| panic!("create directory link: {error}"));
+
+        assert!(policy.check_read(Path::new("linked-file")).is_err());
+        assert!(policy.check_write(Path::new("linked-file")).is_err());
+        assert!(policy.check_write(Path::new("linked-dir/new.txt")).is_err());
+        assert!(policy.open_read(Path::new("linked-file")).is_err());
+        assert!(policy.check_write(Path::new("../escape.txt")).is_err());
+        assert!(!outside.path().join("new.txt").exists());
+
+        policy
+            .write_atomic(Path::new("document.txt"), b"contents", false)
+            .unwrap_or_else(|error| panic!("write confined file: {error}"));
+        assert_eq!(
+            std::fs::read(root.path().join("document.txt"))
+                .unwrap_or_else(|error| panic!("read confined file: {error}")),
+            b"contents"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_scan_tolerates_concurrent_entry_removal() {
+        let directory =
+            tempfile::tempdir().unwrap_or_else(|error| panic!("create scan directory: {error}"));
+        for index in 0..64 {
+            std::fs::write(directory.path().join(format!("entry-{index}")), b"x")
+                .unwrap_or_else(|error| panic!("write scan entry {index}: {error}"));
+        }
+        let dir_fd = openat(CWD, directory.path(), nofollow_dir_flags(), Mode::empty())
+            .unwrap_or_else(|error| panic!("open scan directory: {error}"));
+        let removed_root = directory.path().to_path_buf();
+        let remover = std::thread::spawn(move || {
+            for index in 0..64 {
+                let _ = std::fs::remove_file(removed_root.join(format!("entry-{index}")));
+            }
+        });
+
+        for _ in 0..32 {
+            let result = PathPolicy::read_dir_entries_in_dir(&dir_fd);
+            assert!(
+                result.is_ok(),
+                "a concurrently removed entry aborted directory enumeration"
+            );
+        }
+        assert!(remover.join().is_ok(), "entry remover thread failed");
     }
 }

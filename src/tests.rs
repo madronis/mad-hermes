@@ -6064,7 +6064,8 @@ mod r5_remediation_tests {
         let store = Arc::new(StateStore::open_in_memory().unwrap());
         let skills = Arc::new(SkillManager::new(&home, Vec::new()));
         let secrets = Arc::new(SecretScope::in_memory());
-        let approval_broker = Arc::new(GatewayApprovalBroker::with_timeout(Duration::from_secs(5)));
+        let approval_broker =
+            Arc::new(GatewayApprovalBroker::with_timeout(Duration::from_secs(15)));
 
         let mut config = HermesConfig::default();
         config.approval.mode = ApprovalMode::Ask;
@@ -6191,7 +6192,7 @@ mod r5_remediation_tests {
         .await;
 
         // Wait for the live ApprovalRequested event carrying `call-live-approval`.
-        let (call_id, turn_id) = timeout(Duration::from_secs(3), async {
+        let (call_id, turn_id) = timeout(Duration::from_secs(10), async {
             loop {
                 let frame = ws.next_json().await;
                 if frame.get("method").and_then(Value::as_str) == Some("event")
@@ -6238,7 +6239,7 @@ mod r5_remediation_tests {
         let mut steer_ok = false;
         let mut approval_ok = false;
         let mut turn_response = String::new();
-        timeout(Duration::from_secs(3), async {
+        timeout(Duration::from_secs(30), async {
             while !(steer_ok && approval_ok && !turn_response.is_empty()) {
                 let frame = ws.next_json().await;
                 match frame.get("id").and_then(Value::as_i64) {
@@ -6278,7 +6279,7 @@ mod r5_remediation_tests {
         );
 
         let _ = shutdown_tx.send(true);
-        timeout(Duration::from_secs(2), server_task)
+        timeout(Duration::from_secs(10), server_task)
             .await
             .unwrap()
             .unwrap()

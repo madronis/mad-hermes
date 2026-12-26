@@ -682,9 +682,10 @@ impl SkillManager {
     ///
     /// Skills are de-duplicated by name with `UserHome` winning over
     /// `Project`, which in turn wins over `Bundled` and then `Optional`
-    /// (ties broken by lexicographically smallest path so the result never
-    /// depends on filesystem iteration order), and the result is sorted
-    /// deterministically by name. Malformed or rejected `SKILL.md` documents
+    /// (equal-precedence ties pick the shallower path, then the
+    /// lexicographically smallest path, so the result never depends on
+    /// filesystem iteration order), and the result is sorted deterministically
+    /// by name. Malformed or rejected `SKILL.md` documents
     /// are skipped with a warning instead of failing the whole scan.
     ///
     /// Discovery runs in two deterministic phases. The first walk of each
@@ -892,8 +893,9 @@ impl SkillManager {
     /// when a directory name already identifies it.
     ///
     /// Directory spellings (`<leaf>`, `<parent>/<leaf>`, and root-relative
-    /// paths) are matched first, honouring root precedence and lexical ties as
-    /// full discovery. Only when no directory matches does a fresh tree walk
+    /// paths) are matched first, honouring root precedence and the same
+    /// shallowest-then-lexical tie-break as full discovery. Only when no
+    /// directory matches does a fresh tree walk
     /// resolve a declared display name. No directory listing from an earlier
     /// pass is reused, so an edit, rename, or category change landing in the
     /// middle of a lookup is seen by the next walk.
@@ -1140,11 +1142,9 @@ impl SkillManager {
                         continue;
                     }
                 };
-                let replace = best.as_ref().is_none_or(|current| {
-                    record.source.precedence() > current.source.precedence()
-                        || (record.source.precedence() == current.source.precedence()
-                            && record.path < current.path)
-                });
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|current| discovered_record_outranks(&record, current));
                 if replace {
                     best = Some(record);
                 }
@@ -1158,8 +1158,8 @@ impl SkillManager {
     ///
     /// A settled, unchanged document on a trusted local POSIX filesystem
     /// answers from one stat instead of a read and YAML parse. Every other
-    /// document is read fresh. Root precedence and equal-precedence path ties
-    /// match full discovery.
+    /// document is read fresh. Root precedence and equal-precedence
+    /// shallowest-then-lexical path ties match full discovery.
     fn find_declared_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
         let revocations = self
             .home_skills_dir
@@ -1243,11 +1243,9 @@ impl SkillManager {
                 if record_is_revoked(revocations.as_ref(), &record) {
                     continue;
                 }
-                let replace = best.as_ref().is_none_or(|current| {
-                    record.source.precedence() > current.source.precedence()
-                        || (record.source.precedence() == current.source.precedence()
-                            && record.path < current.path)
-                });
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|current| discovered_record_outranks(&record, current));
                 if replace {
                     best = Some(record);
                 }
@@ -2188,9 +2186,6 @@ impl SkillManager {
     }
 }
 
-/// Insert a discovered record under its name, keeping the highest-precedence
-/// record and breaking equal-precedence ties by the lexicographically smallest
-/// path.
 /// Whether discovery must drop `record`: a revoked hub install or hand copy
 /// keeps its files but takes no name.
 fn record_is_revoked(
@@ -2246,19 +2241,45 @@ pub(crate) fn configuration_folder_key(directory: &Path) -> String {
     format!("path:{}", real.display())
 }
 
+/// Insert a discovered record under its name, keeping the highest-precedence
+/// record and breaking equal-precedence ties by the shallowest path, then the
+/// lexicographically smallest path.
 fn insert_discovered_record(
     best: &mut BTreeMap<(String, String), SkillRecord>,
     record: SkillRecord,
     configuration: bool,
 ) {
+    insert_discovered_record_with(best, record, configuration, discovered_record_outranks);
+}
+
+fn discovered_record_outranks(record: &SkillRecord, existing: &SkillRecord) -> bool {
+    let record_precedence = record.source.precedence();
+    let existing_precedence = existing.source.precedence();
+    record_precedence > existing_precedence
+        || (record_precedence == existing_precedence
+            && record_path_rank(&record.path) < record_path_rank(&existing.path))
+}
+
+/// Order one alias's contenders: shallower paths win, with the lexical path
+/// breaking depth ties so the result never depends on walk order.
+fn record_path_rank(path: &Path) -> (usize, &Path) {
+    (path.components().count(), path)
+}
+
+fn insert_discovered_record_with<F>(
+    best: &mut BTreeMap<(String, String), SkillRecord>,
+    record: SkillRecord,
+    configuration: bool,
+    mut outranks: F,
+) where
+    F: FnMut(&SkillRecord, &SkillRecord) -> bool,
+{
     let key = discovery_key(&record, configuration);
+    // An uncontested alias has no owner to rank against, so take it directly;
+    // the comparator runs only for a genuinely contested insertion.
     let replace = match best.get(&key) {
         None => true,
-        Some(existing) => {
-            record.source.precedence() > existing.source.precedence()
-                || (record.source.precedence() == existing.source.precedence()
-                    && record.path < existing.path)
-        }
+        Some(existing) => outranks(&record, existing),
     };
     if replace {
         best.insert(key, record);
@@ -2908,7 +2929,6 @@ fn compact_description(description: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use std::cell::Cell;
 
     use super::*;
@@ -3173,6 +3193,68 @@ mod tests {
             .unwrap_or_else(|| panic!("expected overlap skill"));
         assert_eq!(skill.source, SkillSource::Project);
         assert_eq!(manager.file_cache_stats().0, 2);
+    }
+
+    #[test]
+    fn catalog_aliases_rank_only_contested_names() {
+        let record = |name: &str, source: SkillSource, path: &str| SkillRecord {
+            name: name.to_owned(),
+            description: String::new(),
+            category: None,
+            tags: Vec::new(),
+            triggers: Vec::new(),
+            source,
+            path: PathBuf::from(path),
+            content_sha256: String::new(),
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let rankings = Cell::new(0usize);
+        let mut best = BTreeMap::new();
+        let mut insert = |name: &str, source: SkillSource, path: &str| {
+            insert_discovered_record_with(
+                &mut best,
+                record(name, source, path),
+                false,
+                |candidate, current| {
+                    rankings.set(rankings.get().saturating_add(1));
+                    discovered_record_outranks(candidate, current)
+                },
+            );
+        };
+        for index in 0..5 {
+            let name = format!("solo-{index}");
+            insert(
+                &name,
+                SkillSource::Project,
+                &format!("root/{name}/SKILL.md"),
+            );
+        }
+        assert_eq!(rankings.get(), 0, "uncontested aliases must not rank");
+
+        insert("twin", SkillSource::Project, "root/twin/SKILL.md");
+        // Lexically earlier than the shallow copy, so only real depth ranking
+        // can keep root/twin as the winner.
+        insert("twin", SkillSource::Project, "root/cat/twin/SKILL.md");
+        insert("priority", SkillSource::Project, "root/a/priority/SKILL.md");
+        insert(
+            "priority",
+            SkillSource::UserHome,
+            "root/z/nested/priority/SKILL.md",
+        );
+
+        assert_eq!(rankings.get(), 2, "only contested insertions rank");
+        assert_eq!(
+            best.get(&("twin".to_owned(), String::new()))
+                .map(|record| record.path.as_path()),
+            Some(Path::new("root/twin/SKILL.md")),
+            "the shallower contested alias wins"
+        );
+        assert_eq!(
+            best.get(&("priority".to_owned(), String::new()))
+                .map(|record| record.source),
+            Some(SkillSource::UserHome),
+            "the higher-priority contested alias wins"
+        );
     }
 
     #[test]

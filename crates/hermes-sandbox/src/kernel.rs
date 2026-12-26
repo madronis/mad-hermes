@@ -5026,7 +5026,7 @@ wait"#;
         // Timeout path kills the spawned grandchild in the child's process group.
         let timeout_pid_file = directory.path().join("timeout.pid");
         let mut timeout_req = request(CodeLanguage::Sh, script);
-        timeout_req.timeout_secs = Some(1);
+        timeout_req.timeout_secs = Some(3);
         timeout_req.env.insert(
             "SANDBOX_PID_FILE".to_owned(),
             timeout_pid_file.display().to_string(),

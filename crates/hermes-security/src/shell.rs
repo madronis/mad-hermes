@@ -297,6 +297,7 @@ struct HeredocScanner<'a> {
     awaiting_redirect_target: bool,
     awaiting_input_redirect_target: bool,
     sensitive_redirect_target: bool,
+    saw_output_redirect: bool,
     saw_prior_command_before_current: bool,
     cmd_word: CmdWordState,
     pending_heredocs: Vec<PendingHeredoc>,
@@ -323,6 +324,7 @@ impl<'a> HeredocScanner<'a> {
             awaiting_redirect_target: false,
             awaiting_input_redirect_target: false,
             sensitive_redirect_target: false,
+            saw_output_redirect: false,
             saw_prior_command_before_current: false,
             cmd_word: CmdWordState::Collecting(String::new()),
             pending_heredocs: Vec::new(),
@@ -474,6 +476,7 @@ impl<'a> HeredocScanner<'a> {
                 1
             };
             self.awaiting_redirect_target = true;
+            self.saw_output_redirect = true;
             self.pos += step;
             return true;
         }
@@ -570,10 +573,14 @@ impl<'a> HeredocScanner<'a> {
         self.finish_current_word();
         let current_command_executed =
             !self.command_words.is_empty() || !self.pending_heredocs.is_empty();
-        let tee_targets_are_safe = self.tee_targets_are_safe();
+        let tee_targets_are_safe = self
+            .command_words
+            .first()
+            .is_none_or(|command| !is_tee_reader(command))
+            || self.tee_targets_are_safe();
         if !self.pending_heredocs.is_empty() {
             let mut body_cursor = self.pos;
-            let mut deferred_tee_bodies = Vec::new();
+            let mut deferred_file_bodies = Vec::new();
             for heredoc in self.pending_heredocs.drain(..) {
                 let Some((body_end, next_line_start)) = find_closing_delimiter(
                     self.command,
@@ -584,15 +591,15 @@ impl<'a> HeredocScanner<'a> {
                     return false;
                 };
                 if heredoc.blankable && !self.sensitive_redirect_target {
-                    if heredoc.tee_reader {
-                        deferred_tee_bodies.push((body_cursor, body_end));
+                    if heredoc.tee_reader || self.saw_output_redirect {
+                        deferred_file_bodies.push((body_cursor, body_end));
                     } else {
                         self.spans.push((body_cursor, body_end));
                     }
                 }
                 body_cursor = next_line_start;
             }
-            if !deferred_tee_bodies.is_empty() {
+            if !deferred_file_bodies.is_empty() {
                 let has_following_command = self
                     .command
                     .get(body_cursor..)
@@ -601,7 +608,7 @@ impl<'a> HeredocScanner<'a> {
                     && !has_following_command
                     && !self.saw_prior_command_before_current
                 {
-                    self.spans.extend(deferred_tee_bodies);
+                    self.spans.extend(deferred_file_bodies);
                 }
             }
             self.pos = body_cursor;
@@ -618,6 +625,7 @@ impl<'a> HeredocScanner<'a> {
         self.awaiting_redirect_target = false;
         self.awaiting_input_redirect_target = false;
         self.sensitive_redirect_target = false;
+        self.saw_output_redirect = false;
         true
     }
 
@@ -655,6 +663,7 @@ impl<'a> HeredocScanner<'a> {
                 self.pos = after_lt + 1;
                 self.word_start = true;
                 self.awaiting_redirect_target = true;
+                self.saw_output_redirect = true;
             } else if lt_count == 1 && next_char == Some('&') {
                 self.pos = after_lt + 1;
                 self.word_start = true;
@@ -723,6 +732,7 @@ impl<'a> HeredocScanner<'a> {
         self.awaiting_redirect_target = false;
         self.awaiting_input_redirect_target = false;
         self.sensitive_redirect_target = false;
+        self.saw_output_redirect = false;
         self.pos += 1;
     }
 
@@ -744,6 +754,7 @@ impl<'a> HeredocScanner<'a> {
             self.awaiting_redirect_target = false;
             self.awaiting_input_redirect_target = false;
             self.sensitive_redirect_target = false;
+            self.saw_output_redirect = false;
             self.pos += 1;
             return true;
         }
@@ -759,6 +770,7 @@ impl<'a> HeredocScanner<'a> {
             self.awaiting_redirect_target = false;
             self.awaiting_input_redirect_target = false;
             self.sensitive_redirect_target = false;
+            self.saw_output_redirect = false;
             self.pos += 1;
             return true;
         }
@@ -1969,6 +1981,35 @@ mod tests {
                 !analysis_text(command).contains("rm -rf /"),
                 "benign redirects must still blank the payload: {command:?}"
             );
+        }
+    }
+
+    #[test]
+    fn file_writing_heredocs_stay_visible_with_other_commands() {
+        for (command, payload) in [
+            ("cat <<'EOF' > target\nreboot\nEOF\nsh target\n", "reboot"),
+            (
+                "cat >target <<'EOF'\nsystemd-run --scope true\nEOF\ncat target | sh\n",
+                "systemd-run",
+            ),
+            ("echo preparation\ncat <<'EOF' > target\nsu\nEOF\n", "su"),
+        ] {
+            assert!(
+                literal_heredoc_bodies(command).is_empty(),
+                "multi-command file write must not blank its heredoc: {command:?}"
+            );
+            assert!(
+                analysis_text(command).contains(payload),
+                "multi-command file write must preserve {payload}: {command:?}"
+            );
+        }
+
+        for command in [
+            "cat <<'EOF' > target\nreboot\nEOF\n",
+            "cat <<'EOF'\nreboot\nEOF\nprintf finished\n",
+        ] {
+            assert_eq!(literal_heredoc_bodies(command).len(), 1, "{command:?}");
+            assert!(!analysis_text(command).contains("reboot"), "{command:?}");
         }
     }
 }

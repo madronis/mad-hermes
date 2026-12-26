@@ -1026,9 +1026,26 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
-    /// Total tokens across input and output.
+    /// Total tokens across the provider's separate input and output fields.
+    ///
+    /// This deliberately keeps the historical semantics of
+    /// [`TokenUsage::input_tokens`]: prompt-cache read and write tokens remain
+    /// separate fields and are not folded into this total.
     pub fn total(self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Total prompt tokens processed, including prompt-cache reads and writes.
+    ///
+    /// Providers that bill cached prompt tokens separately report only the
+    /// uncached remainder in [`TokenUsage::input_tokens`]. Use this additive
+    /// helper when a consumer needs the full prompt size, such as context
+    /// accounting or compaction thresholds. The serialized fields and
+    /// [`TokenUsage::input_tokens`] semantics are unchanged.
+    pub const fn total_input_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
     }
 
     /// Accumulate another usage record in place.
@@ -1401,8 +1418,39 @@ pub enum AgentEvent {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{ApprovalAudience, ApprovalChoice};
+    use super::{ApprovalAudience, ApprovalChoice, TokenUsage};
     use crate::ApprovalConfig;
+
+    #[test]
+    fn token_usage_cache_helpers_are_additive_and_serde_stable() {
+        let usage = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            cache_write_tokens: 5,
+            reasoning_tokens: 1,
+        };
+        assert_eq!(usage.total_input_tokens(), 18);
+        assert_eq!(usage.total(), 12);
+        assert_eq!(
+            TokenUsage {
+                input_tokens: u64::MAX,
+                cache_read_tokens: 1,
+                cache_write_tokens: 1,
+                ..TokenUsage::default()
+            }
+            .total_input_tokens(),
+            u64::MAX
+        );
+
+        let encoded = serde_json::to_value(usage).unwrap();
+        assert_eq!(encoded["input_tokens"], 10);
+        assert_eq!(encoded["cache_read_tokens"], 3);
+        assert_eq!(encoded["cache_write_tokens"], 5);
+        let decoded: TokenUsage = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, usage);
+        assert_eq!(decoded.input_tokens, 10);
+    }
 
     fn shared(approvers: &[&str], approvers_only: bool) -> ApprovalAudience {
         ApprovalAudience::for_chat_type("group")

@@ -318,11 +318,127 @@ mod tests {
             .unwrap();
         assert_eq!(stored.usage, usage);
         assert_eq!(stored.message_count, 9);
+        let missing = SessionId("missing".to_owned());
+        store.update_session_usage(&missing, usage, 0).unwrap();
+        let created = store.get_session(&missing).unwrap().unwrap();
+        assert_eq!(created.usage, usage);
+        assert_eq!(created.platform, "unknown");
+    }
+
+    #[test]
+    fn session_usage_update_with_seed_creates_real_metadata() {
+        let store = StateStore::open_in_memory().unwrap();
+        store.create_session(&test_session("seed-parent")).unwrap();
+        let mut seed = test_session("seeded-usage");
+        seed.title = "Seeded usage".to_owned();
+        seed.platform = "websocket".to_owned();
+        seed.provider = "provider-a".to_owned();
+        seed.model = "route-a".to_owned();
+        seed.cwd = "/srv/session".to_owned();
+        seed.parent_session_id = Some(SessionId("seed-parent".to_owned()));
+        seed.created_at = OffsetDateTime::UNIX_EPOCH + Duration::seconds(123);
+        let usage = TokenUsage {
+            input_tokens: 11,
+            output_tokens: 12,
+            cache_read_tokens: 13,
+            cache_write_tokens: 14,
+            reasoning_tokens: 15,
+        };
+
+        store
+            .update_session_usage_with_seed(&seed, usage, 16)
+            .unwrap();
+
+        let stored = store.get_session(&seed.id).unwrap().unwrap();
+        assert_eq!(stored.title, seed.title);
+        assert_eq!(stored.platform, seed.platform);
+        assert_eq!(stored.provider, seed.provider);
+        assert_eq!(stored.model, seed.model);
+        assert_eq!(stored.cwd, seed.cwd);
+        assert_eq!(stored.parent_session_id, seed.parent_session_id);
+        assert_eq!(stored.created_at, seed.created_at);
+        assert_eq!(stored.usage, usage);
+        assert_eq!(stored.message_count, 16);
+    }
+
+    #[test]
+    fn session_usage_update_rolls_back_missing_session_when_counter_write_fails() {
+        let store = StateStore::open_in_memory().unwrap();
+        let id = SessionId("acct-new".to_owned());
+        let seed = test_session(id.as_str());
+        let usage = TokenUsage {
+            input_tokens: 7,
+            output_tokens: 1,
+            ..TokenUsage::default()
+        };
+        {
+            let connection = store.lock().unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER plant_usage_failure BEFORE UPDATE OF input_tokens ON sessions \
+                     BEGIN SELECT RAISE(ABORT, 'planted'); END;",
+                )
+                .unwrap();
+        }
         assert!(
             store
-                .update_session_usage(&SessionId("missing".to_owned()), usage, 0)
+                .update_session_usage_with_seed(&seed, usage, 1)
                 .is_err()
         );
+        assert!(
+            store.get_session(&id).unwrap().is_none(),
+            "a failed counter write must not leave a phantom session row"
+        );
+        {
+            let connection = store.lock().unwrap();
+            connection
+                .execute_batch("DROP TRIGGER plant_usage_failure;")
+                .unwrap();
+        }
+        store
+            .update_session_usage_with_seed(&seed, usage, 1)
+            .unwrap();
+        let stored = store.get_session(&id).unwrap().unwrap();
+        assert_eq!(stored.platform, seed.platform);
+        assert_eq!(stored.provider, seed.provider);
+        assert_eq!(stored.model, seed.model);
+        assert_eq!(stored.usage, usage);
+        assert_eq!(stored.message_count, 1);
+    }
+
+    #[test]
+    fn existing_session_usage_never_recreates_a_deleted_session() {
+        let store = StateStore::open_in_memory().unwrap();
+        let existing = test_session("existing-usage");
+        let deleted = test_session("deleted-usage");
+        store.create_session(&existing).unwrap();
+        store.create_session(&deleted).unwrap();
+        store.delete_session(&deleted.id).unwrap();
+        let usage = TokenUsage {
+            input_tokens: 21,
+            output_tokens: 22,
+            cache_read_tokens: 23,
+            cache_write_tokens: 24,
+            reasoning_tokens: 25,
+        };
+
+        assert!(
+            store
+                .update_existing_session_usage(&existing.id, usage, 26)
+                .unwrap()
+        );
+        let stored = store.get_session(&existing.id).unwrap().unwrap();
+        assert_eq!(stored.platform, existing.platform);
+        assert_eq!(stored.provider, existing.provider);
+        assert_eq!(stored.model, existing.model);
+        assert_eq!(stored.usage, usage);
+        assert_eq!(stored.message_count, 26);
+        assert!(
+            !store
+                .update_existing_session_usage(&deleted.id, usage, 27)
+                .unwrap()
+        );
+        assert!(store.get_session(&deleted.id).unwrap().is_none());
     }
 
     #[test]

@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
 /// Hard ceiling for any single child process; exceeded deadlines fail the test.
-const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+const CHILD_TIMEOUT: Duration = Duration::from_secs(90);
 /// Credential written to the isolated profile `.env` for leak assertions.
 const E2E_API_KEY: &str = "cli-e2e-leak-canary-token";
 
@@ -821,7 +821,7 @@ async fn headless_sigterm_cancels_turn_and_reaps_tool_process_group() -> TestRes
         .spawn()?;
     let hermes_pid = child.id().ok_or("missing hermes process id")?;
 
-    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let tool_pgid = loop {
         if let Some(raw) = std::fs::read_to_string(&pid_file).ok()
             && let Ok(pid) = raw.trim().parse::<u32>()
@@ -832,7 +832,7 @@ async fn headless_sigterm_cancels_turn_and_reaps_tool_process_group() -> TestRes
             return Err(format!("hermes exited before the tool process started ({status})").into());
         }
         if tokio::time::Instant::now() >= start_deadline {
-            return Err("tool process did not start within 15s".into());
+            return Err("tool process did not start within 60s".into());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };

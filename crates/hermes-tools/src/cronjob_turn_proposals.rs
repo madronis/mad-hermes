@@ -12,7 +12,7 @@
 //! [`TurnProposals::finish_card`], which saves the kept jobs before it says
 //! what to keep about the offer.
 
-use hermes_core::SecretScope;
+use hermes_core::{HermesHome, SecretScope};
 use hermes_security::{Redactor, ScheduleJobRow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,6 +131,23 @@ impl ProposedJob {
     pub fn offered(job: ConsentJob, args: Value, request: Option<&str>, key: &str) -> Self {
         let mut proposal = Self::new(job, args, request);
         proposal.reach = cronjob_consent::outward_reasons(&proposal.job);
+        proposal.offer = Some(key.to_owned());
+        proposal
+    }
+
+    /// Build the proposal for a job Hermes itself offered after a finished task,
+    /// reading the enabled MCP server list from `home` instead of the ambient
+    /// default profile.
+    #[must_use]
+    pub fn offered_in(
+        job: ConsentJob,
+        args: Value,
+        request: Option<&str>,
+        key: &str,
+        home: &HermesHome,
+    ) -> Self {
+        let mut proposal = Self::new(job, args, request);
+        proposal.reach = cronjob_consent::outward_reasons_in(&proposal.job, home);
         proposal.offer = Some(key.to_owned());
         proposal
     }
@@ -404,6 +421,22 @@ impl TurnProposals {
             return Err(ProposalError::OfferNotAlone);
         }
         self.push(ProposedJob::offered(job, args, request, key))
+    }
+
+    /// Defer a job Hermes itself offered after a finished task to this round's
+    /// card, reading the enabled MCP server list from `home`.
+    pub fn defer_offer_in(
+        &mut self,
+        job: ConsentJob,
+        args: Value,
+        request: Option<&str>,
+        key: &str,
+        home: &HermesHome,
+    ) -> Result<usize, ProposalError> {
+        if !self.may_offer() {
+            return Err(ProposalError::OfferNotAlone);
+        }
+        self.push(ProposedJob::offered_in(job, args, request, key, home))
     }
 
     fn refuse_joined_offer(&self) -> Result<(), ProposalError> {
@@ -1184,13 +1217,17 @@ mod tests {
     }
 
     fn offered_round() -> TurnProposals {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(dir.path(), "default")
+            .unwrap_or_else(|error| panic!("hermes home: {error}"));
         let mut round = TurnProposals::new();
         round
-            .defer_offer(
+            .defer_offer_in(
                 offered_job(),
                 serde_json::json!({"action": "create"}),
                 Some(FINISHED_TASK),
                 OFFER_KEY,
+                &home,
             )
             .unwrap_or_else(|error| panic!("defer_offer: {error}"));
         round

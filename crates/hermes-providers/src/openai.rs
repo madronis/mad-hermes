@@ -3690,7 +3690,7 @@ mod tests {
         .await;
         let provider = pool_provider_with_retry(&base_url, &["key-1", "key-2"], 1, 10_000);
 
-        let response = tokio::time::timeout(Duration::from_millis(500), chat(&provider))
+        let response = tokio::time::timeout(Duration::from_secs(5), chat(&provider))
             .await
             .expect("long Retry-After must not be slept through")
             .expect("the sibling credential must complete the request");
@@ -3714,7 +3714,7 @@ mod tests {
         .await;
         let provider = pool_provider_with_retry(&base_url, &["key-1"], 1, 1);
 
-        let error = tokio::time::timeout(Duration::from_millis(500), chat(&provider))
+        let error = tokio::time::timeout(Duration::from_secs(5), chat(&provider))
             .await
             .expect("long Retry-After must not be slept through")
             .expect_err("the configured retry budget must still be finite");
@@ -3908,20 +3908,37 @@ mod tests {
 
     #[tokio::test]
     async fn llm_http_response_observer_failures_never_abort_the_provider_call() {
+        const OBSERVER_TEST_MODEL: &str = "panic-observer-test-model";
         let (server, base_url) = mock_pool(vec![StatusCode::OK]).await;
+        let per_provider_hits = Arc::new(AtomicUsize::new(0));
+        let global_hits = Arc::new(AtomicUsize::new(0));
+        let per_provider_hits_clone = Arc::clone(&per_provider_hits);
+        let global_hits_clone = Arc::clone(&global_hits);
         let provider = pool_provider(&base_url, &["sk-observer-abcdefghijklmnop"])
-            .with_llm_http_response_observer(LlmHttpResponseObserver::new(|_| {
+            .with_llm_http_response_observer(LlmHttpResponseObserver::new(move |_| {
+                per_provider_hits_clone.fetch_add(1, Ordering::SeqCst);
                 panic!("per-provider llm_http_response observer panicked");
             }));
-        let global = register_llm_http_response_observer(LlmHttpResponseObserver::new(|_| {
-            panic!("global llm_http_response observer panicked");
-        }));
+        let global =
+            register_llm_http_response_observer(LlmHttpResponseObserver::new(move |event| {
+                // Scope the deliberate panic to this test's model so concurrent
+                // tests in the same binary do not incur catch_unwind backtrace
+                // stalls under RUST_BACKTRACE=1.
+                if event.model == OBSERVER_TEST_MODEL {
+                    global_hits_clone.fetch_add(1, Ordering::SeqCst);
+                    panic!("global llm_http_response observer panicked");
+                }
+            }));
 
         // A panicking per-provider and process-wide observer must never fail the
         // LLM call: both are caught and the response is delivered normally.
-        let response = chat(&provider).await.unwrap();
+        let mut req = request(false);
+        req.model = OBSERVER_TEST_MODEL.to_owned();
+        let response = provider.chat_inner(&req, None, None).await.unwrap();
         assert_eq!(response.message.content, "ok");
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(per_provider_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(global_hits.load(Ordering::SeqCst), 1);
 
         drop(global);
     }

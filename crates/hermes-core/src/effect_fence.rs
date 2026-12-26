@@ -24,7 +24,8 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{HermesError, HermesResult};
 use crate::paths::{
-    TempFileGuard, ensure_private_dir, read_regular_string_bounded, write_private_new,
+    TempFileGuard, ensure_private_dir, read_regular_string_bounded,
+    sync_parent_directory_best_effort, write_private_new,
 };
 use crate::replay_ids::{
     MAX_REPLAY_TURNS, coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants,
@@ -1911,6 +1912,7 @@ fn write_record_atomic(path: &Path, record: &EffectFenceRecord) -> HermesResult<
     write_private_new(&temporary, &bytes)?;
     let mut guard = TempFileGuard::new(&temporary);
     std::fs::rename(&temporary, path)?;
+    sync_parent_directory_best_effort(path);
     guard.disarm();
     Ok(())
 }

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "5436459f7695e7f2541a11167c3b6dda72d80c4c",
+  "upstream_commit": "584faaea58acf567bf1df268a33c3773f515804f",
   "items": [
     {
       "id": "platform-bluebubbles",

@@ -263,6 +263,20 @@ impl YamlScanState {
                 self.last_token = LastToken::Other;
             }
             b'!' if at_value_start => {
+                if bytes.get(index + 1) == Some(&b'<') {
+                    index += 2;
+                    loop {
+                        match bytes.get(index) {
+                            Some(b'>') => return Ok(index + 1),
+                            Some(b'\n' | b'\r') | None => {
+                                return Err(HermesError::Security(
+                                    "unterminated verbatim tag in YAML document".to_owned(),
+                                ));
+                            }
+                            Some(_) => index += 1,
+                        }
+                    }
+                }
                 while bytes.get(index).is_some_and(|next| {
                     !is_yaml_space_or_eol(Some(*next))
                         && !matches!(*next, b',' | b'[' | b']' | b'{' | b'}')
@@ -623,6 +637,57 @@ mod tests {
             assert!(
                 reject_yaml_aliases(yaml).is_ok(),
                 "must be allowed:\n{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn verbatim_tag_cannot_hide_anchors_aliases_or_merge_keys() {
+        let cases = [
+            "root: !<x['> &base value\nalias: *base\n",
+            "root: !<x[\"]> *base\n",
+            "root: !<x[{]> &base [one, two]\nalias: *base\n",
+            "root: !<x['> {<<: *base}\n",
+            "root: !<x['> &base value\nmerge: <<: *base\n",
+            "root: !<x['\nalias: *base\n",
+        ];
+        for yaml in cases {
+            assert!(
+                matches!(reject_yaml_aliases(yaml), Err(HermesError::Security(_))),
+                "verbatim tag must fail closed:\n{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_verbatim_tags_keep_parser_acceptance() {
+        let cases = [
+            "scalar: !<tag:yaml.org,2002:str> value\n",
+            "quoted: !<x['> \"value\"\n",
+            "flow: !<tag:example.org,2026:x> [one, two]\n",
+            "document: !<http://example.org/schema/node> {nested: value}\n",
+            "--- !<x['> value\n",
+        ];
+        for yaml in cases {
+            let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml);
+            assert!(parsed.is_ok(), "valid tagged YAML must parse:\n{yaml}");
+            assert_eq!(
+                reject_yaml_aliases(yaml).is_ok(),
+                parsed.is_ok(),
+                "guard and parser acceptance diverged:\n{yaml}"
+            );
+        }
+
+        let malformed_cases = ["flow: !<x[\"]> *base\n", "document: !<x[{]> {<<: *base}\n"];
+        for yaml in malformed_cases {
+            let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml);
+            assert!(
+                parsed.is_err(),
+                "malformed verbatim tag must be rejected by the parser:\n{yaml}"
+            );
+            assert!(
+                matches!(reject_yaml_aliases(yaml), Err(HermesError::Security(_))),
+                "guard must reject alias or merge after malformed verbatim tag:\n{yaml}"
             );
         }
     }
