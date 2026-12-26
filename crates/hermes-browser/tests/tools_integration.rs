@@ -529,8 +529,10 @@ async fn computer_use_mouse_keyboard_and_scroll_actions_execute() {
     assert_eq!(tool.toolset(), "computer_use");
     let schema = tool.parameters_schema();
     let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-    assert_eq!(actions.len(), 10);
+    assert_eq!(actions.len(), 12);
     assert!(actions.contains(&json!("run_steps")));
+    assert!(actions.contains(&json!("controls")));
+    assert!(actions.contains(&json!("set_value")));
 
     for (args, action) in [
         (
@@ -550,6 +552,7 @@ async fn computer_use_mouse_keyboard_and_scroll_actions_execute() {
             "double_click",
         ),
         (json!({"action": "type", "text": "hé"}), "type"),
+        (json!({"action": "set_value", "text": "hé"}), "set_value"),
         (json!({"action": "key", "key": "Enter"}), "key"),
         (
             json!({"action": "scroll", "x": 10.0, "y": 20.0, "delta_y": -120.0}),
@@ -561,14 +564,25 @@ async fn computer_use_mouse_keyboard_and_scroll_actions_execute() {
     }
 
     let commands = transport.commands().await;
-    assert_eq!(commands.len(), 13);
+    assert_eq!(commands.len(), 16);
     assert_eq!(commands[0].params["type"], "mouseMoved");
-    assert_eq!(commands[10].method, "Input.dispatchKeyEvent");
-    assert_eq!(commands[10].params["key"], "Enter");
-    assert_eq!(commands[10].params["text"], "\r");
-    assert_eq!(commands[11].params["type"], "keyUp");
-    assert_eq!(commands[12].params["type"], "mouseWheel");
-    assert_eq!(commands[12].params["deltaY"], -120.0);
+    assert_eq!(commands[9].method, "Runtime.evaluate");
+    assert_eq!(commands[10].method, "Input.insertText");
+    assert_eq!(commands[10].params["text"], "hé");
+    assert_eq!(commands[11].method, "Runtime.evaluate");
+    assert_eq!(commands[12].method, "Runtime.evaluate");
+    assert!(
+        commands[12].params["expression"]
+            .as_str()
+            .unwrap()
+            .contains("element.value=text")
+    );
+    assert_eq!(commands[13].method, "Input.dispatchKeyEvent");
+    assert_eq!(commands[13].params["key"], "Enter");
+    assert_eq!(commands[13].params["text"], "\r");
+    assert_eq!(commands[14].params["type"], "keyUp");
+    assert_eq!(commands[15].params["type"], "mouseWheel");
+    assert_eq!(commands[15].params["deltaY"], -120.0);
     assert!(
         commands
             .iter()
@@ -613,20 +627,22 @@ async fn computer_use_screenshots_and_annotations_redact_and_cleanup() {
     assert_eq!(annotated["image_base64"], PNG_BASE64);
 
     let commands = transport.commands().await;
-    assert_eq!(commands.len(), 5);
+    assert_eq!(commands.len(), 6);
+    assert_eq!(commands[0].method, "Page.captureScreenshot");
     assert_eq!(commands[1].method, "Runtime.evaluate");
+    assert_eq!(commands[2].method, "Runtime.evaluate");
     assert!(
-        commands[1].params["expression"]
+        commands[2].params["expression"]
             .as_str()
             .unwrap()
             .contains("note.textContent=")
     );
-    assert_eq!(commands[2].method, "Page.getLayoutMetrics");
-    assert_eq!(commands[3].method, "Page.captureScreenshot");
-    assert_eq!(commands[3].params["captureBeyondViewport"], true);
-    assert!(commands[3].params["clip"].is_object());
+    assert_eq!(commands[3].method, "Page.getLayoutMetrics");
+    assert_eq!(commands[4].method, "Page.captureScreenshot");
+    assert_eq!(commands[4].params["captureBeyondViewport"], true);
+    assert!(commands[4].params["clip"].is_object());
     assert!(
-        commands[4].params["expression"]
+        commands[5].params["expression"]
             .as_str()
             .unwrap()
             .contains("note.remove()")
