@@ -2809,12 +2809,14 @@ mod tests {
     fn batch_allows_a_follow_up_patch_to_its_own_replacement() {
         let (_directory, manager) = empty_manager();
         let skills_root = manager.skills_root().to_path_buf();
-        let skill = skills_root.join("custom/alpha");
-        write_skill(&skill, "alpha", "alpha beta");
+        let skill = skills_root.join("custom/probe");
+        // A patch matches the whole document, frontmatter included: an anchor
+        // that repeats the skill's own name is ambiguous.
+        write_skill(&skill, "probe", "alpha beta");
 
         let outcome = manager.apply_batch(&[
-            SkillBatchOp::patch("alpha", "alpha beta", "alpha gamma"),
-            SkillBatchOp::patch("alpha", "alpha", "alpha delta"),
+            SkillBatchOp::patch("probe", "alpha beta", "alpha gamma"),
+            SkillBatchOp::patch("probe", "alpha", "alpha delta"),
         ]);
 
         assert!(outcome.success, "{outcome:?}");
