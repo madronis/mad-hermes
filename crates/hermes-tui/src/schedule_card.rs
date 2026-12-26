@@ -376,27 +376,13 @@ impl ScheduleCard {
         self.optional
     }
 
-    /// The page size the checklist currently uses.
-    fn effective_page_size(&self) -> usize {
-        if self.page_size == 0 {
-            JOBS_PAGE
-        } else {
-            self.page_size
-        }
-    }
-
-    /// Number of checklist pages the card shows.
-    fn page_count(&self) -> usize {
-        self.jobs.len().div_ceil(self.effective_page_size().max(1))
-    }
-
     /// Whether one typed key over this card opens a message instead of
     /// answering it: the key is the person's own words, so it is sent as the
-    /// message and nothing is saved. Digits (and `v` on a paging card) still
-    /// answer and page the card.
+    /// message and nothing is saved. Digits and `v` still answer and page the
+    /// card.
     #[must_use]
     pub fn key_starts_message(&self, key: &str) -> bool {
-        self.optional && starts_message(key, self.page_count() > 1)
+        self.optional && starts_message(key)
     }
 
     /// The choice the card opens with its cursor on.
@@ -1379,10 +1365,11 @@ pub fn typing_past_suggestion(
 ///
 /// A multi-character chunk (a paste arriving in one read) always starts a
 /// message, whatever it contains; a lone digit quick-picks a choice, and `v`
-/// turns the page of a card that pages. Control-only and whitespace-only keys
-/// never start one.
+/// is the card's own key whether or not the card pages: it turns the page of
+/// one that does and answers nothing on one that does not. Control-only and
+/// whitespace-only keys never start one.
 #[must_use]
-pub fn starts_message(key: &str, paged: bool) -> bool {
+pub fn starts_message(key: &str) -> bool {
     if !key
         .chars()
         .any(|ch| !ch.is_whitespace() && !ch.is_control())
@@ -1394,7 +1381,7 @@ pub fn starts_message(key: &str, paged: bool) -> bool {
     }
     key.chars()
         .next()
-        .is_none_or(|ch| !(ch.is_ascii_digit() || (paged && ch.eq_ignore_ascii_case(&'v'))))
+        .is_none_or(|ch| !(ch.is_ascii_digit() || ch.eq_ignore_ascii_case(&'v')))
 }
 
 /// An Enter this many milliseconds after a message was sent past the card is
@@ -1505,7 +1492,6 @@ impl SuggestionKeyGate {
         &mut self,
         optional: bool,
         key: SuggestionKey<'_>,
-        paged: bool,
         now_ms: u64,
     ) -> SuggestionKeyRoute {
         if !optional {
@@ -1519,11 +1505,7 @@ impl SuggestionKeyGate {
         {
             return SuggestionKeyRoute::Ignore;
         }
-        if !key.ctrl
-            && !key.meta
-            && !key.escape
-            && (self.passing || starts_message(key.text, paged))
-        {
+        if !key.ctrl && !key.meta && !key.escape && (self.passing || starts_message(key.text)) {
             self.passing = true;
             return SuggestionKeyRoute::Composer;
         }
@@ -2242,8 +2224,9 @@ mod tests {
         assert!(!suggestion.key_starts_message("1"));
         assert!(!suggestion.key_starts_message(" "));
         assert!(!suggestion.key_starts_message("\u{7}"));
-        // `v` pages a card that pages, and answers nothing on one that does
-        // not: only then does it start a message.
+        // `v` is the card's own key on every card: it turns the page of one
+        // that pages and answers nothing on one that does not, so it never
+        // starts a message.
         assert!(!suggestion.key_starts_message("v"));
         let mut paged = card(12);
         paged.set_optional(true);
@@ -2291,7 +2274,7 @@ mod tests {
         let mut composer = String::new();
         for key in ["w", "hat is 17?"] {
             assert_eq!(
-                gate.route(true, SuggestionKey::text(key), false, 0),
+                gate.route(true, SuggestionKey::text(key), 0),
                 SuggestionKeyRoute::Composer
             );
             composer.push_str(key);
@@ -2302,7 +2285,7 @@ mod tests {
         let mut spelled_out = String::new();
         for key in ["w", "h", "a", "t", " ", "i", "s", " ", "1", "7", "?"] {
             assert_eq!(
-                spelled.route(true, SuggestionKey::text(key), false, 0),
+                spelled.route(true, SuggestionKey::text(key), 0),
                 SuggestionKeyRoute::Composer,
                 "after the first key, {key:?} belongs to the message"
             );
@@ -2313,7 +2296,7 @@ mod tests {
         // A chunk arriving in one read starts a message whole.
         let mut chunk_gate = SuggestionKeyGate::new();
         assert_eq!(
-            chunk_gate.route(true, SuggestionKey::text("1 more thing"), false, 0),
+            chunk_gate.route(true, SuggestionKey::text("1 more thing"), 0),
             SuggestionKeyRoute::Composer
         );
 
@@ -2321,33 +2304,33 @@ mod tests {
         // follows the text to the composer and never answers the card.
         let mut together = SuggestionKeyGate::new();
         assert_eq!(
-            together.route(true, SuggestionKey::text("hello"), false, 0),
+            together.route(true, SuggestionKey::text("hello"), 0),
             SuggestionKeyRoute::Composer
         );
         assert_eq!(
-            together.route(true, SuggestionKey::enter(), false, 0),
+            together.route(true, SuggestionKey::enter(), 0),
             SuggestionKeyRoute::Ignore
         );
 
         // A lone digit answers the card, and so does a plain Enter.
         let mut answering = SuggestionKeyGate::new();
         assert_eq!(
-            answering.route(true, SuggestionKey::text("1"), false, 0),
+            answering.route(true, SuggestionKey::text("1"), 0),
             SuggestionKeyRoute::Card
         );
         assert_eq!(
-            answering.route(true, SuggestionKey::enter(), false, 0),
+            answering.route(true, SuggestionKey::enter(), 0),
             SuggestionKeyRoute::Card
         );
 
         // A required card keeps every key, words and digits alike.
         let mut required = SuggestionKeyGate::new();
         assert_eq!(
-            required.route(false, SuggestionKey::text("w"), false, 0),
+            required.route(false, SuggestionKey::text("w"), 0),
             SuggestionKeyRoute::Card
         );
         assert_eq!(
-            required.route(false, SuggestionKey::text("1 more thing"), false, 0),
+            required.route(false, SuggestionKey::text("1 more thing"), 0),
             SuggestionKeyRoute::Card
         );
     }
@@ -2358,7 +2341,7 @@ mod tests {
         // the composer gives them back.
         let mut gate = SuggestionKeyGate::new();
         assert_eq!(
-            gate.route(true, SuggestionKey::text("run it"), false, 500),
+            gate.route(true, SuggestionKey::text("run it"), 500),
             SuggestionKeyRoute::Composer
         );
         gate.writing_ended(600);
@@ -2366,23 +2349,23 @@ mod tests {
         // An Enter inside the repeat window is a second press of the one
         // that sent the message: it answers nothing.
         assert_eq!(
-            gate.route(true, SuggestionKey::enter(), false, 1_200),
+            gate.route(true, SuggestionKey::enter(), 1_200),
             SuggestionKeyRoute::Ignore
         );
         // Past the window an Enter answers again.
         assert_eq!(
-            gate.route(true, SuggestionKey::enter(), false, 2_000),
+            gate.route(true, SuggestionKey::enter(), 2_000),
             SuggestionKeyRoute::Card
         );
         // Keys stopped passing to the composer once the message was sent.
         let mut repeat = SuggestionKeyGate::new();
         assert_eq!(
-            repeat.route(true, SuggestionKey::text("again"), false, 100),
+            repeat.route(true, SuggestionKey::text("again"), 100),
             SuggestionKeyRoute::Composer
         );
         repeat.writing_ended(100);
         assert_eq!(
-            repeat.route(true, SuggestionKey::text("1"), false, 150),
+            repeat.route(true, SuggestionKey::text("1"), 150),
             SuggestionKeyRoute::Card
         );
     }

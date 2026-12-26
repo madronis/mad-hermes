@@ -1244,8 +1244,7 @@ impl AppState {
                 ) {
                 SuggestionKeyRoute::Composer
             } else {
-                self.approval_key_gate
-                    .route(optional, suggestion, false, now_ms)
+                self.approval_key_gate.route(optional, suggestion, now_ms)
             };
             match route {
                 SuggestionKeyRoute::Ignore => return None,
