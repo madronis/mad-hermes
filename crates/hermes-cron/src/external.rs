@@ -10,9 +10,13 @@
 use std::ffi::OsStr;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_core::HermesConfig;
+
+/// Process-local counter making concurrent heartbeat temp files disjoint.
+static HEARTBEAT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Expected interval between built-in ticker iterations, in seconds.
 pub const TICKER_INTERVAL_SECONDS: u64 = 60;
@@ -221,16 +225,49 @@ pub fn record_ticker_heartbeat(home: &Path) -> std::io::Result<()> {
 pub fn record_ticker_heartbeat_at(cron_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(cron_dir)?;
     let path = cron_dir.join(TICKER_HEARTBEAT_FILE);
-    let temporary = cron_dir.join(format!(
-        ".{TICKER_HEARTBEAT_FILE}.tmp-{}",
-        std::process::id()
-    ));
     let stamp = format!("{:.3} {}\n", unix_now_secs(), std::process::id());
-    {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(stamp.as_bytes())?;
-        file.sync_all()?;
+    // Concurrent writers in one process previously shared one
+    // `<pid>`-suffixed temp file, so one writer could rename another's
+    // partially written buffer. The counter makes every temp path unique,
+    // and a bounded retry tolerates a stale file left by a reused PID while
+    // `create_new` still refuses to follow a symlink planted at the temp path.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut temporary = None;
+    for _ in 0..8 {
+        let counter = HEARTBEAT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = cron_dir.join(format!(
+            ".{TICKER_HEARTBEAT_FILE}.tmp-{}-{counter}",
+            std::process::id()
+        ));
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                // Record the created path before any fallible write so a
+                // write or fsync failure can remove the temp file instead of
+                // leaving unbounded stale files behind.
+                temporary = Some(candidate);
+                let written = file
+                    .write_all(stamp.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = written {
+                    if let Some(path) = temporary.as_ref() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(error);
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
+    let temporary = temporary.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique heartbeat temp file",
+        )
+    })?;
     if let Err(error) = std::fs::rename(&temporary, &path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
@@ -283,6 +320,29 @@ mod tests {
         let age = ticker_heartbeat_age(directory.path()).unwrap();
         assert!(age < 5.0, "{age}");
         assert!(ticker_age_is_fresh(Some(age)));
+    }
+
+    #[test]
+    fn concurrent_heartbeats_use_disjoint_temp_files() {
+        let directory = tempdir().unwrap();
+        let cron = directory.path().join("cron");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let cron = cron.clone();
+                let _worker = scope.spawn(move || {
+                    record_ticker_heartbeat_at(&cron).unwrap();
+                });
+            }
+        });
+
+        assert!(ticker_heartbeat_age(directory.path()).is_some());
+        let leftovers: Vec<String> = std::fs::read_dir(&cron)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".ticker_heartbeat.tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "stale temp files: {leftovers:?}");
     }
 
     #[test]

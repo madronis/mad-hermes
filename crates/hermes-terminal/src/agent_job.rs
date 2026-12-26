@@ -67,7 +67,7 @@ fn agent_job_prefix(
     priority: AgentJobPriority,
 ) -> Vec<String> {
     agent_job_prefix_with(command, direct_program, priority, cfg!(unix), |program| {
-        resolve_program(program, KNOWN_NICE_DIRECTORIES)
+        trusted_system_program(program)
     })
 }
 
@@ -112,15 +112,19 @@ where
 /// separator and the verbatim argument copy preserve the child's exact
 /// argv: no shell ever reconstructs the command line, and no argument can
 /// shift into the priority operands. The level honors
-/// `HERMES_AGENT_JOB_NICE` (`0` disables); Windows and hosts where no
+/// `HERMES_AGENT_JOB_NICE` (`0` disables). Windows and hosts where no
 /// trusted `nice` resolves get the argv back unchanged, so spawning never
 /// fails because of the priority wrapper.
+///
+/// The wrapper is only ever taken from the administrator's own binary
+/// directories as a root-owned file others cannot write; the ambient `PATH`
+/// is never searched, because it runs in front of every spawned child.
 #[must_use]
 pub fn agent_job_priority_argv(program: OsString, arguments: Vec<OsString>) -> Vec<OsString> {
     agent_job_priority_argv_with(
         cfg!(unix),
         AgentJobPriority::from_environment(),
-        |name| resolve_program(name, KNOWN_NICE_DIRECTORIES),
+        trusted_system_program,
         program,
         arguments,
     )
@@ -152,6 +156,48 @@ where
     argv.push(program);
     argv.extend(arguments);
     argv
+}
+
+/// Resolve the priority wrapper inside the administrator's binary directories.
+///
+/// Nothing outside [`KNOWN_NICE_DIRECTORIES`] is examined and the ambient
+/// `PATH` is never read: the wrapper precedes every spawned child, so a
+/// writable `PATH` entry could otherwise supply a program of its own that
+/// runs with the child's arguments. A candidate is accepted only when it is
+/// a regular executable owned by root that neither group nor others can
+/// write.
+fn trusted_system_program(program: &str) -> Option<PathBuf> {
+    trusted_program_in(KNOWN_NICE_DIRECTORIES.iter().map(Path::new), program, 0)
+}
+
+/// First `program` under `directories` that is owned by `owner_uid`, is a
+/// regular executable, and cannot be written by group or others.
+fn trusted_program_in<'a>(
+    directories: impl IntoIterator<Item = &'a Path>,
+    program: &str,
+    owner_uid: u32,
+) -> Option<PathBuf> {
+    directories
+        .into_iter()
+        .map(|directory| directory.join(program))
+        .find(|candidate| owned_trusted_program(candidate, owner_uid))
+}
+
+#[cfg(unix)]
+fn owned_trusted_program(path: &Path, owner_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    let mode = metadata.permissions().mode();
+    metadata.is_file() && metadata.uid() == owner_uid && mode & 0o022 == 0 && mode & 0o111 != 0
+}
+
+/// The priority wrapper is a Unix facility; other platforms resolve none.
+#[cfg(not(unix))]
+fn owned_trusted_program(_path: &Path, _owner_uid: u32) -> bool {
+    false
 }
 
 /// Resolve a program as the process launcher does, with optional known directories first.
@@ -701,11 +747,12 @@ fn scan_heredoc_delimiter(line: &str, start: usize) -> Option<(String, usize)> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::{
-        AgentJobPriority, agent_job_prefix_with, agent_job_priority_argv_with,
-        resolve_program_with_path, starts_hermes_server_with,
+        AgentJobPriority, KNOWN_NICE_DIRECTORIES, agent_job_prefix_with, agent_job_priority_argv,
+        agent_job_priority_argv_with, resolve_program_with_path, starts_hermes_server_with,
+        trusted_program_in, trusted_system_program,
     };
 
     fn nice() -> PathBuf {
@@ -956,5 +1003,77 @@ mod tests {
             Some(path),
         );
         assert_eq!(resolved, Some(known.path().join("priority-probe")));
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn priority_wrapper_trusts_only_owner_held_non_writable_executables() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let owner = std::fs::metadata(directory.path()).unwrap().uid();
+        let trusted = directory.path().join("nice");
+        executable(&trusted, 0o755);
+        assert_eq!(
+            trusted_program_in([directory.path()], "nice", owner),
+            Some(trusted.clone())
+        );
+
+        // Ownership nobody holds can never be matched.
+        assert_eq!(
+            trusted_program_in([directory.path()], "nice", u32::MAX),
+            None
+        );
+        // The same file under a name that does not exist resolves to nothing.
+        assert_eq!(
+            trusted_program_in([directory.path()], "absent", owner),
+            None
+        );
+        // A directory is not a program.
+        assert_eq!(trusted_program_in([directory.path()], ".", owner), None);
+
+        // Group-writable, world-writable, and non-executable files are
+        // refused even when their owner matches.
+        for (name, mode) in [("group", 0o775), ("world", 0o777), ("unexecutable", 0o644)] {
+            let candidate = directory.path().join(name);
+            executable(&candidate, mode);
+            assert_eq!(
+                trusted_program_in([directory.path()], name, owner),
+                None,
+                "{name} {mode:o}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_priority_wrapper_resolves_inside_known_directories_only() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Some(path) = trusted_system_program("nice") {
+            let parent = path.parent().and_then(Path::to_str).unwrap();
+            assert!(KNOWN_NICE_DIRECTORIES.contains(&parent), "{path:?}");
+            let metadata = std::fs::metadata(&path).unwrap();
+            assert!(metadata.is_file());
+            assert_eq!(metadata.uid(), 0);
+            assert_eq!(metadata.permissions().mode() & 0o022, 0);
+            assert_ne!(metadata.permissions().mode() & 0o111, 0);
+        } else {
+            // No trusted `nice` exists here: the child then launches unwrapped.
+            let argv = agent_job_priority_argv(OsString::from("/opt/tools/python3"), Vec::new());
+            assert_eq!(
+                argv.first().map(std::ffi::OsString::as_os_str),
+                Some(std::ffi::OsStr::new("/opt/tools/python3"))
+            );
+        }
     }
 }

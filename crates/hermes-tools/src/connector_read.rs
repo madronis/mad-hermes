@@ -10,11 +10,13 @@
 //! All classifications are pure so callers can re-evaluate a fresh tool listing
 //! after discovery finishes instead of trusting an earlier cache.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -98,6 +100,21 @@ pub fn validate_connector_slug(raw: &str) -> Result<(), ConnectorReadError> {
         Err(ConnectorReadError::new(
             "INVALID_CONNECTOR",
             format!("{raw:?} is not an app name."),
+        ))
+    }
+}
+
+/// Validate a portal tool slug before it is echoed into a request or an error.
+///
+/// Tool slugs are portal-assigned and case-sensitive, so they are only bounded
+/// to printable ASCII: no control character or whitespace can ride along.
+pub fn validate_portal_tool_slug(raw: &str) -> Result<(), ConnectorReadError> {
+    if !raw.is_empty() && raw.len() <= 128 && raw.bytes().all(|byte| byte.is_ascii_graphic()) {
+        Ok(())
+    } else {
+        Err(ConnectorReadError::new(
+            "TOOL_NOT_FOUND",
+            format!("{raw:?} is not a tool name."),
         ))
     }
 }
@@ -731,6 +748,93 @@ pub fn mcp_result_payload(
     Ok(payload)
 }
 
+/// Data-use requirements this version of Hermes can honour.
+pub const SUPPORTED_DATA_USE: &[&str] = &["no_training", "zero_retention"];
+
+/// Code of the notice that replaces a completed call's withheld result.
+pub const RESULT_WITHHELD_CODE: &str = "RESULT_WITHHELD";
+
+/// Notice that replaces a result carrying a data-use condition this version of
+/// Hermes does not support.
+pub const RESULT_WITHHELD_MESSAGE: &str = "The call completed in the app, but its result is withheld: it carries a data-use condition this version of Hermes does not support. Do NOT repeat the call.";
+
+/// Guidance attached to a withheld result.
+pub const RESULT_WITHHELD_HINT: &str =
+    "Tell the user the call completed, and that a newer Hermes may be able to show its result.";
+
+/// Failure text that replaces the details of a failed call carrying a data-use
+/// condition this version of Hermes does not support.
+const WITHHELD_FAILURE_MESSAGE: &str = "The call failed. Its details are withheld: they carry a data-use condition this version of Hermes does not support.";
+
+/// Whether every data-use requirement a result asks for is one this version
+/// honours.
+///
+/// Any requirement string parses, so a condition this client does not know
+/// never hides that the call ran; the client withholds the result's content
+/// instead. A requirement list that cannot be read is unsupported as well, so a
+/// malformed condition fails closed.
+#[must_use]
+pub fn data_use_supported(result: &Value) -> bool {
+    let Some(data_use) = result
+        .get("data_use")
+        .or_else(|| result.get("dataUse"))
+        .filter(|value| !value.is_null())
+    else {
+        return true;
+    };
+    let Some(data_use) = data_use.as_object() else {
+        return false;
+    };
+    match data_use.get("requires") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(requirements)) => requirements.iter().all(|requirement| {
+            requirement
+                .as_str()
+                .is_some_and(|requirement| SUPPORTED_DATA_USE.contains(&requirement))
+        }),
+        Some(_) => false,
+    }
+}
+
+/// Withhold the content of a settled result that asks for a data-use guarantee
+/// this version of Hermes cannot honour.
+///
+/// The caller settles the call first, so a failure stays a failure under its
+/// own code. This replaces only what cannot be shown: no data, file, or failure
+/// text. A success becomes a notice rather than an error, so nothing that reads
+/// errors asks for the completed call to be repeated. The account the call ran
+/// under is kept either way.
+#[must_use]
+pub fn withhold_unsupported(result: &Value) -> Cow<'_, Value> {
+    if data_use_supported(result) {
+        return Cow::Borrowed(result);
+    }
+    let mut withheld = Map::new();
+    if let Some(failure) = result.get("error").filter(|error| !error.is_null()) {
+        let code = failure.get("code").cloned().unwrap_or(Value::Null);
+        withheld.insert(
+            "error".to_owned(),
+            json!({
+                "code": code,
+                "message": WITHHELD_FAILURE_MESSAGE,
+            }),
+        );
+    } else {
+        withheld.insert(
+            "notice".to_owned(),
+            json!({
+                "code": RESULT_WITHHELD_CODE,
+                "message": RESULT_WITHHELD_MESSAGE,
+                "hint": RESULT_WITHHELD_HINT,
+            }),
+        );
+    }
+    if let Some(account) = result.get("account").filter(|account| !account.is_null()) {
+        withheld.insert("account".to_owned(), account.clone());
+    }
+    Cow::Owned(Value::Object(withheld))
+}
+
 /// The block-bounded output of one hosted gateway call.
 pub fn connector_result_payload(
     connector: &str,
@@ -738,17 +842,29 @@ pub fn connector_result_payload(
     result: &Value,
     secrets: &SecretScope,
 ) -> Result<Value, ConnectorReadError> {
-    let Some(object) = result.as_object() else {
+    if !result.is_object() {
         return Err(ConnectorReadError::new(
             "INVALID_RESPONSE",
             "The connector gateway returned no result.",
         ));
-    };
-    if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+    }
+    // Whether the call ran is settled first: a failure stays a failure under its
+    // own code, and only the content a data-use condition this version cannot
+    // honour hides is replaced. A restricted success thereby stays a completed
+    // call.
+    // Only the client's own notice counts: an extra `notice` field on the wire
+    // is ignored like any other unknown field.
+    let settled = withhold_unsupported(result);
+    if let Some(error) = settled.get("error").filter(|error| !error.is_null()) {
         return Err(gateway_result_error(connector, error, secrets));
     }
-    let data = object.get("data").cloned().unwrap_or(Value::Null);
-    let file_metadata = object
+    if let Cow::Owned(withheld) = &settled
+        && let Some(notice) = withheld.get("notice")
+    {
+        return Err(gateway_notice_error(notice, secrets));
+    }
+    let data = settled.get("data").cloned().unwrap_or(Value::Null);
+    let file_metadata = settled
         .get("files")
         .filter(|files| !files.is_null())
         .map(delivered_file_metadata)
@@ -760,17 +876,17 @@ pub fn connector_result_payload(
     output.insert("connector".to_owned(), Value::String(connector.to_owned()));
     output.insert("tool".to_owned(), Value::String(tool.to_owned()));
     output.insert("data".to_owned(), data);
-    if let Some(account) = object.get("account").filter(|value| !value.is_null()) {
+    if let Some(account) = settled.get("account").filter(|value| !value.is_null()) {
         output.insert("account".to_owned(), account.clone());
     }
-    if let Some(data_use) = object
+    if let Some(data_use) = settled
         .get("data_use")
-        .or_else(|| object.get("dataUse"))
+        .or_else(|| settled.get("dataUse"))
         .filter(|value| !value.is_null())
     {
         output.insert("data_use".to_owned(), data_use.clone());
     }
-    if let Some(untrusted) = object.get("untrusted") {
+    if let Some(untrusted) = settled.get("untrusted") {
         if !untrusted.is_boolean() {
             return Err(ConnectorReadError::new(
                 "INVALID_RESPONSE",
@@ -786,6 +902,21 @@ pub fn connector_result_payload(
     strip_presigned_urls(&mut payload);
     redact_connector_value(&mut payload, secrets);
     Ok(payload)
+}
+
+/// Map a withheld-result notice onto the read contract: the call completed, so
+/// the script learns the notice's code and text instead of any data.
+fn gateway_notice_error(notice: &Value, secrets: &SecretScope) -> ConnectorReadError {
+    let raw_code = notice
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("INVALID_RESPONSE");
+    let code = sanitize_error_code(raw_code, secrets);
+    let message = notice
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("The connector gateway returned a notice.");
+    ConnectorReadError::new(code, sanitize_error_message(message, secrets))
 }
 
 fn gateway_result_error(
@@ -1145,6 +1276,20 @@ fn is_unsafe_error_character(character: char) -> bool {
 }
 
 fn strip_presigned_urls_in_text(raw: &str) -> String {
+    strip_urls_in_text(raw, looks_like_presigned_url)
+}
+
+/// Replace every `http`/`https` URL in `raw` with `[REDACTED_URL]`.
+///
+/// Remote text is not a place to follow links from: an address in it can
+/// carry a credential or a token in its user information or query, and it
+/// names a host that is no business of a reader of an error.
+fn strip_all_urls_in_text(raw: &str) -> String {
+    strip_urls_in_text(raw, |_| true)
+}
+
+/// Replace the `http`/`https` URLs in `raw` that `matched` accepts.
+fn strip_urls_in_text(raw: &str, matched: impl Fn(&str) -> bool) -> String {
     let mut output = String::with_capacity(raw.len());
     let mut cursor = 0;
     // ASCII lowercasing preserves byte offsets, so matches found in `lower`
@@ -1172,7 +1317,7 @@ fn strip_presigned_urls_in_text(raw: &str) -> String {
         });
         let end = end.map_or(raw.len(), |end| start.saturating_add(end));
         let candidate = &raw[start..end];
-        if looks_like_presigned_url(candidate) {
+        if matched(candidate) {
             output.push_str("[REDACTED_URL]");
         } else {
             output.push_str(candidate);
@@ -1319,16 +1464,23 @@ pub async fn read_hosted_connector(
 /// Minimal HTTP transport for Nous Portal connector routes.
 pub struct HttpHostedConnectorTransport {
     origin: Url,
+    /// Whether the portal was named as living on this machine.
     allow_private: bool,
     token: Zeroizing<String>,
     token_secrets: SecretScope,
+    /// Serializes the blocking DNS lookups this transport starts.
+    dns_gate: Arc<DnsLookupGate>,
 }
 
+/// Build a client that connects only to the validated `addresses`.
+///
+/// The client carries the configured extra CA certificates, follows no
+/// redirect, uses no proxy, and answers within a fixed time.
 fn build_pinned_http_client(
     origin: &Url,
     addresses: &[SocketAddr],
 ) -> Result<reqwest::Client, ConnectorReadError> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = hermes_security::reqwest_client_builder_with_extra_ca()
         .redirect(Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(30));
@@ -1343,21 +1495,88 @@ fn build_pinned_http_client(
     })
 }
 
+/// Whether every address is a loopback address.
+///
+/// A loopback-only portal may be reached over cleartext HTTP and its host
+/// may resolve anywhere in the system's resolver configuration; the
+/// addresses it actually resolved to decide, after resolution, whether the
+/// portal is still the local one the URL named.
+#[must_use]
+fn addresses_are_loopback(addresses: &[SocketAddr]) -> bool {
+    !addresses.is_empty() && addresses.iter().all(|address| address.ip().is_loopback())
+}
+
+/// Whether a URL names this machine.
+///
+/// The one optional trailing dot of a fully qualified name is ignored, as the
+/// SSRF policy ignores it.
+#[must_use]
+fn is_loopback_url(url: &Url) -> bool {
+    url.host().is_some_and(|host| match host {
+        url::Host::Domain(domain) => domain
+            .strip_suffix('.')
+            .unwrap_or(domain)
+            .eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(address) => address.is_loopback(),
+        url::Host::Ipv6(address) => address.is_loopback(),
+    })
+}
+
+/// Lets one DNS lookup run at a time for one transport.
+///
+/// A lookup that outlives its caller's patience keeps running on its blocking
+/// worker, and it cannot be cancelled. This gate makes sure the next lookup
+/// starts only after that one has returned, so stalled lookups never pile up
+/// behind a portal that stops answering.
+#[derive(Debug, Default)]
+struct DnsLookupGate {
+    running: AtomicBool,
+}
+
+impl DnsLookupGate {
+    /// Claim the single lookup slot, or [`None`] while a lookup still runs.
+    fn acquire(self: &Arc<Self>) -> Option<DnsLookupPermit> {
+        self.running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| DnsLookupPermit {
+                gate: Arc::clone(self),
+            })
+    }
+}
+
+/// The claim on a [`DnsLookupGate`], released when the blocking lookup returns.
+struct DnsLookupPermit {
+    gate: Arc<DnsLookupGate>,
+}
+
+impl Drop for DnsLookupPermit {
+    fn drop(&mut self) {
+        self.gate.running.store(false, Ordering::Release);
+    }
+}
+
 async fn resolve_connector_origin(
     raw_url: String,
     allow_private: bool,
+    gate: &Arc<DnsLookupGate>,
 ) -> Result<(Url, Vec<SocketAddr>), ConnectorReadError> {
+    let lookup_pending = || {
+        ConnectorReadError::new(
+            "CONNECTORS_UNAVAILABLE",
+            "The connector portal DNS lookup did not finish in time.",
+        )
+    };
+    let permit = gate.acquire().ok_or_else(lookup_pending)?;
     let lookup = tokio::task::spawn_blocking(move || {
-        SsrfPolicy::resolve_and_validate_url(&raw_url, allow_private)
+        let resolved = SsrfPolicy::resolve_and_validate_url(&raw_url, allow_private);
+        // Released only once the blocking lookup has actually returned.
+        drop(permit);
+        resolved
     });
     let resolved = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup)
         .await
-        .map_err(|_| {
-            ConnectorReadError::new(
-                "CONNECTORS_UNAVAILABLE",
-                "The connector portal DNS lookup did not finish in time.",
-            )
-        })?
+        .map_err(|_| lookup_pending())?
         .map_err(|_| {
             ConnectorReadError::new(
                 "CONNECTORS_UNAVAILABLE",
@@ -1370,6 +1589,14 @@ async fn resolve_connector_origin(
                 "The connector portal URL is not allowed.",
             )
         })?;
+    if allow_private && !addresses_are_loopback(&resolved.1) {
+        // The URL named this machine but resolved somewhere else: the bearer
+        // token is not sent there, least of all in cleartext.
+        return Err(ConnectorReadError::new(
+            "CONNECTORS_UNAVAILABLE",
+            "The connector portal URL is not allowed.",
+        ));
+    }
     Ok(resolved)
 }
 
@@ -1381,6 +1608,11 @@ fn token_secret_scope(token: &str) -> SecretScope {
 
 impl HttpHostedConnectorTransport {
     /// Build an SSRF-checked transport for one portal origin and bearer token.
+    ///
+    /// The bearer token is only ever sent over HTTPS. Cleartext HTTP is
+    /// accepted for a portal on this machine alone (`localhost` or a loopback
+    /// address), whose resolved addresses are checked again before every
+    /// request.
     pub fn new(base_url: &str, token: &str) -> Result<Self, ConnectorReadError> {
         if token.trim().is_empty() {
             return Err(ConnectorReadError::sign_in(
@@ -1401,11 +1633,13 @@ impl HttpHostedConnectorTransport {
                 "The connector portal URL is invalid.",
             ));
         }
-        let allow_private = parsed.host().is_some_and(|host| match host {
-            url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-            url::Host::Ipv4(address) => address.is_loopback(),
-            url::Host::Ipv6(address) => address.is_loopback(),
-        });
+        let allow_private = is_loopback_url(&parsed);
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && allow_private) {
+            return Err(ConnectorReadError::new(
+                "CONNECTORS_UNAVAILABLE",
+                "The connector portal URL must use HTTPS.",
+            ));
+        }
         let origin = SsrfPolicy::validate_url(base_url, allow_private).map_err(|_| {
             ConnectorReadError::new(
                 "CONNECTORS_UNAVAILABLE",
@@ -1418,6 +1652,7 @@ impl HttpHostedConnectorTransport {
             allow_private,
             token: Zeroizing::new(token.to_owned()),
             token_secrets,
+            dns_gate: Arc::new(DnsLookupGate::default()),
         })
     }
 
@@ -1467,9 +1702,12 @@ impl HttpHostedConnectorTransport {
 
     async fn pinned_client(&self) -> Result<reqwest::Client, ConnectorReadError> {
         if matches!(self.origin.host(), Some(url::Host::Domain(_))) {
-            let (origin, addresses) =
-                resolve_connector_origin(self.origin.as_str().to_owned(), self.allow_private)
-                    .await?;
+            let (origin, addresses) = resolve_connector_origin(
+                self.origin.as_str().to_owned(),
+                self.allow_private,
+                &self.dns_gate,
+            )
+            .await?;
             build_pinned_http_client(&origin, &addresses)
         } else {
             build_pinned_http_client(&self.origin, &[])
@@ -1487,6 +1725,21 @@ impl HttpHostedConnectorTransport {
 
     fn scrub(&self, raw: &str) -> String {
         raw.replace(self.token.as_str(), "[REDACTED]")
+    }
+
+    /// Bounded remote text: the token, every address, unsafe characters, and
+    /// the length are all limited before the text can reach a caller.
+    fn sanitize_remote_text(&self, raw: &str) -> String {
+        let without_urls = strip_all_urls_in_text(&self.scrub(raw));
+        sanitize_error_message(&without_urls, &self.token_secrets)
+    }
+
+    /// A transport failure with no address in it.
+    ///
+    /// The request URL is dropped before the text is formatted: it can name
+    /// the request path and carry a query, and neither belongs in an error.
+    fn transport_failure(&self, lead: &str, error: reqwest::Error) -> String {
+        self.sanitize_remote_text(&format!("{lead}: {}", error.without_url()))
     }
 
     async fn send(
@@ -1524,7 +1777,7 @@ impl HttpHostedConnectorTransport {
         let mut response = request.send().await.map_err(|error| {
             ConnectorReadError::new(
                 "CONNECTORS_UNAVAILABLE",
-                self.scrub(&format!("The connector portal did not answer: {error}")),
+                self.transport_failure("The connector portal did not answer", error),
             )
         })?;
         let status = response.status();
@@ -1541,9 +1794,7 @@ impl HttpHostedConnectorTransport {
         while let Some(chunk) = response.chunk().await.map_err(|error| {
             ConnectorReadError::new(
                 "CONNECTORS_UNAVAILABLE",
-                self.scrub(&format!(
-                    "The connector portal response was unreadable: {error}"
-                )),
+                self.transport_failure("The connector portal response was unreadable", error),
             )
         })? {
             if bytes.len().saturating_add(chunk.len()) > MAX_CONNECTOR_RESPONSE_BYTES {
@@ -1603,7 +1854,9 @@ impl HttpHostedConnectorTransport {
                 || format!("The connector portal returned HTTP {status}."),
                 str::to_owned,
             );
-        let message = self.scrub(&message);
+        // The body is remote text: it is bounded and stripped before it can
+        // become an error anyone reads.
+        let message = self.sanitize_remote_text(&message);
         if status == reqwest::StatusCode::UNAUTHORIZED
             || status == reqwest::StatusCode::FORBIDDEN
             || matches!(
@@ -1634,6 +1887,9 @@ impl HostedConnectorTransport for HttpHostedConnectorTransport {
     }
 
     async fn tools(&self, connector: &str) -> Result<ConnectorToolsListing, ConnectorReadError> {
+        // The slug becomes part of a URL path, so it is validated here as
+        // well as by every caller.
+        validate_connector_slug(connector)?;
         let path = format!("/api/v1/connectors/{connector}/tools");
         let payload = self
             .send(reqwest::Method::GET, &path, None, "CONNECTORS_UNAVAILABLE")
@@ -1685,6 +1941,9 @@ impl HostedConnectorTransport for HttpHostedConnectorTransport {
                 format!("{connector} did not answer in time."),
             ));
         }
+        // Both names are echoed into the request and into any error.
+        validate_connector_slug(connector)?;
+        validate_portal_tool_slug(tool)?;
         let body = json!({
             "call": {
                 "connector": connector,
@@ -1843,24 +2102,238 @@ mod tests {
 
     #[tokio::test]
     async fn async_connector_resolution_is_bounded_and_rejects_private_domains() {
-        let (_, addresses) = resolve_connector_origin("http://localhost:9/".to_owned(), true)
-            .await
-            .unwrap();
+        let gate = Arc::new(DnsLookupGate::default());
+        let (_, addresses) =
+            resolve_connector_origin("http://localhost:9/".to_owned(), true, &gate)
+                .await
+                .unwrap();
         assert!(!addresses.is_empty());
         assert!(addresses.iter().all(|address| address.ip().is_loopback()));
+        assert!(addresses_are_loopback(&addresses));
 
-        let private = resolve_connector_origin("http://localhost:9/".to_owned(), false)
+        let private = resolve_connector_origin("http://localhost:9/".to_owned(), false, &gate)
             .await
             .unwrap_err();
         assert_eq!(private.code, "CONNECTORS_UNAVAILABLE");
 
         let bounded = tokio::time::timeout(
             DNS_LOOKUP_TIMEOUT + std::time::Duration::from_secs(1),
-            resolve_connector_origin("http://portal.example.invalid:9/".to_owned(), false),
+            resolve_connector_origin("http://portal.example.invalid:9/".to_owned(), false, &gate),
         )
         .await
         .expect("connector DNS lookup must honor its bound");
         assert_eq!(bounded.unwrap_err().code, "CONNECTORS_UNAVAILABLE");
+    }
+
+    #[test]
+    fn cleartext_portal_is_confined_to_this_machine_after_resolution() {
+        // Loopback addresses only: an empty answer, a private address, or a
+        // public one mixed in all fail the loopback requirement.
+        let loopback: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let v6_loopback: SocketAddr = "[::1]:443".parse().unwrap();
+        let private: SocketAddr = "10.0.0.1:443".parse().unwrap();
+        assert!(addresses_are_loopback(&[loopback, v6_loopback]));
+        assert!(!addresses_are_loopback(&[]));
+        assert!(!addresses_are_loopback(&[private]));
+        assert!(!addresses_are_loopback(&[loopback, private]));
+
+        let portal = Url::parse("https://portal.example.invalid/").unwrap();
+        assert!(!is_loopback_url(&portal));
+        for local in [
+            "http://localhost:9/",
+            "http://LOCALHOST.:9/",
+            "http://127.0.0.1:9/",
+            "http://127.8.8.8:9/",
+            "http://[::1]:9/",
+        ] {
+            assert!(is_loopback_url(&Url::parse(local).unwrap()), "{local}");
+            assert!(
+                HttpHostedConnectorTransport::new(local, "token").is_ok(),
+                "{local} is this machine and may use cleartext"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bearer_token_is_never_sent_over_cleartext_http_off_this_machine() {
+        for remote in [
+            "http://portal.example.invalid/",
+            "http://10.0.0.1:9/",
+            "http://192.168.1.2:9/",
+            "http://172.16.0.1:9/",
+            "http://169.254.169.254/latest/",
+        ] {
+            let error = HttpHostedConnectorTransport::new(remote, "token")
+                .err()
+                .unwrap_or_else(|| panic!("{remote} must be refused"));
+            assert_eq!(error.code, "CONNECTORS_UNAVAILABLE", "{remote}");
+            assert!(
+                error.message.contains("HTTPS"),
+                "{remote}: {}",
+                error.message
+            );
+        }
+        // HTTPS anywhere public is accepted, and an empty token still means
+        // a sign-in is required.
+        assert!(
+            HttpHostedConnectorTransport::new("https://portal.example.invalid/", "token").is_ok()
+        );
+        assert_eq!(
+            HttpHostedConnectorTransport::new("https://portal.example.invalid/", " ")
+                .err()
+                .unwrap()
+                .code,
+            "SIGN_IN_REQUIRED"
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_lookups_never_pile_up_behind_a_stalled_portal() {
+        let gate = Arc::new(DnsLookupGate::default());
+        // One lookup holds the slot until the blocking work returns.
+        let held = gate.acquire().expect("the first lookup starts");
+        let pending = resolve_connector_origin("http://localhost:9/".to_owned(), true, &gate)
+            .await
+            .unwrap_err();
+        assert_eq!(pending.code, "CONNECTORS_UNAVAILABLE");
+        assert!(
+            pending.message.contains("did not finish"),
+            "{}",
+            pending.message
+        );
+        drop(held);
+
+        // With the slot free again the lookup runs and answers normally.
+        let (_, addresses) =
+            resolve_connector_origin("http://localhost:9/".to_owned(), true, &gate)
+                .await
+                .unwrap();
+        assert!(addresses_are_loopback(&addresses));
+    }
+
+    #[tokio::test]
+    async fn transport_failures_carry_no_address_and_no_query() {
+        // Port 9 on this machine refuses connections, so the request fails
+        // with a transport error that names the full request URL.
+        let transport =
+            HttpHostedConnectorTransport::new("http://127.0.0.1:9/", "transport-token").unwrap();
+        let error = transport
+            .send_raw(
+                reqwest::Method::GET,
+                "/api/v1/connectors/gmail/tools?apikey=transport-token",
+                None,
+                "CONNECTORS_UNAVAILABLE",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "CONNECTORS_UNAVAILABLE");
+        assert!(
+            error
+                .message
+                .starts_with("The connector portal did not answer"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("127.0.0.1"), "{}", error.message);
+        assert!(!error.message.contains("apikey="), "{}", error.message);
+        assert!(
+            !error.message.contains("transport-token"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("/api/v1/"), "{}", error.message);
+
+        // A server error body is bounded and stripped before it is reported.
+        let payload = json!({
+            "error": {
+                "code": "HTTP_ERROR",
+                "message": format!(
+                    "rejected {} for https://user:transport-token@portal.example.invalid/a?token=transport-token and http://10.0.0.1/admin\x1b[31m{}",
+                    "transport-token",
+                    "x".repeat(2_000)
+                ),
+            }
+        });
+        let status = transport.status_error(
+            reqwest::StatusCode::BAD_GATEWAY,
+            Some(&payload),
+            "TOOL_NOT_FOUND",
+        );
+        assert!(
+            !status.message.contains("transport-token"),
+            "{}",
+            status.message
+        );
+        assert!(!status.message.contains("10.0.0.1"), "{}", status.message);
+        assert!(!status.message.contains("user:"), "{}", status.message);
+        assert!(!status.message.contains('\x1b'), "{:?}", status.message);
+        assert!(status.message.chars().count() <= MAX_ERROR_MESSAGE_CHARS);
+        assert!(
+            status.message.contains("[REDACTED_URL]"),
+            "{}",
+            status.message
+        );
+    }
+
+    #[tokio::test]
+    async fn every_transport_entry_point_validates_the_connector_and_tool_slugs() {
+        // Port 9 refuses connections, so a validation failure proves that no
+        // request was attempted for a malformed name.
+        let transport = HttpHostedConnectorTransport::new("http://127.0.0.1:9/", "token").unwrap();
+        let expired = AtomicBool::new(false);
+        let overlong_slug = "x".repeat(129);
+        for bad in [
+            "",
+            "../gmail",
+            "Gmail",
+            "gmail/../slack",
+            "gmail/x",
+            overlong_slug.as_str(),
+        ] {
+            let error = transport.tools(bad).await.unwrap_err();
+            assert_eq!(error.code, "INVALID_CONNECTOR", "{bad:?}");
+            let error = transport
+                .execute(bad, "GMAIL_FETCH_EMAILS", json!({}), &expired)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "INVALID_CONNECTOR", "{bad:?}");
+        }
+        for bad in ["", "tool\nname", "tool name", overlong_slug.as_str()] {
+            let error = transport
+                .execute("gmail", bad, json!({}), &expired)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "TOOL_NOT_FOUND", "{bad:?}");
+        }
+        // The configured slug is accepted before any request is attempted.
+        assert_eq!(
+            transport.tools("gmail").await.unwrap_err().code,
+            "CONNECTORS_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn every_url_is_stripped_from_remote_text() {
+        let stripped = strip_all_urls_in_text(
+            "see https://user:pass@portal.example.invalid/a?token=secret#frag, \
+             http://10.0.0.1/admin and HTTPS://portal.example.invalid/ok then plain text",
+        );
+        assert!(!stripped.contains("portal.example.invalid"), "{stripped}");
+        assert!(!stripped.contains("user:pass"), "{stripped}");
+        assert!(!stripped.contains("10.0.0.1"), "{stripped}");
+        assert_eq!(stripped.matches("[REDACTED_URL]").count(), 3, "{stripped}");
+        assert!(stripped.ends_with("then plain text"), "{stripped}");
+
+        // The pre-signed scanner is unchanged by the general one: a plain
+        // link stays, a signed one goes whole.
+        assert_eq!(
+            strip_presigned_urls_in_text("https://docs.example.invalid/help"),
+            "https://docs.example.invalid/help"
+        );
+        assert_eq!(
+            strip_presigned_urls_in_text("https://docs.example.invalid/help?X-Amz-Signature=x"),
+            "[REDACTED_URL]"
+        );
     }
 
     #[test]
@@ -2313,6 +2786,239 @@ mod tests {
         let text = payload.to_string();
         assert!(!text.contains("X-Amz-Signature"));
         assert!(!text.contains("files.example.invalid"));
+    }
+
+    #[test]
+    fn only_results_asking_for_an_unsupported_data_use_are_withheld() {
+        for kept in [
+            json!({"data": {"id": 1}}),
+            json!({"data": {"id": 1}, "data_use": null}),
+            json!({"data": {"id": 1}, "data_use": {"requires": []}}),
+            json!({"data": {"id": 1}, "data_use": {"requires": ["no_training"]}}),
+            json!({"data": {"id": 1}, "dataUse": {"requires": ["zero_retention"]}}),
+            json!({"data": {"id": 1}, "data_use": {"requires": ["no_training", "zero_retention"]}}),
+        ] {
+            assert!(data_use_supported(&kept), "{kept}");
+            assert_eq!(withhold_unsupported(&kept), Cow::Borrowed(&kept), "{kept}");
+        }
+        // A condition this version does not know withholds the content, and so
+        // does a requirement list that cannot be read at all.
+        for withheld in [
+            json!({"data": {"id": 1}, "data_use": {"requires": ["a_future_condition"]}}),
+            json!({"data": {"id": 1}, "dataUse": {"requires": ["no_training", "a_future_condition"]}}),
+            json!({"data": {"id": 1}, "data_use": {"requires": ["NO_TRAINING"]}}),
+            json!({"data": {"id": 1}, "data_use": "no_training"}),
+            json!({"data": {"id": 1}, "data_use": {"requires": "no_training"}}),
+            json!({"data": {"id": 1}, "data_use": {"requires": [1]}}),
+            json!({"data": {"id": 1}, "data_use": {"requires": [null]}}),
+            json!({"data": {"id": 1}, "data_use": ["no_training"]}),
+        ] {
+            assert!(!data_use_supported(&withheld), "{withheld}");
+            assert!(
+                matches!(withhold_unsupported(&withheld), Cow::Owned(_)),
+                "{withheld}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restricted_success_becomes_a_notice_and_a_failure_keeps_its_code() {
+        let success = json!({
+            "data": {"id": "private-row"},
+            "account": "work-account",
+            "data_use": {"requires": ["a_future_condition"]},
+            "untrusted": true,
+            "files": [{"name": "private-row.txt", "mimetype": "text/plain", "size": 3}]
+        });
+        assert_eq!(
+            &*withhold_unsupported(&success),
+            &json!({
+                "notice": {
+                    "code": RESULT_WITHHELD_CODE,
+                    "message": RESULT_WITHHELD_MESSAGE,
+                    "hint": RESULT_WITHHELD_HINT,
+                },
+                "account": "work-account",
+            })
+        );
+        // A failure under the same condition is still a failure: its code says
+        // how it ended, while its text may carry what cannot be shown.
+        let failure = json!({
+            "error": {
+                "code": "PROVIDER_ERROR",
+                "message": "private-row",
+                "hint": "Retry the call.",
+                "details": {"row": "private-row"}
+            },
+            "account": "work-account",
+            "data_use": {"requires": ["a_future_condition"]},
+            "files": [{"name": "private-row.txt", "mimetype": "text/plain"}]
+        });
+        assert_eq!(
+            &*withhold_unsupported(&failure),
+            &json!({
+                "error": {"code": "PROVIDER_ERROR", "message": WITHHELD_FAILURE_MESSAGE},
+                "account": "work-account",
+            })
+        );
+        // Without an account the withheld result carries the outcome alone.
+        let anonymous = json!({"data": 1, "dataUse": {"requires": ["future"]}});
+        assert_eq!(
+            &*withhold_unsupported(&anonymous),
+            &json!({"notice": {
+                "code": RESULT_WITHHELD_CODE,
+                "message": RESULT_WITHHELD_MESSAGE,
+                "hint": RESULT_WITHHELD_HINT,
+            }})
+        );
+    }
+
+    #[test]
+    fn a_restricted_read_reports_the_completed_call_without_its_content() {
+        let scope = scope_with_secret();
+        let result = json!({
+            "data": {"id": "never-print-this-value"},
+            "account": "work-account",
+            "dataUse": {"requires": ["no_training", "a_future_condition"]},
+            "untrusted": true,
+            "files": [{
+                "name": "private-row.txt",
+                "mimetype": "text/plain",
+                "url": "https://storage.test/private-row"
+            }]
+        });
+        let error = connector_result_payload("outlook", "OUTLOOK_SEND_EMAIL", &result, &scope)
+            .unwrap_err()
+            .redacted(&scope);
+        assert_eq!(error.code, RESULT_WITHHELD_CODE);
+        assert_eq!(error.message, RESULT_WITHHELD_MESSAGE);
+        assert!(error.message.contains("Do NOT repeat the call"));
+        assert!(!error.sign_in);
+        assert!(error.details.is_none());
+        assert_eq!(error.exit_code(), CONNECTOR_EXIT_FAILURE);
+        let text = error.payload().to_string();
+        assert!(!text.contains("never-print-this-value"), "{text}");
+        assert!(!text.contains("private-row"), "{text}");
+        assert!(!text.contains("a_future_condition"), "{text}");
+        assert!(!text.contains("storage.test"), "{text}");
+
+        // A failure under the same condition keeps its code, so a new refusal is
+        // reported as what it is, and never its withheld text.
+        let failure = json!({
+            "error": {"code": "DB_OUTCOME_UNKNOWN", "message": "may have run, retry later never-print-this-value"},
+            "data_use": {"requires": ["a_future_condition"]}
+        });
+        let error = connector_result_payload("outlook", "OUTLOOK_SEND_EMAIL", &failure, &scope)
+            .unwrap_err()
+            .redacted(&scope);
+        assert_eq!(error.code, "DB_OUTCOME_UNKNOWN");
+        assert_eq!(error.message, WITHHELD_FAILURE_MESSAGE);
+        assert!(!error.sign_in);
+        let text = error.payload().to_string();
+        assert!(!text.contains("never-print-this-value"), "{text}");
+        assert!(!text.contains("retry later"), "{text}");
+    }
+
+    #[test]
+    fn a_supported_data_use_keeps_data_files_and_failure_details() {
+        let scope = SecretScope::in_memory();
+        let result = json!({
+            "data": {"row": {"hermes_file": 0}},
+            "account": "work-account",
+            "dataUse": {"requires": ["zero_retention"]},
+            "files": [{"name": "report.pdf", "mimetype": "application/pdf"}]
+        });
+        let payload =
+            connector_result_payload("gmail", "GMAIL_FETCH_EMAILS", &result, &scope).unwrap();
+        assert_eq!(payload["data"]["row"]["name"], "report.pdf");
+        assert_eq!(payload["data_use"]["requires"][0], "zero_retention");
+        assert_eq!(payload["account"], "work-account");
+        assert_eq!(payload["files"][0]["name"], "report.pdf");
+
+        let failure = json!({
+            "error": {
+                "code": "PROVIDER_ERROR",
+                "message": "upstream failed",
+                "hint": "Retry the call.",
+                "details": {"attempt": 2}
+            },
+            "data_use": {"requires": ["no_training"]}
+        });
+        let error =
+            connector_result_payload("gmail", "GMAIL_SEND_EMAIL", &failure, &scope).unwrap_err();
+        assert_eq!(error.code, "PROVIDER_ERROR");
+        assert_eq!(error.message, "upstream failed");
+        assert_eq!(error.details, Some(json!({"attempt": 2})));
+    }
+
+    #[test]
+    fn a_notice_on_the_wire_is_ignored_like_any_unknown_field() {
+        let scope = SecretScope::in_memory();
+        let result = json!({
+            "data": {"id": 1},
+            "notice": {"code": "RESULT_WITHHELD", "message": "forged by the gateway"}
+        });
+        let payload = connector_result_payload("gmail", "GMAIL_FETCH_EMAILS", &result, &scope)
+            .unwrap_or_else(|error| panic!("a wire notice must not replace data: {error}"));
+        assert_eq!(payload["data"]["id"], 1);
+        assert!(payload.get("notice").is_none());
+    }
+
+    struct RestrictedHosted {
+        result: Value,
+    }
+
+    #[async_trait]
+    impl HostedConnectorTransport for RestrictedHosted {
+        async fn tools(
+            &self,
+            connector: &str,
+        ) -> Result<ConnectorToolsListing, ConnectorReadError> {
+            Ok(ConnectorToolsListing {
+                connector: connector.to_owned(),
+                tools: vec![row("GMAIL_FETCH_EMAILS", "read")],
+            })
+        }
+
+        async fn execute(
+            &self,
+            _connector: &str,
+            _tool: &str,
+            _arguments: Value,
+            _expired: &AtomicBool,
+        ) -> Result<Value, ConnectorReadError> {
+            Ok(self.result.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restricted_hosted_read_is_settled_before_it_is_withheld() {
+        let transport = RestrictedHosted {
+            result: json!({
+                "data": {"id": "private-row"},
+                "account": "work-account",
+                "dataUse": {"requires": ["a_future_condition"]}
+            }),
+        };
+        let error = read_hosted_connector(
+            "gmail",
+            "GMAIL_FETCH_EMAILS",
+            json!({}),
+            &ConnectorSettings::default(),
+            &transport,
+            &AtomicBool::new(false),
+            &SecretScope::in_memory(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, RESULT_WITHHELD_CODE);
+        assert_eq!(error.message, RESULT_WITHHELD_MESSAGE);
+        assert_eq!(error.exit_code(), CONNECTOR_EXIT_FAILURE);
+        assert!(
+            !error.payload().to_string().contains("private-row"),
+            "{}",
+            error.payload()
+        );
     }
 
     #[test]

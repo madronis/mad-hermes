@@ -713,10 +713,7 @@ impl SkillManager {
         // Load discovery drops a revoked install before names are resolved so
         // it cannot shadow another skill. Configuration discovery keeps the row
         // for its notice and deduplicates only by load name plus real folder.
-        let revocations = self
-            .home_skills_dir
-            .parent()
-            .map(crate::revoked::InstalledRevocations::new);
+        let revocations = self.installed_revocations();
         let mut best: BTreeMap<(String, String), SkillRecord> = BTreeMap::new();
         // Only roots that exist on disk participate in the budget, so a tail
         // of configured-but-missing roots cannot dilute the shares of the
@@ -755,7 +752,7 @@ impl SkillManager {
                 attempt_limit,
                 walk_limit,
                 |record| {
-                    if !configuration && record_is_revoked(revocations.as_ref(), &record) {
+                    if !configuration && record_is_revoked(&revocations, &record) {
                         return true;
                     }
                     insert_discovered_record(&mut best, record, configuration);
@@ -780,7 +777,7 @@ impl SkillManager {
                     attempt_limit,
                     walk_limit,
                     |record| {
-                        if !configuration && record_is_revoked(revocations.as_ref(), &record) {
+                        if !configuration && record_is_revoked(&revocations, &record) {
                             return true;
                         }
                         let is_new = !best.contains_key(&discovery_key(&record, configuration));
@@ -873,7 +870,8 @@ impl SkillManager {
 
     /// Discover skills while omitting names from a possibly-`null` disabled list.
     ///
-    /// A `None` list is treated identically to an empty list.
+    /// A `None` list is treated identically to an empty list. Revoked skills
+    /// are already dropped by discovery, so they are not scanned again here.
     ///
     /// # Errors
     ///
@@ -882,7 +880,7 @@ impl SkillManager {
         &self,
         disabled: Option<&[String]>,
     ) -> HermesResult<Vec<SkillRecord>> {
-        let mut records = self.filter_revoked(self.discover()?);
+        let mut records = self.discover()?;
         records.retain(|record| {
             !crate::catalog::name_is_disabled(disabled, &record.name, record.category.as_deref())
         });
@@ -926,19 +924,23 @@ impl SkillManager {
         self.home_skills_dir.parent()
     }
 
+    /// The revocation view over this registry's skills tree.
+    ///
+    /// A tree that sits under no profile home is still judged by the shipped
+    /// list: the view is never skipped for want of a home.
+    pub(crate) fn installed_revocations(&self) -> crate::revoked::InstalledRevocations {
+        match self.home_root() {
+            Some(home) => crate::revoked::InstalledRevocations::new(home),
+            None => crate::revoked::InstalledRevocations::without_home(&self.home_skills_dir),
+        }
+    }
+
     /// Why `record` must not load, else [`None`]. A hub install is matched
     /// through the lock file that owns its tree; any skill, a hand-copied one
     /// included, also matches by the hash of its files.
     #[must_use]
     pub fn revocation_notice(&self, record: &SkillRecord) -> Option<String> {
-        let home = self.home_root()?;
-        let revocations = crate::revoked::InstalledRevocations::new(home);
-        revocations.notice(&record.path).or_else(|| {
-            record
-                .path
-                .parent()
-                .and_then(|directory| revocations.hash_refusal(directory))
-        })
+        record_revocation_notice(&self.installed_revocations(), record)
     }
 
     /// Why a skill currently named `name` must not load, else [`None`].
@@ -955,19 +957,10 @@ impl SkillManager {
     /// listed by content hash.
     #[must_use]
     pub fn filter_revoked(&self, records: Vec<SkillRecord>) -> Vec<SkillRecord> {
-        let Some(home) = self.home_root() else {
-            return records;
-        };
-        let revocations = crate::revoked::InstalledRevocations::new(home);
+        let revocations = self.installed_revocations();
         records
             .into_iter()
-            .filter(|record| {
-                revocations.notice(&record.path).is_none()
-                    && record
-                        .path
-                        .parent()
-                        .is_none_or(|directory| revocations.hash_refusal(directory).is_none())
-            })
+            .filter(|record| record_revocation_notice(&revocations, record).is_none())
             .collect()
     }
 
@@ -1161,10 +1154,7 @@ impl SkillManager {
     /// document is read fresh. Root precedence and equal-precedence
     /// shallowest-then-lexical path ties match full discovery.
     fn find_declared_skill(&self, name: &str) -> HermesResult<Option<SkillRecord>> {
-        let revocations = self
-            .home_skills_dir
-            .parent()
-            .map(crate::revoked::InstalledRevocations::new);
+        let revocations = self.installed_revocations();
         let mut best: Option<SkillRecord> = None;
         for (source, root) in &self.roots {
             let effective = effective_root(root);
@@ -1240,7 +1230,7 @@ impl SkillManager {
                 if record.name != name {
                     continue;
                 }
-                if record_is_revoked(revocations.as_ref(), &record) {
+                if record_is_revoked(&revocations, &record) {
                     continue;
                 }
                 let replace = best
@@ -1282,13 +1272,13 @@ impl SkillManager {
     /// Results are ranked by relevance score (exact name > name prefix > name
     /// substring > tag > trigger > category > description) with ties broken by
     /// name so the ordering is deterministic. An empty query returns all
-    /// skills in name order.
+    /// skills in name order. Revoked skills are already dropped by discovery.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] if discovery fails.
     pub fn search(&self, query: &str) -> HermesResult<Vec<SkillRecord>> {
-        let records = self.filter_revoked(self.discover()?);
+        let records = self.discover()?;
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return Ok(records);
@@ -1767,13 +1757,14 @@ impl SkillManager {
     /// The index lists at most `max_items` skills (sorted by name) with their
     /// tags and a one-line description. It deliberately excludes volatile data
     /// (paths, digests, timestamps) so repeated renders are byte-identical and
-    /// prompt caches stay valid.
+    /// prompt caches stay valid. Revoked skills are already dropped by
+    /// discovery.
     ///
     /// # Errors
     ///
     /// Returns a [`HermesError`] if discovery fails.
     pub fn render_catalog_index(&self, max_items: usize) -> HermesResult<String> {
-        let records = self.filter_revoked(self.discover()?);
+        let records = self.discover()?;
         let total = records.len();
         let mut index = format!("## Skills ({total})\n");
         for record in records.iter().take(max_items) {
@@ -2186,19 +2177,29 @@ impl SkillManager {
     }
 }
 
-/// Whether discovery must drop `record`: a revoked hub install or hand copy
-/// keeps its files but takes no name.
+/// Why `record` must not load: a revoked hub install or hand copy keeps its
+/// files but takes no name.
+///
+/// A hub install is matched through the lock file that owns its tree; any
+/// skill, a hand-copied one included, also matches by the hash of its files.
+pub(crate) fn record_revocation_notice(
+    revocations: &crate::revoked::InstalledRevocations,
+    record: &SkillRecord,
+) -> Option<String> {
+    revocations.notice(&record.path).or_else(|| {
+        record
+            .path
+            .parent()
+            .and_then(|directory| revocations.hash_refusal(directory))
+    })
+}
+
+/// Whether discovery must drop `record` (see [`record_revocation_notice`]).
 fn record_is_revoked(
-    revocations: Option<&crate::revoked::InstalledRevocations>,
+    revocations: &crate::revoked::InstalledRevocations,
     record: &SkillRecord,
 ) -> bool {
-    revocations.is_some_and(|revocations| {
-        revocations.notice(&record.path).is_some()
-            || record
-                .path
-                .parent()
-                .is_some_and(|directory| revocations.hash_refusal(directory).is_some())
-    })
+    record_revocation_notice(revocations, record).is_some()
 }
 
 fn discovery_key(record: &SkillRecord, configuration: bool) -> (String, String) {

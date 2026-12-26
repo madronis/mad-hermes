@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::detached::{DetachedDeliveryOutcome, DetachedDeliveryRequest, DetachedDisplayKind};
-use crate::server::RuntimeState;
+use crate::server::{RuntimeState, normalize_session_turn_started_at, now_epoch_seconds};
 use crate::transports::{MAX_OUTBOX_PENDING, OutboundEnqueueError, OutboundPlatformMessage};
 
 /// Maximum JSON request body accepted by dashboard mutation routes.
@@ -1172,6 +1172,10 @@ fn annotated_cron_job(
     value
 }
 
+/// Redact the free-form text fields of one dashboard session.
+///
+/// Numeric fields, including the normalized `turn_started_at` clock, are
+/// preserved unchanged so the dashboard sees the exact epoch the store issued.
 fn redact_session_metadata(
     session: &mut hermes_core::SessionMetadata,
     gateway_secrets: Option<&SecretScope>,
@@ -2575,7 +2579,9 @@ async fn list_sessions(
     .await;
     match sessions {
         Ok(mut sessions) => {
+            let now = now_epoch_seconds();
             for session in &mut sessions {
+                normalize_session_turn_started_at(&state, session, now);
                 redact_session_metadata(session, gateway_secrets, profile_secrets);
             }
             Json(SessionsResponse { sessions }).into_response()
@@ -2603,6 +2609,7 @@ async fn get_session(
     .await;
     match session {
         Ok(Some(mut session)) => {
+            normalize_session_turn_started_at(&state, &mut session, now_epoch_seconds());
             redact_session_metadata(&mut session, gateway_secrets, profile_secrets);
             Json(json!({ "session": session })).into_response()
         }
@@ -2730,6 +2737,7 @@ async fn fork_session(
     .await;
     match forked {
         Ok(mut session) => {
+            normalize_session_turn_started_at(&state, &mut session, now_epoch_seconds());
             redact_session_metadata(&mut session, gateway_secrets, profile_secrets);
             (StatusCode::CREATED, Json(json!({ "session": session }))).into_response()
         }
@@ -3433,6 +3441,8 @@ async fn run_job_now_response(
                 summary,
             } = record;
             let summary = redact_cleaned_text(&summary, gateway_secrets, profile_secrets);
+            let diagnostic_run_id = run_id;
+            let diagnostic_job_id = job_id.clone();
             (
                 StatusCode::OK,
                 Json(json!({
@@ -3443,16 +3453,23 @@ async fn run_job_now_response(
                         "finished_at": finished_at,
                         "status": status,
                         "summary": summary
+                    },
+                    "diagnostics": {
+                        "executor": "attached",
+                        "dispatched": true,
+                        "job_id": diagnostic_job_id,
+                        "run_id": diagnostic_run_id
                     }
                 })),
             )
                 .into_response()
         }
-        Err(error) => job_run_failure(&error, gateway_secrets, profile_secrets),
+        Err(error) => job_run_failure(id, &error, gateway_secrets, profile_secrets),
     }
 }
 
 fn job_run_failure(
+    id: &str,
     error: &HermesError,
     gateway_secrets: Option<&SecretScope>,
     profile_secrets: Option<&SecretScope>,
@@ -3466,10 +3483,19 @@ fn job_run_failure(
         HermesError::Validation(_) => {
             crate::server::error_response(StatusCode::BAD_REQUEST, "Invalid request")
         }
-        HermesError::Tool(_) => crate::server::error_response(
+        HermesError::Tool(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "Cron scheduler executor is unavailable",
-        ),
+            Json(json!({
+                "error": "Cron scheduler executor is unavailable",
+                "code": "cron_executor_unattached",
+                "diagnostics": {
+                    "executor": "unattached",
+                    "dispatched": false,
+                    "job_id": id
+                }
+            })),
+        )
+            .into_response(),
         HermesError::Conflict(_) => crate::server::error_response(StatusCode::CONFLICT, "Conflict"),
         HermesError::Timeout(_) => crate::server::error_response(
             StatusCode::GATEWAY_TIMEOUT,
@@ -4454,7 +4480,7 @@ mod tests {
 
     use super::*;
     use crate::server::{
-        CompactSummary, EventSender, GatewayAgent, TestRouterOptions, TurnOutput,
+        CompactSummary, EventSender, GatewayAgent, TestRouterOptions, TurnControls, TurnOutput,
         build_router_for_test_with_options,
     };
 
@@ -4490,6 +4516,7 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
@@ -4595,6 +4622,7 @@ mod tests {
         session: SessionMetadata,
         home: TempDir,
         store: Arc<StateStore>,
+        controls: Arc<TurnControls>,
         pairing: Arc<Mutex<PairingGate>>,
         server: JoinHandle<()>,
     }
@@ -4643,7 +4671,7 @@ mod tests {
         let pairing = Arc::new(Mutex::new(
             PairingGate::new(b"dashboard-test-pairing").unwrap(),
         ));
-        let (router, _, _) = build_router_for_test_with_options(
+        let (router, _, controls) = build_router_for_test_with_options(
             Arc::new(DashboardAgent),
             Arc::clone(&pairing),
             TestRouterOptions {
@@ -4666,6 +4694,7 @@ mod tests {
             session,
             home,
             store,
+            controls,
             pairing,
             server,
         }
@@ -4689,7 +4718,7 @@ mod tests {
         let pairing = Arc::new(Mutex::new(
             PairingGate::new(b"dashboard-public-status-pairing").unwrap(),
         ));
-        let (router, _, _) = build_router_for_test_with_options(
+        let (router, _, controls) = build_router_for_test_with_options(
             Arc::new(DashboardAgent),
             Arc::clone(&pairing),
             TestRouterOptions {
@@ -4713,6 +4742,7 @@ mod tests {
             session,
             home,
             store,
+            controls,
             pairing,
             server,
         }
@@ -6998,6 +7028,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(no_executor.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let diagnostics: Value = no_executor.json().await.unwrap();
+        assert_eq!(diagnostics["code"], "cron_executor_unattached");
+        assert_eq!(diagnostics["diagnostics"]["executor"], "unattached");
+        assert_eq!(diagnostics["diagnostics"]["dispatched"], false);
+        assert_eq!(diagnostics["diagnostics"]["job_id"], "dashboard-job");
 
         std::fs::write(fixture.home.path().join(".managed"), b"managed").unwrap();
         let managed = client
@@ -7062,6 +7097,10 @@ mod tests {
         assert_eq!(value["run"]["job_id"], "dashboard-job");
         assert_eq!(value["run"]["status"], "success");
         assert_eq!(value["run"]["summary"], "completed with token [REDACTED]");
+        assert_eq!(value["diagnostics"]["executor"], "attached");
+        assert_eq!(value["diagnostics"]["dispatched"], true);
+        assert_eq!(value["diagnostics"]["job_id"], "dashboard-job");
+        assert_eq!(value["diagnostics"]["run_id"], value["run"]["id"]);
         server.abort();
     }
 
@@ -7269,7 +7308,7 @@ mod tests {
         options.bearer_token = bearer_token.map(|token| Zeroizing::new(token.to_owned()));
         options.store = Some(Arc::clone(&store));
         options.hermes_home = attach_home.then(|| home.path().to_path_buf());
-        let (router, _, _) =
+        let (router, _, controls) =
             build_router_for_test_with_options(agent, Arc::clone(&pairing), options).unwrap();
         let (base, server) = spawn_router(router).await;
         DashboardFixture {
@@ -7277,6 +7316,7 @@ mod tests {
             session,
             home,
             store,
+            controls,
             pairing,
             server,
         }
@@ -9839,5 +9879,212 @@ mod tests {
         fixture.server.abort();
         bare.server.abort();
         no_root.server.abort();
+    }
+
+    fn dashboard_session_with(
+        id: &str,
+        title: &str,
+        cwd: &str,
+        updated_at: OffsetDateTime,
+        turn_started_at: Option<f64>,
+    ) -> SessionMetadata {
+        let mut session = test_session();
+        session.id = SessionId(id.to_owned());
+        session.title = title.to_owned();
+        session.cwd = cwd.to_owned();
+        session.created_at = updated_at;
+        session.updated_at = updated_at;
+        session.turn_started_at = turn_started_at;
+        session
+    }
+
+    fn dashboard_session_row<'a>(payload: &'a Value, id: &str) -> Option<&'a Value> {
+        payload
+            .get("sessions")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+            })
+    }
+
+    fn assert_dashboard_epoch(slot: Option<&Value>, expected: f64) {
+        assert!(
+            slot.and_then(Value::as_f64)
+                .is_some_and(|value| (value - expected).abs() < 1e-6),
+            "expected epoch {expected}, got {slot:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_sessions_report_turn_started_at() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let (_cancel, active) = fixture.controls.begin(fixture.session.id.clone())?;
+        let expected = active.started_at();
+        let client = test_client();
+        let listed: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let row = dashboard_session_row(&listed, fixture.session.id.as_str())
+            .ok_or_else(|| std::io::Error::other("session missing from dashboard list"))?;
+        assert_dashboard_epoch(row.get("turn_started_at"), expected);
+        drop(active);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_session_detail_reports_turn_started_at()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let (_cancel, active) = fixture.controls.begin(fixture.session.id.clone())?;
+        let expected = active.started_at();
+        let client = test_client();
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                fixture.session.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let session = detail
+            .get("session")
+            .ok_or_else(|| std::io::Error::other("dashboard detail missing session object"))?;
+        assert_dashboard_epoch(session.get("turn_started_at"), expected);
+        drop(active);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_idle_session_reports_null() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let client = test_client();
+        let listed: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let row = dashboard_session_row(&listed, fixture.session.id.as_str())
+            .ok_or_else(|| std::io::Error::other("idle session missing from dashboard list"))?;
+        assert!(row.get("turn_started_at").is_some_and(Value::is_null));
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                fixture.session.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(
+            detail
+                .get("session")
+                .and_then(|session| session.get("turn_started_at"))
+                .is_some_and(Value::is_null)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_dead_turn_clock_is_hidden() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = dashboard_fixture().await;
+        let dead_start = 1_790_000_000.0;
+        let dead = dashboard_session_with(
+            "dashboard-dead-clock",
+            "Dead clock session",
+            "/workspace",
+            OffsetDateTime::now_utc() - Duration::seconds(301),
+            Some(dead_start),
+        );
+        fixture.store.create_session(&dead)?;
+        let client = test_client();
+        let listed: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let row = dashboard_session_row(&listed, dead.id.as_str())
+            .ok_or_else(|| std::io::Error::other("dead-clock session missing from list"))?;
+        assert!(row.get("turn_started_at").is_some_and(Value::is_null));
+        let detail: Value = client
+            .get(format!(
+                "{}/api/sessions/{}",
+                fixture.base,
+                dead.id.as_str()
+            ))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(
+            detail
+                .get("session")
+                .and_then(|session| session.get("turn_started_at"))
+                .is_some_and(Value::is_null)
+        );
+        let stored = fixture.store.session_turn_started_at(&dead.id)?;
+        assert!(stored.is_some_and(|value| (value - dead_start).abs() < 1e-6));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dashboard_redaction_keeps_the_numeric_clock() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let secret = "dashboard-clock-secret-84c1";
+        let fixture = dashboard_fixture_with_config(
+            Some("dashboard-token"),
+            Some(secret),
+            true,
+            GatewayConfig::default(),
+        )
+        .await;
+        let leaky = dashboard_session_with(
+            "dashboard-redaction-clock",
+            &format!("title {secret}"),
+            &format!("/host/{secret}"),
+            OffsetDateTime::now_utc(),
+            None,
+        );
+        fixture.store.create_session(&leaky)?;
+        let (_cancel, active) = fixture.controls.begin(leaky.id.clone())?;
+        let expected = active.started_at();
+        let client = test_client();
+        let listed: Value = client
+            .get(format!("{}/api/sessions", fixture.base))
+            .bearer_auth("dashboard-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(!listed.to_string().contains(secret));
+        let row = dashboard_session_row(&listed, leaky.id.as_str())
+            .ok_or_else(|| std::io::Error::other("redacted session missing from list"))?;
+        assert!(
+            row.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|title| !title.contains(secret))
+        );
+        assert!(
+            row.get("cwd")
+                .and_then(Value::as_str)
+                .is_some_and(|cwd| !cwd.contains(secret))
+        );
+        assert_dashboard_epoch(row.get("turn_started_at"), expected);
+        drop(active);
+        Ok(())
     }
 }

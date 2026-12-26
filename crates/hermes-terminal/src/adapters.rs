@@ -1871,6 +1871,23 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    fn set_test_dir_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            panic!("test directory is missing: {}", path.display());
+        };
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(mode);
+        if let Err(error) = std::fs::set_permissions(path, permissions) {
+            panic!(
+                "failed to set mode {mode:o} on test directory {}: {error}",
+                path.display()
+            );
+        }
+    }
+
     fn request(command: &str) -> ExecRequest {
         ExecRequest {
             command: command.to_owned(),
@@ -2226,8 +2243,10 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let workspace = tempdir().unwrap();
+        set_test_dir_mode(workspace.path(), 0o700);
         let sub = workspace.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
+        set_test_dir_mode(&sub, 0o755);
         let outside = workspace.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
 
@@ -2257,6 +2276,8 @@ mod tests {
         let parent = workspace.path().join("parent");
         let nested = parent.join("sub");
         std::fs::create_dir_all(&nested).unwrap();
+        set_test_dir_mode(&parent, 0o755);
+        set_test_dir_mode(&nested, 0o755);
         let other_parent = workspace.path().join("other_parent");
         std::fs::create_dir_all(other_parent.join("sub")).unwrap();
         let drift_terminal = DockerTerminal::new("alpine:3.20")
@@ -2278,8 +2299,10 @@ mod tests {
     #[test]
     fn docker_workspace_mount_blocks_trailing_slash_symlinks_quotes_and_blocklist_variants() {
         let workspace = tempdir().unwrap();
+        set_test_dir_mode(workspace.path(), 0o700);
         let project = workspace.path().join("project");
         std::fs::create_dir(&project).unwrap();
+        set_test_dir_mode(&project, 0o755);
         let canonical = std::fs::canonicalize(&project).unwrap();
 
         // Legitimate directory with trailing slash still canonicalizes cleanly.
@@ -2548,6 +2571,7 @@ mod tests {
     #[test]
     fn docker_workspace_mount_refuses_codex_home_auth_and_allows_project_files() {
         let workspace = tempdir().unwrap();
+        set_test_dir_mode(workspace.path(), 0o700);
         let home = workspace.path().join("home");
         let codex = home.join(".codex");
         std::fs::create_dir_all(&codex).unwrap();
@@ -2560,6 +2584,7 @@ mod tests {
 
         let project = workspace.path().join("project");
         std::fs::create_dir(&project).unwrap();
+        set_test_dir_mode(&project, 0o755);
         std::fs::write(project.join("auth.json"), b"{}").unwrap();
         std::fs::write(project.join("report.json"), b"{}").unwrap();
         let canonical = std::fs::canonicalize(&project).unwrap();
@@ -2733,8 +2758,10 @@ mod tests {
         );
 
         let workspace = tempdir().unwrap();
+        set_test_dir_mode(workspace.path(), 0o700);
         let project = workspace.path().join("project");
         std::fs::create_dir(&project).unwrap();
+        set_test_dir_mode(&project, 0o755);
         let mounted = DockerTerminal::new("alpine:3.20")
             .with_workspace_mount(&project, true)
             .unwrap();
@@ -2755,8 +2782,10 @@ mod tests {
     #[test]
     fn docker_boundary_facts_fail_closed_when_mount_source_carries_separators() {
         let workspace = tempdir().unwrap();
+        set_test_dir_mode(workspace.path(), 0o700);
         let project = workspace.path().join("project");
         std::fs::create_dir(&project).unwrap();
+        set_test_dir_mode(&project, 0o755);
 
         // Construction validation keeps separators out of every mount source,
         // so reaching this state requires mutating the field directly: a colon
@@ -2823,8 +2852,10 @@ mod tests {
     #[test]
     fn docker_boundary_facts_report_the_workspace_mount_and_host_access() {
         let workspace = tempdir().unwrap();
+        set_test_dir_mode(workspace.path(), 0o700);
         let project = workspace.path().join("project");
         std::fs::create_dir(&project).unwrap();
+        set_test_dir_mode(&project, 0o755);
 
         for read_only in [true, false] {
             let terminal = DockerTerminal::new("alpine:3.20")
@@ -3621,8 +3652,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let workspace = tempdir().unwrap();
+        set_test_dir_mode(workspace.path(), 0o755);
         let project = workspace.path().join("project");
         std::fs::create_dir(&project).unwrap();
+        set_test_dir_mode(&project, 0o755);
         let terminal = DockerTerminal::new("alpine:3.20")
             .with_workspace_mount(&project, true)
             .unwrap();
@@ -3671,6 +3704,7 @@ mod tests {
         let parent = workspace.path().join("parent");
         let project = parent.join("project");
         std::fs::create_dir_all(&project).unwrap();
+        set_test_dir_mode(&parent, 0o755);
         let mut project_permissions = std::fs::metadata(&project).unwrap().permissions();
         project_permissions.set_mode(0o755);
         std::fs::set_permissions(&project, project_permissions).unwrap();

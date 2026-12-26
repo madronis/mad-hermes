@@ -279,7 +279,11 @@ pub struct RevocationCandidate<'a> {
 
 /// One hub lock record, read from either lock layout this build understands:
 /// the shared `.hub/lock.json` (`installed`) or `skills.lock.json` (`skills`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The derived ordering compares the name first and the provenance after it,
+/// so records sorted by it keep one skill's variants together and always in
+/// the same order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LockRecord {
     /// Installed skill name.
     pub name: String,
@@ -355,6 +359,24 @@ impl RevocationList {
         entries.extend(read_feed_file(&saved_feed_path(home)));
         for extra in extra_homes {
             if *extra != home {
+                entries.extend(read_feed_file(&saved_feed_path(extra)));
+            }
+        }
+        Self { entries }
+    }
+
+    /// The shipped list plus the saved copy of every distinct profile home.
+    ///
+    /// A tree that sits under no profile home (`home` is [`None`]) reads no
+    /// saved copy at all; the shipped list still applies to it.
+    #[must_use]
+    fn for_homes(home: Option<&Path>, extra_homes: &[PathBuf]) -> Self {
+        let mut entries = bundled_revocations().to_vec();
+        if let Some(home) = home {
+            entries.extend(read_feed_file(&saved_feed_path(home)));
+        }
+        for extra in extra_homes {
+            if Some(extra.as_path()) != home {
                 entries.extend(read_feed_file(&saved_feed_path(extra)));
             }
         }
@@ -955,25 +977,24 @@ pub fn bundle_content_hash(skill_markdown: &[u8], extras: &[(String, Vec<u8>)]) 
 
 /// The short content digest of one skill directory (or one skill file), or
 /// [`None`] when it cannot be read within the bounds.
+///
+/// Only plain regular files take part. A symbolic link, a Windows reparse
+/// point, a FIFO, a socket, or a device anywhere in the tree leaves the digest
+/// unavailable instead of being opened: a link would name a file outside the
+/// tree, and opening a FIFO or device can block for as long as the caller
+/// waits. Every file is opened without following a link, checked to be
+/// regular on the opened handle, and read under one shared byte budget.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn content_hash(skill_path: &Path) -> Option<String> {
     let mut hasher = Sha256::new();
     let metadata = std::fs::symlink_metadata(skill_path).ok()?;
+    if redirects_like_link(&metadata) {
+        return None;
+    }
     if metadata.is_file() {
-        let (file, file_metadata) =
-            open_regular_nofollow(skill_path, "skill file", false).ok()??;
-        if file_metadata.len() > MAX_HASH_TOTAL_BYTES {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_HASH_TOTAL_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > MAX_HASH_TOTAL_BYTES {
-            return None;
-        }
-        hasher.update(bytes);
+        let bytes = read_hashable_file(skill_path, MAX_HASH_TOTAL_BYTES)?;
+        hasher.update(&bytes);
         let digest = hasher.finalize();
         return Some(short_digest(&digest));
     }
@@ -991,25 +1012,30 @@ pub fn content_hash(skill_path: &Path) -> Option<String> {
             continue;
         }
         let file_type = entry.file_type();
+        if file_type.is_symlink() {
+            return None;
+        }
         if file_type.is_dir() {
+            #[cfg(windows)]
+            {
+                // A junction or mount point is a directory to the walker and
+                // leads out of the tree.
+                let linked = std::fs::symlink_metadata(entry.path())
+                    .is_ok_and(|metadata| is_reparse_point(&metadata));
+                if linked {
+                    return None;
+                }
+            }
             continue;
         }
-        // A linked file is hashed through its target, as the installer and
-        // scanner hash the same bundle; a link that leads nowhere, or to a
-        // directory, is skipped.
-        let metadata = if file_type.is_symlink() {
-            let Ok(metadata) = std::fs::metadata(entry.path()) else {
-                continue;
-            };
-            metadata
-        } else {
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            metadata
-        };
+        if !file_type.is_file() {
+            return None;
+        }
+        // The size pre-check bounds the file count and the work ahead; the
+        // bytes read are bounded again by the shared budget below.
+        let metadata = entry.metadata().ok()?;
         if !metadata.is_file() {
-            continue;
+            return None;
         }
         if files.len() >= MAX_HASH_FILES {
             return None;
@@ -1027,27 +1053,55 @@ pub fn content_hash(skill_path: &Path) -> Option<String> {
     // files cannot exceed the per-skill cap the directory pre-check enforces.
     let mut remaining = MAX_HASH_TOTAL_BYTES;
     for (relative, path) in files {
+        let bytes = read_hashable_file(&path, remaining)?;
         hasher.update(relative.as_bytes());
         hasher.update([0_u8]);
-        let linked = std::fs::symlink_metadata(&path)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink());
-        let file = if linked {
-            std::fs::File::open(&path).ok()?
-        } else {
-            open_regular_nofollow(&path, "skill file", false).ok()??.0
-        };
-        let mut bytes = Vec::new();
-        file.take(remaining.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > remaining {
-            return None;
-        }
-        remaining = remaining.saturating_sub(bytes.len() as u64);
         hasher.update(&bytes);
+        remaining = remaining.saturating_sub(bytes.len() as u64);
     }
     let digest = hasher.finalize();
     Some(short_digest(&digest))
+}
+
+/// Read one plain regular file for hashing, keeping it within `limit` bytes.
+///
+/// The file is opened without following a link and must be regular on the
+/// opened handle itself, so an entry swapped between the listing and the open
+/// is refused rather than read.
+fn read_hashable_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let (file, metadata) = open_regular_nofollow(path, "skill file", false).ok()??;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// Whether an entry is a link the digest must refuse: a symbolic link
+/// everywhere, and on Windows any other reparse point (an NTFS junction or
+/// mount point) as well.
+fn redirects_like_link(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink() || is_reparse_point(metadata)
+}
+
+/// Whether a Windows entry is a reparse point; never elsewhere.
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 fn relative_slash_path(path: &Path) -> Option<String> {
@@ -1180,21 +1234,37 @@ fn is_reserved_device_name(name: &str) -> bool {
     })
 }
 
+/// The distinct records of the lock files that own one skills tree.
+///
+/// Two layouts in one file, or two lock files for one tree, may name a skill
+/// with different provenance. Each distinct record still names the install, so
+/// each is matched and the strictest match decides; nothing is overwritten.
+/// A record is told apart by its whole content, so the same row read twice is
+/// one record. The set keeps them sorted: one lookup places each row, and the
+/// order in which the layouts or the files named them never changes the
+/// result.
+type LockRecords = BTreeSet<LockRecord>;
+
 /// Read every record of one hub lock file, supporting both the shared
 /// `.hub/lock.json` layout and this build's `skills.lock.json` layout.
+///
+/// Both layouts may name one skill. Every distinct record is kept and matched
+/// on its own, so a later row never hides an earlier one that names a
+/// revoked source; identical rows are returned once. The records come back
+/// sorted by name and then by provenance (see [`LockRecord`]).
 #[must_use]
 pub fn read_lock_records(lock_path: &Path) -> Vec<LockRecord> {
     let Some(document) = read_lock_document(lock_path) else {
         return Vec::new();
     };
-    let mut records: BTreeMap<String, LockRecord> = BTreeMap::new();
+    let mut records = LockRecords::default();
     if let Some(installed) = document
         .get("installed")
         .and_then(serde_json::Value::as_object)
     {
         for (name, record) in installed {
             if let Some(record) = shared_lock_record(name, record) {
-                records.insert(name.clone(), record);
+                records.insert(record);
             }
         }
     }
@@ -1204,11 +1274,11 @@ pub fn read_lock_records(lock_path: &Path) -> Vec<LockRecord> {
     {
         for (name, record) in skills {
             if let Some(record) = cli_lock_record(name, record) {
-                records.insert(name.clone(), record);
+                records.insert(record);
             }
         }
     }
-    records.into_values().collect()
+    records.into_iter().collect()
 }
 
 fn read_lock_document(lock_path: &Path) -> Option<serde_json::Value> {
@@ -1319,7 +1389,11 @@ enum FolderIdentity {
 #[derive(Debug)]
 #[allow(clippy::type_complexity)]
 pub struct InstalledRevocations {
-    home: PathBuf,
+    /// The profile home whose saved online copy applies. [`None`] for a tree
+    /// that sits under no profile home: no saved copy is read for it, and the
+    /// shipped list still applies.
+    home: Option<PathBuf>,
+    /// The skills tree this view reports installs for.
     own: PathBuf,
     lists: RevocationList,
     real_cache: RefCell<BTreeMap<PathBuf, PathBuf>>,
@@ -1335,10 +1409,24 @@ impl InstalledRevocations {
     /// Build the view of revoked installs under `home`.
     #[must_use]
     pub fn new(home: &Path) -> Self {
+        Self::anchored_at(Some(home), home.join("skills"))
+    }
+
+    /// Build the view of a skills tree that sits under no profile home.
+    ///
+    /// No saved online copy is read for it, because no profile owns one. The
+    /// shipped list is never skipped: an install it names is refused wherever
+    /// its tree lives.
+    #[must_use]
+    pub fn without_home(skills_tree: &Path) -> Self {
+        Self::anchored_at(None, skills_tree.to_path_buf())
+    }
+
+    fn anchored_at(home: Option<&Path>, own: PathBuf) -> Self {
         Self {
-            home: home.to_path_buf(),
-            own: home.join("skills"),
-            lists: RevocationList::load(Some(home)),
+            home: home.map(Path::to_path_buf),
+            own,
+            lists: RevocationList::load(home),
             real_cache: RefCell::new(BTreeMap::new()),
             identity_cache: RefCell::new(BTreeMap::new()),
             ancestor_cache: RefCell::new(BTreeMap::new()),
@@ -1349,10 +1437,11 @@ impl InstalledRevocations {
         }
     }
 
-    /// The home this view was built for.
+    /// The profile home this view was built for, or [`None`] when its skills
+    /// tree sits under none.
     #[must_use]
-    pub fn home(&self) -> &Path {
-        &self.home
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
     }
 
     /// Whether any list names a content digest, so hashing can ever refuse.
@@ -1617,36 +1706,41 @@ impl InstalledRevocations {
                 push_unique(&mut extra_homes, profile.to_path_buf());
             }
         }
-        let extra_refs: Vec<&Path> = extra_homes.iter().map(PathBuf::as_path).collect();
-        let lists = RevocationList::with_saved_lists(&self.home, &extra_refs);
-        let mut records: BTreeMap<String, LockRecord> = BTreeMap::new();
+        let lists = RevocationList::for_homes(self.home.as_deref(), &extra_homes);
+        // Both lock files may name one skill. Every record is kept, so the
+        // stricter provenance is matched instead of being overwritten.
+        let mut records = LockRecords::default();
         for record in read_lock_records(&tree.join(".hub").join("lock.json")) {
-            records.insert(record.name.clone(), record);
+            records.insert(record);
         }
         if let Some(owner) = &owner {
             let lock = owner.join("skills.lock.json");
             if lock != tree.join(".hub").join("lock.json") {
                 for record in read_lock_records(&lock) {
-                    records.insert(record.name.clone(), record);
+                    records.insert(record);
                 }
             }
         }
         let mut found = Vec::new();
-        for (name, record) in records {
+        for record in records {
             let Some(entry) = lists.match_installed(&record) else {
                 continue;
             };
-            let Some(folder) = resolve_install_dir(tree, &name, record.install_path.as_deref())
+            let Some(folder) =
+                resolve_install_dir(tree, &record.name, record.install_path.as_deref())
             else {
                 continue;
             };
             let resolved = self.real(&folder);
-            found.push(InstalledSkill {
-                folder,
-                resolved,
-                name,
-                entry: entry.clone(),
-            });
+            keep_revoked_install(
+                &mut found,
+                InstalledSkill {
+                    folder,
+                    resolved,
+                    name: record.name,
+                    entry: entry.clone(),
+                },
+            );
         }
         let found: Rc<[InstalledSkill]> = Rc::from(found);
         self.install_cache
@@ -1704,6 +1798,23 @@ fn push_unique(items: &mut Vec<PathBuf>, value: PathBuf) {
     }
 }
 
+/// Record one revoked install, keeping one row per skill folder.
+///
+/// Two records may name one folder. The row kept carries the entry that
+/// tells the user what to do, so a warning is never lost to a plainer match.
+fn keep_revoked_install(found: &mut Vec<InstalledSkill>, install: InstalledSkill) {
+    if let Some(existing) = found
+        .iter_mut()
+        .find(|known| known.name == install.name && known.folder == install.folder)
+    {
+        if existing.entry.action.is_empty() && !install.entry.action.is_empty() {
+            existing.entry = install.entry;
+        }
+        return;
+    }
+    found.push(install);
+}
+
 /// `{install folder: what to tell the user}` for every revoked skill installed
 /// under `home`, including one reached through a shared tree.
 #[must_use]
@@ -1712,12 +1823,18 @@ pub fn installed_notices(home: &Path) -> BTreeMap<PathBuf, String> {
 }
 
 /// Why this skill must not load, or empty.
+///
+/// Without a profile home no saved online copy exists to read; the shipped
+/// list still decides, so it is never skipped for want of a home.
 #[must_use]
 pub fn load_refusal(skill_md: &Path, skill_dir: Option<&Path>, home: Option<&Path>) -> String {
-    match home {
-        Some(home) => InstalledRevocations::new(home).load_refusal(skill_md, skill_dir),
-        None => String::new(),
-    }
+    let view = match home {
+        Some(home) => InstalledRevocations::new(home),
+        None => InstalledRevocations::without_home(
+            skill_dir.or_else(|| skill_md.parent()).unwrap_or(skill_md),
+        ),
+    };
+    view.load_refusal(skill_md, skill_dir)
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> HermesResult<()> {
@@ -1752,7 +1869,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> HermesResult<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::fs;
 
@@ -1837,5 +1954,342 @@ mod tests {
             "an existing pass keeps its consistent snapshot"
         );
         assert_eq!(*first_pass.install_lookups.borrow(), first_lookups);
+    }
+
+    /// Write one plain skill folder under `tree` and return its `SKILL.md`.
+    fn write_install(tree: &Path, relative: &str, name: &str) -> PathBuf {
+        let skill_md = tree.join(relative).join("SKILL.md");
+        fs::create_dir_all(skill_md.parent().unwrap()).unwrap();
+        fs::write(
+            &skill_md,
+            format!("---\nname: {name}\ndescription: fixture\n---\nbody\n"),
+        )
+        .unwrap();
+        skill_md
+    }
+
+    fn write_json(path: &Path, document: &serde_json::Value) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, serde_json::to_vec(document).unwrap()).unwrap();
+    }
+
+    fn revoke_repo(home: &Path, repo: &str) {
+        let list = serde_json::json!({
+            "revoked": [{
+                "repo": repo,
+                "reason": "fixture",
+                "date": "2026-12-24"
+            }]
+        });
+        save_feed_bytes(home, &serde_json::to_vec(&list).unwrap()).unwrap();
+    }
+
+    /// One lock row naming `repository` that either lock layout can read.
+    fn provenance_row(repository: &str) -> serde_json::Value {
+        serde_json::json!({
+            "identifier": format!("{repository}/helper"),
+            "lock_identifier": format!("{repository}/helper"),
+            "source": "github",
+            "install_path": "hub/helper",
+            "installed_path": "hub/helper",
+            "download_url": format!("https://github.com/{repository}"),
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_hash_refuses_links_and_never_opens_what_they_name() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().unwrap();
+        let skill = directory.path().join("skill");
+        fs::create_dir_all(skill.join("scripts")).unwrap();
+        fs::write(skill.join("SKILL.md"), b"body").unwrap();
+        fs::write(skill.join("scripts/check.sh"), b"echo ok\n").unwrap();
+        let extras = vec![("scripts/check.sh".to_owned(), b"echo ok\n".to_vec())];
+        let plain = content_hash(&skill).expect("plain files hash");
+        assert_eq!(plain, bundle_content_hash(b"body", &extras));
+
+        // A link to a file outside the tree is not hashed through its target.
+        let outside = directory.path().join("outside.txt");
+        fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, skill.join("leak.txt")).unwrap();
+        assert_eq!(content_hash(&skill), None);
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+
+        // A link to a file inside the tree is refused all the same.
+        fs::remove_file(skill.join("leak.txt")).unwrap();
+        symlink(skill.join("scripts/check.sh"), skill.join("alias.sh")).unwrap();
+        assert_eq!(content_hash(&skill), None);
+
+        // A dangling link and a link to a directory are refused too.
+        fs::remove_file(skill.join("alias.sh")).unwrap();
+        symlink(directory.path().join("missing"), skill.join("dangling")).unwrap();
+        assert_eq!(content_hash(&skill), None);
+        fs::remove_file(skill.join("dangling")).unwrap();
+        symlink(skill.join("scripts"), skill.join("linked-dir")).unwrap();
+        assert_eq!(content_hash(&skill), None);
+        fs::remove_file(skill.join("linked-dir")).unwrap();
+
+        // One skill file named directly must be plain as well.
+        assert!(content_hash(&skill.join("SKILL.md")).is_some());
+        fs::remove_file(skill.join("SKILL.md")).unwrap();
+        symlink(&outside, skill.join("SKILL.md")).unwrap();
+        assert_eq!(content_hash(&skill.join("SKILL.md")), None);
+        assert_eq!(content_hash(&skill), None);
+        fs::remove_file(skill.join("SKILL.md")).unwrap();
+
+        // With every link gone the digest is the plain one again.
+        fs::write(skill.join("SKILL.md"), b"body").unwrap();
+        assert_eq!(content_hash(&skill), Some(plain));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_hash_refuses_a_fifo_instead_of_opening_it() {
+        let directory = tempdir().unwrap();
+        let skill = directory.path().join("skill");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), b"body").unwrap();
+        assert!(content_hash(&skill).is_some());
+        let fifo = skill.join("pipe");
+        let created = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !created {
+            // No `mkfifo` on this host: nothing is left to exercise.
+            return;
+        }
+
+        // Opening a FIFO with no writer blocks, so the digest is taken on a
+        // helper thread and awaited under a bound.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let probed = skill.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(content_hash(&probed));
+        });
+        let hashed = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("hashing a tree with a FIFO must not block");
+        assert_eq!(hashed, None);
+
+        fs::remove_file(&fifo).unwrap();
+        assert!(content_hash(&skill).is_some());
+    }
+
+    #[test]
+    fn every_lock_record_is_matched_so_a_later_row_never_hides_a_revoked_one() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("home");
+        let tree = home.join("skills");
+        let skill_md = write_install(&tree, "hub/helper", "helper");
+        let revoked = provenance_row("evil/pack");
+        let clean = provenance_row("good/pack");
+        let lock = tree.join(".hub/lock.json");
+        // Both layouts name one skill: either order keeps both rows, and the
+        // revoked provenance is matched whichever row comes last.
+        for document in [
+            serde_json::json!({"installed": {"helper": revoked}, "skills": {"helper": clean}}),
+            serde_json::json!({"installed": {"helper": clean}, "skills": {"helper": revoked}}),
+        ] {
+            write_json(&lock, &document);
+            let records = read_lock_records(&lock);
+            assert_eq!(records.len(), 2, "both rows are kept");
+            revoke_repo(&home, "evil/pack");
+            let notice = InstalledRevocations::new(&home).notice(&skill_md);
+            assert!(
+                notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.contains("fixture")),
+                "a clean row must not hide the revoked one: {notice:?}"
+            );
+        }
+
+        // The very same provenance read from both layouts is stored once.
+        let same = serde_json::json!({
+            "installed": {"helper": {
+                "identifier": "good/pack/helper",
+                "source": "github",
+                "install_path": "hub/helper",
+            }},
+            "skills": {"helper": {
+                "lock_identifier": "good/pack/helper",
+                "source": "github",
+                "installed_path": "hub/helper",
+            }},
+        });
+        write_json(&lock, &same);
+        assert_eq!(
+            read_lock_records(&lock).len(),
+            1,
+            "an identical row is not reported twice"
+        );
+
+        // Two lock files for one tree: the file read later must not hide the
+        // earlier match either.
+        let cli_lock = home.join("skills.lock.json");
+        write_json(
+            &cli_lock,
+            &serde_json::json!({"skills": {"helper": provenance_row("evil/pack")}}),
+        );
+        let shared = serde_json::json!({"installed": {
+            "helper": provenance_row("good/pack"),
+            "helper-again": provenance_row("good/pack"),
+        }});
+        write_json(&lock, &shared);
+        assert!(
+            InstalledRevocations::new(&home).notice(&skill_md).is_some(),
+            "the later lock file does not hide the earlier match"
+        );
+        assert_eq!(
+            read_lock_records(&lock).len(),
+            2,
+            "rows for other skills are kept beside the one that matters"
+        );
+    }
+
+    #[test]
+    fn lock_records_come_back_sorted_with_one_row_per_distinct_record() {
+        let directory = tempdir().unwrap();
+        let lock = directory.path().join("lock.json");
+        // One skill named with two provenances keeps both rows, whichever
+        // layout named which, and a row both layouts name identically is
+        // kept once. The records come back sorted by name, then by
+        // provenance.
+        write_json(
+            &lock,
+            &serde_json::json!({
+                "skills": {
+                    "zeta": {
+                        "lock_identifier": "good/pack/zeta",
+                        "source": "github",
+                        "installed_path": "hub/zeta",
+                    },
+                    "alpha": provenance_row("zoo/pack"),
+                },
+                "installed": {
+                    "zeta": {
+                        "identifier": "good/pack/zeta",
+                        "source": "github",
+                        "install_path": "hub/zeta",
+                    },
+                    "alpha": {
+                        "identifier": "evil/pack/alpha",
+                        "source": "github",
+                        "install_path": "hub/alpha",
+                    },
+                },
+            }),
+        );
+        let records = read_lock_records(&lock);
+        let rows: Vec<(&str, &str)> = records
+            .iter()
+            .map(|record| (record.name.as_str(), record.identifier.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("alpha", "evil/pack/alpha"),
+                ("alpha", "zoo/pack/helper"),
+                ("zeta", "good/pack/zeta"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tree_under_no_profile_home_is_still_judged_by_the_shipped_list() {
+        let directory = tempdir().unwrap();
+        let tree = directory.path().join("shared/skills");
+        let bundled = bundled_revocations()
+            .iter()
+            .find(|entry| !entry.repo.is_empty())
+            .cloned()
+            .expect("the shipped list names repositories");
+        let skill_md = write_install(&tree, "hub/helper", "helper");
+        let clean_md = write_install(&tree, "other/clean", "clean");
+        write_json(
+            &tree.join(".hub/lock.json"),
+            &serde_json::json!({"installed": {
+                "helper": {
+                    "identifier": format!("{}/helper", bundled.repo),
+                    "source": "github",
+                    "install_path": "hub/helper",
+                },
+                "clean": {
+                    "identifier": "good/pack/clean",
+                    "source": "github",
+                    "install_path": "other/clean",
+                },
+            }}),
+        );
+
+        let view = InstalledRevocations::without_home(&tree);
+        assert_eq!(view.home(), None);
+        let notice = view
+            .notice(&skill_md)
+            .expect("the shipped list names the install");
+        assert!(notice.contains(&bundled.why()), "{notice}");
+        assert!(
+            load_refusal(&skill_md, skill_md.parent(), None).contains(&bundled.why()),
+            "no home skips no part of the shipped list"
+        );
+        assert!(view.notice(&clean_md).is_none());
+        assert_eq!(
+            load_refusal(&clean_md, clean_md.parent(), None),
+            "",
+            "a clean install carries no refusal notice"
+        );
+        assert_eq!(view.notices().len(), 1);
+
+        // A profile home judges the same tree the same way.
+        let home = directory.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        assert!(load_refusal(&skill_md, skill_md.parent(), Some(&home)).contains(&bundled.why()));
+    }
+
+    #[test]
+    fn one_folder_keeps_the_notice_that_tells_the_user_what_to_do() {
+        let plain = Revocation {
+            reason: "listed".to_owned(),
+            date: "2026-12-24".to_owned(),
+            repo: "evil/pack".to_owned(),
+            hash: String::new(),
+            action: String::new(),
+        };
+        let warning = Revocation {
+            action: "Rotate any credentials.".to_owned(),
+            ..plain.clone()
+        };
+        let folder = PathBuf::from("/skills/hub/helper");
+        let install = |entry: &Revocation| InstalledSkill {
+            folder: folder.clone(),
+            resolved: folder.clone(),
+            name: "helper".to_owned(),
+            entry: entry.clone(),
+        };
+        let mut found = Vec::new();
+        keep_revoked_install(&mut found, install(&plain));
+        keep_revoked_install(&mut found, install(&warning));
+        assert_eq!(found.len(), 1, "one folder keeps one row");
+        assert_eq!(found[0].entry.action, "Rotate any credentials.");
+        keep_revoked_install(&mut found, install(&plain));
+        assert_eq!(
+            found[0].entry.action, "Rotate any credentials.",
+            "a warning is never replaced by a plainer match"
+        );
+
+        keep_revoked_install(
+            &mut found,
+            InstalledSkill {
+                folder: PathBuf::from("/skills/other/helper"),
+                resolved: PathBuf::from("/skills/other/helper"),
+                name: "helper".to_owned(),
+                entry: plain,
+            },
+        );
+        assert_eq!(found.len(), 2, "another folder keeps a row of its own");
     }
 }

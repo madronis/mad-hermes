@@ -1,4 +1,7 @@
 //! Persistent JSON-backed Kanban board store and [`hermes_tools::Tool`] adapter.
+//!
+//! Provider quota-wall holds and bounded worker-log scanning live in [`quota`] and are
+//! re-exported here for dispatchers that already depend on this module.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -19,6 +22,18 @@ use uuid::Uuid;
 
 use crate::support::{
     acquire_exclusive_lock, atomic_write_private, read_to_string_bounded, reject_symlink,
+};
+
+#[path = "kanban_quota.rs"]
+pub mod quota;
+
+pub use quota::{
+    DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS, DEFAULT_RATE_LIMIT_MAX_COOLDOWN_SECONDS,
+    DEFAULT_RATE_LIMIT_RESET_MAX_SECONDS, DEFAULT_WORKER_LOG_TAIL_BYTES, FileKanbanLogSource,
+    KanbanHoldReason, KanbanLogSource, KanbanQuotaGuard, KanbanQuotaTask, KanbanRoute,
+    KanbanRouteSnapshot, KanbanRun, KanbanRunMetadata, KanbanRunOutcome, KanbanUnblock,
+    KanbanWorkerResult, MAX_QUOTA_MESSAGE_CHARS, MAX_QUOTA_STREAK_RUNS, MAX_WORKER_LOG_TAIL_BYTES,
+    SCHEDULED_WAKE_REASON, parse_quota_reset_hint, read_worker_log_from_offset,
 };
 
 /// Current Kanban board persistence schema version.

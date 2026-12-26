@@ -757,14 +757,18 @@ fn systemd_run_expand_supported() -> bool {
 /// unique `--unit`, `--collect` so the transient scope self-cleans after exit,
 /// `MemoryAccounting=yes`, and `MemoryMax=<bytes>`. The worker's argv is
 /// passed untouched after `--`, without shell interpretation.
+///
+/// `binary` is the resolved absolute `systemd-run` path from
+/// [`trusted_systemd_run`], so the scope never depends on a `PATH` lookup.
 #[cfg(target_os = "linux")]
 fn systemd_scope_argv(
+    binary: &Path,
     unit_suffix: &str,
     memory_max_bytes: u64,
     expand_environment: bool,
 ) -> Vec<String> {
     let mut argv = vec![
-        "systemd-run".to_owned(),
+        binary.to_string_lossy().into_owned(),
         "--user".to_owned(),
         "--scope".to_owned(),
         "--quiet".to_owned(),
@@ -792,8 +796,8 @@ fn systemd_scope_argv(
 /// user manager as unavailable. The probe therefore appends the resolved
 /// `systemd-run` binary followed by `--version`, which every installation of
 /// the binary provides, needs no other executable on `PATH`, and touches no
-/// shell. The first element remains the resolved binary, matching the argv
-/// shape [`MemoryScopeSpawn::wrapped_argv`] produces for real workers.
+/// shell. The first element is the resolved binary, matching the argv shape
+/// [`MemoryScopeSpawn::wrapped_argv`] produces for real workers.
 #[cfg(target_os = "linux")]
 fn systemd_scope_probe_argv(
     binary: &Path,
@@ -801,12 +805,11 @@ fn systemd_scope_probe_argv(
     memory_max_bytes: u64,
     expand_environment: bool,
 ) -> Vec<OsString> {
-    let prefix = systemd_scope_argv(unit_suffix, memory_max_bytes, expand_environment);
-    let mut argv = Vec::with_capacity(prefix.len() + 2);
-    // Replace the literal `systemd-run` the shared prefix carries with the
-    // resolved path, so the probe runs exactly the binary it found.
-    argv.push(binary.as_os_str().to_owned());
-    argv.extend(prefix.into_iter().skip(1).map(OsString::from));
+    let mut argv: Vec<OsString> =
+        systemd_scope_argv(binary, unit_suffix, memory_max_bytes, expand_environment)
+            .into_iter()
+            .map(OsString::from)
+            .collect();
     argv.push(binary.as_os_str().to_owned());
     argv.push(OsString::from("--version"));
     argv
@@ -835,38 +838,56 @@ fn sanitize_unit_component(suffix: &str) -> String {
 /// to start at all.
 #[cfg(target_os = "linux")]
 fn build_memory_scope(unit_suffix: &str, memory_max_bytes: u64) -> Option<MemoryScopeSpawn> {
+    let binary = trusted_systemd_run()?;
     let Some((runtime_dir, bus_address)) = systemd_user_bus_env() else {
         tracing::debug!("user D-Bus session is gone; running the worker without a memory scope");
         return None;
     };
     Some(MemoryScopeSpawn {
         argv: systemd_scope_argv(
+            &binary,
             unit_suffix,
             memory_max_bytes,
             systemd_run_expand_supported(),
         ),
-        env: vec![
-            ("XDG_RUNTIME_DIR".to_owned(), runtime_dir),
-            ("DBUS_SESSION_BUS_ADDRESS".to_owned(), bus_address),
-        ],
+        env: systemd_probe_environment(&runtime_dir, &bus_address),
         memory_max_bytes,
     })
 }
 
+/// Environment a `systemd-run --user` invocation receives.
+///
+/// Only the two user-bus coordinates are supplied: the user manager is
+/// unreachable without them, and nothing else of the server's own environment
+/// (credentials included) has any business reaching the wrapper or the
+/// command it starts.
+#[cfg(target_os = "linux")]
+fn systemd_probe_environment(runtime_dir: &str, bus_address: &str) -> Vec<(String, String)> {
+    vec![
+        ("XDG_RUNTIME_DIR".to_owned(), runtime_dir.to_owned()),
+        (
+            "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+            bus_address.to_owned(),
+        ),
+    ]
+}
+
 /// Probe once whether `systemd-run --user --scope` really works.
 ///
-/// The binary being on `PATH` is not enough - system services and containers
+/// The binary being installed is not enough - system services and containers
 /// routinely lack the user D-Bus bus - so the probe actually starts
 /// `<systemd-run> --version` inside a real scope, with the computed
 /// `MemoryMax` and the same flags a worker spawn would use, and accepts the
 /// verdict of that exit status. The probe payload is `systemd-run --version`
 /// itself, which every installation of the binary provides, needs no other
-/// binaries on `PATH`, and touches no shell.
+/// binaries on `PATH`, and touches no shell. It starts with an empty
+/// environment holding only the bus coordinates, so the wrapper and the
+/// payload never observe the server's own environment.
 #[cfg(target_os = "linux")]
 async fn probe_systemd_run_scope() -> bool {
     use std::process::Stdio;
 
-    let Some(binary) = find_executable_on_path("systemd-run") else {
+    let Some(binary) = trusted_systemd_run() else {
         return false;
     };
     let Some((runtime_dir, bus_address)) = systemd_user_bus_env() else {
@@ -890,8 +911,8 @@ async fn probe_systemd_run_scope() -> bool {
         let mut command = tokio::process::Command::new(program);
         command
             .args(program_args)
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
-            .env("DBUS_SESSION_BUS_ADDRESS", &bus_address)
+            .env_clear()
+            .envs(systemd_probe_environment(&runtime_dir, &bus_address))
             .stdin(Stdio::null())
             .kill_on_drop(true);
         let output = match tokio::time::timeout(SYSTEMD_SCOPE_PROBE_TIMEOUT, command.output()).await
@@ -926,18 +947,42 @@ async fn probe_systemd_run_scope() -> bool {
     false
 }
 
-/// Find an executable `name` on `PATH`, mirroring the lookup `execvp` performs.
+/// Installations that may supply the `systemd-run` wrapper.
 #[cfg(target_os = "linux")]
-fn find_executable_on_path(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+const SYSTEMD_RUN_INSTALLATIONS: &[&str] = &[
+    "/usr/bin/systemd-run",
+    "/bin/systemd-run",
+    "/usr/lib/systemd/systemd-run",
+];
 
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|directory| {
-        let candidate = directory.join(name);
-        let metadata = std::fs::metadata(&candidate).ok()?;
-        let executable = metadata.is_file() && metadata.permissions().mode() & 0o111 != 0;
-        executable.then_some(candidate)
+/// Resolve `systemd-run` from its administrator-owned installations only.
+///
+/// The ambient `PATH` is never searched. The wrapper precedes every worker
+/// spawn, so a writable `PATH` entry could otherwise supply a program of its
+/// own that runs in front of each worker with the worker's arguments, and a
+/// lookup that depends on `PATH` could change between the availability probe
+/// and the spawn it justified. A candidate is accepted only when it is a
+/// root-owned executable that neither group nor others can write.
+#[cfg(target_os = "linux")]
+fn trusted_systemd_run() -> Option<PathBuf> {
+    trusted_systemd_run_in(SYSTEMD_RUN_INSTALLATIONS.iter().map(Path::new), |path| {
+        crate::local::trusted_absolute_program(path)
     })
+}
+
+/// Find the first candidate `path` under `directories` that `trusted` accepts.
+#[cfg(target_os = "linux")]
+fn trusted_systemd_run_in<'a, F>(
+    directories: impl IntoIterator<Item = &'a Path>,
+    trusted: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    directories
+        .into_iter()
+        .find(|candidate| trusted(candidate))
+        .map(Path::to_path_buf)
 }
 
 /// Derive the user-bus coordinates `systemd-run --user` needs.
@@ -1410,11 +1455,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn systemd_scope_argv_matches_the_upstream_wrapper_shape() {
-        let argv = systemd_scope_argv("terminal-7-ab12cd34", 6 * GIB, true);
+        let binary = Path::new("/usr/bin/systemd-run");
+        let argv = systemd_scope_argv(binary, "terminal-7-ab12cd34", 6 * GIB, true);
         assert_eq!(
             argv,
             vec![
-                "systemd-run",
+                "/usr/bin/systemd-run",
                 "--user",
                 "--scope",
                 "--quiet",
@@ -1434,13 +1480,49 @@ mod tests {
         );
         // systemd < 254 rejects the expansion option: it is dropped, and
         // nothing else about the wrapper changes.
-        let legacy = systemd_scope_argv("bg", 6 * GIB, false);
+        let legacy = systemd_scope_argv(binary, "bg", 6 * GIB, false);
         assert_eq!(legacy.len(), argv.len() - 1);
         assert!(!legacy.contains(&"--expand-environment=no".to_owned()));
         // A unit suffix with stray characters stays a legal unit name.
         assert!(
-            systemd_scope_argv("weird suffix/x", 6 * GIB, true)
+            systemd_scope_argv(binary, "weird suffix/x", 6 * GIB, true)
                 .contains(&"hermes-worker-weird-suffix-x".to_owned())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_run_resolution_returns_the_first_trusted_installation() {
+        let first = Path::new("/first/systemd-run");
+        let second = Path::new("/second/systemd-run");
+        assert_eq!(
+            trusted_systemd_run_in([first, second], |path| path == second),
+            Some(second.to_path_buf())
+        );
+        assert_eq!(trusted_systemd_run_in([first, second], |_| false), None);
+        // The resolver only ever names one of the system installations.
+        if let Some(resolved) = trusted_systemd_run() {
+            assert!(
+                SYSTEMD_RUN_INSTALLATIONS
+                    .iter()
+                    .any(|installation| Path::new(installation) == resolved),
+                "{resolved:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scope_environment_carries_only_the_user_bus_coordinates() {
+        assert_eq!(
+            systemd_probe_environment("/run/user/1000", "unix:path=/run/user/1000/bus"),
+            vec![
+                ("XDG_RUNTIME_DIR".to_owned(), "/run/user/1000".to_owned()),
+                (
+                    "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+                    "unix:path=/run/user/1000/bus".to_owned()
+                ),
+            ]
         );
     }
 

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::ErrorKind;
@@ -202,7 +203,10 @@ impl OutboundSafetyPolicy {
     /// checked. When the leaf does not exist yet, the deepest existing ancestor
     /// is canonicalized and the missing components are appended. Dangling links
     /// and filesystem failures are refused rather than treated as new paths.
-    /// On Unix, existing special files are refused except for `/dev/null`.
+    /// Every intermediate symbolic-link hop is classified before resolution, so
+    /// a chain that passes through a blocked device is refused even when its
+    /// final target is exempt. On Unix, existing special files are refused
+    /// except for `/dev/null`.
     pub fn check_outbound_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         Self::check_candidate(raw_path, &self.homes, &self.hermes_roots)?;
@@ -210,6 +214,7 @@ impl OutboundSafetyPolicy {
         let normalized = absolute_normalized(raw_path)?;
         Self::check_candidate(&normalized, &self.homes, &self.hermes_roots)?;
 
+        check_intermediate_symlink_hops(&normalized, false)?;
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         Self::check_candidate(&resolved, &self.homes, &self.hermes_roots)?;
         #[cfg(unix)]
@@ -233,6 +238,7 @@ impl OutboundSafetyPolicy {
         let normalized = absolute_normalized(raw_path)?;
         Self::check_candidate(&normalized, &self.homes, &self.hermes_roots)?;
 
+        check_intermediate_symlink_hops(&normalized, false)?;
         let raw_metadata =
             std::fs::symlink_metadata(raw_path).map_err(|error| upload_metadata_error(&error))?;
         if !raw_metadata.file_type().is_symlink() && !raw_metadata.is_file() {
@@ -265,8 +271,11 @@ impl OutboundSafetyPolicy {
     /// resolved path is checked against both the supplied and the
     /// canonicalized roots. On Unix an existing resolved char device, block
     /// device, FIFO, or socket is refused as well, closing symlink routes such
-    /// as `/dev/stdin` to `/dev/pts/N`. The lowercase `/dev/null` target remains
-    /// explicitly exempt.
+    /// as `/dev/stdin` to `/dev/pts/N`. Every intermediate symbolic-link hop is
+    /// classified before resolution, so a chain through `/dev/stdin` or
+    /// `/proc/self/fd/*` is refused even when descriptor 0 resolves to the
+    /// exempt `/dev/null`. The lowercase `/dev/null` target remains explicitly
+    /// exempt.
     pub fn check_read_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         if is_blocked_device_path(raw_path) {
@@ -277,6 +286,7 @@ impl OutboundSafetyPolicy {
         let normalized = absolute_normalized(raw_path)?;
         check_read_candidate(&normalized, &self.homes, &self.hermes_roots)?;
 
+        check_intermediate_symlink_hops(&normalized, false)?;
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         check_read_candidate(&resolved, &self.homes, &self.hermes_roots)?;
         #[cfg(unix)]
@@ -294,8 +304,11 @@ impl OutboundSafetyPolicy {
     /// project dotenv basenames, credential-like filenames, and shell startup
     /// files. The three safe template basenames remain writable outside a
     /// credential directory or store. Both the supplied and the canonicalized
-    /// roots are checked after resolution. On Unix, existing special files are
-    /// refused, while the lowercase `/dev/null` target remains explicitly exempt.
+    /// roots are checked after resolution. Every intermediate symbolic-link hop
+    /// is classified before resolution, so a write chain through a blocked
+    /// device or pseudo-filesystem is refused even when its final target is
+    /// exempt. On Unix, existing special files are refused, while the lowercase
+    /// `/dev/null` target remains explicitly exempt.
     pub fn check_write_path(&self, raw_path: &Path) -> Result<PathBuf, OutboundPathDenial> {
         validate_raw_path(raw_path)?;
         if is_pseudo_filesystem_write_path(raw_path) {
@@ -306,6 +319,7 @@ impl OutboundSafetyPolicy {
         let normalized = absolute_normalized(raw_path)?;
         check_write_candidate(&normalized, &self.homes, &self.hermes_roots)?;
 
+        check_intermediate_symlink_hops(&normalized, true)?;
         let resolved = resolve_through_existing_ancestor(&normalized)?;
         check_write_candidate(&resolved, &self.homes, &self.hermes_roots)?;
         #[cfg(unix)]
@@ -723,6 +737,155 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+/// Maximum number of symbolic links the intermediate-hop inspector follows.
+///
+/// The bound matches the kernel's own symlink traversal limit on Linux, so a
+/// longer chain cannot be resolved by `resolve_through_existing_ancestor`
+/// either and is refused fail-closed there instead of spinning inside the
+/// inspector.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Maximum number of component steps the intermediate-hop inspector performs.
+///
+/// Link targets are expanded in place without lexical normalization, so a
+/// crafted chain of relative links that grows the pending queue cannot make the
+/// inspector do unbounded work. Exceeding the cap fails closed.
+const MAX_SYMLINK_WALK_STEPS: usize = 4_096;
+
+/// A path component detached from its source `Path` so the walk can rebuild
+/// the pending queue after expanding a symbolic link.
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir(OsString),
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+impl From<Component<'_>> for OwnedComponent {
+    fn from(component: Component<'_>) -> Self {
+        match component {
+            Component::Prefix(prefix) => Self::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => Self::RootDir(component.as_os_str().to_os_string()),
+            Component::CurDir => Self::CurDir,
+            Component::ParentDir => Self::ParentDir,
+            Component::Normal(part) => Self::Normal(part.to_os_string()),
+        }
+    }
+}
+
+/// Refuse any symbolic-link hop toward `path` that lands on a blocked device
+/// or process pseudo-file.
+///
+/// `resolve_through_existing_ancestor` canonicalizes a whole chain at once,
+/// so a link such as `alias -> /dev/stdin -> /proc/self/fd/0` resolves to the
+/// descriptor's final target, for example `/dev/null` when descriptor 0 is
+/// redirected, which every lexical guard exempts, and every post-resolution
+/// check passes. This inspector walks `path` component by component from its
+/// root before that resolution: when a component is a symbolic link, the link
+/// name is replaced in the pending queue by the link target's own components,
+/// which are visited in order. The target is never collapsed lexically, so
+/// `symlink/..` expands the symlink first and applies `..` to the directory
+/// the link actually points into. Each component is classified before
+/// `symlink_metadata`, so a blocked device cannot be popped by a later `..`
+/// before it is seen. A symbolic link in an ancestor directory is therefore
+/// expanded and classified before its target is traversed, so a directory
+/// alias such as `/proc/self/fd` or `/dev` cannot hide a blocked hop in a
+/// later component. An intermediate `/dev/stdin`, `/dev/fd/*`, `/proc/*`,
+/// `/sys/*`, or other blocked-device hop is refused with
+/// `OutboundPathDenial::BlockedDevicePath` even when the final target is
+/// exempt. Writes additionally refuse hops inside a blocked pseudo-filesystem
+/// with `OutboundPathDenial::PseudoFilesystemWrite`, while the exact
+/// `/dev/null` and `/dev/shm` exemptions remain in effect.
+///
+/// The walk is iterative, non-recursive, and bounded by `MAX_SYMLINK_HOPS` and
+/// `MAX_SYMLINK_WALK_STEPS`. Missing components, dangling links, and symlink
+/// loops that never touch a blocked device return `Ok(())`, keeping the
+/// existing fail-closed handling of `resolve_through_existing_ancestor`. A hop
+/// whose link cannot be read fails closed with `OutboundPathDenial::IoError`.
+fn check_intermediate_symlink_hops(path: &Path, for_write: bool) -> Result<(), OutboundPathDenial> {
+    let mut pending: VecDeque<OwnedComponent> =
+        path.components().map(OwnedComponent::from).collect();
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    let mut steps = 0usize;
+
+    while let Some(component) = pending.pop_front() {
+        steps += 1;
+        if steps > MAX_SYMLINK_WALK_STEPS {
+            return Err(OutboundPathDenial::IoError);
+        }
+        match component {
+            OwnedComponent::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            OwnedComponent::RootDir(root) => resolved.push(root.as_os_str()),
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                resolved.pop();
+                if pending.is_empty() && for_write && is_pseudo_filesystem_write_path(&resolved) {
+                    return Err(OutboundPathDenial::PseudoFilesystemWrite);
+                }
+            }
+            OwnedComponent::Normal(segment) => {
+                resolved.push(segment.as_os_str());
+                // The write policy exempts the world-writable `/dev/shm` tmpfs,
+                // while reads still classify it as a blocked device.
+                let shm_write_exempt = for_write && resolved.starts_with(Path::new("/dev/shm"));
+                if !shm_write_exempt && is_blocked_device_path(&resolved) {
+                    return Err(OutboundPathDenial::BlockedDevicePath);
+                }
+                let dev_exempt_prefix = resolved == Path::new("/dev")
+                    && matches!(
+                        pending.front(),
+                        Some(OwnedComponent::Normal(next))
+                            if next.as_os_str() == OsStr::new("null")
+                                || next.as_os_str() == OsStr::new("shm")
+                    );
+                if for_write && !dev_exempt_prefix && is_pseudo_filesystem_write_path(&resolved) {
+                    // A blocked `/dev` child such as `/dev/stdin` classifies itself
+                    // as `BlockedDevicePath` on the next step instead.
+                    let blocked_dev_child_follows = resolved == Path::new("/dev")
+                        && matches!(
+                            pending.front(),
+                            Some(OwnedComponent::Normal(next))
+                                if is_blocked_device_path(&resolved.join(next.as_os_str()))
+                        );
+                    if !blocked_dev_child_follows {
+                        return Err(OutboundPathDenial::PseudoFilesystemWrite);
+                    }
+                }
+                let metadata = match std::fs::symlink_metadata(&resolved) {
+                    Ok(metadata) => metadata,
+                    Err(error)
+                        if error.kind() == ErrorKind::NotFound
+                            || error.kind() == ErrorKind::NotADirectory =>
+                    {
+                        return Ok(());
+                    }
+                    Err(_) => return Err(OutboundPathDenial::IoError),
+                };
+                if !metadata.file_type().is_symlink() {
+                    continue;
+                }
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Ok(());
+                }
+                let target =
+                    std::fs::read_link(&resolved).map_err(|_| OutboundPathDenial::IoError)?;
+                if target.is_absolute() {
+                    resolved.clear();
+                } else {
+                    resolved.pop();
+                }
+                for target_component in target.components().rev() {
+                    pending.push_front(OwnedComponent::from(target_component));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Canonicalize the deepest existing ancestor of `normalized` and reattach the
@@ -1187,6 +1350,16 @@ fn simple_glob_matches(name: &str, pattern: &str) -> bool {
     pattern
         .get(pattern_index..)
         .is_some_and(|remaining| remaining.iter().all(|byte| *byte == b'*'))
+}
+
+/// Normalize and case-fold a file name the way a guard compares names.
+///
+/// The name is first normalized to NFKC, so a compatibility spelling (a
+/// full-width `AGENTS.md`, for instance) cannot stand in for the ASCII name a
+/// loader reads, then folded by `fold_for_match`.
+#[must_use]
+pub fn fold_file_name(name: &str) -> String {
+    fold_for_match(&icu_normalizer::ComposingNormalizer::new_nfkc().normalize(name))
 }
 
 fn fold_for_match(value: &str) -> String {
@@ -3507,6 +3680,202 @@ mod tests {
         let ordinary = fixture.workspace.join("ordinary-read.txt");
         write_file(&ordinary);
         assert!(fixture.policy.check_read_path(&ordinary).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_hops_through_stdin_and_proc_fd_are_refused_before_resolution() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        // The hop guard classifies every link target lexically while walking
+        // the chain, so the refusal does not depend on what descriptor 0
+        // resolves to: the chains below are refused both when a
+        // non-interactive runner redirects stdin to /dev/null and when it
+        // redirects stdin to a regular file.
+        for (name, target) in [
+            ("stdin-hop.txt", "/dev/stdin"),
+            ("proc-fd-hop.txt", "/proc/self/fd/0"),
+        ] {
+            let link = fixture.workspace.join(name);
+            assert!(symlink(target, &link).is_ok(), "create {name}");
+            assert_denied(
+                &fixture.policy.check_read_path(&link),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+            assert_denied(
+                &fixture.policy.check_outbound_path(&link),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+            assert_denied(
+                &fixture.policy.check_write_path(&link),
+                OutboundPathDenial::BlockedDevicePath,
+            );
+        }
+
+        // A chain whose first hop is an ordinary workspace link and whose
+        // second hop is a blocked device is refused at the device hop.
+        let inner = fixture.workspace.join("inner-hop.txt");
+        let outer = fixture.workspace.join("outer-hop.txt");
+        assert!(symlink("/dev/stdin", &inner).is_ok());
+        assert!(symlink(&inner, &outer).is_ok());
+        assert_denied(
+            &fixture.policy.check_read_path(&outer),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+
+        // A symlink loop that never touches a blocked device stays with the
+        // resolver, which fails closed instead of spinning.
+        let loop_first = fixture.workspace.join("loop-first.txt");
+        let loop_second = fixture.workspace.join("loop-second.txt");
+        assert!(symlink(&loop_second, &loop_first).is_ok());
+        assert!(symlink(&loop_first, &loop_second).is_ok());
+        assert_denied(
+            &fixture.policy.check_read_path(&loop_first),
+            OutboundPathDenial::IoError,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directories_to_proc_fd_and_dev_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+
+        let proc_fd_alias = fixture.workspace.join("proc-fd-alias");
+        assert!(
+            symlink("/proc/self/fd", &proc_fd_alias).is_ok(),
+            "create the proc fd directory alias"
+        );
+        let proc_fd_child = proc_fd_alias.join("0");
+        assert_denied(
+            &fixture.policy.check_read_path(&proc_fd_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&proc_fd_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(&proc_fd_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+
+        let dev_alias = fixture.workspace.join("dev-alias");
+        assert!(
+            symlink("/dev", &dev_alias).is_ok(),
+            "create the dev directory alias"
+        );
+        let dev_child = dev_alias.join("stdin");
+        assert_denied(
+            &fixture.policy.check_read_path(&dev_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&dev_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_write_path(&dev_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_target_parent_dir_is_applied_after_the_hop() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+
+        let jump = fixture.workspace.join("jump");
+        assert!(
+            symlink("/dev/pts", &jump).is_ok(),
+            "create the device-directory hop"
+        );
+        let dir_alias = fixture.workspace.join("dir_alias");
+        assert!(
+            symlink("jump/..", &dir_alias).is_ok(),
+            "create the relative parent alias"
+        );
+        let dir_child = dir_alias.join("null");
+        assert_denied(
+            &fixture.policy.check_read_path(&dir_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&dir_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert!(
+            matches!(
+                fixture.policy.check_write_path(&dir_child),
+                Err(OutboundPathDenial::PseudoFilesystemWrite
+                    | OutboundPathDenial::BlockedDevicePath)
+            ),
+            "relative parent alias write must be refused"
+        );
+
+        let abs_alias = fixture.workspace.join("abs_alias");
+        assert!(
+            symlink("/dev/pts/..", &abs_alias).is_ok(),
+            "create the absolute parent alias"
+        );
+        let abs_child = abs_alias.join("null");
+        assert_denied(
+            &fixture.policy.check_read_path(&abs_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert_denied(
+            &fixture.policy.check_outbound_path(&abs_child),
+            OutboundPathDenial::BlockedDevicePath,
+        );
+        assert!(
+            matches!(
+                fixture.policy.check_write_path(&abs_child),
+                Err(OutboundPathDenial::PseudoFilesystemWrite
+                    | OutboundPathDenial::BlockedDevicePath)
+            ),
+            "absolute parent alias write must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_dev_null_and_shm_write_remain_allowed() {
+        let fixture = Fixture::new();
+        let null = Path::new("/dev/null");
+        assert!(
+            fixture.policy.check_read_path(null).is_ok(),
+            "direct /dev/null must remain readable"
+        );
+        assert!(
+            fixture.policy.check_write_path(null).is_ok(),
+            "direct /dev/null must remain writable"
+        );
+        assert!(
+            fixture
+                .policy
+                .check_write_path(Path::new("/dev/shm/probe"))
+                .is_ok(),
+            "direct /dev/shm write must remain allowed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_dev_null_remains_allowed_for_read_and_write() {
+        let fixture = Fixture::new();
+        let null = Path::new("/dev/null");
+        assert!(
+            fixture.policy.check_read_path(null).is_ok(),
+            "direct /dev/null must remain readable"
+        );
+        assert!(
+            fixture.policy.check_write_path(null).is_ok(),
+            "direct /dev/null must remain writable"
+        );
     }
 
     #[test]

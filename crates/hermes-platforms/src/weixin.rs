@@ -36,12 +36,11 @@ use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::HeaderValue;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::delivery::chunk_platform_text;
+use crate::delivery::chunk_platform_text_bytes;
 use crate::{
     MAX_APPLICATION_BODY_BYTES, MAX_ERROR_BODY_BYTES, PairingAuth, application_error_code,
     pinned_http_client, read_error_body_bounded, resolve_and_validate, sanitize_url_error,
@@ -54,8 +53,14 @@ pub const WEIXIN_PLATFORM: &str = "weixin";
 /// Default WeChat Official Account API origin.
 pub const DEFAULT_WEIXIN_API_BASE: &str = "https://api.weixin.qq.com";
 
-/// Maximum UTF-8 characters per outbound text chunk.
-pub const WEIXIN_MAX_MESSAGE_CHARS: usize = 2_048;
+/// Maximum size of one outbound text chunk, the limit the WeChat API
+/// enforces on the UTF-8 encoding of the text.
+pub const WEIXIN_MAX_MESSAGE_BYTES: usize = 2_048;
+
+/// Outbound text limit named by the character count earlier callers counted
+/// in. Chunks are cut to [`WEIXIN_MAX_MESSAGE_BYTES`]; a chunk of this many
+/// characters only fits while every one of them is a single byte.
+pub const WEIXIN_MAX_MESSAGE_CHARS: usize = WEIXIN_MAX_MESSAGE_BYTES;
 
 /// Maximum accepted callback clock skew, in seconds.
 pub const WEIXIN_MAX_CLOCK_SKEW_SECS: i64 = 300;
@@ -522,21 +527,9 @@ pub fn validate_weixin_account_id(raw: &str) -> HermesResult<&str> {
     Ok(trimmed)
 }
 
-/// Parse a callback timestamp expressed in seconds or milliseconds.
+/// Parse a callback timestamp expressed in canonical seconds or milliseconds.
 fn parse_timestamp_secs(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 20
-        || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let value = trimmed.parse::<i64>().ok()?;
-    if trimmed.len() >= 13 {
-        value.checked_div(1_000)
-    } else {
-        Some(value)
-    }
+    crate::parse_vendor_timestamp_secs(raw)
 }
 
 /// Whether a timestamp is inside the bounded replay window around `now`.
@@ -1029,19 +1022,14 @@ impl ReplayCache {
     }
 }
 
-/// SHA-256 replay digest over the normalized fields of a verified callback.
+/// Replay digest of a verified callback.
 ///
-/// Each field is length-prefixed so distinct tuples cannot collide by
-/// concatenation.
-fn replay_digest(timestamp: &str, nonce: &str, signature: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for part in [timestamp, nonce, signature] {
-        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-        hasher.update(part.as_bytes());
-    }
-    let mut digest = [0_u8; 32];
-    digest.copy_from_slice(&hasher.finalize());
-    digest
+/// Keyed on what the signature proves, the signature and the payload it was
+/// computed over, rather than on the timestamp and nonce spellings, which a
+/// replay can shift between the two headers. See
+/// [`crate::callback_replay_digest`].
+fn replay_digest(signature: &str, payload: &[u8], timestamp: &str) -> [u8; 32] {
+    crate::callback_replay_digest(signature, payload, parse_timestamp_secs(timestamp))
 }
 
 /// Lock the replay cache, recovering from lock poisoning.
@@ -1151,13 +1139,16 @@ impl WeixinAdapter {
 
     /// Atomically reserve a verified callback against committed and in-flight
     /// replay state.
+    ///
+    /// `payload` is what the signature was computed over and so is empty for
+    /// the signature that covers only the token, timestamp, and nonce.
     fn reserve_callback_replay(
         &self,
         timestamp: &str,
-        nonce: &str,
         signature: &str,
+        payload: &[u8],
     ) -> Option<WeixinCallbackReplay> {
-        let digest = replay_digest(timestamp.trim(), nonce.trim(), signature.trim());
+        let digest = replay_digest(signature, payload, timestamp.trim());
         let reserved = lock_replay_cache(&self.replay_cache).reserve(digest);
         if !reserved {
             return None;
@@ -1232,7 +1223,7 @@ impl WeixinAdapter {
         if !self.check_callback_signature_at(timestamp, nonce, signature, now) {
             return false;
         }
-        self.reserve_callback_replay(timestamp, nonce, signature)
+        self.reserve_callback_replay(timestamp, signature, &[])
             .is_some_and(|replay| {
                 replay.commit();
                 true
@@ -1316,7 +1307,7 @@ impl WeixinAdapter {
         if !self.check_encrypted_callback_signature_at(timestamp, nonce, encrypt, signature, now) {
             return false;
         }
-        self.reserve_callback_replay(timestamp, nonce, signature)
+        self.reserve_callback_replay(timestamp, signature, encrypt.as_bytes())
             .is_some_and(|replay| {
                 replay.commit();
                 true
@@ -1368,7 +1359,9 @@ impl WeixinAdapter {
                 "weixin encrypted callback signature verification failed".to_owned(),
             ));
         }
-        let Some(replay) = self.reserve_callback_replay(timestamp, nonce, signature) else {
+        let Some(replay) =
+            self.reserve_callback_replay(timestamp, signature, envelope.encrypt.as_bytes())
+        else {
             return Err(HermesError::Security(
                 "weixin encrypted callback replay was rejected".to_owned(),
             ));
@@ -1529,7 +1522,7 @@ impl WeixinAdapter {
                 "weixin callback signature verification failed".to_owned(),
             ));
         }
-        let Some(replay) = self.reserve_callback_replay(timestamp, nonce, signature) else {
+        let Some(replay) = self.reserve_callback_replay(timestamp, signature, &[]) else {
             return Err(HermesError::Security(
                 "weixin callback replay was rejected".to_owned(),
             ));
@@ -1699,7 +1692,7 @@ impl WeixinAdapter {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let chunks = chunk_platform_text(text, WEIXIN_MAX_MESSAGE_CHARS);
+        let chunks = chunk_platform_text_bytes(text, WEIXIN_MAX_MESSAGE_BYTES);
         if chunks.len() > MAX_OUTBOUND_CHUNKS {
             return Err(HermesError::Validation(format!(
                 "weixin outbound text must be at most {MAX_OUTBOUND_CHUNKS} chunks"
@@ -2447,6 +2440,50 @@ mod tests {
         let future_signature = signature_for(&adapter, &future, nonce);
         assert!(!adapter.verify_webhook_signature_at(&future, nonce, &future_signature, now));
         assert!(!adapter.verify_webhook_signature_at(&timestamp, nonce, &signature, now));
+    }
+
+    #[test]
+    fn timestamp_nonce_boundary_shift_cannot_replay_a_callback() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+
+        // Sorted, `00` + `01700000000` and `000` + `1700000000` concatenate
+        // to the same signed string and name the same instant.
+        let padded = signature_for(&adapter, "01700000000", "00");
+        let canonical = signature_for(&adapter, "1700000000", "000");
+        assert_eq!(padded, canonical);
+
+        // The padded spelling is not one the vendor sends and is refused.
+        assert!(!adapter.verify_webhook_signature_at("01700000000", "00", &padded, now));
+        // The canonical spelling is accepted once and refused as a replay after.
+        assert!(adapter.verify_webhook_signature_at("1700000000", "000", &canonical, now));
+        assert!(!adapter.verify_webhook_signature_at("1700000000", "000", &canonical, now));
+    }
+
+    #[test]
+    fn replay_digest_follows_the_signature_and_the_payload() {
+        let signature = "abc123";
+
+        // The signature that covers only the token, timestamp, and nonce
+        // keys on those alone; seconds and millisecond spellings of one
+        // instant key alike.
+        assert_eq!(
+            replay_digest(signature, &[], "1700000000"),
+            replay_digest(signature, &[], "1700000000123")
+        );
+        assert_eq!(
+            replay_digest(signature, &[], "1700000000"),
+            replay_digest(" ABC123 ", &[], " 1700000000 ")
+        );
+        // The encrypted callback's payload is part of its key.
+        assert_ne!(
+            replay_digest(signature, b"encrypted", "1700000000"),
+            replay_digest(signature, b"other", "1700000000")
+        );
+        assert_ne!(
+            replay_digest(signature, b"encrypted", "1700000000"),
+            replay_digest(signature, b"encrypted", "1700000001")
+        );
     }
 
     #[test]

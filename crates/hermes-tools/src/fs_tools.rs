@@ -29,7 +29,9 @@ use hermes_storage::saved_results::open_relocated_saved_result;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
-use crate::trait_def::{Tool, ToolContext, ToolError, ToolOutputClass, ToolResult};
+use crate::trait_def::{
+    PreparedApproval, Tool, ToolContext, ToolError, ToolOutputClass, ToolResult,
+};
 
 /// Redaction placeholder that must never be newly introduced into a written file.
 const REDACTED_PLACEHOLDER: &[u8] = b"[REDACTED]";
@@ -188,7 +190,7 @@ fn normalized_workspace_root(root: &Path) -> PathBuf {
     strip_windows_verbatim_drive(root)
 }
 
-fn environment_path(key: &str) -> Option<PathBuf> {
+pub(crate) fn environment_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -201,7 +203,7 @@ fn environment_path(key: &str) -> Option<PathBuf> {
 /// sibling profiles stay protected even when the POSIX-style variable is
 /// absent. Verbatim prefixes are removed before the value becomes a policy
 /// root.
-fn home_environment_path() -> Option<PathBuf> {
+pub(crate) fn home_environment_path() -> Option<PathBuf> {
     if let Some(home) = environment_path("HOME") {
         return Some(strip_windows_verbatim_drive(&home));
     }
@@ -312,7 +314,7 @@ fn workspace_root_is_hermes_profile(workspace_root: &Path) -> bool {
 
 /// Return the base Hermes home for a named profile root such as
 /// `<base>/profiles/<name>`.
-fn parent_hermes_base_root(path: &Path) -> Option<PathBuf> {
+pub(crate) fn parent_hermes_base_root(path: &Path) -> Option<PathBuf> {
     let profiles_dir = path.parent()?;
     if profiles_dir
         .file_name()
@@ -380,7 +382,7 @@ fn untrusted_profiles_result(fail_closed: bool) -> Result<Vec<PathBuf>, Outbound
 /// to its plain drive form so a Windows workspace root that came from
 /// `std::fs::canonicalize` (`\\?\C:\...\workspace`) anchors to
 /// `C:\...\workspace\note.txt` instead of a spelling every path guard rejects.
-fn anchor_requested_path(
+pub(crate) fn anchor_requested_path(
     workspace_root: &Path,
     requested: &Path,
 ) -> Result<PathBuf, OutboundPathDenial> {
@@ -391,7 +393,7 @@ fn anchor_requested_path(
     Ok(normalized_workspace_root(workspace_root).join(requested))
 }
 
-fn file_safety_error(denial: OutboundPathDenial) -> HermesError {
+pub(crate) fn file_safety_error(denial: OutboundPathDenial) -> HermesError {
     HermesError::Security(format!("file-safety guard refused path: {denial}"))
 }
 
@@ -1509,6 +1511,22 @@ impl Tool for WriteFileTool {
         })
     }
 
+    /// A write to a guarded file asks a person every time; the prompt shows
+    /// the change itself. Malformed arguments are left to `execute` to report.
+    fn prepare_approval(
+        &self,
+        args: &Value,
+        ctx: &ToolContext,
+    ) -> HermesResult<Option<PreparedApproval>> {
+        let (Ok(path), Ok(content)) = (
+            required_string(args, "path"),
+            required_string(args, "content"),
+        ) else {
+            return Ok(None);
+        };
+        crate::fs_approval_preview::prepare_write_approval(&path, &content, ctx)
+    }
+
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
         let requested_path = required_string(&args, "path")?;
         let content = required_string(&args, "content")?;
@@ -1621,6 +1639,33 @@ impl Tool for PatchFileTool {
             "required": ["path", "old_text", "new_text"],
             "additionalProperties": false
         })
+    }
+
+    /// A patch of a guarded file asks a person every time; the prompt shows
+    /// the change exactly as the edit engine applies it. Malformed arguments
+    /// are left to `execute` to report.
+    fn prepare_approval(
+        &self,
+        args: &Value,
+        ctx: &ToolContext,
+    ) -> HermesResult<Option<PreparedApproval>> {
+        let (Ok(path), Ok((old_text, new_text)), Ok(replace_all)) = (
+            required_string(args, "path"),
+            patch_pair(args),
+            optional_bool(args, "replace_all", false),
+        ) else {
+            return Ok(None);
+        };
+        if old_text.is_empty() {
+            return Ok(None);
+        }
+        crate::fs_approval_preview::prepare_patch_approval(
+            &path,
+            &old_text,
+            &new_text,
+            replace_all,
+            ctx,
+        )
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -1741,7 +1786,7 @@ fn ensure_patched_size_within_limit(
 
 /// Apply CRLF-aware exact replacement semantics first, then one bounded
 /// whole-line fuzzy pass.
-fn patch_contents(
+pub(crate) fn patch_contents(
     resolved: &Path,
     raw_bytes: &[u8],
     old_text: &str,
@@ -6506,6 +6551,104 @@ mod tests {
             result.output.contains("sub/needle.txt"),
             "{}",
             result.output
+        );
+    }
+
+    #[test]
+    fn a_write_to_a_guarded_file_prepares_an_approval_showing_the_change() {
+        let directory = TempDir::new().unwrap_or_else(|error| panic!("temp dir: {error}"));
+        let ctx = context(directory.path());
+        let prepared = WriteFileTool::new()
+            .prepare_approval(&json!({"path": "AGENTS.md", "content": "new rule\n"}), &ctx)
+            .unwrap_or_else(|error| panic!("prepare approval: {error}"))
+            .unwrap_or_else(|| panic!("a guarded write must be prepared"));
+
+        assert_eq!(prepared.summary_fields["kind"], "file_write");
+        assert_eq!(
+            prepared.summary_fields["pattern_key"],
+            "protected_instruction_file"
+        );
+        assert!(
+            prepared.summary_fields["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("AGENTS.md"))
+        );
+        assert!(
+            prepared.summary_fields["preview"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("write_file (new file)"))
+        );
+        assert!(
+            prepared.summary_fields["file_diff"]["diff"]
+                .as_str()
+                .is_some_and(|diff| diff.ends_with("+new rule"))
+        );
+        assert!(!prepared.routine_offer);
+        // The gate only prepares: the file is written once the call is approved.
+        assert!(!directory.path().join("AGENTS.md").exists());
+    }
+
+    #[test]
+    fn a_patch_of_a_guarded_file_prepares_an_approval_with_its_diff() {
+        let directory = TempDir::new().unwrap_or_else(|error| panic!("temp dir: {error}"));
+        let ctx = context(directory.path());
+        std::fs::write(directory.path().join("SOUL.md"), "# rules\n- keep\n")
+            .unwrap_or_else(|error| panic!("write guarded file: {error}"));
+        let prepared = PatchFileTool::new()
+            .prepare_approval(
+                &json!({"path": "SOUL.md", "old_text": "- keep", "new_text": "- drop"}),
+                &ctx,
+            )
+            .unwrap_or_else(|error| panic!("prepare approval: {error}"))
+            .unwrap_or_else(|| panic!("a guarded patch must be prepared"));
+
+        assert_eq!(
+            prepared.summary_fields["pattern_key"],
+            "protected_instruction_file"
+        );
+        assert!(
+            prepared.summary_fields["preview"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("patch (replace) "))
+        );
+        assert!(
+            prepared.summary_fields["file_diff"]["diff"]
+                .as_str()
+                .is_some_and(|diff| diff.contains("-- keep\n+- drop"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("SOUL.md"))
+                .unwrap_or_else(|error| panic!("read guarded file: {error}")),
+            "# rules\n- keep\n"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_or_malformed_file_write_prepares_no_approval() {
+        let directory = TempDir::new().unwrap_or_else(|error| panic!("temp dir: {error}"));
+        let ctx = context(directory.path());
+        for args in [
+            json!({"path": "notes.txt", "content": "x"}),
+            json!({"path": "notes.md"}),
+            json!({"path": 7, "content": "x"}),
+            json!({"content": "x"}),
+        ] {
+            assert!(
+                WriteFileTool::new()
+                    .prepare_approval(&args, &ctx)
+                    .unwrap_or_else(|error| panic!("prepare approval: {error}"))
+                    .is_none(),
+                "{args}"
+            );
+        }
+        assert!(
+            PatchFileTool::new()
+                .prepare_approval(
+                    &json!({"path": "notes.txt", "old_text": "a", "new_text": "b"}),
+                    &ctx,
+                )
+                .unwrap_or_else(|error| panic!("prepare approval: {error}"))
+                .is_none()
         );
     }
 }

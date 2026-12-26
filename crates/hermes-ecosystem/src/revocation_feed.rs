@@ -287,13 +287,17 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Record the retry-backoff stamp for one home.
+///
+/// The marker is written through [`crate::support::atomic_write_private`], which
+/// refuses a symlinked target, creates the private parent directory, writes an
+/// owner-only temporary file, and renames it into place. A raw `fs::write` would
+/// follow a planted symlink and could leave a torn stamp that a concurrent
+/// refresh reads as a different backoff.
 fn mark_failure(home: &Path) {
     let marker = failure_marker_path(home);
-    if let Some(parent) = marker.parent() {
-        let _ = hermes_core::ensure_private_dir(parent);
-    }
     let stamp = unix_now_secs().to_string();
-    let _ = std::fs::write(&marker, stamp.as_bytes());
+    let _ = crate::support::atomic_write_private(&marker, stamp.as_bytes());
 }
 
 fn clear_failure_marker(home: &Path) {
@@ -317,8 +321,60 @@ mod tests {
 
     use super::{
         MAX_REVOCATION_FEED_BYTES, RevocationRefresh, RevocationRefreshPolicy, failure_marker_path,
-        refresh_revocations_from,
+        mark_failure, refresh_revocations_from,
     };
+
+    #[test]
+    fn failure_marker_is_written_atomically_and_privately() {
+        let home = tempdir().unwrap();
+        mark_failure(home.path());
+
+        let marker = failure_marker_path(home.path());
+        assert!(marker.is_file());
+        let stamp = std::fs::read_to_string(&marker).unwrap();
+        assert!(stamp.parse::<u64>().is_ok(), "unexpected stamp: {stamp}");
+
+        let parent = marker.parent().unwrap();
+        assert!(std::fs::read_dir(parent).unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            !name.to_string_lossy().contains(".tmp.")
+        }));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&marker).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "marker mode {mode:o} is not private");
+            let parent_mode = std::fs::metadata(parent).unwrap().permissions().mode();
+            assert_eq!(
+                parent_mode & 0o777,
+                0o700,
+                "marker directory mode {parent_mode:o} is not private"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failure_marker_never_follows_a_planted_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempdir().unwrap();
+        let marker = failure_marker_path(home.path());
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        let target = home.path().join("outside.txt");
+        std::fs::write(&target, b"untouched").unwrap();
+        symlink(&target, &marker).unwrap();
+
+        mark_failure(home.path());
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(&marker)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
 
     #[derive(Clone)]
     struct FeedState {

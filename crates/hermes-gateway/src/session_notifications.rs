@@ -3108,6 +3108,7 @@ mod tests {
                 message_count: 0,
                 created_at: time::OffsetDateTime::UNIX_EPOCH,
                 updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                turn_started_at: None,
             })
             .unwrap();
     }

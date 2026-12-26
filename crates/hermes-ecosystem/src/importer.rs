@@ -1195,6 +1195,8 @@ fn python_session_metadata_from_row(row: &Row<'_>) -> HermesResult<SessionMetada
             Some(value) => python_unix_seconds(value, "session last_activity_at")?,
             None => python_unix_seconds(started_at, "session started_at")?,
         },
+        // An imported historical session is not a live turn.
+        turn_started_at: None,
     })
 }
 
@@ -6342,6 +6344,7 @@ mod tests {
         assert_eq!(alpha.message_count, 2);
         assert_eq!(alpha.created_at.unix_timestamp(), 1_700_000_000);
         assert_eq!(alpha.updated_at.unix_timestamp(), 1_700_006_000);
+        assert_eq!(alpha.turn_started_at, None);
 
         let beta = store
             .get_session(&python_session_id("py-beta"))

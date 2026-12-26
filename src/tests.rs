@@ -76,6 +76,7 @@ mod cli_tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         store.create_session(&session).unwrap();
         store

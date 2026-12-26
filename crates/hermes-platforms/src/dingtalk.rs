@@ -27,7 +27,7 @@ use hermes_security::{Redactor, SsrfPolicy};
 use hmac::{Hmac, Mac};
 use reqwest::header::HeaderValue;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use time::OffsetDateTime;
 use url::Url;
 use zeroize::Zeroizing;
@@ -376,21 +376,26 @@ impl ReplayCache {
             .get(digest)
             .is_some_and(|recorded| now.saturating_duration_since(*recorded) < REPLAY_CACHE_TTL)
     }
+
+    /// Release a digest reserved by [`Self::record`] when the callback it
+    /// belongs to turned out not to be admissible, so a legitimate retry of
+    /// the same request is still accepted.
+    fn forget(&mut self, digest: &[u8; 32]) {
+        self.seen.remove(digest);
+    }
 }
 
-/// SHA-256 replay digest over the normalized fields of a verified callback.
+/// Largest callback body accepted for parsing, in bytes.
+const MAX_WEBHOOK_BODY_BYTES: usize = 64 * 1024;
+
+/// Replay digest of a verified callback.
 ///
-/// Each field is length-prefixed so distinct tuples cannot collide by
-/// concatenation.
-fn replay_digest(timestamp: &str, signature: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for part in [timestamp, signature] {
-        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-        hasher.update(part.as_bytes());
-    }
-    let mut digest = [0_u8; 32];
-    digest.copy_from_slice(&hasher.finalize());
-    digest
+/// The signature covers only the timestamp and the secret, so on its own it
+/// cannot tell two different callbacks signed in the same millisecond apart.
+/// The digest therefore also covers the body and the timestamp as whole
+/// seconds. See [`crate::callback_replay_digest`].
+fn replay_digest(signature: &str, body: &[u8], timestamp: &str) -> [u8; 32] {
+    crate::callback_replay_digest(signature, body, parse_timestamp_secs(timestamp))
 }
 
 /// Lock the replay cache, recovering from lock poisoning.
@@ -435,15 +440,24 @@ impl DingTalkAdapter {
         &self.config
     }
 
-    /// Record a verified callback, returning false when it is a replay.
-    fn accept_callback(&self, timestamp: &str, signature: &str) -> bool {
-        let digest = replay_digest(timestamp, signature);
+    /// Reserve a verified callback, returning `false` when it is a replay.
+    ///
+    /// The reservation is made before the body is parsed so that two
+    /// concurrent deliveries of one callback cannot both be admitted; a
+    /// reservation whose callback is then refused as malformed is released
+    /// again by the caller.
+    fn accept_callback(&self, digest: [u8; 32]) -> bool {
         let mut cache = lock_replay_cache(&self.replay_cache);
         if cache.contains(&digest) {
             return false;
         }
         cache.record(digest);
         true
+    }
+
+    /// Release a callback reservation whose body could not be admitted.
+    fn release_callback(&self, digest: &[u8; 32]) {
+        lock_replay_cache(&self.replay_cache).forget(digest);
     }
 
     /// Generate the request signature for an explicit millisecond timestamp.
@@ -509,6 +523,10 @@ impl DingTalkAdapter {
     /// and only a verified, non-replayed payload is parsed into inbound
     /// messages.
     ///
+    /// Callers that still hold the raw request body should prefer
+    /// [`Self::verify_and_parse_webhook_bytes_at`], which refuses an
+    /// unsigned request before reading the body at all.
+    ///
     /// # Errors
     /// Returns a security refusal when the signature does not verify or the
     /// callback replays an already-verified tuple.
@@ -519,17 +537,102 @@ impl DingTalkAdapter {
         signature: &str,
         now: OffsetDateTime,
     ) -> HermesResult<Vec<InboundMessage>> {
+        let Ok(body) = serde_json::to_vec(payload) else {
+            return Err(HermesError::Validation(
+                "dingtalk callback body could not be encoded".to_owned(),
+            ));
+        };
+        self.admit_signed_callback(&body, Some(payload), timestamp, signature, now)
+    }
+
+    /// Verify a timestamped callback signature and parse its raw body at an
+    /// explicit `now`.
+    ///
+    /// The signature is verified before the body is looked at, so a request
+    /// that was not signed with the configured secret is refused without any
+    /// of its bytes being parsed. The body is then bounded and parsed, and
+    /// the callback is admitted only once: its reservation is released again
+    /// when the body turns out to be malformed, so the sender's legitimate
+    /// retry is still accepted.
+    ///
+    /// # Errors
+    /// Returns a security refusal when the signature does not verify or the
+    /// callback replays an already-verified one, and a validation refusal
+    /// when the body is oversized or is not valid JSON.
+    pub fn verify_and_parse_webhook_bytes_at(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<Vec<InboundMessage>> {
+        self.admit_signed_callback(body, None, timestamp, signature, now)
+    }
+
+    /// Verify a timestamped callback signature and parse its raw body using
+    /// the current clock.
+    ///
+    /// # Errors
+    /// See [`Self::verify_and_parse_webhook_bytes_at`].
+    pub fn verify_and_parse_webhook_bytes(
+        &self,
+        body: &[u8],
+        timestamp: &str,
+        signature: &str,
+    ) -> HermesResult<Vec<InboundMessage>> {
+        self.verify_and_parse_webhook_bytes_at(
+            body,
+            timestamp,
+            signature,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// Verify, deduplicate, and parse one signed callback.
+    ///
+    /// `body` is what the replay key covers; `parsed` supplies the same
+    /// content when the caller already decoded it.
+    fn admit_signed_callback(
+        &self,
+        body: &[u8],
+        parsed: Option<&Value>,
+        timestamp: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> HermesResult<Vec<InboundMessage>> {
         if !self.verify_signature_at(timestamp, signature, now) {
             return Err(HermesError::Security(
                 "dingtalk callback signature verification failed".to_owned(),
             ));
         }
-        if !self.accept_callback(timestamp.trim(), signature.trim()) {
+        let digest = replay_digest(signature.trim(), body, timestamp.trim());
+        if !self.accept_callback(digest) {
             return Err(HermesError::Security(
                 "dingtalk callback was already verified and cannot be replayed".to_owned(),
             ));
         }
-        self.parse_inbound_events(payload)
+        let admitted = || -> HermesResult<Vec<InboundMessage>> {
+            if body.len() > MAX_WEBHOOK_BODY_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "dingtalk callback body must be at most {MAX_WEBHOOK_BODY_BYTES} bytes"
+                )));
+            }
+            if let Some(payload) = parsed {
+                self.parse_inbound_events(payload)
+            } else {
+                let payload: Value = serde_json::from_slice(body).map_err(|_| {
+                    HermesError::Validation("dingtalk callback body is not valid JSON".to_owned())
+                })?;
+                self.parse_inbound_events(&payload)
+            }
+        };
+        match admitted() {
+            Ok(messages) => Ok(messages),
+            Err(error) => {
+                self.release_callback(&digest);
+                Err(error)
+            }
+        }
     }
 
     /// Verify a timestamped callback signature and parse its events using the
@@ -1054,6 +1157,62 @@ mod tests {
             .verify_and_parse_webhook_at(&payload, &later, &later_signature, now)
             .unwrap();
         assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn raw_webhook_signature_is_verified_before_the_body_is_parsed() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let timestamp = now.unix_timestamp().to_string();
+        let secret = test_secret("secret");
+        let signature = signature_for_timestamp(&secret, &timestamp).unwrap();
+        let valid =
+            br#"{"conversationId":"cid-1","senderStaffId":"staff-1","text":{"content":"hello"}}"#;
+
+        // A request signed with another secret is refused as a signature
+        // failure although its body is not JSON: the signature is checked
+        // before any of the body is read.
+        let mis_signed = signature_for_timestamp("another-secret", &timestamp).unwrap();
+        let error = adapter
+            .verify_and_parse_webhook_bytes_at(b"not json at all", &timestamp, &mis_signed, now)
+            .unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Security(message) if message.contains("signature")),
+            "{error}"
+        );
+
+        // An oversized body is refused without being parsed.
+        let oversized = vec![b'x'; MAX_WEBHOOK_BODY_BYTES + 1];
+        let error = adapter
+            .verify_and_parse_webhook_bytes_at(&oversized, &timestamp, &signature, now)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+
+        // A signed body that is not JSON is a validation refusal, and it does
+        // not consume the callback: the sender's corrected retry is accepted.
+        let error = adapter
+            .verify_and_parse_webhook_bytes_at(b"{not json", &timestamp, &signature, now)
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)), "{error}");
+        let messages = adapter
+            .verify_and_parse_webhook_bytes_at(valid, &timestamp, &signature, now)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        // Delivering that callback again is a replay.
+        assert!(matches!(
+            adapter.verify_and_parse_webhook_bytes_at(valid, &timestamp, &signature, now),
+            Err(HermesError::Security(_))
+        ));
+
+        // The signature covers no part of the body, so another body under the
+        // same signature is another callback rather than a replay.
+        let other =
+            br#"{"conversationId":"cid-1","senderStaffId":"staff-1","text":{"content":"second"}}"#;
+        let messages = adapter
+            .verify_and_parse_webhook_bytes_at(other, &timestamp, &signature, now)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_ne!(messages[0].text, "hello");
     }
 
     #[test]

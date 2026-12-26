@@ -831,6 +831,7 @@ impl BrowserTool {
             &self.redactor,
             ctx,
         )
+        .await
     }
 
     async fn click(&self, args: &Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -1498,12 +1499,38 @@ impl DesktopBackend for BrowserDesktopBackend {
 /// files. It never marks a control as clickable: the tool applies
 /// [`crate::computer_use_controls::click_center`] to each frame so an
 /// off-window midpoint is omitted instead of clamped.
+///
+/// A control whose value is a credential is never labelled with that value:
+/// the value of a password field, or of a field whose `autocomplete`, `name`,
+/// or `id` names a password, a one-time code, or payment card data, is never
+/// read. Such a control is labelled from its accessible name or other static
+/// attributes and marked `[protected]`, so the model can still tell it apart
+/// and fill it.
+///
+/// All three attributes are read through one normalizer. Camel case is
+/// split, letters are lowercased, and every run of any other character ends
+/// a word, so `cc_number`, `cc-number`, `ccNumber` and `cc number` are the
+/// same name and none of them can slip past the matcher by its spelling.
+/// A sensitive name is matched as whole words only, so `pan` protects a
+/// field named `pan` and leaves one named `company` visible.
 const BROWSER_CONTROL_CAPTURE_EXPRESSION: &str = r#"(()=>{
 const full=__HERMES_FULL_PAGE__;
 const maxControls=__HERMES_MAX_CONTROLS__;
 const roleLimit=__HERMES_ROLE_CHARS__;
+const sensitiveAutocomplete=__HERMES_SENSITIVE_AUTOCOMPLETE__;
+const sensitivePhrases=__HERMES_SENSITIVE_PHRASES__;
+const words=(value)=>String(value==null?'':value).replace(/([a-z])([A-Z])/g,'$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+const hasPhrase=(tokens,phrases)=>phrases.some((phrase)=>{const wanted=phrase.split(' ');return tokens.some((_,start)=>wanted.every((word,offset)=>tokens[start+offset]===word));});
 const selector='a[href],area[href],button,input,select,textarea,summary,[contenteditable="true"],[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="textbox"],[role="combobox"],[role="searchbox"],[tabindex]:not([tabindex="-1"])';
 const clean=(value)=>String(value==null?'':value).replace(/\s+/g,' ').trim();
+const protectedInput=(element)=>{
+if(element.tagName!=='INPUT'&&element.tagName!=='TEXTAREA'&&element.tagName!=='SELECT')return false;
+const type=(element.getAttribute('type')||'').toLowerCase();
+if(type==='password')return true;
+if(hasPhrase(words(element.getAttribute('autocomplete')),sensitiveAutocomplete))return true;
+return hasPhrase(words((element.getAttribute('name')||'')+' '+(element.getAttribute('id')||'')),sensitivePhrases);
+};
+const protectedLabel=(label)=>label?'[protected] '+label:'[protected input]';
 const labelOf=(element)=>{
 const aria=clean(element.getAttribute('aria-label'));
 if(aria)return aria;
@@ -1511,6 +1538,9 @@ const labelledBy=clean(element.getAttribute('aria-labelledby'));
 if(labelledBy){
 const labelled=clean(labelledBy.split(/\s+/).map((id)=>{const node=document.getElementById(id);return node?node.textContent:'';}).join(' '));
 if(labelled)return labelled;
+}
+if(protectedInput(element)){
+return clean(element.getAttribute('title')||element.getAttribute('placeholder')||element.getAttribute('name')||element.getAttribute('alt')||'');
 }
 if(element.tagName==='INPUT'||element.tagName==='TEXTAREA'||element.tagName==='SELECT'){
 const value=clean(element.value);
@@ -1567,9 +1597,9 @@ const frameWidth=Math.round(rect.width);
 const frameHeight=Math.round(rect.height);
 if(frameWidth<=0||frameHeight<=0)continue;
 rows.push({
-index:rows.length+1,
-role:roleOf(element).slice(0,roleLimit),
-label:labelOf(element),
+	index:rows.length+1,
+	role:roleOf(element).slice(0,roleLimit),
+	label:protectedInput(element)?protectedLabel(labelOf(element)):labelOf(element),
 frame:{x:Math.round(rect.left+scrollX),y:Math.round(rect.top+scrollY),width:frameWidth,height:frameHeight},
 enabled:!element.disabled&&element.getAttribute('aria-disabled')!=='true'
 });
@@ -1590,6 +1620,211 @@ const BROWSER_ACTIVE_TEXT_LENGTH_EXPRESSION: &str = r"(()=>{const element=docume
 /// after the event handlers ran, not what the caller asked to write.
 const BROWSER_SET_VALUE_EXPRESSION: &str = r"(()=>{const element=document.activeElement;if(!element)return 0;const text=__HERMES_TEXT__;if(element.isContentEditable){element.textContent=text;element.dispatchEvent(new Event('input',{bubbles:true}));return Array.from(element.textContent||'').length;}if('value' in element){try{element.value=text;}catch(_){return 0;}element.dispatchEvent(new Event('input',{bubbles:true}));element.dispatchEvent(new Event('change',{bubbles:true}));return Array.from(String(element.value||'')).length;}return 0;})()";
 
+/// `autocomplete` tokens whose field value is a credential or payment detail.
+///
+/// The list follows the HTML specification's payment and sign-in fields
+/// together with the spellings browsers accept for one-time codes. A field
+/// carrying any of them is labelled without its value, exactly like a
+/// password field. The tokens are given in their specification spelling;
+/// [`sensitive_field_words`] reads them the same way it reads the attribute,
+/// so `cc-number`, `cc_number` and `ccNumber` are all recognized.
+const SENSITIVE_AUTOCOMPLETE_TOKENS: &[&str] = &[
+    "cc-name",
+    "cc-given-name",
+    "cc-additional-name",
+    "cc-family-name",
+    "cc-number",
+    "cc-exp",
+    "cc-exp-month",
+    "cc-exp-year",
+    "cc-csc",
+    "cc-type",
+    "current-password",
+    "new-password",
+    "one-time-code",
+    "one-time-password",
+    "otp",
+    "sms-otp",
+];
+
+/// Words that name a password, a one-time code, or payment card data on
+/// their own.
+///
+/// Each entry is a run of whole words in the spelling [`sensitive_field_words`]
+/// gives an attribute, so `cc_number`, `cc-number`, `ccNumber` and
+/// `cc number` all match the entry `cc number`, while `pan` matches a field
+/// named exactly that and never one that merely contains the letters, such
+/// as `company`. The vocabulary is the one [`crate::page_refs::page_list`]
+/// applies when it hides the value of a sensitive field.
+const SENSITIVE_FIELD_PHRASES: &[&str] = &[
+    "card number",
+    "card no",
+    "cardnumber",
+    "ccnumber",
+    "ccnum",
+    "cc num",
+    "cc number",
+    "pan",
+    "cvc",
+    "cvc 2",
+    "cvc2",
+    "cvv",
+    "cvv 2",
+    "cvv2",
+    "csc",
+    "security code",
+    "securitycode",
+    "card code",
+    "cardcode",
+    "verificationcode",
+    "exp month",
+    "expmonth",
+    "expiry month",
+    "expirymonth",
+    "expiration month",
+    "expirationmonth",
+    "exp mm",
+    "expmm",
+    "ccmonth",
+    "exp year",
+    "expyear",
+    "expiry year",
+    "expiryyear",
+    "expiration year",
+    "expirationyear",
+    "exp yy",
+    "expyy",
+    "exp yyyy",
+    "expyyyy",
+    "ccyear",
+    "exp",
+    "expiry",
+    "expiration",
+    "expiry date",
+    "expirydate",
+    "expiration date",
+    "expirationdate",
+    "mm yy",
+    "mmyy",
+    "mm yyyy",
+    "mmyyyy",
+    "valid thru",
+    "validthru",
+    "onetime",
+    "twofactor",
+    "onetimecode",
+    "twofactorcode",
+    "password",
+    "passwd",
+    "passcode",
+    "passphrase",
+    "pin",
+    "pw",
+    "pwd",
+    "secret",
+    "token",
+    "auth code",
+    "6 digit code",
+    "otp",
+    "totp",
+    "2fa",
+    "mfa",
+    "verification code",
+];
+
+/// Words that name a credential only together with one of
+/// [`SENSITIVE_FIELD_SUFFIXES`], as `sms` does in `sms code`.
+const SENSITIVE_FIELD_QUALIFIERS: &[&str] = &[
+    "one time",
+    "two factor",
+    "onetime",
+    "twofactor",
+    "otp",
+    "totp",
+    "2fa",
+    "mfa",
+    "verification",
+    "security",
+    "passcode",
+    "auth",
+    "authentication",
+    "authenticator",
+    "sms",
+];
+
+/// Words that name a credential behind any of [`SENSITIVE_FIELD_QUALIFIERS`].
+const SENSITIVE_FIELD_SUFFIXES: &[&str] = &["code", "pin", "token"];
+
+/// Every phrase the capture expression treats as the name of a credential:
+/// the phrases that stand alone and each qualifier alone and followed by
+/// each suffix, in the spelling [`sensitive_field_words`] produces.
+fn sensitive_field_phrases() -> Vec<String> {
+    let mut phrases: Vec<String> = SENSITIVE_FIELD_PHRASES
+        .iter()
+        .map(|phrase| (*phrase).to_owned())
+        .collect();
+    for qualifier in SENSITIVE_FIELD_QUALIFIERS {
+        phrases.push((*qualifier).to_owned());
+        for suffix in SENSITIVE_FIELD_SUFFIXES {
+            phrases.push(format!("{qualifier} {suffix}"));
+        }
+    }
+    phrases
+}
+
+/// Words an attribute value is read as by the capture expression.
+///
+/// This mirrors the in-page normalizer exactly: camel case is split, letters
+/// are lowercased, and every run of any other character ends a word. The
+/// vocabulary is read the same way, so a separator in an attribute or in an
+/// entry never changes what matches.
+fn sensitive_field_words(value: &str) -> Vec<String> {
+    let mut split = String::with_capacity(value.len().saturating_add(8));
+    let mut previous_lower = false;
+    for character in value.chars() {
+        if previous_lower && character.is_ascii_uppercase() {
+            split.push(' ');
+        }
+        previous_lower = character.is_ascii_lowercase();
+        split.push(character);
+    }
+    split
+        .to_ascii_lowercase()
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Render `entries` as the JavaScript array of string literals the capture
+/// expression reads. The entries are words and digits only, so nothing in
+/// them can end a string literal early.
+fn javascript_string_array<I, E>(entries: I) -> String
+where
+    I: IntoIterator<Item = E>,
+    E: AsRef<str>,
+{
+    let entries: Vec<String> = entries
+        .into_iter()
+        .map(|entry| format!("'{}'", entry.as_ref()))
+        .collect();
+    format!("[{}]", entries.join(","))
+}
+
+/// Render the sensitive token list as the JavaScript array the expression reads.
+fn sensitive_autocomplete_literal() -> String {
+    javascript_string_array(
+        SENSITIVE_AUTOCOMPLETE_TOKENS
+            .iter()
+            .map(|token| sensitive_field_words(token).join(" ")),
+    )
+}
+
+/// Render every sensitive phrase as the JavaScript array the expression reads.
+fn sensitive_phrase_literal() -> String {
+    javascript_string_array(sensitive_field_phrases())
+}
+
 fn browser_control_capture_expression(full_page: bool) -> String {
     let full_page = if full_page { "true" } else { "false" };
     let max_controls = MAX_REMEMBERED_CONTROLS.to_string();
@@ -1598,6 +1833,11 @@ fn browser_control_capture_expression(full_page: bool) -> String {
         .replace("__HERMES_FULL_PAGE__", full_page)
         .replace("__HERMES_MAX_CONTROLS__", max_controls.as_str())
         .replace("__HERMES_ROLE_CHARS__", role_chars.as_str())
+        .replace(
+            "__HERMES_SENSITIVE_AUTOCOMPLETE__",
+            &sensitive_autocomplete_literal(),
+        )
+        .replace("__HERMES_SENSITIVE_PHRASES__", &sensitive_phrase_literal())
 }
 
 fn browser_set_value_expression(text: &str) -> HermesResult<String> {
@@ -2501,7 +2741,7 @@ impl ComputerUseTool {
                 )
             }
         };
-        match self.render_follow_up(metadata, has_image, ctx) {
+        match self.render_follow_up(metadata, has_image, ctx).await {
             Ok(result) => Ok(result),
             Err(error) => {
                 // A result that could not be built never reaches the model,
@@ -2592,14 +2832,14 @@ impl ComputerUseTool {
     ///
     /// The pixels of a carried frame stay exempt from redaction, exactly as
     /// for a plain screenshot.
-    fn render_follow_up(
+    async fn render_follow_up(
         &self,
         metadata: Value,
         has_image: bool,
         ctx: &ToolContext,
     ) -> HermesResult<ToolResult> {
         if has_image {
-            redacted_screenshot_output(metadata, &self.redactor, &ctx.secrets)
+            redacted_screenshot_output(metadata, &self.redactor, &ctx.secrets).await
         } else {
             self.redacted_output(metadata, ctx)
         }
@@ -2961,7 +3201,9 @@ impl ComputerUseTool {
                     controls_fields,
                     &self.redactor,
                     ctx,
-                ) {
+                )
+                .await
+                {
                     Ok(result) => {
                         // The pixels are in the tool response, but they are not
                         // confirmed as model-visible yet. The caller must use
@@ -3004,6 +3246,7 @@ impl ComputerUseTool {
             &self.redactor,
             &ctx.secrets,
         )
+        .await
     }
 
     fn coordinates(&self, args: &Value) -> HermesResult<(f64, f64)> {
@@ -3402,7 +3645,7 @@ impl KeyStroke {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn screenshot_output(
+async fn screenshot_output(
     action: &str,
     tab: Option<(&str, &str)>,
     image_base64: String,
@@ -3435,7 +3678,7 @@ fn screenshot_output(
         }
         fields.extend(extra);
     }
-    redacted_screenshot_output(value, redactor, &ctx.secrets)
+    redacted_screenshot_output(value, redactor, &ctx.secrets).await
 }
 
 struct BoundedJsonWriter {
@@ -3498,12 +3741,12 @@ fn redacted_output(
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn redacted_screenshot_output(
+async fn redacted_screenshot_output(
     value: Value,
     redactor: &VaultPreviewRedactor,
     secrets: &SecretScope,
 ) -> HermesResult<ToolResult> {
-    let value = redactor.redact_json_with_scope_exempt_image(&value, secrets);
+    let value = crate::url_policy::redact_screenshot_result(redactor.clone(), value, secrets).await;
     finish_tool_output(value)
 }
 
@@ -5713,11 +5956,234 @@ mod tests {
     fn control_capture_expression_keeps_labels_beyond_the_listing_cap() {
         let expression = browser_control_capture_expression(false);
         const { assert!(MAX_CAPTURED_CONTROL_LABEL_CHARS > MAX_CONTROL_LABEL_CHARS) };
-        assert!(expression.contains("label:labelOf(element),"));
+        assert!(
+            expression.contains(
+                "label:protectedInput(element)?protectedLabel(labelOf(element)):labelOf(element),"
+            ),
+            "{expression}"
+        );
         assert!(!expression.contains("labelOf(element).slice"));
         assert!(expression.contains(&format!(
             "const roleLimit={MAX_CAPTURED_CONTROL_ROLE_CHARS};"
         )));
+    }
+
+    #[test]
+    fn control_capture_expression_never_labels_a_control_with_a_credential() {
+        let expression = browser_control_capture_expression(false);
+
+        // The only place a field value becomes a label sits after the branch
+        // that labels a protected field from its static attributes alone.
+        let guard = expression
+            .find("if(protectedInput(element)){")
+            .expect("protected-field branch");
+        let value = expression.find("clean(element.value)").expect("value read");
+        let text = expression
+            .find("clean(element.innerText||element.textContent)")
+            .expect("text read");
+        assert!(
+            guard < value,
+            "value is read before the protected-field guard"
+        );
+        assert!(
+            guard < text,
+            "text is read before the protected-field guard"
+        );
+        assert_eq!(
+            expression.matches("element.value").count(),
+            1,
+            "a value must be read in exactly one place: {expression}"
+        );
+
+        // Password type, a sensitive autocomplete token, and a credential
+        // naming a field all mark it protected. Both attribute surfaces are
+        // read through the one normalizer and matched as whole words; no
+        // matcher reads a raw attribute or leans on a spelling.
+        assert!(expression.contains("if(type==='password')return true;"));
+        assert!(expression.contains("const words=(value)=>"));
+        assert!(expression.contains(
+            "if(hasPhrase(words(element.getAttribute('autocomplete')),sensitiveAutocomplete))return true;"
+        ));
+        assert!(expression.contains(
+            "return hasPhrase(words((element.getAttribute('name')||'')+' '+(element.getAttribute('id')||'')),sensitivePhrases);"
+        ));
+        for raw_matcher in ["sensitiveName=", "sensitiveTokens", ".includes(token)"] {
+            assert!(
+                !expression.contains(raw_matcher),
+                "{raw_matcher} reads a raw attribute"
+            );
+        }
+        let literal = sensitive_autocomplete_literal();
+        assert!(expression.contains(&format!("const sensitiveAutocomplete={literal};")));
+        let phrases = sensitive_phrase_literal();
+        assert!(expression.contains(&format!("const sensitivePhrases={phrases};")));
+        assert_eq!(phrases, javascript_string_array(sensitive_field_phrases()));
+        for token in [
+            "cc-number",
+            "cc-csc",
+            "cc-exp",
+            "one-time-code",
+            "current-password",
+            "new-password",
+        ] {
+            assert!(
+                SENSITIVE_AUTOCOMPLETE_TOKENS.contains(&token),
+                "{token} is not a sensitive token"
+            );
+            let words = sensitive_field_words(token).join(" ");
+            assert!(
+                literal.contains(&format!("'{words}'")),
+                "{token} is not read as {words:?}: {literal}"
+            );
+        }
+        for phrase in [
+            "cc number",
+            "card number",
+            "pan",
+            "cvv2",
+            "verification code",
+        ] {
+            assert!(
+                SENSITIVE_FIELD_PHRASES.contains(&phrase),
+                "{phrase} is not a sensitive phrase"
+            );
+        }
+        for ordinary in ["'username'", "'email'", "'name'", "'tel'"] {
+            assert!(!literal.contains(ordinary), "{ordinary} must stay visible");
+        }
+
+        // A protected control is labelled from its static text and marked.
+        assert!(expression.contains(
+            "const protectedLabel=(label)=>label?'[protected] '+label:'[protected input]';"
+        ));
+        // Nothing in the expression reads a value anywhere else, such as a
+        // password manager attribute or a value property by another name.
+        for forbidden in ["getAttribute('value')", "innerHTML", "outerHTML"] {
+            assert!(!expression.contains(forbidden), "{forbidden} in capture");
+        }
+    }
+
+    /// The capture expression's phrase match, over the words
+    /// [`sensitive_field_words`] produces.
+    fn has_sensitive_phrase(tokens: &[String], phrases: &[impl AsRef<str>]) -> bool {
+        phrases.iter().any(|phrase| {
+            let phrase = phrase.as_ref();
+            let wanted: Vec<&str> = phrase.split(' ').collect();
+            // Every entry is a run of plain words, which is the only
+            // spelling the normalizer can ever produce.
+            assert!(
+                wanted.iter().all(|word| !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())),
+                "{phrase:?} is not a run of normalized words"
+            );
+            tokens
+                .windows(wanted.len())
+                .any(|window| window.iter().map(String::as_str).eq(wanted.iter().copied()))
+        })
+    }
+
+    /// Whether the expression's `protectedInput` marks a field with these
+    /// attributes, read through the normalizer exactly as the page reads it.
+    fn sensitive_surface_is_protected(autocomplete: &str, name: &str, id: &str) -> bool {
+        let autocompletes: Vec<String> = SENSITIVE_AUTOCOMPLETE_TOKENS
+            .iter()
+            .map(|token| sensitive_field_words(token).join(" "))
+            .collect();
+        has_sensitive_phrase(&sensitive_field_words(autocomplete), &autocompletes)
+            || has_sensitive_phrase(
+                &sensitive_field_words(&format!("{name} {id}")),
+                &sensitive_field_phrases(),
+            )
+    }
+
+    #[test]
+    fn sensitive_fields_match_however_their_separators_are_spelled() {
+        assert_eq!(
+            sensitive_field_words("ccNumber"),
+            vec!["cc".to_owned(), "number".to_owned()]
+        );
+        assert_eq!(
+            sensitive_field_words("CCNumber"),
+            vec!["ccnumber".to_owned()]
+        );
+        assert_eq!(sensitive_field_words(" PAN "), vec!["pan".to_owned()]);
+        assert_eq!(sensitive_field_words(" .-_ "), Vec::<String>::new());
+
+        // A sensitive name is protected through every spelling of its
+        // separators, on the `name` and the `id` surface alike.
+        for name in [
+            "cc_number",
+            "cc-number",
+            "ccNumber",
+            "CC Number",
+            "cc.number",
+            "ccnumber",
+            "cc/number",
+            "cardNumber",
+            "card_number",
+            "card-no",
+            "pan",
+            "PAN",
+            "pan-number",
+            "cvv2",
+            "cvv_2",
+            "cvc-2",
+            "exp_month",
+            "expiry-year",
+            "verification code",
+            "VerificationCode",
+            "one_time_code",
+            "2fa",
+            "passwd",
+            "user_password",
+            "token",
+        ] {
+            assert!(
+                sensitive_surface_is_protected("", name, ""),
+                "name {name:?} is not protected"
+            );
+            assert!(
+                sensitive_surface_is_protected("", "", name),
+                "id {name:?} is not protected"
+            );
+        }
+        // A word that merely contains a sensitive one stays visible.
+        for name in [
+            "company", "spanish", "expand", "japan", "panel", "panda", "username", "email",
+            "nickname", "account", "span", "city",
+        ] {
+            assert!(
+                !sensitive_surface_is_protected("", name, ""),
+                "{name:?} must stay visible"
+            );
+        }
+
+        // The `autocomplete` surface reads the same way.
+        for autocomplete in [
+            "cc-number",
+            "cc_number",
+            "ccNumber",
+            "CC NUMBER",
+            "section-red cc-number",
+            "one-time-code",
+            "one_time_code",
+            "sms-otp",
+            "OTP",
+            "current-password",
+        ] {
+            assert!(
+                sensitive_surface_is_protected(autocomplete, "", ""),
+                "autocomplete {autocomplete:?} is not protected"
+            );
+        }
+        for ordinary in ["username", "email", "name", "tel", "street-address"] {
+            assert!(
+                !sensitive_surface_is_protected(ordinary, "", ""),
+                "autocomplete {ordinary:?} must stay visible"
+            );
+        }
     }
 
     #[tokio::test]
@@ -6877,6 +7343,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // The temp root is an ancestor of the bundle. A permissive process
+            // umask leaves it group-writable and the daemon path contract
+            // rejects the whole fixture.
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
             std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755))?;
             std::fs::set_permissions(
                 bundle.join("Contents"),

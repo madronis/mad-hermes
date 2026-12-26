@@ -1,0 +1,297 @@
+{
+  "family": "turn_clock_contract",
+  "description": "Turn clock wire contract: optional turn_started_at on the four canonical session schemas, an optional turn_clock adoption flag, and anonymized sample payloads.",
+  "derivation": "Derived from the upstream turn clock contract chain. This repository does not vendor gateway-contract.openrpc.json, so the fixture pins the turn clock objects and sample payloads directly. If the upstream OpenRPC document is later imported, replace this fixture with the generated contract.",
+  "source_commits": [
+    "6e15c2a9328",
+    "54b59aca045",
+    "bf36de2f71f",
+    "6a133942eef"
+  ],
+  "upstream_paths": [
+    "apps/shared/src/gateway-contract.openrpc.json"
+  ],
+  "schemas": {
+    "SessionActiveItem": {
+      "type": "object",
+      "title": "Session Active Item",
+      "required": [
+        "current",
+        "id",
+        "last_active",
+        "message_count",
+        "model",
+        "preview",
+        "session_key",
+        "source",
+        "started_at",
+        "status",
+        "title"
+      ],
+      "properties": {
+        "current": {
+          "type": "boolean",
+          "title": "Current"
+        },
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "last_active": {
+          "type": "number",
+          "title": "Last Active"
+        },
+        "message_count": {
+          "type": "integer",
+          "title": "Message Count"
+        },
+        "model": {
+          "type": "string",
+          "title": "Model"
+        },
+        "preview": {
+          "type": "string",
+          "title": "Preview"
+        },
+        "session_key": {
+          "type": "string",
+          "title": "Session Key"
+        },
+        "source": {
+          "type": "string",
+          "title": "Source"
+        },
+        "started_at": {
+          "type": "number",
+          "title": "Started At"
+        },
+        "status": {
+          "type": "string",
+          "title": "Status"
+        },
+        "title": {
+          "type": "string",
+          "title": "Title"
+        },
+        "turn_started_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Turn Started At"
+        }
+      }
+    },
+    "CanonicalSessionInfo": {
+      "type": "object",
+      "title": "Canonical Session Info",
+      "required": [
+        "session_id",
+        "title",
+        "status",
+        "model"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "title": "Session Id"
+        },
+        "title": {
+          "type": "string",
+          "title": "Title"
+        },
+        "status": {
+          "type": "string",
+          "title": "Status"
+        },
+        "model": {
+          "type": "string",
+          "title": "Model"
+        },
+        "last_active": {
+          "type": "number",
+          "title": "Last Active"
+        },
+        "turn_started_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Turn Started At"
+        }
+      }
+    },
+    "CanonicalSnapshot": {
+      "type": "object",
+      "title": "Canonical Snapshot",
+      "required": [
+        "session_id",
+        "info"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "title": "Session Id"
+        },
+        "info": {
+          "$ref": "#/schemas/CanonicalSnapshotInfo"
+        },
+        "turn_started_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Turn Started At"
+        }
+      }
+    },
+    "CanonicalSnapshotInfo": {
+      "type": "object",
+      "title": "Canonical Snapshot Info",
+      "required": [
+        "session_id",
+        "status",
+        "model",
+        "message_count"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "title": "Session Id"
+        },
+        "status": {
+          "type": "string",
+          "title": "Status"
+        },
+        "model": {
+          "type": "string",
+          "title": "Model"
+        },
+        "message_count": {
+          "type": "integer",
+          "title": "Message Count"
+        },
+        "turn_started_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Turn Started At"
+        }
+      }
+    },
+    "WorkerAdoption": {
+      "type": "object",
+      "title": "Worker Adoption",
+      "required": [
+        "session_id"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "title": "Session Id"
+        },
+        "turn_clock": {
+          "default": false,
+          "title": "Turn Clock",
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "samples": {
+    "active_list": {
+      "sessions": [
+        {
+          "current": true,
+          "id": "session-001",
+          "last_active": 1790000060.0,
+          "message_count": 4,
+          "model": "example-model",
+          "preview": "",
+          "session_key": "session-001",
+          "source": "cli",
+          "started_at": 1789990000.0,
+          "status": "working",
+          "title": "Example session",
+          "turn_started_at": 1790000000.0
+        },
+        {
+          "current": false,
+          "id": "session-002",
+          "last_active": 1789999000.0,
+          "message_count": 2,
+          "model": "example-model",
+          "preview": "",
+          "session_key": "session-002",
+          "source": "cli",
+          "started_at": 1789990000.0,
+          "status": "idle",
+          "title": "Idle example session",
+          "turn_started_at": null
+        }
+      ]
+    },
+    "resume": {
+      "session_id": "session-001",
+      "resumed": true,
+      "claimed": true,
+      "owned_by_connection": true,
+      "turn_started_at": 1790000000.0,
+      "metadata": {
+        "session_id": "session-001",
+        "title": "Example session",
+        "status": "working",
+        "model": "example-model",
+        "last_active": 1790000060.0,
+        "turn_started_at": 1790000000.0
+      }
+    },
+    "session_info": {
+      "session_id": "session-001",
+      "title": "Example session",
+      "status": "working",
+      "model": "example-model",
+      "last_active": 1790000060.0,
+      "turn_started_at": 1790000000.0
+    },
+    "snapshot": {
+      "session_id": "session-001",
+      "info": {
+        "session_id": "session-001",
+        "status": "working",
+        "model": "example-model",
+        "message_count": 4,
+        "turn_started_at": 1790000000.0
+      },
+      "turn_started_at": 1790000000.0
+    },
+    "worker_adoption": {
+      "session_id": "session-001",
+      "turn_clock": true
+    },
+    "worker_adoption_legacy": {
+      "session_id": "session-002"
+    }
+  }
+}

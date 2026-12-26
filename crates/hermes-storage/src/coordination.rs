@@ -1919,6 +1919,7 @@ mod tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         };
         store.create_session(&session("grandparent", None)).unwrap();
         store
@@ -1991,6 +1992,7 @@ mod tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         };
         for (parent, reason) in [
             ("plain-parent", None),
@@ -2030,6 +2032,7 @@ mod tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         }
     }
 

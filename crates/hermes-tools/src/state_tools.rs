@@ -3732,6 +3732,7 @@ mod state_tool_security_tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         ctx.store.create_session(&session).unwrap();
         ctx.store
@@ -3780,6 +3781,7 @@ mod state_tool_security_tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         ctx.store.create_session(&session).unwrap();
         for body in bodies {

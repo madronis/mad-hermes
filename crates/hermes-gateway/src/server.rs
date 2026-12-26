@@ -35,9 +35,10 @@ use hermes_core::{
 };
 use hermes_cron::CronScheduler;
 use hermes_security::approval::{PreapprovedEnableOutcome, PreapprovedRegistry, SkippedReport};
-use hermes_security::{PairingGate, Redactor};
+use hermes_security::{ApprovalFileDiff, PairingGate, Redactor};
 use hermes_storage::{
-    LostTurnAdmissionState, SessionOrigin, StateStore, WebhookEventClaim, WebhookEventStatus,
+    LostTurnAdmissionState, SessionOrigin, StateStore, TurnClockLease, WebhookEventClaim,
+    WebhookEventStatus,
 };
 use hmac::{Hmac, Mac};
 use serde::Serialize;
@@ -141,6 +142,12 @@ const MAX_CONCURRENT_WS_CONTROLS_GLOBAL: usize = 64;
 const MAX_CONCURRENT_WS_CONTROLS_PER_CONN: usize = 8;
 /// Maximum number of concurrent blocking control-plane cancellation calls across the gateway.
 const MAX_CONCURRENT_CONTROL_OPS_GLOBAL: usize = 32;
+/// Maximum number of manually requested session compactions across the gateway.
+const MAX_CONCURRENT_WS_COMPACTIONS_GLOBAL: usize = 2;
+/// Maximum number of immediate-control executions, including their SSE streams.
+const MAX_CONCURRENT_IMMEDIATE_CONTROL_STREAMS: usize = 32;
+/// Bounded completion notices waiting for a WebSocket read loop.
+const WS_COMPACTION_COMPLETION_CAPACITY: usize = 16;
 
 static CONTROL_DB_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
     Arc::new(tokio::sync::Semaphore::new(
@@ -253,6 +260,8 @@ struct BrokerEntry {
     optional: bool,
     audience: String,
     audience_policy: ApprovalAudience,
+    /// The change a guarded file write makes, for a client that draws diffs.
+    file_diff: Option<ApprovalFileDiff>,
     binding: Option<ApprovalTurnBinding>,
     sender: oneshot::Sender<ApprovalChoice>,
 }
@@ -788,6 +797,7 @@ impl GatewayApprovalBroker {
                 optional,
                 audience: audience.into(),
                 audience_policy,
+                file_diff: None,
                 binding: None,
                 sender,
             },
@@ -1704,6 +1714,13 @@ impl GatewayApprovalBroker {
                 if entry.optional {
                     summary.insert("optional".to_owned(), json!(true));
                 }
+                // A guarded file write carries its change beside the text
+                // preview; a client that does not know the field still gets
+                // every other field it always read.
+                if let Some(file_diff) = entry.file_diff.as_ref() {
+                    summary.insert("kind".to_owned(), json!("file_write"));
+                    summary.insert("file_diff".to_owned(), json!(file_diff));
+                }
                 summary.insert(
                     "restricted_approvers".to_owned(),
                     json!(restricted_approvers),
@@ -1743,6 +1760,33 @@ impl GatewayApprovalBroker {
             entry.allow_session,
             entry.audience.clone(),
         ))
+    }
+
+    /// The change a guarded file write parked for `call_id` in `session_id`
+    /// makes, when that prompt is a file write.
+    pub fn approval_file_diff_for_call_in_session(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> Option<ApprovalFileDiff> {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let direct = scoped_approval_key(session_id, call_id);
+        let key = if inner.pending.contains_key(&direct) {
+            direct
+        } else {
+            inner
+                .aliases
+                .get(&scoped_approval_key(session_id, call_id))?
+                .clone()
+        };
+        inner
+            .pending
+            .get(&key)
+            .filter(|entry| entry.session_id == session_id)
+            .and_then(|entry| entry.file_diff.clone())
     }
 
     /// Settle every pending approval in `session_id`, each at its own offered tier.
@@ -1934,6 +1978,14 @@ impl GatewayApprovalBroker {
         let audience = request.audience_line();
         let audience_policy = request.audience.clone();
         let optional = request.optional;
+        // A guarded file write carries its change next to the text preview.
+        // Deserializing rebuilds the diff through its sanitizer, so a client
+        // only ever draws a bounded, escape-free diff.
+        let file_diff = request
+            .metadata
+            .get("file_diff")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<ApprovalFileDiff>(value).ok());
         let entry_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         {
@@ -1961,6 +2013,7 @@ impl GatewayApprovalBroker {
                     optional,
                     audience,
                     audience_policy,
+                    file_diff,
                     binding,
                     sender,
                 },
@@ -2636,6 +2689,8 @@ pub(crate) struct RuntimeState {
     /// Admitted `/v1/runs` submissions and their busy-policy delivery.
     pub(crate) runs: Arc<crate::api_server::RunRegistry>,
     pub(crate) turn_permits: Arc<tokio::sync::Semaphore>,
+    ws_compaction_permits: Arc<tokio::sync::Semaphore>,
+    immediate_control_permits: Arc<tokio::sync::Semaphore>,
     read_permits: Arc<tokio::sync::Semaphore>,
     pub(crate) storage_permits: Arc<tokio::sync::Semaphore>,
     ws_control_permits: Arc<tokio::sync::Semaphore>,
@@ -4129,11 +4184,12 @@ pub struct TurnControls {
     /// messages that arrive behind it queue there until a `/discard` or a
     /// recovery pass settles it.
     lost_turns: Mutex<HashMap<SessionId, LostTurnRecovery>>,
-    /// Durable store behind the lost-turn admission queue, when one is
-    /// attached. Admissions queued behind a lost turn are persisted here
-    /// before their webhook is acknowledged, and a boot recovery pass
-    /// rehydrates them, so a restart never loses the queue while webhook
-    /// dedupe blocks redelivery.
+    /// Durable store behind the lost-turn admission queue and the session
+    /// turn clock, when one is attached. Admissions queued behind a lost turn
+    /// are persisted here before their webhook is acknowledged, and a boot
+    /// recovery pass rehydrates them, so a restart never loses the queue while
+    /// webhook dedupe blocks redelivery. Every admitted turn also claims its
+    /// durable turn clock here.
     lost_turn_store: Option<Arc<StateStore>>,
     cancel_tombstones: Mutex<CancelTombstones>,
     /// Optional compression hold gate: when present, every admitted fresh
@@ -4317,6 +4373,9 @@ struct ActiveTurnSlot {
     principal_id: Option<u64>,
     input_id: Option<String>,
     phase: ActiveTurnPhase,
+    /// Epoch seconds the store accepted for this turn, or the admission time
+    /// when the session has no durable row.
+    started_at: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4335,6 +4394,8 @@ pub(crate) enum SteerHandoff {
     /// A turn is running, but it is not the generation the caller observed.
     Rotated,
 }
+
+type DurableTurnClock = (Arc<StateStore>, TurnClockLease);
 
 impl TurnControls {
     pub(crate) fn begin(
@@ -4367,54 +4428,115 @@ impl TurnControls {
         session_id: SessionId,
         attribution: Option<(u64, String)>,
     ) -> HermesResult<(watch::Receiver<bool>, ActiveTurn)> {
-        let mut active = self.active.lock().map_err(|_| {
-            HermesError::Storage("turn cancellation registry is poisoned".to_owned())
-        })?;
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err(HermesError::Cancelled(
-                "gateway is shutting down".to_owned(),
-            ));
-        }
-        if active.contains_key(&session_id) {
-            return Err(HermesError::Validation(format!(
-                "session '{session_id}' already has a running turn"
-            )));
-        }
-        if active.len() >= MAX_ACTIVE_TURNS_TRACKED {
-            return Err(HermesError::Conflict(
-                "too many concurrent turns".to_owned(),
-            ));
-        }
-        let previous = self
-            .next_generation
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
-                generation.checked_add(1)
-            })
-            .map_err(|_| HermesError::Storage("turn generation exhausted".to_owned()))?;
-        let generation = previous.saturating_add(1);
+        let captured_started_at = now_epoch_seconds();
         let (sender, receiver) = watch::channel(false);
         let (principal_id, input_id) = attribution.map_or((None, None), |(principal, input)| {
             (Some(principal), Some(input))
         });
-        active.insert(
-            session_id.clone(),
-            ActiveTurnSlot {
-                generation,
-                cancel: sender,
-                principal_id,
-                input_id,
-                phase: ActiveTurnPhase::Running,
-            },
-        );
-        drop(active);
+        let generation = {
+            let mut active = self.active.lock().map_err(|_| {
+                HermesError::Storage("turn cancellation registry is poisoned".to_owned())
+            })?;
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err(HermesError::Cancelled(
+                    "gateway is shutting down".to_owned(),
+                ));
+            }
+            if active.contains_key(&session_id) {
+                return Err(HermesError::Validation(format!(
+                    "session '{session_id}' already has a running turn"
+                )));
+            }
+            if active.len() >= MAX_ACTIVE_TURNS_TRACKED {
+                return Err(HermesError::Conflict(
+                    "too many concurrent turns".to_owned(),
+                ));
+            }
+            let previous = self
+                .next_generation
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
+                    generation.checked_add(1)
+                })
+                .map_err(|_| HermesError::Storage("turn generation exhausted".to_owned()))?;
+            let generation = previous.saturating_add(1);
+            active.insert(
+                session_id.clone(),
+                ActiveTurnSlot {
+                    generation,
+                    cancel: sender,
+                    principal_id,
+                    input_id,
+                    phase: ActiveTurnPhase::Running,
+                    started_at: captured_started_at,
+                },
+            );
+            generation
+        };
+        let (started_at, turn_clock) =
+            self.attach_turn_clock(&session_id, generation, captured_started_at)?;
         Ok((
             receiver,
             ActiveTurn {
                 controls: Arc::clone(self),
                 session_id,
                 generation,
+                started_at,
+                turn_clock: Mutex::new(turn_clock),
             },
         ))
+    }
+
+    /// Remove one reserved slot after a hard store failure during admission.
+    fn remove_reserved_slot(&self, session_id: &SessionId, generation: u64) {
+        let mut active = match self.active.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if active
+            .get(session_id)
+            .is_some_and(|slot| slot.generation == generation)
+        {
+            active.remove(session_id);
+        }
+    }
+
+    /// Claim the durable turn clock for an already reserved slot.
+    ///
+    /// A missing session row is treated as an intentionally non-persisted
+    /// in-memory session and leaves the turn untimed. Any other storage error
+    /// removes the reserved slot so an untimed turn is never admitted.
+    fn attach_turn_clock(
+        &self,
+        session_id: &SessionId,
+        generation: u64,
+        started_at: f64,
+    ) -> HermesResult<(f64, Option<DurableTurnClock>)> {
+        let turn_clock = match self.lost_turn_store.as_ref() {
+            Some(store) => match store.set_turn_started_at(session_id, started_at) {
+                Ok(lease) => Some((Arc::clone(store), lease)),
+                Err(HermesError::NotFound(_)) => None,
+                Err(error) => {
+                    self.remove_reserved_slot(session_id, generation);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        let effective = turn_clock
+            .as_ref()
+            .map_or(started_at, |(_, lease)| lease.started_at());
+        if turn_clock.is_some() {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = active.get_mut(session_id)
+                && slot.generation == generation
+            {
+                slot.started_at = effective;
+            }
+        }
+        Ok((effective, turn_clock))
     }
 
     /// Admit a turn carrying an upstream `input_id`, consuming a matching pre-admission
@@ -4531,6 +4653,19 @@ impl TurnControls {
             .map_or(true, |active| active.contains_key(session_id))
     }
 
+    /// The start epoch of `session_id`'s currently running turn, when one is
+    /// registered. A live turn is authoritative on every response surface; a
+    /// turn that has already returned contributes `None` so every surface
+    /// reports its clock as `null`.
+    pub(crate) fn active_started_at(&self, session_id: &str) -> Option<f64> {
+        self.active.lock().ok().and_then(|active| {
+            active.iter().find_map(|(id, slot)| {
+                (id.as_str() == session_id && slot.phase != ActiveTurnPhase::Returned)
+                    .then_some(slot.started_at)
+            })
+        })
+    }
+
     /// The compression hold gate armed on this registry, when one is.
     pub fn compression_hold_gate(
         &self,
@@ -4597,45 +4732,53 @@ impl TurnControls {
         self: &Arc<Self>,
         session_id: SessionId,
     ) -> HermesResult<Option<ActiveTurn>> {
-        let mut active = self.active.lock().map_err(|_| {
-            HermesError::Storage("turn cancellation registry is poisoned".to_owned())
-        })?;
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err(HermesError::Cancelled(
-                "gateway is shutting down".to_owned(),
-            ));
-        }
-        if active.contains_key(&session_id) {
-            return Ok(None);
-        }
-        if active.len() >= MAX_ACTIVE_TURNS_TRACKED {
-            return Err(HermesError::Conflict(
-                "too many concurrent turns".to_owned(),
-            ));
-        }
-        let previous = self
-            .next_generation
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
-                generation.checked_add(1)
-            })
-            .map_err(|_| HermesError::Storage("turn generation exhausted".to_owned()))?;
-        let generation = previous.saturating_add(1);
+        let captured_started_at = now_epoch_seconds();
         let (sender, _receiver) = watch::channel(false);
-        active.insert(
-            session_id.clone(),
-            ActiveTurnSlot {
-                generation,
-                cancel: sender,
-                principal_id: None,
-                input_id: None,
-                phase: ActiveTurnPhase::Running,
-            },
-        );
-        drop(active);
+        let generation = {
+            let mut active = self.active.lock().map_err(|_| {
+                HermesError::Storage("turn cancellation registry is poisoned".to_owned())
+            })?;
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err(HermesError::Cancelled(
+                    "gateway is shutting down".to_owned(),
+                ));
+            }
+            if active.contains_key(&session_id) {
+                return Ok(None);
+            }
+            if active.len() >= MAX_ACTIVE_TURNS_TRACKED {
+                return Err(HermesError::Conflict(
+                    "too many concurrent turns".to_owned(),
+                ));
+            }
+            let previous = self
+                .next_generation
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
+                    generation.checked_add(1)
+                })
+                .map_err(|_| HermesError::Storage("turn generation exhausted".to_owned()))?;
+            let generation = previous.saturating_add(1);
+            active.insert(
+                session_id.clone(),
+                ActiveTurnSlot {
+                    generation,
+                    cancel: sender,
+                    principal_id: None,
+                    input_id: None,
+                    phase: ActiveTurnPhase::Running,
+                    started_at: captured_started_at,
+                },
+            );
+            generation
+        };
+        let (started_at, turn_clock) =
+            self.attach_turn_clock(&session_id, generation, captured_started_at)?;
         Ok(Some(ActiveTurn {
             controls: Arc::clone(self),
             session_id,
             generation,
+            started_at,
+            turn_clock: Mutex::new(turn_clock),
         }))
     }
 
@@ -5342,6 +5485,49 @@ impl TurnControls {
     }
 }
 
+/// Convert one timestamp to epoch seconds with sub-second precision.
+pub(crate) fn epoch_seconds(at: OffsetDateTime) -> f64 {
+    time::Duration::seconds(at.unix_timestamp()).as_seconds_f64()
+        + f64::from(at.nanosecond()) / 1_000_000_000.0
+}
+
+/// Current wall-clock time in epoch seconds.
+pub(crate) fn now_epoch_seconds() -> f64 {
+    epoch_seconds(OffsetDateTime::now_utc())
+}
+
+/// The turn start every client surface reports for `session`.
+///
+/// A live admitted turn is authoritative while it runs; otherwise the stored
+/// clock is visible only inside the 300 second active window.
+fn response_turn_started_at(
+    state: &RuntimeState,
+    session: &SessionMetadata,
+    now_secs: f64,
+) -> Option<f64> {
+    state
+        .controls
+        .active_started_at(session.id.as_str())
+        .or_else(|| {
+            hermes_core::visible_turn_started_at(
+                session.turn_started_at,
+                session.updated_at,
+                now_secs,
+            )
+        })
+}
+
+/// Replace `session.turn_started_at` with the normalized response value.
+pub(crate) fn normalize_session_turn_started_at(
+    state: &RuntimeState,
+    session: &mut SessionMetadata,
+    now_secs: f64,
+) -> Option<f64> {
+    let visible = response_turn_started_at(state, session, now_secs);
+    session.turn_started_at = visible;
+    visible
+}
+
 /// Signal the live root turn before committing lineage cancellation.
 ///
 /// A stalled backend `stop_session` must never delay interrupting the turn that
@@ -5426,6 +5612,8 @@ pub(crate) struct ActiveTurn {
     controls: Arc<TurnControls>,
     session_id: SessionId,
     generation: u64,
+    started_at: f64,
+    turn_clock: Mutex<Option<(Arc<StateStore>, TurnClockLease)>>,
 }
 
 impl ActiveTurn {
@@ -5433,24 +5621,70 @@ impl ActiveTurn {
         self.generation
     }
 
-    /// Atomically mark that this turn stored its return result.
-    ///
-    /// The slot remains reserved until drop so a following turn cannot overlap final event
-    /// publication, but Stop and steer decisions immediately treat the parent as finished.
-    fn mark_returned(&self) -> bool {
-        let mut active = self
-            .controls
-            .active
+    /// Epoch seconds this admitted turn started, as issued by the durable
+    /// lease when one was claimed.
+    pub const fn started_at(&self) -> f64 {
+        self.started_at
+    }
+
+    /// Epoch seconds claimed on the durable store for this turn, or `None`
+    /// when this turn runs without a persisted store lease.
+    fn claimed_turn_started_at(&self) -> Option<f64> {
+        let guard = self
+            .turn_clock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(slot) = active.get_mut(&self.session_id) else {
-            return false;
-        };
-        if slot.generation != self.generation {
-            return false;
+        guard.as_ref().map(|(_, lease)| lease.started_at())
+    }
+
+    /// Atomically mark that this turn stored its return result.
+    ///
+    /// The slot remains reserved until drop so a following turn cannot overlap
+    /// final event publication, but Stop and steer decisions immediately treat
+    /// the parent as finished. The durable turn clock is cleared right away so
+    /// every response surface reports `null` while the slot is still held; a
+    /// later drop finds no lease left to clear.
+    fn mark_returned(&self) -> bool {
+        {
+            let mut active = self
+                .controls
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(slot) = active.get_mut(&self.session_id) else {
+                return false;
+            };
+            if slot.generation != self.generation {
+                return false;
+            }
+            slot.phase = ActiveTurnPhase::Returned;
         }
-        slot.phase = ActiveTurnPhase::Returned;
+        self.clear_turn_clock();
         true
+    }
+
+    /// Clear this turn's durable clock lease at most once.
+    ///
+    /// The lease is taken before the store call, so drop is an idempotent
+    /// no-op once a returned turn has already cleared it.
+    fn clear_turn_clock(&self) {
+        let clock = {
+            let mut guard = self
+                .turn_clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take()
+        };
+        let Some((store, lease)) = clock else {
+            return;
+        };
+        if let Err(error) = store.clear_turn_started_at(&lease) {
+            let sanitized = sanitize_hermes_error_message(&error);
+            tracing::warn!(
+                error = %Redactor::redact_text(&sanitized, None),
+                "failed to clear the session turn clock"
+            );
+        }
     }
 }
 
@@ -5471,6 +5705,7 @@ impl Drop for ActiveTurn {
             active.remove(&self.session_id);
         }
         drop(active);
+        self.clear_turn_clock();
         if lost {
             // A slot still in the Running phase means the worker exited
             // without storing its result - the turn task was aborted or
@@ -5553,7 +5788,6 @@ fn current_bound_turn_id(
 }
 
 /// Execute a turn with both ingress and execution-layer control interception.
-#[cfg(test)]
 pub(crate) async fn run_controlled_turn(
     agent: Arc<dyn GatewayAgent>,
     controls: Arc<TurnControls>,
@@ -6006,9 +6240,12 @@ async fn run_controlled_turn_traced(
     );
     // Queued corrections drained into this prompt keep their client send
     // identities on the opening row, whatever presentation the approval
-    // context supplied.
+    // context supplied. When the gateway claimed a durable turn clock lease,
+    // pass its exact start so the turn runner adopts it instead of stamping a
+    // second clock.
     let execution_context = hermes_agent::TurnExecutionContext {
         display_metadata: steering_metadata,
+        turn_started_at: active.claimed_turn_started_at(),
         ..execution_context
     };
     // A cancelled or abandoned turn is released quietly: the transport's
@@ -6184,21 +6421,58 @@ pub fn build_router_with_prompt_submit_chunks_for_test(
 /// A2A authentication and request-body limits remain independent of the
 /// gateway bearer token; see [`crate::a2a::build_a2a_router`].
 pub fn build_router_with_a2a(
-    state: Arc<GatewayState>,
+    state: &Arc<GatewayState>,
     card: crate::a2a::A2AAgentCard,
     auth: crate::a2a::A2AAuthConfig,
     backend: Arc<dyn crate::a2a::A2AExecutionBackend>,
 ) -> Router {
-    merge_a2a_router(build_router(state), card, auth, backend)
+    let runtime = runtime_from_gateway(state, None, None, false);
+    merge_a2a_router(
+        router_from_runtime(Arc::clone(&runtime)),
+        runtime,
+        card,
+        auth,
+        backend,
+    )
 }
 
 fn merge_a2a_router(
     router: Router,
+    runtime: Arc<RuntimeState>,
     card: crate::a2a::A2AAgentCard,
     auth: crate::a2a::A2AAuthConfig,
     backend: Arc<dyn crate::a2a::A2AExecutionBackend>,
 ) -> Router {
-    router.merge(crate::a2a::build_a2a_router(card, auth, backend))
+    let card = redact_a2a_agent_card(card, &runtime);
+    let backend = Arc::new(ScopedA2ABackend {
+        backend,
+        runtime: Arc::clone(&runtime),
+    });
+    let a2a = crate::a2a::build_a2a_router(card, auth, backend)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&runtime),
+            a2a_lifecycle_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&runtime),
+            gateway_mutation_guard,
+        ))
+        .layer(middleware::from_fn_with_state(runtime, gateway_host_guard));
+    router.merge(a2a)
+}
+
+async fn a2a_lifecycle_guard(
+    State(state): State<Arc<RuntimeState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if shutdown_requested(state.shutdown.as_ref()) {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "Gateway is shutting down");
+    }
+    if !request_origin_allowed(request.headers(), &state) {
+        return error_response(StatusCode::FORBIDDEN, "Forbidden origin");
+    }
+    next.run(request).await
 }
 
 /// Construct all gateway routes around shared state with an optional explicit
@@ -6244,6 +6518,7 @@ fn permit_pool(permits: usize) -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(permits))
 }
 
+#[allow(clippy::too_many_lines)]
 fn runtime_from_gateway(
     state: &Arc<GatewayState>,
     hermes_home: Option<PathBuf>,
@@ -6365,6 +6640,8 @@ fn runtime_from_gateway(
         controls: Arc::clone(&state.controls),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
+        ws_compaction_permits: permit_pool(MAX_CONCURRENT_WS_COMPACTIONS_GLOBAL),
+        immediate_control_permits: permit_pool(MAX_CONCURRENT_IMMEDIATE_CONTROL_STREAMS),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
         storage_permits: permit_pool(MAX_CONCURRENT_STORAGE_OPS_GLOBAL),
         ws_control_permits: permit_pool(MAX_CONCURRENT_WS_CONTROLS_GLOBAL),
@@ -6392,6 +6669,60 @@ fn runtime_from_gateway(
 #[cfg(test)]
 pub(crate) fn runtime_controls_for_gateway(state: &Arc<GatewayState>) -> Arc<TurnControls> {
     Arc::clone(&runtime_from_gateway(state, None, None, false).controls)
+}
+
+struct ScopedA2ABackend {
+    backend: Arc<dyn crate::a2a::A2AExecutionBackend>,
+    runtime: Arc<RuntimeState>,
+}
+
+fn redact_a2a_text(runtime: &RuntimeState, raw: &str) -> String {
+    let profile_secrets = runtime.agent.profile_secrets();
+    redact_with_secret_scopes(
+        raw.to_owned(),
+        runtime.secrets(),
+        profile_secrets.as_deref(),
+        |text, secrets| Redactor::redact_text(&text, secrets),
+    )
+}
+
+fn redact_a2a_agent_card(
+    mut card: crate::a2a::A2AAgentCard,
+    runtime: &RuntimeState,
+) -> crate::a2a::A2AAgentCard {
+    card.name = redact_a2a_text(runtime, &card.name);
+    card.description = redact_a2a_text(runtime, &card.description);
+    card.url = redact_a2a_text(runtime, &card.url);
+    card.version = redact_a2a_text(runtime, &card.version);
+    card.skills = card
+        .skills
+        .into_iter()
+        .map(|mut skill| {
+            skill.id = redact_a2a_text(runtime, &skill.id);
+            skill.name = redact_a2a_text(runtime, &skill.name);
+            skill.description = redact_a2a_text(runtime, &skill.description);
+            skill
+        })
+        .collect();
+    card.authentication.schemes = card
+        .authentication
+        .schemes
+        .into_iter()
+        .map(|scheme| redact_a2a_text(runtime, &scheme))
+        .collect();
+    card
+}
+
+#[async_trait]
+impl crate::a2a::A2AExecutionBackend for ScopedA2ABackend {
+    async fn execute_task(&self, task_id: &str, prompt: &str) -> HermesResult<String> {
+        self.backend.execute_task(task_id, prompt).await
+    }
+
+    fn redact_for_a2a(&self, raw: &str) -> String {
+        let scoped = redact_a2a_text(&self.runtime, raw);
+        self.backend.redact_for_a2a(&scoped)
+    }
 }
 
 struct GatewayA2ABackend {
@@ -6506,7 +6837,13 @@ fn router_from_runtime_with_a2a(
 ) -> Router {
     let backend: Arc<dyn crate::a2a::A2AExecutionBackend> =
         Arc::new(GatewayA2ABackend::new(Arc::clone(&runtime)));
-    merge_a2a_router(router_from_runtime(runtime), a2a.card, a2a.auth, backend)
+    merge_a2a_router(
+        router_from_runtime(Arc::clone(&runtime)),
+        runtime,
+        a2a.card,
+        a2a.auth,
+        backend,
+    )
 }
 
 fn router_from_runtime(state: Arc<RuntimeState>) -> Router {
@@ -6924,7 +7261,16 @@ async fn chat_completions(
             | ControlAction::Approvals(_)
     );
     let turn_permit = if immediate_control {
-        None
+        match Arc::clone(&state.immediate_control_permits).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return error_response_with_secrets(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many immediate control streams",
+                    state.secrets(),
+                );
+            }
+        }
     } else {
         match Arc::clone(&state.turn_permits).try_acquire_owned() {
             Ok(permit) => Some(permit),
@@ -7473,21 +7819,17 @@ fn configured_gateway_allowed_hosts() -> Vec<String> {
         })
 }
 
-fn gateway_allowed_hosts(bind: &str, extra: &[String]) -> HashSet<String> {
-    let mut allowed = HashSet::from([
-        "localhost".to_owned(),
-        "127.0.0.1".to_owned(),
-        "::1".to_owned(),
-    ]);
-    if let Some(bind) = normalize_gateway_host(bind) {
-        allowed.insert(bind);
+fn gateway_host_allowed(host: &str, bind: &str, extra: &[String]) -> bool {
+    if ["localhost", "127.0.0.1", "::1"].contains(&host) {
+        return true;
     }
-    for host in extra {
-        if let Some(host) = normalize_gateway_host(host) {
-            allowed.insert(host);
-        }
+    if normalize_gateway_host(bind).as_deref() == Some(host) {
+        return true;
     }
-    allowed
+    extra
+        .iter()
+        .filter_map(|candidate| normalize_gateway_host(candidate))
+        .any(|candidate| candidate == host)
 }
 
 /// True only for one syntactically valid `Host` whose bare hostname is
@@ -7508,7 +7850,7 @@ pub(crate) fn host_header_allowed(
     let Some(host) = normalize_gateway_host(host) else {
         return false;
     };
-    gateway_allowed_hosts(bind, extra_allowed_hosts).contains(&host)
+    gateway_host_allowed(&host, bind, extra_allowed_hosts)
 }
 
 async fn gateway_host_guard(
@@ -7567,7 +7909,7 @@ async fn gateway_mutation_guard(
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
     if mutation
-        && (path.starts_with("/api/") || path.starts_with("/v1/"))
+        && (path.starts_with("/api/") || path.starts_with("/v1/") || path == "/a2a")
         && let Err(refusal) = state.check_write_allowed()
     {
         return refusal.http_response();
@@ -7683,20 +8025,27 @@ fn handle_ws_auth_frame(value: &Value, state: &RuntimeState) -> (bool, Value) {
 struct WsCompressState {
     lanes: CompressLanes,
     queued: HashMap<String, VecDeque<Value>>,
-    completions_tx: mpsc::UnboundedSender<String>,
+    completions_tx: mpsc::Sender<String>,
+    cancel_tx: watch::Sender<bool>,
 }
 
 impl WsCompressState {
-    fn new() -> (Self, mpsc::UnboundedReceiver<String>) {
-        let (completions_tx, completions_rx) = mpsc::unbounded_channel();
+    fn new() -> (Self, mpsc::Receiver<String>) {
+        let (completions_tx, completions_rx) = mpsc::channel(WS_COMPACTION_COMPLETION_CAPACITY);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
         (
             Self {
                 lanes: CompressLanes::new(),
                 queued: HashMap::new(),
                 completions_tx,
+                cancel_tx,
             },
             completions_rx,
         )
+    }
+
+    fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
     }
 }
 
@@ -7791,17 +8140,30 @@ fn spawn_ws_compress_task(
     outgoing: SharedSender,
     session_id: SessionId,
     response_id: Value,
-    completions_tx: mpsc::UnboundedSender<String>,
-) {
-    tokio::spawn(async move {
-        let (cancel_guard, cancel_rx) = if let Some(shutdown) = state.shutdown.as_ref() {
-            (None, shutdown.clone())
-        } else {
-            let (sender, receiver) = watch::channel(false);
-            (Some(sender), receiver)
+    completions_tx: mpsc::Sender<String>,
+    cancel_rx: watch::Receiver<bool>,
+    tasks: &mut JoinSet<()>,
+) -> Option<Value> {
+    let Ok(permit) = Arc::clone(&state.ws_compaction_permits).try_acquire_owned() else {
+        return Some(ws_rpc_error(
+            response_id,
+            -32029,
+            "Too many concurrent session compactions",
+            Some(json!({ "reason": "compaction_capacity_exceeded" })),
+            state.secrets(),
+        ));
+    };
+    tasks.spawn(async move {
+        let _permit = permit;
+        let mut shutdown = state.shutdown.clone();
+        let compaction = state.agent.compact_session(&session_id, cancel_rx);
+        tokio::pin!(compaction);
+        let result = tokio::select! {
+            result = &mut compaction => result,
+            () = wait_for_optional_shutdown(&mut shutdown), if shutdown.is_some() => {
+                Err(HermesError::Cancelled("session compaction stopped by gateway shutdown".to_owned()))
+            }
         };
-        let result = state.agent.compact_session(&session_id, cancel_rx).await;
-        drop(cancel_guard);
         let response = match result {
             Ok(summary) => ws_rpc_result(
                 response_id,
@@ -7841,7 +8203,6 @@ fn spawn_ws_compress_task(
                 state.secrets(),
             ),
         };
-        let mut shutdown = state.shutdown.clone();
         let _ = send_bounded(
             &outgoing,
             ws_text(&response),
@@ -7849,8 +8210,9 @@ fn spawn_ws_compress_task(
             state.stream_send_timeout,
         )
         .await;
-        let _ = completions_tx.send(session_id.as_str().to_owned());
+        let _ = completions_tx.send(session_id.as_str().to_owned()).await;
     });
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7897,30 +8259,59 @@ async fn dispatch_ws_authenticated_frame(
             if starts && !lane_active {
                 match prepare_ws_compress_session(value, state, connection) {
                     Ok(session_id) => {
-                        compress.lanes.hold(frame);
                         let response_id = value.get("id").cloned().unwrap_or(Value::Null);
-                        spawn_ws_compress_task(
-                            Arc::clone(state),
-                            outgoing.clone(),
-                            session_id,
-                            response_id,
-                            compress.completions_tx.clone(),
-                        );
+                        if compress.lanes.hold(frame).is_ok() {
+                            if let Some(response) = spawn_ws_compress_task(
+                                Arc::clone(state),
+                                outgoing.clone(),
+                                session_id.clone(),
+                                response_id,
+                                compress.completions_tx.clone(),
+                                compress.cancel_tx.subscribe(),
+                                tasks,
+                            ) {
+                                let _ = compress.lanes.release(session_id.as_str());
+                                return outgoing.try_send(ws_text(&response)).is_ok();
+                            }
+                        } else {
+                            let response = ws_rpc_error(
+                                response_id,
+                                -32029,
+                                "Too many queued frames for this compacting session",
+                                Some(json!({ "reason": "session_compaction_queue_full" })),
+                                state.secrets(),
+                            );
+                            return outgoing.try_send(ws_text(&response)).is_ok();
+                        }
                     }
                     Err(response) => {
-                        let _ = outgoing.try_send(ws_text(&response));
+                        return outgoing.try_send(ws_text(&response)).is_ok();
                     }
                 }
                 return true;
             }
-            if compress.lanes.hold(frame)
-                && let Some(session_id) = session_key
-            {
-                compress
-                    .queued
-                    .entry(session_id)
-                    .or_default()
-                    .push_back(value.clone());
+            match compress.lanes.hold(frame) {
+                Ok(true) => {
+                    if let Some(session_id) = session_key {
+                        compress
+                            .queued
+                            .entry(session_id)
+                            .or_default()
+                            .push_back(value.clone());
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    let response_id = value.get("id").cloned().unwrap_or(Value::Null);
+                    let response = ws_rpc_error(
+                        response_id,
+                        -32029,
+                        "Too many queued frames for this compacting session",
+                        Some(json!({ "reason": "session_compaction_queue_full" })),
+                        state.secrets(),
+                    );
+                    return outgoing.try_send(ws_text(&response)).is_ok();
+                }
             }
             return true;
         }
@@ -8170,6 +8561,7 @@ async fn serve_websocket(
             }
         }
     }
+    compress.cancel();
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     // The connection is dead once its read loop has ended and its scoped tasks
@@ -8380,7 +8772,7 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
                             Ok(guard) => guard,
                             Err(poisoned) => poisoned.into_inner(),
                         };
-                        let visible = sessions
+                        let mut visible = sessions
                             .into_iter()
                             .filter(|session| {
                                 owners
@@ -8388,6 +8780,11 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
                                     .is_none_or(|owner| *owner == conn_id)
                             })
                             .collect::<Vec<_>>();
+                        drop(owners);
+                        let now = now_epoch_seconds();
+                        for session in &mut visible {
+                            normalize_session_turn_started_at(state, session, now);
+                        }
                         to_value(&visible)
                     }
                     Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
@@ -8457,6 +8854,89 @@ fn handle_ws_read_request(value: &Value, state: &Arc<RuntimeState>, conn_id: u64
     })
 }
 
+struct ActiveListItemSource {
+    session_id: String,
+    working: bool,
+    started_at: f64,
+}
+
+fn active_list_value(state: &RuntimeState, conn_id: u64) -> Result<Value, (i64, String)> {
+    let mut entries = {
+        let active = match state.controls.active.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        active
+            .iter()
+            .map(|(session_id, slot)| ActiveListItemSource {
+                session_id: session_id.as_str().to_owned(),
+                working: slot.phase == ActiveTurnPhase::Running,
+                started_at: slot.started_at,
+            })
+            .collect::<Vec<_>>()
+    };
+    entries.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+    {
+        let owners = match state.active_ws_session_owners.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        entries.retain(|entry| {
+            owners
+                .get(entry.session_id.as_str())
+                .is_none_or(|owner| *owner == conn_id)
+        });
+    }
+    entries.truncate(MAX_ACTIVE_TURNS_TRACKED);
+    let mut sessions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let metadata = match state
+            .store
+            .get_session_snapshot(&SessionId(entry.session_id.clone()))
+        {
+            Ok(metadata) => metadata,
+            Err(error) => return Err((-32603, sanitize_hermes_error_message(&error))),
+        };
+        sessions.push(active_list_session_item(state, &entry, metadata.as_ref()));
+    }
+    Ok(json!({ "sessions": sessions }))
+}
+
+fn active_list_session_item(
+    state: &RuntimeState,
+    entry: &ActiveListItemSource,
+    metadata: Option<&SessionMetadata>,
+) -> Value {
+    let started_at = metadata.map_or(entry.started_at, |session| {
+        epoch_seconds(session.created_at)
+    });
+    let last_active = metadata.map_or(entry.started_at, |session| {
+        epoch_seconds(session.updated_at)
+    });
+    let model = metadata.map_or_else(
+        || state.agent.current_model(),
+        |session| session.model.clone(),
+    );
+    let source = metadata.map_or_else(|| "ws".to_owned(), |session| session.platform.clone());
+    let title = metadata.map_or_else(String::new, |session| session.title.clone());
+    let message_count = metadata.map_or(0, |session| session.message_count);
+    let turn_started_at = entry.working.then_some(entry.started_at);
+    json!({
+        "current": true,
+        "id": entry.session_id.as_str(),
+        "last_active": last_active,
+        "message_count": message_count,
+        "model": model,
+        "preview": "",
+        "session_key": entry.session_id.as_str(),
+        "source": source,
+        "started_at": started_at,
+        "status": if entry.working { "working" } else { "idle" },
+        "title": title,
+        "turn_started_at": turn_started_at,
+    })
+}
+
 fn handle_ws_session_read_request(
     method: &str,
     params: &Value,
@@ -8473,18 +8953,24 @@ fn handle_ws_session_read_request(
                     Err(error) => Err(error),
                     Ok((session_id, owned_by_connection)) => {
                         match state.store.get_session_snapshot(&session_id) {
-                            Ok(metadata) => {
+                            Ok(mut metadata) => {
                                 let active = state.controls.has_active_turn(&session_id);
                                 let active_turn_id =
                                     state.session_turns.active_turn_id(session_id.as_str());
                                 let last_turn = state.session_turns.completed(session_id.as_str());
+                                let exists = metadata.is_some();
+                                let now = now_epoch_seconds();
+                                let turn_started_at = metadata.as_mut().and_then(|session| {
+                                    normalize_session_turn_started_at(state, session, now)
+                                });
                                 Ok(json!({
                                     "session_id": session_id,
-                                    "exists": metadata.is_some(),
+                                    "exists": exists,
                                     "active": active,
                                     "active_turn_id": active_turn_id,
                                     "last_turn": last_turn,
                                     "owned_by_connection": owned_by_connection,
+                                    "turn_started_at": turn_started_at,
                                     "metadata": metadata,
                                 }))
                             }
@@ -8501,36 +8987,21 @@ fn handle_ws_session_read_request(
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                let most_recent = sessions.into_iter().find(|session| {
+                let mut most_recent = sessions.into_iter().find(|session| {
                     owners
                         .get(session.id.as_str())
                         .is_none_or(|owner| *owner == conn_id)
                 });
+                drop(owners);
+                let now = now_epoch_seconds();
+                if let Some(session) = most_recent.as_mut() {
+                    normalize_session_turn_started_at(state, session, now);
+                }
                 to_value(&most_recent)
             }
             Err(error) => Err((-32603, sanitize_hermes_error_message(&error))),
         },
-        "session.active_list" => {
-            let mut session_ids = {
-                let active = match state.controls.active.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                active
-                    .keys()
-                    .map(|session_id| session_id.as_str().to_owned())
-                    .collect::<Vec<_>>()
-            };
-            session_ids.sort();
-            let owners = match state.active_ws_session_owners.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            session_ids
-                .retain(|session_id| owners.get(session_id).is_none_or(|owner| *owner == conn_id));
-            session_ids.truncate(MAX_ACTIVE_TURNS_TRACKED);
-            to_value(&session_ids)
-        }
+        "session.active_list" => active_list_value(state, conn_id),
         "approval.pending" => Ok(Value::Array(state.approval_broker.as_ref().map_or_else(
             Vec::new,
             |broker| {
@@ -9370,13 +9841,18 @@ async fn handle_ws_request(
                     }
                 };
                 match ensure_session_for_agent(state, &session_id, &request.source, model).await {
-                    Ok(metadata) => {
+                    Ok(mut metadata) => {
                         // The new tab is live for notification ownership.
                         state.notifications.open_session(LiveSession::new(
                             session_id.as_str(),
                             GATEWAY_STORE_PROFILE,
                             session_id.as_str(),
                         ));
+                        normalize_session_turn_started_at(
+                            state,
+                            &mut metadata,
+                            now_epoch_seconds(),
+                        );
                         to_value(&metadata)
                     }
                     Err(error) => {
@@ -9911,6 +10387,7 @@ fn ws_turn_start_payload(
     input_id: Option<&str>,
     display_kind: Option<&str>,
     turn_id: &str,
+    turn_started_at: Option<f64>,
     secrets: Option<&SecretScope>,
     profile_secrets: Option<&SecretScope>,
 ) -> Value {
@@ -9925,6 +10402,7 @@ fn ws_turn_start_payload(
             "turn_id": turn_id,
             "text": start_text,
             "display_kind": display_kind,
+            "turn_started_at": turn_started_at,
         });
     }
     let fields = start_user_prompt(&PeerUserPrompt {
@@ -9934,6 +10412,7 @@ fn ws_turn_start_payload(
     });
     let mut payload = fields.to_json_object();
     payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+    payload.insert("turn_started_at".to_owned(), json!(turn_started_at));
     redact_with_secret_scopes(
         Value::Object(payload),
         secrets,
@@ -10099,11 +10578,13 @@ async fn spawn_ws_turn(
         display_kind,
     };
     let profile_secrets = state.agent.profile_secrets();
+    let turn_started_at = prebooked.as_ref().map(|(_, active)| active.started_at());
     let start_payload = ws_turn_start_payload(
         &prompt,
         input_id.as_deref(),
         approval_context.display_kind.as_deref(),
         approval_context.turn_id.as_str(),
+        turn_started_at,
         state.secrets(),
         profile_secrets.as_deref(),
     );
@@ -15482,6 +15963,7 @@ fn ensure_session(
         message_count: 0,
         created_at: now,
         updated_at: now,
+        turn_started_at: None,
     };
     let initial_message = Some(Message::system("You are Hermes, a helpful AI assistant."));
     store
@@ -16012,11 +16494,41 @@ fn spawn_session_watch_task(
 async fn run_lost_turn_followers(runtime: &Arc<RuntimeState>, session_id: &SessionId) -> usize {
     let mut executed = 0_usize;
     while let Some(text) = runtime.controls.claim_next_lost_turn_follower(session_id) {
-        match runtime
-            .agent
-            .execute_turn(session_id, &text, None, watch::channel(false).1)
-            .await
-        {
+        if shutdown_requested(runtime.shutdown.as_ref()) {
+            runtime
+                .controls
+                .settle_claimed_lost_admission(session_id, false);
+            break;
+        }
+        let acquisition = Arc::clone(&runtime.turn_permits).acquire_owned();
+        tokio::pin!(acquisition);
+        let mut acquisition_shutdown = runtime.shutdown.clone();
+        let permit = tokio::select! {
+            result = &mut acquisition => result.ok(),
+            () = wait_for_optional_shutdown(&mut acquisition_shutdown), if acquisition_shutdown.is_some() => None,
+        };
+        let Some(_turn_permit) = permit else {
+            runtime
+                .controls
+                .settle_claimed_lost_admission(session_id, false);
+            break;
+        };
+        let execution = run_controlled_turn(
+            Arc::clone(&runtime.agent),
+            Arc::clone(&runtime.controls),
+            session_id.clone(),
+            text,
+            None,
+        );
+        tokio::pin!(execution);
+        let mut execution_shutdown = runtime.shutdown.clone();
+        let result = tokio::select! {
+            result = &mut execution => result,
+            () = wait_for_optional_shutdown(&mut execution_shutdown), if execution_shutdown.is_some() => {
+                Err(HermesError::Cancelled("lost-turn recovery cancelled by gateway shutdown".to_owned()))
+            }
+        };
+        match result {
             Ok(_) => {
                 executed = executed.saturating_add(1);
                 runtime
@@ -16238,6 +16750,8 @@ pub(crate) struct TestRouterOptions {
     pub(crate) max_concurrent_turns_per_conn: usize,
     pub(crate) max_concurrent_ws_controls_global: usize,
     pub(crate) max_concurrent_ws_controls_per_conn: usize,
+    pub(crate) max_ws_compactions_global: usize,
+    pub(crate) max_immediate_control_streams: usize,
     pub(crate) max_ws_connections_total: usize,
     pub(crate) max_ws_connections_preauth: usize,
     pub(crate) ws_outgoing_capacity: usize,
@@ -16278,6 +16792,8 @@ impl Default for TestRouterOptions {
             max_concurrent_turns_per_conn: MAX_CONCURRENT_TURNS_PER_CONN,
             max_concurrent_ws_controls_global: MAX_CONCURRENT_WS_CONTROLS_GLOBAL,
             max_concurrent_ws_controls_per_conn: MAX_CONCURRENT_WS_CONTROLS_PER_CONN,
+            max_ws_compactions_global: MAX_CONCURRENT_WS_COMPACTIONS_GLOBAL,
+            max_immediate_control_streams: MAX_CONCURRENT_IMMEDIATE_CONTROL_STREAMS,
             max_ws_connections_total: MAX_WS_CONNECTIONS_TOTAL,
             max_ws_connections_preauth: MAX_WS_CONNECTIONS_PREAUTH,
             ws_outgoing_capacity: WS_OUTGOING_CHANNEL_CAPACITY,
@@ -16449,6 +16965,8 @@ pub(crate) fn build_runtime_for_test_with_options(
         turn_permits: Arc::new(tokio::sync::Semaphore::new(
             options.max_concurrent_turns_global,
         )),
+        ws_compaction_permits: permit_pool(options.max_ws_compactions_global),
+        immediate_control_permits: permit_pool(options.max_immediate_control_streams),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
         storage_permits: Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_STORAGE_OPS_GLOBAL,
@@ -16540,6 +17058,8 @@ pub(crate) async fn serve_for_test(
         controls: Arc::new(TurnControls::default()),
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
+        ws_compaction_permits: permit_pool(MAX_CONCURRENT_WS_COMPACTIONS_GLOBAL),
+        immediate_control_permits: permit_pool(MAX_CONCURRENT_IMMEDIATE_CONTROL_STREAMS),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
         storage_permits: permit_pool(MAX_CONCURRENT_STORAGE_OPS_GLOBAL),
         ws_control_permits: permit_pool(MAX_CONCURRENT_WS_CONTROLS_GLOBAL),
@@ -16969,6 +17489,92 @@ mod approval_tests {
         assert_eq!(task.await.unwrap().unwrap(), ApprovalChoice::Deny);
     }
 
+    #[tokio::test]
+    async fn parked_file_write_carries_its_change_into_the_pending_summary() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let session = SessionId("parked-write".to_owned());
+        let mut request = ApprovalRequest::new(
+            session,
+            "write_file".to_owned(),
+            json!({"path": "AGENTS.md", "content": "new"}),
+            "guarded write".to_owned(),
+            hermes_security::approval::RiskLevel::High,
+        )
+        .with_request_id("write-1");
+        request.metadata.insert(
+            "file_diff".to_owned(),
+            json!({
+                "path": "/repo/AGENTS.md",
+                "diff": "@@ -1 +1 @@\n-old\n+new",
+                "partial": false,
+            }),
+        );
+        let parked = Arc::clone(&broker);
+        let task = tokio::spawn(async move { parked.park(request).await });
+        wait_until_pending(&broker, 1).await;
+
+        let summaries = broker.pending_summary(|_| true);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0]["kind"], "file_write");
+        assert_eq!(summaries[0]["file_diff"]["path"], "/repo/AGENTS.md");
+        assert_eq!(summaries[0]["file_diff"]["diff"], "@@ -1 +1 @@\n-old\n+new");
+        assert_eq!(summaries[0]["file_diff"]["partial"], false);
+        // Every field a client always read is still there beside the change.
+        for field in [
+            "approval_id",
+            "session_id",
+            "call_id",
+            "restricted_approvers",
+        ] {
+            assert!(
+                summaries[0].get(field).is_some(),
+                "{field} missing: {:?}",
+                summaries[0]
+            );
+        }
+        let diff = broker
+            .approval_file_diff_for_call_in_session("parked-write", "write-1")
+            .unwrap_or_else(|| panic!("the parked file write lost its diff"));
+        assert_eq!(diff.path, "/repo/AGENTS.md");
+        assert!(!diff.partial);
+        assert!(broker.respond_for_session("parked-write", "write-1", ApprovalChoice::Deny));
+        assert!(matches!(task.await, Ok(Ok(ApprovalChoice::Deny))));
+
+        // Once answered, nothing of the change is waiting any more.
+        assert!(
+            broker
+                .approval_file_diff_for_call_in_session("parked-write", "write-1")
+                .is_none()
+        );
+        assert_eq!(
+            broker.pending_summary(|_| true),
+            Vec::<serde_json::Value>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_request_without_a_change_keeps_the_usual_summary() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let parked = Arc::clone(&broker);
+        let task = tokio::spawn(async move {
+            parked
+                .park(ApprovalRequest::new(
+                    SessionId("parked-plain".to_owned()),
+                    "terminal".to_owned(),
+                    json!({"command": "ls"}),
+                    "gated".to_owned(),
+                    hermes_security::approval::RiskLevel::Low,
+                ))
+                .await
+        });
+        wait_until_pending(&broker, 1).await;
+        let summaries = broker.pending_summary(|_| true);
+        assert!(summaries[0].get("file_diff").is_none());
+        assert!(summaries[0].get("kind").is_none());
+        assert!(broker.respond_for_session("parked-plain", "parked-plain", ApprovalChoice::Deny));
+        assert!(matches!(task.await, Ok(Ok(ApprovalChoice::Deny))));
+    }
+
     #[test]
     fn pending_summary_marks_suggestions_optional_for_every_surface() {
         let broker = GatewayApprovalBroker::new();
@@ -17004,6 +17610,7 @@ mod approval_tests {
 mod turn_control_tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
+    use super::security_hardening_tests::test_pairing;
     use super::*;
 
     #[derive(Default)]
@@ -17365,6 +17972,7 @@ mod turn_control_tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
         let route = hermes_agent::DeferredRoute::new(String::new(), None, "hermes");
@@ -18582,6 +19190,120 @@ mod turn_control_tests {
         assert!(!runtime.controls.lost_turn_paused(&session));
     }
 
+    #[tokio::test]
+    async fn recovery_uses_session_admission_and_the_global_turn_permit() {
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let agent = Arc::new(GatedLostTurnAgent {
+            turn_calls: Arc::clone(&turn_calls),
+            turn_started: Mutex::new(mpsc::unbounded_channel().0),
+            block_first: AtomicBool::new(true),
+        });
+        let runtime = build_runtime_for_test_with_options(
+            Arc::clone(&agent) as Arc<dyn GatewayAgent>,
+            test_pairing(),
+            TestRouterOptions {
+                max_concurrent_turns_global: 1,
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let session = SessionId("lost-turn-guarded-recovery".to_owned());
+        lose_one_turn(&agent, &runtime.controls, &session, "lost prompt").await;
+        assert!(queue_follower_behind_lost_turn(
+            &runtime.controls,
+            &session,
+            "guarded follower"
+        ));
+        runtime.controls.discard_lost_turn_followers(&session);
+
+        let (_cancel, active) = runtime.controls.begin(session.clone()).unwrap();
+        assert_eq!(run_lost_turn_followers(&runtime, &session).await, 0);
+        assert_eq!(turn_calls.load(Ordering::SeqCst), 1);
+        drop(active);
+
+        let held = Arc::clone(&runtime.turn_permits)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let recovery = {
+            let runtime = Arc::clone(&runtime);
+            let session = session.clone();
+            tokio::spawn(async move { run_lost_turn_followers(&runtime, &session).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(turn_calls.load(Ordering::SeqCst), 1);
+        drop(held);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), recovery)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        assert_eq!(turn_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(runtime.turn_permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_shutdown_cancels_and_requeues_the_claimed_follower() {
+        let turn_calls = Arc::new(AtomicUsize::new(0));
+        let agent = Arc::new(GatedLostTurnAgent {
+            turn_calls: Arc::clone(&turn_calls),
+            turn_started: Mutex::new(mpsc::unbounded_channel().0),
+            block_first: AtomicBool::new(true),
+        });
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let runtime = build_runtime_for_test_with_options(
+            Arc::clone(&agent) as Arc<dyn GatewayAgent>,
+            test_pairing(),
+            TestRouterOptions {
+                max_concurrent_turns_global: 1,
+                shutdown: Some(shutdown_rx),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let session = SessionId("lost-turn-shutdown-recovery".to_owned());
+        lose_one_turn(&agent, &runtime.controls, &session, "lost prompt").await;
+        assert!(queue_follower_behind_lost_turn(
+            &runtime.controls,
+            &session,
+            "shutdown follower"
+        ));
+        runtime.controls.discard_lost_turn_followers(&session);
+
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        *agent.turn_started.lock().unwrap() = started_tx;
+        agent.block_first.store(true, Ordering::SeqCst);
+        let recovery = {
+            let runtime = Arc::clone(&runtime);
+            let session = session.clone();
+            tokio::spawn(async move { run_lost_turn_followers(&runtime, &session).await })
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        shutdown.send(true).unwrap();
+        runtime.controls.begin_shutdown();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), recovery)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(
+            runtime
+                .controls
+                .queued_lost_turn_sessions()
+                .contains(&session)
+        );
+        assert_eq!(runtime.turn_permits.available_permits(), 1);
+    }
+
     /// A turn worker that can lose its first turn, fail one follower once,
     /// and otherwise succeed.
     struct FailingFollowerAgent {
@@ -18737,6 +19459,7 @@ mod turn_control_tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             }
         };
 
@@ -21579,7 +22302,95 @@ mod security_hardening_tests {
         negative_server.abort();
     }
 
-    fn test_pairing() -> Arc<Mutex<PairingGate>> {
+    #[tokio::test]
+    async fn an_idle_watcher_sleeps_its_whole_interval_and_shutdown_ends_it_at_once() {
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions {
+                store: Some(Arc::clone(&store)),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let processing =
+            |store: &StateStore| store.count_webhook_events_by_status_for_test("processing");
+        let status = |event: &str| {
+            store
+                .webhook_event_status_for_test("webhook", event)
+                .unwrap()
+        };
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let claim_stale = |event: &str| {
+            assert_eq!(
+                store
+                    .claim_webhook_event("webhook", event, now - 1_000, 900)
+                    .unwrap(),
+                WebhookEventClaim::Claimed
+            );
+        };
+        claim_stale("idle-first");
+        // An hour between ticks: nothing but a tick or a stop may wake the watcher.
+        // A fresh ticker yields one tick at once, and the watcher consumes it
+        // without a sweep, so the row that is already stale waits for the first
+        // real tick: the watcher is asleep on its one timer, and no shorter poll
+        // reaches it.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let watcher = spawn_webhook_reclaim_task(
+            Arc::clone(&runtime),
+            Duration::from_secs(3_600),
+            900,
+            shutdown_rx,
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            processing(&store).unwrap(),
+            1,
+            "no sweep may run before the interval has elapsed"
+        );
+        assert!(!watcher.is_finished());
+        // The stop ends that sleep at once instead of waiting the interval out.
+        let stopped = tokio::time::Instant::now();
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stopped.elapsed() < Duration::from_secs(1),
+            "a stop must end the watcher at once, not at the next tick"
+        );
+        assert_eq!(status("idle-first").as_deref(), Some("processing"));
+        // A short interval elapses soon after the tick consumed at once, and
+        // the sweep that tick runs reclaims the row that stayed stale.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let watcher = spawn_webhook_reclaim_task(
+            Arc::clone(&runtime),
+            Duration::from_millis(50),
+            900,
+            shutdown_rx,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while processing(&store).unwrap() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first real tick must reclaim the stale row; remaining={}",
+                processing(&store).unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status("idle-first").as_deref(), Some("failed"));
+        let stopped = tokio::time::Instant::now();
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stopped.elapsed() < Duration::from_secs(1));
+    }
+
+    pub(super) fn test_pairing() -> Arc<Mutex<PairingGate>> {
         Arc::new(Mutex::new(PairingGate::new(b"hs-test-pairing").unwrap()))
     }
 
@@ -21615,6 +22426,7 @@ mod security_hardening_tests {
                 message_count: 0,
                 created_at: stamp,
                 updated_at: stamp,
+                turn_started_at: None,
             })
             .unwrap();
     }
@@ -22408,7 +23220,7 @@ mod security_hardening_tests {
     }
 
     #[tokio::test]
-    async fn websocket_batch_one_rejects_foreign_sessions_and_hides_reads() {
+    async fn websocket_batch_one_rejects_foreign_sessions_and_hides_reads() -> HermesResult<()> {
         let broker = Arc::new(GatewayApprovalBroker::new());
         let _foreign_pending =
             broker.register_scoped("private-approval", "zz-private", true, true, String::new());
@@ -22429,7 +23241,7 @@ mod security_hardening_tests {
         let mut outsider = WsConnectionState::new(&runtime);
         assert!(creator.claim(&private).unwrap());
         let (_private_cancel, _private_turn) = runtime.controls.begin(private.clone()).unwrap();
-        let (_public_cancel, _public_turn) = runtime.controls.begin(public).unwrap();
+        let (_public_cancel, public_turn) = runtime.controls.begin(public)?;
 
         let denied = ws_direct_read(
             &runtime,
@@ -22473,7 +23285,44 @@ mod security_hardening_tests {
             "session.active_list",
             &json!({}),
         );
-        assert_eq!(active["result"], json!(["mm-public"]));
+        assert_eq!(
+            active["result"]["sessions"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let public_row = active["result"]["sessions"]
+            .as_array()
+            .and_then(|rows| rows.first());
+        assert_eq!(
+            public_row
+                .and_then(|row| row.get("id"))
+                .and_then(Value::as_str),
+            Some("mm-public")
+        );
+        assert_eq!(
+            public_row
+                .and_then(|row| row.get("session_key"))
+                .and_then(Value::as_str),
+            Some("mm-public")
+        );
+        assert_eq!(
+            public_row
+                .and_then(|row| row.get("status"))
+                .and_then(Value::as_str),
+            Some("working")
+        );
+        assert_eq!(
+            public_row
+                .and_then(|row| row.get("turn_started_at"))
+                .and_then(Value::as_f64)
+                .map(f64::to_bits),
+            Some(public_turn.started_at().to_bits())
+        );
+        assert_eq!(
+            public_row
+                .and_then(|row| row.get("current"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
         let pending = ws_direct_read(
             &runtime,
             outsider.conn_id,
@@ -22497,6 +23346,7 @@ mod security_hardening_tests {
                 .get(private.as_str()),
             Some(&creator.conn_id)
         );
+        Ok(())
     }
 
     #[tokio::test]
@@ -24412,6 +25262,7 @@ mod security_hardening_tests {
             message_count: 0,
             created_at: stamp,
             updated_at: stamp,
+            turn_started_at: None,
         });
         // The reset segment, then a compression tip chained onto it.
         rows.push(SessionMetadata {
@@ -24426,6 +25277,7 @@ mod security_hardening_tests {
             message_count: 0,
             created_at: stamp,
             updated_at: stamp,
+            turn_started_at: None,
         });
         rows.push(SessionMetadata {
             id: SessionId("gw-tip-segment".to_owned()),
@@ -24439,6 +25291,7 @@ mod security_hardening_tests {
             message_count: 0,
             created_at: stamp,
             updated_at: stamp,
+            turn_started_at: None,
         });
         for row in rows {
             let id = row.id.clone();
@@ -24703,6 +25556,7 @@ mod security_hardening_tests {
                 message_count: 0,
                 created_at: stamp,
                 updated_at: stamp,
+                turn_started_at: None,
             })
             .unwrap();
         runtime
@@ -24768,6 +25622,49 @@ mod security_hardening_tests {
         }
     }
 
+    struct CompactionCancellationAgent {
+        started: Arc<tokio::sync::Notify>,
+        cancelled: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for CompactionCancellationAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: "ok".to_owned(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        async fn compact_session(
+            &self,
+            _session_id: &SessionId,
+            mut cancel: watch::Receiver<bool>,
+        ) -> HermesResult<CompactSummary> {
+            self.started.notify_one();
+            loop {
+                if *cancel.borrow_and_update() {
+                    self.cancelled.notify_one();
+                    return Err(HermesError::Cancelled(
+                        "test compaction cancelled".to_owned(),
+                    ));
+                }
+                if cancel.changed().await.is_err() {
+                    self.cancelled.notify_one();
+                    return Err(HermesError::Cancelled(
+                        "test compaction owner dropped".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
     async fn ws_next_frame(socket: &mut TcpStream, pending: &mut Vec<u8>) -> Value {
         let text = ws_read_text(socket, pending).await.unwrap();
         serde_json::from_str(text.as_str()).unwrap()
@@ -24775,6 +25672,96 @@ mod security_hardening_tests {
 
     async fn ws_send_json(socket: &mut TcpStream, frame: Value) {
         ws_send_masked_text(socket, &frame.to_string()).await;
+    }
+
+    #[tokio::test]
+    async fn compaction_tasks_are_capped_tracked_cancelled_and_released() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(CompactionCancellationAgent {
+                started: Arc::clone(&started),
+                cancelled: Arc::clone(&cancelled),
+            }),
+            test_pairing(),
+            TestRouterOptions {
+                max_ws_compactions_global: 1,
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let (compress, mut completions) = WsCompressState::new();
+        let mut tasks = JoinSet::new();
+        let (outgoing, _outgoing_rx) = mpsc::channel(8);
+        let first = spawn_ws_compress_task(
+            Arc::clone(&runtime),
+            outgoing.clone(),
+            SessionId("compact-first".to_owned()),
+            json!("first"),
+            compress.completions_tx.clone(),
+            compress.cancel_tx.subscribe(),
+            &mut tasks,
+        );
+        assert!(first.is_none());
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+
+        let refused = spawn_ws_compress_task(
+            Arc::clone(&runtime),
+            outgoing,
+            SessionId("compact-second".to_owned()),
+            json!("second"),
+            compress.completions_tx.clone(),
+            compress.cancel_tx.subscribe(),
+            &mut tasks,
+        )
+        .unwrap();
+        assert_eq!(refused["error"]["code"], json!(-32029));
+        assert_eq!(tasks.len(), 1);
+
+        compress.cancel();
+        tokio::time::timeout(Duration::from_secs(2), cancelled.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), tasks.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(completions.recv().await.as_deref(), Some("compact-first"));
+        assert_eq!(runtime.ws_compaction_permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn immediate_control_sse_rejects_saturated_stream_pool() {
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions {
+                max_immediate_control_streams: 1,
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let held = Arc::clone(&runtime.immediate_control_permits)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let payload = Bytes::from(
+            json!({"messages": [{"role": "user", "content": "/stop"}], "stream": true}).to_string(),
+        );
+        let refused = chat_completions(
+            State(Arc::clone(&runtime)),
+            HeaderMap::new(),
+            payload.clone(),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(held);
+        let admitted = chat_completions(State(runtime), HeaderMap::new(), payload).await;
+        assert_eq!(admitted.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -24900,6 +25887,85 @@ mod security_hardening_tests {
     }
 
     #[tokio::test]
+    async fn live_compress_lane_applies_queue_and_global_backpressure() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(CompressGateAgent {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+            test_pairing(),
+            TestRouterOptions {
+                max_ws_compactions_global: 1,
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        seed_detached_session(&runtime.store, "A");
+        seed_detached_session(&runtime.store, "B");
+        let (addr, server) = spawn_runtime_router(Arc::clone(&runtime)).await;
+        let (mut socket, head, mut pending) = ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let frame = |id: &str, session_id: &str, operation: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session.mutate",
+                "params": {"session_id": session_id, "operation": operation},
+            })
+        };
+        ws_send_json(&mut socket, frame("compress-A", "A", "compress")).await;
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        ws_send_json(&mut socket, frame("compress-B", "B", "compress")).await;
+        for index in 0..15 {
+            ws_send_json(
+                &mut socket,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("queued-{index}"),
+                    "method": "prompt.submit",
+                    "params": {"session_id": "A", "text": format!("queued {index}")},
+                }),
+            )
+            .await;
+        }
+        ws_send_json(
+            &mut socket,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "overflow",
+                "method": "prompt.submit",
+                "params": {"session_id": "A", "text": "must be rejected"},
+            }),
+        )
+        .await;
+        let mut responses = Vec::new();
+        while responses.len() < 2 {
+            responses.push(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ws_next_frame(&mut socket, &mut pending),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        for id in ["compress-B", "overflow"] {
+            let response = responses
+                .iter()
+                .find(|response| response["id"] == json!(id))
+                .unwrap();
+            assert_eq!(response["error"]["code"], json!(-32029), "{response}");
+        }
+        release.notify_one();
+        drop(socket);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn live_session_watch_delivers_change_notices_to_a_live_consumer() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(StateStore::open(&dir.path().join("watch.db")).unwrap());
@@ -24978,6 +26044,715 @@ mod security_hardening_tests {
         shutdown_tx.send(true).unwrap();
         task.await.unwrap();
         server.abort();
+    }
+
+    fn turn_clock_runtime() -> HermesResult<Arc<RuntimeState>> {
+        build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+    }
+
+    fn seed_turn_clock_session(
+        store: &StateStore,
+        id: &str,
+        turn_started_at: Option<f64>,
+        updated_at: OffsetDateTime,
+    ) -> HermesResult<()> {
+        store.create_session(&SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("Turn clock {id}"),
+            platform: "cli".to_owned(),
+            provider: "test".to_owned(),
+            model: "test-model".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: updated_at,
+            updated_at,
+            turn_started_at,
+        })
+    }
+
+    fn assert_epoch_matches(actual: Option<f64>, expected: f64, label: &str) {
+        assert!(
+            actual.is_some_and(|value| (value - expected).abs() < 1e-6),
+            "{label}: expected epoch {expected}, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn session_list_reports_null_when_idle() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session_id = "turn-clock-idle";
+        seed_turn_clock_session(&runtime.store, session_id, None, OffsetDateTime::now_utc())?;
+        let response = ws_direct_read(&runtime, 1, 1, "session.list", &json!({"limit": 10}));
+        assert_eq!(
+            response
+                .pointer("/result")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            response.pointer("/result/0/id").and_then(Value::as_str),
+            Some(session_id)
+        );
+        assert!(
+            response
+                .pointer("/result/0/turn_started_at")
+                .is_some_and(Value::is_null)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn session_list_reports_running_start() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-running".to_owned());
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        let (_cancel, active) = runtime.controls.begin(session.clone())?;
+        let expected = active.started_at();
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&session)?,
+            expected,
+            "stored turn clock",
+        );
+        let response = ws_direct_read(&runtime, 1, 1, "session.list", &json!({"limit": 10}));
+        assert_eq!(
+            response.pointer("/result/0/id").and_then(Value::as_str),
+            Some(session.as_str())
+        );
+        assert_epoch_matches(
+            response
+                .pointer("/result/0/turn_started_at")
+                .and_then(Value::as_f64),
+            expected,
+            "session.list turn_started_at",
+        );
+        drop(active);
+        assert!(runtime.store.session_turn_started_at(&session)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn session_list_hides_a_clock_older_than_the_active_window() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-stale-window".to_owned());
+        let stale_start = 1_790_000_000.0;
+        let updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(301);
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            Some(stale_start),
+            updated_at,
+        )?;
+        let response = ws_direct_read(&runtime, 1, 1, "session.list", &json!({"limit": 10}));
+        assert!(
+            response
+                .pointer("/result/0/turn_started_at")
+                .is_some_and(Value::is_null)
+        );
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&session)?,
+            stale_start,
+            "stored stale turn clock",
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_resume_reports_the_same_value_at_top_level_and_in_metadata() -> HermesResult<()>
+    {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-resume".to_owned());
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        let (_cancel, active) = runtime.controls.begin(session.clone())?;
+        let expected = active.started_at();
+        let mut connection = WsConnectionState::new(&runtime);
+        let response = ws_direct_write(
+            &runtime,
+            &mut connection,
+            1,
+            "session.resume",
+            json!({"session_id": session.as_str()}),
+        )
+        .await;
+        assert_epoch_matches(
+            response
+                .pointer("/result/turn_started_at")
+                .and_then(Value::as_f64),
+            expected,
+            "resume top-level turn_started_at",
+        );
+        assert_epoch_matches(
+            response
+                .pointer("/result/metadata/turn_started_at")
+                .and_then(Value::as_f64),
+            expected,
+            "resume metadata turn_started_at",
+        );
+        drop(active);
+        Ok(())
+    }
+
+    #[test]
+    fn session_status_reports_the_same_value_twice() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-status".to_owned());
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        let (_cancel, active) = runtime.controls.begin(session.clone())?;
+        let expected = active.started_at();
+        let response = ws_direct_read(
+            &runtime,
+            1,
+            1,
+            "session.status",
+            &json!({"session_id": session.as_str()}),
+        );
+        assert_eq!(
+            response.pointer("/result/active").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_epoch_matches(
+            response
+                .pointer("/result/turn_started_at")
+                .and_then(Value::as_f64),
+            expected,
+            "status top-level turn_started_at",
+        );
+        assert_epoch_matches(
+            response
+                .pointer("/result/metadata/turn_started_at")
+                .and_then(Value::as_f64),
+            expected,
+            "status metadata turn_started_at",
+        );
+        drop(active);
+        Ok(())
+    }
+
+    #[test]
+    fn active_list_returns_objects_with_null_turn_clock_when_idle() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-active-idle".to_owned());
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        let empty = ws_direct_read(&runtime, 1, 1, "session.active_list", &json!({}));
+        assert!(
+            empty
+                .pointer("/result/sessions")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        );
+        let (_cancel, active) = runtime.controls.begin(session.clone())?;
+        assert!(active.mark_returned());
+        let response = ws_direct_read(&runtime, 1, 2, "session.active_list", &json!({}));
+        let rows = response
+            .pointer("/result/sessions")
+            .and_then(Value::as_array);
+        assert_eq!(rows.map(Vec::len), Some(1));
+        let row = rows.and_then(|rows| rows.first());
+        assert_eq!(
+            row.and_then(|row| row.get("id")).and_then(Value::as_str),
+            Some(session.as_str())
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("status"))
+                .and_then(Value::as_str),
+            Some("idle")
+        );
+        assert!(
+            row.and_then(|row| row.get("turn_started_at"))
+                .is_some_and(Value::is_null)
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("current"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        drop(active);
+        Ok(())
+    }
+
+    #[test]
+    fn active_list_returns_the_running_start() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session_id = "turn-clock-active-running";
+        seed_turn_clock_session(&runtime.store, session_id, None, OffsetDateTime::now_utc())?;
+        let (_cancel, active) = runtime.controls.begin(SessionId(session_id.to_owned()))?;
+        let expected = active.started_at();
+        let response = ws_direct_read(&runtime, 1, 1, "session.active_list", &json!({}));
+        let row = response.pointer("/result/sessions/0");
+        assert_eq!(
+            row.and_then(|row| row.get("id")).and_then(Value::as_str),
+            Some(session_id)
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("session_key"))
+                .and_then(Value::as_str),
+            Some(session_id)
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("status"))
+                .and_then(Value::as_str),
+            Some("working")
+        );
+        assert_epoch_matches(
+            row.and_then(|row| row.get("turn_started_at"))
+                .and_then(Value::as_f64),
+            expected,
+            "active_list turn_started_at",
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("title")).and_then(Value::as_str),
+            Some("Turn clock turn-clock-active-running")
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("source"))
+                .and_then(Value::as_str),
+            Some("cli")
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("model")).and_then(Value::as_str),
+            Some("test-model")
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("message_count"))
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+        assert!(
+            row.and_then(|row| row.get("preview"))
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert!(
+            row.and_then(|row| row.get("started_at"))
+                .and_then(Value::as_f64)
+                .is_some()
+        );
+        assert!(
+            row.and_then(|row| row.get("last_active"))
+                .and_then(Value::as_f64)
+                .is_some()
+        );
+        assert_eq!(
+            row.and_then(|row| row.get("current"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        drop(active);
+        Ok(())
+    }
+
+    #[test]
+    fn active_turn_drop_clears_only_its_own_lease() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let first = SessionId("turn-clock-drop-first".to_owned());
+        let second = SessionId("turn-clock-drop-second".to_owned());
+        seed_turn_clock_session(
+            &runtime.store,
+            first.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        seed_turn_clock_session(
+            &runtime.store,
+            second.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        let (_cancel_first, first_turn) = runtime.controls.begin(first.clone())?;
+        let (_cancel_second, second_turn) = runtime.controls.begin(second.clone())?;
+        let first_start = first_turn.started_at();
+        let second_start = second_turn.started_at();
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&first)?,
+            first_start,
+            "first lease",
+        );
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&second)?,
+            second_start,
+            "second lease",
+        );
+        drop(first_turn);
+        assert!(runtime.store.session_turn_started_at(&first)?.is_none());
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&second)?,
+            second_start,
+            "second lease after first drop",
+        );
+        assert!(!runtime.controls.has_active_turn(&first));
+        assert!(runtime.controls.has_active_turn(&second));
+        drop(second_turn);
+        assert!(runtime.store.session_turn_started_at(&second)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_active_turn_drop_does_not_clear_a_replacement() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-stale-drop".to_owned());
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        let (_cancel, stale_turn) = runtime.controls.begin(session.clone())?;
+        let stale_start = stale_turn.started_at();
+        let replacement = runtime
+            .store
+            .set_turn_started_at(&session, stale_start + 60.0)?;
+        let replacement_start = replacement.started_at();
+        let replacement_generation = stale_turn.generation().saturating_add(1);
+        let (replacement_cancel, _replacement_receiver) = watch::channel(false);
+        {
+            let mut active = runtime
+                .controls
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.insert(
+                session.clone(),
+                ActiveTurnSlot {
+                    generation: replacement_generation,
+                    cancel: replacement_cancel,
+                    principal_id: None,
+                    input_id: None,
+                    phase: ActiveTurnPhase::Running,
+                    started_at: replacement_start,
+                },
+            );
+        }
+        drop(stale_turn);
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&session)?,
+            replacement_start,
+            "replacement lease after stale drop",
+        );
+        {
+            let active = runtime
+                .controls
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = active.get(&session);
+            assert_eq!(
+                slot.map(|slot| slot.generation),
+                Some(replacement_generation)
+            );
+            assert!(slot.is_some_and(|slot| (slot.started_at - replacement_start).abs() < 1e-6));
+        }
+        let mut active = runtime
+            .controls
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(&session);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_start_payload_contains_turn_started_at() {
+        let started_at = 1_790_000_000.25;
+        let payload = ws_turn_start_payload(
+            "hello",
+            Some("input-1"),
+            None,
+            "turn-1",
+            Some(started_at),
+            None,
+            None,
+        );
+        assert!(
+            payload
+                .get("turn_started_at")
+                .and_then(Value::as_f64)
+                .is_some_and(|value| (value - started_at).abs() < 1e-6)
+        );
+        let notice = ws_turn_start_payload(
+            "notice",
+            None,
+            Some("producer_notice"),
+            "turn-2",
+            None,
+            None,
+            None,
+        );
+        assert!(notice.get("turn_started_at").is_some_and(Value::is_null));
+    }
+
+    #[test]
+    fn session_list_does_not_emit_a_stale_clock() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-list-stale".to_owned());
+        let stale_start = 1_790_000_123.5;
+        let updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(600);
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            Some(stale_start),
+            updated_at,
+        )?;
+        let response = ws_direct_read(&runtime, 1, 1, "session.list", &json!({"limit": 50}));
+        let rows = response.pointer("/result").and_then(Value::as_array);
+        assert_eq!(rows.map(Vec::len), Some(1));
+        assert!(
+            rows.and_then(|rows| rows.first())
+                .and_then(|row| row.get("turn_started_at"))
+                .is_some_and(Value::is_null)
+        );
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&session)?,
+            stale_start,
+            "stored column after list",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn session_detail_does_not_mutate_storage_while_hiding_a_dead_clock() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-detail-dead".to_owned());
+        let dead_start = 1_790_000_777.0;
+        let updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(301);
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            Some(dead_start),
+            updated_at,
+        )?;
+        let response = ws_direct_read(
+            &runtime,
+            1,
+            1,
+            "session.status",
+            &json!({"session_id": session.as_str()}),
+        );
+        assert_eq!(
+            response.pointer("/result/exists").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(
+            response
+                .pointer("/result/turn_started_at")
+                .is_some_and(Value::is_null)
+        );
+        assert!(
+            response
+                .pointer("/result/metadata/turn_started_at")
+                .is_some_and(Value::is_null)
+        );
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&session)?,
+            dead_start,
+            "stored column after status detail",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn returned_turn_reports_null_clock_across_surfaces() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-returned".to_owned());
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        let (_cancel, active) = runtime.controls.begin(session.clone())?;
+        let expected = active.started_at();
+        assert_epoch_matches(
+            runtime.controls.active_started_at(session.as_str()),
+            expected,
+            "live controls clock",
+        );
+
+        assert!(active.mark_returned());
+        assert!(
+            runtime
+                .controls
+                .active_started_at(session.as_str())
+                .is_none()
+        );
+        assert!(runtime.store.session_turn_started_at(&session)?.is_none());
+
+        let metadata = runtime
+            .store
+            .get_session_snapshot(&session)?
+            .ok_or_else(|| HermesError::NotFound(session.to_string()))?;
+        let now = now_epoch_seconds();
+        assert!(response_turn_started_at(&runtime, &metadata, now).is_none());
+
+        let active_list = ws_direct_read(&runtime, 1, 1, "session.active_list", &json!({}));
+        let active_row = active_list
+            .pointer("/result/sessions")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first());
+        assert_eq!(
+            active_row
+                .and_then(|row| row.get("id"))
+                .and_then(Value::as_str),
+            Some(session.as_str())
+        );
+        assert_eq!(
+            active_row
+                .and_then(|row| row.get("status"))
+                .and_then(Value::as_str),
+            Some("idle")
+        );
+        assert!(
+            active_row
+                .and_then(|row| row.get("turn_started_at"))
+                .is_some_and(Value::is_null),
+            "active_list must report null: {active_list}"
+        );
+
+        let listed = ws_direct_read(&runtime, 1, 2, "session.list", &json!({"limit": 10}));
+        assert!(
+            listed
+                .pointer("/result/0/turn_started_at")
+                .is_some_and(Value::is_null),
+            "session.list must report null: {listed}"
+        );
+
+        let status = ws_direct_read(
+            &runtime,
+            1,
+            3,
+            "session.status",
+            &json!({"session_id": session.as_str()}),
+        );
+        assert!(
+            status
+                .pointer("/result/turn_started_at")
+                .is_some_and(Value::is_null),
+            "session.status must report null: {status}"
+        );
+        assert!(
+            status
+                .pointer("/result/metadata/turn_started_at")
+                .is_some_and(Value::is_null),
+            "session.status metadata must report null: {status}"
+        );
+
+        drop(active);
+        assert!(
+            runtime
+                .controls
+                .active_started_at(session.as_str())
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn begin_reflects_monotonically_bumped_store_clock() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-monotonic".to_owned());
+        let future = now_epoch_seconds() + 3_600.0;
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            Some(future),
+            OffsetDateTime::now_utc(),
+        )?;
+        let (_cancel, active) = runtime.controls.begin(session.clone())?;
+        let expected = future + 0.000_001;
+        assert_epoch_matches(Some(active.started_at()), expected, "active handle clock");
+        assert_epoch_matches(
+            runtime.controls.active_started_at(session.as_str()),
+            expected,
+            "active controls clock",
+        );
+        assert_epoch_matches(
+            runtime.store.session_turn_started_at(&session)?,
+            expected,
+            "stored bumped clock",
+        );
+        assert!(active.started_at() > future);
+        Ok(())
+    }
+
+    #[test]
+    fn most_recent_normalizes_live_clock_and_hides_stale_clock() -> HermesResult<()> {
+        let runtime = turn_clock_runtime()?;
+        let session = SessionId("turn-clock-most-recent-live".to_owned());
+        seed_turn_clock_session(
+            &runtime.store,
+            session.as_str(),
+            None,
+            OffsetDateTime::now_utc(),
+        )?;
+        let (_cancel, active) = runtime.controls.begin(session.clone())?;
+        let expected = active.started_at();
+        let live = ws_direct_read(&runtime, 1, 1, "session.most_recent", &json!({}));
+        assert_eq!(
+            live.pointer("/result/id").and_then(Value::as_str),
+            Some(session.as_str())
+        );
+        assert_epoch_matches(
+            live.pointer("/result/turn_started_at")
+                .and_then(Value::as_f64),
+            expected,
+            "most_recent live clock",
+        );
+        drop(active);
+
+        let stale_runtime = turn_clock_runtime()?;
+        let stale_session = SessionId("turn-clock-most-recent-stale".to_owned());
+        let stale_start = 1_790_000_321.5;
+        let stale_updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(301);
+        seed_turn_clock_session(
+            &stale_runtime.store,
+            stale_session.as_str(),
+            Some(stale_start),
+            stale_updated_at,
+        )?;
+        let stale = ws_direct_read(&stale_runtime, 1, 1, "session.most_recent", &json!({}));
+        assert_eq!(
+            stale.pointer("/result/id").and_then(Value::as_str),
+            Some(stale_session.as_str())
+        );
+        assert!(
+            stale
+                .pointer("/result/turn_started_at")
+                .is_some_and(Value::is_null),
+            "most_recent stale clock must be null: {stale}"
+        );
+        assert_epoch_matches(
+            stale_runtime
+                .store
+                .session_turn_started_at(&stale_session)?,
+            stale_start,
+            "stored stale clock after most_recent",
+        );
+        Ok(())
     }
 }
 
@@ -25077,6 +26852,7 @@ mod hs16_35_tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             };
             let _ = self.store.create_session(&meta);
             Err(HermesError::Storage(
@@ -25829,6 +27605,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use tokio::task::JoinHandle;
 
+    use super::security_hardening_tests::test_pairing;
     use super::*;
     use crate::a2a::{A2AAgentCard, A2AAuthConfig, A2AAuthScheme, A2AExecutionBackend, A2ASkill};
 
@@ -25846,6 +27623,40 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(format!("a2a:{prompt}"))
         }
+    }
+
+    struct A2AProfileAgent {
+        secrets: Arc<SecretScope>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for A2AProfileAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: String::new(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        fn profile_secrets(&self) -> Option<Arc<SecretScope>> {
+            Some(Arc::clone(&self.secrets))
+        }
+    }
+
+    fn mounted_runtime_router(runtime: Arc<RuntimeState>, card: A2AAgentCard) -> Router {
+        merge_a2a_router(
+            router_from_runtime(Arc::clone(&runtime)),
+            runtime,
+            card,
+            auth(),
+            Arc::new(A2ATestBackend::default()),
+        )
     }
 
     fn card() -> A2AAgentCard {
@@ -25937,7 +27748,7 @@ mod tests {
     fn mounted_router(backend: Arc<A2ATestBackend>) -> (Router, TempDir) {
         let GatewayFixture { state, directory } = gateway_fixture();
         (
-            build_router_with_a2a(state, card(), auth(), backend),
+            build_router_with_a2a(&state, card(), auth(), backend),
             directory,
         )
     }
@@ -26511,6 +28322,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mounted_a2a_enforces_host_origin_write_and_shutdown_guards() {
+        let directory = tempdir().unwrap();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(A2AProfileAgent {
+                secrets: Arc::new(SecretScope::in_memory()),
+            }),
+            test_pairing(),
+            TestRouterOptions {
+                hermes_home: Some(directory.path().to_path_buf()),
+                shutdown: Some(shutdown_rx),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let server = TestServer::new(mounted_runtime_router(runtime, card())).await;
+
+        let hostile_host = server
+            .client
+            .get(server.url("/.well-known/agent.json"))
+            .header(axum::http::header::HOST, "untrusted.example.invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hostile_host.status(), StatusCode::FORBIDDEN);
+        let hostile_origin = server
+            .client
+            .post(server.url("/a2a"))
+            .bearer_auth(A2A_TEST_TOKEN)
+            .header(
+                axum::http::header::ORIGIN,
+                "https://untrusted.example.invalid",
+            )
+            .json(&tasks_send_request("hostile-origin", "hello"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hostile_origin.status(), StatusCode::FORBIDDEN);
+
+        std::fs::write(directory.path().join(".managed"), b"managed").unwrap();
+        let managed = server
+            .client
+            .post(server.url("/a2a"))
+            .bearer_auth(A2A_TEST_TOKEN)
+            .json(&tasks_send_request("managed", "hello"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(managed.status(), StatusCode::CONFLICT);
+
+        shutdown.send(true).unwrap();
+        let stopped_card = server
+            .client
+            .get(server.url("/.well-known/agent.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stopped_card.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let stopped_task = server
+            .client
+            .post(server.url("/a2a"))
+            .bearer_auth(A2A_TEST_TOKEN)
+            .json(&tasks_send_request("stopped", "hello"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stopped_task.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn mounted_a2a_views_scrub_gateway_and_profile_secrets() {
+        let gateway_secret = "a2a-gateway-secret-that-must-not-leak";
+        let profile_secret = "a2a-profile-secret-that-must-not-leak";
+        let mut profile = SecretScope::in_memory();
+        profile
+            .set("A2A_PROFILE_TEST_SECRET", profile_secret)
+            .unwrap();
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(A2AProfileAgent {
+                secrets: Arc::new(profile),
+            }),
+            test_pairing(),
+            TestRouterOptions {
+                bearer_token: Some(Zeroizing::new(gateway_secret.to_owned())),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        let mut secret_card = card();
+        secret_card.description = format!("{gateway_secret} and {profile_secret}");
+        let server = TestServer::new(mounted_runtime_router(runtime, secret_card)).await;
+
+        let prompt = format!("{gateway_secret} and {profile_secret}");
+        let response = server
+            .client
+            .post(server.url("/a2a"))
+            .bearer_auth(A2A_TEST_TOKEN)
+            .json(&tasks_send_request("secret-task", &prompt))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.text().await.unwrap();
+        assert!(!body.contains(gateway_secret), "{body}");
+        assert!(!body.contains(profile_secret), "{body}");
+        assert!(body.contains("[REDACTED]"), "{body}");
+
+        let fetched = server
+            .client
+            .post(server.url("/a2a"))
+            .bearer_auth(A2A_TEST_TOKEN)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tasks/get",
+                "params": {"id": "secret-task"},
+            }))
+            .send()
+            .await
+            .unwrap();
+        let stored = fetched.text().await.unwrap();
+        assert!(!stored.contains(gateway_secret), "{stored}");
+        assert!(!stored.contains(profile_secret), "{stored}");
+
+        let card_body = server
+            .client
+            .get(server.url("/.well-known/agent.json"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!card_body.contains(gateway_secret), "{card_body}");
+        assert!(!card_body.contains(profile_secret), "{card_body}");
+    }
+
+    #[tokio::test]
     async fn approve_all_settles_mixed_requests_at_their_own_offered_tier() {
         let broker = GatewayApprovalBroker::new();
         let always = broker.register_scoped(
@@ -26596,6 +28545,7 @@ mod answering_read_tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         })?;
         if usage != TokenUsage::default() {
             store.update_session_usage(&id, usage, 0)?;

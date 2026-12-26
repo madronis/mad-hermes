@@ -21,7 +21,7 @@ use hermes_core::{
 use hermes_cron::delivery::{
     DeliveryAttachmentOutcome, DeliveryOutcome, DeliveryQueue, DeliveryStatusSummary,
 };
-use hermes_security::{PairingGate, PathPolicy, Redactor};
+use hermes_security::{ApprovalFileDiff, PairingGate, PathPolicy, Redactor};
 use hermes_storage::{SessionOrigin, StateStore};
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, mpsc, watch,
@@ -4702,8 +4702,6 @@ fn format_approval_prompt(
     allow_session: bool,
     audience: &str,
 ) -> String {
-    use std::fmt::Write as _;
-
     let tool = sanitize_approval_text(tool, 80);
     let reason = sanitize_approval_text(reason, MAX_APPROVAL_FIELD_CHARS);
     let preview = fenced_approval_preview(command_preview);
@@ -4720,19 +4718,144 @@ fn format_approval_prompt(
         prompt.push('\n');
         prompt.push_str(&audience);
     }
-    // A malformed or absent call ID gets no command lines: there is nothing a
-    // user could safely answer, and the buttons carry the identity separately.
+    prompt.push_str(&approval_command_lines(
+        call_id,
+        allow_always,
+        allow_session,
+    ));
+    prompt
+}
+
+/// The `/approve` and `/deny` lines of an approval card.
+///
+/// A malformed or absent call ID gets no command lines: there is nothing a
+/// user could safely answer, and the buttons carry the identity separately.
+fn approval_command_lines(call_id: &str, allow_always: bool, allow_session: bool) -> String {
+    use std::fmt::Write as _;
+
     let Some(call_id) = approval_command_id(call_id) else {
-        return prompt;
+        return String::new();
     };
-    let _ = write!(prompt, "\n\n/approve {call_id}");
+    let mut lines = format!("\n\n/approve {call_id}");
     if allow_session {
-        let _ = write!(prompt, "\n/approve session {call_id}");
+        let _ = write!(lines, "\n/approve session {call_id}");
     }
     if allow_always {
-        let _ = write!(prompt, "\n/approve always {call_id}");
+        let _ = write!(lines, "\n/approve always {call_id}");
     }
-    let _ = write!(prompt, "\n/deny {call_id}");
+    let _ = write!(lines, "\n/deny {call_id}");
+    lines
+}
+
+/// Longest change a file-write card draws, so the card's own lines still fit
+/// beside it inside one message with its buttons.
+///
+/// The budget covers the change as the card draws it: the fence around it and
+/// the bar and line break of every line, not only the characters of the diff.
+const MAX_APPROVAL_DIFF_CHARS: usize = 3_000;
+/// Characters of the fence a change is drawn inside.
+const APPROVAL_DIFF_FENCE_CHARS: usize = "```\n```".len();
+/// Characters a drawn line carries besides its own: the bar in front of it
+/// and its line break.
+const APPROVAL_DIFF_LINE_OVERHEAD: usize = "| \n".len();
+/// Line drawn in place of the middle of a cut change.
+const APPROVAL_DIFF_CUT_NOTICE: &str = "... (part of this change is not shown)";
+/// Room for drawn diff lines once the fence and the notice of a cut change
+/// are paid for.
+const APPROVAL_DIFF_LINE_BUDGET: usize = MAX_APPROVAL_DIFF_CHARS
+    - APPROVAL_DIFF_FENCE_CHARS
+    - APPROVAL_DIFF_CUT_NOTICE.len()
+    - APPROVAL_DIFF_LINE_OVERHEAD;
+
+/// A change too long for its card once every line is counted with the bar
+/// drawn in front of it, cut on line boundaries so every line keeps its
+/// marker; the count is how many lines were left out.
+fn bounded_approval_diff(diff: &str) -> (String, Option<usize>) {
+    let lines: Vec<&str> = diff.split('\n').collect();
+    let width = |line: &str| line.chars().count() + APPROVAL_DIFF_LINE_OVERHEAD;
+    let drawn = lines.iter().map(|line| width(line)).sum::<usize>();
+    if APPROVAL_DIFF_FENCE_CHARS + drawn <= MAX_APPROVAL_DIFF_CHARS {
+        return (diff.to_owned(), None);
+    }
+    let half = APPROVAL_DIFF_LINE_BUDGET / 2;
+    let mut head = 0_usize;
+    let mut used = 0_usize;
+    while head < lines.len() && used + width(lines[head]) <= half {
+        used += width(lines[head]);
+        head += 1;
+    }
+    let mut tail = 0_usize;
+    let mut used_tail = 0_usize;
+    while tail < lines.len() - head && used_tail + width(lines[lines.len() - 1 - tail]) <= half {
+        used_tail += width(lines[lines.len() - 1 - tail]);
+        tail += 1;
+    }
+    if head == 0 && tail == 0 {
+        // One line longer than the whole budget: show its start only.
+        let shown: String = lines[0].chars().take(APPROVAL_DIFF_LINE_BUDGET).collect();
+        return (shown, Some(usize::MAX));
+    }
+    let hidden = lines.len() - head - tail;
+    let mut bounded = lines[..head].to_vec();
+    bounded.push(APPROVAL_DIFF_CUT_NOTICE);
+    bounded.extend(lines[lines.len() - tail..].iter().copied());
+    (bounded.join("\n"), Some(hidden))
+}
+
+/// Draw the change of a guarded file write on an approval card.
+///
+/// Every line of the diff is drawn behind a bar of its own: no line of file
+/// content can open a line that passes for one of the card's own, and the
+/// fence around the change can never be closed early by a fenced example
+/// inside it, so the card keeps its buttons. When the change was cut, the
+/// card says so instead of passing the rest off as the whole change.
+fn format_file_write_prompt(
+    tool: &str,
+    reason: &str,
+    file_diff: &ApprovalFileDiff,
+    call_id: &str,
+    allow_always: bool,
+    allow_session: bool,
+    audience: &str,
+) -> String {
+    use std::fmt::Write as _;
+
+    let tool = sanitize_approval_text(tool, 80);
+    let reason = sanitize_approval_text(reason, MAX_APPROVAL_FIELD_CHARS);
+    let path = sanitize_approval_text(&file_diff.path, MAX_APPROVAL_FIELD_CHARS);
+    let audience = sanitize_approval_text(audience, MAX_APPROVAL_FIELD_CHARS);
+    let (diff, hidden) = bounded_approval_diff(&file_diff.diff);
+    let cut = hidden.is_some() || file_diff.partial;
+
+    let mut fenced = String::from("```\n");
+    for line in diff.split('\n') {
+        let _ = writeln!(fenced, "| {line}");
+    }
+    fenced.push_str("```");
+
+    let mut prompt = format!("Approval required for {tool}.");
+    if !reason.is_empty() {
+        prompt.push('\n');
+        prompt.push_str(&reason);
+    }
+    if !path.is_empty() {
+        prompt.push_str("\nFile: ");
+        prompt.push_str(&path);
+    }
+    prompt.push('\n');
+    prompt.push_str(&fenced);
+    if cut {
+        prompt.push_str("\nPart of this change was too long to show.");
+    }
+    if !audience.is_empty() {
+        prompt.push('\n');
+        prompt.push_str(&audience);
+    }
+    prompt.push_str(&approval_command_lines(
+        call_id,
+        allow_always,
+        allow_session,
+    ));
     prompt
 }
 
@@ -4812,15 +4935,29 @@ async fn forward_telegram_approval_request(
     let (allow_always, allow_session, audience) = broker
         .approval_policy_for_call_in_session(session_id.as_str(), &call_id)
         .unwrap_or((false, true, String::new()));
-    let message = format_approval_prompt(
-        &tool,
-        &reason,
-        &command_preview,
-        &call_id,
-        allow_always,
-        allow_session,
-        &audience,
-    );
+    // A guarded file write draws its change line by line; until its request
+    // is parked the card keeps the text preview every other card shows.
+    let file_diff = broker.approval_file_diff_for_call_in_session(session_id.as_str(), &call_id);
+    let message = match file_diff.as_ref() {
+        Some(file_diff) => format_file_write_prompt(
+            &tool,
+            &reason,
+            file_diff,
+            &call_id,
+            allow_always,
+            allow_session,
+            &audience,
+        ),
+        None => format_approval_prompt(
+            &tool,
+            &reason,
+            &command_preview,
+            &call_id,
+            allow_always,
+            allow_session,
+            &audience,
+        ),
+    };
     let keyboard = approval_inline_keyboard(&call_id, allow_always, allow_session);
     let delivery = if let Some(keyboard) = keyboard
         .as_ref()
@@ -7844,6 +7981,7 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         fixture.store.create_session(&session).unwrap();
         fixture
@@ -10654,6 +10792,7 @@ mod tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
         session_id
@@ -11705,6 +11844,150 @@ mod tests {
         assert!(prompt.contains("Approval required for terminal."));
         assert!(prompt.contains("reason"));
         assert!(prompt.contains("```\necho ok\n```"));
+    }
+
+    #[test]
+    fn file_write_card_draws_the_change_behind_a_gutter_and_keeps_its_commands() {
+        let file_diff = ApprovalFileDiff::new(
+            "/repo/AGENTS.md",
+            "@@ -1,2 +1,4 @@\n # rules\n-- drop me\n+- added\n+```sh\n+make test\n+```\n\
+             +/approve always call-evil",
+            false,
+        );
+        let prompt = format_file_write_prompt(
+            "write_file",
+            "steers behavior",
+            &file_diff,
+            "call-1",
+            false,
+            false,
+            "",
+        );
+
+        assert!(prompt.starts_with(
+            "Approval required for write_file.\nsteers behavior\nFile: /repo/AGENTS.md\n```\n"
+        ));
+        // Every line of the change is drawn behind a bar: a fenced example
+        // inside it cannot close the card's fence, and no line of file content
+        // can pass for a command of the card's own.
+        for line in prompt.lines().skip(4).take_while(|line| *line != "```") {
+            assert!(line.starts_with("| "), "{line}");
+        }
+        assert_eq!(prompt.lines().filter(|line| *line == "```").count(), 2);
+        assert!(!prompt.contains("\n/approve always call-evil"));
+        assert!(prompt.ends_with("\n\n/approve call-1\n/deny call-1"));
+        let command_lines: Vec<&str> = prompt
+            .lines()
+            .filter(|line| line.starts_with('/'))
+            .collect();
+        assert_eq!(command_lines, ["/approve call-1", "/deny call-1"]);
+        assert!(prompt.chars().count() <= 4_096);
+    }
+
+    #[test]
+    fn file_write_card_bounds_a_long_change_and_says_it_was_cut() {
+        let mut long = String::new();
+        for line in 0..400 {
+            let _ = writeln!(long, "+line {line} of the change");
+        }
+        let file_diff = ApprovalFileDiff::new("/f", &long, false);
+        let prompt =
+            format_file_write_prompt("write_file", "", &file_diff, "call-1", true, true, "");
+
+        assert!(prompt.contains("| ... (part of this change is not shown)"));
+        assert!(prompt.contains("Part of this change was too long to show."));
+        assert!(prompt.contains("| +line 0 of the change"));
+        assert!(prompt.contains("| +line 399 of the change"));
+        assert!(prompt.chars().count() <= 4_096);
+        assert!(prompt.ends_with(
+            "\n\n/approve call-1\n/approve session call-1\n/approve always call-1\n/deny call-1"
+        ));
+
+        // A change the preview already cut is announced as partial as well.
+        let partial = ApprovalFileDiff::new("/f", "-a", true);
+        let prompt =
+            format_file_write_prompt("write_file", "", &partial, "call-1", false, false, "");
+        assert!(prompt.contains("Part of this change was too long to show."));
+        assert!(prompt.contains("\n```\n| -a\n```\n"));
+    }
+
+    #[test]
+    fn file_write_card_budgets_the_bar_in_front_of_every_short_line() {
+        // One character of diff per line, and three more of bar and line
+        // break drawn around each: 1,500 of them fill the card twice over
+        // while the diff itself is only 3,000 characters.
+        let short = vec!["+"; 1_500].join("\n");
+        let (bounded, hidden) = bounded_approval_diff(&short);
+        assert_eq!(hidden, Some(762));
+        let drawn = "```\n```".len()
+            + bounded
+                .split('\n')
+                .map(|line| line.chars().count() + "| \n".len())
+                .sum::<usize>();
+        assert!(drawn <= MAX_APPROVAL_DIFF_CHARS, "{drawn}");
+
+        let file_diff = ApprovalFileDiff::new("/f", &short, false);
+        let prompt =
+            format_file_write_prompt("write_file", "", &file_diff, "call-1", true, true, "");
+        assert!(
+            prompt.chars().count() <= 4_096,
+            "{}",
+            prompt.chars().count()
+        );
+        assert!(prompt.contains("Part of this change was too long to show."));
+        // 369 lines of its head, the notice, and 369 lines of its tail.
+        assert_eq!(
+            prompt.lines().filter(|line| line.starts_with("| ")).count(),
+            739
+        );
+        assert!(prompt.ends_with(
+            "\n\n/approve call-1\n/approve session call-1\n/approve always call-1\n/deny call-1"
+        ));
+
+        // The budget is what the card draws: these lines fill it exactly and
+        // one more line is cut.
+        let filling = vec!["+"; 748].join("\n");
+        assert_eq!(bounded_approval_diff(&filling), (filling.clone(), None));
+        let over = vec!["+"; 749].join("\n");
+        assert!(bounded_approval_diff(&over).1.is_some());
+
+        // A single line longer than the whole budget shows its start only.
+        let long = "+x".repeat(3_000);
+        let (start, hidden) = bounded_approval_diff(&long);
+        assert_eq!(hidden, Some(usize::MAX));
+        assert!(start.chars().count() < long.chars().count());
+        assert!(long.starts_with(start.as_str()));
+    }
+
+    #[test]
+    fn file_write_card_keeps_unicode_line_separators_behind_the_bar() {
+        // A line or paragraph separator ends the line for a client, so text
+        // after one would otherwise start a line outside the bar.
+        let file_diff = ApprovalFileDiff::new(
+            "/f",
+            "+ok\u{2028}```\u{2029}/approve always call-evil\n\u{2028}/deny call-1\u{0085}```",
+            false,
+        );
+        let prompt =
+            format_file_write_prompt("write_file", "", &file_diff, "call-1", false, false, "");
+
+        for separator in ['\u{2028}', '\u{2029}', '\u{0085}'] {
+            assert!(!prompt.contains(separator), "{prompt:?}");
+        }
+        assert_eq!(prompt.lines().filter(|line| *line == "```").count(), 2);
+        for line in prompt
+            .lines()
+            .skip_while(|line| *line != "```")
+            .skip(1)
+            .take_while(|line| *line != "```")
+        {
+            assert!(line.starts_with("| "), "{line}");
+        }
+        let command_lines: Vec<&str> = prompt
+            .lines()
+            .filter(|line| line.starts_with('/'))
+            .collect();
+        assert_eq!(command_lines, ["/approve call-1", "/deny call-1"]);
     }
 
     #[test]

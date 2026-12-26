@@ -107,7 +107,10 @@ pub struct InteractiveApprovalHandler {
     /// One skill-secret question currently waiting for the person.
     pending_secret: Arc<Mutex<Option<PendingSecret>>>,
     /// Answers supplied before the matching skill load asked for them.
-    secret_answers: Arc<Mutex<HashMap<String, String>>>,
+    ///
+    /// Values are zeroized when removed or when the broker drops, so a queued
+    /// answer does not remain in ordinary heap memory after use.
+    secret_answers: Arc<Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
     /// How long a skill-secret question waits for the person.
     secret_response_timeout: Duration,
 }
@@ -174,7 +177,7 @@ impl InteractiveApprovalHandler {
                 .remove(&name)
                 && !value.trim().is_empty()
             {
-                return Some(value);
+                return Some(value.as_str().to_owned());
             }
             let (sender, receiver) = std::sync::mpsc::channel();
             {
@@ -250,7 +253,7 @@ impl InteractiveApprovalHandler {
         self.secret_answers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name.to_owned(), value.to_owned());
+            .insert(name.to_owned(), zeroize::Zeroizing::new(value.to_owned()));
         true
     }
 

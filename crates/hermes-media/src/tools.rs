@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use crate::audio::{AudioFormat, MAX_AUDIO_BYTES, ensure_audio_size, sniff_audio_format};
 use crate::generation::{
-    FalImageProvider, FalVideoProvider, ImageGenProvider, ImageGenRequest, OpenAiImageProvider,
-    PollConfig, VideoGenProvider, VideoGenRequest, write_generated_image,
+    FalImageProvider, FalVideoProvider, ImageGenProvider, ImageGenRequest, ImageGenResponse,
+    OpenAiImageProvider, PollConfig, VideoGenProvider, VideoGenRequest, write_generated_image,
 };
 use crate::http::{truncate_chars, validate_media_endpoint};
 use crate::process::read_open_file_bounded;
@@ -788,14 +788,41 @@ impl ImageGenerationTool {
             ),
         };
         let response = provider.generate(&request).await?;
-        let image =
-            response.images.into_iter().next().ok_or_else(|| {
-                HermesError::Provider("image provider returned no images".to_owned())
-            })?;
+        if response.images.is_empty() {
+            return Err(HermesError::Provider(
+                "image provider returned no images".to_owned(),
+            ));
+        }
+        let ImageGenResponse {
+            images,
+            provider: provider_name,
+            model: response_model,
+        } = response;
+        let count = images.len();
+        let total_bytes = images.iter().fold(0_usize, |total, image| {
+            total.saturating_add(image.bytes.len())
+        });
+        let first_mime = images[0].mime_type.clone();
+        let first_bytes = images[0].bytes.len();
+        let revised = images[0]
+            .revised_prompt
+            .as_deref()
+            .map(|text| truncate_chars(&redact_for_tool(text, context), MAX_REVISED_PROMPT_CHARS));
+
+        // Every returned image is written: a multi-image response whose extras
+        // were dropped would leave the caller believing it received only the
+        // first one. Paths derive from the requested name (`cat.png`,
+        // `cat-2.png`, ...) and each write is confined atomically.
         let path_policy = context.path_policy.clone();
-        let image_to_write = image.clone();
-        let target = tokio::task::spawn_blocking(move || {
-            write_generated_image(&path_policy, Path::new(&path), &image_to_write)
+        let base_path = Path::new(&path).to_path_buf();
+        let targets = tokio::task::spawn_blocking(move || {
+            let mut written = Vec::with_capacity(images.len());
+            for (index, image) in images.iter().enumerate() {
+                let target = numbered_image_path(&base_path, index);
+                let written_path = write_generated_image(&path_policy, &target, image)?;
+                written.push(written_path);
+            }
+            Ok::<_, HermesError>(written)
         })
         .await
         .map_err(|error| {
@@ -803,21 +830,49 @@ impl ImageGenerationTool {
                 "generated image write task failed: {error}"
             )))
         })??;
-        let revised = image
-            .revised_prompt
-            .as_deref()
-            .map(|text| truncate_chars(&redact_for_tool(text, context), MAX_REVISED_PROMPT_CHARS));
-        let relative_path = workspace_relative_path(&target, context.path_policy.root());
+        let root = context.path_policy.root();
+        let written = targets
+            .iter()
+            .map(|target| workspace_relative_path(target, root))
+            .collect::<Vec<_>>();
+        let relative_path = written.first().cloned().unwrap_or_else(|| path.clone());
         let metadata = json!({
             "status": "ok",
-            "provider": response.provider,
-            "model": response.model,
+            "provider": provider_name,
+            "model": response_model,
             "path": relative_path,
-            "mime_type": image.mime_type,
-            "bytes": image.bytes.len(),
+            "paths": written,
+            "count": count,
+            "mime_type": first_mime,
+            "bytes": first_bytes,
+            "total_bytes": total_bytes,
             "revised_prompt": revised,
         });
         Ok(tool_success(metadata))
+    }
+}
+
+/// Derive the output path for the `index`-th image of one response.
+///
+/// The first image keeps the requested path exactly; later images gain a
+/// `-<n>` suffix before the extension so a batch never overwrites its own
+/// earlier files.
+fn numbered_image_path(base: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        return base.to_path_buf();
+    }
+    let extension = base.extension().and_then(|value| value.to_str());
+    let stem = base
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("image");
+    let file_name = match extension {
+        Some(extension) if !extension.is_empty() => format!("{stem}-{}.{extension}", index + 1),
+        _ => format!("{stem}-{}", index + 1),
+    };
+    match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
     }
 }
 
@@ -1180,6 +1235,98 @@ pub fn command_stt_provider(program: impl Into<String>, args: Vec<String>) -> Co
 mod tests {
     use super::*;
 
+    /// Base64 of a minimal PNG header whose `IHDR` declares bounded dimensions.
+    fn bounded_png_base64() -> String {
+        use base64::Engine as _;
+
+        let length = 13_u32.to_be_bytes();
+        let width = 64_u32.to_be_bytes();
+        let height = 32_u32.to_be_bytes();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&length);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width);
+        png.extend_from_slice(&height);
+        base64::engine::general_purpose::STANDARD.encode(png)
+    }
+
+    #[test]
+    fn numbered_image_paths_suffix_every_extra_image() {
+        assert_eq!(
+            numbered_image_path(Path::new("dir/cat.png"), 0),
+            PathBuf::from("dir/cat.png")
+        );
+        assert_eq!(
+            numbered_image_path(Path::new("dir/cat.png"), 1),
+            PathBuf::from("dir/cat-2.png")
+        );
+        assert_eq!(
+            numbered_image_path(Path::new("cat"), 2),
+            PathBuf::from("cat-3")
+        );
+        assert_eq!(
+            numbered_image_path(Path::new("cat.tar.gz"), 1),
+            PathBuf::from("cat.tar-2.gz")
+        );
+    }
+
+    #[tokio::test]
+    async fn image_generation_writes_every_returned_image() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let png_b64 = bounded_png_base64();
+        let app = Router::new().route(
+            "/v1/images/generations",
+            post(move || {
+                let png_b64 = png_b64.clone();
+                async move {
+                    axum::Json(json!({
+                        "data": [
+                            {"b64_json": png_b64},
+                            {"b64_json": png_b64},
+                            {"b64_json": png_b64}
+                        ]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(directory.path()).unwrap();
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("OPENAI_API_KEY", "sk-test-openai-key").unwrap();
+        let context = MediaToolContext::new(&policy, &secrets);
+
+        let tool = ImageGenerationTool::new().with_base_url(format!("http://{addr}"), true);
+        let result = tool
+            .run(json!({"prompt": "cat", "path": "images/cat.png"}), &context)
+            .await
+            .unwrap();
+        handle.abort();
+
+        assert_eq!(result.metadata["count"], 3);
+        assert_eq!(result.metadata["path"], "images/cat.png");
+        // Each returned image is the same 24-byte header.
+        assert_eq!(result.metadata["total_bytes"], 3 * 24);
+        let paths = result.metadata["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0], json!("images/cat.png"));
+        assert_eq!(paths[1], json!("images/cat-2.png"));
+        assert_eq!(paths[2], json!("images/cat-3.png"));
+        for relative in ["images/cat.png", "images/cat-2.png", "images/cat-3.png"] {
+            assert!(
+                directory.path().join(relative).is_file(),
+                "{relative} was not written"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn read_audio_rejects_symlinks_and_directories() {
@@ -1293,13 +1440,11 @@ mod tests {
     async fn image_generation_tool_redacts_and_truncates_revised_prompt() {
         use axum::Router;
         use axum::routing::post;
-        use base64::Engine as _;
 
         let secret = "top_secret_revised_prompt_token_42";
         // Place the secret directly across the 4,096-char truncation boundary.
         let revised = format!("{}{secret}{}", "p".repeat(4_085), "q".repeat(500));
-        let png_b64 = base64::engine::general_purpose::STANDARD
-            .encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]);
+        let png_b64 = bounded_png_base64();
         let app = Router::new().route(
             "/v1/images/generations",
             post(move || {

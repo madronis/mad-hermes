@@ -71,6 +71,7 @@ fn seed_session(store: &StateStore, sid: &str, count: usize) {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         })
         .unwrap();
     for index in 1..=count {

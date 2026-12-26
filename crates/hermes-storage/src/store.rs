@@ -46,7 +46,7 @@ use crate::schema;
 
 const SESSION_COLUMNS: &str = "id, title, platform, provider, model, cwd, parent_session_id, \
     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, \
-    message_count, created_at, updated_at";
+    message_count, created_at, updated_at, turn_started_at";
 
 const MEMORY_COLUMNS: &str = "id, scope, key, content, tags_json, updated_at";
 
@@ -130,9 +130,10 @@ pub const MAX_MEMORY_BLOCK_BYTES: usize = 64 * 1024;
 /// `vtable constructor failed: messages_fts` or `table ... already exists`.
 /// The store is healthy and a rerun opens fine, so the race is waited out,
 /// never reported as damage.
-const OPEN_RACE_RETRY_ATTEMPTS: u64 = 8;
-/// Backoff between open-race retries, multiplied by the attempt number so a
-/// crowded open converges instead of live-locking.
+const OPEN_RACE_RETRY_ATTEMPTS: u64 = 12;
+/// Base backoff between open-race retries, multiplied by the attempt number
+/// and extended by up to half that delay in jitter so a crowded open
+/// converges instead of retrying in lockstep and live-locking.
 const OPEN_RACE_BACKOFF_MS: u64 = 25;
 /// Maximum cumulative approximate message bytes [`StateStore::load_messages`] and
 /// compare-and-swap transcript reloads will materialize in memory.
@@ -477,6 +478,51 @@ impl<T> StorageResultExt<T> for rusqlite::Result<T> {
     fn storage(self) -> HermesResult<T> {
         self.map_err(|error| HermesError::Storage(error.to_string()))
     }
+}
+
+/// The exact turn clock one admitted turn owns.
+///
+/// A lease is an in-process capability, not a wire field, so it deliberately
+/// does not implement serialization. Its start value and generation are
+/// immutable after the store issues it. The generation is the row's
+/// `turn_clock_generation` counter at issue time: every acquire and every
+/// clear bumps that counter, so a stale lease can never match a replacement
+/// turn that reuses the same start value after an idle (NULL) transition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnClockLease {
+    session_id: SessionId,
+    started_at: f64,
+    generation: i64,
+}
+
+impl TurnClockLease {
+    /// The session whose turn clock this lease owns.
+    #[must_use]
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// The exact epoch-seconds start value the store accepted.
+    #[must_use]
+    pub const fn started_at(&self) -> f64 {
+        self.started_at
+    }
+}
+
+/// Validate a caller-provided turn clock start.
+fn validate_turn_started_at(value: f64) -> HermesResult<()> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(HermesError::Validation(
+            "turn_started_at must be a finite non-negative epoch".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Compare two finite lease starts exactly; a lease is a capability value.
+#[allow(clippy::float_cmp)]
+fn same_lease_start(left: f64, right: f64) -> bool {
+    left == right
 }
 
 /// A thread-safe SQLite state store shared by the agent runtime and scheduler.
@@ -1698,6 +1744,7 @@ impl StateStore {
             message_count: if history.is_some() { 0 } else { message_count },
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         insert_session_row(&transaction, &forked, false)?;
         // The fork keeps the source's platform origin (sender, chat, chat kind)
@@ -2096,9 +2143,12 @@ impl StateStore {
 
     /// Commit a first-write-wins stop marker for one existing parent session.
     ///
-    /// The insert and read share one immediate transaction. Repeated stops keep
-    /// the original reason and timestamp, and this method never changes the
-    /// session's transcript revision (`updated_at`).
+    /// The insert, read, and turn clock clear share one immediate transaction.
+    /// The clear also bumps the turn clock generation, so a lease issued
+    /// before the stop can never match a replacement turn that reuses the
+    /// same start value. Repeated stops keep the original reason and
+    /// timestamp, and this method never changes the session's transcript
+    /// revision (`updated_at`).
     pub fn stop_session(&self, id: &SessionId, reason: &str) -> HermesResult<SessionStop> {
         let reason = reason.trim();
         if reason.is_empty() {
@@ -2126,6 +2176,15 @@ impl StateStore {
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(session_id) DO NOTHING",
                 params![id.as_str(), reason, encode_time(OffsetDateTime::now_utc())],
+            )
+            .storage()?;
+        transaction
+            .execute(
+                "UPDATE sessions
+                 SET turn_started_at = NULL,
+                     turn_clock_generation = turn_clock_generation + 1
+                 WHERE id = ?1",
+                params![id.as_str()],
             )
             .storage()?;
         let stop = transaction
@@ -2156,6 +2215,8 @@ impl StateStore {
     ///
     /// Returns whether a marker was removed. Existing delegation cancellation
     /// tokens are independent of this admission reset and remain cancelled.
+    /// This never restores a turn clock cleared by the stop; a new turn
+    /// acquires a fresh lease instead.
     pub fn clear_session_stop(&self, id: &SessionId) -> HermesResult<bool> {
         let connection = self.lock()?;
         let changed = connection
@@ -2165,6 +2226,291 @@ impl StateStore {
             )
             .storage()?;
         Ok(changed > 0)
+    }
+
+    /// Atomically assign a session's durable turn clock and return its lease.
+    ///
+    /// The requested start must be a finite non-negative epoch. The stored
+    /// clock and generation are read inside the same `IMMEDIATE` transaction;
+    /// an invalid persisted value fails closed as storage corruption. When the
+    /// requested value is not newer than the stored clock, the store advances
+    /// the clock by one microsecond so every admitted turn receives a distinct
+    /// lease. Every acquire also bumps the row's turn clock generation, so a
+    /// stale lease can never match a replacement turn that reuses the same
+    /// start value after an idle (NULL) transition.
+    pub fn set_turn_started_at(
+        &self,
+        session_id: &SessionId,
+        requested_started_at: f64,
+    ) -> HermesResult<TurnClockLease> {
+        validate_turn_started_at(requested_started_at)?;
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let current: Option<(Option<f64>, i64)> = transaction
+            .query_row(
+                "SELECT turn_started_at, turn_clock_generation FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| Ok((column_epoch_seconds(row, 0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        let Some((current, generation)) = current else {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        };
+        let effective = match current {
+            Some(current) if requested_started_at <= current => {
+                let bump = current + 0.000_001;
+                if !bump.is_finite() || bump <= current {
+                    return Err(HermesError::Storage(
+                        "turn clock increment did not advance the session start".to_owned(),
+                    ));
+                }
+                bump
+            }
+            _ => requested_started_at,
+        };
+        let next_generation = generation
+            .checked_add(1)
+            .ok_or_else(|| HermesError::Storage("turn clock generation overflowed".to_owned()))?;
+        let updated_at = encode_time(OffsetDateTime::now_utc());
+        let changed = transaction
+            .execute(
+                "UPDATE sessions
+                 SET turn_started_at = ?2, turn_clock_generation = ?3, updated_at = ?4
+                 WHERE id = ?1",
+                params![session_id.as_str(), effective, next_generation, updated_at],
+            )
+            .storage()?;
+        if changed == 0 {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        transaction.commit().storage()?;
+        Ok(TurnClockLease {
+            session_id: session_id.clone(),
+            started_at: effective,
+            generation: next_generation,
+        })
+    }
+
+    /// Return the lease for a session whose stored clock equals `started_at`.
+    ///
+    /// This idempotent path performs no write. A missing row, an idle row, or
+    /// a different clock returns [`HermesError::Conflict`]; an invalid
+    /// persisted clock fails closed as storage corruption. The returned lease
+    /// carries the row's current turn clock generation.
+    pub fn adopt_turn_started_at(
+        &self,
+        session_id: &SessionId,
+        started_at: f64,
+    ) -> HermesResult<TurnClockLease> {
+        let connection = self.lock()?;
+        let current: Option<(Option<f64>, i64)> = connection
+            .query_row(
+                "SELECT turn_started_at, turn_clock_generation FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| Ok((column_epoch_seconds(row, 0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        match current {
+            Some((Some(current), generation)) if same_lease_start(current, started_at) => {
+                Ok(TurnClockLease {
+                    session_id: session_id.clone(),
+                    started_at: current,
+                    generation,
+                })
+            }
+            _ => Err(HermesError::Conflict(format!(
+                "session {session_id} does not own that turn clock start"
+            ))),
+        }
+    }
+
+    /// Refresh recency while `lease` still owns the session's turn clock.
+    ///
+    /// Returns `true` only when one row changed. The compare-and-swap matches
+    /// both the stored start and the lease's generation, so a stale lease is a
+    /// no-op that returns `false` rather than an error, even when a replacement
+    /// turn reuses the same start value.
+    pub fn heartbeat_turn_clock(&self, lease: &TurnClockLease) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        let updated_at = encode_time(OffsetDateTime::now_utc());
+        let changed = connection
+            .execute(
+                "UPDATE sessions
+                 SET updated_at = ?3
+                 WHERE id = ?1
+                   AND turn_started_at = ?2
+                   AND turn_clock_generation = ?4",
+                params![
+                    lease.session_id().as_str(),
+                    lease.started_at(),
+                    updated_at,
+                    lease.generation
+                ],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Clear a session's turn clock only while `lease` still owns it.
+    ///
+    /// The compare-and-swap matches both the stored start and the lease's
+    /// generation and returns `true` only when one row changed; the clear also
+    /// bumps the generation, so even a replayed clear cannot collide with a
+    /// replacement turn. A stale lease cannot clear a replacement turn's clock
+    /// and returns `false`, even when that replacement reuses the same start
+    /// value after an idle (NULL) transition.
+    pub fn clear_turn_started_at(&self, lease: &TurnClockLease) -> HermesResult<bool> {
+        let connection = self.lock()?;
+        let changed = connection
+            .execute(
+                "UPDATE sessions
+                 SET turn_started_at = NULL,
+                     turn_clock_generation = turn_clock_generation + 1
+                 WHERE id = ?1
+                   AND turn_started_at = ?2
+                   AND turn_clock_generation = ?3",
+                params![
+                    lease.session_id().as_str(),
+                    lease.started_at(),
+                    lease.generation
+                ],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
+    /// Read a session's stored turn clock without applying the active window.
+    pub fn session_turn_started_at(&self, session_id: &SessionId) -> HermesResult<Option<f64>> {
+        let connection = self.lock()?;
+        let current: Option<Option<f64>> = connection
+            .query_row(
+                "SELECT turn_started_at FROM sessions WHERE id = ?1",
+                params![session_id.as_str()],
+                |row| column_epoch_seconds(row, 0),
+            )
+            .optional()
+            .storage()?;
+        Ok(current.flatten())
+    }
+
+    /// Create a compression-continuation child that carries the parent's turn clock.
+    ///
+    /// The parent must currently own `lease` (start value and generation) and
+    /// be ending for `compression`. One `IMMEDIATE` transaction verifies the
+    /// parent clock, records the parent's `compression` stop marker when
+    /// absent, rejects a parent already stopped for another reason, clears the
+    /// parent clock while bumping its generation, and inserts `child` with the
+    /// parent's start value at a fresh lease generation of 1. Returns the
+    /// stored child metadata. A missing parent returns [`HermesError::NotFound`];
+    /// a stale lease or conflicting stop reason returns [`HermesError::Conflict`]
+    /// and inserts nothing.
+    pub fn create_compression_continuation(
+        &self,
+        parent_id: &SessionId,
+        lease: &TurnClockLease,
+        child: &SessionMetadata,
+    ) -> HermesResult<SessionMetadata> {
+        if lease.session_id() != parent_id {
+            return Err(HermesError::Conflict(
+                "turn clock lease does not belong to the parent session".to_owned(),
+            ));
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let current: Option<(Option<f64>, i64)> = transaction
+            .query_row(
+                "SELECT turn_started_at, turn_clock_generation FROM sessions WHERE id = ?1",
+                params![parent_id.as_str()],
+                |row| Ok((column_epoch_seconds(row, 0)?, row.get(1)?)),
+            )
+            .optional()
+            .storage()?;
+        let Some((current, parent_generation)) = current else {
+            return Err(HermesError::NotFound(format!("session {parent_id}")));
+        };
+        let Some(current) = current else {
+            return Err(HermesError::Conflict(format!(
+                "session {parent_id} has no active turn clock to continue"
+            )));
+        };
+        if !same_lease_start(current, lease.started_at()) || parent_generation != lease.generation {
+            return Err(HermesError::Conflict(format!(
+                "session {parent_id} turn clock changed before the continuation"
+            )));
+        }
+        let existing_reason: Option<String> = transaction
+            .query_row(
+                "SELECT reason FROM session_stops WHERE session_id = ?1",
+                params![parent_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        match existing_reason.as_deref() {
+            Some("compression") => {}
+            Some(_) => {
+                return Err(HermesError::Conflict(format!(
+                    "session {parent_id} ended for a different reason"
+                )));
+            }
+            None => {
+                transaction
+                    .execute(
+                        "INSERT INTO session_stops (session_id, reason, stopped_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(session_id) DO NOTHING",
+                        params![
+                            parent_id.as_str(),
+                            "compression",
+                            encode_time(OffsetDateTime::now_utc())
+                        ],
+                    )
+                    .storage()?;
+            }
+        }
+        let cleared = transaction
+            .execute(
+                "UPDATE sessions
+                 SET turn_started_at = NULL,
+                     turn_clock_generation = turn_clock_generation + 1
+                 WHERE id = ?1
+                   AND turn_started_at = ?2
+                   AND turn_clock_generation = ?3",
+                params![parent_id.as_str(), current, lease.generation],
+            )
+            .storage()?;
+        if cleared == 0 {
+            return Err(HermesError::Conflict(format!(
+                "session {parent_id} turn clock changed before the continuation"
+            )));
+        }
+        let mut continuation = child.clone();
+        continuation.parent_session_id = Some(parent_id.clone());
+        continuation.turn_started_at = Some(current);
+        insert_session_row(&transaction, &continuation, false)?;
+        // The child opens its own lease generation at 1: the inherited start
+        // value is the parent's past, and the child's ownership epochs begin
+        // fresh on its own row.
+        transaction
+            .execute(
+                "UPDATE sessions
+                 SET turn_clock_generation = 1
+                 WHERE id = ?1",
+                params![continuation.id.as_str()],
+            )
+            .storage()?;
+        let query = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
+        let stored = transaction
+            .query_row(&query, params![continuation.id.as_str()], session_from_row)
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(stored)
     }
 
     /// Rename a session, returning `false` when no matching session exists.
@@ -2208,6 +2554,7 @@ impl StateStore {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         self.update_session_usage_with_seed(&placeholder, usage, message_count)
     }
@@ -6945,6 +7292,7 @@ fn session_from_row(row: &Row<'_>) -> rusqlite::Result<SessionMetadata> {
         message_count: column_usize(row, 12)?,
         created_at: column_time(row, 13)?,
         updated_at: column_time(row, 14)?,
+        turn_started_at: column_epoch_seconds(row, 15)?,
     })
 }
 
@@ -8216,6 +8564,23 @@ fn column_optional_time(row: &Row<'_>, column: usize) -> rusqlite::Result<Option
     raw.map_or(Ok(None), |value| parse_time(column, &value).map(Some))
 }
 
+fn column_epoch_seconds(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<f64>> {
+    let value: Option<f64> = row.get(index)?;
+    match value {
+        Some(value) if !value.is_finite() || value < 0.0 => {
+            Err(rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Real,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "turn_started_at is not a finite non-negative epoch",
+                )),
+            ))
+        }
+        _ => Ok(value),
+    }
+}
+
 fn parse_time(column: usize, raw: &str) -> rusqlite::Result<OffsetDateTime> {
     OffsetDateTime::parse(raw, &Rfc3339)
         .map(|value| value.to_offset(UtcOffset::UTC))
@@ -8425,6 +8790,9 @@ fn insert_session_row(
     meta: &SessionMetadata,
     ignore_conflict: bool,
 ) -> HermesResult<bool> {
+    if let Some(turn_started_at) = meta.turn_started_at {
+        validate_turn_started_at(turn_started_at)?;
+    }
     let input_tokens = u64_to_i64(meta.usage.input_tokens)?;
     let output_tokens = u64_to_i64(meta.usage.output_tokens)?;
     let cache_read_tokens = u64_to_i64(meta.usage.cache_read_tokens)?;
@@ -8443,9 +8811,9 @@ fn insert_session_row(
         "INSERT INTO sessions (
             id, title, platform, provider, model, cwd, parent_session_id,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-            reasoning_tokens, message_count, created_at, updated_at
+            reasoning_tokens, message_count, created_at, updated_at, turn_started_at
         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
         ) {conflict_action}"
     );
     let changed = connection
@@ -8467,6 +8835,7 @@ fn insert_session_row(
                 message_count,
                 created_at,
                 updated_at,
+                meta.turn_started_at,
             ],
         )
         .storage()?;
@@ -9204,10 +9573,12 @@ fn is_sqlite_corruption_error(err: &HermesError) -> bool {
 ///
 /// Port of upstream's lock-patience loop: a schema race is contention on a
 /// healthy store, not damage, so each attempt re-runs the idempotent schema
-/// initialization on a fresh connection (SQLite's own busy timeout already
-/// waits out simple lock contention inside one attempt) until the sibling
-/// opener's DDL commits and this one initializes cleanly. Non-transient errors
-/// are returned unchanged after the first attempt.
+/// initialization on a fresh connection (the connection-local busy timeout is
+/// installed before the journal-mode change and waits out simple lock
+/// contention inside one attempt) until the sibling opener's DDL commits and
+/// this one initializes cleanly. `SQLITE_BUSY`, `SQLITE_LOCKED`, and schema
+/// races retry with a bounded, jittered backoff; non-transient errors are
+/// returned unchanged after the first attempt.
 fn open_connection_with_schema_race_retry(path: &Path) -> HermesResult<Connection> {
     let mut attempt = 0_u64;
     loop {
@@ -9228,18 +9599,29 @@ fn open_connection_with_schema_race_retry(path: &Path) -> HermesResult<Connectio
                 if attempt > OPEN_RACE_RETRY_ATTEMPTS {
                     return Err(error);
                 }
+                let backoff = open_race_backoff(attempt);
                 debug!(
                     attempt,
-                    backoff_ms = OPEN_RACE_BACKOFF_MS * attempt,
+                    backoff = ?backoff,
                     error = %error,
                     "state database open hit a transient schema race; retrying"
                 );
-                thread::sleep(std::time::Duration::from_millis(
-                    OPEN_RACE_BACKOFF_MS * attempt,
-                ));
+                thread::sleep(backoff);
             }
         }
     }
+}
+
+/// Bounded jittered backoff for one open-race retry.
+fn open_race_backoff(attempt: u64) -> std::time::Duration {
+    let base_ms = OPEN_RACE_BACKOFF_MS.saturating_mul(attempt);
+    let jitter_bound_ms = (base_ms / 2).max(1);
+    let jitter_ms = u64::from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos()),
+    ) % jitter_bound_ms;
+    std::time::Duration::from_millis(base_ms.saturating_add(jitter_ms))
 }
 
 /// Whether an open/migration error is a bounded transient SQLite race that a
@@ -9254,8 +9636,9 @@ fn open_connection_with_schema_race_retry(path: &Path) -> HermesResult<Connectio
 /// message: the phrases below are the texts SQLite emits for those codes, so
 /// a healthy store's real errors (I/O, ownership, corruption) never match.
 fn is_transient_schema_race(error: &HermesError) -> bool {
-    const RACE_MARKERS: [&str; 5] = [
+    const RACE_MARKERS: [&str; 6] = [
         "database is locked",          // SQLITE_BUSY
+        "database is busy",            // SQLITE_BUSY variant
         "database table is locked",    // SQLITE_LOCKED
         "database schema has changed", // SQLITE_SCHEMA
         "vtable constructor failed",   // FTS5 xConnect schema race
@@ -10973,6 +11356,7 @@ mod tests {
             message_count: 0,
             created_at: timestamp,
             updated_at: timestamp,
+            turn_started_at: None,
         };
         store.create_session(&session)?;
         store.append_message(&session_id, &Message::user("prompt"))?;
@@ -13049,6 +13433,7 @@ mod tests {
             message_count: 0,
             created_at: timestamp,
             updated_at: timestamp,
+            turn_started_at: None,
         })?;
         let video = hermes_core::VideoInput::from_bytes(
             "video/mp4",
@@ -13085,6 +13470,7 @@ mod tests {
             message_count: 0,
             created_at: timestamp,
             updated_at: timestamp,
+            turn_started_at: None,
         })?;
         let audio =
             hermes_core::AudioInput::from_bytes("audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt ")?;
@@ -13117,6 +13503,7 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
@@ -14182,6 +14569,7 @@ mod tests {
     fn transient_schema_race_classifier_matches_only_wait_and_retry_errors() {
         for message in [
             "database is locked",
+            "database is busy",
             "database table is locked",
             "database schema has changed",
             "vtable constructor failed: messages_fts",
@@ -14202,6 +14590,16 @@ mod tests {
             HermesError::Validation("already exists".to_owned()),
         ] {
             assert!(!is_transient_schema_race(&error));
+        }
+    }
+
+    #[test]
+    fn open_race_backoff_is_bounded_and_jittered() {
+        for attempt in 1..=OPEN_RACE_RETRY_ATTEMPTS {
+            let backoff = open_race_backoff(attempt).as_millis();
+            let base = u128::from(OPEN_RACE_BACKOFF_MS.saturating_mul(attempt));
+            assert!(backoff >= base);
+            assert!(backoff <= base + base / 2);
         }
     }
 
@@ -14497,6 +14895,7 @@ mod tests {
             message_count: 0,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         })?;
         if usage != TokenUsage::default() {
             store.update_session_usage(&id, usage, 0)?;
@@ -14996,6 +15395,501 @@ mod tests {
         drop(foreign);
         Ok(())
     }
+
+    fn same_epoch_bits(left: f64, right: f64) -> bool {
+        left.to_bits() == right.to_bits()
+    }
+
+    #[test]
+    fn turn_clock_set_heartbeat_and_clear_roundtrip() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-roundtrip".to_owned());
+        let mut metadata = session(&session_id.0, None);
+        metadata.created_at = OffsetDateTime::UNIX_EPOCH;
+        metadata.updated_at = OffsetDateTime::UNIX_EPOCH;
+        store.create_session(&metadata)?;
+        assert_eq!(store.session_turn_started_at(&session_id)?, None);
+        let initial = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(initial.turn_started_at, None);
+
+        let start = 1_700_000_000.0;
+        let lease = store.set_turn_started_at(&session_id, start)?;
+        assert_eq!(lease.session_id(), &session_id);
+        assert!(same_epoch_bits(lease.started_at(), start));
+        assert_eq!(store.session_turn_started_at(&session_id)?, Some(start));
+        let after_set = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(after_set.turn_started_at, Some(start));
+        assert!(after_set.updated_at > OffsetDateTime::UNIX_EPOCH);
+        let adopted = store.adopt_turn_started_at(&session_id, start)?;
+        assert_eq!(adopted, lease);
+        assert!(matches!(
+            store.adopt_turn_started_at(&session_id, start + 1.0),
+            Err(HermesError::Conflict(_))
+        ));
+
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                    params![session_id.as_str(), encode_time(OffsetDateTime::UNIX_EPOCH)],
+                )
+                .storage()?;
+        }
+        assert!(store.heartbeat_turn_clock(&lease)?);
+        let after_heartbeat = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(after_heartbeat.turn_started_at, Some(start));
+        assert!(after_heartbeat.updated_at > OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(store.session_turn_started_at(&session_id)?, Some(start));
+
+        assert!(store.clear_turn_started_at(&lease)?);
+        assert_eq!(store.session_turn_started_at(&session_id)?, None);
+        let after_clear = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(after_clear.turn_started_at, None);
+        assert!(!store.clear_turn_started_at(&lease)?);
+        assert!(!store.heartbeat_turn_clock(&lease)?);
+        assert!(matches!(
+            store.adopt_turn_started_at(&session_id, start),
+            Err(HermesError::Conflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn turn_clock_rejects_non_finite_and_negative_starts() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-validation".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.000_001] {
+            assert!(
+                matches!(
+                    store.set_turn_started_at(&session_id, invalid),
+                    Err(HermesError::Validation(_))
+                ),
+                "accepted invalid turn start {invalid:?}"
+            );
+        }
+        assert_eq!(store.session_turn_started_at(&session_id)?, None);
+
+        let mut invalid_meta = session("turn-clock-invalid-create", None);
+        invalid_meta.turn_started_at = Some(-1.0);
+        assert!(matches!(
+            store.create_session(&invalid_meta),
+            Err(HermesError::Validation(_))
+        ));
+        assert!(store.get_session(&invalid_meta.id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lease_clear_never_clears_replacement() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-stale-clear".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        let start = 1_700_000_000.0;
+        let first = store.set_turn_started_at(&session_id, start)?;
+        let second = store.set_turn_started_at(&session_id, start)?;
+        assert!(second.started_at() > first.started_at());
+        assert!(same_epoch_bits(second.started_at(), start + 0.000_001));
+        assert_eq!(
+            store.session_turn_started_at(&session_id)?,
+            Some(second.started_at())
+        );
+        assert!(!store.clear_turn_started_at(&first)?);
+        assert_eq!(
+            store.session_turn_started_at(&session_id)?,
+            Some(second.started_at())
+        );
+        assert!(store.clear_turn_started_at(&second)?);
+        assert_eq!(store.session_turn_started_at(&session_id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lease_heartbeat_never_refreshes_replacement() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-stale-heartbeat".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        let first = store.set_turn_started_at(&session_id, 1_700_000_010.0)?;
+        let second = store.set_turn_started_at(&session_id, 1_700_000_010.0)?;
+        assert!(second.started_at() > first.started_at());
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                    params![session_id.as_str(), encode_time(OffsetDateTime::UNIX_EPOCH)],
+                )
+                .storage()?;
+        }
+        let before = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(before.updated_at, OffsetDateTime::UNIX_EPOCH);
+        assert!(!store.heartbeat_turn_clock(&first)?);
+        let unchanged = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(unchanged.updated_at, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(unchanged.turn_started_at, Some(second.started_at()));
+        assert!(store.heartbeat_turn_clock(&second)?);
+        let refreshed = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert!(refreshed.updated_at > OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(refreshed.turn_started_at, Some(second.started_at()));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lease_cannot_clear_or_heartbeat_same_timestamp_replacement_after_stop()
+    -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-aba-after-stop".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        let start = 1_700_000_100.0;
+        let lease_a = store.set_turn_started_at(&session_id, start)?;
+        assert!(same_epoch_bits(lease_a.started_at(), start));
+        store.stop_session(&session_id, "stop requested")?;
+        assert!(store.clear_session_stop(&session_id)?);
+        // Turn B reuses the exact same start value: the idle transition left
+        // the stored clock NULL, so no microsecond bump applies. Only the
+        // generation counter separates the two turns.
+        let lease_b = store.set_turn_started_at(&session_id, start)?;
+        assert!(same_epoch_bits(lease_b.started_at(), start));
+        assert!(!store.clear_turn_started_at(&lease_a)?);
+        assert!(!store.heartbeat_turn_clock(&lease_a)?);
+        let retained = store
+            .session_turn_started_at(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert!(same_epoch_bits(retained, start));
+        assert!(store.clear_turn_started_at(&lease_b)?);
+        assert_eq!(store.session_turn_started_at(&session_id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_lease_cannot_clear_or_heartbeat_same_timestamp_replacement_after_clear()
+    -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-aba-after-clear".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        let start = 1_700_000_200.0;
+        let lease_a = store.set_turn_started_at(&session_id, start)?;
+        assert!(same_epoch_bits(lease_a.started_at(), start));
+        assert!(store.clear_turn_started_at(&lease_a)?);
+        // The clear left the stored clock NULL, so Turn B's acquire lands the
+        // exact same start value again; lease A's generation must no longer
+        // match the row.
+        let lease_b = store.set_turn_started_at(&session_id, start)?;
+        assert!(same_epoch_bits(lease_b.started_at(), start));
+        assert!(!store.clear_turn_started_at(&lease_a)?);
+        assert!(!store.heartbeat_turn_clock(&lease_a)?);
+        let retained = store
+            .session_turn_started_at(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert!(same_epoch_bits(retained, start));
+        assert!(store.clear_turn_started_at(&lease_b)?);
+        assert_eq!(store.session_turn_started_at(&session_id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_session_clears_clock_and_clear_stop_does_not_restore_it() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-stop".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        let lease = store.set_turn_started_at(&session_id, 1_700_000_020.0)?;
+        assert_eq!(
+            store.session_turn_started_at(&session_id)?,
+            Some(lease.started_at())
+        );
+        let stop = store.stop_session(&session_id, "stop requested")?;
+        assert_eq!(stop.reason, "stop requested");
+        assert_eq!(store.session_turn_started_at(&session_id)?, None);
+        let stopped = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(stopped.turn_started_at, None);
+        assert!(store.clear_session_stop(&session_id)?);
+        assert_eq!(store.session_turn_started_at(&session_id)?, None);
+        assert!(store.session_stop(&session_id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fork_and_delegated_child_do_not_inherit_a_running_clock() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let source_id = SessionId("turn-clock-fork-source".to_owned());
+        store.create_session(&session(&source_id.0, None))?;
+        store.append_message(&source_id, &Message::user("fork clock prompt"))?;
+        let lease = store.set_turn_started_at(&source_id, 1_700_000_030.0)?;
+        let history = store.load_messages(&source_id)?;
+
+        let forked = store.fork_session(&source_id, None)?;
+        assert_eq!(forked.turn_started_at, None);
+        assert_eq!(store.session_turn_started_at(&forked.id)?, None);
+        let history_fork = store.fork_session_from_history(&source_id, None, &history)?;
+        assert_eq!(history_fork.turn_started_at, None);
+        assert_eq!(store.session_turn_started_at(&history_fork.id)?, None);
+
+        let child = session("turn-clock-delegated-child", Some(&source_id));
+        store.create_session(&child)?;
+        assert_eq!(child.turn_started_at, None);
+        assert_eq!(store.session_turn_started_at(&child.id)?, None);
+        assert_eq!(
+            store.session_turn_started_at(&source_id)?,
+            Some(lease.started_at())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compression_in_place_preserves_clock() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-compression".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        store.append_message(&session_id, &Message::user("old question"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("old answer", None, Vec::new()),
+        )?;
+        let watermark = store.active_transcript_watermark(&session_id)?;
+        let lease = store.set_turn_started_at(&session_id, 1_700_000_040.0)?;
+        let holder = "turn-clock-compressor";
+        assert!(store.try_acquire_compression_lock(&session_id, holder, 60)?);
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        let outcome = store.replace_messages_in_place_compressed(
+            &session_id,
+            &summary,
+            &[],
+            watermark,
+            holder,
+            "turn clock compaction",
+        )?;
+        assert!(outcome.archived_rows > 0);
+        assert_eq!(
+            store.session_turn_started_at(&session_id)?,
+            Some(lease.started_at())
+        );
+        let stored = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(stored.turn_started_at, Some(lease.started_at()));
+
+        store.replace_messages_compressed(
+            &session_id,
+            &[Message::user("compressed transcript")],
+            "turn clock replacement",
+        )?;
+        assert_eq!(
+            store.session_turn_started_at(&session_id)?,
+            Some(lease.started_at())
+        );
+        assert!(store.heartbeat_turn_clock(&lease)?);
+        assert!(store.clear_turn_started_at(&lease)?);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_continuation_carries_clock_to_child() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let parent_id = SessionId("turn-clock-parent".to_owned());
+        store.create_session(&session(&parent_id.0, None))?;
+        let lease = store.set_turn_started_at(&parent_id, 1_700_000_050.0)?;
+        let child = session("turn-clock-continuation", Some(&parent_id));
+        let stored = store.create_compression_continuation(&parent_id, &lease, &child)?;
+        assert_eq!(stored.parent_session_id, Some(parent_id.clone()));
+        assert_eq!(stored.turn_started_at, Some(lease.started_at()));
+        assert_eq!(store.session_turn_started_at(&parent_id)?, None);
+        assert_eq!(
+            store.session_turn_started_at(&stored.id)?,
+            Some(lease.started_at())
+        );
+        let stop = store
+            .session_stop(&parent_id)?
+            .ok_or_else(|| HermesError::NotFound(parent_id.0.clone()))?;
+        assert_eq!(stop.reason, "compression");
+        assert_eq!(
+            store.session_continuation_tip(parent_id.as_str())?,
+            Some(stored.id.0.clone())
+        );
+        let adopted = store.adopt_turn_started_at(&stored.id, lease.started_at())?;
+        assert_eq!(adopted.session_id(), &stored.id);
+
+        // A parent already ended for another reason cannot hand off its clock.
+        let blocked_id = SessionId("turn-clock-blocked-parent".to_owned());
+        store.create_session(&session(&blocked_id.0, None))?;
+        let blocked_lease = store.set_turn_started_at(&blocked_id, 1_700_000_051.0)?;
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "INSERT INTO session_stops (session_id, reason, stopped_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![
+                        blocked_id.as_str(),
+                        "branched",
+                        encode_time(OffsetDateTime::UNIX_EPOCH)
+                    ],
+                )
+                .storage()?;
+        }
+        let blocked_child = session("turn-clock-blocked-child", Some(&blocked_id));
+        assert!(matches!(
+            store.create_compression_continuation(&blocked_id, &blocked_lease, &blocked_child),
+            Err(HermesError::Conflict(_))
+        ));
+        assert!(store.get_session(&blocked_child.id)?.is_none());
+        assert_eq!(
+            store.session_turn_started_at(&blocked_id)?,
+            Some(blocked_lease.started_at())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_takeback_and_restore_preserve_clock() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-retry".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        store.append_message(&session_id, &Message::user("question to keep"))?;
+        store.append_message(
+            &session_id,
+            &Message::assistant("answer to keep", None, Vec::new()),
+        )?;
+        let lease = store.set_turn_started_at(&session_id, 1_700_000_060.0)?;
+        let takeback = store
+            .retry_last_user_turn(&session_id)?
+            .ok_or_else(|| HermesError::Storage("retry target was not found".to_owned()))?;
+        assert_eq!(
+            store.session_turn_started_at(&session_id)?,
+            Some(lease.started_at())
+        );
+        store.restore_retry_takeback(&session_id, &takeback)?;
+        assert_eq!(
+            store.session_turn_started_at(&session_id)?,
+            Some(lease.started_at())
+        );
+        let stored = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(stored.turn_started_at, Some(lease.started_at()));
+        assert!(store.heartbeat_turn_clock(&lease)?);
+        Ok(())
+    }
+
+    #[test]
+    fn import_session_atomic_preserves_explicit_clock_but_python_import_sets_none()
+    -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let snapshot_id = SessionId("turn-clock-import".to_owned());
+        let mut snapshot = session(&snapshot_id.0, None);
+        snapshot.turn_started_at = Some(1_700_000_070.0);
+        assert!(store.import_session_atomic(&snapshot, &[Message::user("imported")])?);
+        let stored = store
+            .get_session(&snapshot_id)?
+            .ok_or_else(|| HermesError::NotFound(snapshot_id.0.clone()))?;
+        assert_eq!(stored.turn_started_at, Some(1_700_000_070.0));
+        let adopted = store.adopt_turn_started_at(&snapshot_id, 1_700_000_070.0)?;
+        assert_eq!(adopted.session_id(), &snapshot_id);
+
+        let python_id = SessionId("turn-clock-python-import".to_owned());
+        let mut python_import = session(&python_id.0, None);
+        python_import.turn_started_at = None;
+        assert!(store.import_session_atomic(&python_import, &[Message::user("historical")])?);
+        let imported = store
+            .get_session(&python_id)?
+            .ok_or_else(|| HermesError::NotFound(python_id.0.clone()))?;
+        assert_eq!(imported.turn_started_at, None);
+        assert_eq!(store.session_turn_started_at(&python_id)?, None);
+
+        let invalid_id = SessionId("turn-clock-invalid-import".to_owned());
+        let mut invalid = session(&invalid_id.0, None);
+        invalid.turn_started_at = Some(f64::NAN);
+        assert!(matches!(
+            store.import_session_atomic(&invalid, &[]),
+            Err(HermesError::Validation(_))
+        ));
+        assert!(store.get_session(&invalid_id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn session_columns_roundtrip_turn_started_at() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-columns".to_owned());
+        let mut metadata = session(&session_id.0, None);
+        metadata.turn_started_at = Some(1_700_000_080.25);
+        store.create_session(&metadata)?;
+        let stored = store
+            .get_session(&session_id)?
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(stored.turn_started_at, Some(1_700_000_080.25));
+        assert_eq!(
+            store.session_turn_started_at(&session_id)?,
+            Some(1_700_000_080.25)
+        );
+        let listed = store.list_sessions(10, 0)?;
+        let row = listed
+            .iter()
+            .find(|row| row.id == session_id)
+            .ok_or_else(|| HermesError::NotFound(session_id.0.clone()))?;
+        assert_eq!(row.turn_started_at, Some(1_700_000_080.25));
+
+        let ensured_id = SessionId("turn-clock-ensure".to_owned());
+        let mut ensured = session(&ensured_id.0, None);
+        ensured.turn_started_at = Some(1_700_000_081.5);
+        let (stored_ensured, created) = store.ensure_session_atomic(&ensured, None)?;
+        assert!(created);
+        assert_eq!(stored_ensured.turn_started_at, Some(1_700_000_081.5));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_persisted_turn_clock_fails_closed() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let session_id = SessionId("turn-clock-corrupt".to_owned());
+        store.create_session(&session(&session_id.0, None))?;
+        {
+            let connection = store.lock()?;
+            connection
+                .execute(
+                    "UPDATE sessions SET turn_started_at = -1.0 WHERE id = ?1",
+                    params![session_id.as_str()],
+                )
+                .storage()?;
+        }
+        assert!(matches!(
+            store.get_session(&session_id),
+            Err(HermesError::Storage(_))
+        ));
+        assert!(matches!(
+            store.session_turn_started_at(&session_id),
+            Err(HermesError::Storage(_))
+        ));
+        assert!(matches!(
+            store.set_turn_started_at(&session_id, 1_700_000_090.0),
+            Err(HermesError::Storage(_))
+        ));
+        assert!(matches!(
+            store.adopt_turn_started_at(&session_id, 1_700_000_090.0),
+            Err(HermesError::Storage(_))
+        ));
+        assert!(matches!(
+            store.list_sessions(10, 0),
+            Err(HermesError::Storage(_))
+        ));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -15378,6 +16272,7 @@ mod hs18_19_tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
@@ -16783,6 +17678,7 @@ mod isolation_bounds_tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
@@ -17917,6 +18813,7 @@ mod detached_result_tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
     }
@@ -18254,6 +19151,7 @@ mod sender_scope_tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
@@ -18271,6 +19169,7 @@ mod sender_scope_tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 

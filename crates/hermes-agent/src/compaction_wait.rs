@@ -612,6 +612,28 @@ mod tests {
     }
 
     #[test]
+    fn configured_input_limit_rejections_name_a_context_overflow() {
+        // A gateway may word an oversized prompt as a bad request; compaction,
+        // not a format failure, is what clears it.
+        for message in [
+            "Input too long: model context limit 1048576 tokens exceeded",
+            "This text request is too large for the model's configured input limit.",
+        ] {
+            assert!(
+                names_context_overflow(&json!({ "message": message })),
+                "{message}"
+            );
+            assert!(names_context_overflow(&json!(message)), "{message}");
+            let mut turn = CompactionTurn::default();
+            turn.observe_error(&json!({ "message": message }));
+            assert!(turn.context_window_exceeded, "{message}");
+        }
+        assert!(!names_context_overflow(&json!({
+            "message": "Error code: 400 - unsupported parameter: 'temperature'"
+        })));
+    }
+
+    #[test]
     fn deadline_acceptance_and_server_interruption_are_distinct() {
         let unconfirmed = CompactionTurn {
             completion_unconfirmed: true,

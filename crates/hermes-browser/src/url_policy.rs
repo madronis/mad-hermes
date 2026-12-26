@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -26,32 +27,216 @@ const MAX_RAW_DOMAIN_RULES: usize = MAX_DOMAIN_RULES * 4;
 
 const DNS_LOOKUP_CONCURRENCY: usize = 16;
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a caller waits for a lookup slot before giving up on it.
+const DNS_SLOT_TIMEOUT: Duration = Duration::from_secs(2);
 
-static DNS_SEMAPHORE: Semaphore = Semaphore::const_new(DNS_LOOKUP_CONCURRENCY);
+/// Limits applied to every DNS lookup in the process.
+///
+/// Both bounds share the size [`DNS_LOOKUP_CONCURRENCY`]. The semaphore
+/// admits at most that many callers waiting on a lookup at once. A slot
+/// belongs to a caller for as long as the caller is waiting and is released
+/// the moment the caller stops waiting, so lookups parked in the operating
+/// system's resolver cannot hold the slots and starve every other caller.
+///
+/// The blocking threads themselves are counted separately, and strictly: a
+/// thread is reserved by one compare-and-set before it exists and stays
+/// reserved until it has actually finished, however many callers have come
+/// and gone meanwhile. No more than `concurrency` resolver threads are
+/// alive at any moment, and once that many are running or have been left
+/// behind by a caller that stopped waiting, further lookups fail at once
+/// rather than adding to the pile.
+struct DnsLimits<'a> {
+    slots: &'a Semaphore,
+    /// Blocking threads reserved and not yet finished.
+    threads: Arc<AtomicUsize>,
+    /// Most blocking threads that may be reserved at once.
+    concurrency: usize,
+    /// How long a caller waits for a lookup slot before giving up on it.
+    slot_timeout: Duration,
+    /// How long a caller waits for its lookup before giving up on it.
+    lookup_timeout: Duration,
+}
 
-/// Run a blocking DNS lookup under the crate-wide 16-permit concurrency cap
-/// and separate acquire/lookup timeouts (10 s each). The permit stays bound to
-/// the blocking closure so a timed-out caller cannot spawn unbounded parked OS
-/// threads inside `getaddrinfo`.
+impl Clone for DnsLimits<'_> {
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots,
+            threads: Arc::clone(&self.threads),
+            concurrency: self.concurrency,
+            slot_timeout: self.slot_timeout,
+            lookup_timeout: self.lookup_timeout,
+        }
+    }
+}
+
+static DNS_SLOTS: Semaphore = Semaphore::const_new(DNS_LOOKUP_CONCURRENCY);
+static DNS_THREADS: LazyLock<Arc<AtomicUsize>> = LazyLock::new(|| Arc::new(AtomicUsize::new(0)));
+
+/// Lifecycle of one blocking lookup, shared by its caller and its thread.
+///
+/// A lookup's thread reservation is released exactly once: by the thread
+/// once it has finished, or by its caller when the caller stops waiting
+/// before any thread has taken the reservation.
+const LOOKUP_PENDING: u8 = 0;
+const LOOKUP_RUNNING: u8 = 1;
+const LOOKUP_RELEASED: u8 = 2;
+
+/// Run a blocking DNS lookup under the crate-wide concurrency cap and
+/// separate slot and lookup timeouts.
+///
+/// The slot is released by the caller when it stops waiting, never held
+/// until the blocking call returns. The thread itself stays counted against
+/// the cap until it has actually finished.
 pub(crate) async fn run_bounded_dns_lookup<T, F>(label: &str, lookup: F) -> HermesResult<T>
 where
     T: Send + 'static,
     F: FnOnce() -> HermesResult<T> + Send + 'static,
 {
-    let permit = timeout(DNS_LOOKUP_TIMEOUT, DNS_SEMAPHORE.acquire())
+    let limits = DnsLimits {
+        slots: &DNS_SLOTS,
+        threads: Arc::clone(&DNS_THREADS),
+        concurrency: DNS_LOOKUP_CONCURRENCY,
+        slot_timeout: DNS_SLOT_TIMEOUT,
+        lookup_timeout: DNS_LOOKUP_TIMEOUT,
+    };
+    run_dns_lookup_on(limits, label, lookup).await
+}
+
+/// [`run_bounded_dns_lookup`] against explicit limits.
+async fn run_dns_lookup_on<T, F>(limits: DnsLimits<'_>, label: &str, lookup: F) -> HermesResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> HermesResult<T> + Send + 'static,
+{
+    let DnsLimits {
+        slots,
+        threads,
+        concurrency,
+        slot_timeout,
+        lookup_timeout,
+    } = limits;
+    let slot = timeout(slot_timeout, slots.acquire())
         .await
         .map_err(|_| HermesError::Timeout(format!("{label} DNS resolution slot timed out")))?
         .map_err(|error| HermesError::Tool(format!("{label} DNS semaphore failed: {error}")))?;
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        lookup()
-    });
-    timeout(DNS_LOOKUP_TIMEOUT, task)
-        .await
-        .map_err(|_| HermesError::Timeout(format!("{label} DNS resolution timed out")))?
-        .map_err(|error| {
-            HermesError::Tool(format!("{label} DNS resolution task failed: {error}"))
-        })?
+    // The thread is reserved while its slot is held and before it exists.
+    // Callers that queued behind a full semaphore therefore re-check the
+    // thread cap once they hold a slot, and every caller can only take a
+    // thread that a finished lookup has released.
+    if !reserve_dns_thread(&threads, concurrency) {
+        return Err(HermesError::Timeout(format!(
+            "{label} DNS resolution is overloaded by lookups that never returned"
+        )));
+    }
+    let phase = Arc::new(AtomicU8::new(LOOKUP_PENDING));
+    let task = {
+        let thread_phase = Arc::clone(&phase);
+        let thread_count = Arc::clone(&threads);
+        tokio::task::spawn_blocking(move || {
+            // The thread takes the reservation only while its caller still
+            // waits for the result; a caller that has left released it.
+            let Some(_thread) = LookupThread::claim(&thread_phase, thread_count) else {
+                return Err(HermesError::Tool(
+                    "DNS lookup was abandoned before its thread started".to_owned(),
+                ));
+            };
+            lookup()
+        })
+    };
+    // Both guards are armed before the wait, so a lookup that times out or
+    // whose caller is cancelled releases its thread at once: the caller does
+    // it when no thread has started, and a started thread does it when it
+    // finishes. The caller's guard is dropped first, so the thread is
+    // released before another caller can take over the slot.
+    let _slot = slot;
+    let _abandoned = LookupAbandoned {
+        phase: Arc::clone(&phase),
+        threads,
+    };
+    match timeout(lookup_timeout, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(HermesError::Tool(format!(
+            "{label} DNS resolution task failed: {error}"
+        ))),
+        Err(_) => Err(HermesError::Timeout(format!(
+            "{label} DNS resolution timed out"
+        ))),
+    }
+}
+
+/// Reserve one of the `concurrency` blocking threads.
+///
+/// The check and the increment are a single compare-and-set, so callers
+/// racing through admission reserve at most `concurrency` threads between
+/// them, and a caller that finds them all reserved gets no thread.
+fn reserve_dns_thread(threads: &AtomicUsize, concurrency: usize) -> bool {
+    let mut reserved = threads.load(Ordering::SeqCst);
+    loop {
+        if reserved >= concurrency {
+            return false;
+        }
+        match threads.compare_exchange(reserved, reserved + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(observed) => reserved = observed,
+        }
+    }
+}
+
+/// A blocking thread that has taken its lookup's reservation and releases it
+/// when the lookup has finished, returned or panicked.
+struct LookupThread {
+    threads: Arc<AtomicUsize>,
+}
+
+impl LookupThread {
+    /// Take the reservation for the thread about to run the lookup, unless
+    /// the caller already released it while no thread had started.
+    fn claim(phase: &AtomicU8, threads: Arc<AtomicUsize>) -> Option<Self> {
+        phase
+            .compare_exchange(
+                LOOKUP_PENDING,
+                LOOKUP_RUNNING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+            .then(|| Self { threads })
+    }
+}
+
+impl Drop for LookupThread {
+    fn drop(&mut self) {
+        // The thread that ran the lookup releases its reservation, whether
+        // or not its caller was still waiting for the result.
+        self.threads.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A caller that stopped waiting for its lookup.
+struct LookupAbandoned {
+    phase: Arc<AtomicU8>,
+    threads: Arc<AtomicUsize>,
+}
+
+impl Drop for LookupAbandoned {
+    fn drop(&mut self) {
+        // A thread that has not taken the reservation never will: the
+        // thread claims it only while the lookup is pending. The caller
+        // releases it then; a thread that did take it releases it when it
+        // finishes.
+        if self
+            .phase
+            .compare_exchange(
+                LOOKUP_PENDING,
+                LOOKUP_RELEASED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.threads.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Minimum character length for a standalone username or query value scrubbed
@@ -1329,6 +1514,42 @@ where
     }
 }
 
+/// Redact a result carrying a captured screenshot without blocking an async
+/// worker.
+///
+/// Deciding whether an image qualifies for the exemption walks the whole
+/// image: the base64 payload is decoded, every chunk gets a checksum, and the
+/// compressed stream is decoded in full. For a multi-megabyte screenshot that
+/// is far too long to run on a runtime worker, which also drives every other
+/// connection, so the work moves to the blocking pool. If the pool cannot run
+/// it, the result is still redacted, just without the image exemption.
+pub(crate) async fn redact_screenshot_result(
+    redactor: VaultPreviewRedactor,
+    value: Value,
+    secrets: &SecretScope,
+) -> Value {
+    let shared = Arc::new(value);
+    let scope = secrets.clone();
+    let offloaded = {
+        let value = Arc::clone(&shared);
+        let offload_redactor = redactor.clone();
+        tokio::task::spawn_blocking(move || {
+            offload_redactor.redact_json_with_scope_exempt_image(&value, &scope)
+        })
+        .await
+    };
+    match offloaded {
+        Ok(redacted) => redacted,
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                "screenshot redaction could not run off the worker; redacting without the image exemption"
+            );
+            redactor.redact_json_with_scope(&shared, secrets)
+        }
+    }
+}
+
 /// Merge `other` into a clone of `base` for the final [`Redactor`] pass.
 ///
 /// Effective keyed values are retained first, then every value exposed by
@@ -1684,6 +1905,15 @@ const PNG_SINGLETON_CHUNK_TYPES: [&[u8; 4]; 9] = [
 ];
 /// Maximum base64 length accepted for an exempted `image_base64` value.
 const MAX_EXEMPT_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest decompressed image accepted for the screenshot exemption.
+///
+/// A full-page capture of the largest frame the capture expression allows
+/// (4096 by 8192 CSS pixels) needs about 134 MiB at four bytes per pixel.
+/// Twice that leaves room for high-density frames, while a 64-megapixel
+/// 16-bit frame, which decompresses to 512 MiB, is refused before any of its
+/// image data is read.
+const PNG_MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 
 fn is_screenshot_field(key: &str) -> bool {
     key == "image_base64"
@@ -2550,6 +2780,14 @@ fn is_complete_png(bytes: &[u8]) -> bool {
         if chunk_type == b"IHDR" {
             seen_ihdr = true;
             expected_decompressed_len = png_expected_decompressed_len(chunk_data);
+            // The size the image expands to is known from its header alone,
+            // so an oversized image is refused before any image data is
+            // collected or decoded.
+            if expected_decompressed_len == 0
+                || expected_decompressed_len > PNG_MAX_DECOMPRESSED_BYTES
+            {
+                return false;
+            }
         }
         if chunk_type == b"IDAT" {
             seen_idat = true;
@@ -2667,6 +2905,244 @@ fn host_matches_rule(host: &str, rule: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_expanding_past_the_decompressed_bound_is_refused_from_its_header() {
+        // 8000 by 8000 16-bit RGBA stays inside the pixel cap but expands to
+        // 512 MiB; the header alone is enough to refuse it.
+        let mut sixteen_bit = TINY_PNG_IHDR;
+        sixteen_bit[0..4].copy_from_slice(&8_000_u32.to_be_bytes());
+        sixteen_bit[4..8].copy_from_slice(&8_000_u32.to_be_bytes());
+        sixteen_bit[8] = 16;
+        sixteen_bit[9] = 6;
+        assert!(png_ihdr_is_valid(&sixteen_bit));
+        assert!(
+            png_expected_decompressed_len(&sixteen_bit) > PNG_MAX_DECOMPRESSED_BYTES,
+            "fixture must expand past the bound"
+        );
+        assert!(!is_complete_png(&png_with_ihdr(
+            &sixteen_bit,
+            TINY_PNG_IDAT
+        )));
+
+        // The same frame at 8 bits needs 256,000,000 bytes and passes the
+        // bound; only its image data can then decide.
+        let mut eight_bit = sixteen_bit;
+        eight_bit[8] = 8;
+        assert!(png_expected_decompressed_len(&eight_bit) <= PNG_MAX_DECOMPRESSED_BYTES);
+    }
+
+    fn dns_limits<'a>(
+        slots: &'a Semaphore,
+        threads: &Arc<AtomicUsize>,
+        concurrency: usize,
+    ) -> DnsLimits<'a> {
+        DnsLimits {
+            slots,
+            threads: Arc::clone(threads),
+            concurrency,
+            slot_timeout: Duration::from_millis(500),
+            lookup_timeout: Duration::from_millis(40),
+        }
+    }
+
+    async fn wait_for_threads(threads: &AtomicUsize, expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while threads.load(Ordering::SeqCst) != expected && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(threads.load(Ordering::SeqCst), expected);
+    }
+
+    #[tokio::test]
+    async fn dns_slot_is_released_as_soon_as_the_caller_stops_waiting() {
+        let slots = Semaphore::new(1);
+        let threads = Arc::new(AtomicUsize::new(0));
+        let parked = run_dns_lookup_on(
+            dns_limits(&slots, &threads, 2),
+            "browser",
+            || -> HermesResult<()> {
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(())
+            },
+        )
+        .await;
+        assert!(matches!(parked, Err(HermesError::Timeout(_))), "{parked:?}");
+        // The slot is free at once while the thread is still parked, and the
+        // thread stays reserved until it returns.
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(threads.load(Ordering::SeqCst), 1);
+        let quick =
+            run_dns_lookup_on(dns_limits(&slots, &threads, 2), "browser", || Ok(7_u8)).await;
+        assert!(matches!(quick, Ok(7)), "{quick:?}");
+        wait_for_threads(&threads, 0).await;
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn dns_lookups_fail_fast_once_as_many_threads_as_slots_are_parked() {
+        let slots = Semaphore::new(1);
+        let threads = Arc::new(AtomicUsize::new(0));
+        let limits = dns_limits(&slots, &threads, 1);
+        let parked = run_dns_lookup_on(limits.clone(), "browser", || -> HermesResult<()> {
+            std::thread::sleep(Duration::from_millis(600));
+            Ok(())
+        })
+        .await;
+        assert!(matches!(parked, Err(HermesError::Timeout(_))));
+        // No new lookup is started while one already outlived its caller.
+        let refused = run_dns_lookup_on(limits.clone(), "browser", || Ok(7_u8)).await;
+        assert!(
+            matches!(&refused, Err(HermesError::Timeout(message)) if message.contains("overloaded")),
+            "{refused:?}"
+        );
+        assert_eq!(slots.available_permits(), 1);
+        wait_for_threads(&threads, 0).await;
+        let recovered = run_dns_lookup_on(limits, "browser", || Ok(9_u8)).await;
+        assert!(matches!(recovered, Ok(9)), "{recovered:?}");
+    }
+
+    #[tokio::test]
+    async fn dns_lookup_slot_wait_times_out_when_every_slot_is_taken() {
+        let slots = Semaphore::new(1);
+        let threads = Arc::new(AtomicUsize::new(0));
+        let held = slots.acquire().await.unwrap();
+        let limits = DnsLimits {
+            slot_timeout: Duration::from_millis(20),
+            lookup_timeout: Duration::from_secs(5),
+            ..dns_limits(&slots, &threads, 2)
+        };
+        let result = run_dns_lookup_on(limits, "browser", || Ok(1_u8)).await;
+        assert!(
+            matches!(&result, Err(HermesError::Timeout(message)) if message.contains("slot timed out")),
+            "{result:?}"
+        );
+        drop(held);
+        assert_eq!(threads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn dns_thread_reservation_never_exceeds_the_cap() {
+        let threads = AtomicUsize::new(0);
+        let reserved = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..1_000 {
+                        if reserve_dns_thread(&threads, 4) {
+                            reserved.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(reserved.load(Ordering::SeqCst), 4);
+        assert_eq!(threads.load(Ordering::SeqCst), 4);
+        assert!(!reserve_dns_thread(&threads, 4));
+        assert!(reserve_dns_thread(&threads, 5));
+        assert_eq!(threads.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn dns_live_threads_never_exceed_the_concurrency_cap() {
+        // More slots than threads, so admission cannot lean on the semaphore.
+        let slot_count = 16_usize;
+        let concurrency = 3_usize;
+        let callers = 24_usize;
+        let slots = Semaphore::new(slot_count);
+        let threads = Arc::new(AtomicUsize::new(0));
+        let inside = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let lookups: Vec<_> = (0..callers)
+            .map(|_| {
+                let limits = dns_limits(&slots, &threads, concurrency);
+                let inside = Arc::clone(&inside);
+                let peak = Arc::clone(&peak);
+                let started = Arc::clone(&started);
+                run_dns_lookup_on(limits, "browser", move || -> HermesResult<()> {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(80));
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .collect();
+        let results = futures_util::future::join_all(lookups).await;
+
+        // Every lookup outlives its caller. The threads those callers leave
+        // behind stay reserved, so the callers that take their slots are
+        // refused until a thread has actually finished, and no moment ever
+        // holds more threads than the cap.
+        let ran = started.load(Ordering::SeqCst);
+        assert!(ran > 0, "no lookup ran");
+        assert!(ran <= callers, "{ran} lookups ran");
+        assert!(
+            peak.load(Ordering::SeqCst) <= concurrency,
+            "{} threads were inside the lookup at once",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(slots.available_permits(), slot_count);
+        wait_for_threads(&threads, 0).await;
+        let refused = results
+            .iter()
+            .filter(|result| {
+                matches!(
+                    result,
+                    Err(HermesError::Timeout(message)) if message.contains("overloaded")
+                )
+            })
+            .count();
+        let timed_out = results
+            .iter()
+            .filter(|result| {
+                matches!(
+                    result,
+                    Err(HermesError::Timeout(message)) if message.contains("resolution timed out")
+                )
+            })
+            .count();
+        assert_eq!(refused + timed_out, callers, "{results:?}");
+        // The first callers hold every slot at once, and only `concurrency`
+        // of them can be given a thread.
+        assert!(
+            refused >= slot_count - concurrency,
+            "{refused} callers were refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_thread_left_behind_keeps_its_reservation_until_it_finishes() {
+        let slots = Semaphore::new(4);
+        let threads = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let limits = dns_limits(&slots, &threads, 1);
+        let parked = {
+            let release = Arc::clone(&release);
+            run_dns_lookup_on(limits.clone(), "browser", move || -> HermesResult<()> {
+                release.wait();
+                Ok(())
+            })
+        }
+        .await;
+        assert!(matches!(parked, Err(HermesError::Timeout(_))), "{parked:?}");
+
+        // The caller gave up while its thread is still parked, so the thread
+        // keeps the only reservation and a new caller is refused.
+        assert_eq!(threads.load(Ordering::SeqCst), 1);
+        let refused = run_dns_lookup_on(limits, "browser", || Ok(1_u8)).await;
+        assert!(
+            matches!(&refused, Err(HermesError::Timeout(message)) if message.contains("overloaded")),
+            "{refused:?}"
+        );
+
+        // The thread releases its reservation exactly once, when it finishes.
+        release.wait();
+        wait_for_threads(&threads, 0).await;
+        assert_eq!(threads.load(Ordering::SeqCst), 0);
+    }
 
     const TINY_PNG_IHDR: [u8; 13] = [
         0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00,

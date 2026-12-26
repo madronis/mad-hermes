@@ -26,6 +26,11 @@ use hermes_security::Redactor;
 use hermes_storage::is_refused_ask_row;
 use uuid::Uuid;
 
+use crate::compaction::{
+    CompactionPolicy, DEFAULT_IMAGE_COST, GuardDecision, GuardSnapshot, SMALL_WINDOW,
+    SMALL_WINDOW_RATIO, Trigger, TriggerClass, evaluate_local, trigger_class,
+};
+
 /// Maximum characters of old transcript retained inside a fallback summary.
 const SUMMARY_EXCERPT_CHARS: usize = 4_000;
 /// Maximum number of equal slices sampled when the selected range is larger
@@ -153,15 +158,9 @@ const SUMMARY_RATIO_PERCENT: usize = 20;
 /// Hard ceiling for the local summary target.
 const SUMMARY_TOKENS_CEILING: usize = 10_000;
 
-/// Maximum share of the configured trigger the lean tail may claim.
+/// Maximum share of the configured trigger the optional lean tail rows may
+/// claim.
 const TAIL_MAX_THRESHOLD_PERCENT: usize = 50;
-
-/// Lean-mode tail floor and cap in tokens.
-const LEAN_TAIL_FLOOR_TOKENS: usize = 10_000;
-const LEAN_TAIL_CAP_TOKENS: usize = 25_000;
-
-/// Lean tail window term in parts per thousand (2.5 percent).
-const LEAN_TAIL_WINDOW_PERMILLE: usize = 25;
 
 /// Optional tail rows may overrun the nominal budget by 1.5x.
 const TAIL_SOFT_CEILING_NUMERATOR: usize = 3;
@@ -1768,13 +1767,52 @@ impl ContextCompressor {
         &self.config
     }
 
+    /// Token count at which [`ContextCompressor::should_compress_with_reading`]
+    /// triggers for `context_window`.
+    ///
+    /// The guard compares directly against the configured utilization
+    /// percentage of the full window, computed with exact overflow-free
+    /// integer arithmetic so a window near `usize::MAX` keeps the true
+    /// percentage instead of a saturated product.
+    /// [`ContextCompressor::compute_threshold_tokens`] and
+    /// [`ContextCompressor::policy`] instead implement the upstream floored
+    /// and capped [`crate::compaction::compute_threshold`] contract over the
+    /// effective input window.
+    fn threshold_tokens(&self, context_window: usize) -> usize {
+        let pct = usize::from(self.config.threshold_pct);
+        (context_window / 100)
+            .saturating_mul(pct)
+            .saturating_add(((context_window % 100) * pct) / 100)
+    }
+
     /// Token budget for the protected tail under the active trigger.
     ///
-    /// A forced compaction uses a zero threshold, so the floor alone applies.
+    /// The trigger is [`ContextCompressor::compute_threshold_tokens`] over the
+    /// full window, and the budget follows [`TailMode`] before the upstream
+    /// twenty-percent-of-context cap and the one-token floor apply.
     #[must_use]
     pub fn tail_token_budget(&self, context_window: usize) -> usize {
-        let threshold = context_window.saturating_mul(usize::from(self.config.threshold_pct)) / 100;
-        lean_tail_budget(context_window, threshold)
+        self.tail_token_budget_for_threshold(
+            context_window,
+            self.compute_threshold_tokens(context_window, None),
+        )
+    }
+
+    /// Token budget for the protected tail under an explicit trigger.
+    ///
+    /// Lean mode claims the lean share of the threshold; Legacy mode claims
+    /// twenty percent of the threshold. Both are then capped at twenty percent
+    /// of the context window and normalized to at least one token.
+    fn tail_token_budget_for_threshold(&self, context_length: usize, threshold: usize) -> usize {
+        let mut budget = match self.tail_mode {
+            TailMode::Lean => lean_tail_budget(context_length, threshold),
+            TailMode::Legacy => scaled_percent_exact(threshold, TAIL_MAX_CONTEXT_PERCENT),
+        };
+        if context_length > 0 {
+            let max_context_tail = scaled_percent_exact(context_length, TAIL_MAX_CONTEXT_PERCENT);
+            budget = budget.min(max_context_tail);
+        }
+        budget.max(1)
     }
 
     /// Usable input budget: the window minus the output reservation, or the
@@ -1787,6 +1825,93 @@ impl ContextCompressor {
             effective
         } else {
             context_length
+        }
+    }
+
+    /// Compute the compaction policy trigger threshold in tokens from the
+    /// effective input budget (`context_length - max_tokens`), delegating to
+    /// [`crate::compaction::compute_threshold`].
+    ///
+    /// The configured percentage is normalized exactly like
+    /// [`CompactionPolicy::from_config`]: a full context below [`SMALL_WINDOW`]
+    /// raises the ratio to at least [`SMALL_WINDOW_RATIO`] before the upstream
+    /// floor and cap apply, while contexts at or above [`SMALL_WINDOW`] keep
+    /// the configured share.
+    #[must_use]
+    pub fn compute_threshold_tokens(
+        &self,
+        context_length: usize,
+        max_tokens: Option<u32>,
+    ) -> usize {
+        let input_window = Self::effective_input_window(context_length, max_tokens);
+        let mut ratio = f64::from(self.config.threshold_pct) / 100.0;
+        if context_length < SMALL_WINDOW {
+            ratio = ratio.max(SMALL_WINDOW_RATIO);
+        }
+        crate::compaction::compute_threshold(input_window, ratio)
+    }
+
+    /// Snapshot of this compressor's window and budgets as a [`CompactionPolicy`].
+    ///
+    /// `context_length` is the full window and `max_tokens` the output
+    /// reservation subtracted from it. The threshold is
+    /// [`ContextCompressor::compute_threshold_tokens`] over that effective
+    /// input window, which applies the [`CompactionPolicy::from_config`]
+    /// small-window normalization: a full window below [`SMALL_WINDOW`]
+    /// triggers at a ratio of at least [`SMALL_WINDOW_RATIO`]. The tail budget
+    /// is the [`TailMode`] budget for that same threshold, so the snapshot
+    /// carries the upstream floored and capped [`CompactionPolicy`] threshold
+    /// contract. [`CompressionConfig`] has no setting for the protected row
+    /// counts, the attempt limit, aborting on a failed summary, or the cost of
+    /// one picture, so those fields carry the [`CompactionPolicy::from_config`]
+    /// defaults.
+    #[must_use]
+    pub fn policy(&self, context_length: usize, max_tokens: Option<u32>) -> CompactionPolicy {
+        let input_window = Self::effective_input_window(context_length, max_tokens);
+        let threshold = self.compute_threshold_tokens(context_length, max_tokens);
+        CompactionPolicy {
+            enabled: self.config.enabled,
+            context_length,
+            threshold,
+            tail_budget: self.tail_token_budget_for_threshold(context_length, threshold),
+            protect_first_n: 3,
+            protect_last_n: 20,
+            max_attempts: 3,
+            abort_on_failure: false,
+            input_window,
+            image_cost: DEFAULT_IMAGE_COST,
+        }
+    }
+
+    /// Evaluate the compaction guard latches for `trigger` at explicit clocks.
+    ///
+    /// A manual pass is admitted without consulting the latches. An overflow
+    /// pass ignores the summary-failure cooldown because the request was
+    /// already rejected. Every other class is evaluated as an automatic pass.
+    /// Only the decision is returned; applying its latch mutations stays with
+    /// the guard owner.
+    #[allow(clippy::unused_self)]
+    #[must_use]
+    pub fn evaluate_guard(
+        &self,
+        trigger: Trigger,
+        snapshot: &GuardSnapshot,
+        now_monotonic: f64,
+        now_wall: f64,
+    ) -> GuardDecision {
+        match trigger_class(trigger.as_str()) {
+            TriggerClass::Manual => GuardDecision {
+                allow: true,
+                reason: None,
+                remaining_seconds: 0.0,
+                probe_released: false,
+                new_recovery_deadline: None,
+                new_ineffective_count: None,
+            },
+            TriggerClass::Overflow => evaluate_local(snapshot, now_monotonic, now_wall, true),
+            TriggerClass::Auto | TriggerClass::Provider | TriggerClass::Unknown => {
+                evaluate_local(snapshot, now_monotonic, now_wall, false)
+            }
         }
     }
 
@@ -1818,7 +1943,7 @@ impl ContextCompressor {
         if !self.config.enabled || messages.len() <= 2 || context_window == 0 {
             return false;
         }
-        let threshold = context_window.saturating_mul(usize::from(self.config.threshold_pct)) / 100;
+        let threshold = self.threshold_tokens(context_window);
         reading.unwrap_or_else(|| self.estimated_tokens(messages)) >= threshold
     }
 
@@ -2331,8 +2456,7 @@ impl ContextCompressor {
         if self.tail_mode == TailMode::Legacy || context_window < MIN_SUMMARY_TOKENS {
             return fallback;
         }
-        let threshold_tokens =
-            context_window.saturating_mul(usize::from(self.config.threshold_pct)) / 100;
+        let threshold_tokens = self.threshold_tokens(context_window);
         let head_end = usize::from(
             messages
                 .first()
@@ -2371,8 +2495,13 @@ impl ContextCompressor {
         let token_budget =
             token_budget.unwrap_or(lean_tail_budget(context_length, threshold_tokens));
         let soft_ceiling = tail_soft_ceiling(token_budget, context_length);
-        let optional = if lean_share {
-            lean_trigger_limit(soft_ceiling, threshold_tokens, false)
+        // Optional rows never spend the half reserved under the trigger. A
+        // zero threshold reserves nothing, and at or below the minimum summary
+        // target the summary alone fills the trigger, so the soft ceiling
+        // applies whole in both cases.
+        let reserved_half = threshold_tokens.saturating_mul(TAIL_MAX_THRESHOLD_PERCENT) / 100;
+        let optional = if lean_share && threshold_tokens > MIN_SUMMARY_TOKENS {
+            soft_ceiling.min(reserved_half)
         } else {
             soft_ceiling
         };
@@ -3200,29 +3329,23 @@ fn lean_session_log_section(summary_budget: usize) -> String {
     )
 }
 
-/// Apply the lean trigger share to a nominal budget or optional whole-row allowance.
+/// Lean-mode tail selection budget.
 ///
-/// The same share bounds the nominal lean tail budget and the optional soft
-/// ceiling, so optional rows cannot spend the half reserved under the trigger.
-/// Required anchors are applied after this limit and may still exceed it. A
-/// floor request applies the share even at or below [`MIN_SUMMARY_TOKENS`],
-/// because the summary alone already fills such a trigger.
-fn lean_trigger_limit(tokens: usize, threshold_tokens: usize, floor: bool) -> usize {
-    if threshold_tokens == 0 || (!floor && threshold_tokens <= MIN_SUMMARY_TOKENS) {
-        return tokens;
-    }
-    let share = threshold_tokens.saturating_mul(TAIL_MAX_THRESHOLD_PERCENT) / 100;
-    tokens.min(share)
+/// The budget is owned by [`crate::compaction::compute_tail_budget`], so the
+/// resolved policy and the tail walk can never disagree.
+fn lean_tail_budget(context_length: usize, threshold_tokens: usize) -> usize {
+    crate::compaction::compute_tail_budget(context_length, threshold_tokens)
 }
 
-/// Lean-mode tail selection budget: 2.5 percent of the window clamped to the
-/// 10K floor and 25K cap, then held to half of the configured trigger.
-fn lean_tail_budget(context_length: usize, threshold_tokens: usize) -> usize {
-    let window_term =
-        LEAN_TAIL_CAP_TOKENS.min(context_length.saturating_mul(LEAN_TAIL_WINDOW_PERMILLE) / 1_000);
-    let floor = lean_trigger_limit(LEAN_TAIL_FLOOR_TOKENS, threshold_tokens, true);
-    let window = lean_trigger_limit(window_term, threshold_tokens, false);
-    floor.max(window)
+/// Exact `value * percent / 100` without overflow at `usize::MAX`.
+///
+/// Splitting the value into hundreds keeps every product inside `usize`, so
+/// unlike `saturating_mul` followed by a division this never distorts shares
+/// computed over a window near `usize::MAX`.
+fn scaled_percent_exact(value: usize, percent: usize) -> usize {
+    (value / 100)
+        .saturating_mul(percent)
+        .saturating_add(((value % 100) * percent) / 100)
 }
 
 /// Optional tail rows may overrun the nominal budget by 1.5x so whole rows are
@@ -3244,23 +3367,9 @@ fn tail_soft_ceiling(token_budget: usize, context_length: usize) -> usize {
 /// newest row is not accepted here; the required-anchor pass below can still
 /// pull the boundary back over that row.
 fn walk_tail_budget(messages: &[Message], head_end: usize, token_budget: usize) -> (usize, usize) {
-    let mut cut = messages.len();
-    let mut accumulated = 0_usize;
-    while cut > head_end {
-        let index = cut.saturating_sub(1);
-        let price = message_tokens(&messages[index]);
-        let exceeds = if accumulated == 0 {
-            price > token_budget
-        } else {
-            accumulated.saturating_add(price) > token_budget
-        };
-        if exceeds {
-            break;
-        }
-        accumulated = accumulated.saturating_add(price);
-        cut = index;
-    }
-    (cut, accumulated)
+    crate::compaction::walk_tail_budget(messages, head_end, token_budget, 1, false, |index| {
+        message_tokens(&messages[index])
+    })
 }
 
 /// Move a tail boundary backward so an assistant tool call keeps its tool result.
@@ -6412,6 +6521,11 @@ mod tests {
     use hermes_core::{TokenUsage, ToolCall, VideoInput};
     use hermes_providers::types::{ChatResponse, ChunkSender};
 
+    use crate::compaction::{
+        INEFFECTIVE_BREAKER_STRIKES, SMALL_WINDOW, SMALL_WINDOW_RATIO, TAIL_CAP, TAIL_FLOOR,
+        compute_tail_budget, compute_threshold,
+    };
+
     use super::*;
 
     struct StubProvider {
@@ -6546,26 +6660,409 @@ mod tests {
     }
 
     #[test]
-    fn lean_trigger_limit_shares_the_nominal_and_optional_budgets() {
-        assert_eq!(lean_trigger_limit(15_000, 0, false), 15_000);
-        assert_eq!(lean_trigger_limit(15_000, 0, true), 15_000);
-        assert_eq!(
-            lean_trigger_limit(15_000, MIN_SUMMARY_TOKENS, false),
-            15_000
-        );
-        assert_eq!(
-            lean_trigger_limit(15_000, MIN_SUMMARY_TOKENS, true),
-            MIN_SUMMARY_TOKENS * TAIL_MAX_THRESHOLD_PERCENT / 100
-        );
-        assert_eq!(lean_trigger_limit(15_000, 12_000, false), 6_000);
-        assert_eq!(lean_trigger_limit(15_000, 12_000, true), 6_000);
+    fn lean_tail_budget_releases_the_trigger_share_at_or_below_the_minimum_summary() {
+        // A zero threshold reserves nothing under the trigger.
+        assert_eq!(lean_tail_budget(1_000, 0), TAIL_FLOOR);
+        // At or below the minimum summary target the summary alone fills the
+        // trigger: the floor is held to its share while the window term is
+        // kept whole.
+        assert_eq!(lean_tail_budget(1_000, MIN_SUMMARY_TOKENS), 1_000);
+        assert_eq!(lean_tail_budget(128_000, MIN_SUMMARY_TOKENS), 3_200);
+        // One token higher, the window term is held to that share as well.
+        assert_eq!(lean_tail_budget(128_000, MIN_SUMMARY_TOKENS + 1), 1_000);
+        assert_eq!(tail_soft_ceiling(6_000, 128_000), 9_000);
+        assert_eq!(tail_soft_ceiling(6_000, 1_000), 6_000);
+    }
 
+    #[test]
+    fn optional_rows_take_the_soft_ceiling_only_at_or_below_the_minimum_summary() {
+        let context = 128_000;
+        let mut messages = vec![Message::system("sys")];
+        for _ in 0..220 {
+            messages.push(Message::user("detail ".repeat(40)));
+            messages.push(Message::assistant("detail ".repeat(40), None, Vec::new()));
+        }
+        let row = message_tokens(&messages[1]);
+        assert_eq!(row, message_tokens(&messages[2]));
+
+        // At the minimum summary target the window term is kept whole, so the
+        // optional rows may overrun the nominal budget up to the soft ceiling.
+        let whole = lean_tail_budget(context, MIN_SUMMARY_TOKENS);
+        let ceiling = tail_soft_ceiling(whole, context);
+        assert!(whole < ceiling);
+        let kept = retained_tail_tokens(&messages, context, MIN_SUMMARY_TOKENS);
+        assert_eq!(kept, (ceiling / row) * row);
+
+        // One token higher, the optional rows are held to the half reserved
+        // under the trigger, which here equals the nominal budget.
+        let threshold = MIN_SUMMARY_TOKENS + 1;
+        let kept = retained_tail_tokens(&messages, context, threshold);
+        assert_eq!(kept, (threshold / 2 / row) * row);
+    }
+
+    /// Tokens of the tail [`ContextCompressor::compress_window`] retains, or
+    /// zero when no window is compressible.
+    fn retained_tail_tokens(messages: &[Message], context: usize, threshold: usize) -> usize {
+        ContextCompressor::compress_window(messages, context, threshold)
+            .map_or(0, |(_, end)| transcript_tokens(&messages[end..]))
+    }
+
+    #[test]
+    fn lean_tail_budget_matches_the_policy_tail_budget() {
+        for context_length in [0_usize, 1, 39, 2_000, 128_000, 1_000_000] {
+            for threshold in [
+                0_usize,
+                1,
+                MIN_SUMMARY_TOKENS,
+                MIN_SUMMARY_TOKENS + 1,
+                12_000,
+                16_000,
+                24_000,
+                1_000_000,
+            ] {
+                assert_eq!(
+                    lean_tail_budget(context_length, threshold),
+                    compute_tail_budget(context_length, threshold),
+                    "context {context_length}, threshold {threshold}"
+                );
+            }
+        }
         assert_eq!(lean_tail_budget(128_000, 12_000), 6_000);
         assert_eq!(lean_tail_budget(128_000, 16_000), 8_000);
         assert_eq!(lean_tail_budget(128_000, 24_000), 10_000);
-        assert_eq!(lean_tail_budget(128_000, 0), LEAN_TAIL_FLOOR_TOKENS);
-        assert_eq!(tail_soft_ceiling(6_000, 128_000), 9_000);
-        assert_eq!(tail_soft_ceiling(6_000, 1_000), 6_000);
+        assert_eq!(lean_tail_budget(2_000_000, 0), TAIL_CAP);
+    }
+
+    fn configured_compressor(threshold_pct: u8, enabled: bool) -> ContextCompressor {
+        ContextCompressor::new(CompressionConfig {
+            enabled,
+            threshold_pct,
+            ..CompressionConfig::default()
+        })
+    }
+
+    /// The upstream policy for the same window, output reservation, and
+    /// percentage, used to assert direct parity with
+    /// [`CompactionPolicy::from_config`].
+    fn upstream_policy(
+        context_length: usize,
+        max_tokens: Option<u32>,
+        threshold_pct: u8,
+    ) -> CompactionPolicy {
+        let config = match max_tokens {
+            Some(reserve) => serde_json::json!({
+                "model": {"context_length": context_length},
+                "agent": {"max_tokens": reserve},
+                "compression": {"threshold": f64::from(threshold_pct) / 100.0},
+            }),
+            None => serde_json::json!({
+                "model": {"context_length": context_length},
+                "compression": {"threshold": f64::from(threshold_pct) / 100.0},
+            }),
+        };
+        CompactionPolicy::from_config(Some(&config), None, None, None)
+    }
+
+    #[test]
+    fn policy_reflects_the_resolved_window_and_tail_budget() {
+        let compressor = configured_compressor(50, true);
+        let policy = compressor.policy(128_000, Some(8_000));
+        assert!(policy.enabled);
+        assert_eq!(policy.context_length, 128_000);
+        assert_eq!(policy.input_window, 120_000);
+        // The 128_000 window is below SMALL_WINDOW, so the 50% ratio
+        // normalizes up to SMALL_WINDOW_RATIO: 75% of the 120_000-token input
+        // window is 90_000.
+        assert_eq!(
+            policy.threshold,
+            compute_threshold(120_000, SMALL_WINDOW_RATIO)
+        );
+        assert_eq!(policy.threshold, 90_000);
+        let upstream = upstream_policy(128_000, Some(8_000), 50);
+        assert_eq!(policy.threshold, upstream.threshold);
+        assert_eq!(policy.input_window, upstream.input_window);
+        assert_eq!(policy.tail_budget, compressor.tail_token_budget(128_000));
+        assert_eq!(policy.tail_budget, TAIL_FLOOR);
+        assert_eq!(policy.image_cost, DEFAULT_IMAGE_COST);
+
+        // Without the reservation the full 128_000 window stays input, and
+        // the same normalization lifts the trigger to 96_000.
+        assert_eq!(compressor.policy(128_000, None).input_window, 128_000);
+        assert_eq!(compressor.policy(128_000, None).threshold, 96_000);
+        assert_eq!(
+            compressor.policy(128_000, None).threshold,
+            upstream_policy(128_000, None, 50).threshold
+        );
+        assert_eq!(compressor.policy(8_000, Some(u32::MAX)).input_window, 8_000);
+        assert!(
+            !configured_compressor(50, false)
+                .policy(128_000, None)
+                .enabled
+        );
+    }
+
+    #[test]
+    fn policy_threshold_matches_the_upstream_compute_threshold() {
+        let messages = [
+            Message::system("sys"),
+            Message::user("question"),
+            Message::assistant("answer", None, Vec::new()),
+        ];
+        for threshold_pct in [1_u8, 10, 50, 60, 95, 100] {
+            for context_length in [
+                2_000_usize,
+                60_000,
+                128_000,
+                SMALL_WINDOW - 1,
+                SMALL_WINDOW,
+                1_000_000,
+            ] {
+                let compressor = configured_compressor(threshold_pct, true);
+                let mut ratio = f64::from(threshold_pct) / 100.0;
+                if context_length < SMALL_WINDOW {
+                    ratio = ratio.max(SMALL_WINDOW_RATIO);
+                }
+                let expected = compute_threshold(context_length, ratio);
+                assert_eq!(
+                    compressor.compute_threshold_tokens(context_length, None),
+                    expected,
+                    "{threshold_pct} {context_length}"
+                );
+                let policy = compressor.policy(context_length, None);
+                assert_eq!(
+                    policy.threshold, expected,
+                    "{threshold_pct} {context_length}"
+                );
+                // Direct parity with the upstream policy parser.
+                let upstream = upstream_policy(context_length, None, threshold_pct);
+                assert_eq!(
+                    policy.threshold, upstream.threshold,
+                    "{threshold_pct} {context_length}"
+                );
+                assert_eq!(policy.input_window, upstream.input_window);
+                assert!(
+                    policy.threshold > 1 && policy.threshold < context_length,
+                    "{threshold_pct} {context_length} {expected}"
+                );
+                // The guard still fires at the raw configured percentage of
+                // the window, independent of the policy snapshot.
+                let raw = compressor.threshold_tokens(context_length);
+                assert!(!compressor.should_compress_with_reading(
+                    &messages,
+                    context_length,
+                    Some(raw - 1)
+                ));
+                assert!(compressor.should_compress_with_reading(
+                    &messages,
+                    context_length,
+                    Some(raw)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn compute_threshold_tokens_applies_the_documented_examples() {
+        let compressor = configured_compressor(50, true);
+        // A small window below SMALL_WINDOW normalizes the 50% ratio up to
+        // SMALL_WINDOW_RATIO: 75% of 128_000 is 96_000.
+        assert_eq!(compressor.compute_threshold_tokens(128_000, None), 96_000);
+        assert_eq!(upstream_policy(128_000, None, 50).threshold, 96_000);
+        // The reservation shrinks the input window to 120_000: 75% of it is
+        // 90_000.
+        assert_eq!(
+            compressor.compute_threshold_tokens(128_000, Some(8_000)),
+            90_000
+        );
+        assert_eq!(
+            compressor.compute_threshold_tokens(128_000, Some(8_000)),
+            compute_threshold(120_000, SMALL_WINDOW_RATIO)
+        );
+        assert_eq!(upstream_policy(128_000, Some(8_000), 50).threshold, 90_000);
+        // The SMALL_WINDOW boundary: 511_999 normalizes to 75%, while
+        // 512_000 keeps the configured 50%.
+        assert_eq!(
+            compressor.compute_threshold_tokens(511_999, None),
+            compute_threshold(511_999, SMALL_WINDOW_RATIO)
+        );
+        assert_eq!(compressor.compute_threshold_tokens(511_999, None), 383_999);
+        assert_eq!(
+            compressor.compute_threshold_tokens(512_000, None),
+            compute_threshold(512_000, 0.5)
+        );
+        assert_eq!(compressor.compute_threshold_tokens(512_000, None), 256_000);
+        assert_eq!(upstream_policy(511_999, None, 50).threshold, 383_999);
+        assert_eq!(upstream_policy(512_000, None, 50).threshold, 256_000);
+        // A large window keeps the configured ratio over the reserved window.
+        assert_eq!(
+            compressor.compute_threshold_tokens(1_000_000, Some(400_000)),
+            300_000
+        );
+        assert_eq!(
+            compressor.compute_threshold_tokens(1_000_000, Some(400_000)),
+            compute_threshold(600_000, 0.5)
+        );
+        assert_eq!(
+            upstream_policy(1_000_000, Some(400_000), 50).threshold,
+            300_000
+        );
+        // Tiny windows still floor through the 85% cap: 85% of 2_000 is
+        // 1_700 even under the 75% normalization.
+        assert_eq!(compressor.compute_threshold_tokens(2_000, None), 1_700);
+        assert_eq!(
+            compressor.compute_threshold_tokens(2_000, None),
+            compute_threshold(2_000, SMALL_WINDOW_RATIO)
+        );
+        assert_eq!(upstream_policy(2_000, None, 50).threshold, 1_700);
+        // A zero window cannot trigger, so the threshold collapses to one.
+        assert_eq!(compressor.compute_threshold_tokens(0, None), 1);
+        // The policy snapshots carry the same thresholds.
+        assert_eq!(compressor.policy(128_000, None).threshold, 96_000);
+        assert_eq!(compressor.policy(128_000, Some(8_000)).threshold, 90_000);
+        assert_eq!(compressor.policy(511_999, None).threshold, 383_999);
+        assert_eq!(compressor.policy(512_000, None).threshold, 256_000);
+        assert_eq!(
+            compressor.policy(1_000_000, Some(400_000)).threshold,
+            300_000
+        );
+        assert_eq!(compressor.policy(2_000, None).threshold, 1_700);
+        assert_eq!(compressor.policy(0, None).threshold, 1);
+    }
+
+    #[test]
+    fn threshold_tokens_and_compute_threshold_survive_usize_max() {
+        let compressor = configured_compressor(50, true);
+        // Exact half of `usize::MAX`, without the saturation distortion.
+        assert_eq!(
+            compressor.threshold_tokens(usize::MAX),
+            9_223_372_036_854_775_807
+        );
+        let huge = compressor.compute_threshold_tokens(usize::MAX, None);
+        assert_eq!(huge, compute_threshold(usize::MAX, 0.5));
+        assert!(huge > 0 && huge < usize::MAX);
+        assert!(compressor.policy(usize::MAX, None).threshold > 0);
+    }
+
+    #[test]
+    fn tail_budget_honors_the_tail_mode_and_the_context_cap() {
+        // Legacy mode claims twenty percent of the threshold, then the
+        // twenty-percent-of-context cap: 500_000 * 20% = 100_000 <= 200_000.
+        let legacy = configured_compressor(50, true).with_tail_mode(TailMode::Legacy);
+        assert_eq!(legacy.tail_token_budget(1_000_000), 100_000);
+        assert_eq!(legacy.policy(1_000_000, None).tail_budget, 100_000);
+        assert_eq!(
+            legacy.policy(1_000_000, None).threshold,
+            upstream_policy(1_000_000, None, 50).threshold
+        );
+
+        // A small window normalizes the trigger to 96_000, so Legacy mode
+        // claims twenty percent of it: 19_200, under the 25_600 context cap.
+        assert_eq!(legacy.compute_threshold_tokens(128_000, None), 96_000);
+        assert_eq!(legacy.policy(128_000, None).threshold, 96_000);
+        assert_eq!(
+            legacy.policy(128_000, None).threshold,
+            upstream_policy(128_000, None, 50).threshold
+        );
+        assert_eq!(legacy.tail_token_budget(128_000), 19_200);
+        assert_eq!(legacy.policy(128_000, None).tail_budget, 19_200);
+
+        // Lean mode floors a tiny window at one token.
+        let lean = configured_compressor(50, true);
+        assert_eq!(lean.tail_token_budget(2), 1);
+        assert_eq!(lean.policy(2, None).tail_budget, 1);
+
+        // Lean mode keeps its ten-thousand-token share under the cap.
+        assert_eq!(lean.tail_token_budget(128_000), 10_000);
+        assert_eq!(lean.policy(128_000, None).tail_budget, 10_000);
+    }
+
+    #[test]
+    fn policy_defaults_match_an_unconfigured_policy() {
+        let policy = configured_compressor(50, true).policy(128_000, None);
+        let defaults = CompactionPolicy::from_config(None, Some(128_000), None, None);
+        assert_eq!(policy.protect_first_n, defaults.protect_first_n);
+        assert_eq!(policy.protect_last_n, defaults.protect_last_n);
+        assert_eq!(policy.max_attempts, defaults.max_attempts);
+        assert_eq!(policy.abort_on_failure, defaults.abort_on_failure);
+        assert_eq!(policy.image_cost, defaults.image_cost);
+        assert_eq!(policy.protect_first_n, 3);
+        assert_eq!(policy.protect_last_n, 20);
+        assert_eq!(policy.max_attempts, 3);
+        assert!(!policy.abort_on_failure);
+    }
+
+    #[test]
+    fn evaluate_guard_admits_a_manual_pass_without_consulting_the_latches() {
+        let compressor = configured_compressor(50, true);
+        let snapshot = GuardSnapshot {
+            summary_failure_cooldown_until: 20.0,
+            structural_no_op_backoff_until: 20.0,
+            ineffective_count: INEFFECTIVE_BREAKER_STRIKES,
+            anti_thrash_recovery_deadline: 0.0,
+            anti_thrash_recovery_seconds: 600.0,
+            refill_tripped: true,
+        };
+        let decision = compressor.evaluate_guard(Trigger::Manual, &snapshot, 10.0, 100.0);
+        assert!(decision.allow);
+        assert_eq!(decision.reason, None);
+        assert_eq!(decision.remaining_seconds, 0.0);
+        assert!(!decision.probe_released);
+        assert_eq!(decision.new_recovery_deadline, None);
+        assert_eq!(decision.new_ineffective_count, None);
+    }
+
+    #[test]
+    fn evaluate_guard_ignores_the_summary_cooldown_only_for_overflow() {
+        let compressor = configured_compressor(50, true);
+        let snapshot = GuardSnapshot {
+            summary_failure_cooldown_until: 20.0,
+            ..GuardSnapshot::default()
+        };
+        for trigger in [
+            Trigger::PreApi,
+            Trigger::PostTool,
+            Trigger::Idle,
+            Trigger::Provider,
+            Trigger::Unknown,
+        ] {
+            let decision = compressor.evaluate_guard(trigger, &snapshot, 10.0, 100.0);
+            assert!(!decision.allow, "{trigger}");
+            assert_eq!(decision.reason.as_deref(), Some("cooldown:10"));
+            assert_eq!(decision.remaining_seconds, 10.0);
+        }
+
+        let overflow = compressor.evaluate_guard(Trigger::Overflow, &snapshot, 10.0, 100.0);
+        assert!(overflow.allow);
+        assert_eq!(overflow.reason, None);
+    }
+
+    #[test]
+    fn evaluate_guard_keeps_the_remaining_latches_for_overflow() {
+        let compressor = configured_compressor(50, true);
+        let backoff = GuardSnapshot {
+            structural_no_op_backoff_until: 20.0,
+            ..GuardSnapshot::default()
+        };
+        let decision = compressor.evaluate_guard(Trigger::Overflow, &backoff, 10.0, 100.0);
+        assert!(!decision.allow);
+        assert_eq!(decision.reason.as_deref(), Some("structural_backoff:10"));
+
+        let admitted =
+            compressor.evaluate_guard(Trigger::PreApi, &GuardSnapshot::default(), 10.0, 100.0);
+        assert!(admitted.allow);
+        assert_eq!(admitted.reason, None);
+        assert_eq!(admitted.new_recovery_deadline, None);
+
+        let tripped = GuardSnapshot {
+            ineffective_count: INEFFECTIVE_BREAKER_STRIKES,
+            anti_thrash_recovery_deadline: 50.0,
+            ..GuardSnapshot::default()
+        };
+        let probe = compressor.evaluate_guard(Trigger::PreApi, &tripped, 10.0, 60.0);
+        assert!(probe.allow);
+        assert!(probe.probe_released);
+        assert_eq!(probe.new_recovery_deadline, Some(0.0));
+        assert_eq!(probe.new_ineffective_count, Some(1));
     }
 
     #[test]

@@ -127,13 +127,14 @@ pub mod whatsapp;
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::{PairingGate, Redactor, SsrfPolicy};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::adapter::{IntoPairingGate, OutboundMessage};
@@ -143,11 +144,12 @@ pub use delivery::{
     DEFAULT_LONG_REPLY_PREVIEW_CHARS, DEFAULT_MAX_INLINE_CHUNKS, DeliveryLedger, DeliveryRecord,
     DeliveryStatus, LONG_REPLY_CONTENT_TYPE, LongReplyPlan, MAX_LEDGER_ENTRIES,
     MAX_LONG_REPLY_BYTES, MediaKind, SafeProfileExportFile, ValidatedOutboundMedia,
-    capped_attachment_notice, chunk_platform_text, extract_safe_media_markers_with_policy,
-    filter_safe_media_markers_with_policy, format_bytes, open_safe_profile_export_files,
-    plan_long_reply, read_safe_outbound_media_file, read_safe_outbound_media_file_with_secrets,
-    sanitize_attachment_field, sanitize_attachment_stem, skipped_attachment_notice,
-    sniff_media_kind, validate_media_payload, write_long_reply_attachment,
+    capped_attachment_notice, chunk_platform_text, chunk_platform_text_bytes,
+    extract_safe_media_markers_with_policy, filter_safe_media_markers_with_policy, format_bytes,
+    open_safe_profile_export_files, plan_long_reply, read_safe_outbound_media_file,
+    read_safe_outbound_media_file_with_secrets, sanitize_attachment_field,
+    sanitize_attachment_stem, skipped_attachment_notice, sniff_media_kind, validate_media_payload,
+    write_long_reply_attachment,
 };
 pub use dingtalk::{DingTalkAdapter, DingTalkConfig};
 pub use email::{EmailAdapter, EmailConfig, EmailInbound};
@@ -318,13 +320,180 @@ const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 static DNS_SEMAPHORE: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(DNS_LOOKUP_CONCURRENCY);
 
+/// Time a built client stays reusable.
+///
+/// A client carries the trust store and proxy settings read when it was
+/// built, so it is rebuilt regularly even when its destination is unchanged.
+const PINNED_CLIENT_TTL: Duration = Duration::from_secs(600);
+
+/// Most destinations whose clients are kept.
+const PINNED_CLIENT_CACHE_LIMIT: usize = 64;
+
+/// Destination a client is pinned to: the name its addresses were resolved
+/// for, and those addresses.
+type PinnedClientKey = (Option<String>, Vec<SocketAddr>);
+
+struct PinnedClientEntry {
+    key: PinnedClientKey,
+    client: reqwest::Client,
+    built: Instant,
+    used: Instant,
+}
+
+/// Clients built for one destination, reused while its pinned addresses and
+/// the build settings stay the same.
+///
+/// Building a client initializes a TLS trust store and a connection pool. A
+/// platform that built one for every message paid that cost per send and
+/// could never reuse a connection, so clients are kept per destination and
+/// handed out as cheap clones. The lock is held only to read or update the
+/// list; nothing slow and nothing asynchronous runs under it.
+struct PinnedClientCache {
+    entries: Mutex<Vec<PinnedClientEntry>>,
+}
+
+impl PinnedClientCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PinnedClientEntry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A client for `key` that is still current, if one was built.
+    fn get(&self, key: &PinnedClientKey) -> Option<reqwest::Client> {
+        let mut entries = self.lock();
+        let now = Instant::now();
+        entries.retain(|entry| now.saturating_duration_since(entry.built) < PINNED_CLIENT_TTL);
+        let entry = entries.iter_mut().find(|entry| entry.key == *key)?;
+        entry.used = now;
+        Some(entry.client.clone())
+    }
+
+    /// Keep the client built for `key`, replacing an earlier one and evicting
+    /// the destination used longest ago when the cache is full.
+    fn insert(&self, key: PinnedClientKey, client: reqwest::Client) {
+        let mut entries = self.lock();
+        let now = Instant::now();
+        entries.retain(|entry| {
+            now.saturating_duration_since(entry.built) < PINNED_CLIENT_TTL && entry.key != key
+        });
+        while entries.len() >= PINNED_CLIENT_CACHE_LIMIT {
+            let oldest = entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(index, _)| index);
+            let Some(oldest) = oldest else {
+                break;
+            };
+            entries.remove(oldest);
+        }
+        entries.push(PinnedClientEntry {
+            key,
+            client,
+            built: now,
+            used: now,
+        });
+    }
+
+    /// Number of destinations currently kept.
+    ///
+    /// Only the cache's own bound is checked against it, by tests; production
+    /// code reads the list through `get` and `insert`.
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+static PINNED_CLIENTS: PinnedClientCache = PinnedClientCache {
+    entries: Mutex::new(Vec::new()),
+};
+
+/// Parse a callback timestamp the way the vendors that sign one in seconds or
+/// milliseconds express it.
+///
+/// The value is decimal digits only, in its canonical spelling: no leading
+/// zero, and a millisecond value carries exactly thirteen digits. A timestamp
+/// with a leading zero parses to the same instant as its canonical spelling
+/// while being a different signed string, which is exactly what a replay built
+/// by moving a digit between the timestamp and the nonce depends on.
+pub(crate) fn parse_vendor_timestamp_secs(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 13
+        || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
+        || trimmed.starts_with('0')
+    {
+        return None;
+    }
+    let value = trimmed.parse::<i64>().ok()?;
+    if trimmed.len() == 13 {
+        value.checked_div(1_000)
+    } else {
+        Some(value)
+    }
+}
+
+/// Replay digest binding a verified callback to what its signature proves.
+///
+/// Feishu, WeCom, and Weixin sign the timestamp and the nonce as one
+/// undelimited string, so the spelling of the two headers is not evidence:
+/// two spellings that concatenate to the same signed string produce the same
+/// signature. A replay key built from the headers would therefore admit a
+/// captured request re-sent with a digit moved between them. The digest is
+/// built instead from
+///
+/// - the signature exactly as it was verified, in lowercase hex, which every
+///   such spelling shares;
+/// - the SHA-256 of the payload the signature was computed over, which is the
+///   whole body for Feishu and the encrypted value for WeCom and Weixin;
+/// - the timestamp as whole seconds, the precision the vendors sign.
+///
+/// Each part is length-prefixed or fixed in size, so no two inputs can be
+/// shifted into producing the same digest.
+pub(crate) fn callback_replay_digest(
+    signature: &str,
+    payload: &[u8],
+    timestamp_secs: Option<i64>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"hermes-webhook-replay-v2");
+    let signature = signature.trim().to_ascii_lowercase();
+    hasher.update(
+        u64::try_from(signature.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    hasher.update(signature.as_bytes());
+    hasher.update(Sha256::digest(payload));
+    match timestamp_secs {
+        Some(seconds) => {
+            hasher.update([1]);
+            hasher.update(seconds.to_be_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    let mut digest = [0_u8; 32];
+    digest.copy_from_slice(&hasher.finalize());
+    digest
+}
+
 /// Build a redirect-disabled, proxy-bypass-immune HTTP client whose DNS answers
 /// are pinned to SSRF-vetted addresses, closing the rebinding window between
 /// validation and connection.
+///
+/// A client is reused for as long as a destination keeps resolving to the same
+/// addresses and its build is current; otherwise a new one is built for the
+/// new pin.
 pub(crate) fn pinned_http_client(
     domain: Option<&str>,
     addrs: &[SocketAddr],
 ) -> HermesResult<reqwest::Client> {
+    let key: PinnedClientKey = (domain.map(str::to_owned), addrs.to_vec());
+    if let Some(client) = PINNED_CLIENTS.get(&key) {
+        return Ok(client);
+    }
     let mut builder = hermes_security::reqwest_client_builder_with_extra_ca()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -332,12 +501,14 @@ pub(crate) fn pinned_http_client(
     if let Some(domain) = domain {
         builder = builder.resolve_to_addrs(domain, addrs);
     }
-    builder.build().map_err(|error| {
+    let client = builder.build().map_err(|error| {
         HermesError::Provider(format!(
             "failed to build pinned platform HTTP client: {}",
             error.without_url()
         ))
-    })
+    })?;
+    PINNED_CLIENTS.insert(key, client.clone());
+    Ok(client)
 }
 
 /// Resolve, validate, and pin the destination of an outbound URL under a bounded
@@ -780,6 +951,37 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn pinned_clients_are_kept_per_destination_within_a_bound() {
+        let cache = PinnedClientCache {
+            entries: Mutex::new(Vec::new()),
+        };
+        let key: PinnedClientKey = (Some("platform.example.invalid".to_owned()), Vec::new());
+        assert!(cache.get(&key).is_none());
+        cache.insert(key.clone(), pinned_http_client(None, &[]).unwrap());
+        assert!(cache.get(&key).is_some());
+
+        // A destination is its name and its addresses: a change in either is
+        // a different destination with no client yet.
+        let other_port: SocketAddr = ([127, 0, 0, 1], 9).into();
+        assert!(cache.get(&(key.0.clone(), vec![other_port])).is_none());
+        assert!(cache.get(&(None, Vec::new())).is_none());
+        // Rebuilding for the same destination replaces the earlier client.
+        cache.insert(key.clone(), pinned_http_client(None, &[]).unwrap());
+        assert_eq!(cache.entry_count(), 1);
+
+        let overflow = u16::try_from(PINNED_CLIENT_CACHE_LIMIT + 2).unwrap_or(u16::MAX);
+        for port in 1..=overflow {
+            let destination = (None, vec![SocketAddr::from(([127, 0, 0, 1], port))]);
+            cache.insert(destination, pinned_http_client(None, &[]).unwrap());
+        }
+        assert_eq!(cache.entry_count(), PINNED_CLIENT_CACHE_LIMIT);
+        // The destination used longest ago makes room.
+        assert!(cache.get(&key).is_none());
+        let newest = (None, vec![SocketAddr::from(([127, 0, 0, 1], overflow))]);
+        assert!(cache.get(&newest).is_some());
+    }
 
     #[tokio::test]
     async fn post_bearer_json_bounds_and_redacts_error_bodies() {

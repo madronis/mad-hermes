@@ -1151,7 +1151,30 @@ pub fn sanitize_cua_driver_env(source_env: &BTreeMap<String, String>) -> BTreeMa
         }
         sanitized.insert(normalized, value.clone());
     }
+    // The search path decides where the driver finds every helper it starts,
+    // so it keeps only absolute entries: a relative entry would be resolved
+    // from whatever directory the driver happens to be in.
+    if let Some(path) = sanitized.get("PATH").cloned() {
+        match absolute_search_path(OsStr::new(&path)) {
+            Some(filtered) => {
+                sanitized.insert("PATH".to_owned(), filtered.to_string_lossy().into_owned());
+            }
+            None => {
+                sanitized.remove("PATH");
+            }
+        }
+    }
     sanitized
+}
+
+/// Keep only the absolute entries of a `PATH`-style value.
+fn absolute_search_path(value: &OsStr) -> Option<OsString> {
+    let kept: Vec<std::path::PathBuf> = std::env::split_paths(value)
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    (!kept.is_empty())
+        .then(|| std::env::join_paths(kept).ok())
+        .flatten()
 }
 
 /// Bounded output from one finished direct-argv command.
@@ -1359,7 +1382,29 @@ fn direct_command(
         .env_clear()
         .envs(sanitize_cua_driver_env(source_env))
         .stdin(Stdio::null());
+    // A dedicated group lets a timed-out command be ended together with
+    // every process it started.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command
+}
+
+/// End a command and every process it started, then reap it and return the
+/// status the command ended with.
+fn terminate_command_tree(child: &mut Child) -> Option<ExitStatus> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal};
+
+        if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+            let _ = rustix::process::kill_process_group(group, Signal::KILL);
+        }
+    }
+    let _ = child.kill();
+    child.wait().ok()
 }
 
 fn run_bounded_argv(
@@ -1381,30 +1426,39 @@ fn run_bounded_argv(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| HermesError::Tool(format!("failed to run cua-driver command: {error}")))?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        HermesError::Tool("cua-driver standard output pipe was unavailable".to_owned())
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        HermesError::Tool("cua-driver standard error pipe was unavailable".to_owned())
-    })?;
+    // From here on every early exit ends the command, so no path can leave
+    // it running without a reader on its pipes.
+    let pipes = child.stdout.take().zip(child.stderr.take());
+    let Some((stdout, stderr)) = pipes else {
+        terminate_command_tree(&mut child);
+        return Err(HermesError::Tool(
+            "cua-driver standard output pipes were unavailable".to_owned(),
+        ));
+    };
     let stdout_receiver = spawn_bounded_reader(stdout, max_output_bytes);
     let stderr_receiver = spawn_bounded_reader(stderr, max_output_bytes);
     let started = Instant::now();
-    let mut status = None;
     let mut timed_out = false;
-    while status.is_none() {
-        if let Some(exit) = child.try_wait()? {
-            status = Some(exit);
-            break;
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break Ok(Some(exit)),
+            Ok(None) => {}
+            Err(error) => break Err(error),
         }
         if started.elapsed() >= timeout {
             timed_out = true;
-            child.kill()?;
-            status = Some(child.wait()?);
-            break;
+            break Ok(None);
         }
         thread::sleep(PROCESS_POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
-    }
+    };
+    let status = match outcome {
+        Ok(Some(exit)) => Some(exit),
+        Ok(None) => terminate_command_tree(&mut child),
+        Err(error) => {
+            terminate_command_tree(&mut child);
+            return Err(error.into());
+        }
+    };
     let (stdout, stdout_truncated) = receive_bounded_reader(&stdout_receiver)?;
     let (stderr, stderr_truncated) = receive_bounded_reader(&stderr_receiver)?;
     Ok(CuaDriverRunOutput {
@@ -2695,6 +2749,80 @@ mod tests {
     }
 
     #[test]
+    fn driver_environment_keeps_only_absolute_search_path_entries() {
+        let mixed = std::env::join_paths([
+            Path::new("/usr/bin"),
+            Path::new("relative/bin"),
+            Path::new("."),
+            Path::new("/bin"),
+        ])
+        .unwrap_or_else(|error| panic!("join mixed PATH: {error}"));
+        let sanitized = sanitize_cua_driver_env(&BTreeMap::from([(
+            "PATH".to_owned(),
+            mixed.to_string_lossy().into_owned(),
+        )]));
+        let expected = std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")])
+            .unwrap_or_else(|error| panic!("join expected PATH: {error}"))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            sanitized.get("PATH").map(String::as_str),
+            Some(expected.as_str())
+        );
+        // A search list with no absolute entry is removed rather than kept.
+        let unusable = sanitize_cua_driver_env(&BTreeMap::from([(
+            "PATH".to_owned(),
+            "relative/bin:.".to_owned(),
+        )]));
+        assert!(!unusable.contains_key("PATH"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_runner_ends_a_command_that_outlives_its_deadline() {
+        let runner = SystemCuaDriverRunner;
+        let environment = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let shell = OsString::from("/bin/sh");
+        if !Path::new(&shell).is_file() {
+            return;
+        }
+
+        let finished = runner
+            .run_argv(
+                &[
+                    shell.clone(),
+                    OsString::from("-c"),
+                    OsString::from("echo ok"),
+                ],
+                &environment,
+                Duration::from_secs(10),
+                4096,
+            )
+            .unwrap_or_else(|error| panic!("run echo ok: {error}"));
+        assert!(finished.success());
+        assert_eq!(String::from_utf8_lossy(&finished.stdout), "ok\n");
+
+        // A command still running at its deadline is ended, with any process
+        // it started, and the runner returns instead of waiting for it.
+        let started = Instant::now();
+        let stalled = runner
+            .run_argv(
+                &[shell, OsString::from("-c"), OsString::from("sleep 20")],
+                &environment,
+                Duration::from_millis(200),
+                4096,
+            )
+            .unwrap_or_else(|error| panic!("run sleep 20: {error}"));
+        assert!(stalled.timed_out);
+        assert!(!stalled.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a stalled command was not ended: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn environment_and_permission_profiles_retain_only_explicit_contracts() -> TestResult {
         let source = BTreeMap::from([
             ("PATH".to_owned(), "/usr/bin".to_owned()),
@@ -3309,6 +3437,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let bundle = directory.path().join("CuaDriver.app");
         let macos = bundle.join("Contents").join("MacOS");
         fs::create_dir_all(&macos)?;
@@ -3368,6 +3497,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let directory = tempdir()?;
+        create_private_test_dir(directory.path())?;
         let real_apps = directory.path().join("real-apps");
         let real_bundle = real_apps.join("CuaDriver.app");
         let real_macos = real_bundle.join("Contents").join("MacOS");

@@ -23,6 +23,9 @@ use std::collections::{BTreeMap, VecDeque};
 pub const COMPRESS_OVERTAKE_METHODS: &[&str] =
     &["session.resume", "session.control.read", "approval.pending"];
 
+/// Maximum frames retained for one session, including its active compress.
+pub const MAX_COMPRESS_LANE_FRAMES: usize = 16;
+
 /// Whether a frame starts a manual compress: the one mutation that waits for
 /// a model, because its summary takes minutes.
 #[must_use]
@@ -132,20 +135,31 @@ impl CompressLanes {
     /// Returns whether the frame was held; a frame that is not held keeps
     /// moving on the connection's other lanes. A frame without a session id
     /// is never held, and an overtaker with only the compress ahead of it
-    /// never waits.
-    pub fn hold(&mut self, frame: LaneFrame) -> bool {
+    /// never waits. A full lane returns the rejected frame so the caller can
+    /// apply backpressure instead of executing it out of order.
+    pub fn hold(&mut self, frame: LaneFrame) -> Result<bool, LaneFrame> {
         let Some(session_id) = frame.session_id.clone() else {
-            return false;
+            return Ok(false);
         };
         if self.overtakes(&frame) {
-            return false;
+            return Ok(false);
         }
         let starts = starts_compress_frame(&frame);
         if !self.lanes.contains_key(&session_id) && !starts {
-            return false;
+            return Ok(false);
         }
-        self.lanes.entry(session_id).or_default().push_back(frame);
-        true
+        let lane = self.lanes.entry(session_id).or_default();
+        if lane.len() >= MAX_COMPRESS_LANE_FRAMES {
+            return Err(frame);
+        }
+        lane.push_back(frame);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    fn hold_test(&mut self, frame: LaneFrame) -> bool {
+        self.hold(frame).unwrap()
     }
 
     /// The compress finished: release the session's lane and return what
@@ -202,17 +216,17 @@ mod tests {
     #[test]
     fn a_running_compress_holds_only_its_own_chat() {
         let mut lanes = CompressLanes::new();
-        assert!(lanes.hold(LaneFrame::compress("A", "compress")));
+        assert!(lanes.hold_test(LaneFrame::compress("A", "compress")));
 
         // Frames of another chat never wait on the summary, and neither do
         // frames that name no session: heartbeats keep moving, so a healthy
         // connection is never dropped for a busy one.
-        assert!(!lanes.hold(LaneFrame::frame("prompt.submit", Some("B"), "send-B")));
-        assert!(!lanes.hold(LaneFrame::frame("gateway.ping", None, "beat")));
+        assert!(!lanes.hold_test(LaneFrame::frame("prompt.submit", Some("B"), "send-B")));
+        assert!(!lanes.hold_test(LaneFrame::frame("gateway.ping", None, "beat")));
         assert!(!lanes.holds(&LaneFrame::frame("session.transcript", Some("B"), "read-B")));
 
         // Later frames of the compressing chat queue behind the summary.
-        assert!(lanes.hold(LaneFrame::frame("prompt.submit", Some("A"), "send-A")));
+        assert!(lanes.hold_test(LaneFrame::frame("prompt.submit", Some("A"), "send-A")));
         assert_eq!(ids(&lanes.queued("A")), vec!["compress", "send-A"]);
 
         // The summary finished: what queued runs in arrival order, and the
@@ -225,27 +239,27 @@ mod tests {
     #[test]
     fn frames_of_the_compressing_chat_keep_their_order() {
         let mut lanes = CompressLanes::new();
-        assert!(lanes.hold(LaneFrame::compress("A", "compress")));
+        assert!(lanes.hold_test(LaneFrame::compress("A", "compress")));
 
         // Reopening the chat changes nothing: the attach and its snapshots
         // overtake the running summary instead of timing out behind it.
         let reopen = LaneFrame::frame("session.resume", Some("A"), "reopen-A");
         assert!(lanes.overtakes(&reopen));
-        assert!(!lanes.hold(reopen));
+        assert!(!lanes.hold_test(reopen));
 
         // Changes to that chat wait for the summary and run in the order
         // they were sent.
-        assert!(lanes.hold(LaneFrame::frame("prompt.submit", Some("A"), "send-A")));
-        assert!(lanes.hold(LaneFrame::mutate("A", "rename", "rename-A")));
+        assert!(lanes.hold_test(LaneFrame::frame("prompt.submit", Some("A"), "send-A")));
+        assert!(lanes.hold_test(LaneFrame::mutate("A", "rename", "rename-A")));
 
         // Behind a queued change, a reopen keeps its place like every other
         // frame of the chat.
         let second_resume = LaneFrame::frame("session.resume", Some("A"), "resume-A");
         assert!(!lanes.overtakes(&second_resume));
-        assert!(lanes.hold(second_resume));
+        assert!(lanes.hold_test(second_resume));
 
         // Another chat's send keeps moving the whole time.
-        assert!(!lanes.hold(LaneFrame::frame("prompt.submit", Some("B"), "send-B")));
+        assert!(!lanes.hold_test(LaneFrame::frame("prompt.submit", Some("B"), "send-B")));
 
         assert_eq!(
             owned_ids(&lanes.release("A")),
@@ -256,18 +270,42 @@ mod tests {
     #[test]
     fn reads_that_change_nothing_overtake_only_the_summary() {
         let mut lanes = CompressLanes::new();
-        assert!(lanes.hold(LaneFrame::compress("A", "compress")));
+        assert!(lanes.hold_test(LaneFrame::compress("A", "compress")));
         for method in COMPRESS_OVERTAKE_METHODS {
             let frame = LaneFrame::frame(method, Some("A"), "reopen");
             assert!(lanes.overtakes(&frame), "{method} may reopen the chat");
-            assert!(!lanes.hold(frame));
+            assert!(!lanes.hold_test(frame));
         }
         // A write of the same chat is not an overtaker: it waits.
-        assert!(lanes.hold(LaneFrame::mutate("A", "rename", "rename-A")));
+        assert!(lanes.hold_test(LaneFrame::mutate("A", "rename", "rename-A")));
         // Once a change is queued, even the read-only reopen keeps its
         // place.
         let late = LaneFrame::frame("session.control.read", Some("A"), "late-read");
         assert!(!lanes.overtakes(&late));
-        assert!(lanes.hold(late));
+        assert!(lanes.hold_test(late));
+    }
+
+    #[test]
+    fn a_full_lane_rejects_backpressure_without_losing_order() {
+        let mut lanes = CompressLanes::new();
+        assert!(lanes.hold_test(LaneFrame::compress("A", "compress")));
+        for index in 1..MAX_COMPRESS_LANE_FRAMES {
+            assert!(lanes.hold_test(LaneFrame::frame(
+                "prompt.submit",
+                Some("A"),
+                &format!("queued-{index}"),
+            )));
+        }
+        let overflow = LaneFrame::frame("prompt.submit", Some("A"), "overflow");
+        let rejected = lanes.hold(overflow.clone());
+        assert_eq!(rejected, Err(overflow));
+        assert_eq!(lanes.queued("A").len(), MAX_COMPRESS_LANE_FRAMES);
+        assert_eq!(lanes.release("A").len(), MAX_COMPRESS_LANE_FRAMES);
+        assert!(!lanes.hold_test(LaneFrame::frame(
+            "prompt.submit",
+            Some("A"),
+            "after-release",
+        )));
+        assert!(lanes.hold_test(LaneFrame::compress("A", "next-compress")));
     }
 }

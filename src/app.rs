@@ -280,6 +280,21 @@ impl Environment {
         Ok((runtime, cron_agent))
     }
 
+    /// Configuration for the dedicated background cron agent.
+    ///
+    /// Scheduled jobs are non-interactive, so they can never inherit the
+    /// operator's interactive `Yolo` mode: `Yolo` makes the engine auto-allow
+    /// gated tool calls without consulting the attached approval handler, which
+    /// would defeat the cron agent's [`DenyAllApprovalHandler`]. Downgrade it to
+    /// [`ApprovalMode::Ask`] while leaving every other mode untouched.
+    fn cron_config(config: &HermesConfig) -> HermesConfig {
+        let mut cron_config = config.clone();
+        if cron_config.approval.mode == ApprovalMode::Yolo {
+            cron_config.approval.mode = ApprovalMode::Ask;
+        }
+        cron_config
+    }
+
     async fn build_agent_inner(
         &self,
         cli: &Cli,
@@ -375,7 +390,7 @@ impl Environment {
             .await;
             let cron_agent = AIAgent::new(
                 AgentConfig {
-                    config: config.clone(),
+                    config: Self::cron_config(&config),
                     context_window,
                     workspace_root,
                     home: self.home.clone(),
@@ -2165,8 +2180,8 @@ mod tests {
     use async_trait::async_trait;
     use hermes_browser::{CdpTransport, DesktopBackend};
     use hermes_core::{
-        HermesConfig, HermesError, HermesHome, HermesResult, Message, SecretScope, SessionId,
-        SessionMetadata, ThemeName, TokenUsage, ToolsetsConfig,
+        ApprovalMode, HermesConfig, HermesError, HermesHome, HermesResult, Message, SecretScope,
+        SessionId, SessionMetadata, ThemeName, TokenUsage, ToolsetsConfig,
     };
     use hermes_storage::StateStore;
     use hermes_tui::AppState;
@@ -2200,12 +2215,33 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
     fn write_test_web_dist(path: &std::path::Path) {
         std::fs::create_dir_all(path).unwrap();
         std::fs::write(path.join("index.html"), "<html></html>").unwrap();
+    }
+
+    #[test]
+    fn cron_config_downgrades_yolo_without_mutating_the_interactive_config() {
+        let mut interactive = HermesConfig::default();
+        interactive.approval.mode = ApprovalMode::Yolo;
+
+        let cron = super::Environment::cron_config(&interactive);
+
+        assert_eq!(cron.approval.mode, ApprovalMode::Ask);
+        assert_eq!(interactive.approval.mode, ApprovalMode::Yolo);
+
+        for mode in [ApprovalMode::Ask, ApprovalMode::Safe, ApprovalMode::Smart] {
+            interactive.approval.mode = mode;
+            assert_eq!(
+                super::Environment::cron_config(&interactive).approval.mode,
+                mode,
+                "non-Yolo cron modes must pass through unchanged"
+            );
+        }
     }
 
     #[test]

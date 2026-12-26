@@ -6114,6 +6114,10 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let temp = tempfile::tempdir().unwrap();
+        // The temp root is an ancestor of every fixture entry. A permissive
+        // process umask makes it group-writable, which the safety checks below
+        // reject before they even reach the fixture file.
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             current_unix_uid(),
             Some(fs::metadata(temp.path()).unwrap().uid())

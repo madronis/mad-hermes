@@ -16,7 +16,7 @@ use hermes_agent::{
 use hermes_core::{
     ApprovalMode, DEFAULT_PROFILE, GatewayConfig, HermesConfig, HermesError, HermesHome,
     HermesResult, McpServerConfig, Message, Role, SecretScope, SessionId, SessionMetadata,
-    ThemeName, validate_profile_name,
+    ThemeName, validate_profile_name, visible_turn_started_at,
 };
 use hermes_cron::{
     CronExpr, CronScheduler, DeliveryQueue, JobExecutor, MissedRunPolicy, parse_schedule_input,
@@ -1344,6 +1344,11 @@ fn render_session_export(
                     "created_at": format_time(session.created_at),
                     "updated_at": format_time(session.updated_at),
                     "message_count": session.message_count,
+                    "turn_started_at": visible_turn_started_at(
+                        session.turn_started_at,
+                        session.updated_at,
+                        now_epoch_seconds(),
+                    ),
                 },
                 "messages": messages,
             });
@@ -1383,6 +1388,12 @@ fn require_session(
     store
         .get_session(id)?
         .ok_or_else(|| HermesError::NotFound(format!("session {id}")))
+}
+
+fn now_epoch_seconds() -> f64 {
+    let now = OffsetDateTime::now_utc();
+    time::Duration::seconds(now.unix_timestamp()).as_seconds_f64()
+        + f64::from(now.nanosecond()) / 1_000_000_000.0
 }
 
 /// Approximate serialized footprint of one transcript message.
@@ -4612,6 +4623,22 @@ fn gateway_turn_controls(store: &Arc<StateStore>) -> Arc<TurnControls> {
     Arc::new(TurnControls::with_store_compression_hold(Arc::clone(store)))
 }
 
+/// Build the live gateway cron scheduler with the same executor used by its
+/// dispatch loop, so manual dashboard runs share one production execution path.
+fn build_gateway_cron_scheduler(
+    store: Arc<StateStore>,
+    home: &HermesHome,
+    secrets: SecretScope,
+    delivery_queue: Arc<DeliveryQueue>,
+    executor: Arc<dyn JobExecutor>,
+) -> HermesResult<CronScheduler> {
+    Ok(CronScheduler::new(store, 4, MissedRunPolicy::RunOnce)?
+        .with_hermes_home(home)
+        .with_secret_scope(secrets)
+        .with_delivery_queue(delivery_queue)
+        .with_executor(executor))
+}
+
 async fn serve_gateway_loaded(
     cli: &Cli,
     bind: Option<&str>,
@@ -4645,12 +4672,17 @@ async fn serve_gateway_loaded(
     );
     let platform_outbox =
         PlatformOutbox::from_secret_scope(environment.secrets.as_ref())?.map(Arc::new);
-    let cron = Arc::new(
-        CronScheduler::new(Arc::clone(&runtime.store), 4, MissedRunPolicy::RunOnce)?
-            .with_hermes_home(&environment.home)
-            .with_secret_scope((*environment.secrets).clone())
-            .with_delivery_queue(Arc::clone(&delivery_queue)),
-    );
+    // The exact executor the cron pump uses must also be attached to the shared
+    // scheduler so `POST /api/jobs/{id}/run` reuses the live cron agent instead
+    // of failing with a missing-executor error.
+    let cron_executor: Arc<dyn JobExecutor> = Arc::new(AgentJobExecutor::new(&runtime, cron_agent));
+    let cron = Arc::new(build_gateway_cron_scheduler(
+        Arc::clone(&runtime.store),
+        &environment.home,
+        (*environment.secrets).clone(),
+        Arc::clone(&delivery_queue),
+        Arc::clone(&cron_executor),
+    )?);
     let (pairing_secret, pairing) = resolve_gateway_pairing(environment)?;
     let coordinator = Arc::new(SessionTurnCoordinator::new());
     let controls = gateway_turn_controls(&runtime.store);
@@ -4727,7 +4759,7 @@ async fn serve_gateway_loaded(
     });
     let cron_task = tokio::spawn(run_gateway_cron_loop(
         cron,
-        Arc::new(AgentJobExecutor::new(&runtime, cron_agent)),
+        cron_executor,
         delivery_queue,
         platform_outbox,
         shutdown_rx.clone(),
@@ -4845,7 +4877,7 @@ const CRON_PLATFORM_DELIVERY_SHUTDOWN_HEADROOM: Duration = Duration::from_secs(1
 /// and the pump can mark the item delivered before its join deadline expires.
 async fn run_gateway_cron_loop(
     cron: Arc<CronScheduler>,
-    executor: Arc<AgentJobExecutor>,
+    executor: Arc<dyn JobExecutor>,
     delivery_queue: Arc<DeliveryQueue>,
     platform_outbox: Option<Arc<PlatformOutbox>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -6518,6 +6550,46 @@ mod cli_parity_tests {
         }
     }
 
+    #[tokio::test]
+    async fn gateway_cron_scheduler_attaches_the_live_executor_for_manual_runs() {
+        let (_dir, home, store) = seed_test_profile();
+        let queue = Arc::new(DeliveryQueue::open(&home.root().join("delivery-queue")).unwrap());
+        let executor: Arc<dyn JobExecutor> = Arc::new(StubCronExecutor {
+            reply: "ok".to_owned(),
+        });
+        let scheduler = super::build_gateway_cron_scheduler(
+            store,
+            &home,
+            SecretScope::in_memory(),
+            queue,
+            executor,
+        )
+        .unwrap();
+        let job = scheduler
+            .create_job("manual", "* * * * *", "run now", "cli", None)
+            .unwrap();
+
+        let run = scheduler.run_now(&job.id).await.unwrap();
+
+        assert_eq!(run.status, "success");
+        assert!(
+            run.summary.contains("completed"),
+            "{summary}",
+            summary = run.summary
+        );
+        assert_eq!(
+            scheduler
+                .list_jobs()
+                .unwrap()
+                .into_iter()
+                .find(|stored| stored.id == job.id)
+                .unwrap()
+                .last_status
+                .as_deref(),
+            Some("success")
+        );
+    }
+
     fn seed_test_profile() -> (tempfile::TempDir, HermesHome, Arc<StateStore>) {
         let dir = tempfile::tempdir().unwrap();
         let home = HermesHome::resolve(Some(dir.path()), Some(PROFILE_NAME)).unwrap();
@@ -6552,6 +6624,7 @@ mod cli_parity_tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
     }
@@ -9488,6 +9561,7 @@ mod wave34_security_tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
     }

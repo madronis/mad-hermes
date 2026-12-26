@@ -11,6 +11,8 @@
 //!   Whisper CLI transports;
 //! - [`voice`] - push-to-talk, wake-word, and continuous session state with
 //!   sentence-aware streaming TTS chunking and redacted transcript export;
+//! - [`wake_word`] - built-in openWakeWord model arming and custom TFLite model
+//!   validation that names the exact broken wake setting;
 //! - [`generation`] - image/video generation traits with OpenAI, FAL queue, and
 //!   SSRF-hardened result downloads;
 //! - [`tools`] - the model-facing `speak`, `transcribe`, `image_generation`, and
@@ -40,6 +42,7 @@ pub mod tools;
 pub mod tts;
 pub mod video_controls;
 pub mod voice;
+pub mod wake_word;
 
 mod http;
 mod process;
@@ -82,6 +85,12 @@ pub use video_controls::{
 pub use voice::{
     DEFAULT_TTS_CHUNK_CHARS, MAX_TRANSCRIPT_EXPORT_BYTES, MAX_VOICE_TURN_CHARS, VoiceMode,
     VoiceModeController, VoiceRole, VoiceSessionState, VoiceTurn, split_tts_sentences,
+};
+pub use wake_word::{
+    BUILTIN_OPENWAKEWORD_MODELS, BUNDLED_MODEL_ALIASES, DEFAULT_WAKE_WORD_MODEL,
+    MAX_WAKE_MODEL_BYTES, MIN_WAKE_MODEL_BYTES, WakeWordConfigError, WakeWordInitialization,
+    WakeWordModelPlan, WakeWordSetting, WakeWordSettings, initialize_wake_word,
+    initialize_wake_word_with, resolve_wake_word_model, resolve_wake_word_model_with,
 };
 
 /// Crate semantic version string.
@@ -289,7 +298,17 @@ mod tests {
     }
 
     fn tiny_png() -> Vec<u8> {
-        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        // PNG signature followed by a valid 1x1 IHDR chunk and test payload.
+        let mut bytes = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // signature
+            0x00, 0x00, 0x00, 0x0D, // IHDR length = 13
+            b'I', b'H', b'D', b'R', // IHDR type
+            0x00, 0x00, 0x00, 0x01, // width = 1
+            0x00, 0x00, 0x00, 0x01, // height = 1
+            0x08, 0x02, 0x00, 0x00,
+            0x00, // 8-bit RGB, deflate, standard filter, non-interlaced
+            0x90, 0x77, 0x53, 0xDE, // IHDR CRC-32
+        ];
         bytes.extend_from_slice(b"hermes-test-image-payload");
         bytes
     }

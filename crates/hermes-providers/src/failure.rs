@@ -451,7 +451,7 @@ fn parse_http_status(message: &str) -> Option<u16> {
     (100..=599).contains(&code).then_some(code)
 }
 
-const CONTEXT_OVERFLOW_PATTERNS: [&str; 8] = [
+const CONTEXT_OVERFLOW_PATTERNS: [&str; 10] = [
     "context length",
     "context window",
     "maximum context",
@@ -460,6 +460,12 @@ const CONTEXT_OVERFLOW_PATTERNS: [&str; 8] = [
     "request_too_large",
     "payload too large",
     "prompt is too long",
+    // Some gateways reject an oversized prompt as "Input too long: model
+    // context limit 1048576 tokens exceeded" or "This text request is too
+    // large for the model's configured input limit". Both are a request-size
+    // overflow that compaction clears, never a malformed request.
+    "input too long: model context limit",
+    "configured input limit",
 ];
 
 const RESPONSE_SIZE_PREFIX_EXCLUSIONS: [&str; 6] = [
@@ -1363,6 +1369,34 @@ mod tests {
                 "request failed: operation timed out".to_owned()
             )),
             ProviderFailureClass::Timeout
+        );
+    }
+
+    #[test]
+    fn input_limit_rejections_compress_instead_of_failing_as_format_errors() {
+        let cases = [
+            "Error code: 400 - [BadRequestError] Input too long: model context limit 1048576 tokens exceeded",
+            "Error code: 400 - This text request is too large for the model's configured input limit.",
+        ];
+        for message in cases {
+            let wire = format!("HTTP 400: {message}");
+            assert_eq!(
+                ProviderFailureClass::from_provider_error(&ProviderError::Http(wire.clone())),
+                ProviderFailureClass::ContextOverflow,
+                "{wire}"
+            );
+            // A status-less transport message with the same wording classifies the same way.
+            assert_eq!(
+                ProviderFailureClass::from_agent_error(&HermesError::Provider(message.to_owned())),
+                Some(ProviderFailureClass::ContextOverflow),
+                "{message}"
+            );
+        }
+        // Any other 400 stays a format error.
+        let wire = "HTTP 400: Error code: 400 - unsupported parameter: 'temperature'";
+        assert_eq!(
+            ProviderFailureClass::from_provider_error(&ProviderError::Http(wire.to_owned())),
+            ProviderFailureClass::Format
         );
     }
 

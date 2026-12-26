@@ -1394,6 +1394,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_prices_the_whole_prompt_when_the_gateway_leaves_cache_out() {
+        // An OpenAI-compatible gateway reports the uncached input alone as
+        // prompt_tokens and the real sum as total_tokens.
+        let response = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "answer"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 60_000,
+                "completion_tokens": 100,
+                "total_tokens": 110_100,
+                "prompt_tokens_details": {"cached_tokens": 50_000}
+            }
+        });
+        let server = spawn_server("/v1/chat/completions", vec![json_reply(response)]).await;
+        let provider = openai(&server, &["sk-exclusive-cache-abcdefghijklmnop"]);
+        let result = provider.complete(&request(false), None).await.unwrap();
+        assert_eq!(result.message.content, "answer");
+        assert_eq!(result.usage.input_tokens, 110_000);
+        assert_eq!(result.usage.cache_read_tokens, 50_000);
+        assert_eq!(result.usage.output_tokens, 100);
+        assert_eq!(result.usage.total(), 110_100);
+    }
+
+    #[tokio::test]
     async fn openai_preserves_tool_result_id_and_name() {
         let server =
             spawn_server("/v1/chat/completions", vec![json_reply(openai_json("ok"))]).await;

@@ -19,6 +19,15 @@ pub const MAX_CRON_EXPR_BYTES: usize = 1024;
 
 /// A parsed UTC cron expression.
 ///
+/// # Time zones and DST
+///
+/// Occurrence evaluation is intentionally UTC-only. UTC has no daylight-saving
+/// transitions, so every scheduled minute exists exactly once and no occurrence
+/// is skipped or repeated when a named zone changes its offset. Callers that
+/// present named-zone wall-clock schedules resolve that zone in the host
+/// backend and pass the resulting UTC instants to this engine; this crate does
+/// not carry a timezone database.
+///
 /// Five-field expressions use the order `minute hour day-of-month month
 /// day-of-week`. Day-of-week values run from `0` through `7`, where both `0`
 /// and `7` denote Sunday. The accepted `every Nm`, `every Nh`, and `every Nd`
@@ -740,5 +749,75 @@ mod tests {
         assert_eq!(next.day(), 30);
         assert_eq!(next.hour(), 12);
         assert_eq!(next.minute(), 1);
+    }
+
+    #[test]
+    fn utc_engine_is_stable_across_dst_offset_changes() {
+        let expression = CronExpr::parse("* * * * *").unwrap();
+
+        // 01:30 at UTC-05:00 is 06:30 UTC on the spring-forward date. The
+        // every-minute expression advances one real UTC minute, including
+        // through the 07:00 UTC instant that replaces the nonexistent 02:00
+        // local hour.
+        let spring_date = Date::from_calendar_date(2026, Month::March, 8).unwrap();
+        let spring_time = Time::from_hms(1, 30, 0).unwrap();
+        let spring = OffsetDateTime::new_in_offset(
+            spring_date,
+            spring_time,
+            UtcOffset::from_hms(-5, 0, 0).unwrap(),
+        );
+        assert_eq!(spring, utc(2026, 3, 8, 6, 30));
+        assert_eq!(
+            expression.next_after(spring),
+            Some(utc(2026, 3, 8, 6, 31)),
+            "a fixed-offset input must advance on the absolute UTC minute"
+        );
+        assert_eq!(
+            expression.next_after(utc(2026, 3, 8, 6, 59)),
+            Some(utc(2026, 3, 8, 7, 0)),
+            "the spring-forward transition must not skip a UTC occurrence"
+        );
+        assert_eq!(
+            expression.next_after(utc(2026, 3, 8, 7, 0)),
+            Some(utc(2026, 3, 8, 7, 1)),
+            "the first post-transition minute must remain continuous"
+        );
+
+        // 01:30 at UTC-04:00 is 05:30 UTC on the fall-back date. Both
+        // occurrences of the repeated local 01:30 map to distinct exact UTC
+        // minutes, and the 06:00 UTC transition neither stalls nor duplicates
+        // an occurrence.
+        let fall_date = Date::from_calendar_date(2026, Month::November, 1).unwrap();
+        let fall = OffsetDateTime::new_in_offset(
+            fall_date,
+            spring_time,
+            UtcOffset::from_hms(-4, 0, 0).unwrap(),
+        );
+        let repeated = OffsetDateTime::new_in_offset(
+            fall_date,
+            spring_time,
+            UtcOffset::from_hms(-5, 0, 0).unwrap(),
+        );
+        assert_eq!(fall, utc(2026, 11, 1, 5, 30));
+        assert_eq!(
+            expression.next_after(fall),
+            Some(utc(2026, 11, 1, 5, 31)),
+            "DST offset changes must not stall or duplicate UTC occurrences"
+        );
+        assert_eq!(
+            expression.next_after(repeated),
+            Some(utc(2026, 11, 1, 6, 31)),
+            "the repeated local hour must map to its own UTC occurrence"
+        );
+        assert_eq!(
+            expression.next_after(utc(2026, 11, 1, 5, 59)),
+            Some(utc(2026, 11, 1, 6, 0)),
+            "the fall-back transition must keep the UTC minute sequence intact"
+        );
+        assert_eq!(
+            expression.next_after(utc(2026, 11, 1, 6, 0)),
+            Some(utc(2026, 11, 1, 6, 1)),
+            "the first repeated local minute must not stall UTC evaluation"
+        );
     }
 }

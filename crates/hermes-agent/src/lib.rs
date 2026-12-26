@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checkpoints;
+pub mod compaction;
 pub mod compaction_state;
 pub mod compaction_wait;
 pub mod compressor;
@@ -20,6 +21,7 @@ pub mod fanout_outcomes;
 pub mod hooks;
 pub mod image_replay;
 pub mod inline_images;
+pub mod intent_ack;
 pub mod interceptor;
 pub mod memory_delta;
 pub mod model_guidance;
@@ -31,6 +33,8 @@ pub mod prompt;
 pub mod prompt_cache_miss;
 pub mod receipts;
 pub mod redact_structured;
+pub mod reset_instant;
+mod session_activity;
 pub mod stream_fence;
 mod tool_runtime;
 pub mod trajectory;
@@ -39,12 +43,25 @@ mod turn_loop_errors;
 pub mod turn_policy;
 pub mod turn_retry_receipt;
 pub mod usage_anchor;
+pub mod usage_window;
 
 /// Compatibility spelling for callers that name the clip replay module.
 pub use image_replay as clip_replay;
 
 pub use checkpoints::{
     CheckpointDiff, CheckpointInfo, CheckpointManager, DEFAULT_MAX_CHECKPOINTS, undo_hint,
+};
+pub use compaction::{
+    CompactionEngineAdapter, CompactionOutcome, CompactionPolicy, CompactionReport,
+    CompactionSession, CutWindow, DEFAULT_IMAGE_COST, EngineResult, FALLBACK_CONTEXT_LENGTH, Guard,
+    GuardDecision, GuardSnapshot, MANUAL_MIN_MESSAGES, MIN_CONTEXT, MIN_SUMMARY_TOKENS,
+    MIN_TRIGGER_RATIO, RowKind, SMALL_WINDOW, SMALL_WINDOW_RATIO, SUMMARY_CEILING,
+    SUMMARY_FAILURE_COOLDOWN_SECONDS, TAIL_CAP, TAIL_FLOOR, TAIL_SHARE, Trigger, TriggerClass,
+    align_boundary_backward, align_boundary_forward, block_reason, classify_message, classify_row,
+    compute_tail_budget, compute_threshold, evaluate_local, find_last_assistant,
+    find_last_assistant_idx, find_last_user_idx, is_real_user_message, is_real_user_row,
+    is_real_user_turn, is_summary_carrier, is_tripped, real_user_indices_desc, sanitize_tool_pairs,
+    stated_window, trigger_class, walk_tail_budget,
 };
 pub use compaction_state::{
     ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
@@ -114,6 +131,10 @@ pub use inline_images::{
     INLINE_IMAGE_FILE_LIMIT_MIB, InlineImageFallbackCache, MAX_INLINE_IMAGE_BASE64_BYTES,
     prepare_inline_images,
 };
+pub use intent_ack::{
+    IntentAckContinuationMode, intent_ack_continuation_mode, looks_like_codex_intermediate_ack,
+    trailing_continue_intent, waits_on_user,
+};
 pub use interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, DenyAllApprovalHandler,
     NoopToolInterceptor, ToolInterceptor,
@@ -152,6 +173,10 @@ pub use redact_structured::{
     MIN_BASE64_RUN, omit_base64, omit_base64_in_place, omit_base64_runs, redact_structured,
     redact_structured_with_secrets,
 };
+pub use reset_instant::{
+    reset_delay_from_message, reset_instant_from_message, reset_instant_from_message_in_zone,
+    reset_instant_from_message_now,
+};
 pub use stream_fence::{
     DroppedCallbackEntry, MAX_DELIVERED_COMMENTARY_TEXTS, MAX_DROPPED_CALLBACK_AUDIT,
     MAX_DROPPED_CALLBACK_COUNT, SharedStreamDeliveryFence, StreamCallback, StreamDeliveryFence,
@@ -181,6 +206,10 @@ pub use turn_retry_receipt::{
 pub use usage_anchor::{
     UsageAnchor, anchor_matches, anchored_context_tokens, capture_usage_anchor, persisted_value,
     release_discarded_reply, repriced_usage_anchor, restore_persisted, unpriced_delta,
+};
+pub use usage_window::{
+    ClassifiedUsageWindow, UsageWindowFallbackDecision, UsageWindowRouteFacts,
+    classify_usage_window_402, fallback_on_usage_window, route_usage_window_fallback_with_reader,
 };
 
 /// Crate version string.

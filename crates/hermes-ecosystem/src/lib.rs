@@ -35,7 +35,13 @@ pub use importer::{
     ImportOptions, ImportPlan, ImportSource, PythonSessionImportReport, import_python_sessions,
 };
 pub use kanban::{
-    KanbanBoard, KanbanCard, KanbanCardPatch, KanbanColumn, KanbanPriority, KanbanStore, KanbanTool,
+    DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS, DEFAULT_RATE_LIMIT_MAX_COOLDOWN_SECONDS,
+    DEFAULT_RATE_LIMIT_RESET_MAX_SECONDS, DEFAULT_WORKER_LOG_TAIL_BYTES, FileKanbanLogSource,
+    KanbanBoard, KanbanCard, KanbanCardPatch, KanbanColumn, KanbanHoldReason, KanbanLogSource,
+    KanbanPriority, KanbanQuotaGuard, KanbanQuotaTask, KanbanRoute, KanbanRouteSnapshot, KanbanRun,
+    KanbanRunMetadata, KanbanRunOutcome, KanbanStore, KanbanTool, KanbanUnblock,
+    KanbanWorkerResult, MAX_QUOTA_MESSAGE_CHARS, MAX_QUOTA_STREAK_RUNS, MAX_WORKER_LOG_TAIL_BYTES,
+    SCHEDULED_WAKE_REASON, parse_quota_reset_hint, read_worker_log_from_offset,
 };
 pub use oauth::{
     AuthorizationRequest, DeviceCodeResponse, LEGACY_MCP_CIMD_CLIENT_METADATA_URL,
@@ -136,9 +142,10 @@ pub use plugins::{
     PLUGIN_CATALOG_RESERVED_ENTRY_NAME, PLUGIN_HOOK_POLICIES, PluginCapability, PluginGuard,
     PluginHookIsolation, PluginHookPolicy, PluginLockEntry, PluginLockFile, PluginManager,
     PluginManifest, PluginPackageScope, PluginSweepCoordinator, audit_plugin_hook_isolation,
-    hosted_ctx_call_is_served, hosted_ctx_method_is_registration, is_plugin_catalog_removed_file,
-    plugin_hook_policy, validate_plugin_catalog_entry_file_name,
-    validate_plugin_catalog_entry_name, validate_plugin_hook_registration,
+    hosted_ctx_call_is_served, hosted_ctx_method_is_registration, installed_commit_from_source_dir,
+    is_plugin_catalog_removed_file, normalize_installed_commit, plugin_hook_policy,
+    validate_plugin_catalog_entry_file_name, validate_plugin_catalog_entry_name,
+    validate_plugin_hook_registration,
 };
 pub use revocation_feed::{
     LIVE_REVOCATION_URLS, MAX_REVOCATION_FEED_BYTES, REVOCATION_FAILURE_MARKER, RevocationRefresh,

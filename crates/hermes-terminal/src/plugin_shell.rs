@@ -31,6 +31,41 @@ pub const SANDBOX_KILL_WAIT: Duration = Duration::from_secs(5);
 const CONTROL_POLL: Duration = Duration::from_millis(10);
 const CWD_MARKER: &str = "__HERMES_PLUGIN_CWD_";
 
+/// Process filesystem the launch scripts read process state from. It exists
+/// on Linux and on the Bash environments of other systems that provide one;
+/// everywhere else the scripts fall back to `ps`.
+const PROCFS_ROOT: &str = "/proc";
+
+/// Random value binding one launch's PID record and working-directory report
+/// to that launch alone.
+///
+/// Every value comes from the operating system's cryptographic generator, so
+/// nothing a command prints can anticipate it. The launch script carries the
+/// token in its own text, which puts it in the launching shell's command
+/// line; the stop script accepts a PID only when that command line still
+/// holds the token, so a tampered record cannot redirect a stop at any
+/// process this shell did not start. The working-directory report repeats the
+/// token on both sides of its payload and is accepted only once per command,
+/// so a command cannot forge or duplicate it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchToken(String);
+
+impl LaunchToken {
+    fn new() -> Self {
+        Self(uuid::Uuid::new_v4().simple().to_string())
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `prefix` and `suffix` enclosing a working-directory report payload.
+    fn cwd_delimiters(&self) -> (String, String) {
+        let delimiter = format!("{CWD_MARKER}{}", self.0);
+        (delimiter.clone(), delimiter)
+    }
+}
+
 /// A backend reached through a local argv prefix.
 pub trait ShellBackend: Send + Sync {
     /// Local words that execute their remainder in this sandbox.
@@ -145,6 +180,7 @@ struct ProcessRecord {
     teardown: Teardown,
     service: bool,
     stopping: bool,
+    launch_token: LaunchToken,
 }
 
 #[derive(Debug, Default)]
@@ -482,7 +518,7 @@ impl PrefixedShell {
             ))
             .to_string_lossy()
             .into_owned();
-        let command = self.wrap_command(req, &cwd, &readiness)?;
+        let (command, launch_token) = self.wrap_command(req, &cwd, &readiness)?;
         let mut argv = execute.prefix.clone();
         argv.push("bash".to_owned());
         if !self.snapshot_ready.load(Ordering::Acquire) {
@@ -496,6 +532,7 @@ impl PrefixedShell {
                 teardown: kill.clone(),
                 service: false,
                 stopping: false,
+                launch_token: launch_token.clone(),
             },
         )?;
         self.supervisor.refuse_if_closing()?;
@@ -528,9 +565,9 @@ impl PrefixedShell {
         let mut output = output?;
         self.snapshot_ready.store(true, Ordering::Release);
         if !output.timed_out && output.exit_code != 130 {
-            self.update_cwd(&mut output.stdout);
+            self.update_cwd(&mut output.stdout, &launch_token);
         } else {
-            strip_cwd_marker(&mut output.stdout);
+            strip_cwd_marker(&mut output.stdout, &launch_token);
         }
         if let Some((requested, used)) = cwd.fallback {
             if let Ok(mut current) = self.current_cwd.lock() {
@@ -560,7 +597,7 @@ impl PrefixedShell {
             .join(format!(".hermes-svc-{}.pid", uuid::Uuid::new_v4().simple()))
             .to_string_lossy()
             .into_owned();
-        let body = self.wrap_command(req, &cwd, &readiness)?;
+        let (body, launch_token) = self.wrap_command(req, &cwd, &readiness)?;
         let mut argv = execute.prefix.clone();
         argv.extend(["bash".to_owned(), "-c".to_owned(), body]);
         launch.attach(
@@ -570,6 +607,7 @@ impl PrefixedShell {
                 teardown: kill,
                 service: true,
                 stopping: false,
+                launch_token,
             },
         )?;
         self.supervisor.refuse_if_closing()?;
@@ -664,12 +702,14 @@ impl PrefixedShell {
             })
     }
 
+    /// Wrap a command in the bookkeeping script, returning the script and the
+    /// token binding its PID record and working-directory report to it.
     fn wrap_command(
         &self,
         req: &ExecRequest,
         cwd: &WorkingDirectory,
         pidfile: &str,
-    ) -> HermesResult<String> {
+    ) -> HermesResult<(String, LaunchToken)> {
         if cwd.used.to_string_lossy().contains(['\n', '\r', '\0']) {
             return Err(HermesError::Validation(
                 "working directory must not contain control characters".to_owned(),
@@ -680,7 +720,8 @@ impl PrefixedShell {
         let snapshot_path = shell_path(&self.snapshot);
         let snap = shell_quote(&snapshot_path);
         let tmp = shell_quote(&format!("{snapshot_path}.tmp.XXXXXX"));
-        let marker = format!("{CWD_MARKER}{}", uuid::Uuid::new_v4().simple());
+        let launch_token = LaunchToken::new();
+        let (report_prefix, report_suffix) = launch_token.cwd_delimiters();
         let mut parts = Vec::new();
         if self.snapshot_ready.load(Ordering::Acquire) {
             parts.push(format!(
@@ -694,7 +735,7 @@ impl PrefixedShell {
                 "builtin eval \"{}\"",
                 declared_exports_scan(&self.options.declared_secrets, DECLARED_UNSET)
             ));
-            parts.push(format!("source {snap} >/dev/null 2>&1 || true"));
+            parts.push(format!("builtin source {snap} >/dev/null 2>&1 || true"));
             parts.push("builtin eval \"$__hermes_keep\"; builtin unset __hermes_keep".to_owned());
         }
         parts.push(
@@ -703,22 +744,29 @@ impl PrefixedShell {
         );
         parts.push("export GIT_PAGER=\"${GIT_PAGER:-cat}\" PAGER=\"${PAGER:-cat}\"".to_owned());
         parts.push(format!("builtin cd -- {quoted_cwd} || exit 126"));
-        parts.push(format!("eval '{escaped}'"));
+        parts.push(format!("builtin eval '{escaped}'"));
         parts.push("__hermes_ec=$?".to_owned());
-        parts.push("umask 077".to_owned());
+        parts.push("builtin umask 077".to_owned());
         if self.options.persistent {
             parts.push(format!(
                 "__hermes_snap_tmp=$(mktemp {tmp}) && {{ {{ {}; }} > \"$__hermes_snap_tmp\" && mv -f \"$__hermes_snap_tmp\" {snap}; }} 2>/dev/null || rm -f \"$__hermes_snap_tmp\" 2>/dev/null || true",
                 snapshot_dump(&self.options.declared_secrets)
             ));
         }
-        parts.push(format!("printf '\\n{marker}%s{marker}\\n' \"$(pwd -P)\""));
+        // The report runs after the command inside the same subshell, so it
+        // names the directory the command left behind. Both commands are
+        // forced to the shell's own builtins: functions and disabled builtins
+        // a command left behind cannot answer in their place.
+        parts.push(format!(
+            "builtin printf '\\n%s%s%s\\n' '{report_prefix}' \"$(builtin pwd -P)\" '{report_suffix}'"
+        ));
         parts.push("exit $__hermes_ec".to_owned());
-        Ok(record_exec_group(&parts.join("\n"), pidfile))
+        let script = record_exec_group(&parts.join("\n"), pidfile, &launch_token);
+        Ok((script, launch_token))
     }
 
-    fn update_cwd(&self, stdout: &mut String) {
-        if let Some(cwd) = take_cwd_marker(stdout)
+    fn update_cwd(&self, stdout: &mut String, launch_token: &LaunchToken) {
+        if let Some(cwd) = take_cwd_marker(stdout, launch_token)
             && let Ok(mut current) = self.current_cwd.lock()
         {
             *current = cwd;
@@ -789,28 +837,148 @@ async fn kill_record(record: &ProcessRecord, timeout: Duration) -> HermesResult<
 }
 
 fn kill_record_sync(record: &ProcessRecord, deadline: Instant) -> HermesResult<()> {
-    let script = if record.service {
-        service_stop_script(&record.readiness)
-    } else {
-        exec_group_kill_script(&record.readiness)
-    };
+    let script = launch_stop_script(&record.readiness, &record.launch_token);
     run_control_sync(&record.teardown, &script, deadline)
 }
 
-fn exec_group_kill_script(pidfile: &str) -> String {
-    let quoted = shell_quote(&shell_path(Path::new(pidfile)));
-    format!(
-        ": 2>/dev/null > {quoted}.stop; p=$(cat {quoted} 2>/dev/null); [ -n \"$p\" ] || exit 0; rm -f {quoted} {quoted}.stop; g=$(ps -o pgid= -p \"$p\" 2>/dev/null | tr -d \" \"); t=-${{g:-$p}}; kill -TERM -- \"$t\" 2>/dev/null || {{ t=$p; kill -TERM \"$t\" 2>/dev/null; }} || exit 0; for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- \"$t\" 2>/dev/null || exit 0; sleep 0.1; done; kill -KILL -- \"$t\" 2>/dev/null; exit 0"
+/// Stop the launch that wrote `pidfile`, and nothing else.
+///
+/// The record lives in a directory sandbox commands can write to, so every
+/// field in it is treated as hostile. The script only ever signals a process
+/// that is still provably the launch this shell started:
+///
+/// - the PID is digits only, has no leading zero, and is greater than `1`,
+///   so neither `-1` (every process the caller may signal), `0` (the
+///   caller's own process group), nor a negative or malformed value can be
+///   derived from the record;
+/// - the process command line still carries the launch token, which only a
+///   shell started with this launch's script has; a record pointed at any
+///   other live process fails here;
+/// - when the record carries the process start time, the process must still
+///   report that same value, so a PID the kernel handed to a new process is
+///   never mistaken for the launch;
+/// - the whole process group is signalled only when the group is greater
+///   than `1` and is not the stop script's own; otherwise only the launch's
+///   process itself is signalled.
+///
+/// Process state is first read from `procfs` through the shell's own
+/// builtins, so on a platform with a process filesystem the script depends
+/// on no external tool. Where `procfs` is missing, which is the case on
+/// macOS and the BSDs, the same checks are answered by `ps`: the command
+/// line, and the process group of the launch and of the stop script itself.
+/// `ps` is then taken from an administrator's binary directory, and only
+/// when neither holds it from the search path the launch shell itself was
+/// started with. A platform that offers neither source fails closed and
+/// signals nothing. The identity is checked again before the escalation to
+/// `SIGKILL`.
+fn launch_stop_script(pidfile: &str, launch_token: &LaunchToken) -> String {
+    launch_stop_script_with_procfs(pidfile, launch_token, Path::new(PROCFS_ROOT))
+}
+
+/// [`launch_stop_script`] reading process state from `procfs`.
+fn launch_stop_script_with_procfs(
+    pidfile: &str,
+    launch_token: &LaunchToken,
+    procfs: &Path,
+) -> String {
+    let pidfile = shell_quote(&shell_path(Path::new(pidfile)));
+    let procfs = procfs.to_string_lossy();
+    render_script(
+        LAUNCH_STOP_SCRIPT,
+        &[
+            ("__HERMES_FIELD__", PROC_STAT_FIELD),
+            ("__HERMES_TOKEN__", launch_token.as_str()),
+            ("__HERMES_PIDFILE__", pidfile.as_str()),
+            ("__HERMES_PROC__", procfs.as_ref()),
+        ],
     )
 }
 
-fn service_stop_script(pidfile: &str) -> String {
-    let quoted = shell_quote(&shell_path(Path::new(pidfile)));
-    format!(
-        "(set +e; f={quoted}; p=; t=; {{ read -r p t < \"$f\"; }} 2>/dev/null; case \"$p\" in \"\"|*[!0-9]*) p=;; esac; [ -n \"$p\" ] && [ \"$p\" -gt 1 ] 2>/dev/null || p=; if [ -n \"$p\" ] && [ -n \"$t\" ]; then c=$(cat /proc/\"$p\"/stat 2>/dev/null); c=${{c##*\\)}}; set -- $c; [ \"${{20:-}}\" = \"$t\" ] || p=; fi; if [ -n \"$p\" ]; then pkill -TERM -P $p 2>/dev/null; kill -TERM $p 2>/dev/null; fi; rm -f \"$f\")"
-    )
+/// Read one field of the `/proc/<pid>/stat` record of process `$1`.
+///
+/// `$2` is the field's number in the record itself, so `5` selects the
+/// process group and `22` the start time. The field is empty without a
+/// process filesystem.
+const PROC_STAT_FIELD: &str = r#"__hermes_field() {
+local s f=$2 i
+s=$(< "__HERMES_PROC__/$1/stat") || s=
+s=${s##*)}; set -- $s
+i=$((f - 2))
+builtin printf '%s' "${!i:-}"
+}"#;
+
+/// Body of the launch stop script; see [`launch_stop_script`].
+///
+/// Field numbers are those of `/proc/<pid>/stat` after the command name:
+/// `5` is the process group, `22` the start time.
+///
+/// The launch token opens the script, so it sits at the start of the stop
+/// script's own command line as it does for a launch.
+const LAUNCH_STOP_SCRIPT: &str = r#"# hermes-launch __HERMES_TOKEN__
+f='__HERMES_PIDFILE__'
+__HERMES_FIELD__
+__hermes_ps=
+for d in /bin /usr/bin; do
+if [ -x "$d/ps" ]; then __hermes_ps="$d/ps"; break; fi
+done
+[ -n "$__hermes_ps" ] || __hermes_ps=$(command -v ps 2>/dev/null)
+__hermes_pgid() {
+local g
+g=$(__hermes_field "$1" 5)
+if [ -z "$g" ] && [ -n "$__hermes_ps" ]; then
+g=$("$__hermes_ps" -o pgid= -p "$1" 2>/dev/null)
+g=${g// /}
+fi
+builtin printf '%s' "$g"
+}
+__hermes_valid() {
+p=; t=
+{ IFS=' ' read -r p t < "$f"; } 2>/dev/null
+case "$p" in ''|*[!0-9]*|0*) p=;; esac
+[ "$p" -gt 1 ] 2>/dev/null || p=
+[ -n "$p" ] || return 1
+case "$t" in *[!0-9]*) t=;; esac
+c=
+if [ -r "__HERMES_PROC__/$p/cmdline" ]; then
+while IFS= read -r -d '' a; do
+case "$a" in *__HERMES_TOKEN__*) c=1; break;; esac
+done < "__HERMES_PROC__/$p/cmdline"
+elif [ -n "$__hermes_ps" ]; then
+case "$("$__hermes_ps" -o command= -p "$p" 2>/dev/null)" in *__HERMES_TOKEN__*) c=1;; esac
+fi
+[ -n "$c" ] || return 1
+if [ -n "$t" ]; then
+[ "$(__hermes_field "$p" 22)" = "$t" ] || return 1
+fi
+}
+: 2>/dev/null > "$f.stop"
+if __hermes_valid; then
+g=$(__hermes_pgid "$p")
+case "$g" in ''|*[!0-9]*|0*) g=;; esac
+[ "$g" -gt 1 ] 2>/dev/null || g=
+[ "$g" = "$(__hermes_pgid "$$")" ] && g=
+if [ -n "$g" ]; then t="-$g"; else t=$p; fi
+kill -TERM -- "$t" 2>/dev/null
+n=0
+while [ "$n" -lt 10 ] && kill -0 -- "$t" 2>/dev/null; do sleep 0.1; n=$((n + 1)); done
+if kill -0 -- "$t" 2>/dev/null && __hermes_valid; then
+if [ -n "$g" ]; then t="-$g"; else t=$p; fi
+kill -KILL -- "$t" 2>/dev/null
+fi
+fi
+rm -f "$f" "$f.stop"
+exit 0"#;
+
+/// Fill a script template's placeholders with `values`.
+fn render_script(template: &str, values: &[(&str, &str)]) -> String {
+    values
+        .iter()
+        .fold(template.to_owned(), |script, (name, value)| {
+            script.replace(name, value)
+        })
 }
 
+/// Run a control script through a teardown prefix with a hard deadline.
 fn run_control_sync(teardown: &Teardown, script: &str, deadline: Instant) -> HermesResult<()> {
     if !valid_prefix(&teardown.prefix) {
         return Err(stopped_error());
@@ -824,6 +992,13 @@ fn run_control_sync(teardown: &Teardown, script: &str, deadline: Instant) -> Her
         .stderr(Stdio::null())
         .env_clear()
         .envs(teardown.client_env.iter().cloned());
+    // The stop script signals process groups. Its own group must be a fresh
+    // one, so a hostile group number can never name the group of this server.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .spawn()
         .map_err(|_| HermesError::Tool("the sandbox control command could not start".to_owned()))?;
@@ -848,10 +1023,43 @@ fn run_control_sync(teardown: &Teardown, script: &str, deadline: Instant) -> Her
     }
 }
 
-fn record_exec_group(command: &str, pidfile: &str) -> String {
+/// Wrap `command` in the launch bookkeeping that records it in `pidfile`.
+///
+/// The record holds the launching shell's PID and, where `procfs` exposes it,
+/// the process start time; the launch token opens the script, which places it
+/// in the shell's command line for [`launch_stop_script`] to require. A launch
+/// that finds its stop marker already present exits as interrupted without
+/// running the command.
+fn record_exec_group(command: &str, pidfile: &str, launch_token: &LaunchToken) -> String {
+    record_exec_group_with_procfs(command, pidfile, launch_token, Path::new(PROCFS_ROOT))
+}
+
+/// [`record_exec_group`] reading the process start time from `procfs`.
+fn record_exec_group_with_procfs(
+    command: &str,
+    pidfile: &str,
+    launch_token: &LaunchToken,
+    procfs: &Path,
+) -> String {
     let quoted = shell_quote(&shell_path(Path::new(pidfile)));
+    let procfs = procfs.to_string_lossy();
     format!(
-        "{{ echo $$ > {quoted}; }} 2>/dev/null\nif [ -e {quoted}.stop ]; then rm -f {quoted} {quoted}.stop; exit 130; fi\n(\n{command}\n)\n__hermes_exec_rc=$?\nrm -f {quoted}\nexit $__hermes_exec_rc"
+        "# hermes-launch {token}
+__hermes_start_time() {{
+local s
+s=$(< \"{procfs}/$$/stat\") || s=
+s=${{s##*)}}; set -- $s
+builtin printf '%s' \"${{20:-}}\"
+}}
+{{ builtin printf '%s %s\\n' \"$$\" \"$(__hermes_start_time)\" > {quoted}; }} 2>/dev/null
+if [ -e {quoted}.stop ]; then rm -f {quoted} {quoted}.stop; exit 130; fi
+(
+{command}
+)
+__hermes_exec_rc=$?
+rm -f {quoted}
+exit $__hermes_exec_rc",
+        token = launch_token.as_str()
     )
 }
 
@@ -897,8 +1105,62 @@ fn snapshot_dump(declared: &BTreeSet<String>) -> String {
     )
 }
 
-fn strip_cwd_marker(stdout: &mut String) {
-    let _ = take_cwd_marker(stdout);
+fn strip_cwd_marker(stdout: &mut String, launch_token: &LaunchToken) {
+    let _ = take_cwd_marker(stdout, launch_token);
+}
+
+/// Take this launch's working-directory report out of `stdout` and return it.
+///
+/// A report is a whole line holding exactly `marker token payload marker
+/// token`, where the token is the one this launch generated, and the payload
+/// is an absolute path free of control characters. The report is printed
+/// once by the launching shell after the command finishes, so a command can
+/// never suppress it. It can only add lines of the same shape, which the
+/// token makes impossible to guess, or copy the real one after reading it
+/// from the shell's command line; either way more than one matching line
+/// then exists and every one of them is dropped without a directory being
+/// reported, leaving the session directory where it was. Output the command
+/// produced without a matching line is left untouched.
+fn take_cwd_marker(stdout: &mut String, launch_token: &LaunchToken) -> Option<PathBuf> {
+    let (prefix, suffix) = launch_token.cwd_delimiters();
+    let mut reported = None;
+    let mut reports = Vec::new();
+    let mut line_start = 0_usize;
+    for line in stdout.split_inclusive('\n') {
+        let line_end = line_start.saturating_add(line.len());
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        if let Some(path) = cwd_report_payload(body, &prefix, &suffix) {
+            reported = Some(path);
+            reports.push((line_start, line_end));
+        }
+        line_start = line_end;
+    }
+    if reports.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(stdout.len());
+    let mut cursor = 0_usize;
+    for (start, end) in reports.iter().copied() {
+        cleaned.push_str(stdout.get(cursor..start).unwrap_or_default());
+        cursor = end;
+    }
+    cleaned.push_str(stdout.get(cursor..).unwrap_or_default());
+    *stdout = cleaned;
+    (reports.len() == 1).then_some(reported).flatten()
+}
+
+/// Directory named by a report line of exactly the launch's shape.
+fn cwd_report_payload(line: &str, prefix: &str, suffix: &str) -> Option<PathBuf> {
+    let payload = line
+        .strip_prefix(prefix)?
+        .strip_suffix(suffix)
+        .filter(|payload| {
+            payload.starts_with('/')
+                && !payload.contains(CWD_MARKER)
+                && !payload.chars().any(char::is_control)
+        })?;
+    cwd_payload_path(payload)
 }
 
 /// Render a native path in the spelling the sandbox's POSIX `bash` accepts.
@@ -979,41 +1241,6 @@ fn drive_letter_path<'a>(drive: &str, tail: impl Iterator<Item = &'a str>) -> Op
         drive.to_ascii_uppercase(),
         tail.join("/")
     )))
-}
-
-fn take_cwd_marker(stdout: &mut String) -> Option<PathBuf> {
-    let mut marker = None;
-    let mut line_start: usize = 0;
-    for line in stdout.split_inclusive('\n') {
-        if let Some(relative) = line.find(CWD_MARKER) {
-            marker = Some(line_start.saturating_add(relative));
-        }
-        line_start = line_start.saturating_add(line.len());
-    }
-    let prefix_start = marker?;
-    let suffix = &stdout[prefix_start..];
-    let after_prefix = suffix.strip_prefix(CWD_MARKER)?;
-    let id_and_path = after_prefix;
-    let separator = id_and_path.find(CWD_MARKER)?;
-    let payload = &id_and_path[..separator];
-    let first_slash = payload.find('/')?;
-    let path = payload.get(first_slash..)?.trim_end_matches('\r');
-    let path = cwd_payload_path(path)?;
-    let line_start = stdout
-        .get(..prefix_start)?
-        .rfind('\n')
-        .map_or(0, |index| index + 1);
-    let line_end = stdout
-        .get(prefix_start..)?
-        .find('\n')
-        .map_or(stdout.len(), |index| {
-            prefix_start.saturating_add(index).saturating_add(1)
-        });
-    let mut cleaned = String::with_capacity(stdout.len());
-    cleaned.push_str(stdout.get(..line_start).unwrap_or_default());
-    cleaned.push_str(stdout.get(line_end..).unwrap_or_default());
-    *stdout = cleaned;
-    Some(path)
 }
 
 #[cfg(test)]
@@ -1227,17 +1454,357 @@ mod tests {
         }
     }
 
+    fn report(token: &LaunchToken, payload: &str) -> String {
+        let (prefix, suffix) = token.cwd_delimiters();
+        format!("{prefix}{payload}{suffix}")
+    }
+
     #[test]
-    fn cwd_marker_is_removed_and_only_absolute_payload_is_accepted() {
+    fn cwd_report_is_taken_once_and_only_absolute_payloads_are_accepted() {
+        let token = LaunchToken::new();
         #[cfg(unix)]
         let (payload, expected) = ("/tmp/work", PathBuf::from("/tmp/work"));
         #[cfg(windows)]
         let (payload, expected) = ("/c/tmp/work", PathBuf::from("C:/tmp/work"));
-        let mut output = format!("before\n{CWD_MARKER}id{payload}{CWD_MARKER}id\n");
-        assert_eq!(take_cwd_marker(&mut output), Some(expected));
+        let mut output = format!("before\n{}\n", report(&token, payload));
+        assert_eq!(take_cwd_marker(&mut output, &token), Some(expected));
         assert_eq!(output, "before\n");
         let mut no_marker = "ordinary".to_owned();
-        assert_eq!(take_cwd_marker(&mut no_marker), None);
+        assert_eq!(take_cwd_marker(&mut no_marker, &token), None);
+        assert_eq!(no_marker, "ordinary");
+        // A report that ends the output without a newline still counts.
+        let mut last = format!("before\n{}", report(&token, payload));
+        assert!(take_cwd_marker(&mut last, &token).is_some());
+        assert_eq!(last, "before\n");
+    }
+
+    #[test]
+    fn cwd_report_cannot_be_forged_or_duplicated() {
+        let token = LaunchToken::new();
+        assert_ne!(token, LaunchToken::new());
+        assert_eq!(token.as_str().len(), 32);
+        assert!(token.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        // A report-shaped line under another token is ordinary output.
+        let other = LaunchToken::new();
+        let forged = format!("{}\n", report(&other, "/elsewhere"));
+        let mut output = forged.clone();
+        assert_eq!(take_cwd_marker(&mut output, &token), None);
+        assert_eq!(output, forged);
+
+        // A report placed ahead of the real one leaves two matching lines;
+        // neither is trusted and both are dropped.
+        let mut duplicated = format!(
+            "{}\nafter\n{}\n",
+            report(&token, "/elsewhere"),
+            report(&token, "/tmp/work")
+        );
+        assert_eq!(take_cwd_marker(&mut duplicated, &token), None);
+        assert_eq!(duplicated, "after\n");
+
+        // A report embedded in a longer line is not a report.
+        let mut inline = format!("log {}\n", report(&token, "/tmp/work"));
+        assert_eq!(take_cwd_marker(&mut inline, &token), None);
+        assert_eq!(inline, format!("log {}\n", report(&token, "/tmp/work")));
+
+        for payload in [
+            "",
+            "relative/path",
+            "/tmp/\nwork",
+            "/tmp/work\nmore",
+            "/tmp/work\u{7f}",
+        ] {
+            let mut output = format!("{}\n", report(&token, payload));
+            assert_eq!(take_cwd_marker(&mut output, &token), None, "{payload:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_exists(pid: u32) -> bool {
+        std::fs::metadata(format!("/proc/{pid}/stat")).is_ok()
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn process_exists(pid: u32) -> bool {
+        use rustix::process::{Pid, test_kill_process};
+
+        let Some(target) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+            return false;
+        };
+        test_kill_process(target).is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_start_time(pid: u32) -> String {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(19).map(str::to_owned))
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(condition(), "condition was not met before the deadline");
+    }
+
+    #[cfg(unix)]
+    fn env_teardown() -> Teardown {
+        Teardown {
+            prefix: vec!["env".to_owned()],
+            client_env: crate::bounded::try_build_clean_env(&BTreeMap::new()).unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn stop_launch(pidfile: &Path, token: &LaunchToken) {
+        stop_launch_with_procfs(pidfile, token, Path::new(PROCFS_ROOT));
+    }
+
+    /// Stop the launch recorded in `pidfile` while the script sees `procfs` as
+    /// the whole process filesystem.
+    #[cfg(unix)]
+    fn stop_launch_with_procfs(pidfile: &Path, token: &LaunchToken, procfs: &Path) {
+        let script = launch_stop_script_with_procfs(&pidfile.to_string_lossy(), token, procfs);
+        run_control_sync(
+            &env_teardown(),
+            &script,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+    }
+
+    /// Start `script` as a launch in its own process group and return its
+    /// child handle and PID.
+    #[cfg(unix)]
+    fn launch_script(script: &str) -> (std::process::Child, u32) {
+        use std::os::unix::process::CommandExt;
+
+        let mut launch = Command::new("bash");
+        launch.arg("-c").arg(script);
+        launch.process_group(0);
+        let launch = launch.spawn().unwrap();
+        let pid = launch.id();
+        (launch, pid)
+    }
+
+    #[cfg(unix)]
+    fn recorded_child_pid(record: &Path) -> u32 {
+        std::fs::read_to_string(record)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Whether `ps`, the source of process state on platforms without a
+    /// process filesystem, can be run here.
+    #[cfg(unix)]
+    fn ps_is_available() -> bool {
+        Command::new("ps")
+            .args(["-o", "pid=", "-p", &std::process::id().to_string()])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_script_without_a_process_filesystem_ends_the_launch_it_recorded() {
+        if !ps_is_available() {
+            return;
+        }
+        let directory = tempdir().unwrap();
+        let token = LaunchToken::new();
+        let pidfile = directory.path().join(".hermes-exec-noproc.pid");
+        let child_record = directory.path().join("child.pid");
+        // A directory that is not a process filesystem stands in for a
+        // platform without one: no process state can be read from it, so
+        // the script has to answer every check with ps.
+        let absent = directory.path().join("absent-procfs");
+        let command = format!(
+            "sleep 30 & builtin printf '%s' \"$!\" > {}; wait",
+            child_record.display()
+        );
+        let script =
+            record_exec_group_with_procfs(&command, &pidfile.to_string_lossy(), &token, &absent);
+        let (mut launch, launch_pid) = launch_script(&script);
+        wait_until(|| pidfile.exists() && child_record.exists());
+        // Without a process filesystem the record names no start time.
+        assert_eq!(
+            std::fs::read_to_string(&pidfile).unwrap().trim(),
+            launch_pid.to_string()
+        );
+        let child_pid = recorded_child_pid(&child_record);
+
+        stop_launch_with_procfs(&pidfile, &token, &absent);
+
+        // The launch and the child in its process group were both ended.
+        launch.wait().unwrap();
+        wait_until(|| !process_exists(child_pid));
+        assert!(!pidfile.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_script_without_a_process_filesystem_spares_unrelated_processes() {
+        let directory = tempdir().unwrap();
+        let token = LaunchToken::new();
+        let pidfile = directory.path().join(".hermes-exec-noproc-tampered.pid");
+        let absent = directory.path().join("absent-procfs");
+        let mut unrelated = Command::new("sleep").arg("30").spawn().unwrap();
+        let unrelated_pid = unrelated.id();
+
+        for record in [
+            "-1".to_owned(),
+            "0".to_owned(),
+            "1".to_owned(),
+            "abc".to_owned(),
+            // A live process that carries no launch token.
+            format!("{unrelated_pid}"),
+            // A start time no platform without a process filesystem records.
+            format!("{unrelated_pid} 12345"),
+        ] {
+            std::fs::write(&pidfile, &record).unwrap();
+            stop_launch_with_procfs(&pidfile, &token, &absent);
+            assert!(!pidfile.exists(), "record {record:?} was left behind");
+            assert!(
+                process_exists(unrelated_pid),
+                "record {record:?} stopped an unrelated process"
+            );
+        }
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_script_refuses_tampered_records_and_spares_unrelated_processes() {
+        let directory = tempdir().unwrap();
+        let token = LaunchToken::new();
+        let pidfile = directory.path().join(".hermes-exec-tampered.pid");
+        let mut unrelated = Command::new("sleep").arg("30").spawn().unwrap();
+        let unrelated_pid = unrelated.id();
+        let start_time = process_start_time(unrelated_pid);
+
+        for record in [
+            "-1".to_owned(),
+            "-1 1".to_owned(),
+            "0".to_owned(),
+            "1".to_owned(),
+            "01 5".to_owned(),
+            "abc".to_owned(),
+            "99999999999999999999999 5".to_owned(),
+            "12345 -5".to_owned(),
+            // A live process with its true start time, but no launch token.
+            format!("{unrelated_pid} {start_time}"),
+            format!("{unrelated_pid}"),
+        ] {
+            std::fs::write(&pidfile, &record).unwrap();
+            stop_launch(&pidfile, &token);
+            assert!(!pidfile.exists(), "record {record:?} was left behind");
+            assert!(
+                process_exists(unrelated_pid),
+                "record {record:?} stopped an unrelated process"
+            );
+        }
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
+
+        // A missing record is nothing to act on.
+        stop_launch(&pidfile, &token);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_script_ends_the_launch_it_recorded() {
+        use std::os::unix::process::CommandExt;
+
+        let directory = tempdir().unwrap();
+        let token = LaunchToken::new();
+        let pidfile = directory.path().join(".hermes-exec-live.pid");
+        let child_record = directory.path().join("child.pid");
+        let command = format!(
+            "sleep 30 & builtin printf '%s' \"$!\" > {}; wait",
+            child_record.display()
+        );
+        let script = record_exec_group(&command, &pidfile.to_string_lossy(), &token);
+        let mut launch = Command::new("bash");
+        launch.arg("-c").arg(&script);
+        launch.process_group(0);
+        let mut launch = launch.spawn().unwrap();
+        let launch_pid = launch.id();
+        wait_until(|| pidfile.exists() && child_record.exists());
+        let recorded = std::fs::read_to_string(&pidfile).unwrap();
+        let mut fields = recorded.split_whitespace();
+        assert_eq!(fields.next(), Some(launch_pid.to_string().as_str()));
+        assert_eq!(fields.next(), Some(process_start_time(launch_pid).as_str()));
+        let child_pid: u32 = std::fs::read_to_string(&child_record)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        stop_launch(&pidfile, &token);
+
+        launch.wait().unwrap();
+        wait_until(|| !process_exists(child_pid));
+        assert!(!pidfile.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_script_refuses_a_process_that_reused_the_recorded_pid() {
+        use std::os::unix::process::CommandExt;
+
+        let directory = tempdir().unwrap();
+        let token = LaunchToken::new();
+        let pidfile = directory.path().join(".hermes-exec-reused.pid");
+        // The process carries the launch token in its command line, as a
+        // real launch does, so only the start time can tell them apart.
+        let mut lookalike = Command::new("bash");
+        lookalike
+            .arg("-c")
+            .arg(format!("# hermes-launch {}\nsleep 30", token.as_str()));
+        lookalike.process_group(0);
+        let mut lookalike = lookalike.spawn().unwrap();
+        let lookalike_pid = lookalike.id();
+        let start_time: u64 = process_start_time(lookalike_pid).parse().unwrap();
+
+        std::fs::write(&pidfile, format!("{lookalike_pid} {}", start_time + 1)).unwrap();
+        stop_launch(&pidfile, &token);
+        assert!(
+            process_exists(lookalike_pid),
+            "a record naming another process's start time stopped that process"
+        );
+
+        std::fs::write(&pidfile, format!("{lookalike_pid} {start_time}")).unwrap();
+        stop_launch(&pidfile, &token);
+        lookalike.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn close_ends_a_running_service_through_its_record() {
+        let directory = tempdir().unwrap();
+        let backend = Arc::new(FakeBackend::env());
+        let shell = PrefixedShell::open(backend, options(directory.path())).unwrap();
+        let readiness = shell.start_process(&request("sleep 60")).await.unwrap();
+        let pidfile = Path::new(&readiness);
+        wait_until(|| pidfile.exists());
+        let recorded_pid = std::fs::read_to_string(pidfile)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+
+        shell.close().await.unwrap();
+
+        let pid: u32 = recorded_pid.parse().unwrap();
+        wait_until(|| !process_exists(pid));
     }
 
     #[test]

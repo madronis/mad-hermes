@@ -655,6 +655,26 @@ pub(super) fn dispatch_read(
     }
 }
 
+async fn run_blocking_rpc(
+    state: Arc<RuntimeState>,
+    object: Map<String, Value>,
+    operation: fn(&RuntimeState, &Map<String, Value>) -> RpcResult,
+    serialize_profile: bool,
+) -> RpcResult {
+    match tokio::task::spawn_blocking(move || {
+        let _profile_guard = serialize_profile.then(profile_lock);
+        operation(&state, &object)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err((
+            crate::ws_rpc::INTERNAL_ERROR,
+            "Blocking RPC task failed".to_owned(),
+        )),
+    }
+}
+
 pub(super) async fn dispatch_write(
     method: &str,
     object: &Map<String, Value>,
@@ -670,10 +690,24 @@ pub(super) async fn dispatch_write(
         "rollback.restore" => Some(rollback_restore(state, conn_id, object).await),
         "subagent.interrupt" => Some(subagent_interrupt(state, conn_id, object)),
         "subagent.steer" => Some(subagent_steer(state, conn_id, object)),
-        "mcp.servers.add" => Some(mcp_server_add(state, object)),
-        "mcp.servers.remove" => Some(mcp_server_remove(state, object)),
-        "mcp.servers.set_api_key" => Some(mcp_server_set_api_key(state, object)),
-        "mcp.servers.test" => Some(mcp_server_test(state, object)),
+        "mcp.servers.add" => {
+            Some(run_blocking_rpc(Arc::clone(state), object.clone(), mcp_server_add, true).await)
+        }
+        "mcp.servers.remove" => {
+            Some(run_blocking_rpc(Arc::clone(state), object.clone(), mcp_server_remove, true).await)
+        }
+        "mcp.servers.set_api_key" => Some(
+            run_blocking_rpc(
+                Arc::clone(state),
+                object.clone(),
+                mcp_server_set_api_key,
+                true,
+            )
+            .await,
+        ),
+        "mcp.servers.test" => {
+            Some(run_blocking_rpc(Arc::clone(state), object.clone(), mcp_server_test, false).await)
+        }
         _ => None,
     }
 }
@@ -1456,7 +1490,6 @@ fn mcp_server_add(state: &RuntimeState, object: &Map<String, Value>) -> RpcResul
     validate_new_server(&server)?;
 
     let home = active_home(state)?;
-    let _guard = profile_lock();
     let mut config_document = load_profile_config(&home)?;
     if config_document.mcp_servers.contains_key(name) {
         return Err(invalid("MCP server already exists"));
@@ -1503,7 +1536,6 @@ fn mcp_server_add(state: &RuntimeState, object: &Map<String, Value>) -> RpcResul
 fn mcp_server_remove(state: &RuntimeState, object: &Map<String, Value>) -> RpcResult {
     let name = server_name(object)?;
     let home = active_home(state)?;
-    let _guard = profile_lock();
     let mut config = load_profile_config(&home)?;
     let removed_server = config.mcp_servers.remove(name);
     let removed = removed_server.is_some();
@@ -1541,7 +1573,6 @@ fn mcp_server_set_api_key(state: &RuntimeState, object: &Map<String, Value>) -> 
     };
     validate_server_owned_env_var(name, &env_var)?;
     let home = active_home(state)?;
-    let _guard = profile_lock();
     let mut config = load_profile_config(&home)?;
     let server = config
         .mcp_servers
@@ -1681,6 +1712,7 @@ fn mcp_server_test(state: &RuntimeState, object: &Map<String, Value>) -> RpcResu
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::Path;
+    use std::time::Duration;
 
     use hermes_security::PairingGate;
     use tokio::sync::watch;
@@ -1752,6 +1784,39 @@ mod tests {
         config
     }
 
+    // Passed as a `fn(&RuntimeState, &Map<String, Value>) -> RpcResult` handler to
+    // `run_blocking_rpc`, so the `RpcResult` wrapper must stay even though this
+    // always returns `Ok`.
+    #[allow(clippy::unnecessary_wraps)]
+    fn slow_profile_operation(_state: &RuntimeState, _object: &Map<String, Value>) -> RpcResult {
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(json!({"completed": true}))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn profile_mutations_do_not_block_the_async_runtime_thread() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = mcp_test_state(directory.path());
+        let operation = tokio::spawn(run_blocking_rpc(
+            state,
+            Map::new(),
+            slow_profile_operation,
+            true,
+        ));
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            tokio::time::sleep(Duration::from_millis(1)),
+        )
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), operation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["completed"], true);
+    }
+
     #[test]
     fn physical_segment_targets_cover_every_stored_id_of_a_conversation() {
         let temp = tempfile::tempdir().unwrap();
@@ -1768,6 +1833,7 @@ mod tests {
             message_count: 0,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         };
         store.create_session(&session("root", None)).unwrap();
         store

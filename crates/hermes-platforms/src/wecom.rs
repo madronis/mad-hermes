@@ -33,12 +33,11 @@ use hermes_core::{HermesError, HermesResult};
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::header::HeaderValue;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::delivery::chunk_platform_text;
+use crate::delivery::chunk_platform_text_bytes;
 use crate::{
     MAX_APPLICATION_BODY_BYTES, MAX_ERROR_BODY_BYTES, PairingAuth, application_error_code,
     pinned_http_client, read_error_body_bounded, resolve_and_validate, sanitize_url_error,
@@ -51,8 +50,14 @@ pub const WECOM_PLATFORM: &str = "wecom";
 /// Default WeCom API origin.
 pub const DEFAULT_WECOM_API_BASE: &str = "https://qyapi.weixin.qq.com";
 
-/// Maximum UTF-8 characters per outbound text chunk.
-pub const WECOM_MAX_MESSAGE_CHARS: usize = 2_048;
+/// Maximum size of one outbound text chunk, the limit the WeCom API enforces
+/// on the UTF-8 encoding of the text.
+pub const WECOM_MAX_MESSAGE_BYTES: usize = 2_048;
+
+/// Outbound text limit named by the character count earlier callers counted in.
+/// Chunks are cut to [`WECOM_MAX_MESSAGE_BYTES`]; a chunk of this many
+/// characters only fits while every one of them is a single byte.
+pub const WECOM_MAX_MESSAGE_CHARS: usize = WECOM_MAX_MESSAGE_BYTES;
 
 /// Maximum accepted callback clock skew, in seconds.
 pub const WECOM_MAX_CLOCK_SKEW_SECS: i64 = 300;
@@ -454,21 +459,9 @@ fn validate_id_list(kind: &str, raw: &str) -> HermesResult<String> {
     Ok(output.join("|"))
 }
 
-/// Parse a callback timestamp expressed in seconds or milliseconds.
+/// Parse a callback timestamp expressed in canonical seconds or milliseconds.
 fn parse_timestamp_secs(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 20
-        || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let value = trimmed.parse::<i64>().ok()?;
-    if trimmed.len() >= 13 {
-        value.checked_div(1_000)
-    } else {
-        Some(value)
-    }
+    crate::parse_vendor_timestamp_secs(raw)
 }
 
 /// Whether a timestamp is inside the bounded replay window around `now`.
@@ -1024,19 +1017,18 @@ impl ReplayCache {
     }
 }
 
-/// SHA-256 replay digest over the normalized fields of a verified callback.
+/// Replay digest of a verified callback.
 ///
-/// Each field is length-prefixed so distinct tuples cannot collide by
-/// concatenation.
-fn replay_digest(timestamp: &str, nonce: &str, signature: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for part in [timestamp, nonce, signature] {
-        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-        hasher.update(part.as_bytes());
-    }
-    let mut digest = [0_u8; 32];
-    digest.copy_from_slice(&hasher.finalize());
-    digest
+/// Keyed on what the signature proves, the signature and the encrypted value
+/// it was computed over, rather than on the timestamp and nonce spellings,
+/// which a replay can shift between the two headers. See
+/// [`crate::callback_replay_digest`].
+fn replay_digest(signature: &str, encrypted: &str, timestamp: &str) -> [u8; 32] {
+    crate::callback_replay_digest(
+        signature,
+        encrypted.as_bytes(),
+        parse_timestamp_secs(timestamp),
+    )
 }
 
 /// Lock the replay cache, recovering from lock poisoning.
@@ -1112,8 +1104,8 @@ impl WecomAdapter {
     }
 
     /// Record a verified callback, returning false when it is a replay.
-    fn accept_callback(&self, timestamp: &str, nonce: &str, signature: &str) -> bool {
-        let digest = replay_digest(timestamp, nonce, signature);
+    fn accept_callback(&self, timestamp: &str, signature: &str, encrypted: &str) -> bool {
+        let digest = replay_digest(signature, encrypted, timestamp);
         let mut cache = lock_replay_cache(&self.replay_cache);
         if cache.contains(&digest) {
             return false;
@@ -1168,7 +1160,7 @@ impl WecomAdapter {
         if !self.check_webhook_signature_at(timestamp, nonce, encrypted, signature, now) {
             return false;
         }
-        self.accept_callback(timestamp.trim(), nonce.trim(), signature.trim())
+        self.accept_callback(timestamp.trim(), signature.trim(), encrypted)
     }
 
     /// Verify a `msg_signature` using the current clock.
@@ -1381,7 +1373,7 @@ impl WecomAdapter {
     ) -> HermesResult<WecomEncryptedEnvelope> {
         let envelope =
             self.check_encrypted_webhook_envelope_at(body, timestamp, nonce, signature, now)?;
-        if !self.accept_callback(timestamp.trim(), nonce.trim(), signature.trim()) {
+        if !self.accept_callback(timestamp.trim(), signature.trim(), &envelope.encrypt) {
             return Err(HermesError::Security(
                 "wecom callback was already verified and cannot be replayed".to_owned(),
             ));
@@ -1657,7 +1649,7 @@ impl WecomAdapter {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let chunks = chunk_platform_text(text, WECOM_MAX_MESSAGE_CHARS);
+        let chunks = chunk_platform_text_bytes(text, WECOM_MAX_MESSAGE_BYTES);
         if chunks.len() > MAX_OUTBOUND_CHUNKS {
             return Err(HermesError::Validation(format!(
                 "wecom outbound text must be at most {MAX_OUTBOUND_CHUNKS} chunks"
@@ -2403,6 +2395,61 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_nonce_boundary_shift_cannot_replay_a_callback() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let encrypted = "ciphertext-value";
+
+        // Sorted, `00` + `01700000000` and `000` + `1700000000` concatenate
+        // to the same signed string and name the same instant.
+        let padded = signature_for(&adapter, "01700000000", "00", encrypted);
+        let canonical = signature_for(&adapter, "1700000000", "000", encrypted);
+        assert_eq!(padded, canonical);
+
+        // The padded spelling is not one the vendor sends and is refused.
+        assert!(!adapter.verify_webhook_signature_at("01700000000", "00", encrypted, &padded, now));
+        // The canonical spelling is accepted once and refused as a replay after.
+        assert!(adapter.verify_webhook_signature_at(
+            "1700000000",
+            "000",
+            encrypted,
+            &canonical,
+            now
+        ));
+        assert!(!adapter.verify_webhook_signature_at(
+            "1700000000",
+            "000",
+            encrypted,
+            &canonical,
+            now
+        ));
+    }
+
+    #[test]
+    fn replay_digest_follows_the_signature_and_the_payload() {
+        let adapter = default_adapter();
+        let encrypted = "ciphertext-value";
+        let signature = signature_for(&adapter, "1700000000", "nonce", encrypted);
+
+        assert_eq!(
+            replay_digest(&signature, encrypted, "1700000000"),
+            replay_digest(&signature, encrypted, "1700000000123")
+        );
+        assert_eq!(
+            replay_digest(&signature, encrypted, "1700000000"),
+            replay_digest(&signature.to_ascii_uppercase(), encrypted, " 1700000000 ")
+        );
+        assert_ne!(
+            replay_digest(&signature, encrypted, "1700000000"),
+            replay_digest(&signature, "other-ciphertext", "1700000000")
+        );
+        assert_ne!(
+            replay_digest(&signature, encrypted, "1700000000"),
+            replay_digest(&signature, encrypted, "1700000001")
+        );
+    }
+
+    #[test]
     fn replay_ttl_covers_the_two_window_boundary() {
         let t0 = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let timestamp = (t0.unix_timestamp() + WECOM_MAX_CLOCK_SKEW_SECS).to_string();
@@ -2949,6 +2996,31 @@ mod tests {
         let joined: String = calls[..2]
             .iter()
             .map(|call| call.body["text"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(joined, text);
+    }
+
+    #[tokio::test]
+    async fn send_cuts_wide_text_to_the_byte_limit_the_api_enforces() {
+        let server = MockServer::spawn(StatusCode::OK).await;
+        let adapter = loopback_adapter(&server);
+        // 2,048 characters of CJK text sit at the character limit and three
+        // times past the byte limit.
+        let text = "中文".repeat(1_024);
+        adapter.send_message("touser:user_1", &text).await.unwrap();
+        let calls = server.captured();
+        assert_eq!(calls.len(), 4, "one chunk per 682 whole characters");
+        let joined: String = calls
+            .iter()
+            .map(|call| {
+                let content = call.body["text"]["content"].as_str().unwrap();
+                assert!(
+                    content.len() <= WECOM_MAX_MESSAGE_BYTES,
+                    "chunk of {} bytes was sent",
+                    content.len()
+                );
+                content
+            })
             .collect();
         assert_eq!(joined, text);
     }

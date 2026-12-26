@@ -4218,6 +4218,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn close_returns_at_once_while_a_finished_prompt_still_holds_its_guard() {
+        // A finished prompt that has not handed over its last messages yet still
+        // lists itself against the session. Closing the session must not wait
+        // for that prompt to let go: its turn already ended.
+        let agent = RecordingAgent::new();
+        let stopped = Arc::clone(&agent.stopped);
+        let mut context = AcpTestContext::new(Arc::new(agent));
+        let session_id = context.initialize_and_create_session().await;
+        let session_key = SessionId(session_id.clone());
+        // A full writer queue parks the finished prompt behind its last sends.
+        for index in 0..8 {
+            context
+                .outgoing
+                .send(json!({ "filler": index }))
+                .await
+                .unwrap();
+        }
+        let prompt = context
+            .request(
+                Some(2),
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "finish" }]
+                }),
+            )
+            .await;
+        assert!(prompt.is_none());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while context.controls.has_active_turn(&session_key) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the turn must end on its own"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(context.tasks.len(), 1, "the finished prompt still runs");
+        assert_eq!(
+            context.active_sessions.lock().unwrap().get(&session_key),
+            Some(&1),
+            "and still holds the session while it waits to write"
+        );
+
+        let close_started = tokio::time::Instant::now();
+        let closed = tokio::time::timeout(
+            Duration::from_secs(2),
+            context.request(Some(3), "session/close", json!({ "sessionId": session_id })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(closed["result"], json!({}));
+        assert!(
+            close_started.elapsed() < Duration::from_secs(2),
+            "close must not wait for the parked prompt"
+        );
+        assert!(!context.sessions.lock().unwrap().contains(&session_key));
+        assert_eq!(
+            stopped.lock().unwrap().as_slice(),
+            std::slice::from_ref(&session_id)
+        );
+        assert_eq!(
+            context.tasks.len(),
+            1,
+            "close returned before the prompt task finished"
+        );
+
+        // Free the parked prompt: it hands over its reply and only then lets
+        // the session go.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !context.tasks.is_empty() {
+                tokio::select! {
+                    message = context.outgoing_rx.recv() => {
+                        assert!(message.is_some(), "the writer closed before the prompt finished");
+                    }
+                    joined = context.tasks.join_next() => {
+                        joined.unwrap().unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(context.active_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn task_capacity_rejects_new_sessions_and_prompts() {
         let mut context = AcpTestContext::new(Arc::new(RecordingAgent::new()));
         let session_id = context.initialize_and_create_session().await;

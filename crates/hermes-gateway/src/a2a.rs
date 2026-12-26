@@ -276,6 +276,11 @@ fn validate_a2a_public_url(raw: &str) -> HermesResult<String> {
 pub trait A2AExecutionBackend: Send + Sync {
     /// Execute a validated A2A task prompt and return its bounded UTF-8 response.
     async fn execute_task(&self, task_id: &str, prompt: &str) -> HermesResult<String>;
+
+    /// Remove credentials known to this backend before a task view is built.
+    fn redact_for_a2a(&self, raw: &str) -> String {
+        raw.to_owned()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -676,10 +681,11 @@ async fn send_task(state: &Arc<A2AState>, params: Option<&Value>) -> Result<A2AT
     if !valid_prompt(prompt) {
         return Err(INVALID_PARAMS);
     }
+    let execution_prompt = prompt.to_owned();
     let task = A2ATask {
         id: id.to_owned(),
         state: A2ATaskState::Working,
-        prompt: prompt.to_owned(),
+        prompt: state.backend.redact_for_a2a(prompt),
         output: None,
         error: None,
         created_at_unix_secs: OffsetDateTime::now_utc().unix_timestamp(),
@@ -689,7 +695,7 @@ async fn send_task(state: &Arc<A2AState>, params: Option<&Value>) -> Result<A2AT
     let execution = tokio::select! {
         result = tokio::time::timeout(
             state.task_timeout,
-            state.backend.execute_task(&task.id, &task.prompt),
+            state.backend.execute_task(&task.id, &execution_prompt),
         ) => Some(result),
         () = wait_for_cancellation(&mut cancel_rx) => None,
     };
@@ -697,8 +703,9 @@ async fn send_task(state: &Arc<A2AState>, params: Option<&Value>) -> Result<A2AT
     match execution {
         Some(Ok(Ok(output))) => {
             completed.state = A2ATaskState::Completed;
+            let redacted = state.backend.redact_for_a2a(&output);
             completed.output = Some(scrub_bounded(
-                &output,
+                &redacted,
                 &state.auth.bearer_token,
                 MAX_A2A_OUTPUT_BYTES,
             ));
@@ -707,8 +714,9 @@ async fn send_task(state: &Arc<A2AState>, params: Option<&Value>) -> Result<A2AT
         Some(Ok(Err(error))) => {
             completed.state = A2ATaskState::Failed;
             completed.output = None;
+            let redacted = state.backend.redact_for_a2a(&error.to_string());
             completed.error = Some(scrub_bounded(
-                &error.to_string(),
+                &redacted,
                 &state.auth.bearer_token,
                 MAX_A2A_ERROR_BYTES,
             ));

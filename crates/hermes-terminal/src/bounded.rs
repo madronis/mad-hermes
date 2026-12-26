@@ -73,18 +73,22 @@ pub fn capture_bounded_with_secrets(
 /// Capture at most `max_bytes` of `bytes` after passing the complete decoded
 /// stream through `redact`.
 ///
-/// The callback receives every input byte before truncation, which is what
-/// makes this safe for arbitrary configured secrets: post-truncation redaction
-/// cannot recover a value whose two halves were separated by the dropped
-/// middle. The callback's output is what the `max_bytes` cap applies to, so
-/// redaction expansion is accounted for exactly like ordinary output.
+/// Terminal escape sequences and control characters are removed from the
+/// decoded stream first, so a credential a child interleaved with escape codes
+/// is whole again when `redact` sees it. The callback therefore receives every
+/// input byte before truncation, which is what makes this safe for arbitrary
+/// configured secrets: post-truncation redaction cannot recover a value whose
+/// two halves were separated by the dropped middle. The callback's output is
+/// what the `max_bytes` cap applies to, so redaction expansion is accounted
+/// for exactly like ordinary output.
 pub fn capture_bounded_redacted(
     bytes: &[u8],
     max_bytes: usize,
     redact: impl FnOnce(&str) -> String,
 ) -> (String, bool) {
     let decoded = String::from_utf8_lossy(bytes);
-    let redacted = redact(&decoded);
+    let sanitized = sanitize_terminal_output(&decoded);
+    let redacted = redact(&sanitized);
     capture_bounded_exact(redacted.as_bytes(), max_bytes)
 }
 
@@ -294,15 +298,18 @@ impl BoundedBuffer {
 
     pub(crate) fn finish(&self) -> String {
         if self.truncated {
-            let head_bytes = trimmed_prefix(&self.head);
+            // The retained head and tail are sanitized separately: a sequence
+            // that started in the dropped middle must not reach across the
+            // truncation marker and swallow it.
+            let head_bytes = sanitize_terminal_output(&trimmed_prefix(&self.head));
             let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
-            let tail = trimmed_suffix(&tail_bytes);
+            let tail = sanitize_terminal_output(&trimmed_suffix(&tail_bytes));
             format!("{head_bytes}{TRUNCATION_MARKER}{tail}")
         } else {
             let mut raw = Vec::with_capacity(self.head.len() + self.tail.len());
             raw.extend_from_slice(&self.head);
             raw.extend(self.tail.iter().copied());
-            String::from_utf8_lossy(&raw).into_owned()
+            sanitize_terminal_output(&String::from_utf8_lossy(&raw))
         }
     }
 }
@@ -364,6 +371,145 @@ const fn utf8_sequence_len(first_byte: u8) -> usize {
     }
 }
 
+/// Byte that introduces every ANSI terminal control sequence.
+const ESCAPE: char = '\u{1b}';
+
+/// Longest run of parameter bytes accepted inside one control sequence.
+const MAX_CONTROL_SEQUENCE_PARAMETERS: usize = 64;
+
+/// Longest run of intermediate bytes accepted inside one control sequence.
+const MAX_CONTROL_SEQUENCE_INTERMEDIATES: usize = 8;
+
+/// Longest unterminated string sequence (OSC, DCS, SOS, PM, APC) text that is
+/// discarded before scanning resumes as ordinary text.
+const MAX_STRING_SEQUENCE_CHARS: usize = 4_096;
+
+/// Control characters a terminal interprets but that carry no text.
+///
+/// Line feed, carriage return, and horizontal tab are kept: they shape
+/// ordinary command output and CRLF line endings. Everything else in the C0,
+/// DEL, and C1 ranges is dropped.
+const fn is_terminal_control(character: char) -> bool {
+    character.is_control() && !matches!(character, '\n' | '\r' | '\t')
+}
+
+/// Remove terminal escape sequences and control characters from child output.
+///
+/// A child controls its own output completely, so anything it prints must be
+/// treated as untrusted input to whatever renders the captured text. Escape
+/// sequences can overwrite the screen, rewrite the clipboard, embed
+/// hyperlinks, retitle a window, or make a terminal answer a device query;
+/// none of that is part of what a command produced. Every sequence is removed
+/// whole: control sequences (`CSI`), string sequences (`OSC`, `DCS`, `SOS`,
+/// `PM`, `APC`), and the remaining two- and three-character escapes alike.
+///
+/// An unterminated string sequence is discarded up to
+/// [`MAX_STRING_SEQUENCE_CHARS`] characters of text after its parameter bytes
+/// and scanning then resumes as ordinary text, so a malformed sequence cannot
+/// make the sanitizer swallow unbounded output. A control sequence whose
+/// parameters exceed their bound ends at the bound for the same reason.
+pub(crate) fn sanitize_terminal_output(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return text.to_owned();
+    }
+    let characters: Vec<char> = text.chars().collect();
+    let mut clean = String::with_capacity(text.len());
+    let mut index = 0_usize;
+    while let Some(&character) = characters.get(index) {
+        index += 1;
+        if character != ESCAPE {
+            if !is_terminal_control(character) {
+                clean.push(character);
+            }
+            continue;
+        }
+        match characters.get(index) {
+            None => break,
+            Some('[') => index = control_sequence_end(&characters, index + 1),
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                index = string_sequence_end(&characters, index + 1);
+            }
+            // Character set and line size designations carry one further byte.
+            Some('(' | ')' | '*' | '+' | '#' | '%') => index += 2,
+            Some(_) => index += 1,
+        }
+    }
+    clean
+}
+
+/// Index just past a `CSI` sequence whose introducer ends at `start`.
+fn control_sequence_end(characters: &[char], start: usize) -> usize {
+    let mut index = start;
+    let mut parameters = 0_usize;
+    let mut intermediates = 0_usize;
+    while let Some(&character) = characters.get(index) {
+        match character {
+            '\x30'..='\x3f'
+                if intermediates == 0 && parameters < MAX_CONTROL_SEQUENCE_PARAMETERS =>
+            {
+                parameters += 1;
+            }
+            '\x20'..='\x2f' if intermediates < MAX_CONTROL_SEQUENCE_INTERMEDIATES => {
+                intermediates += 1;
+            }
+            '\x40'..='\x7e' => return index + 1,
+            _ => return index,
+        }
+        index += 1;
+    }
+    index
+}
+
+/// Index of the text of a string sequence whose introducer ends at `start`.
+///
+/// A string sequence addresses its text with parameter bytes and a separator,
+/// the `0;` of a window title or the `52;` of a clipboard write. Up to
+/// [`MAX_CONTROL_SEQUENCE_PARAMETERS`] parameter bytes followed by a
+/// separator are skipped under that bound, so the string cap bounds the text
+/// they address rather than the address itself. Without the separator the
+/// bytes are text and nothing is skipped.
+fn string_text_start(characters: &[char], start: usize) -> usize {
+    let mut index = start;
+    while index - start < MAX_CONTROL_SEQUENCE_PARAMETERS
+        && characters.get(index).is_some_and(char::is_ascii_digit)
+    {
+        index += 1;
+    }
+    if index > start && characters.get(index) == Some(&';') {
+        index + 1
+    } else {
+        start
+    }
+}
+
+/// Index just past a string sequence whose introducer ends at `start`.
+///
+/// The sequence ends at a bell, at the string terminator (`ESC \`), or, when
+/// another escape begins inside it, at that escape so it is scanned as a
+/// sequence of its own. Only the text after the sequence's parameter bytes
+/// counts against [`MAX_STRING_SEQUENCE_CHARS`].
+fn string_sequence_end(characters: &[char], start: usize) -> usize {
+    let text = string_text_start(characters, start);
+    let mut index = text;
+    while let Some(&character) = characters.get(index) {
+        if index - text >= MAX_STRING_SEQUENCE_CHARS {
+            break;
+        }
+        match character {
+            '\x07' => return index + 1,
+            ESCAPE => {
+                return match characters.get(index + 1) {
+                    Some('\\') => index + 2,
+                    None => index + 1,
+                    Some(_) => index,
+                };
+            }
+            _ => index += 1,
+        }
+    }
+    index
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -374,9 +520,104 @@ mod tests {
     use hermes_core::SecretScope;
 
     use super::{
-        capture_bounded, capture_bounded_with_secrets, inherited_env_from, merge_env_entries_with,
-        sanitize_inherited_path,
+        BoundedBuffer, MAX_CONTROL_SEQUENCE_PARAMETERS, MAX_STRING_SEQUENCE_CHARS,
+        TRUNCATION_MARKER, capture_bounded, capture_bounded_with_secrets, inherited_env_from,
+        merge_env_entries_with, sanitize_inherited_path, sanitize_terminal_output,
     };
+
+    #[test]
+    fn sanitizer_strips_every_escape_sequence_whole() {
+        // OSC 52 clipboard write terminated by a bell.
+        assert_eq!(
+            sanitize_terminal_output("before\x1b]52;c;SGVsbG8=\x07after"),
+            "beforeafter"
+        );
+        // OSC 8 hyperlinks terminated by the string terminator.
+        assert_eq!(
+            sanitize_terminal_output("\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
+        assert_eq!(
+            sanitize_terminal_output("\x1b[31mred\x1b[0m plain"),
+            "red plain"
+        );
+        assert_eq!(
+            sanitize_terminal_output("\x1b[2J\x1b[H\x1b]0;title\x07ok"),
+            "ok"
+        );
+        assert_eq!(sanitize_terminal_output("\x1bP+q544e\x1b\\x"), "x");
+        // Character set designation, save cursor, restore cursor.
+        assert_eq!(sanitize_terminal_output("\x1b(Btext\x1b7\x1b8"), "text");
+        assert_eq!(sanitize_terminal_output("tail\x1b"), "tail");
+        assert_eq!(sanitize_terminal_output("\x1b\\"), "");
+    }
+
+    #[test]
+    fn sanitizer_keeps_layout_controls_and_drops_the_rest() {
+        assert_eq!(
+            sanitize_terminal_output("line1\r\nline2\tend"),
+            "line1\r\nline2\tend"
+        );
+        // NUL, backspace, DEL, and the C1 controls NEL and CSI carry no text.
+        assert_eq!(
+            sanitize_terminal_output("a\x00b\x08c\u{7f}d\u{85}e\u{9b}f"),
+            "abcdef"
+        );
+        let plain = "plain output without controls";
+        assert_eq!(sanitize_terminal_output(plain), plain);
+    }
+
+    #[test]
+    fn sanitizer_bounds_malformed_sequences_and_resumes_as_text() {
+        let unterminated = format!("\x1b]0;{}", "x".repeat(MAX_STRING_SEQUENCE_CHARS + 10));
+        assert_eq!(sanitize_terminal_output(&unterminated), "x".repeat(10));
+
+        let runaway = format!(
+            "\x1b[{}m after",
+            "0".repeat(MAX_CONTROL_SEQUENCE_PARAMETERS + 1)
+        );
+        assert_eq!(sanitize_terminal_output(&runaway), "0m after");
+
+        // A new escape inside an unterminated string ends it and is scanned on
+        // its own, so nothing after it is lost.
+        assert_eq!(sanitize_terminal_output("\x1b]0;lost\x1b[31mkept"), "kept");
+    }
+
+    #[test]
+    fn capture_bounded_redacts_a_credential_once_it_is_whole_again() {
+        let token = format!("ghp_{}", "A".repeat(40));
+        let interleaved = format!(
+            "pre {}{}{}{}{}",
+            &token[..10],
+            "\x1b[0m",
+            &token[10..20],
+            "\x1b]8;;https://example.invalid\x1b\\",
+            &token[20..]
+        );
+        let (captured, truncated) = capture_bounded(interleaved.as_bytes(), 4096);
+
+        assert!(!truncated);
+        assert!(!captured.contains("ghp_"), "captured token: {captured:?}");
+        assert!(
+            !captured.contains('\u{1b}'),
+            "captured escape: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_buffer_sanitizes_head_and_tail_separately() {
+        // The head keeps the start of a clipboard write and the tail keeps its
+        // terminator, with the middle dropped by truncation.
+        let mut buffer = BoundedBuffer::new(20);
+        buffer.push(b"ab\x1b]52;c;");
+        buffer.push(b"SGVsbG8=\x07cd");
+        assert!(!buffer.is_truncated());
+        buffer.push(b"!");
+        let captured = buffer.finish();
+
+        assert!(buffer.is_truncated());
+        assert_eq!(captured, format!("ab{TRUNCATION_MARKER}VsbG8=cd!"));
+    }
 
     #[test]
     fn capture_bounded_redacts_builtin_token_before_the_head_split() {

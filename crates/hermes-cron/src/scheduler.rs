@@ -134,6 +134,9 @@ where
 #[serde(rename_all = "snake_case")]
 pub enum MissedRunPolicy {
     /// Skip stale occurrences and advance to the first future occurrence.
+    ///
+    /// An occurrence in the current wall-clock minute is not stale, so a
+    /// backlog never starves the slot that is due right now.
     Skip,
     /// Execute one catch-up run, then advance to the first future occurrence.
     #[default]
@@ -260,12 +263,25 @@ impl CronScheduler {
         self.with_heartbeat_home(home.root().to_path_buf())
     }
 
-    fn record_heartbeat(&self) {
-        let Some(home) = self.heartbeat_home.as_deref() else {
+    /// Refresh the ticker heartbeat without blocking a Tokio worker.
+    ///
+    /// The marker write performs a file create, `write_all`, `sync_all`, and
+    /// rename. Those are synchronous filesystem calls, so they run on the
+    /// blocking pool rather than parking an async worker between ticks.
+    async fn record_heartbeat(&self) {
+        let Some(home) = self.heartbeat_home.clone() else {
             return;
         };
-        if let Err(error) = crate::external::record_ticker_heartbeat(home) {
-            tracing::debug!(%error, "cron ticker heartbeat write failed");
+        match tokio::task::spawn_blocking(move || crate::external::record_ticker_heartbeat(&home))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "cron ticker heartbeat write failed");
+            }
+            Err(error) => {
+                tracing::debug!(%error, "cron ticker heartbeat task failed");
+            }
         }
     }
 
@@ -979,7 +995,7 @@ impl CronScheduler {
 
         // Stamp the initial heartbeat as soon as the built-in ticker starts, so
         // the dashboard never has to wait for the first poll interval.
-        self.record_heartbeat();
+        self.record_heartbeat().await;
 
         loop {
             let sleep = tokio::time::sleep_until(next_poll);
@@ -1024,7 +1040,7 @@ impl CronScheduler {
                                 .min(max_backoff);
                         }
                     }
-                    self.record_heartbeat();
+                    self.record_heartbeat().await;
                 }
             }
         }
@@ -1568,8 +1584,25 @@ fn evaluate_occurrence(
         .next_after(reference_now)
         .ok_or_else(|| format!("stored cron schedule has no occurrence after {reference_now}"))?;
     let following = expression.next_after(scheduled_at);
-    let missed = following.is_none_or(|following| following <= reference_now);
+    // An occurrence that falls in the current minute is not stale. Comparing
+    // against the minute floor rather than `now` keeps the current slot due
+    // even when the poll runs at second 30, so `MissedRunPolicy::Skip` cannot
+    // silently drop the only occurrence for this minute. Checking the floor
+    // itself, rather than only the first occurrence after `scheduled_at`, also
+    // keeps the current slot when a dense schedule accumulated a multi-minute
+    // backlog between those two instants.
+    let current_minute = start_of_minute(reference_now);
+    let current_slot_due = expression.matches(current_minute);
+    let missed = !current_slot_due && following.is_none_or(|following| following < current_minute);
     Ok((next_run_at, missed))
+}
+
+/// Floor one timestamp to its minute, preserving the UTC offset.
+fn start_of_minute(value: OffsetDateTime) -> OffsetDateTime {
+    value
+        .replace_second(0)
+        .and_then(|value| value.replace_nanosecond(0))
+        .unwrap_or(value)
 }
 
 fn advance_time(base: OffsetDateTime, elapsed: Duration) -> OffsetDateTime {
@@ -1732,7 +1765,7 @@ pub fn validate_target_format(label: &str, target: &str) -> HermesResult<()> {
 
 /// Reject prompt text carrying non-whitespace control characters or Unicode
 /// bidi formatting characters while permitting ordinary `\t`, `\n`, and `\r`.
-fn validate_prompt_text(prompt: &str) -> HermesResult<()> {
+pub(crate) fn validate_prompt_text(prompt: &str) -> HermesResult<()> {
     let forbidden_control = prompt.chars().any(|character| {
         matches!(
             character,
@@ -2361,9 +2394,11 @@ mod tests {
     #[tokio::test]
     async fn missed_skip_advances_without_execution() {
         let (scheduler, store) = test_scheduler(2, MissedRunPolicy::Skip);
-        let now = utc(2026, 12, 12, 10, 0);
+        // 10:01 is not a scheduled occurrence, so the stale 07:00 slot must
+        // advance to 11:00 without executing anything.
+        let now = utc(2026, 12, 12, 10, 1);
         let job = create_job(&scheduler, "stale", "0 * * * *");
-        mark_due(&store, &job.id, now - time::Duration::hours(3));
+        mark_due(&store, &job.id, utc(2026, 12, 12, 7, 0));
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let executor = move |_job: CronJobRecord| -> JobFuture<'static> {
@@ -2385,7 +2420,54 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let updated = store.get_cron_job(&job.id).unwrap().unwrap();
-        assert_eq!(updated.next_run_at, Some(now + time::Duration::hours(1)));
+        assert_eq!(
+            updated.next_run_at,
+            Some(utc(2026, 12, 12, 11, 0)),
+            "the stale slot must advance to the next future occurrence"
+        );
+    }
+
+    #[tokio::test]
+    async fn missed_skip_still_executes_the_current_minute_slot() {
+        let (scheduler, store) = test_scheduler(2, MissedRunPolicy::Skip);
+        let now = utc(2026, 12, 12, 10, 15) + time::Duration::seconds(30);
+        let job = create_job(&scheduler, "current minute", "*/15 * * * *");
+        // The stored occurrence is the stale 10:00 slot, while 10:15 is the
+        // current-minute occurrence and must not be skipped as backlog.
+        mark_due(&store, &job.id, utc(2026, 12, 12, 10, 0));
+
+        let runs = scheduler.tick_once(now, &success_executor()).await.unwrap();
+
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].job_id, job.id);
+        let updated = store.get_cron_job(&job.id).unwrap().unwrap();
+        assert_eq!(
+            updated.next_run_at,
+            Some(utc(2026, 12, 12, 10, 30)),
+            "the current slot runs and the schedule advances once"
+        );
+    }
+
+    #[tokio::test]
+    async fn missed_skip_keeps_the_current_minute_for_a_dense_backlog() {
+        let (scheduler, store) = test_scheduler(2, MissedRunPolicy::Skip);
+        let now = utc(2026, 12, 12, 10, 15) + time::Duration::seconds(30);
+        let job = create_job(&scheduler, "dense current minute", "* * * * *");
+        // Skip the stale 10:01 through 10:14 backlog but still fire the
+        // occurrence scheduled for the current 10:15 minute exactly once.
+        mark_due(&store, &job.id, utc(2026, 12, 12, 10, 0));
+
+        let runs = scheduler.tick_once(now, &success_executor()).await.unwrap();
+
+        assert_eq!(runs.len(), 1, "the backlog must collapse into one run");
+        assert_eq!(runs[0].job_id, job.id);
+        let updated = store.get_cron_job(&job.id).unwrap().unwrap();
+        assert_eq!(
+            updated.next_run_at,
+            Some(utc(2026, 12, 12, 10, 16)),
+            "the current occurrence fires and only future occurrences remain"
+        );
+        assert_eq!(store.list_cron_runs(&job.id, 10).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3725,19 +3807,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_job_going_stale_while_waiting_for_permit_is_skipped() {
+    async fn queued_job_going_stale_without_a_current_slot_is_skipped() {
         let (scheduler, store) = test_scheduler(1, MissedRunPolicy::Skip);
-        let scheduled_at = utc(2026, 12, 12, 10, 0);
-        // Start 500 ms before the next minute boundary so both jobs are current at scan time
-        // even under slow `spawn_blocking` scheduling, then hold the sole permit across 10:01:00
-        // (700 ms) so `queued` becomes stale before its permit.
-        let now = scheduled_at + time::Duration::milliseconds(59_500);
-        let mut blocker = create_job(&scheduler, "blocker", "* * * * *");
-        blocker.created_at = scheduled_at - time::Duration::minutes(2);
+        let scheduled_at = utc(2026, 12, 12, 9, 0);
+        // Start 500 ms before 10:01:00 so both jobs are current at scan time
+        // even under slow `spawn_blocking` scheduling, then hold the sole permit
+        // across the 10:01 minute so `queued` has no current-minute occurrence
+        // left when its permit arrives.
+        let now = utc(2026, 12, 12, 10, 0) + time::Duration::milliseconds(59_500);
+        let mut blocker = create_job(&scheduler, "blocker", "0 * * * *");
+        blocker.created_at = scheduled_at - time::Duration::hours(2);
         store.upsert_cron_job(&blocker).unwrap();
         mark_due(&store, &blocker.id, scheduled_at);
-        let mut queued = create_job(&scheduler, "queued", "* * * * *");
-        queued.created_at = scheduled_at - time::Duration::minutes(1);
+        let mut queued = create_job(&scheduler, "queued", "0 * * * *");
+        queued.created_at = scheduled_at - time::Duration::hours(1);
         store.upsert_cron_job(&queued).unwrap();
         mark_due(&store, &queued.id, scheduled_at);
 
@@ -3765,10 +3848,7 @@ mod tests {
         assert_eq!(runs[0].job_id, blocker.id);
         assert_eq!(queued_calls.load(Ordering::SeqCst), 0);
         let updated = store.get_cron_job(&queued.id).unwrap().unwrap();
-        assert_eq!(
-            updated.next_run_at,
-            Some(scheduled_at + time::Duration::minutes(2))
-        );
+        assert_eq!(updated.next_run_at, Some(utc(2026, 12, 12, 11, 0)));
     }
 
     #[tokio::test]

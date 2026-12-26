@@ -124,10 +124,11 @@ pub use tool_outcomes::{
     summarize_unfinished_tool_result, tool_result_with_outcome, unfinished_outcome,
 };
 pub use types::{
-    AgentEvent, ApprovalAudience, ApprovalChoice, AudioInput, ImageInput, MAX_AUDIO_BASE64_BYTES,
-    MAX_AUDIO_BYTES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BASE64_BYTES,
-    MAX_VIDEO_BYTES, Message, Role, STEER_DISPLAY_KIND, SessionId, SessionMetadata, ThemeName,
-    TokenUsage, ToolCall, VideoInput, submission_metadata,
+    ACTIVE_TURN_WINDOW_SECS, AgentEvent, ApprovalAudience, ApprovalChoice, AudioInput, ImageInput,
+    MAX_AUDIO_BASE64_BYTES, MAX_AUDIO_BYTES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES,
+    MAX_VIDEO_BASE64_BYTES, MAX_VIDEO_BYTES, Message, Role, STEER_DISPLAY_KIND, SessionId,
+    SessionMetadata, ThemeName, TokenUsage, ToolCall, VideoInput, submission_metadata,
+    visible_turn_started_at,
 };
 pub use user_provenance::{
     COMPRESSED_SUMMARY_METADATA_KEY, EXTRA_RUNTIME_USER_PREFIXES, HOOK_WAKE_PREFIX,

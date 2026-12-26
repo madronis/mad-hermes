@@ -39,8 +39,8 @@ pub use store::{
     AppendOnceOutcome, DEFAULT_COMPRESSION_LOCK_TTL_SECS, DetachedStoreOutcome,
     InPlaceCompactionOutcome, LOCAL_OWNER_PREFIX, LOCAL_SESSION_SOURCES, LostTurnAdmissionRecord,
     LostTurnAdmissionState, MAX_COMPRESSION_LOCK_HOLDER_BYTES, MAX_WEBHOOK_REPLY_BYTES,
-    REFUSED_ASK_DISPLAY_KIND, RemovedMessageRow, RetryTakeback, StateStore, WebhookEventClaim,
-    WebhookEventStatus, is_refused_ask_row,
+    REFUSED_ASK_DISPLAY_KIND, RemovedMessageRow, RetryTakeback, StateStore, TurnClockLease,
+    WebhookEventClaim, WebhookEventStatus, is_refused_ask_row,
 };
 
 /// Crate version string.
@@ -83,6 +83,7 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         }
     }
 
@@ -1677,7 +1678,7 @@ mod tests {
 
     #[test]
     fn schema_v11_adds_display_kind_and_round_trips_message_classification() {
-        assert_eq!(SCHEMA_VERSION, 22);
+        assert_eq!(SCHEMA_VERSION, 23);
         let directory = tempdir().unwrap();
         let database = directory.path().join("v10-to-v11.db");
         let connection = Connection::open(&database).unwrap();
@@ -2583,7 +2584,7 @@ mod tests {
 
     #[test]
     fn schema_v8_through_v11_upgrade_v7_databases() {
-        assert_eq!(SCHEMA_VERSION, 22);
+        assert_eq!(SCHEMA_VERSION, 23);
         let directory = tempdir().unwrap();
         let database = directory.path().join("state.db");
         {

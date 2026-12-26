@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[cfg(not(unix))]
 use std::io::Write as _;
@@ -338,6 +338,15 @@ impl ActiveOwnerRecord {
     }
 }
 
+/// Most records one read of the active owner probes before it returns the
+/// latest one as published.
+///
+/// Each probe runs with the registry lock released, so a publisher can
+/// replace a dead owner while it is being probed. The replacement is probed
+/// in its turn; the bound keeps a registry under constant replacement from
+/// keeping a reader probing without end.
+const MAX_CURRENT_PROBES: usize = 4;
+
 /// Mutex-protected replacement of the single active real-profile owner.
 #[derive(Debug, Default)]
 pub struct ActiveProfileRegistry {
@@ -345,6 +354,18 @@ pub struct ActiveProfileRegistry {
 }
 
 impl ActiveProfileRegistry {
+    /// Lock the record, recovering it if another thread panicked while
+    /// holding the lock.
+    ///
+    /// The record is plain data whose integrity a panic cannot corrupt, and
+    /// treating a poisoned lock as "no owner" would let a second browser be
+    /// launched over a live one.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<ActiveOwnerRecord>> {
+        self.record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Replace any previous owner, never accumulating identities for different launches.
     pub fn publish(
         &self,
@@ -353,11 +374,7 @@ impl ActiveProfileRegistry {
         identity: RealProfileIdentity,
     ) -> HermesResult<()> {
         let record = ActiveOwnerRecord::new(cdp_url, choice, identity)?;
-        let mut current = self
-            .record
-            .lock()
-            .map_err(|_| HermesError::Storage("active browser record is poisoned".to_owned()))?;
-        *current = Some(record);
+        *self.lock() = Some(record);
         Ok(())
     }
 
@@ -376,21 +393,54 @@ impl ActiveProfileRegistry {
     }
 
     /// Copy the live current record, dropping a verifiably dead owner first.
+    ///
+    /// Liveness is probed with the lock released: the probe opens a network
+    /// connection, and holding the registry for its duration would stall every
+    /// publisher and reader. The record is cleared only when it is still the
+    /// one that was found dead, so an owner published meanwhile is kept, and
+    /// that replacement is then probed in its turn. A reader therefore
+    /// never sees "no owner" because the owner it happened to read was
+    /// replaced while it was being probed.
     #[must_use]
     pub fn current(&self) -> Option<ActiveOwnerRecord> {
-        let mut current = self.record.lock().ok()?;
-        if current.as_ref().is_some_and(|record| !record.is_live()) {
-            *current = None;
+        self.current_with(ActiveOwnerRecord::is_live)
+    }
+
+    /// [`Self::current`] with the liveness probe supplied by the caller.
+    ///
+    /// The probe runs with the lock released, so it may publish to this
+    /// registry: a test uses that to interleave a publication with a probe.
+    fn current_with(
+        &self,
+        mut live: impl FnMut(&ActiveOwnerRecord) -> bool,
+    ) -> Option<ActiveOwnerRecord> {
+        for _ in 0..MAX_CURRENT_PROBES {
+            let snapshot = self.lock().clone();
+            if snapshot.as_ref().is_some_and(|record| !live(record)) {
+                let mut current = self.lock();
+                if current.as_ref() == snapshot.as_ref() {
+                    // The dead owner is still the current one and is dropped.
+                    *current = None;
+                    return None;
+                }
+                // Another thread published a replacement while the stale
+                // owner was probed. The replacement is kept and probed in
+                // its turn.
+                continue;
+            }
+            return snapshot;
         }
-        current.clone()
+        // Publishers replaced the record throughout every probe. The latest
+        // record is returned as published, without a probe of its own: an
+        // owner that turns out to be dead costs one refused launch, while a
+        // live owner reported missing would cost a second browser on a
+        // profile that is in use.
+        self.lock().clone()
     }
 
     /// Clear the owner only when the caller still names its current CDP URL.
     pub fn clear_if_current(&self, cdp_url: &str) -> HermesResult<()> {
-        let mut current = self
-            .record
-            .lock()
-            .map_err(|_| HermesError::Storage("active browser record is poisoned".to_owned()))?;
+        let mut current = self.lock();
         if current
             .as_ref()
             .is_some_and(|record| record.cdp_url == cdp_url)
@@ -670,18 +720,184 @@ fn map_windows_progid(raw: &str) -> DefaultBrowser {
         })
 }
 
+/// Output of a default-browser probe that finished inside its deadline.
+struct ProbeOutput {
+    /// Whether the tool exited successfully.
+    success: bool,
+    /// Bounded standard output of the tool.
+    stdout: String,
+}
+
+/// Longest a default-browser probe may run before it is ended.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Interval between checks on a running probe.
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Most bytes of a probe's standard output that are kept.
+const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// First existing tool among `candidates`, each an absolute path.
+fn probe_tool(candidates: &[&str]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+}
+
+/// Environment a default-browser probe receives.
+///
+/// It is rebuilt from a handful of basics instead of inherited: the probe
+/// runs inside the user's session, whose environment often carries API keys
+/// and tokens that have nothing to do with finding a browser. The search path
+/// keeps only absolute entries, so nothing can be resolved from the working
+/// directory.
+fn probe_environment() -> Vec<(String, std::ffi::OsString)> {
+    let mut environment: Vec<(String, std::ffi::OsString)> = Vec::new();
+    for key in ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ"] {
+        let Some(value) = std::env::var_os(key) else {
+            continue;
+        };
+        let value = if key == "PATH" {
+            let Some(absolute) = absolute_search_path(&value) else {
+                continue;
+            };
+            absolute
+        } else {
+            value
+        };
+        environment.push((key.to_owned(), value));
+    }
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            environment.push((key.to_owned(), value));
+        }
+    }
+    environment
+}
+
+/// Keep only the absolute entries of a `PATH`-style value.
+fn absolute_search_path(value: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let kept: Vec<PathBuf> = std::env::split_paths(value)
+        .filter(|entry| entry.is_absolute())
+        .collect();
+    (!kept.is_empty())
+        .then(|| std::env::join_paths(kept).ok())
+        .flatten()
+}
+
+/// Read at most `limit` bytes from `reader`.
+fn read_capped(
+    reader: impl std::io::Read + Send + 'static,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    reader
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut captured)?;
+    captured.truncate(limit);
+    Ok(captured)
+}
+
+/// End a probe and every process it started, then reap it.
+fn end_probe_process(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal};
+
+        if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+            let _ = rustix::process::kill_process_group(group, Signal::KILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run a default-browser probe tool under a deadline.
+///
+/// The tool is started from the absolute path `program`, never looked up on
+/// `PATH`, with the environment rebuilt by [`probe_environment`]. Its output
+/// is capped, its standard error is discarded, and a tool that has not exited
+/// when `timeout` passes is ended together with any process it started.
+/// Returns `None` when the tool cannot be run or does not finish in time.
+fn run_probe(program: &Path, arguments: &[&str], timeout: Duration) -> Option<ProbeOutput> {
+    if !program.is_absolute() || !program.is_file() {
+        return None;
+    }
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .env_clear()
+        .envs(probe_environment())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _reader = std::thread::Builder::new()
+        .name("browser-default-probe".to_owned())
+        .spawn(move || {
+            let _send_result = sender.send(read_capped(stdout, PROBE_OUTPUT_LIMIT));
+        });
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(exited)) => {
+                status = Some(exited);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(
+            PROBE_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    if status.is_none() {
+        end_probe_process(&mut child);
+    }
+    // The reader meets end of input once every process holding the pipe is
+    // gone. Its result is collected with a bound, and the thread is left to
+    // finish on its own if a process that escaped the group keeps the pipe.
+    let stdout = receiver
+        .recv_timeout(PROBE_TIMEOUT)
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let status = status?;
+    Some(ProbeOutput {
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+    })
+}
+
+/// Tools that report the default browser on Linux.
+const LINUX_DEFAULT_PROBES: &[&str] = &["/usr/bin/xdg-settings", "/bin/xdg-settings"];
+
+/// Tool that reports the default browser on macOS.
+const MACOS_DEFAULT_PROBE: &str = "/usr/bin/defaults";
+
 fn detect_linux_default() -> DefaultBrowser {
-    let Ok(output) = Command::new("xdg-settings")
-        .arg("get")
-        .arg("default-web-browser")
-        .output()
+    let Some(output) = probe_tool(LINUX_DEFAULT_PROBES)
+        .and_then(|tool| run_probe(&tool, &["get", "default-web-browser"], PROBE_TIMEOUT))
     else {
         return DefaultBrowser::Unknown;
     };
-    if !output.status.success() {
+    if !output.success {
         return DefaultBrowser::Unknown;
     }
-    map_linux_default(&String::from_utf8_lossy(&output.stdout))
+    map_linux_default(&output.stdout)
 }
 
 const WINDOWS_USER_CHOICE_LATEST: &str =
@@ -704,14 +920,14 @@ fn windows_default_from_outputs(latest: Option<&str>, legacy: Option<&str>) -> D
 }
 
 fn query_windows_user_choice(path: &str) -> Option<String> {
-    let output = Command::new("reg")
-        .args(["query", path, "/v", "ProgId"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    let tool = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("reg.exe");
+    let output = run_probe(&tool, &["query", path, "/v", "ProgId"], PROBE_TIMEOUT)?;
+    output.success.then_some(output.stdout)
 }
 
 fn detect_windows_default() -> DefaultBrowser {
@@ -752,20 +968,22 @@ fn parse_launch_services_default(raw: &str) -> DefaultBrowser {
 }
 
 fn detect_macos_default() -> DefaultBrowser {
-    let Ok(output) = Command::new("defaults")
-        .args([
+    let tool = Path::new(MACOS_DEFAULT_PROBE);
+    let Some(output) = run_probe(
+        tool,
+        &[
             "read",
             "com.apple.LaunchServices/com.apple.launchservices.secure.plist",
             "LSHandlers",
-        ])
-        .output()
-    else {
+        ],
+        PROBE_TIMEOUT,
+    ) else {
         return DefaultBrowser::Unknown;
     };
-    if !output.status.success() {
+    if !output.success {
         return DefaultBrowser::Unknown;
     }
-    parse_launch_services_default(&String::from_utf8_lossy(&output.stdout))
+    parse_launch_services_default(&output.stdout)
 }
 
 fn detect_default(platform: HostPlatform) -> DefaultBrowser {
@@ -3066,6 +3284,194 @@ mod tests {
         assert_eq!(registry.running_identity(&choice), None);
         assert_eq!(registry.choice_for(&cdp_url), None);
         assert!(registry.current().is_none());
+    }
+
+    #[test]
+    fn registry_keeps_a_live_owner_after_another_reader_poisoned_the_lock() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let registry = std::sync::Arc::new(ActiveProfileRegistry::default());
+        let choice = RealProfileChoice::default();
+        let identity = RealProfileIdentity::new("chrome", "Default").unwrap();
+        registry
+            .publish(
+                &format!("http://{}", listener.local_addr().unwrap()),
+                choice.clone(),
+                identity.clone(),
+            )
+            .unwrap();
+
+        // A thread that panicked while holding the lock leaves it poisoned.
+        // The record it held still names a live browser, so readers recover it
+        // instead of concluding that no browser is running.
+        let poisoned = std::sync::Arc::clone(&registry);
+        let panic = std::thread::spawn(move || {
+            let _guard = poisoned.record.lock().unwrap();
+            panic!("poison the active browser registry");
+        });
+        assert!(panic.join().is_err());
+        assert_eq!(registry.running_identity(&choice), Some(identity));
+        assert!(
+            registry
+                .publish(
+                    &format!("http://{}", listener.local_addr().unwrap()),
+                    choice.clone(),
+                    RealProfileIdentity::new("brave", "Default").unwrap()
+                )
+                .is_ok()
+        );
+        assert!(registry.clear_if_current("http://other.invalid:1").is_ok());
+        assert!(registry.running_identity(&choice).is_some());
+    }
+
+    /// Loopback CDP URL whose endpoint accepted no connection when it was
+    /// made: a listener took the port and released it again.
+    fn closed_cdp_url() -> String {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    #[test]
+    fn a_replacement_published_during_a_stale_owner_probe_is_returned() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let live_url = format!("http://{}", listener.local_addr().unwrap());
+        let registry = ActiveProfileRegistry::default();
+        let choice = RealProfileChoice::default();
+        let stale = RealProfileIdentity::new("chrome", "Default").unwrap();
+        let replacement = RealProfileIdentity::new("brave", "Default").unwrap();
+        registry
+            .publish(&closed_cdp_url(), choice.clone(), stale.clone())
+            .unwrap();
+
+        // The first probe finds the recorded owner dead, and before it
+        // answers, another thread publishes a live owner in its place.
+        let mut probes = 0_usize;
+        let current = registry.current_with(|record| {
+            probes += 1;
+            if record.identity == stale {
+                registry
+                    .publish(&live_url, choice.clone(), replacement.clone())
+                    .unwrap();
+                return false;
+            }
+            record.is_live()
+        });
+        assert_eq!(probes, 2, "the replacement was not probed in its turn");
+        assert_eq!(
+            current.map(|record| record.identity),
+            Some(replacement.clone()),
+            "the live replacement was hidden by the stale answer"
+        );
+        // The replacement survives as the current owner.
+        assert_eq!(registry.running_identity(&choice), Some(replacement));
+        assert_eq!(registry.choice_for(&live_url), Some(choice));
+    }
+
+    #[test]
+    fn a_stale_owner_that_nothing_replaced_is_still_dropped() {
+        let registry = ActiveProfileRegistry::default();
+        let choice = RealProfileChoice::default();
+        registry
+            .publish(
+                &closed_cdp_url(),
+                choice.clone(),
+                RealProfileIdentity::new("chrome", "Default").unwrap(),
+            )
+            .unwrap();
+        let mut probes = 0_usize;
+        assert!(
+            registry
+                .current_with(|record| {
+                    probes += 1;
+                    record.is_live()
+                })
+                .is_none()
+        );
+        assert_eq!(probes, 1, "an unchanged stale owner is probed once");
+        assert!(registry.current().is_none());
+    }
+
+    #[test]
+    fn an_owner_replaced_throughout_every_probe_is_returned_as_published() {
+        let registry = ActiveProfileRegistry::default();
+        let choice = RealProfileChoice::default();
+        let identity = RealProfileIdentity::new("chrome", "Default").unwrap();
+        registry
+            .publish(&closed_cdp_url(), choice.clone(), identity.clone())
+            .unwrap();
+
+        // Every probe finds its record dead, and every time another thread
+        // has published a replacement by the time the probe answers.
+        let mut probes = 0_usize;
+        let current = registry.current_with(|record| {
+            probes += 1;
+            assert_eq!(record.identity, identity);
+            registry
+                .publish(&closed_cdp_url(), choice.clone(), identity.clone())
+                .unwrap();
+            false
+        });
+        assert_eq!(probes, MAX_CURRENT_PROBES);
+        assert!(
+            current.is_some(),
+            "an owner that could not be probed was reported missing"
+        );
+        // Left alone, the next read drops the stale owner as usual.
+        assert!(registry.current().is_none());
+        assert_eq!(probes, MAX_CURRENT_PROBES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_browser_probe_is_bounded_and_ended_at_its_deadline() {
+        let shell = PathBuf::from("/bin/sh");
+        if !shell.is_file() {
+            return;
+        }
+        let output = run_probe(&shell, &["-c", "printf probe-ok"], PROBE_TIMEOUT).unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, "probe-ok");
+
+        let output = run_probe(
+            &shell,
+            &["-c", "head -c 70000 /dev/zero | tr '\\0' x"],
+            PROBE_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(output.stdout.len(), PROBE_OUTPUT_LIMIT);
+
+        let started = Instant::now();
+        assert!(run_probe(&shell, &["-c", "sleep 20"], Duration::from_millis(200)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a stalled probe was not ended: {:?}",
+            started.elapsed()
+        );
+
+        // A relative name, or a path that is not a file, is never run.
+        assert!(run_probe(Path::new("sh"), &["-c", "printf nope"], PROBE_TIMEOUT).is_none());
+        assert!(run_probe(Path::new("/nonexistent/sh"), &["-c"], PROBE_TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn probe_environment_keeps_only_absolute_search_path_entries() {
+        let mixed = std::env::join_paths([
+            Path::new("/usr/bin"),
+            Path::new("relative"),
+            Path::new("."),
+            Path::new("/bin"),
+        ])
+        .unwrap();
+        assert_eq!(
+            absolute_search_path(mixed.as_os_str()),
+            Some(std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).unwrap())
+        );
+        assert_eq!(
+            absolute_search_path(std::ffi::OsStr::new("relative:.")),
+            None
+        );
+        assert_eq!(absolute_search_path(std::ffi::OsStr::new("")), None);
     }
 
     #[test]

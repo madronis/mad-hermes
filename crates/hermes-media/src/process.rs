@@ -4,6 +4,13 @@
 //! environment, piped stdio, `kill_on_drop`, and a hard deadline. Standard output
 //! and standard error are read through fixed-size caps so an untrusted binary or
 //! model cannot force unbounded allocation.
+//!
+//! Every wait is bounded, and the process group is only signalled while the group
+//! leader is provably unreaped. A reaped leader frees its pid for reuse, and a
+//! recycled pid that became its own group leader would turn a stale `kill(-pgid)`
+//! into a signal against an unrelated process group. The runner therefore
+//! observes the leader's exit with `waitid(WEXITED | WNOWAIT)`, which leaves it a
+//! zombie and pins its pid, signals the group, and only then reaps.
 
 use std::fs::OpenOptions;
 use std::io::{Read as StdRead, Write as StdWrite};
@@ -22,26 +29,64 @@ use uuid::Uuid;
 /// Deadline applied while draining output after the child exits.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Deadline applied while reaping a killed child.
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Fixed read buffer used by the bounded pipe reader.
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
+/// Delay between transient `waitid` retries while observing a leader's exit.
+///
+/// Only the platforms with a non-reaping exit observation use it.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    ))
+))]
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Process group owned by one spawned command.
+///
+/// The group is signalled only while its leader is unreaped, which the runner
+/// guarantees by observing the exit with `WNOWAIT` first. The leader's kernel
+/// start time is recorded as well, so a signal is refused outright if the pid no
+/// longer names the process this guard was created for.
 struct ProcessGroupGuard {
-    pid: Option<u32>,
+    pgid: Option<u32>,
+    leader_start: Option<u64>,
 }
 
 impl ProcessGroupGuard {
-    const fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
-
-    fn kill(&self) {
-        if let Some(pid) = self.pid {
-            kill_process_group(pid);
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pgid: pid,
+            leader_start: pid.and_then(process_start_time),
         }
     }
 
+    fn kill(&self) {
+        let Some(pgid) = self.pgid else {
+            return;
+        };
+        if let Some(expected) = self.leader_start
+            && process_start_time(pgid) != Some(expected)
+        {
+            tracing::debug!(
+                pid = pgid,
+                "refusing to signal a process group whose leader was already reaped"
+            );
+            return;
+        }
+        kill_process_group(pgid);
+    }
+
     const fn disarm(&mut self) {
-        self.pid = None;
+        self.pgid = None;
     }
 }
 
@@ -49,6 +94,18 @@ impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// Kernel start time of `pid`, used to detect a recycled pid.
+///
+/// The value is field 22 of `/proc/<pid>/stat`, read after the command name
+/// (which may itself contain spaces and parentheses). Platforms without a
+/// readable `/proc` return `None`, which disables only the identity re-check:
+/// the guard still relies on the unreaped-leader invariant.
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(") ")?;
+    fields.split_whitespace().nth(19)?.parse().ok()
 }
 
 struct AbortOnDrop<T>(JoinHandle<T>);
@@ -79,6 +136,125 @@ fn kill_process_group(pid: u32) {
 
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
+
+/// What the exit observer proved about the group leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// A platform without the non-reaping observation constructs only
+// `Unobservable`; the other verdicts stay in the match for the platforms that
+// can prove them.
+#[cfg_attr(
+    not(all(
+        unix,
+        not(any(
+            target_os = "cygwin",
+            target_os = "horizon",
+            target_os = "openbsd",
+            target_os = "redox",
+            target_os = "wasi",
+        ))
+    )),
+    allow(dead_code)
+)]
+enum ExitObservation {
+    /// The leader exited and is still an unreaped zombie, so its pid and process
+    /// group id cannot have been recycled.
+    Exited,
+    /// The caller's deadline elapsed before the leader exited.
+    TimedOut,
+    /// The platform cannot observe an exit without reaping it, so the group must
+    /// never be signalled afterwards.
+    Unobservable,
+}
+
+/// Observe a group leader's exit without reaping it, bounded by `deadline`.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    ))
+))]
+async fn observe_exit_unreaped(
+    pid: Option<u32>,
+    deadline: tokio::time::Instant,
+) -> ExitObservation {
+    let Some(pid) = pid.filter(|pid| *pid > 1) else {
+        return ExitObservation::Unobservable;
+    };
+    match tokio::time::timeout_at(deadline, wait_for_exit_unreaped(pid)).await {
+        Ok(true) => ExitObservation::Exited,
+        Ok(false) => ExitObservation::Unobservable,
+        Err(_) => ExitObservation::TimedOut,
+    }
+}
+
+/// Fallback for platforms without a non-reaping exit observation.
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    ))
+)))]
+async fn observe_exit_unreaped(
+    _pid: Option<u32>,
+    _deadline: tokio::time::Instant,
+) -> ExitObservation {
+    ExitObservation::Unobservable
+}
+
+/// Wait for `pid` to exit while leaving it waitable.
+///
+/// `WEXITED | WNOWAIT` reports the exit without reaping, which keeps the pid and
+/// process group id reserved until the caller's own reap. `NOHANG` keeps the
+/// loop cancellable at the caller's deadline. A platform or policy that refuses
+/// `waitid` returns `false` so the caller falls back to a direct, ungrouped wait.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi",
+    ))
+))]
+async fn wait_for_exit_unreaped(pid: u32) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    let mut sigchld = signal(SignalKind::child()).ok();
+    loop {
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(Some(_)) => return true,
+            Ok(None) => match sigchld.as_mut() {
+                // A closed signal stream would never wake the loop, so fall back
+                // to the caller's direct wait instead of spinning on it.
+                Some(stream) => {
+                    if stream.recv().await.is_none() {
+                        return false;
+                    }
+                }
+                None => tokio::time::sleep(EXIT_POLL_INTERVAL).await,
+            },
+            // A signal or a transient wait error is retried; the caller's
+            // deadline still bounds the loop.
+            Err(Errno::INTR | Errno::AGAIN) => tokio::time::sleep(EXIT_POLL_INTERVAL).await,
+            Err(_) => return false,
+        }
+    }
+}
 
 /// Complete description of one argv-only command invocation.
 pub(crate) struct CommandPlan<'a> {
@@ -135,69 +311,40 @@ pub(crate) async fn run_command(plan: CommandPlan<'_>) -> HermesResult<CommandOu
     let stdout_task = tokio::spawn(read_limited(stdout_pipe, plan.max_stdout));
     let stderr_task = tokio::spawn(read_limited(stderr_pipe, plan.max_stderr));
 
-    let _stdin_task = if let Some(payload) = plan.stdin {
-        let payload = payload.to_vec();
-        let label = plan.label.to_owned();
-        child.stdin.take().map(|mut stdin| {
-            AbortOnDrop(tokio::spawn(async move {
-                if let Err(error) = stdin.write_all(&payload).await {
-                    tracing::debug!(%error, label, "command stdin closed early");
-                }
-                if let Err(error) = stdin.shutdown().await {
-                    tracing::debug!(%error, label, "command stdin shutdown failed");
-                }
-            }))
-        })
-    } else {
-        drop(child.stdin.take());
-        None
-    };
+    let _stdin_task = write_stdin(child.stdin.take(), plan.stdin, plan.label);
 
-    let status = match tokio::time::timeout(plan.timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            // A child may leave background descendants in its process group after
-            // exiting successfully. Kill the group before disarming so those
-            // descendants cannot hold stdout/stderr pipes or other resources open.
-            process_group.kill();
-            process_group.disarm();
-            status
-        }
-        Ok(Err(error)) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(HermesError::Io(error));
-        }
-        Err(_) => {
-            process_group.kill();
-            match child.kill().await {
-                Ok(()) => process_group.disarm(),
-                Err(error) => {
-                    tracing::debug!(%error, label = plan.label, "failed to kill timed-out command");
-                }
-            }
-            match child.wait().await {
-                Ok(_) => process_group.disarm(),
-                Err(error) => {
-                    tracing::debug!(%error, label = plan.label, "failed to reap timed-out command");
-                }
-            }
-            stdout_task.abort();
-            stderr_task.abort();
-            return Err(HermesError::Timeout(format!(
-                "{} command did not finish within {:?}",
-                plan.label, plan.timeout
-            )));
-        }
-    };
-
-    let (stdout, stdout_truncated) = match await_reader(stdout_task, plan.label, "stdout").await {
-        Ok(output) => output,
+    let deadline = tokio::time::Instant::now() + plan.timeout;
+    let status = match await_command_exit(
+        &mut child,
+        &mut process_group,
+        plan.label,
+        plan.timeout,
+        deadline,
+    )
+    .await
+    {
+        Ok(status) => status,
         Err(error) => {
+            stdout_task.abort();
             stderr_task.abort();
             return Err(error);
         }
     };
-    let (stderr, _stderr_truncated) = await_reader(stderr_task, plan.label, "stderr").await?;
+
+    // Both readers share one absolute drain deadline, so a stuck descendant can
+    // hold the turn for at most `DRAIN_TIMEOUT` in total rather than that long
+    // per stream.
+    let drain_deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    let (stdout, stdout_truncated) =
+        match await_reader(stdout_task, plan.label, "stdout", drain_deadline).await {
+            Ok(output) => output,
+            Err(error) => {
+                stderr_task.abort();
+                return Err(error);
+            }
+        };
+    let (stderr, _stderr_truncated) =
+        await_reader(stderr_task, plan.label, "stderr", drain_deadline).await?;
     if stdout_truncated {
         return Err(HermesError::Provider(format!(
             "{} command exceeded its {}-byte stdout limit",
@@ -221,6 +368,64 @@ pub(crate) async fn run_command(plan: CommandPlan<'_>) -> HermesResult<CommandOu
     )))
 }
 
+/// Observe the leader's exit and reap it, signalling its group only when safe.
+///
+/// The ordering is the whole point: the group is signalled only while the
+/// observer has proved the leader is unreaped (or the caller has not reaped it
+/// either), so a recycled pid can never become the target. Every wait is
+/// bounded, so a child that never exits cannot hold the caller past its
+/// deadline.
+async fn await_command_exit(
+    child: &mut tokio::process::Child,
+    process_group: &mut ProcessGroupGuard,
+    label: &str,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> HermesResult<ExitStatus> {
+    match observe_exit_unreaped(child.id(), deadline).await {
+        ExitObservation::Exited => {
+            // The leader is an unreaped zombie here, so its pid and process group
+            // id are still reserved by the kernel. Killing the group first can
+            // therefore never hit a recycled pid, and it stops background
+            // descendants from holding the pipes open after the leader exits.
+            process_group.kill();
+            process_group.disarm();
+            reap_child(child, label).await
+        }
+        ExitObservation::TimedOut => {
+            // Nothing reaped the leader, so the group id is still ours.
+            process_group.kill();
+            process_group.disarm();
+            let _ = child.start_kill();
+            if let Err(error) = reap_child(child, label).await {
+                tracing::debug!(%error, label, "failed to reap timed-out command");
+            }
+            Err(HermesError::Timeout(format!(
+                "{label} command did not finish within {timeout:?}"
+            )))
+        }
+        ExitObservation::Unobservable => {
+            // Nothing proved the leader was unreaped, so signalling the numeric
+            // group id could hit a recycled one: disarm and only ever signal the
+            // direct child through `kill_on_drop` from here on.
+            process_group.disarm();
+            match tokio::time::timeout_at(deadline, child.wait()).await {
+                Ok(Ok(status)) => Ok(status),
+                Ok(Err(error)) => Err(HermesError::Io(error)),
+                Err(_) => {
+                    let _ = child.start_kill();
+                    if let Err(error) = reap_child(child, label).await {
+                        tracing::debug!(%error, label, "failed to reap timed-out command");
+                    }
+                    Err(HermesError::Timeout(format!(
+                        "{label} command did not finish within {timeout:?}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
 /// Reject empty/NUL-bearing invocations before touching the process table.
 fn validate_invocation(program: &str, args: &[String]) -> HermesResult<()> {
     if program.trim().is_empty() {
@@ -241,6 +446,30 @@ fn validate_invocation(program: &str, args: &[String]) -> HermesResult<()> {
         }
     }
     Ok(())
+}
+
+/// Feed one payload to a child's standard input, or close the pipe.
+///
+/// The write runs on its own aborted-on-drop task so a child that never reads
+/// its standard input cannot block the deadline, and dropping the guard closes
+/// the pipe at scope exit either way.
+fn write_stdin(
+    stdin: Option<tokio::process::ChildStdin>,
+    payload: Option<&[u8]>,
+    label: &str,
+) -> Option<AbortOnDrop<()>> {
+    let mut stdin = stdin?;
+    let payload = payload?;
+    let payload = payload.to_vec();
+    let label = label.to_owned();
+    Some(AbortOnDrop(tokio::spawn(async move {
+        if let Err(error) = stdin.write_all(&payload).await {
+            tracing::debug!(%error, label, "command stdin closed early");
+        }
+        if let Err(error) = stdin.shutdown().await {
+            tracing::debug!(%error, label, "command stdin shutdown failed");
+        }
+    })))
 }
 
 /// Human-readable exit description without panicking on signal exits.
@@ -271,13 +500,33 @@ where
     }
 }
 
+/// Reap one child under a bounded wait.
+///
+/// A child that cannot be reaped inside [`REAP_TIMEOUT`] (an uninterruptible
+/// sleep, a stuck kernel wait) must never block the caller forever; the error
+/// names the label only.
+async fn reap_child(child: &mut tokio::process::Child, label: &str) -> HermesResult<ExitStatus> {
+    match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(error)) => Err(HermesError::Io(error)),
+        Err(_) => Err(HermesError::Timeout(format!(
+            "{label} command did not reap within {REAP_TIMEOUT:?}"
+        ))),
+    }
+}
+
 /// Await one bounded pipe reader, aborting cleanly on a stuck descendant.
+///
+/// The deadline is absolute and shared by every reader of one command, so the
+/// total drain time is bounded by [`DRAIN_TIMEOUT`] rather than that long per
+/// stream.
 async fn await_reader(
     mut task: JoinHandle<std::io::Result<(Vec<u8>, bool)>>,
     label: &str,
     stream: &str,
+    deadline: tokio::time::Instant,
 ) -> HermesResult<(Vec<u8>, bool)> {
-    match tokio::time::timeout(DRAIN_TIMEOUT, &mut task).await {
+    match tokio::time::timeout_at(deadline, &mut task).await {
         Ok(Ok(Ok(value))) => Ok(value),
         Ok(Ok(Err(error))) => Err(HermesError::Io(error)),
         Ok(Err(error)) => Err(HermesError::Provider(format!(
@@ -740,6 +989,110 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(!status.success());
         assert!(status.signal().is_some(), "child exited normally: {status}");
+    }
+
+    // The identity re-check reads the kernel start time from `/proc/<pid>/stat`,
+    // which only Linux exposes: on any other Unix the helper below returns `None`
+    // and the unwraps would fail.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_group_guard_refuses_a_foreign_leader_identity() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(pid > 1);
+        let start = process_start_time(pid).unwrap();
+        assert_eq!(process_start_time(pid), Some(start));
+
+        // A guard whose recorded start time does not name this leader must not
+        // signal its pid, which is exactly the recycled-pid case.
+        let mut stale = ProcessGroupGuard {
+            pgid: Some(pid),
+            leader_start: Some(start.wrapping_add(1)),
+        };
+        stale.kill();
+        stale.disarm();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "guard signalled a group it could not identify"
+        );
+
+        // The matching identity still reaches the group.
+        let mut matching = ProcessGroupGuard {
+            pgid: Some(pid),
+            leader_start: Some(start),
+        };
+        matching.kill();
+        matching.disarm();
+        let status = child.wait().unwrap();
+        assert!(status.signal().is_some(), "child exited normally: {status}");
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "cygwin",
+            target_os = "horizon",
+            target_os = "openbsd",
+            target_os = "redox",
+            target_os = "wasi",
+        ))
+    ))]
+    #[tokio::test]
+    async fn exit_observation_leaves_the_leader_reapable() {
+        let mut child = Command::new("/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let observed = tokio::time::timeout(Duration::from_secs(2), wait_for_exit_unreaped(pid))
+            .await
+            .unwrap();
+        assert!(observed, "exit observation missed a short-lived child");
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "leader status was lost: {status}");
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "cygwin",
+            target_os = "horizon",
+            target_os = "openbsd",
+            target_os = "redox",
+            target_os = "wasi",
+        ))
+    ))]
+    #[tokio::test]
+    async fn exit_observation_is_bounded_by_the_caller_deadline() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert_eq!(
+            observe_exit_unreaped(Some(pid), deadline).await,
+            ExitObservation::TimedOut
+        );
+        kill_process_group(pid);
+        let _ = child.wait().await;
     }
 
     #[cfg(unix)]

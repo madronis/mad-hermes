@@ -85,15 +85,35 @@ function Note {
     Write-Host "install.ps1: $Message"
 }
 
+# Fail closed when a destination is a symlink, junction, mount point, or any
+# other reparse point. New-Item, Copy-Item, and Move-Item would otherwise follow
+# it and write outside the requested installation tree.
+function Assert-NotReparsePoint {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "install.ps1: refusing to write through the reparse-point ${Label} '${Path}'"
+    }
+    if ($item.LinkType) {
+        throw "install.ps1: refusing to write through the symbolic-link ${Label} '${Path}'"
+    }
+}
+
 # --- TLS 1.2 or later ------------------------------------------------------------
 
-# Ensure every HTTPS request in this session negotiates TLS 1.2 at minimum;
-# higher versions the platform already offers stay enabled.
-$tls12 = [System.Net.SecurityProtocolType]::Tls12
-if (([System.Net.ServicePointManager]::SecurityProtocol -band $tls12) -eq 0) {
-    [System.Net.ServicePointManager]::SecurityProtocol = `
-        [System.Net.ServicePointManager]::SecurityProtocol -bor $tls12
+# Pin the process-wide protocol set instead of OR-ing into whatever the host
+# offered: inherited SSL3, TLS 1.0, and TLS 1.1 bits must never stay enabled.
+$tlsProtocols = [System.Net.SecurityProtocolType]::Tls12
+if ([System.Enum]::IsDefined([System.Net.SecurityProtocolType], 'Tls13')) {
+    $tlsProtocols = $tlsProtocols -bor [System.Net.SecurityProtocolType]::Tls13
 }
+[System.Net.ServicePointManager]::SecurityProtocol = $tlsProtocols
 
 # --- Resolve the repository -------------------------------------------------------
 
@@ -288,6 +308,9 @@ https://github.com/sigstore/cosign/releases or pass
                 }
                 continue
             }
+            if ($member -ceq 'share/' -or $member -ceq 'share/hermes/') {
+                continue
+            }
             if ($member -clike 'share/hermes/*') {
                 if ($member -match '(^|/)\.\.(/|$)') {
                     throw "install.ps1: archive '${Archive}' contains an unsafe member path '$($entry.FullName)'"
@@ -328,22 +351,146 @@ https://github.com/sigstore/cosign/releases or pass
     if (-not $Dest) {
         $Dest = Join-Path $env:LOCALAPPDATA 'Programs\hermes'
     }
+    $destParent = Split-Path -Parent $Dest
+    if ($destParent) {
+        Assert-NotReparsePoint -Path $destParent -Label 'install directory parent'
+    }
+    Assert-NotReparsePoint -Path $Dest -Label 'install directory'
     if (-not (Test-Path -LiteralPath $Dest -PathType Container)) {
         New-Item -ItemType Directory -Path $Dest -Force | Out-Null
     }
+    # Re-check after creation so a junction swapped into the path between the
+    # first check and New-Item cannot redirect the binary or asset writes.
+    Assert-NotReparsePoint -Path $Dest -Label 'install directory'
     $targetPath = Join-Path $Dest $BinaryName
+    Assert-NotReparsePoint -Path $targetPath -Label 'binary destination'
     if (Test-Path -LiteralPath $targetPath -PathType Container) {
         throw "install.ps1: refusing to replace directory '${targetPath}'"
     }
-    if (Test-Path -LiteralPath $targetPath -PathType Leaf) {
-        if ((Get-Item -LiteralPath $targetPath).LinkType) {
-            throw "install.ps1: refusing to install through the symbolic link '${targetPath}'"
+    $hadBinary = Test-Path -LiteralPath $targetPath -PathType Leaf
+
+    # --- Validate and stage the bundled share/hermes runtime assets ---------------------
+    #
+    # The archive allowlist permits share/hermes/* because the binary discovers
+    # bundled skills and locales next to itself. Every destination check and
+    # the asset copy happen before the live binary is touched, so a reparse
+    # point or non-directory asset path fails closed without creating a new
+    # binary next to old or missing assets.
+    $extractedShare = Join-Path $extractDir 'share\hermes'
+    $hasShare = Test-Path -LiteralPath $extractedShare -PathType Container
+    $shareParent = $null
+    $hermesShare = $null
+    $stagedShare = $null
+    $hadShare = $false
+    if ($hasShare) {
+        Assert-NotReparsePoint -Path $extractedShare -Label 'extracted share/hermes directory'
+        $shareParent = Join-Path $Dest 'share'
+        Assert-NotReparsePoint -Path $shareParent -Label 'share directory'
+        if (-not (Test-Path -LiteralPath $shareParent -PathType Container)) {
+            if (Test-Path -LiteralPath $shareParent) {
+                throw "install.ps1: refusing to replace non-directory '${shareParent}'"
+            }
+            New-Item -ItemType Directory -Path $shareParent -Force | Out-Null
+        }
+        Assert-NotReparsePoint -Path $shareParent -Label 'share directory'
+        $hermesShare = Join-Path $shareParent 'hermes'
+        Assert-NotReparsePoint -Path $hermesShare -Label 'share/hermes directory'
+        if ((Test-Path -LiteralPath $hermesShare) -and
+            -not (Test-Path -LiteralPath $hermesShare -PathType Container)) {
+            throw "install.ps1: refusing to replace non-directory '${hermesShare}'"
+        }
+        $hadShare = Test-Path -LiteralPath $hermesShare
+        $stagedShare = Join-Path $Dest ('.share-hermes-' + [System.IO.Path]::GetRandomFileName() + '.tmp')
+        try {
+            Copy-Item -LiteralPath $extractedShare -Destination $stagedShare -Recurse -Force
+        }
+        catch {
+            if (Test-Path -LiteralPath $stagedShare) {
+                Remove-Item -LiteralPath $stagedShare -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        Assert-NotReparsePoint -Path $stagedShare -Label 'staged share/hermes directory'
+    }
+
+    # --- Stage the binary before replacing either live destination ----------------------
+    $stagingPath = Join-Path $Dest ('.' + [System.IO.Path]::GetRandomFileName() + '.tmp')
+    try {
+        Copy-Item -LiteralPath $extractedBinary -Destination $stagingPath -Force
+    }
+    catch {
+        if (Test-Path -LiteralPath $stagingPath) {
+            Remove-Item -LiteralPath $stagingPath -Force -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $stagedShare -and (Test-Path -LiteralPath $stagedShare)) {
+            Remove-Item -LiteralPath $stagedShare -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+
+    # --- Swap both trees with rollback -------------------------------------------------
+    #
+    # The binary is swapped first because an application start must never see
+    # new assets with an old executable. If the final asset swap fails, the
+    # previous binary is restored from its backup so a partial upgrade cannot
+    # survive the failed install.
+    $binaryBackup = $null
+    $shareBackup = $null
+    try {
+        if ($hadBinary) {
+            $binaryBackup = Join-Path $Dest ('.hermes-backup-' + [System.IO.Path]::GetRandomFileName())
+            Move-Item -LiteralPath $targetPath -Destination $binaryBackup
+        }
+        Move-Item -LiteralPath $stagingPath -Destination $targetPath
+
+        if ($hasShare) {
+            if ($hadShare) {
+                $shareBackup = Join-Path $Dest ('.share-hermes-backup-' + [System.IO.Path]::GetRandomFileName())
+                Move-Item -LiteralPath $hermesShare -Destination $shareBackup
+            }
+            Move-Item -LiteralPath $stagedShare -Destination $hermesShare
         }
     }
-    $stagingPath = Join-Path $Dest ('.' + [System.IO.Path]::GetRandomFileName() + '.tmp')
-    Copy-Item -LiteralPath $extractedBinary -Destination $stagingPath -Force
-    Move-Item -LiteralPath $stagingPath -Destination $targetPath -Force
+    catch {
+        if ($hasShare) {
+            if ($null -ne $stagedShare -and (Test-Path -LiteralPath $stagedShare)) {
+                Remove-Item -LiteralPath $stagedShare -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ($null -ne $shareBackup -and (Test-Path -LiteralPath $shareBackup)) {
+                if (Test-Path -LiteralPath $hermesShare) {
+                    Remove-Item -LiteralPath $hermesShare -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                Move-Item -LiteralPath $shareBackup -Destination $hermesShare -ErrorAction SilentlyContinue
+            }
+            elseif (-not $hadShare -and (Test-Path -LiteralPath $hermesShare)) {
+                Remove-Item -LiteralPath $hermesShare -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($null -ne $binaryBackup -and (Test-Path -LiteralPath $binaryBackup)) {
+            if (Test-Path -LiteralPath $targetPath) {
+                Remove-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue
+            }
+            Move-Item -LiteralPath $binaryBackup -Destination $targetPath -ErrorAction SilentlyContinue
+        }
+        elseif (-not $hadBinary -and (Test-Path -LiteralPath $targetPath)) {
+            Remove-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $stagingPath) {
+            Remove-Item -LiteralPath $stagingPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    if ($null -ne $binaryBackup -and (Test-Path -LiteralPath $binaryBackup)) {
+        Remove-Item -LiteralPath $binaryBackup -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $shareBackup -and (Test-Path -LiteralPath $shareBackup)) {
+        Remove-Item -LiteralPath $shareBackup -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Note "installed hermes $($Version.TrimStart('v')) (${Target}) to ${targetPath}"
+    if ($hasShare) {
+        Note "installed bundled share/hermes assets to ${hermesShare}"
+    }
+
     Note "verify with: ${targetPath} --version"
 }
 finally {

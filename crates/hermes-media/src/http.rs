@@ -31,11 +31,81 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum concurrent blocking DNS lookups across media transports.
 const DNS_LOOKUP_CONCURRENCY: usize = 16;
 
-/// Timeout applied separately to acquiring a DNS lookup slot and awaiting DNS resolution.
+/// Longest one request waits for a DNS lookup slot before failing fast.
+///
+/// A resolver that is parked in `getaddrinfo` cannot be cancelled, so callers
+/// must not queue behind a full table of stuck lookups: they get a clear
+/// capacity error they can retry instead of an unbounded wait.
+const DNS_SLOT_WAIT: Duration = Duration::from_millis(500);
+
+/// Timeout applied to awaiting DNS resolution.
+///
+/// The same deadline bounds how long a caller supervises a stalled blocking
+/// resolver before abandoning it.
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-static DNS_SEMAPHORE: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(DNS_LOOKUP_CONCURRENCY);
+/// Global cap on live blocking DNS resolver threads.
+static DNS_SEMAPHORE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(DNS_LOOKUP_CONCURRENCY))
+    });
+
+/// Take one DNS slot, failing fast instead of queueing behind a full table.
+async fn acquire_dns_slot(
+    semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+) -> HermesResult<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(wait, std::sync::Arc::clone(semaphore).acquire_owned())
+        .await
+        .map_err(|_| {
+            HermesError::Provider(
+                "media DNS lookup capacity is exhausted; retry the request".to_owned(),
+            )
+        })?
+        .map_err(|error| {
+            HermesError::Provider(format!("media DNS lookup semaphore failed: {error}"))
+        })
+}
+
+/// Run one blocking DNS lookup under the global cap on live resolver threads.
+///
+/// The slot is acquired with a bounded, fail-fast wait and then moves into the
+/// blocking closure, which drops it only once the resolver has returned. A slot
+/// therefore stands for one resolver thread that is actually running, whether
+/// its caller is still waiting or abandoned it at `supervision`: repeated
+/// timeouts cannot park more threads than [`DNS_LOOKUP_CONCURRENCY`], and a
+/// lookup that finds every slot held by stalled resolvers fails closed with the
+/// capacity error until one of them returns.
+async fn run_bounded_dns_lookup<F, T>(
+    semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+    supervision: Duration,
+    lookup: F,
+) -> HermesResult<T>
+where
+    F: FnOnce() -> HermesResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let slot = acquire_dns_slot(semaphore, wait).await?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        lookup()
+    });
+    let Ok(joined) = tokio::time::timeout(supervision, task).await else {
+        // The resolver is still running and still holds its slot. Its caller
+        // gives up here, so a stalled resolver cannot hold the request past the
+        // supervision deadline.
+        return Err(HermesError::Timeout(
+            "media DNS lookup timed out".to_owned(),
+        ));
+    };
+    joined.map_err(|error| {
+        HermesError::Provider(format!(
+            "media endpoint resolution task failed: {}",
+            Redactor::redact_text(&error.to_string(), None)
+        ))
+    })?
+}
 
 /// Resolve, validate, and pin a media endpoint for one hardened HTTP client.
 ///
@@ -104,32 +174,21 @@ pub(crate) async fn resolve_media_endpoint(
     Ok((url, addrs))
 }
 
+/// Resolve and validate one endpoint under the global DNS slot cap.
 async fn resolve_and_validate_url_bounded(
     raw_url: String,
     allow_private: bool,
 ) -> HermesResult<(Url, Vec<SocketAddr>)> {
-    let permit = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, DNS_SEMAPHORE.acquire())
-        .await
-        .map_err(|_| {
-            HermesError::Timeout("timed out waiting for a media DNS lookup slot".to_owned())
-        })?
-        .map_err(|error| {
-            HermesError::Provider(format!("media DNS lookup semaphore failed: {error}"))
-        })?;
-    let handle = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        SsrfPolicy::resolve_and_validate_url(&raw_url, allow_private)
-            .map_err(|error| sanitize_endpoint_error(error, &raw_url))
-    });
-    tokio::time::timeout(DNS_LOOKUP_TIMEOUT, handle)
-        .await
-        .map_err(|_| HermesError::Timeout("media DNS lookup timed out".to_owned()))?
-        .map_err(|error| {
-            HermesError::Provider(format!(
-                "media endpoint resolution task failed: {}",
-                Redactor::redact_text(&error.to_string(), None)
-            ))
-        })?
+    run_bounded_dns_lookup(
+        &DNS_SEMAPHORE,
+        DNS_SLOT_WAIT,
+        DNS_LOOKUP_TIMEOUT,
+        move || {
+            SsrfPolicy::resolve_and_validate_url(&raw_url, allow_private)
+                .map_err(|error| sanitize_endpoint_error(error, &raw_url))
+        },
+    )
+    .await
 }
 
 /// Validate the static shape and literal address of an outbound media endpoint.
@@ -559,6 +618,169 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dns_slots_fail_fast_and_outlive_an_abandoned_caller() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = std::sync::Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        // Every slot is held: a caller fails fast with a capacity error instead
+        // of queueing behind a full table.
+        let started = std::time::Instant::now();
+        let error = run_bounded_dns_lookup(
+            &semaphore,
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            || Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("capacity"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a full table made the caller wait: {:?}",
+            started.elapsed()
+        );
+
+        drop(held);
+
+        // A resolver parked past the supervision deadline is abandoned by its
+        // caller, but it keeps its slot while its thread is still running.
+        let stalled = run_bounded_dns_lookup(
+            &semaphore,
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+            || {
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(())
+            },
+        )
+        .await;
+        assert!(
+            matches!(&stalled, Err(HermesError::Timeout(_))),
+            "{stalled:?}"
+        );
+        assert_eq!(
+            semaphore.available_permits(),
+            0,
+            "an abandoned resolver released its slot while its thread was live"
+        );
+
+        // With the only slot held by a live resolver thread, the next lookup
+        // fails closed instead of parking another thread on the blocking pool.
+        let refused = run_bounded_dns_lookup(
+            &semaphore,
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            || Ok(5_u32),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("capacity"), "{refused}");
+        assert_eq!(semaphore.available_permits(), 0);
+
+        // The slot returns once the abandoned resolver has exited, and only a
+        // lookup started after that can run.
+        let next = run_bounded_dns_lookup(
+            &semaphore,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            || Ok(7_u32),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next, 7);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_timeouts_never_exceed_the_live_resolver_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const LIVE_RESOLVERS: usize = 2;
+        const STALL: Duration = Duration::from_millis(150);
+
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(LIVE_RESOLVERS));
+        let live = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+
+        // Every lookup stalls past its supervision deadline, so every caller
+        // abandons its resolver while the resolver thread is still running.
+        for _ in 0..8 {
+            let live = std::sync::Arc::clone(&live);
+            let peak = std::sync::Arc::clone(&peak);
+            let outcome = run_bounded_dns_lookup(
+                &semaphore,
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+                move || {
+                    let running = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(running, Ordering::SeqCst);
+                    std::thread::sleep(STALL);
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(
+                matches!(&outcome, Err(HermesError::Timeout(_))),
+                "{outcome:?}"
+            );
+        }
+
+        // An abandoned resolver keeps its slot until its thread exits, so no
+        // more than `LIVE_RESOLVERS` resolver threads were ever live at once.
+        let peak_live = peak.load(Ordering::SeqCst);
+        assert!(
+            peak_live <= LIVE_RESOLVERS,
+            "abandoned lookups parked {peak_live} resolver threads at once"
+        );
+
+        // The last abandoned resolvers still hold their slots; each slot is
+        // returned once its resolver exits.
+        let drain_by = tokio::time::Instant::now() + Duration::from_secs(10);
+        while semaphore.available_permits() < LIVE_RESOLVERS
+            && tokio::time::Instant::now() < drain_by
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            semaphore.available_permits(),
+            LIVE_RESOLVERS,
+            "a slot outlived its resolver thread"
+        );
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn dns_slots_are_released_when_the_lookup_finishes_or_fails() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        run_bounded_dns_lookup(
+            &semaphore,
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            || Ok("resolved"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(semaphore.available_permits(), 2);
+
+        let failed = run_bounded_dns_lookup(
+            &semaphore,
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            || Err::<(), _>(HermesError::Security("rejected".to_owned())),
+        )
+        .await;
+        assert!(
+            matches!(&failed, Err(HermesError::Security(_))),
+            "{failed:?}"
+        );
+        assert_eq!(semaphore.available_permits(), 2);
+    }
 
     #[test]
     fn sanitize_secret_text_scrubs_explicit_secret_before_redactor() {

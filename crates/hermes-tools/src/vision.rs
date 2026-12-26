@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,8 @@ use hermes_core::{
 };
 use hermes_providers::{ChatRequest, LlmProvider};
 use hermes_security::{
-    OutboundPathDenial, Redactor, SsrfPolicy, check_raw_path, strip_windows_verbatim_drive,
+    OutboundPathDenial, OutboundSafetyPolicy, Redactor, SsrfPolicy, check_raw_path,
+    strip_windows_verbatim_drive,
 };
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Client, Response, redirect::Policy};
@@ -528,53 +529,138 @@ async fn ingest_video(source: &str, ctx: &ToolContext) -> HermesResult<VideoInpu
             "only HTTP(S) video URLs are supported".to_owned(),
         ));
     }
-    read_local_video(Path::new(source), ctx)
+    read_local_video(Path::new(source), ctx).await
+}
+
+/// Run one blocking local-media read on a blocking worker.
+///
+/// A local image or video file can be many megabytes, and reading it parks
+/// the thread on the disk. On an async worker that stall would hold every
+/// task sharing the worker, so the read runs on a blocking worker instead and
+/// the caller is only woken when the bytes are in hand.
+async fn run_blocking_read<T, F>(read: F, kind: &str) -> HermesResult<T>
+where
+    F: FnOnce() -> HermesResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|error| HermesError::Tool(format!("{kind} read task failed: {error}")))?
+}
+
+/// Everything one local media read needs from the tool context, owned so the
+/// blocking read can leave the async worker.
+struct LocalMediaRead {
+    path: PathBuf,
+    workspace_root: PathBuf,
+    hermes_home: hermes_core::HermesHome,
+    policy: hermes_security::PathPolicy,
+}
+
+/// How a file-safety denial is reported for one media kind.
+type MediaDenial = fn(OutboundPathDenial) -> HermesError;
+
+impl LocalMediaRead {
+    fn new(path: &Path, ctx: &ToolContext) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            workspace_root: ctx.workspace_root.clone(),
+            hermes_home: ctx.hermes_home.clone(),
+            policy: ctx.path_policy.clone(),
+        }
+    }
+
+    /// Refuse a path that climbs out of where it was given.
+    fn refuse_parent_segments(&self, kind: &str) -> HermesResult<()> {
+        if self
+            .path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(HermesError::Security(format!(
+                "{kind} path must not contain '..' components"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Pass the path-level gates: the raw path, the anchored request, and
+    /// the policy the resolved path is checked against afterwards.
+    fn path_gates(&self, deny: MediaDenial) -> HermesResult<OutboundSafetyPolicy> {
+        check_raw_path(&self.path).map_err(deny)?;
+        let anchored = if self.path.is_absolute() {
+            self.path.clone()
+        } else {
+            strip_windows_verbatim_drive(&self.workspace_root).join(&self.path)
+        };
+        let safety =
+            file_safety_policy_for(&self.workspace_root, &self.hermes_home).map_err(deny)?;
+        safety.check_read_path(&anchored).map_err(deny)?;
+        Ok(safety)
+    }
+
+    /// Open the file confined to the workspace, checking where the open
+    /// actually resolved before anything is read from it.
+    fn open_confined(
+        &self,
+        safety: &OutboundSafetyPolicy,
+        deny: MediaDenial,
+    ) -> HermesResult<std::fs::File> {
+        let (file, resolved) = self.policy.open_read_resolved(&self.path)?;
+        safety.check_read_path(&resolved).map_err(deny)?;
+        Ok(file)
+    }
+
+    /// Read at most `limit` bytes from an open file.
+    ///
+    /// The size is checked on the open handle before anything is read, and
+    /// the read is bounded again, so a file that grows in between is cut off.
+    fn read_bounded(file: &std::fs::File, limit: u64, kind: &str) -> HermesResult<Vec<u8>> {
+        let too_large =
+            || HermesError::Validation(format!("{kind} exceeds the {limit}-byte raw size limit"));
+        if file.metadata()?.len() > limit {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(too_large());
+        }
+        Ok(bytes)
+    }
+
+    /// Read a video inside the workspace after every file-safety gate passes.
+    ///
+    /// Security gates run before the extension allowlist so credential paths
+    /// and symlink escapes are refused by policy; the extension check then
+    /// rejects unsupported formats before any file is opened.
+    fn video(&self) -> HermesResult<VideoInput> {
+        self.refuse_parent_segments("video")?;
+        let safety = self.path_gates(video_file_safety_error)?;
+        let media_type = detect_video_mime_type(&self.path)
+            .ok_or_else(|| unsupported_video_extension(&self.path))?;
+        let file = self.open_confined(&safety, video_file_safety_error)?;
+        let bytes = Self::read_bounded(&file, MAX_VIDEO_BYTES_U64, "video")?;
+        video_from_bytes(&bytes, Some(media_type))
+    }
+
+    /// Read an image inside the workspace after every file-safety gate passes.
+    fn image(&self) -> HermesResult<ImageInput> {
+        self.refuse_parent_segments("image")?;
+        let safety = self.path_gates(file_safety_error)?;
+        let file = self.open_confined(&safety, file_safety_error)?;
+        let bytes = Self::read_bounded(&file, MAX_IMAGE_BYTES_U64, "image")?;
+        image_from_bytes(&bytes, None)
+    }
 }
 
 /// Read a video inside the workspace after every file-safety gate passes.
 ///
-/// Security gates run before the extension allowlist so credential paths and
-/// symlink escapes are refused by policy; the extension check then rejects
-/// unsupported formats before any file is opened.
-fn read_local_video(path: &Path, ctx: &ToolContext) -> HermesResult<VideoInput> {
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(HermesError::Security(
-            "video path must not contain '..' components".to_owned(),
-        ));
-    }
-    check_raw_path(path).map_err(video_file_safety_error)?;
-    let anchored = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        strip_windows_verbatim_drive(&ctx.workspace_root).join(path)
-    };
-    let safety = file_safety_policy_for(&ctx.workspace_root, &ctx.hermes_home)
-        .map_err(video_file_safety_error)?;
-    safety
-        .check_read_path(&anchored)
-        .map_err(video_file_safety_error)?;
-    let media_type =
-        detect_video_mime_type(path).ok_or_else(|| unsupported_video_extension(path))?;
-    let (file, resolved) = ctx.path_policy.open_read_resolved(path)?;
-    safety
-        .check_read_path(&resolved)
-        .map_err(video_file_safety_error)?;
-    if file.metadata()?.len() > MAX_VIDEO_BYTES_U64 {
-        return Err(HermesError::Validation(format!(
-            "video exceeds the {MAX_VIDEO_BYTES}-byte raw size limit"
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_VIDEO_BYTES_U64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_VIDEO_BYTES {
-        return Err(HermesError::Validation(format!(
-            "video exceeds the {MAX_VIDEO_BYTES}-byte raw size limit"
-        )));
-    }
-    video_from_bytes(&bytes, Some(media_type))
+/// The gates and the bounded read of a file that can be tens of megabytes run
+/// on a blocking worker, so a slow disk never stalls the async workers.
+async fn read_local_video(path: &Path, ctx: &ToolContext) -> HermesResult<VideoInput> {
+    let read = LocalMediaRead::new(path, ctx);
+    run_blocking_read(move || read.video(), "video").await
 }
 
 fn video_file_safety_error(denial: OutboundPathDenial) -> HermesError {
@@ -772,7 +858,7 @@ async fn ingest_image(source: &str, ctx: &ToolContext) -> HermesResult<ImageInpu
             "only HTTPS image URLs are supported".to_owned(),
         ));
     }
-    read_local_image(Path::new(source), ctx)
+    read_local_image(Path::new(source), ctx).await
 }
 
 fn ingest_data_url(data_url: &str) -> HermesResult<ImageInput> {
@@ -793,43 +879,13 @@ fn ingest_data_url(data_url: &str) -> HermesResult<ImageInput> {
     ImageInput::new(media_type, payload, None)
 }
 
-fn read_local_image(path: &Path, ctx: &ToolContext) -> HermesResult<ImageInput> {
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(HermesError::Security(
-            "image path must not contain '..' components".to_owned(),
-        ));
-    }
-    check_raw_path(path).map_err(file_safety_error)?;
-    let anchored = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        strip_windows_verbatim_drive(&ctx.workspace_root).join(path)
-    };
-    let safety =
-        file_safety_policy_for(&ctx.workspace_root, &ctx.hermes_home).map_err(file_safety_error)?;
-    safety
-        .check_read_path(&anchored)
-        .map_err(file_safety_error)?;
-    let (file, resolved) = ctx.path_policy.open_read_resolved(path)?;
-    safety
-        .check_read_path(&resolved)
-        .map_err(file_safety_error)?;
-    if file.metadata()?.len() > MAX_IMAGE_BYTES_U64 {
-        return Err(HermesError::Validation(format!(
-            "image exceeds the {MAX_IMAGE_BYTES}-byte raw size limit"
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_IMAGE_BYTES_U64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(HermesError::Validation(format!(
-            "image exceeds the {MAX_IMAGE_BYTES}-byte raw size limit"
-        )));
-    }
-    image_from_bytes(&bytes, None)
+/// Read an image inside the workspace after every file-safety gate passes.
+///
+/// The gates and the bounded read of a file that can be several megabytes run
+/// on a blocking worker, so a slow disk never stalls the async workers.
+async fn read_local_image(path: &Path, ctx: &ToolContext) -> HermesResult<ImageInput> {
+    let read = LocalMediaRead::new(path, ctx);
+    run_blocking_read(move || read.image(), "image").await
 }
 
 fn file_safety_error(denial: OutboundPathDenial) -> HermesError {
@@ -1918,5 +1974,59 @@ following question:\n\nDescribe the action"
             .unwrap_err();
         assert!(matches!(error, HermesError::Validation(_)));
         assert!(error.to_string().contains("magic bytes"), "{error}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_media_reads_run_on_a_blocking_worker() {
+        // On a single-threaded runtime the caller runs on the test thread.
+        // The read must run somewhere else: on that thread it would hold
+        // every task sharing the runtime for as long as the disk takes.
+        let caller = std::thread::current().id();
+        let reader = run_blocking_read(|| Ok(std::thread::current().id()), "probe")
+            .await
+            .unwrap();
+        assert_ne!(reader, caller);
+
+        // The reads still answer, and still refuse, through the same gates.
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        std::fs::write(directory.path().join("clip.mp4"), MP4_BYTES).unwrap();
+        std::fs::write(directory.path().join("dot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(directory.path().join("notes.txt"), "not media").unwrap();
+        let video = read_local_video(TestPath::new("clip.mp4"), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(video.media_type, "video/mp4");
+        assert_eq!(video.decoded_len(), MP4_BYTES.len());
+        let image = read_local_image(TestPath::new("dot.png"), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(image.media_type, "image/png");
+
+        let climbing = read_local_video(TestPath::new("../clip.mp4"), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(climbing, HermesError::Security(_)), "{climbing}");
+        assert!(
+            climbing
+                .to_string()
+                .contains("video path must not contain '..' components"),
+            "{climbing}"
+        );
+        let image_climbing = read_local_image(TestPath::new("../dot.png"), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(image_climbing, HermesError::Security(_)));
+        let mislabeled = read_local_video(TestPath::new("notes.txt"), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(mislabeled, HermesError::Validation(_)),
+            "{mislabeled}"
+        );
+        assert!(
+            mislabeled.to_string().contains("Unsupported video format"),
+            "{mislabeled}"
+        );
     }
 }

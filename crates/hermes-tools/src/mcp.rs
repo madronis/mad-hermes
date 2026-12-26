@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -999,12 +999,16 @@ fn is_loopback_url(url: &Url) -> bool {
 
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 
+/// Streamable HTTP header carrying the negotiated protocol version.
+const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
+
 /// Headers owned by HTTP framing, authentication, or the MCP transport itself.
 /// Configured header maps must never shadow these.
 const RESERVED_MCP_HTTP_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "mcp-session-id",
+    "mcp-protocol-version",
     "host",
     "content-length",
     "transfer-encoding",
@@ -1031,6 +1035,19 @@ fn initialize_params() -> Value {
 
 fn is_supported_protocol_version(version: &str) -> bool {
     matches!(version, "2025-06-18" | "2025-03-26" | "2024-11-05")
+}
+
+/// The protocol version a session negotiated.
+///
+/// The server's answer is used when it named a supported version; a legacy
+/// server that named none keeps the version the client asked for.
+fn negotiated_protocol_version(result: &Value) -> String {
+    result
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|version| is_supported_protocol_version(version))
+        .unwrap_or(MCP_PROTOCOL_VERSION)
+        .to_owned()
 }
 
 /// Validate the server's `initialize` result, rejecting an explicitly
@@ -1129,20 +1146,87 @@ pub struct McpHttpClient {
     pins: Arc<ToolPinStore>,
     allowed_tools: Option<BTreeSet<String>>,
     next_id: AtomicU64,
-    bearer_token: Mutex<Option<zeroize::Zeroizing<String>>>,
+    /// The bearer credential with everything that changes together with it:
+    /// its generation, and the scope every error is redacted with. They live
+    /// behind one lock, so a request never reads one of them beside another.
+    credentials: RwLock<BearerCredentialState>,
     auth_recovery: Option<Arc<dyn McpAuthRecovery>>,
     oauth_cimd_client_id: Option<McpCimdClientId>,
-    secrets: Option<Arc<SecretScope>>,
+    /// The owner's secrets alone; credentials are layered on top of a copy.
+    owner_secrets: Option<Arc<SecretScope>>,
+    /// Values of the configured headers, kept so they can be registered again
+    /// whenever the redaction scope is rebuilt.
+    header_secrets: Vec<zeroize::Zeroizing<String>>,
     headers: reqwest::header::HeaderMap,
     session: tokio::sync::Mutex<HttpSessionState>,
+    /// Serializes 404 and 401 recovery: one refresh or re-initialization
+    /// runs at a time, and a task that waited finds the work already done.
+    recovery: tokio::sync::Mutex<()>,
     timeout: Duration,
     tool_call_timeout: Option<Duration>,
+}
+
+/// The bearer credential, and everything that must change together with it.
+struct BearerCredentialState {
+    /// The bearer token every request carries, when one is attached.
+    token: Option<zeroize::Zeroizing<String>>,
+    /// How many times the token was replaced; tells recovery whether the
+    /// credentials a failed request used are still the current ones.
+    generation: u64,
+    /// The scope every error of this transport is redacted with: the owner's
+    /// secrets, every configured header value, and the token above.
+    scope: Arc<SecretScope>,
+}
+
+/// The credentials one request is sent with.
+///
+/// A request reads the token, the generation and the scope in one lock
+/// acquisition, so all three always belong to the same credential: a refresh
+/// that lands before the read replaces all three, and one that lands after it
+/// changes none of what was read.
+struct BearerCredentials {
+    token: Option<zeroize::Zeroizing<String>>,
+    generation: u64,
+    scope: Arc<SecretScope>,
+}
+
+impl BearerCredentials {
+    /// The token a request sends, when one is attached.
+    fn bearer(&self) -> Option<&str> {
+        self.token.as_deref().map(String::as_str)
+    }
+
+    /// The scope the errors of a request sent with these credentials are
+    /// redacted with. It was built for the token of this snapshot.
+    fn secrets(&self) -> &SecretScope {
+        self.scope.as_ref()
+    }
 }
 
 #[derive(Default)]
 struct HttpSessionState {
     initialized: bool,
     session_id: Option<String>,
+    /// Protocol version the server negotiated, if it named one.
+    protocol_version: Option<String>,
+    /// Bumped whenever the session is reset, so recovery can tell the
+    /// session a failed request used from one established since.
+    generation: u64,
+}
+
+/// One initialized session, and what every request sent on it carries.
+#[derive(Debug, Clone)]
+struct HttpSession {
+    session_id: Option<String>,
+    protocol_version: String,
+    generation: u64,
+}
+
+impl HttpSession {
+    /// The session id a request on this session sends, if the server issued one.
+    fn id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
 }
 
 impl std::fmt::Debug for McpHttpClient {
@@ -1185,12 +1269,18 @@ impl McpHttpClient {
             pins: Arc::new(ToolPinStore::new()),
             allowed_tools: None,
             next_id: AtomicU64::new(1),
-            bearer_token: Mutex::new(None),
+            credentials: RwLock::new(BearerCredentialState {
+                token: None,
+                generation: 1,
+                scope: Arc::new(SecretScope::in_memory()),
+            }),
             auth_recovery: None,
             oauth_cimd_client_id: None,
-            secrets: None,
+            owner_secrets: None,
+            header_secrets: Vec::new(),
             headers: reqwest::header::HeaderMap::new(),
             session: tokio::sync::Mutex::new(HttpSessionState::default()),
+            recovery: tokio::sync::Mutex::new(()),
             timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
             tool_call_timeout: None,
         })
@@ -1233,15 +1323,20 @@ impl McpHttpClient {
 
     /// Attach a zeroized bearer credential to every MCP HTTP request.
     #[must_use]
-    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer_token = Mutex::new(Some(zeroize::Zeroizing::new(token.into())));
+    pub fn with_bearer_token(self, token: impl Into<String>) -> Self {
+        self.replace_bearer_token(token.into());
         self
     }
 
     /// Attach the secret scope used to redact HTTP transport errors.
+    ///
+    /// The credentials this transport sends (the bearer token and every
+    /// configured header value) stay registered on top of it, whichever
+    /// order the builders are called in.
     #[must_use]
     pub fn with_secret_scope(mut self, secrets: Arc<SecretScope>) -> Self {
-        self.secrets = Some(secrets);
+        self.owner_secrets = Some(secrets);
+        self.rebuild_secret_scope();
         self
     }
 
@@ -1252,18 +1347,74 @@ impl McpHttpClient {
     /// `Debug` output in cleartext.
     pub fn with_headers(mut self, headers: &BTreeMap<String, String>) -> HermesResult<Self> {
         let map = validate_configured_headers(headers)?;
-        let mut scoped = self
-            .secrets
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(SecretScope::in_memory);
-        for (index, value) in headers.values().enumerate() {
-            let key = format!("HERMES_MCP_HEADER_{index}");
-            scoped.set(&key, value.clone())?;
-        }
+        self.header_secrets = headers
+            .values()
+            .map(|value| zeroize::Zeroizing::new(value.clone()))
+            .collect();
         self.headers = map;
-        self.secrets = Some(Arc::new(scoped));
+        self.rebuild_secret_scope();
         Ok(self)
+    }
+
+    /// The scope every error of this transport is redacted with.
+    ///
+    /// It holds the owner's secrets, every configured header value, and the
+    /// bearer token. A registered secret is removed together with its
+    /// percent-encoded and base64-encoded forms, so a credential the server
+    /// echoes back in another encoding is removed too.
+    fn secret_scope(
+        owner: Option<&SecretScope>,
+        headers: &[zeroize::Zeroizing<String>],
+        token: Option<&str>,
+    ) -> SecretScope {
+        let mut scoped = owner.cloned().unwrap_or_else(SecretScope::in_memory);
+        for (index, value) in headers.iter().enumerate() {
+            let _ = scoped.set(&format!("HERMES_MCP_HEADER_{index}"), value.as_str());
+        }
+        if let Some(token) = token {
+            let _ = scoped.set("HERMES_MCP_BEARER_TOKEN", token);
+        }
+        scoped
+    }
+
+    /// Rebuild the scope every error of this transport is redacted with.
+    ///
+    /// The scope is swapped under the credential lock, built for the token
+    /// that lock holds: a request never reads the new scope beside the token
+    /// it was not built for.
+    fn rebuild_secret_scope(&self) {
+        let mut state = self
+            .credentials
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.scope = Arc::new(Self::secret_scope(
+            self.owner_secrets.as_deref(),
+            &self.header_secrets,
+            state.token.as_deref().map(String::as_str),
+        ));
+    }
+
+    /// The credentials a request is sent with: the token, the generation a
+    /// later 401 recovery compares against the current one, and the scope its
+    /// errors are redacted with.
+    fn credentials(&self) -> BearerCredentials {
+        let state = self
+            .credentials
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        BearerCredentials {
+            token: state.token.clone(),
+            generation: state.generation,
+            scope: Arc::clone(&state.scope),
+        }
+    }
+
+    /// Which credentials are current: bumped whenever the bearer token changes.
+    fn credential_generation(&self) -> u64 {
+        self.credentials
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation
     }
 
     /// Attach a validated CIMD `client_id` metadata URL to this HTTP transport.
@@ -1331,21 +1482,22 @@ impl McpHttpClient {
         <Self as McpClient>::call_tool(self, name, arguments).await
     }
 
-    fn bearer_token(&self) -> Option<zeroize::Zeroizing<String>> {
-        self.bearer_token
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     async fn post(
         &self,
         payload: &Value,
         session_id: Option<&str>,
+        protocol_version: &str,
+        credentials: &BearerCredentials,
     ) -> HermesResult<(Response, Option<String>)> {
-        let bearer_token = self.bearer_token();
-        let bearer = bearer_token.as_deref().map(String::as_str);
-        let secrets = self.secrets.as_deref();
+        let bearer = credentials.bearer();
+        let secrets = credentials.secrets();
+        // A later 401 recovery compares this against the current credentials.
+        // It is the generation of the very token this request sends, taken
+        // together with it: a refresh that lands now can make it stale, but
+        // never relabel the request as sent with the refreshed credentials.
+        let _ = with_current_attempt(|attempt| {
+            attempt.sent_with_credentials(credentials.generation);
+        });
         let allows_plaintext = self.allow_private
             && is_loopback_url(&self.endpoint)
             && self.endpoint.scheme() == "http";
@@ -1385,6 +1537,10 @@ impl McpHttpClient {
                 reqwest::header::ACCEPT,
                 "application/json, text/event-stream",
             )
+            // Every request of the Streamable HTTP transport names the
+            // protocol version, so a server that supports several answers in
+            // the one this session negotiated.
+            .header(MCP_PROTOCOL_VERSION_HEADER, protocol_version)
             .headers(self.headers.clone())
             .json(payload);
         if let Some(session_id) = session_id {
@@ -1397,7 +1553,7 @@ impl McpHttpClient {
         let response = request_builder
             .send()
             .await
-            .map_err(|err| http_error(err, secrets, bearer))?;
+            .map_err(|err| http_error(err, Some(secrets), bearer))?;
         let _ = with_current_attempt(|attempt| attempt.http_status(response.status().as_u16()));
         if response.status().is_redirection() {
             return Err(HermesError::Security(
@@ -1407,7 +1563,7 @@ impl McpHttpClient {
         }
         let response = response
             .error_for_status()
-            .map_err(|err| http_error(err, secrets, bearer))?;
+            .map_err(|err| http_error(err, Some(secrets), bearer))?;
         let session_id = parse_mcp_session_id(response.headers().get(MCP_SESSION_ID_HEADER))?;
         Ok((response, session_id))
     }
@@ -1416,19 +1572,59 @@ impl McpHttpClient {
         &self,
         method: &str,
         params: Value,
-        session_id: Option<&str>,
+        session: Option<&HttpSession>,
+    ) -> HermesResult<(Value, Option<String>)> {
+        let credentials = self.credentials();
+        self.call_method_with(&credentials, method, params, session)
+            .await
+    }
+
+    /// Send one request with exactly the credentials in `credentials`, and
+    /// read its answer with the same ones.
+    async fn call_method_with(
+        &self,
+        credentials: &BearerCredentials,
+        method: &str,
+        params: Value,
+        session: Option<&HttpSession>,
     ) -> HermesResult<(Value, Option<String>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest::new(id, method, params);
-        let bearer_token = self.bearer_token();
-        let bearer = bearer_token.as_deref().map(String::as_str);
-        let secrets = self.secrets.as_deref();
-        let payload = serde_json::to_value(&request)
-            .map_err(|error| scrub_serialization_error(error.into(), bearer, secrets))?;
-        let (response, session_id) = self.post(&payload, session_id).await?;
-        let response: JsonRpcResponse = read_http_json(response, Some(id), bearer, secrets).await?;
+        // One snapshot of the credentials serves the whole exchange: the
+        // token that is sent, the generation recorded for its recovery, and
+        // the scope every error of it is redacted with.
+        let payload = serde_json::to_value(&request).map_err(|error| {
+            scrub_serialization_error(
+                error.into(),
+                credentials.bearer(),
+                Some(credentials.secrets()),
+            )
+        })?;
+        // Before a session exists the client names the version it asks for.
+        let protocol_version = session.map_or(MCP_PROTOCOL_VERSION, |session| {
+            session.protocol_version.as_str()
+        });
+        let (response, session_id) = self
+            .post(
+                &payload,
+                session.and_then(HttpSession::id),
+                protocol_version,
+                credentials,
+            )
+            .await?;
+        let response: JsonRpcResponse = read_http_json(
+            response,
+            Some(id),
+            credentials.bearer(),
+            Some(credentials.secrets()),
+        )
+        .await?;
         observe_jsonrpc_answer(&response, id);
-        let result = response.into_result_with_scope(id, bearer, secrets)?;
+        let result = response.into_result_with_scope(
+            id,
+            credentials.bearer(),
+            Some(credentials.secrets()),
+        )?;
         Ok((result, session_id))
     }
 
@@ -1437,35 +1633,53 @@ impl McpHttpClient {
         method: &str,
         params: Value,
         session_id: Option<&str>,
+        protocol_version: &str,
     ) -> HermesResult<()> {
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         });
-        let (response, _session_id) = self.post(&payload, session_id).await?;
+        let credentials = self.credentials();
+        let (response, _session_id) = self
+            .post(&payload, session_id, protocol_version, &credentials)
+            .await?;
         drop(response);
         Ok(())
     }
 
-    async fn ensure_initialized(&self) -> HermesResult<Option<String>> {
+    async fn ensure_initialized(&self) -> HermesResult<HttpSession> {
         let mut state = self.session.lock().await;
         if state.initialized {
-            return Ok(state.session_id.clone());
+            return Ok(HttpSession {
+                session_id: state.session_id.clone(),
+                protocol_version: state
+                    .protocol_version
+                    .clone()
+                    .unwrap_or_else(|| MCP_PROTOCOL_VERSION.to_owned()),
+                generation: state.generation,
+            });
         }
         let (result, session_id) = self
             .call_method("initialize", initialize_params(), None)
             .await?;
         validate_initialize_result(&result)?;
+        let protocol_version = negotiated_protocol_version(&result);
         self.notify(
             "notifications/initialized",
             json!({}),
             session_id.as_deref(),
+            &protocol_version,
         )
         .await?;
         state.session_id.clone_from(&session_id);
+        state.protocol_version = Some(protocol_version.clone());
         state.initialized = true;
-        Ok(session_id)
+        Ok(HttpSession {
+            session_id,
+            protocol_version,
+            generation: state.generation,
+        })
     }
 
     #[cfg(test)]
@@ -1477,25 +1691,27 @@ impl McpHttpClient {
     async fn fetch_tools_page(
         &self,
         cursor: Option<String>,
-        session_id: Option<&str>,
+        session: &HttpSession,
     ) -> HermesResult<ToolsPage> {
-        let bearer_token = self.bearer_token();
-        let bearer = bearer_token.as_deref().map(String::as_str);
+        // One snapshot asks for the page and reads it, so the descriptors are
+        // redacted with the scope of the very token that requested them.
+        let credentials = self.credentials();
         let params = match cursor {
             Some(cursor) => json!({"cursor": cursor}),
             None => json!({}),
         };
-        let (result, _session_id) = self.call_method("tools/list", params, session_id).await?;
-        parse_tools_page_with_scope(result, bearer, self.secrets.as_deref())
+        let (result, _session_id) = self
+            .call_method_with(&credentials, "tools/list", params, Some(session))
+            .await?;
+        parse_tools_page_with_scope(result, credentials.bearer(), Some(credentials.secrets()))
     }
 
     async fn list_tools_unpinned_once(&self) -> HermesResult<Vec<McpToolDescriptor>> {
-        let session_id = self.ensure_initialized().await?;
+        let session = self.ensure_initialized().await?;
+        Self::mark_request_session(&session);
         let mut pager = ToolsPager::new();
         loop {
-            let page = self
-                .fetch_tools_page(pager.cursor(), session_id.as_deref())
-                .await?;
+            let page = self.fetch_tools_page(pager.cursor(), &session).await?;
             if !pager.push(page)? {
                 break;
             }
@@ -1508,18 +1724,87 @@ impl McpHttpClient {
         ))
     }
 
-    fn replace_bearer_token(&self, token: String) {
-        let mut bearer = self
-            .bearer_token
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *bearer = Some(zeroize::Zeroizing::new(token));
+    /// Tell the current attempt which session its request rides on, so a
+    /// later recovery only resets a session that is still this one.
+    fn mark_request_session(session: &HttpSession) {
+        let _ = with_current_attempt(|attempt| {
+            attempt.sent_in_session(session.generation, session.id().is_some());
+        });
     }
 
-    async fn reset_session(&self) {
+    /// Replace the bearer token, and with it everything derived from it.
+    ///
+    /// The token, its generation, and the scope that registers it change
+    /// together under the credential lock. A request that read the credentials
+    /// before keeps all three of the old ones, and one that reads them after
+    /// gets all three of the new ones: none ever sends one token while being
+    /// taken to have sent another.
+    fn replace_bearer_token(&self, token: String) {
+        let mut state = self
+            .credentials
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.token = Some(zeroize::Zeroizing::new(token));
+        state.generation = state.generation.wrapping_add(1);
+        state.scope = Arc::new(Self::secret_scope(
+            self.owner_secrets.as_deref(),
+            &self.header_secrets,
+            state.token.as_deref().map(String::as_str),
+        ));
+    }
+
+    /// Reset the session a failed request was sent on, once.
+    ///
+    /// `failed` is the generation of that session. Tasks that hit the same
+    /// failure queue up here: the first resets the session, and every other
+    /// one finds the generation already changed and only retries, on the
+    /// session the first one then opens. One expired session therefore costs
+    /// one re-initialization instead of one per request in flight.
+    async fn reset_failed_session(&self, failed: u64) {
+        let _turn = self.recovery.lock().await;
         let mut state = self.session.lock().await;
+        if state.generation == failed {
+            Self::reset_state(&mut state);
+        }
+    }
+
+    /// Reset whatever session is open, for a caller that holds the recovery
+    /// turn.
+    async fn reset_open_session(&self) {
+        let mut state = self.session.lock().await;
+        Self::reset_state(&mut state);
+    }
+
+    /// Forget the open session and mark the next one as a different one.
+    fn reset_state(state: &mut HttpSessionState) {
         state.initialized = false;
         state.session_id = None;
+        state.protocol_version = None;
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// Refresh the bearer token once for the credentials a failed request
+    /// used, then reset the session they opened.
+    ///
+    /// `failed` is the credential generation of that request. A refresh
+    /// token is single-use: tasks that hit the same 401 queue up here, the
+    /// first one refreshes, and the others find the credentials already
+    /// replaced and never present the same refresh token twice.
+    async fn refresh_failed_credentials(&self, failed: u64) -> bool {
+        let Some(recovery) = self.auth_recovery.as_ref() else {
+            return false;
+        };
+        let _turn = self.recovery.lock().await;
+        if self.credential_generation() != failed {
+            // Refreshed, and its session reset, by the task that held the turn.
+            return true;
+        }
+        let Ok(Some(token)) = recovery.refresh_bearer_token().await else {
+            return false;
+        };
+        self.replace_bearer_token(token);
+        self.reset_open_session().await;
+        true
     }
 }
 
@@ -1530,12 +1815,10 @@ impl McpClient for McpHttpClient {
     }
 
     async fn list_tools(&self) -> HermesResult<Vec<McpToolDescriptor>> {
-        let session_id = self.ensure_initialized().await?;
+        let session = self.ensure_initialized().await?;
         let mut pager = ToolsPager::new();
         loop {
-            let page = self
-                .fetch_tools_page(pager.cursor(), session_id.as_deref())
-                .await?;
+            let page = self.fetch_tools_page(pager.cursor(), &session).await?;
             if !pager.push(page)? {
                 break;
             }
@@ -1554,25 +1837,31 @@ impl McpClient for McpHttpClient {
             }
             Err(error) => error,
         };
-        let mut retry =
-            attempt.has_http_status(404) && self.session.lock().await.session_id.is_some();
-        if !retry
-            && attempt.has_http_status(401)
-            && let Some(recovery) = self.auth_recovery.as_ref()
-            && let Ok(Some(token)) = recovery.refresh_bearer_token().await
+        // An expired session is reset once and the listing is asked again on
+        // the session that opens next.
+        if attempt.has_http_status(404)
+            && attempt.sent_in_session_with_id()
+            && let Some(failed) = attempt.sent_in_session_generation()
         {
-            self.replace_bearer_token(token);
-            retry = true;
-        }
-        if !retry {
+            self.reset_failed_session(failed).await;
+            attempt.request_not_sent();
+            let retry = run_in_attempt(Arc::clone(&attempt), self.list_tools_unpinned_once()).await;
             let _ = with_current_attempt(|parent| parent.copy_from(&attempt));
-            return Err(first_error);
+            return retry;
         }
-        self.reset_session().await;
-        attempt.request_not_sent();
-        let retry = run_in_attempt(Arc::clone(&attempt), self.list_tools_unpinned_once()).await;
+        // A refused sign-in refreshes the credentials once for every task
+        // that saw the same refusal.
+        if attempt.has_http_status(401)
+            && let Some(failed) = attempt.sent_with_credentials_generation()
+            && self.refresh_failed_credentials(failed).await
+        {
+            attempt.request_not_sent();
+            let retry = run_in_attempt(Arc::clone(&attempt), self.list_tools_unpinned_once()).await;
+            let _ = with_current_attempt(|parent| parent.copy_from(&attempt));
+            return retry;
+        }
         let _ = with_current_attempt(|parent| parent.copy_from(&attempt));
-        retry
+        Err(first_error)
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> HermesResult<Value> {
@@ -1589,13 +1878,14 @@ impl McpClient for McpHttpClient {
         }
         ensure_tool_allowed(self.allowed_tools.as_ref(), name)?;
         self.pins.require_pinned_if_strict(name)?;
-        let session_id = self.ensure_initialized().await?;
+        let session = self.ensure_initialized().await?;
         let _ = with_current_attempt(McpAttempt::request_sent);
+        Self::mark_request_session(&session);
         let (result, _session_id) = self
             .call_method(
                 "tools/call",
                 json!({"name": name, "arguments": arguments}),
-                session_id.as_deref(),
+                Some(&session),
             )
             .await?;
         observe_mcp_input_required(&result);
@@ -1611,19 +1901,24 @@ impl McpClient for McpHttpClient {
         let has_status = |status| {
             with_current_attempt(|attempt| attempt.has_http_status(status)).unwrap_or(false)
         };
-        if has_status(404) && self.session.lock().await.session_id.is_some() {
-            self.reset_session().await;
+        // An expired session is reset once, and only when the request that
+        // got the 404 was sent with a server session id.
+        if has_status(404)
+            && with_current_attempt(McpAttempt::sent_in_session_with_id).unwrap_or(false)
+            && let Some(failed) =
+                with_current_attempt(McpAttempt::sent_in_session_generation).flatten()
+        {
+            self.reset_failed_session(failed).await;
             return Some(self.call_tool(name, arguments).await);
         }
         if !has_status(401) {
             return None;
         }
-        let recovery = self.auth_recovery.as_ref()?;
-        let Ok(Some(token)) = recovery.refresh_bearer_token().await else {
+        let failed =
+            with_current_attempt(McpAttempt::sent_with_credentials_generation).flatten()?;
+        if !self.refresh_failed_credentials(failed).await {
             return None;
-        };
-        self.replace_bearer_token(token);
-        self.reset_session().await;
+        }
         Some(self.call_tool(name, arguments).await)
     }
 
@@ -4396,14 +4691,24 @@ sleep 60
             pins: Arc::new(ToolPinStore::new()),
             allowed_tools: None,
             next_id: AtomicU64::new(1),
-            bearer_token: Mutex::new(Some(zeroize::Zeroizing::new(
-                "opaque-direct-bearer-888".to_owned(),
-            ))),
+            credentials: RwLock::new(BearerCredentialState {
+                token: Some(zeroize::Zeroizing::new(
+                    "opaque-direct-bearer-888".to_owned(),
+                )),
+                generation: 1,
+                scope: Arc::new(McpHttpClient::secret_scope(
+                    None,
+                    &[],
+                    Some("opaque-direct-bearer-888"),
+                )),
+            }),
             auth_recovery: None,
             oauth_cimd_client_id: None,
-            secrets: None,
+            owner_secrets: None,
+            header_secrets: Vec::new(),
             headers: reqwest::header::HeaderMap::new(),
             session: tokio::sync::Mutex::new(HttpSessionState::default()),
+            recovery: tokio::sync::Mutex::new(()),
             timeout: Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
             tool_call_timeout: None,
         };
@@ -5581,6 +5886,8 @@ printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"leaked %s"}}\n
             "AUTHORIZATION",
             "Mcp-Session-Id",
             "MCP-SESSION-ID",
+            "MCP-Protocol-Version",
+            "mcp-protocol-version",
             "Host",
             "HOST",
             "Content-Type",
@@ -5614,6 +5921,143 @@ printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"leaked %s"}}\n
         )]))
         .unwrap();
         assert_eq!(accepted.len(), 1);
+    }
+
+    #[test]
+    fn secret_scope_keeps_every_credential_registered_in_any_builder_order() {
+        let header_value = "header-credential-value-42";
+        let headers = BTreeMap::from([("X-Api-Key".to_owned(), header_value.to_owned())]);
+        let mut owner = SecretScope::in_memory();
+        owner.set("OWNER_KEY", "owner-secret-value-7").unwrap();
+
+        // A scope attached after the headers must not drop them: an error
+        // echoing the header value is still redacted, together with the
+        // owner's secret.
+        let client = McpHttpClient::new("https://mcp.example.invalid/mcp")
+            .unwrap()
+            .with_headers(&headers)
+            .unwrap()
+            .with_secret_scope(Arc::new(owner));
+        let scope = client.credentials().scope;
+        let redacted = Redactor::redact_text(
+            "denied header-credential-value-42 and owner-secret-value-7",
+            Some(scope.as_ref()),
+        );
+        assert!(!redacted.contains(header_value), "{redacted}");
+        assert!(!redacted.contains("owner-secret-value-7"), "{redacted}");
+
+        // The bearer token is a scoped secret too, so the forms a server can
+        // echo it back in are removed as well as the raw value.
+        let client = client.with_bearer_token("stale+synthetic/token");
+        let scope = client.credentials().scope;
+        for echo in [
+            "stale+synthetic/token".to_owned(),
+            "Bearer stale+synthetic/token".to_owned(),
+            "stale%2Bsynthetic%2Ftoken".to_owned(),
+            "stale%2bsynthetic%2ftoken".to_owned(),
+        ] {
+            let redacted = Redactor::redact_text(&format!("denied {echo}"), Some(scope.as_ref()));
+            assert!(!redacted.contains("synthetic"), "{echo}: {redacted}");
+            assert!(redacted.contains("[REDACTED]"), "{echo}: {redacted}");
+        }
+        // The token attached before the scope survives the same ordering.
+        let client = McpHttpClient::new("https://mcp.example.invalid/mcp")
+            .unwrap()
+            .with_bearer_token("early-synthetic-token")
+            .with_secret_scope(Arc::new(SecretScope::in_memory()));
+        let scope = client.credentials().scope;
+        assert!(
+            !Redactor::redact_text("denied early-synthetic-token", Some(scope.as_ref()))
+                .contains("early-synthetic-token")
+        );
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("early-synthetic-token"), "{debug}");
+        assert!(!debug.contains("stale+synthetic"), "{debug}");
+    }
+
+    #[test]
+    fn credentials_are_never_read_across_two_replacements() {
+        let client =
+            std::sync::Arc::new(McpHttpClient::new("https://mcp.example.invalid/mcp").unwrap());
+        // Every replacement stores a token that names the generation it
+        // bumps the credentials to, so a token read beside any generation
+        // other than its own shows.
+        let replacements = 200_u64;
+        let writer_client = std::sync::Arc::clone(&client);
+        let writer = std::thread::spawn(move || {
+            for _ in 0..replacements {
+                let generation = writer_client.credential_generation();
+                writer_client.replace_bearer_token(format!("token-{}", generation + 1));
+            }
+        });
+        let mut snapshots = 0;
+        while !writer.is_finished() && snapshots < 10_000 {
+            let credentials = client.credentials();
+            let expected =
+                (credentials.generation > 1).then(|| format!("token-{}", credentials.generation));
+            assert_eq!(
+                credentials.bearer(),
+                expected.as_deref(),
+                "snapshot {snapshots}"
+            );
+            // The scope read with them is the one built for that token.
+            if let Some(token) = credentials.bearer() {
+                let echoed = Redactor::redact_text(token, Some(credentials.secrets()));
+                assert!(!echoed.contains("token-"), "{echoed}");
+            }
+            snapshots += 1;
+        }
+        writer.join().unwrap();
+        let final_credentials = client.credentials();
+        let expected_final_generation = 1 + replacements;
+        assert_eq!(final_credentials.generation, expected_final_generation);
+        assert_eq!(
+            final_credentials.bearer(),
+            Some(format!("token-{expected_final_generation}").as_str())
+        );
+    }
+
+    #[test]
+    fn remote_text_is_redacted_in_full_before_it_is_cut_to_size() {
+        let token = "synthetic-mcp-token-1234567890";
+        let mut secrets = SecretScope::in_memory();
+        secrets.set("MCP_KEY", token).unwrap();
+        // The secret starts just before the length cut: cutting first would
+        // keep a readable piece of it.
+        let raw = format!("{}{token} trailing", "x".repeat(290));
+        let clean = sanitize_mcp_error_text_with_scope(&raw, Some(token), Some(&secrets));
+        assert!(!clean.contains("synthetic"), "{clean}");
+        assert!(!clean.contains("mcp-token"), "{clean}");
+        assert!(clean.chars().count() <= 300, "{clean}");
+        // The exact-value scrub alone leaves an encoded form; the scope
+        // covers it.
+        let encoded = "c3ludGhldGljLW1jcC10b2tlbi0xMjM0NTY3ODkw";
+        let clean =
+            sanitize_mcp_error_text_with_scope(&format!("denied {encoded}"), None, Some(&secrets));
+        assert!(!clean.contains(encoded), "{clean}");
+    }
+
+    #[test]
+    fn negotiated_protocol_version_falls_back_to_the_requested_one() {
+        for named in ["2025-06-18", "2025-03-26", "2024-11-05"] {
+            assert_eq!(
+                negotiated_protocol_version(&json!({"protocolVersion": named})),
+                named
+            );
+        }
+        assert_eq!(
+            negotiated_protocol_version(&json!({})),
+            MCP_PROTOCOL_VERSION
+        );
+        // A value the client cannot speak never reaches a request header.
+        assert_eq!(
+            negotiated_protocol_version(&json!({"protocolVersion": "1999-01-01"})),
+            MCP_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            negotiated_protocol_version(&json!({"protocolVersion": 7})),
+            MCP_PROTOCOL_VERSION
+        );
     }
 
     #[tokio::test]
@@ -6318,6 +6762,313 @@ done
             assert_eq!(server.state.ran(), 0, "{output}");
             assert_eq!(output["needs_reauth"], true, "{output}");
             assert!(!outcome_uncertain(&output), "{output}");
+        }
+
+        /// A server that keeps one live session at a time.
+        ///
+        /// Every `initialize` opens a new session and forgets the one before
+        /// it, the way a server that binds a session to its sign-in does, and
+        /// a request naming any other session gets a 404.
+        #[derive(Default)]
+        struct LiveSessionInner {
+            /// The one session the server still answers, if any.
+            current: Option<String>,
+            sessions_opened: usize,
+            /// `MCP-Protocol-Version` of every request, in arrival order.
+            protocol_versions: Vec<String>,
+            /// Session id and bearer token of every tool call answered.
+            calls: Vec<(Option<String>, Option<String>)>,
+        }
+
+        #[derive(Default)]
+        struct LiveSession {
+            inner: tokio::sync::Mutex<LiveSessionInner>,
+            /// Authorization value a tool call is refused for with 401.
+            rejected_authorization: Mutex<Option<String>>,
+        }
+
+        struct LiveServer {
+            endpoint: String,
+            state: Arc<LiveSession>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl Drop for LiveServer {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        async fn live_session_rpc(
+            State(state): State<Arc<LiveSession>>,
+            headers: axum::http::HeaderMap,
+            Json(request): Json<Value>,
+        ) -> Response {
+            let id = request["id"].clone();
+            let header = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let session = header(MCP_SESSION_ID_HEADER);
+            let authorization = header("authorization");
+            let protocol = header(MCP_PROTOCOL_VERSION_HEADER);
+            let method = request["method"].as_str().unwrap_or_default();
+            state
+                .inner
+                .lock()
+                .await
+                .protocol_versions
+                .push(protocol.unwrap_or_default());
+            match method {
+                "initialize" => {
+                    let mut inner = state.inner.lock().await;
+                    inner.sessions_opened = inner.sessions_opened.saturating_add(1);
+                    let session_id = format!("session-{}", inner.sessions_opened);
+                    inner.current = Some(session_id.clone());
+                    drop(inner);
+                    let mut response = rpc_result(
+                        &id,
+                        &json!({
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "live", "version": "1"}
+                        }),
+                    );
+                    response.headers_mut().insert(
+                        MCP_SESSION_ID_HEADER,
+                        axum::http::HeaderValue::from_str(&session_id)
+                            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("session")),
+                    );
+                    response
+                }
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" | "tools/call" => {
+                    let mut inner = state.inner.lock().await;
+                    let rejected = state.rejected_authorization.lock().unwrap().clone();
+                    if method == "tools/call" && rejected.is_some() && rejected == authorization {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if session.is_none() || inner.current != session {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if method == "tools/list" {
+                        return rpc_result(&id, &json!({"tools": http_tools()}));
+                    }
+                    inner.calls.push((session, authorization));
+                    rpc_result(&id, &json!({"content": [{"type": "text", "text": "sent"}]}))
+                }
+                _ => rpc_error(&id, -32_601, "Method not found"),
+            }
+        }
+
+        async fn serve_live_session() -> LiveServer {
+            let state = Arc::new(LiveSession::default());
+            let app = Router::new()
+                .route("/mcp", post(live_session_rpc))
+                .with_state(Arc::clone(&state));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            LiveServer {
+                endpoint: format!("http://{addr}/mcp"),
+                state,
+                task,
+            }
+        }
+
+        /// Run `count` tool calls on one adapter at the same time and return
+        /// how many of them were answered.
+        async fn calls_in_flight(adapter: &Arc<McpToolAdapter>, count: usize) -> usize {
+            let mut tasks = Vec::with_capacity(count);
+            for _ in 0..count {
+                let adapter = Arc::clone(adapter);
+                tasks.push(tokio::spawn(async move {
+                    let directory = tempfile::tempdir().unwrap();
+                    execute_visible(&adapter, directory.path()).await
+                }));
+            }
+            let mut answered = 0_usize;
+            for task in tasks {
+                let output = task.await.unwrap();
+                assert!(
+                    output.get("error").is_none(),
+                    "every call must be answered: {output}"
+                );
+                assert!(!outcome_uncertain(&output), "{output}");
+                answered = answered.saturating_add(1);
+            }
+            answered
+        }
+
+        #[tokio::test]
+        async fn every_request_names_the_negotiated_protocol_version() {
+            let server = serve_live_session().await;
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5)),
+            );
+            let adapter = adapter_for(client, "send").await;
+            let directory = tempfile::tempdir().unwrap();
+            execute_visible(&adapter, directory.path()).await;
+
+            let inner = server.state.inner.lock().await;
+            assert_eq!(inner.sessions_opened, 1);
+            // `initialize` names the version the client asks for; every
+            // request after it names the version the server negotiated.
+            assert_eq!(inner.protocol_versions[0], MCP_PROTOCOL_VERSION);
+            let later = &inner.protocol_versions[1..];
+            assert!(
+                later.len() >= 3,
+                "the initialized notification, the listing, and the call: {later:?}"
+            );
+            assert!(
+                later.iter().all(|version| version == "2025-03-26"),
+                "{later:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn one_expired_session_costs_one_reinitialization_for_every_call_in_flight() {
+            let server = serve_live_session().await;
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5)),
+            );
+            let adapter = Arc::new(adapter_for(client, "send").await);
+            assert_eq!(server.state.inner.lock().await.sessions_opened, 1);
+
+            // The server forgets its session, as a restart makes it.
+            server.state.inner.lock().await.current = None;
+            assert_eq!(calls_in_flight(&adapter, 8).await, 8);
+
+            let inner = server.state.inner.lock().await;
+            assert_eq!(
+                inner.sessions_opened, 2,
+                "one reset and one new session answer every call in flight"
+            );
+            assert_eq!(inner.current.as_deref(), Some("session-2"));
+            assert_eq!(inner.calls.len(), 8);
+            assert!(
+                inner
+                    .calls
+                    .iter()
+                    .all(|(session, _)| session.as_deref() == inner.current.as_deref()),
+                "every call ran on the one session that was opened: {:?}",
+                inner.calls
+            );
+        }
+
+        struct SlowRecovery {
+            refreshes: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl McpAuthRecovery for SlowRecovery {
+            async fn refresh_bearer_token(&self) -> HermesResult<Option<String>> {
+                self.refreshes.fetch_add(1, Ordering::SeqCst);
+                // Hold the refresh open long enough for every other refusal
+                // to reach recovery while this one still runs.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(Some("refreshed-synthetic-token".to_owned()))
+            }
+        }
+
+        #[tokio::test]
+        async fn one_refused_sign_in_costs_one_refresh_for_every_call_in_flight() {
+            let server = serve_live_session().await;
+            *server.state.rejected_authorization.lock().unwrap() =
+                Some("Bearer stale-synthetic-token".to_owned());
+            let recovery = Arc::new(SlowRecovery {
+                refreshes: AtomicUsize::new(0),
+            });
+            let client = Arc::new(
+                McpHttpClient::new_allow_private(&server.endpoint)
+                    .unwrap()
+                    .with_timeout(Duration::from_secs(5))
+                    .with_bearer_token("stale-synthetic-token")
+                    .with_auth_recovery(recovery.clone()),
+            );
+            let adapter = Arc::new(adapter_for(client, "send").await);
+            assert_eq!(recovery.refreshes.load(Ordering::SeqCst), 0);
+
+            assert_eq!(calls_in_flight(&adapter, 8).await, 8);
+            assert_eq!(
+                recovery.refreshes.load(Ordering::SeqCst),
+                1,
+                "a refresh token is single-use: one refresh serves every refusal in flight"
+            );
+            let inner = server.state.inner.lock().await;
+            assert_eq!(
+                inner.sessions_opened, 2,
+                "the refreshed sign-in opens one new session"
+            );
+            assert_eq!(inner.calls.len(), 8);
+            assert!(
+                inner.calls.iter().all(|(session, authorization)| {
+                    session.as_deref() == inner.current.as_deref()
+                        && authorization.as_deref() == Some("Bearer refreshed-synthetic-token")
+                }),
+                "every call was repeated once, with the refreshed credential: {:?}",
+                inner.calls
+            );
+        }
+
+        #[tokio::test]
+        async fn a_request_keeps_the_credentials_it_read_across_a_refresh_in_between() {
+            let recovery = Arc::new(TestAuthRecovery {
+                refreshed_token: Some("refreshed-synthetic-token"),
+                retries: AtomicUsize::new(0),
+                recovered: AtomicBool::new(false),
+            });
+            let client = McpHttpClient::new("https://mcp.example.invalid/mcp")
+                .unwrap()
+                .with_bearer_token("stale-synthetic-token")
+                .with_auth_recovery(recovery.clone());
+
+            // A request reads the credentials it is sent with. Before it goes
+            // out, another task hits a 401 and the credentials are replaced.
+            let stale = client.credentials();
+            client.replace_bearer_token("refreshed-by-another-task".to_owned());
+            let current = client.credentials();
+
+            // The token, the generation and the scope the request read still
+            // belong together: the token is the stale one, the generation is
+            // the one before the refresh, and the scope redacts that token.
+            assert_eq!(stale.bearer(), Some("stale-synthetic-token"));
+            assert_eq!(current.bearer(), Some("refreshed-by-another-task"));
+            assert!(stale.generation < current.generation);
+            assert!(!Arc::ptr_eq(&stale.scope, &current.scope));
+            let echoed =
+                Redactor::redact_text("denied stale-synthetic-token", Some(stale.secrets()));
+            assert!(!echoed.contains("stale-synthetic"), "{echoed}");
+            let echoed =
+                Redactor::redact_text("denied refreshed-by-another-task", Some(current.secrets()));
+            assert!(!echoed.contains("refreshed-by"), "{echoed}");
+
+            // The request is refused with the stale token. Its generation is no
+            // longer current, so recovery sees that the refresh already
+            // happened and never asks for a second token.
+            assert!(client.refresh_failed_credentials(stale.generation).await);
+            assert_eq!(
+                recovery.retries.load(Ordering::SeqCst),
+                0,
+                "a request sent with replaced credentials must not refresh again"
+            );
+
+            // A refusal of the credentials that are still current is refreshed
+            // exactly once.
+            assert!(client.refresh_failed_credentials(current.generation).await);
+            assert_eq!(recovery.retries.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                client.credentials().bearer(),
+                Some("refreshed-synthetic-token")
+            );
         }
 
         enum ScriptedReply {

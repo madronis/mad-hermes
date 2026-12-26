@@ -16,7 +16,13 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::store::normalize_enabled_toolsets;
-use crate::{CronExpr, normalize_skill_refs, parse_schedule_input};
+use crate::{
+    CronExpr, normalize_skill_refs, parse_schedule_input,
+    scheduler::{
+        MAX_CRON_NAME_BYTES, MAX_CRON_PROMPT_BYTES, MAX_CRON_SCHEDULE_BYTES, MAX_CRON_TARGET_BYTES,
+        validate_prompt_text, validate_target_format,
+    },
+};
 
 /// Default days a completed one-time job remains visible to `ensure_named`.
 pub const COMPLETED_RETENTION_DAYS: i64 = 7;
@@ -255,9 +261,9 @@ impl PluginCronService {
         options: &CronCreateOptions,
     ) -> CronServiceResult<PluginCronJob> {
         self.require_scheduling()?;
-        validate_create(schedule, options)?;
+        let options = validate_and_normalize_create(schedule, prompt, options)?;
         self.backend
-            .create(&self.plugin, schedule, prompt, options)
+            .create(&self.plugin, schedule, prompt, &options)
             .map_err(|_| CronServiceError::RegistrationFailed)
     }
 
@@ -316,15 +322,15 @@ impl PluginCronService {
         now: OffsetDateTime,
     ) -> CronServiceResult<Option<String>> {
         if schedule.trim().is_empty()
+            || schedule.len() > MAX_CRON_SCHEDULE_BYTES
             || schedule.chars().any(char::is_control)
-            || timezone
-                .is_some_and(|zone| zone.trim().is_empty() || zone.chars().any(char::is_control))
         {
             return Err(CronServiceError::Validation(
                 "a valid schedule and optional timezone are required".to_owned(),
             ));
         }
-        Ok(self.backend.preview(schedule, timezone, now)?)
+        let timezone = normalize_timezone(timezone)?;
+        Ok(self.backend.preview(schedule, timezone.as_deref(), now)?)
     }
 
     /// Lower-case platforms receiving output, sorted and free of chat targets.
@@ -362,7 +368,10 @@ fn validate_name(name: &str) -> CronServiceResult<()> {
 }
 
 fn validate_create(schedule: &str, options: &CronCreateOptions) -> CronServiceResult<()> {
-    if schedule.trim().is_empty() || schedule.chars().any(char::is_control) {
+    if schedule.trim().is_empty()
+        || schedule.len() > MAX_CRON_SCHEDULE_BYTES
+        || schedule.chars().any(char::is_control)
+    {
         return Err(CronServiceError::Validation(
             "schedule must be valid text".to_owned(),
         ));
@@ -375,18 +384,148 @@ fn validate_create(schedule: &str, options: &CronCreateOptions) -> CronServiceRe
             "paused_reason requires a paused job".to_owned(),
         ));
     }
-    if options
-        .timezone
-        .as_ref()
-        .is_some_and(|zone| zone.trim().is_empty())
-    {
+    let _ = normalize_timezone(options.timezone.as_deref())?;
+    Ok(())
+}
+
+/// Validate every create option and return the normalized form the backend and
+/// scheduler must persist.
+fn validate_and_normalize_create(
+    schedule: &str,
+    prompt: &str,
+    options: &CronCreateOptions,
+) -> CronServiceResult<CronCreateOptions> {
+    validate_create(schedule, options)?;
+    if prompt.trim().is_empty() {
+        return Err(CronServiceError::Validation(
+            "prompt must not be empty".to_owned(),
+        ));
+    }
+    if prompt.len() > MAX_CRON_PROMPT_BYTES {
+        return Err(CronServiceError::Validation(format!(
+            "prompt exceeds maximum length of {MAX_CRON_PROMPT_BYTES} bytes"
+        )));
+    }
+    validate_prompt_text(prompt)
+        .map_err(|error| CronServiceError::Validation(error.to_string()))?;
+
+    Ok(CronCreateOptions {
+        name: options.name.clone(),
+        deliver: normalize_delivery(options.deliver.as_deref())?,
+        skills: normalize_skills(&options.skills)?,
+        repeat: options.repeat,
+        paused: options.paused,
+        paused_reason: normalize_paused_reason(options.paused_reason.as_deref())?,
+        timezone: normalize_timezone(options.timezone.as_deref())?,
+        enabled_toolsets: normalize_toolsets(options.enabled_toolsets.as_deref())?,
+    })
+}
+
+fn normalize_delivery(value: Option<&str>) -> CronServiceResult<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CronServiceError::Validation(
+            "delivery must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_CRON_TARGET_BYTES {
+        return Err(CronServiceError::Validation(format!(
+            "delivery exceeds maximum length of {MAX_CRON_TARGET_BYTES} bytes"
+        )));
+    }
+    validate_target_format("cron job delivery", trimmed)
+        .map_err(|error| CronServiceError::Validation(error.to_string()))?;
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn normalize_skills(skills: &[String]) -> CronServiceResult<Vec<String>> {
+    let mut normalized = Vec::new();
+    for raw in skills {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_CRON_NAME_BYTES {
+            return Err(CronServiceError::Validation(format!(
+                "skill reference exceeds maximum length of {MAX_CRON_NAME_BYTES} bytes"
+            )));
+        }
+        validate_target_format("cron job skill", trimmed)
+            .map_err(|error| CronServiceError::Validation(error.to_string()))?;
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing.as_str() == trimmed)
+        {
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    Ok(normalized)
+}
+
+fn normalize_timezone(value: Option<&str>) -> CronServiceResult<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(CronServiceError::Validation(
             "a timezone must not be empty".to_owned(),
         ));
     }
-    let _ = normalize_skill_refs(None, Some(&options.skills));
-    let _ = normalize_enabled_toolsets(options.enabled_toolsets.clone());
-    Ok(())
+    if trimmed.len() > MAX_CRON_NAME_BYTES {
+        return Err(CronServiceError::Validation(format!(
+            "timezone exceeds maximum length of {MAX_CRON_NAME_BYTES} bytes"
+        )));
+    }
+    if !trimmed.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '/' | '_' | '-' | '+' | '.')
+    }) {
+        return Err(CronServiceError::Validation(
+            "timezone must be an IANA name using ASCII letters, digits, '/', '_', '-', '+', or '.'"
+                .to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn normalize_paused_reason(value: Option<&str>) -> CronServiceResult<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CronServiceError::Validation(
+            "paused_reason must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_CRON_PROMPT_BYTES {
+        return Err(CronServiceError::Validation(format!(
+            "paused_reason exceeds maximum length of {MAX_CRON_PROMPT_BYTES} bytes"
+        )));
+    }
+    validate_prompt_text(trimmed)
+        .map_err(|error| CronServiceError::Validation(error.to_string()))?;
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn normalize_toolsets(value: Option<&[String]>) -> CronServiceResult<Option<Vec<String>>> {
+    let Some(toolsets) = value else {
+        return Ok(None);
+    };
+    let mut normalized = Vec::with_capacity(toolsets.len());
+    for raw in toolsets {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        validate_target_format("cron job toolset", trimmed)
+            .map_err(|error| CronServiceError::Validation(error.to_string()))?;
+        normalized.push(trimmed.to_owned());
+    }
+    Ok(Some(normalized))
 }
 
 type CronLockKey = (String, String, String);
@@ -602,6 +741,7 @@ impl StandaloneSendResult {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::scheduler::MAX_CRON_PROMPT_BYTES;
 
     fn job(id: &str, owner: &str, name: &str) -> PluginCronJob {
         PluginCronJob {
@@ -831,6 +971,74 @@ mod tests {
                 .unwrap_err(),
             CronServiceError::SchedulingForbidden
         );
+    }
+
+    #[test]
+    fn create_validates_prompt_skills_delivery_and_forwards_normalized_options() {
+        let (backend, service) = service(Vec::new(), "kit");
+        let options = CronCreateOptions {
+            deliver: Some("  telegram  ".to_owned()),
+            skills: vec![
+                " b ".to_owned(),
+                "a".to_owned(),
+                "b".to_owned(),
+                "  ".to_owned(),
+            ],
+            paused: true,
+            paused_reason: Some("  hold  ".to_owned()),
+            timezone: Some(" Europe/Paris ".to_owned()),
+            enabled_toolsets: Some(vec![" web ".to_owned(), String::new()]),
+            ..CronCreateOptions::default()
+        };
+
+        let created = service
+            .create("daily at 09:00", "do work", &options)
+            .unwrap();
+
+        assert_eq!(created.deliver.as_deref(), Some("telegram"));
+        assert_eq!(created.paused_reason.as_deref(), Some("hold"));
+        assert_eq!(created.timezone.as_deref(), Some("Europe/Paris"));
+        assert_eq!(created.skills, vec!["b", "a"]);
+        assert_eq!(created.enabled_toolsets, Some(vec!["web".to_owned()]));
+        assert_eq!(backend.registrations(), Vec::<String>::new());
+
+        let long_prompt = "p".repeat(MAX_CRON_PROMPT_BYTES + 1);
+        for prompt in [
+            "   ".to_owned(),
+            "bad\u{0007}prompt".to_owned(),
+            "bad\u{202E}prompt".to_owned(),
+            long_prompt,
+        ] {
+            let error = service
+                .create("hourly", &prompt, &CronCreateOptions::default())
+                .unwrap_err();
+            assert!(
+                matches!(error, CronServiceError::Validation(_)),
+                "prompt {prompt:?} produced {error:?}"
+            );
+        }
+
+        for skill in ["bad\u{202E}skill", "../escape"] {
+            let options = CronCreateOptions {
+                skills: vec![skill.to_owned()],
+                ..CronCreateOptions::default()
+            };
+            assert!(matches!(
+                service.create("hourly", "do", &options).unwrap_err(),
+                CronServiceError::Validation(_)
+            ));
+        }
+
+        for deliver in ["   ", "bad\u{0007}target", "../escape"] {
+            let options = CronCreateOptions {
+                deliver: Some(deliver.to_owned()),
+                ..CronCreateOptions::default()
+            };
+            assert!(matches!(
+                service.create("hourly", "do", &options).unwrap_err(),
+                CronServiceError::Validation(_)
+            ));
+        }
     }
 
     #[test]

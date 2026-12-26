@@ -58,7 +58,7 @@ pub use change_notice::{
     filter_session_listing, has_lineage_transition, include_session_in_listing,
     is_tree_excluded_worker, watch_session_sig,
 };
-pub use compress_lane::{CompressLanes, LaneFrame, starts_compress};
+pub use compress_lane::{CompressLanes, LaneFrame, MAX_COMPRESS_LANE_FRAMES, starts_compress};
 pub use compression_lock::{
     CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
     ConstHoldBudget, DECISION_PROBE_TIMEOUT, DEFAULT_TURN_HOLD_BUDGET, DetachedHygiene,
@@ -4121,6 +4121,7 @@ mod tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
         for index in 1..=5 {
@@ -4147,6 +4148,7 @@ mod tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
         for index in 1..=205 {

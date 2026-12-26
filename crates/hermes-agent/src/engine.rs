@@ -99,7 +99,7 @@ use crate::turn_loop_errors::{OuterLoopError, handle_outer_loop_error, provider_
 use crate::turn_retry_receipt::{RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog};
 use crate::usage_anchor::{
     UsageAnchor, anchored_context_tokens, capture_usage_anchor, persisted_value,
-    release_discarded_reply, repriced_usage_anchor, restore_persisted,
+    processed_prompt_tokens, release_discarded_reply, repriced_usage_anchor, restore_persisted,
 };
 
 /// Default broadcast capacity for live [`AgentEvent`] subscribers.
@@ -499,7 +499,7 @@ impl LlmProvider for ReasoningEffortProvider {
 }
 
 /// Presentation and durable identity supplied by the gateway for one turn.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnExecutionContext {
     /// Claimed wire turn ID adopted by a producer notice's persisted user row.
     pub wire_turn_id: Option<String>,
@@ -511,6 +511,12 @@ pub struct TurnExecutionContext {
     /// Explicit run classification for skill secret prompts; `None` derives it
     /// from the session platform and approval surface.
     pub secret_prompt_run: Option<SecretPromptRun>,
+    /// The exact epoch-seconds start a producer already claimed for this turn.
+    ///
+    /// When `Some`, the agent adopts that start for the durable turn clock
+    /// instead of stamping a fresh one. When `None`, the agent stamps the
+    /// current epoch seconds when the turn is admitted.
+    pub turn_started_at: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -538,6 +544,17 @@ impl TurnExecutionContext {
     #[must_use]
     pub fn is_producer_notice(&self) -> bool {
         hermes_core::is_producer_notice_display_kind(self.display_kind.as_deref())
+    }
+
+    /// Set the claimed turn clock start for this turn's execution context.
+    ///
+    /// `Some(start)` makes the agent adopt the producer's exact claimed
+    /// start; `None` lets the agent stamp a fresh start when the turn is
+    /// admitted.
+    #[must_use]
+    pub fn with_turn_started_at(mut self, started_at: Option<f64>) -> Self {
+        self.turn_started_at = started_at;
+        self
     }
 }
 
@@ -763,9 +780,16 @@ fn pressure_with_real_floor(estimate: usize, last_real: u64) -> usize {
     estimate.max(usize::try_from(last_real).unwrap_or(usize::MAX))
 }
 
+/// Context reading for one compaction-eligible turn.
+///
+/// The prompt count includes prompt-cache reads and writes exactly once
+/// (see [`processed_prompt_tokens`]), so a cached request reports the whole
+/// prompt instead of only its uncached remainder.
 fn compaction_thread_usage(usage: TokenUsage) -> Option<ThreadUsage> {
-    (usage != TokenUsage::default())
-        .then_some(ThreadUsage::new(usage.input_tokens, usage.output_tokens))
+    (usage != TokenUsage::default()).then_some(ThreadUsage::new(
+        processed_prompt_tokens(&usage),
+        usage.output_tokens,
+    ))
 }
 
 fn is_interrupted_stream_row(message: &Message) -> bool {
@@ -1521,11 +1545,18 @@ impl TurnUsageState {
         }
     }
 
+    /// Book one provider reading against the turn's prompt meters.
+    ///
+    /// A route that bills prompt-cache reads and writes separately reports only
+    /// the uncached remainder in `input_tokens`, so the meter uses the full
+    /// prompt count. Reading `input_tokens` alone would make a cached turn look
+    /// empty and hold compaction back until the window overflowed.
     fn note_response(&mut self, usage: TokenUsage) {
         self.response_since_compaction = true;
-        self.last_prompt_tokens = usage.input_tokens;
-        if usage.input_tokens > 0 {
-            self.last_real_prompt_tokens = usage.input_tokens;
+        let prompt_tokens = processed_prompt_tokens(&usage);
+        self.last_prompt_tokens = prompt_tokens;
+        if prompt_tokens > 0 {
+            self.last_real_prompt_tokens = prompt_tokens;
         }
     }
 
@@ -3177,6 +3208,7 @@ impl AIAgent {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         let audience = self.prompt_audience_for_new_session(platform, None, false);
         let mut system_message =
@@ -4270,6 +4302,23 @@ impl AIAgent {
             .store
             .get_session(session_id)?
             .ok_or_else(|| HermesError::NotFound(format!("session {session_id}")))?;
+        // The turn clock is acquired only after the session row is confirmed
+        // to exist and only while the turn guard is held: a refused turn
+        // never constructs a clock, and reverse drop order makes the
+        // lease-scoped clock clear run before the turn guard releases the
+        // session's admission window.
+        let turn_clock = crate::session_activity::TurnClockGuard::start(
+            Arc::clone(&self.store),
+            session_id,
+            execution_context.turn_started_at,
+            crate::session_activity::now_epoch_seconds(),
+        )?;
+        // The interval heartbeat is declared after the guard so it drops (and
+        // aborts) before the guard clears the lease: no recency write can
+        // race the cleanup.
+        let _heartbeat_task = turn_clock.lease().map(|lease| {
+            crate::session_activity::HeartbeatTask::spawn(Arc::clone(&self.store), lease.clone())
+        });
         let mut messages = self.load_or_init_messages(session_id)?;
         let restored_usage_anchor = match self.store.session_usage_anchor(session_id) {
             Ok(value) => value.and_then(|value| {
@@ -4466,6 +4515,7 @@ impl AIAgent {
             // book, so a compaction boundary settles against exactly what the
             // request sends.
             let request_tools = self.request_tool_definitions(session_id);
+            turn_clock.heartbeat();
             let completion = Self::await_with_cancel(
                 &mut cancel,
                 scope_prepared_deferral(
@@ -4535,6 +4585,7 @@ impl AIAgent {
             };
             // A model response returned, so every steer the request carried was read.
             self.note_model_response(session_id);
+            turn_clock.heartbeat();
             let ProviderCompletion { response, metadata } = completion;
             usage.add_assign(response.usage);
             turn_usage.note_response(response.usage);
@@ -4545,13 +4596,11 @@ impl AIAgent {
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
             );
-            let current_usage_anchor = capture_usage_anchor(&provider_messages, response.usage);
-            self.set_usage_anchor(
-                session_id,
-                &mut turn_usage,
-                current_usage_anchor.clone(),
-                true,
-            );
+            // The anchor is installed once the reply it priced reaches the
+            // transcript, so the recorded reply fingerprint describes the exact
+            // row that is appended (including any normalisation below).
+            let mut current_usage_anchor =
+                capture_usage_anchor(&provider_messages, response.usage);
             validate_tool_call_count(response.message.tool_calls.len())?;
             let is_blank_stop = crate::turn_policy::is_blank_stop(
                 &response.message,
@@ -4776,6 +4825,18 @@ impl AIAgent {
             {
                 anchor.had_tool_activity = true;
             }
+            // The accepted reply is now final. Recording its fingerprint on the
+            // anchor lets the delta walk skip exactly this row, whose completion
+            // tokens the anchor already counted, instead of estimating it again.
+            if let Some(anchor) = current_usage_anchor.as_mut() {
+                anchor.record_priced_reply(&assistant);
+            }
+            self.set_usage_anchor(
+                session_id,
+                &mut turn_usage,
+                current_usage_anchor.as_ref(),
+                true,
+            );
             assistant.ensure_uid();
             self.store.append_message(session_id, &assistant)?;
             messages.push(assistant.clone());
@@ -4834,6 +4895,7 @@ impl AIAgent {
                     messages.push(tool_message);
                     continue;
                 }
+                turn_clock.heartbeat();
                 let call_cancel = cancel.clone();
                 let mut checkpoint_state = TurnCheckpointState {
                     turn: u64::try_from(turn_number).unwrap_or(u64::MAX),
@@ -4868,6 +4930,7 @@ impl AIAgent {
                         return Err(error);
                     }
                 };
+                turn_clock.heartbeat();
                 if !ok {
                     had_error_recovery = true;
                 }
@@ -4951,6 +5014,7 @@ impl AIAgent {
             let completion_cancel = cancel.clone();
             // The completion builder stamps dispatch only after its final fit check.
             let stream_usage = Arc::new(Mutex::new(StreamUsageReceipt::new()));
+            turn_clock.heartbeat();
             let completion = match Self::await_with_cancel(
                 &mut cancel,
                 scope_prepared_deferral(
@@ -4985,6 +5049,7 @@ impl AIAgent {
             };
             // A model response returned, so every steer the request carried was read.
             self.note_model_response(session_id);
+            turn_clock.heartbeat();
             let ProviderCompletion { response, metadata } = completion;
             iterations = iterations.saturating_add(1);
             usage.add_assign(response.usage);
@@ -4996,13 +5061,8 @@ impl AIAgent {
                     .and_then(|anchor| anchor.current_turn_user_idx),
                 model_user_input.as_deref(),
             );
-            let current_usage_anchor = capture_usage_anchor(&provider_messages, response.usage);
-            self.set_usage_anchor(
-                session_id,
-                &mut turn_usage,
-                current_usage_anchor,
-                true,
-            );
+            let mut current_usage_anchor =
+                capture_usage_anchor(&provider_messages, response.usage);
             compaction_turn.usage = compaction_thread_usage(response.usage);
 
             let content = response.message.content.trim();
@@ -5015,6 +5075,18 @@ impl AIAgent {
             let mut assistant = Self::assistant_message(&response.message, metadata);
             assistant.content.clone_from(&final_response);
             assistant.tool_calls.clear();
+            // The grace reply is final: record the row the anchor priced so the
+            // next reading skips its completion tokens instead of estimating
+            // them a second time.
+            if let Some(anchor) = current_usage_anchor.as_mut() {
+                anchor.record_priced_reply(&assistant);
+            }
+            self.set_usage_anchor(
+                session_id,
+                &mut turn_usage,
+                current_usage_anchor.as_ref(),
+                true,
+            );
             assistant.ensure_uid();
             self.store.append_message(session_id, &assistant)?;
             messages.push(assistant);
@@ -5132,6 +5204,11 @@ impl AIAgent {
             })),
         }
         let _ = self.settle_compaction_turn(session_id, &compaction_turn);
+        if result.is_ok() {
+            // A clean exit clears the lease explicitly; the guard's Drop
+            // still covers errors, cancellations, and early returns.
+            turn_clock.finish();
+        }
         result
     }
 
@@ -5156,14 +5233,17 @@ impl AIAgent {
     }
 
     /// Install a turn's usage anchor and mirror it to durable session state.
+    ///
+    /// The anchor is taken by reference so a caller that captured it can keep
+    /// using it (to record the reply it priced) without cloning it first.
     fn set_usage_anchor(
         &self,
         session_id: &SessionId,
         state: &mut TurnUsageState,
-        next: Option<UsageAnchor>,
+        next: Option<&UsageAnchor>,
         reading: bool,
     ) {
-        state.anchor = next;
+        state.anchor = next.cloned();
         self.persist_usage_anchor(session_id, state.anchor.as_ref(), reading);
     }
 
@@ -5240,6 +5320,7 @@ impl AIAgent {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         self.store.create_session(&metadata)?;
         if let Err(error) = self.store.append_message(&metadata.id, &system) {
@@ -7181,7 +7262,7 @@ impl AIAgent {
         };
         drop(candidate.into_committed());
         if accepted_repriced.is_some() {
-            self.set_usage_anchor(session_id, usage, accepted_repriced, false);
+            self.set_usage_anchor(session_id, usage, accepted_repriced.as_ref(), false);
         }
         usage.note_projection_committed(credit);
         self.update_compaction_verdict(session_id, |verdict| {
@@ -8753,6 +8834,74 @@ impl AIAgent {
             && !hermes_tools::shared_routine_offer_ledger().should_offer(session_id.as_str())
     }
 
+    /// Prepare the registry tool's approval data when the tool is registered.
+    fn prepare_tool_approval(
+        &self,
+        registry: &ToolRegistry,
+        session_id: &SessionId,
+        call: &ToolCall,
+        delegation_depth: usize,
+        max_delegation_depth: usize,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> HermesResult<Option<hermes_tools::PreparedApproval>> {
+        let Some(tool) = registry.get(&call.name) else {
+            return Ok(None);
+        };
+        let context = self.build_tool_context(
+            session_id,
+            call,
+            delegation_depth,
+            max_delegation_depth,
+            cancel,
+        )?;
+        tool.prepare_approval(&call.arguments, &context)
+    }
+
+    /// Build the stable denial result used by both denial paths.
+    fn denied_tool_decision(call: &ToolCall, reason: &str, risk: RiskLevel) -> ToolResult {
+        denied_tool_result(format!(
+            "Tool '{}' denied at {risk:?} risk: {reason}",
+            call.name
+        ))
+    }
+
+    /// Whether the tool bypasses reusable grants on every call.
+    fn needs_per_call_approval(is_mcp_tool: bool, call: &ToolCall) -> bool {
+        is_mcp_tool
+            || tool_name_requires_per_call_approval(&call.name)
+            || is_browser_evaluate_call(call)
+            || is_browser_exec_call(&call.name)
+    }
+
+    /// Resolve the effective approval decision after prepared-tool inspection.
+    fn effective_approval_decision(
+        native_decision: ApprovalDecision,
+        prepared: Option<&hermes_tools::PreparedApproval>,
+    ) -> ApprovalDecision {
+        // A guarded file write says on its card why it always asks, whatever
+        // the mode decided for an ordinary write.
+        let guarded_write_reason = prepared
+            .filter(|prepared| hermes_tools::is_file_write_approval(&prepared.summary_fields))
+            .and_then(|prepared| prepared.summary_fields.get("description"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        match guarded_write_reason {
+            Some(reason) => ApprovalDecision::RequireApproval {
+                reason,
+                risk: RiskLevel::Critical,
+            },
+            None => match (native_decision, prepared.is_some()) {
+                (ApprovalDecision::Allow, true) => ApprovalDecision::RequireApproval {
+                    reason:
+                        "explicit one-shot human approval is required for the prepared invocation"
+                            .to_owned(),
+                    risk: RiskLevel::Critical,
+                },
+                (decision, _) => decision,
+            },
+        }
+    }
+
     /// Apply approval policy and then run the registry tool.
     async fn execute_with_approval(
         &self,
@@ -8770,44 +8919,27 @@ impl AIAgent {
         let (native_decision, tool_verb) =
             self.evaluate_tool_with_policy_for_session(session_id, call);
         if let ApprovalDecision::Deny { reason, risk } = &native_decision {
-            return Ok(denied_tool_result(format!(
-                "Tool '{}' denied at {risk:?} risk: {reason}",
-                call.name
-            )));
+            return Ok(Self::denied_tool_decision(call, reason, *risk));
         }
-        let prepared = if let Some(tool) = registry.get(&call.name) {
-            let context = self.build_tool_context(
-                session_id,
-                call,
-                delegation_depth,
-                max_delegation_depth,
-                cancel,
-            )?;
-            tool.prepare_approval(&call.arguments, &context)?
-        } else {
-            None
-        };
+        let prepared = self.prepare_tool_approval(
+            &registry,
+            session_id,
+            call,
+            delegation_depth,
+            max_delegation_depth,
+            cancel,
+        )?;
         if Self::is_suppressed_routine_offer(prepared.as_ref(), session_id) {
             return Ok(suppressed_routine_offer_result());
         }
 
-        let decision = match (native_decision, prepared.is_some()) {
-            (ApprovalDecision::Allow, true) => ApprovalDecision::RequireApproval {
-                reason: "explicit one-shot human approval is required for the prepared invocation"
-                    .to_owned(),
-                risk: RiskLevel::Critical,
-            },
-            (decision, _) => decision,
-        };
+        let decision = Self::effective_approval_decision(native_decision, prepared.as_ref());
         let connector_effect = self.connector_effect(call);
         let effect_is_reusable = connector_effect.as_ref().map_or_else(
             || !connector_tool_requires_once_only(&call.name),
             ConnectorEffect::is_reusable,
         );
-        let requires_per_call_approval = is_mcp_tool
-            || tool_name_requires_per_call_approval(&call.name)
-            || is_browser_evaluate_call(call)
-            || is_browser_exec_call(&call.name);
+        let requires_per_call_approval = Self::needs_per_call_approval(is_mcp_tool, call);
         let session_grant_key = connector_session_grant_key(policy, connector_effect.as_ref());
         let session_grant = effect_is_reusable
             && tool_verb != Some(ToolVerb::Ask)
@@ -8886,10 +9018,9 @@ impl AIAgent {
                 )
                 .await
             }
-            ApprovalDecision::Deny { reason, risk } => Ok(denied_tool_result(format!(
-                "Tool '{}' denied at {risk:?} risk: {reason}",
-                call.name
-            ))),
+            ApprovalDecision::Deny { reason, risk } => {
+                Ok(Self::denied_tool_decision(call, &reason, risk))
+            }
             ApprovalDecision::RequireApproval { reason, risk } => {
                 self.execute_native_approval(
                     session_id,
@@ -9204,6 +9335,10 @@ impl AIAgent {
                         .unwrap_or("");
                     hermes_security::is_optional_card_fields(kind, pattern_key)
                 });
+        let file_write_preview = hermes_tools::is_file_write_approval(&summary_fields)
+            .then(|| summary_fields.get("preview"))
+            .flatten()
+            .and_then(serde_json::Value::as_str);
         let optional = if requested_optional {
             let ledger = hermes_tools::shared_routine_offer_ledger();
             if ledger.should_offer(session_id.as_str()) {
@@ -9250,18 +9385,22 @@ impl AIAgent {
         .with_request_id(call.id.clone())
         .with_approval_policy(allow_always, allow_session, audience)
         .with_optional(optional);
-        let summary = policy_preview.unwrap_or_else(|| {
-            let preview_value = if summary_fields.is_empty() {
-                redacted_args.clone()
-            } else {
-                serde_json::json!({
-                    "arguments": redacted_args,
-                    "approval": summary_fields,
-                })
-            };
-            let preview_limit = if is_mcp_tool { 1024 } else { 240 };
-            self.redacted_preview(&preview_value.to_string(), preview_limit)
-        });
+        let summary = match file_write_preview {
+            // A guarded file write shows the change itself, not its arguments.
+            Some(preview) => self.redacted_preview(preview, FILE_WRITE_PREVIEW_CHARS),
+            None => policy_preview.unwrap_or_else(|| {
+                let preview_value = if summary_fields.is_empty() {
+                    redacted_args.clone()
+                } else {
+                    serde_json::json!({
+                        "arguments": redacted_args,
+                        "approval": summary_fields,
+                    })
+                };
+                let preview_limit = if is_mcp_tool { 1024 } else { 240 };
+                self.redacted_preview(&preview_value.to_string(), preview_limit)
+            }),
+        };
         self.emit_for_session(
             session_id,
             AgentEvent::ApprovalRequested {
@@ -10378,6 +10517,9 @@ fn approval_pattern_for_call(call: &ToolCall) -> Option<String> {
 }
 
 const MAX_STRUCTURED_OUTPUT_BYTES: usize = 65_536;
+
+/// Longest guarded file-write preview an `ApprovalRequested` event carries.
+const FILE_WRITE_PREVIEW_CHARS: usize = 4_096;
 
 /// Generous depth bound for redacting full trajectory, hook, and tool metadata
 /// documents without truncating legitimate multi-turn payloads.
@@ -21932,6 +22074,110 @@ mod tests {
     }
 
     #[test]
+    fn cached_prompt_tokens_reach_the_turn_meters_exactly_once() {
+        // Anthropic reports the uncached remainder in `input_tokens` and the
+        // cached prompt beside it, so the meter must not read `input_tokens`.
+        // The whole processed prompt is 12 + 30_000 + 500.
+        let mixed_cache = TokenUsage {
+            input_tokens: 12,
+            output_tokens: 40,
+            cache_read_tokens: 30_000,
+            cache_write_tokens: 500,
+            reasoning_tokens: 0,
+        };
+        let mut separately_billed = super::TurnUsageState::default();
+        separately_billed.note_response(mixed_cache);
+        assert_eq!(separately_billed.last_prompt_tokens, 30_512);
+        assert_eq!(separately_billed.last_real_prompt_tokens, 30_512);
+        assert_eq!(
+            super::compaction_thread_usage(mixed_cache),
+            Some(super::ThreadUsage::new(30_512, 40))
+        );
+
+        // OpenAI-compatible APIs already fold cached reads into `input_tokens`,
+        // so the meter must not add them again.
+        let mut inclusive = super::TurnUsageState::default();
+        inclusive.note_response(TokenUsage {
+            input_tokens: 30_500,
+            output_tokens: 40,
+            cache_read_tokens: 30_000,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        });
+        assert_eq!(inclusive.last_prompt_tokens, 30_500);
+
+        // A usage report without any prompt figure leaves the real reading alone.
+        let mut empty = super::TurnUsageState {
+            anchor: None,
+            last_prompt_tokens: 700,
+            last_real_prompt_tokens: 700,
+            response_since_compaction: false,
+        };
+        empty.note_response(TokenUsage {
+            input_tokens: 0,
+            output_tokens: 9,
+            ..TokenUsage::default()
+        });
+        assert_eq!(empty.last_prompt_tokens, 0);
+        assert_eq!(empty.last_real_prompt_tokens, 700);
+        assert!(empty.response_since_compaction);
+        assert_eq!(super::compaction_thread_usage(TokenUsage::default()), None);
+    }
+
+    #[tokio::test]
+    async fn accepted_reply_is_priced_once_on_the_persisted_anchor() {
+        let accepted = ChatResponse {
+            usage: TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 50,
+                cache_read_tokens: 9_000,
+                ..TokenUsage::default()
+            },
+            ..stop_response()
+        };
+        let (agent, _provider, _directory) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![accepted],
+        );
+        let session = agent.new_session("priced reply", "cli").unwrap();
+        agent
+            .run_turn(&session.id, "hello", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let persisted = agent
+            .store
+            .session_usage_anchor(&session.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            persisted
+                .get("priced_reply_fp")
+                .is_some_and(serde_json::Value::is_u64),
+            "accepted reply fingerprint was not persisted: {persisted}"
+        );
+        let anchor: UsageAnchor = serde_json::from_value(persisted).unwrap();
+        // Reads exceed the input count, so the report is the separate kind and
+        // the anchored prompt is 1_000 + 9_000.
+        assert_eq!(anchor.prompt_tokens, 10_000);
+        assert_eq!(anchor.completion_tokens, 50);
+        assert!(!anchor.prompt_only);
+
+        // The anchored reading counts the accepted reply once: the provider
+        // completion count, with no estimated delta row added on top.
+        let messages = agent.store.load_messages(&session.id).unwrap();
+        assert!(
+            crate::usage_anchor::unpriced_delta(&messages, &anchor).is_empty(),
+            "accepted reply was re-estimated as an unpriced delta row"
+        );
+        assert_eq!(
+            crate::usage_anchor::anchored_context_tokens(&messages, &anchor),
+            Some(10_050)
+        );
+    }
+
+    #[test]
     fn reading_false_persists_repriced_anchor_without_changing_route() {
         let (agent, _directory) = projection_agent(20_000);
         let session = agent.new_session("persisted usage route", "test").unwrap();
@@ -21947,7 +22193,7 @@ mod tests {
         .unwrap();
         let original_model = agent.current_model();
         let mut usage = super::TurnUsageState::default();
-        agent.set_usage_anchor(&session.id, &mut usage, Some(anchor.clone()), true);
+        agent.set_usage_anchor(&session.id, &mut usage, Some(&anchor), true);
         let stored = agent.store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(stored.provider, "mock");
         assert_eq!(stored.model, original_model);
@@ -21955,7 +22201,7 @@ mod tests {
         agent.set_model("fallback-model").unwrap();
         let mut repriced = anchor.clone();
         repriced.prompt_tokens = 900;
-        agent.set_usage_anchor(&session.id, &mut usage, Some(repriced), false);
+        agent.set_usage_anchor(&session.id, &mut usage, Some(&repriced), false);
         let stored = agent.store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(stored.provider, "mock");
         assert_eq!(stored.model, original_model);
@@ -21967,7 +22213,7 @@ mod tests {
         assert_eq!(persisted["prompt_tokens"], 900);
 
         agent.set_model("next-model").unwrap();
-        agent.set_usage_anchor(&session.id, &mut usage, Some(anchor), true);
+        agent.set_usage_anchor(&session.id, &mut usage, Some(&anchor), true);
         let stored = agent.store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(stored.model, "next-model");
         agent.set_usage_anchor(&session.id, &mut usage, None, false);
@@ -22015,7 +22261,7 @@ mod tests {
         )
         .unwrap();
         let mut seed_state = super::TurnUsageState::default();
-        agent.set_usage_anchor(&session.id, &mut seed_state, Some(low_reading), true);
+        agent.set_usage_anchor(&session.id, &mut seed_state, Some(&low_reading), true);
         agent.update_compaction_verdict(&session.id, |verdict| {
             verdict.last_prompt_tokens = Some(30_000);
         });

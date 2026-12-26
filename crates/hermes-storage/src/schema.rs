@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -28,14 +28,16 @@ pub const SCHEMA_VERSION: i64 = 22;
 /// application (such as the upstream Python `hermes-agent`).
 pub const HERMES_RUST_APPLICATION_ID: i32 = 0x4852_4D53;
 
-/// Connection-local pragmas that never write to the database file.
-const CONNECTION_PRAGMAS: &str = "
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
-";
+/// Connection-local busy timeout installed before any journal-mode change.
+const BUSY_TIMEOUT_PRAGMA: &str = "PRAGMA busy_timeout = 5000;";
+
+/// Other connection-local pragmas that never write to the database file.
+const CONNECTION_PRAGMAS: &str = "PRAGMA foreign_keys = ON;";
 
 /// Pragmas that persist database state or configure the pager after the
-/// read-only ownership preflight has accepted the file.
+/// read-only ownership preflight has accepted the file. The busy timeout above
+/// is already active, so the WAL switch waits out a concurrent initializer
+/// instead of failing immediately.
 const JOURNAL_PRAGMAS: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
@@ -626,6 +628,19 @@ const MIGRATION_V22_USAGE_ANCHOR: &str = "
 ALTER TABLE sessions ADD COLUMN usage_anchor TEXT NULL;
 ";
 
+/// Epoch seconds when the currently running turn started, or NULL while idle.
+const MIGRATION_V23_TURN_CLOCK: &str = "
+ALTER TABLE sessions ADD COLUMN turn_started_at REAL NULL;
+";
+
+/// Monotonic counter that lets a turn clock lease prove it still owns its
+/// start value. Every acquire and every clear bumps the counter, so a stale
+/// lease cannot match a replacement turn that reuses the same start value
+/// after an idle (NULL) transition.
+const MIGRATION_V23_TURN_CLOCK_GENERATION: &str = "
+ALTER TABLE sessions ADD COLUMN turn_clock_generation INTEGER NOT NULL DEFAULT 0;
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -635,6 +650,8 @@ ALTER TABLE sessions ADD COLUMN usage_anchor TEXT NULL;
 /// rejects databases owned by another application without mutating them.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
+    conn.execute_batch(BUSY_TIMEOUT_PRAGMA)
+        .map_err(storage_error)?;
     conn.execute_batch(CONNECTION_PRAGMAS)
         .map_err(storage_error)?;
     let preflight = conn
@@ -642,6 +659,10 @@ pub(crate) fn initialize(conn: &mut Connection) -> HermesResult<()> {
         .map_err(storage_error)?;
     inspect_database_ownership(&preflight)?;
     drop(preflight);
+    // Re-assert the busy timeout immediately before the WAL switch so the
+    // ordering cannot regress when connection pragmas change.
+    conn.execute_batch(BUSY_TIMEOUT_PRAGMA)
+        .map_err(storage_error)?;
     conn.execute_batch(JOURNAL_PRAGMAS).map_err(storage_error)?;
 
     let tx = conn
@@ -832,7 +853,7 @@ fn apply_early_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Herme
     Ok(())
 }
 
-/// Apply the v11 through v22 additive migrations.
+/// Apply the v11 through v23 additive migrations.
 fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 11 {
         migrate_v11(tx)?;
@@ -888,6 +909,10 @@ fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Hermes
         migrate_v22(tx)?;
     }
 
+    if current < 23 {
+        migrate_v23(tx)?;
+    }
+
     Ok(())
 }
 
@@ -912,6 +937,29 @@ fn migrate_v22(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
     tx.execute(
         "INSERT INTO schema_version(version) VALUES (?1)",
         params![22],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
+    Ok(())
+}
+
+/// Add the durable turn clock and its lease generation without backfilling
+/// existing sessions.
+///
+/// Each column is added under its own presence check so a database that
+/// already carries one of them (an upgraded v22 store, or an already-upgraded
+/// v23 store) stays idempotent and the missing column is still added.
+fn migrate_v23(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "turn_started_at")? {
+        tx.execute_batch(MIGRATION_V23_TURN_CLOCK)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    if sessions_table_exists(tx)? && !table_has_column(tx, "sessions", "turn_clock_generation")? {
+        tx.execute_batch(MIGRATION_V23_TURN_CLOCK_GENERATION)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![23],
     )
     .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
@@ -2136,8 +2184,8 @@ mod tests {
     }
 
     #[test]
-    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_usage_anchor() {
-        let mut connection = Connection::open_in_memory().unwrap();
+    fn v20_upgrade_preserves_the_v21_archive_and_adds_v22_and_v23_columns() -> HermesResult<()> {
+        let mut connection = Connection::open_in_memory().map_err(storage_error)?;
         connection
             .execute_batch(
                 "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
@@ -2145,19 +2193,45 @@ mod tests {
                  CREATE TABLE sessions (id TEXT PRIMARY KEY);
                  INSERT INTO sessions(id) VALUES ('kept');",
             )
-            .unwrap();
+            .map_err(storage_error)?;
 
-        initialize(&mut connection).unwrap();
+        initialize(&mut connection)?;
 
-        assert!(table_has_column(&connection, "sessions", "usage_anchor").unwrap());
+        assert!(table_has_column(&connection, "sessions", "usage_anchor")?);
+        assert!(table_has_column(
+            &connection,
+            "sessions",
+            "turn_started_at"
+        )?);
+        assert!(table_has_column(
+            &connection,
+            "sessions",
+            "turn_clock_generation"
+        )?);
         let stored: Option<String> = connection
             .query_row(
                 "SELECT usage_anchor FROM sessions WHERE id = 'kept'",
                 [],
                 |row| row.get(0),
             )
-            .unwrap();
+            .map_err(storage_error)?;
         assert_eq!(stored, None);
+        let turn_started_at: Option<f64> = connection
+            .query_row(
+                "SELECT turn_started_at FROM sessions WHERE id = 'kept'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(turn_started_at, None);
+        let turn_clock_generation: i64 = connection
+            .query_row(
+                "SELECT turn_clock_generation FROM sessions WHERE id = 'kept'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        assert_eq!(turn_clock_generation, 0);
         let archive_tables: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master \
@@ -2165,22 +2239,23 @@ mod tests {
                 [],
                 |row| row.get(0),
             )
-            .unwrap();
+            .map_err(storage_error)?;
         assert_eq!(archive_tables, 1);
         let versions: Vec<i64> = connection
             .prepare("SELECT version FROM schema_version ORDER BY version")
-            .unwrap()
+            .map_err(storage_error)?
             .query_map([], |row| row.get(0))
-            .unwrap()
+            .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(versions, [20, 21, 22]);
+            .map_err(storage_error)?;
+        assert_eq!(versions, [20, 21, 22, 23]);
 
-        initialize(&mut connection).unwrap();
+        initialize(&mut connection)?;
         let version_count: i64 = connection
             .query_row("SELECT COUNT(*) FROM schema_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version_count, 3);
+            .map_err(storage_error)?;
+        assert_eq!(version_count, 4);
+        Ok(())
     }
 
     #[test]

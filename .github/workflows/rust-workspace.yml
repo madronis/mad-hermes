@@ -94,9 +94,25 @@ jobs:
           path: web/dist
 
       - name: Run workspace test suite
-        # Without --no-fail-fast cargo stops at the first failing test binary
-        # and the crates after it are never tested.
-        run: cargo test --workspace --locked --no-fail-fast
+        # Stream results live through tee, then annotate the first 25 failing
+        # test lines when cargo exits non-zero. Without --no-fail-fast cargo
+        # stops at the first failing test binary and the crates after it are
+        # never tested.
+        run: |
+          set -o pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          status=0
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$log" || status=$?
+          if [ "$status" -ne 0 ]; then
+            failures="$(grep -E '^test .* \.\.\. FAILED' "$log" | head -n 25 || true)"
+            if [ -n "$failures" ]; then
+              while IFS= read -r failure; do
+                printf '::error::%s\n' "$failure"
+              done <<< "$failures"
+            fi
+          fi
+          exit "$status"
 
       - name: Build release binary
         run: cargo build --release --locked --bin hermes
@@ -145,7 +161,23 @@ jobs:
       - name: Run workspace test suite
         # Bounding build jobs and test threads keeps this hosted Intel macOS
         # runner clear of CPU and memory starvation, yet every test still runs.
-        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=3
+        # Stream results live and annotate the first 25 failing test lines so
+        # the check run names the exact failures.
+        run: |
+          set -o pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          status=0
+          cargo test --workspace --locked --no-fail-fast -- --test-threads=3 2>&1 | tee "$log" || status=$?
+          if [ "$status" -ne 0 ]; then
+            failures="$(grep -E '^test .* \.\.\. FAILED' "$log" | head -n 25 || true)"
+            if [ -n "$failures" ]; then
+              while IFS= read -r failure; do
+                printf '::error::%s\n' "$failure"
+              done <<< "$failures"
+            fi
+          fi
+          exit "$status"
 
   rust-windows:
     name: Rust (Windows)
@@ -184,7 +216,24 @@ jobs:
           path: web/dist
 
       - name: Run workspace test suite
-        run: cargo test --workspace --locked --no-fail-fast
+        # Stream results live and annotate the first 25 failing test lines when
+        # cargo exits non-zero. The Git Bash shell keeps tee, grep, and the
+        # here-string available on the Windows runner.
+        run: |
+          set -o pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          status=0
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$log" || status=$?
+          if [ "$status" -ne 0 ]; then
+            failures="$(grep -E '^test .* \.\.\. FAILED' "$log" | head -n 25 || true)"
+            if [ -n "$failures" ]; then
+              while IFS= read -r failure; do
+                printf '::error::%s\n' "$failure"
+              done <<< "$failures"
+            fi
+          fi
+          exit "$status"
 
   web:
     name: Web

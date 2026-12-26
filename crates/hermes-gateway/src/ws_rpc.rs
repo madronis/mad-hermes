@@ -16,8 +16,9 @@ use serde_json::{Map, Value, json};
 
 use crate::server::{
     RuntimeState, SESSION_HISTORY_MAX_BYTES, WsConnectionState, ensure_ws_request_ownership,
-    ensure_ws_session_access, redact_json_value_with_secrets, run_blocking_storage,
-    sanitize_hermes_error_message, ws_rpc_error, ws_rpc_result,
+    ensure_ws_session_access, normalize_session_turn_started_at, now_epoch_seconds,
+    redact_json_value_with_secrets, run_blocking_storage, sanitize_hermes_error_message,
+    ws_rpc_error, ws_rpc_result,
 };
 
 pub(crate) const INVALID_PARAMS: i64 = -32602;
@@ -1544,7 +1545,7 @@ fn aggregate_sessions(
     state: &RuntimeState,
     conn_id: u64,
 ) -> Result<(Vec<SessionMetadata>, bool), (i64, String)> {
-    collect_visible_sessions(
+    let (mut sessions, truncated) = collect_visible_sessions(
         |limit, offset| {
             // Usage totals answer a waiting client; take the committed
             // snapshot instead of queueing each page behind the writer.
@@ -1554,7 +1555,12 @@ fn aggregate_sessions(
                 .map_err(|error| internal_error(&error))
         },
         |session| visible_session(state, conn_id, session.id.as_str()),
-    )
+    )?;
+    let now = now_epoch_seconds();
+    for session in &mut sessions {
+        normalize_session_turn_started_at(state, session, now);
+    }
+    Ok((sessions, truncated))
 }
 
 fn usage_bars(state: &RuntimeState, conn_id: u64, params: &Map<String, Value>) -> RpcResult {
@@ -1730,12 +1736,14 @@ async fn resume_session(
     }
     let store = Arc::clone(&state.store);
     let lookup = session_id.clone();
-    let metadata = run_blocking_storage(&state.storage_permits, move || {
+    let mut metadata = run_blocking_storage(&state.storage_permits, move || {
         store.get_session_snapshot(&lookup)
     })
     .await
     .map_err(|error| internal_error(&error))?
     .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))?;
+    let turn_started_at =
+        normalize_session_turn_started_at(state, &mut metadata, now_epoch_seconds());
     let newly_claimed = connection.claim(&session_id)?;
     // The resumed tab anchors on the logical owner conversation: the
     // notification router records the key the tab left behind, and a tab
@@ -1759,6 +1767,7 @@ async fn resume_session(
         "resumed": true,
         "claimed": newly_claimed,
         "owned_by_connection": true,
+        "turn_started_at": turn_started_at,
         "metadata": metadata,
     }))
 }
@@ -2633,6 +2642,7 @@ mod tests {
                 message_count: 0,
                 created_at: OffsetDateTime::UNIX_EPOCH,
                 updated_at: OffsetDateTime::UNIX_EPOCH,
+                turn_started_at: None,
             })
             .map_err(|error| internal_error(&error))
     }

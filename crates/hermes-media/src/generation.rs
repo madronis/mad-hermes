@@ -32,7 +32,7 @@ pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// Hard upper bound for cumulative image bytes accepted across one response (40 MiB).
 const MAX_TOTAL_IMAGE_BYTES: usize = MAX_IMAGE_BYTES.saturating_mul(2);
 
-/// Safe raster MIME types permitted when magic bytes are not recognized.
+/// Safe raster MIME types a provider may declare for a generated image.
 const ALLOWED_RASTER_IMAGE_MIMES: &[&str] = &[
     "image/png",
     "image/jpeg",
@@ -41,6 +41,22 @@ const ALLOWED_RASTER_IMAGE_MIMES: &[&str] = &[
     "image/bmp",
     "image/avif",
 ];
+
+/// Largest accepted width or height of one generated image, in pixels.
+const MAX_IMAGE_DIMENSION: u32 = 8_192;
+
+/// Largest decoded RGBA footprint accepted for one generated image (64 MiB).
+///
+/// A small compressed payload can declare enormous dimensions, so the side
+/// limit alone is not a decompression-bomb bound: this is the decoded size any
+/// downstream decoder would have to materialize.
+const MAX_DECODED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest accepted pixel count for one generated image.
+///
+/// Expressed through the decoded-byte budget so the two limits can never
+/// disagree: `MAX_IMAGE_PIXELS * 4` is exactly [`MAX_DECODED_IMAGE_BYTES`].
+const MAX_IMAGE_PIXELS: u64 = MAX_DECODED_IMAGE_BYTES / 4;
 
 /// Upper bound for a JSON image-generation response containing base64 payloads.
 pub const MAX_IMAGE_RESPONSE_BYTES: usize = MAX_IMAGE_BYTES * 4 / 3 + 2 * 1024 * 1024;
@@ -52,6 +68,9 @@ pub const MAX_JOB_METADATA_BYTES: usize = 1024 * 1024;
 pub const MAX_GENERATION_PROMPT_CHARS: usize = 32_000;
 
 /// Maximum images accepted from one provider response.
+///
+/// A response that carries more is refused rather than silently truncated: the
+/// caller must never believe it received every image when some were dropped.
 const MAX_IMAGES_PER_RESPONSE: usize = 8;
 
 /// Image provider request deadline.
@@ -271,7 +290,283 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    // ISO base media files carry their brand in the `ftyp` box.
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && is_avif_brand(&bytes[8..12]) {
+        return Some("image/avif");
+    }
     None
+}
+
+/// Whether an ISO base media file's major brand denotes AVIF.
+fn is_avif_brand(brand: &[u8]) -> bool {
+    brand == b"avif" || brand == b"avis" || brand == b"av01"
+}
+
+/// Read the dimensions an image header declares, or `None` when the header
+/// cannot be parsed.
+///
+/// Only the fixed-layout size fields are read, never pixel data, so a declared
+/// size cannot itself cost more than a bounded walk over the header. `None` does
+/// not mean the payload is harmless: a decoder may still read a size this
+/// parser could not, so callers must refuse such a payload.
+fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    match mime {
+        "image/png" => {
+            // Signature (8), length (4), `IHDR` (4), then width and height.
+            let header = bytes.get(12..24)?;
+            (header.get(..4)? == b"IHDR").then_some(())?;
+            Some((
+                u32::from_be_bytes(header.get(4..8)?.try_into().ok()?),
+                u32::from_be_bytes(header.get(8..12)?.try_into().ok()?),
+            ))
+        }
+        "image/gif" => {
+            let header = bytes.get(6..10)?;
+            Some((
+                u32::from(u16::from_le_bytes(header.get(..2)?.try_into().ok()?)),
+                u32::from(u16::from_le_bytes(header.get(2..4)?.try_into().ok()?)),
+            ))
+        }
+        "image/bmp" => {
+            let header = bytes.get(14..26)?;
+            let header_size = u32::from_le_bytes(header.get(..4)?.try_into().ok()?);
+            if header_size == 12 {
+                // BITMAPCOREHEADER stores 16-bit dimensions.
+                let width = u16::from_le_bytes(header.get(4..6)?.try_into().ok()?);
+                let height = u16::from_le_bytes(header.get(6..8)?.try_into().ok()?);
+                return Some((u32::from(width), u32::from(height)));
+            }
+            let width = i32::from_le_bytes(header.get(4..8)?.try_into().ok()?);
+            let height = i32::from_le_bytes(header.get(8..12)?.try_into().ok()?);
+            Some((width.unsigned_abs(), height.unsigned_abs()))
+        }
+        "image/webp" => webp_dimensions(bytes),
+        "image/jpeg" => jpeg_dimensions(bytes),
+        "image/avif" => avif_dimensions(bytes),
+        _ => None,
+    }
+}
+
+/// Read a WebP canvas size from its first chunk.
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let chunk: [u8; 4] = bytes.get(12..16)?.try_into().ok()?;
+    match &chunk {
+        b"VP8X" => {
+            // Flags (4) + canvas width-1 (3, little endian) + height-1 (3).
+            let header = bytes.get(24..30)?;
+            let width = 1 + u32::from_le_bytes([header[0], header[1], header[2], 0]);
+            let height = 1 + u32::from_le_bytes([header[3], header[4], header[5], 0]);
+            Some((width, height))
+        }
+        b"VP8L" => {
+            // Signature byte 0x2F, then 14-bit width-1 and 14-bit height-1.
+            let header = bytes.get(20..25)?;
+            if header[0] != 0x2F {
+                return None;
+            }
+            let width = 1 + (u32::from(header[1]) | ((u32::from(header[2]) & 0x3F) << 8));
+            let height = 1
+                + (((u32::from(header[4]) & 0x0F) << 10)
+                    | (u32::from(header[3]) << 2)
+                    | ((u32::from(header[2]) & 0xC0) >> 6));
+            Some((width, height))
+        }
+        b"VP8 " => {
+            // 3-byte frame tag, the 0x9D 0x01 0x2A start code, then two 16-bit
+            // dimensions whose upper two bits are the (unused) scaling hint.
+            let header = bytes.get(23..30)?;
+            if header.get(..3)? != b"\x9d\x01\x2a" {
+                return None;
+            }
+            let width = u32::from(u16::from_le_bytes(header.get(3..5)?.try_into().ok()?) & 0x3FFF);
+            let height = u32::from(u16::from_le_bytes(header.get(5..7)?.try_into().ok()?) & 0x3FFF);
+            Some((width, height))
+        }
+        _ => None,
+    }
+}
+
+/// Read a JPEG size from the first start-of-frame marker.
+///
+/// Marker segments are walked without following them, bounded by the payload
+/// length and a fixed segment budget, so a crafted marker stream cannot spin.
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    /// Upper bound on JPEG segments inspected before giving up.
+    const MAX_JPEG_SEGMENTS: usize = 64;
+
+    let mut cursor = 2_usize;
+    for _ in 0..MAX_JPEG_SEGMENTS {
+        let marker = *bytes.get(cursor + 1)?;
+        if bytes.get(cursor) != Some(&0xFF) {
+            return None;
+        }
+        match marker {
+            // Standalone markers carry no length field.
+            0x01 | 0xD0..=0xD7 => {
+                cursor = cursor.checked_add(2)?;
+            }
+            // Start of scan or end of image: no size header was found.
+            0xD9 | 0xDA => return None,
+            // Start-of-frame markers except DHT (0xC4), JPG (0xC8), and DAC (0xCC).
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                let header = bytes.get(cursor + 5..cursor + 9)?;
+                let height = u32::from(u16::from_be_bytes(header.get(..2)?.try_into().ok()?));
+                let width = u32::from(u16::from_be_bytes(header.get(2..4)?.try_into().ok()?));
+                return Some((width, height));
+            }
+            _ => {
+                let length = usize::from(u16::from_be_bytes(
+                    bytes.get(cursor + 2..cursor + 4)?.try_into().ok()?,
+                ));
+                if length < 2 {
+                    return None;
+                }
+                cursor = cursor.checked_add(2)?.checked_add(length)?;
+            }
+        }
+        if cursor >= bytes.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Deepest nesting of container boxes inspected while reading AVIF extents.
+const MAX_AVIF_BOX_DEPTH: usize = 8;
+
+/// Read the largest `ispe` (image spatial extents) property in an AVIF file.
+///
+/// The box tree is walked structurally instead of searching the payload for an
+/// `ispe` signature: only properties inside `meta`/`iprp`/`ipco` count, so pixel
+/// data cannot pass for a size and no scan window can miss the real one.
+/// `None` means the extents could not be established: a truncated or malformed
+/// box, a tree nested too deeply, or no `ispe` property at all.
+fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut extents: Option<(u32, u32)> = None;
+    collect_avif_extents(bytes, 0, &mut extents)?;
+    extents
+}
+
+/// Collect every `ispe` extent below one run of boxes into `extents`.
+///
+/// Returns `None` when the run is malformed, so a partly parsed tree never
+/// yields a size. Boxes that hold media data are skipped by their size and
+/// never entered.
+fn collect_avif_extents(
+    bytes: &[u8],
+    depth: usize,
+    extents: &mut Option<(u32, u32)>,
+) -> Option<()> {
+    if depth > MAX_AVIF_BOX_DEPTH {
+        return None;
+    }
+    let mut cursor = 0_usize;
+    while cursor < bytes.len() {
+        let header: [u8; 8] = bytes.get(cursor..cursor + 8)?.try_into().ok()?;
+        let kind = [header[4], header[5], header[6], header[7]];
+        let (payload_start, end) =
+            match u32::from_be_bytes([header[0], header[1], header[2], header[3]]) {
+                // A zero size means the box runs to the end of its container.
+                0 => (cursor + 8, bytes.len()),
+                // A size of one introduces a 64-bit size after the type.
+                1 => {
+                    let large: [u8; 8] = bytes.get(cursor + 8..cursor + 16)?.try_into().ok()?;
+                    let size = usize::try_from(u64::from_be_bytes(large)).ok()?;
+                    (cursor + 16, cursor.checked_add(size)?)
+                }
+                size @ 8.. => (cursor + 8, cursor.checked_add(usize::try_from(size).ok()?)?),
+                _ => return None,
+            };
+        if payload_start > end || end > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[payload_start..end];
+        match &kind {
+            b"ispe" => {
+                // Version and flags precede the two 32-bit extents.
+                let fields = payload.get(..12)?;
+                let width = u32::from_be_bytes(fields.get(4..8)?.try_into().ok()?);
+                let height = u32::from_be_bytes(fields.get(8..12)?.try_into().ok()?);
+                if width == 0 || height == 0 {
+                    return None;
+                }
+                let area = u64::from(width) * u64::from(height);
+                let is_largest = extents.is_none_or(|(best_width, best_height)| {
+                    u64::from(best_width) * u64::from(best_height) <= area
+                });
+                if is_largest {
+                    *extents = Some((width, height));
+                }
+            }
+            // `meta` is a FullBox: its payload starts with version and flags.
+            b"meta" => collect_avif_extents(payload.get(4..)?, depth + 1, extents)?,
+            b"iprp" | b"ipco" => collect_avif_extents(payload, depth + 1, extents)?,
+            _ => {}
+        }
+        cursor = end;
+    }
+    Some(())
+}
+
+/// Enforce the dimension and decoded-byte bounds an image header declares.
+fn validate_image_dimensions(width: u32, height: u32, label: &str) -> HermesResult<()> {
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err(HermesError::Provider(format!(
+            "{label} dimensions {width}x{height} exceed the {MAX_IMAGE_DIMENSION}-pixel-per-side limit"
+        )));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    let decoded = pixels.saturating_mul(4);
+    if pixels > MAX_IMAGE_PIXELS || decoded > MAX_DECODED_IMAGE_BYTES {
+        return Err(HermesError::Provider(format!(
+            "{label} dimensions {width}x{height} decode to {decoded} RGBA bytes, exceeding the {MAX_DECODED_IMAGE_BYTES}-byte decoded limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify an image's signature against its declared type and enforce its bounds.
+///
+/// The declared type is never trusted on its own: a payload that does not carry
+/// a recognized raster signature is refused, and a declared allowlisted raster
+/// type must agree with the detected one. The dimensions are read from the
+/// header and held to the side, pixel, and decoded-byte limits before any
+/// decoder sees the payload. A payload whose dimensions cannot be read is
+/// refused as well: a recognized signature alone says nothing about the size a
+/// decoder would materialize.
+fn validate_image_content(
+    declared: Option<&str>,
+    bytes: &[u8],
+    label: &str,
+) -> HermesResult<String> {
+    validate_image_bytes(bytes, label)?;
+    let detected = detect_image_mime(bytes).ok_or_else(|| {
+        HermesError::Provider(format!(
+            "{label} does not carry a recognized raster image signature"
+        ))
+    })?;
+    if let Some(declared) = declared.map(str::trim).filter(|value| !value.is_empty()) {
+        let normalized = declared
+            .split(';')
+            .next()
+            .map_or(declared, str::trim)
+            .to_ascii_lowercase();
+        if ALLOWED_RASTER_IMAGE_MIMES.contains(&normalized.as_str()) && normalized != detected {
+            return Err(HermesError::Provider(format!(
+                "{label} declares {normalized} but its bytes are {detected}"
+            )));
+        }
+    }
+    let (width, height) = image_dimensions(detected, bytes).ok_or_else(|| {
+        HermesError::Provider(format!(
+            "{label} has a malformed or truncated {detected} header: its dimensions cannot be read"
+        ))
+    })?;
+    validate_image_dimensions(width, height, label)?;
+    Ok(detected.to_owned())
 }
 
 /// Return the remaining byte budget for the next image in a multi-image response.
@@ -295,20 +590,6 @@ fn record_image_bytes(total_bytes: &mut usize, added: usize, label: &str) -> Her
     }
     *total_bytes = updated;
     Ok(())
-}
-
-/// Sanitize a provider-supplied MIME type into an allowlisted raster `image/*` label.
-fn sanitize_image_mime(declared: Option<&str>, bytes: &[u8]) -> String {
-    if let Some(detected) = detect_image_mime(bytes) {
-        return detected.to_owned();
-    }
-    if let Some(declared) = declared {
-        let normalized = declared.trim().to_ascii_lowercase();
-        if ALLOWED_RASTER_IMAGE_MIMES.contains(&normalized.as_str()) {
-            return normalized;
-        }
-    }
-    "application/octet-stream".to_owned()
 }
 
 /// Safely write one generated image to a `PathPolicy`-confined workspace path.
@@ -409,10 +690,11 @@ impl OpenAiImageProvider {
             Some(self.api_key.as_str()),
         )
         .await?;
-        validate_image_bytes(&bytes, "downloaded image")?;
+        let mime_type =
+            validate_image_content(declared.as_deref(), &bytes, "OpenAI downloaded image")?;
         Ok(GeneratedImage {
-            mime_type: sanitize_image_mime(declared.as_deref(), &bytes),
             bytes,
+            mime_type,
             revised_prompt,
         })
     }
@@ -478,10 +760,15 @@ impl ImageGenProvider for OpenAiImageProvider {
                 "OpenAI image response contained no images".to_owned(),
             ));
         }
-        let max_images = usize::from(request.count).clamp(1, MAX_IMAGES_PER_RESPONSE);
+        if entries.len() > MAX_IMAGES_PER_RESPONSE {
+            return Err(HermesError::Provider(format!(
+                "OpenAI image response carried {} images, exceeding the {MAX_IMAGES_PER_RESPONSE}-image limit",
+                entries.len()
+            )));
+        }
         let mut images = Vec::new();
         let mut total_bytes = 0usize;
-        for entry in entries.iter().take(max_images) {
+        for entry in entries {
             let budget = remaining_image_budget(total_bytes, "OpenAI image response")?;
             let revised = entry
                 .get("revised_prompt")
@@ -489,8 +776,9 @@ impl ImageGenProvider for OpenAiImageProvider {
                 .map(str::to_owned);
             let image = if let Some(encoded) = entry.get("b64_json").and_then(Value::as_str) {
                 let bytes = decode_base64_image(encoded)?;
+                let mime_type = validate_image_content(None, &bytes, "OpenAI image")?;
                 GeneratedImage {
-                    mime_type: sanitize_image_mime(None, &bytes),
+                    mime_type,
                     bytes,
                     revised_prompt: revised,
                 }
@@ -666,11 +954,7 @@ impl FalImageProvider {
     }
 
     /// Poll one status endpoint and collect the result once complete.
-    async fn poll_once(
-        &self,
-        job: &VideoGenResponse,
-        max_images: usize,
-    ) -> HermesResult<FalImagePoll> {
+    async fn poll_once(&self, job: &VideoGenResponse) -> HermesResult<FalImagePoll> {
         let status_url = validate_media_endpoint(&job.status_url, self.allow_loopback)?;
         ensure_same_origin(&self.base, &status_url, "FAL image status URL")?;
         let (status_url, client) =
@@ -738,7 +1022,7 @@ impl FalImageProvider {
             )
             .await?;
             let result_value = parse_json_response(&result_payload, "FAL image result")?;
-            let images = self.collect_images(&result_value, max_images).await?;
+            let images = self.collect_images(&result_value).await?;
             return Ok(FalImagePoll {
                 state,
                 images,
@@ -752,12 +1036,12 @@ impl FalImageProvider {
         })
     }
 
-    /// Extract and download up to `max_images` references in a FAL result payload.
-    async fn collect_images(
-        &self,
-        value: &Value,
-        max_images: usize,
-    ) -> HermesResult<Vec<GeneratedImage>> {
+    /// Extract and download every image reference in a FAL result payload.
+    ///
+    /// A payload carrying more than [`MAX_IMAGES_PER_RESPONSE`] images is
+    /// refused rather than truncated, so a caller never believes it received a
+    /// complete result while images were silently dropped.
+    async fn collect_images(&self, value: &Value) -> HermesResult<Vec<GeneratedImage>> {
         let entries = value
             .get("images")
             .and_then(Value::as_array)
@@ -770,10 +1054,15 @@ impl FalImageProvider {
                 "FAL image result contained no images".to_owned(),
             ));
         }
-        let limit = max_images.clamp(1, MAX_IMAGES_PER_RESPONSE);
+        if entries.len() > MAX_IMAGES_PER_RESPONSE {
+            return Err(HermesError::Provider(format!(
+                "FAL image result carried {} images, exceeding the {MAX_IMAGES_PER_RESPONSE}-image limit",
+                entries.len()
+            )));
+        }
         let mut images = Vec::new();
         let mut total_bytes = 0usize;
-        for entry in entries.iter().take(limit) {
+        for entry in &entries {
             let budget = remaining_image_budget(total_bytes, "FAL image result")?;
             let revised = entry
                 .get("revised_prompt")
@@ -781,8 +1070,9 @@ impl FalImageProvider {
                 .map(str::to_owned);
             let image = if let Some(encoded) = entry.get("b64_json").and_then(Value::as_str) {
                 let bytes = decode_base64_image(encoded)?;
+                let mime_type = validate_image_content(None, &bytes, "FAL image")?;
                 GeneratedImage {
-                    mime_type: sanitize_image_mime(None, &bytes),
+                    mime_type,
                     bytes,
                     revised_prompt: revised,
                 }
@@ -794,8 +1084,11 @@ impl FalImageProvider {
                 };
                 if url.starts_with("data:") {
                     let bytes = decode_base64_image(url)?;
+                    let declared = data_uri_media_type(url);
+                    let mime_type =
+                        validate_image_content(declared.as_deref(), &bytes, "FAL image")?;
                     GeneratedImage {
-                        mime_type: sanitize_image_mime(None, &bytes),
+                        mime_type,
                         bytes,
                         revised_prompt: revised,
                     }
@@ -842,13 +1135,23 @@ impl FalImageProvider {
             Some(self.api_key.as_str()),
         )
         .await?;
-        validate_image_bytes(&bytes, "downloaded image")?;
+        let mime_type = validate_image_content(declared, &bytes, "FAL downloaded image")?;
         Ok(GeneratedImage {
-            mime_type: sanitize_image_mime(declared, &bytes),
+            mime_type,
             bytes,
             revised_prompt: revised,
         })
     }
+}
+
+/// Media type declared by a base64 data URI, when it names an image.
+fn data_uri_media_type(uri: &str) -> Option<String> {
+    let header = uri.strip_prefix("data:")?.split_once(',')?.0;
+    let media_type = header.split(';').next()?.trim();
+    media_type
+        .to_ascii_lowercase()
+        .starts_with("image/")
+        .then(|| media_type.to_owned())
 }
 
 #[async_trait]
@@ -860,12 +1163,11 @@ impl ImageGenProvider for FalImageProvider {
     async fn generate(&self, request: &ImageGenRequest) -> HermesResult<ImageGenResponse> {
         request.validate()?;
         self.poll.validate()?;
-        let max_images = usize::from(request.count).clamp(1, MAX_IMAGES_PER_RESPONSE);
         let model = request.model.as_deref().unwrap_or(FAL_DEFAULT_IMAGE_MODEL);
         validate_model_path(model)?;
         let job = self.submit(request, model).await?;
         for attempt in 0..self.poll.max_attempts {
-            let polled = self.poll_once(&job, max_images).await?;
+            let polled = self.poll_once(&job).await?;
             if polled.state == VideoJobStatus::Completed {
                 return Ok(ImageGenResponse {
                     images: polled.images,
@@ -1381,38 +1683,240 @@ mod tests {
         assert!(!directory.path().join("missing.png").exists());
     }
 
+    /// Build a minimal PNG header with the given dimensions and no pixel data.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&13_u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
+    /// Wrap `payload` in one ISO base media box of the given type.
+    fn bmff_box(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + payload.len()).unwrap();
+        let mut bytes = Vec::with_capacity(8 + payload.len());
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes.extend_from_slice(&kind);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// Build an AVIF file around one `ispe` property.
+    ///
+    /// `padding` bytes of free space precede the metadata, so the property can
+    /// sit arbitrarily deep in the payload. `media` is the pixel data the file
+    /// carries.
+    fn avif_file(extents: Option<(u32, u32)>, padding: usize, media: &[u8]) -> Vec<u8> {
+        let mut properties = Vec::new();
+        if let Some((width, height)) = extents {
+            let mut ispe = vec![0; 4];
+            ispe.extend_from_slice(&width.to_be_bytes());
+            ispe.extend_from_slice(&height.to_be_bytes());
+            properties.extend_from_slice(&bmff_box(*b"ispe", &ispe));
+        }
+        let ipco = bmff_box(*b"ipco", &properties);
+        let iprp = bmff_box(*b"iprp", &ipco);
+        // `meta` is a FullBox: its payload starts with version and flags.
+        let meta = bmff_box(*b"meta", &[&[0; 4][..], &iprp[..]].concat());
+        let mut bytes = bmff_box(*b"ftyp", b"avif\x00\x00\x00\x00avif");
+        bytes.extend_from_slice(&bmff_box(*b"free", &vec![0; padding]));
+        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(&bmff_box(*b"mdat", media));
+        bytes
+    }
+
+    /// Build a JPEG whose frame header declares `width` x `height` after
+    /// `segments` empty application segments.
+    fn jpeg_with_segments(segments: usize, width: u32, height: u32) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8];
+        for _ in 0..segments {
+            // An APP1 segment whose length covers only its own two bytes.
+            jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x02]);
+        }
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        jpeg.extend_from_slice(&u16::try_from(height).unwrap().to_be_bytes());
+        jpeg.extend_from_slice(&u16::try_from(width).unwrap().to_be_bytes());
+        jpeg
+    }
+
     #[test]
-    fn sanitize_image_mime_allows_only_safe_raster_types() {
-        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    fn image_content_must_match_its_declared_type_and_bounds() {
+        let png = png_header(64, 32);
         assert_eq!(
-            sanitize_image_mime(Some("image/svg+xml"), &png),
+            validate_image_content(Some("image/png"), &png, "image").unwrap(),
             "image/png"
         );
         assert_eq!(
-            sanitize_image_mime(Some("image/svg+xml"), b"<svg/>"),
-            "application/octet-stream"
+            validate_image_content(Some("IMAGE/PNG; charset=binary"), &png, "image").unwrap(),
+            "image/png"
+        );
+        // A non-image declaration is replaced by the detected signature, never
+        // trusted as-is.
+        assert_eq!(
+            validate_image_content(Some("image/svg+xml"), &png, "image").unwrap(),
+            "image/png"
         );
         assert_eq!(
-            sanitize_image_mime(Some("image/png; charset=utf-8"), b"unknown"),
-            "application/octet-stream"
+            validate_image_content(None, &png, "image").unwrap(),
+            "image/png"
         );
-        assert_eq!(
-            sanitize_image_mime(Some("image/x-custom"), b"unknown"),
-            "application/octet-stream"
-        );
-        for allowed in [
-            "image/png",
-            "IMAGE/JPEG",
-            "image/gif",
-            "image/webp",
-            "image/bmp",
-            " image/avif ",
-        ] {
-            assert_eq!(
-                sanitize_image_mime(Some(allowed), b"unknown"),
-                allowed.trim().to_ascii_lowercase()
+
+        // A declared raster type that disagrees with the bytes is spoofing.
+        let error = validate_image_content(Some("image/jpeg"), &png, "image").unwrap_err();
+        assert!(error.to_string().contains("declares image/jpeg"), "{error}");
+        // Bytes with no raster signature are refused outright.
+        for payload in [b"<svg/>".as_slice(), b"unknown", b"GIF89a"] {
+            let error = validate_image_content(Some("image/png"), payload, "image").unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Provider(_)),
+                "{payload:?}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn declared_dimensions_are_bounded_before_any_decoder_runs() {
+        assert!(
+            validate_image_content(None, &png_header(7_680, 2_000), "image").is_ok(),
+            "wide-but-bounded dimensions must be accepted"
+        );
+        assert!(
+            validate_image_content(None, &png_header(4_096, 4_096), "image").is_ok(),
+            "the exact decoded-byte ceiling must still be accepted"
+        );
+
+        for (width, height) in [
+            (0, 16),
+            (16, 0),
+            (MAX_IMAGE_DIMENSION + 1, 8),
+            (4_097, 4_096),
+            (u32::MAX, u32::MAX),
+        ] {
+            let error =
+                validate_image_content(None, &png_header(width, height), "image").unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Provider(_)),
+                "{width}x{height}: {error:?}"
+            );
+        }
+        // 4096 x 4096 is 64 MiB of RGBA at the exact ceiling.
+        assert_eq!(u64::from(4_096_u32) * 4_096 * 4, MAX_DECODED_IMAGE_BYTES);
+        assert_eq!(MAX_IMAGE_PIXELS * 4, MAX_DECODED_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn jpeg_dimensions_are_read_from_the_first_start_of_frame() {
+        let mut jpeg = vec![0xFF, 0xD8];
+        // APP0 segment with an empty payload (length includes its own two bytes).
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]);
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        jpeg.extend_from_slice(&480_u16.to_be_bytes());
+        jpeg.extend_from_slice(&640_u16.to_be_bytes());
+        assert_eq!(detect_image_mime(&jpeg), Some("image/jpeg"));
+        assert_eq!(image_dimensions("image/jpeg", &jpeg), Some((640, 480)));
+    }
+
+    #[test]
+    fn gif_and_bmp_dimensions_are_parsed_from_their_headers() {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&320_u16.to_le_bytes());
+        gif.extend_from_slice(&200_u16.to_le_bytes());
+        assert_eq!(image_dimensions("image/gif", &gif), Some((320, 200)));
+
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&[0; 12]);
+        bmp.extend_from_slice(&40_u32.to_le_bytes());
+        bmp.extend_from_slice(&640_i32.to_le_bytes());
+        // A bottom-up bitmap stores a negative height.
+        bmp.extend_from_slice(&(-480_i32).to_le_bytes());
+        assert_eq!(image_dimensions("image/bmp", &bmp), Some((640, 480)));
+    }
+
+    #[test]
+    fn image_signature_detection_covers_every_allowed_raster_type() {
+        assert_eq!(detect_image_mime(b"BM\0\0\0\0"), Some("image/bmp"));
+        let mut avif = vec![0, 0, 0, 24];
+        avif.extend_from_slice(b"ftypavif");
+        assert_eq!(detect_image_mime(&avif), Some("image/avif"));
+        let avif = avif_file(Some((1_024, 768)), 0, &[]);
+        assert_eq!(detect_image_mime(&avif), Some("image/avif"));
+        assert_eq!(image_dimensions("image/avif", &avif), Some((1_024, 768)));
+        assert_eq!(detect_image_mime(b"\x00\x01not-an-image"), None);
+        assert_eq!(
+            data_uri_media_type("data:image/png;base64,AAAA").as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(data_uri_media_type("data:text/plain,AAAA"), None);
+    }
+
+    #[test]
+    fn unreadable_dimensions_fail_closed() {
+        let refused = |bytes: &[u8], label: &str| {
+            let error = validate_image_content(None, bytes, label).unwrap_err();
+            assert!(
+                error.to_string().contains("dimensions cannot be read"),
+                "{label}: {error}"
+            );
+        };
+
+        // A signature on its own, or with a header too short to hold a size,
+        // is refused for every raster type.
+        refused(&png_header(64, 32)[..8], "signature-only PNG");
+        let mut no_ihdr = png_header(64, 32);
+        no_ihdr[12..16].copy_from_slice(b"IDAT");
+        refused(&no_ihdr, "PNG without an IHDR chunk");
+        refused(b"GIF89a", "truncated GIF");
+        refused(b"RIFF\0\0\0\0WEBP", "WebP without a chunk");
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&[0; 10]);
+        refused(&bmp, "truncated BMP");
+
+        // A frame header past the segment budget cannot be read, so the payload
+        // is refused although its signature is valid and a decoder would still
+        // find the size.
+        refused(
+            &jpeg_with_segments(65, 65_535, 65_535),
+            "JPEG with too many segments",
+        );
+        // The same oversized frame inside the budget is read and then refused.
+        let oversized = jpeg_with_segments(10, 65_535, 65_535);
+        let error = validate_image_content(None, &oversized, "image").unwrap_err();
+        assert!(error.to_string().contains("exceed"), "{error}");
+        let bounded = jpeg_with_segments(10, 640, 480);
+        assert_eq!(
+            validate_image_content(None, &bounded, "image").unwrap(),
+            "image/jpeg"
+        );
+
+        // Extents are read from the box tree at any depth: a property past
+        // 64 KiB is still found, and still held to the limits.
+        let deep_small = avif_file(Some((64, 48)), 70 * 1024, &[]);
+        assert_eq!(
+            validate_image_content(None, &deep_small, "image").unwrap(),
+            "image/avif"
+        );
+        let deep_huge = avif_file(Some((9_000, 8)), 70 * 1024, &[]);
+        let error = validate_image_content(None, &deep_huge, "image").unwrap_err();
+        assert!(error.to_string().contains("exceed"), "{error}");
+
+        // An `ispe` signature inside pixel data is not a property: it never
+        // stands in for a missing one and never hides a larger one.
+        let forged = b"\x00\x00\x00\x14ispe\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x30";
+        refused(&avif_file(None, 0, forged), "AVIF without an ispe property");
+        let hidden = avif_file(Some((9_000, 8)), 0, forged);
+        let error = validate_image_content(None, &hidden, "image").unwrap_err();
+        assert!(error.to_string().contains("exceed"), "{error}");
+        refused(&avif_file(Some((0, 16)), 0, &[]), "AVIF with a zero extent");
+
+        // A truncated or malformed box tree never yields a size.
+        let whole = avif_file(Some((64, 48)), 0, &[]);
+        refused(&whole[..whole.len() - 1], "truncated AVIF");
+        let mut malformed = whole;
+        // The `ftyp` box claims to run far past the payload.
+        malformed[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        refused(&malformed, "AVIF with an oversized box");
     }
 
     #[tokio::test]
@@ -1499,7 +2003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_and_fal_cap_image_downloads_to_requested_count() {
+    async fn every_returned_image_is_downloaded_and_an_oversized_batch_is_refused() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1530,10 +2034,7 @@ mod tests {
                     let counter = Arc::clone(&downloads_for_get);
                     async move {
                         counter.fetch_add(1, Ordering::SeqCst);
-                        (
-                            [("content-type", "image/png")],
-                            vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
-                        )
+                        ([("content-type", "image/png")], png_header(64, 32))
                     }
                 }),
             );
@@ -1547,17 +2048,35 @@ mod tests {
         let mut req = ImageGenRequest::new("sunset");
         req.count = 1;
         let resp = openai.generate(&req).await.unwrap();
-        assert_eq!(resp.images.len(), 1);
-        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        // The provider answered with five images although one was requested;
+        // none of them is silently dropped.
+        assert_eq!(resp.images.len(), 5);
+        assert_eq!(downloads.load(Ordering::SeqCst), 5);
 
         let fal =
             FalImageProvider::new_with_loopback("fal-test-key", &format!("http://{addr}")).unwrap();
         let fal_payload = json!({
             "images": [{"url": img_url}, {"url": img_url}, {"url": img_url}, {"url": img_url}]
         });
-        let fal_images = fal.collect_images(&fal_payload, 2).await.unwrap();
+        let fal_images = fal.collect_images(&fal_payload).await.unwrap();
         handle.abort();
-        assert_eq!(fal_images.len(), 2);
-        assert_eq!(downloads.load(Ordering::SeqCst), 3);
+        assert_eq!(fal_images.len(), 4);
+        assert_eq!(downloads.load(Ordering::SeqCst), 9);
+    }
+
+    #[tokio::test]
+    async fn an_image_batch_over_the_response_cap_is_refused_not_truncated() {
+        let base = "http://127.0.0.1:1";
+        let images = (0..=MAX_IMAGES_PER_RESPONSE)
+            .map(|index| serde_json::json!({"url": format!("{base}/{index}.png")}))
+            .collect::<Vec<_>>();
+        let declared = serde_json::json!({ "images": images });
+        let provider = FalImageProvider::new_with_loopback("fal-test-key", base).unwrap();
+        let error = provider.collect_images(&declared).await.unwrap_err();
+        assert!(matches!(&error, HermesError::Provider(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("exceeding the 8-image limit"),
+            "{error}"
+        );
     }
 }

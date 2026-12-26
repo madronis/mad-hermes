@@ -1084,8 +1084,28 @@ impl std::fmt::Display for SessionId {
     }
 }
 
+/// Wall-clock window, in seconds, during which a stored turn start is visible.
+pub const ACTIVE_TURN_WINDOW_SECS: f64 = 300.0;
+
+/// Return the stored turn start only while the session was active recently.
+///
+/// A non-finite or negative start is never visible. The boundary is strict:
+/// a session whose `updated_at` is exactly [`ACTIVE_TURN_WINDOW_SECS`] old or
+/// older reports `None` without changing the stored value.
+#[must_use]
+pub fn visible_turn_started_at(
+    started_at: Option<f64>,
+    updated_at: time::OffsetDateTime,
+    now_secs: f64,
+) -> Option<f64> {
+    let started = started_at.filter(|value| value.is_finite() && *value >= 0.0)?;
+    let last = time::Duration::seconds(updated_at.unix_timestamp()).as_seconds_f64()
+        + f64::from(updated_at.nanosecond()) / 1_000_000_000.0;
+    (now_secs - last < ACTIVE_TURN_WINDOW_SECS).then_some(started)
+}
+
 /// Persisted session summary metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMetadata {
     /// Unique session ID.
     pub id: SessionId,
@@ -1114,6 +1134,9 @@ pub struct SessionMetadata {
     /// Last modification timestamp (UTC).
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+    /// Epoch seconds when the currently running turn started, or `None` while idle.
+    #[serde(default)]
+    pub turn_started_at: Option<f64>,
 }
 
 /// The people a chat approval can address and whether its grant is shared.

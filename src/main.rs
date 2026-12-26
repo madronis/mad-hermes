@@ -1316,6 +1316,11 @@ fn report_error(cli: &Cli, error: &HermesError) {
 }
 
 /// Redact a fatal error's text with the profile's secret scope for display.
+///
+/// Control or bidi marks can split a credential so the first redaction pass
+/// misses it. ANSI/OSC sequences and Unicode bidi controls are stripped
+/// between two redaction passes, reassembling the credential for the complete
+/// redactor instead of emitting raw terminal escape payloads on stderr.
 fn format_error_message(cli: &Cli, error: &HermesError) -> String {
     let scope = HermesHomeForError::resolve(cli)
         .and_then(|home| {
@@ -1323,7 +1328,133 @@ fn format_error_message(cli: &Cli, error: &HermesError) -> String {
             SecretScope::load(&home.env_file(), allow_env).ok()
         })
         .unwrap_or_else(SecretScope::in_memory);
-    output::redact_display_text(&error.to_string(), &scope)
+    sanitize_fatal_error_text(&error.to_string(), &scope)
+}
+
+/// Apply two-pass profile redaction around terminal escape and bidi stripping.
+fn sanitize_fatal_error_text(text: &str, secrets: &SecretScope) -> String {
+    let redacted = output::redact_display_text(text, secrets);
+    let stripped = strip_terminal_escape_sequences(&redacted);
+    output::redact_display_text(&stripped, secrets)
+}
+
+/// Drop ANSI/OSC/CSI/DCS escape sequences, C0/C1 controls, and Unicode bidi or
+/// invisible formatting characters from a fatal error before it reaches stderr.
+fn strip_terminal_escape_sequences(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\u{1b}' => skip_escape_sequence(&mut chars),
+            '\u{9b}' => skip_csi_sequence(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                skip_control_string(&mut chars);
+            }
+            other if other.is_control() || is_bidi_or_format_char(other) => {}
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+/// Consume one ESC-prefixed sequence from the remaining character stream.
+fn skip_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.peek().copied() {
+        Some('[') => {
+            let _ = chars.next();
+            skip_csi_sequence(chars);
+        }
+        Some(']' | 'P' | '^' | '_' | 'X') => {
+            let _ = chars.next();
+            skip_control_string(chars);
+        }
+        Some(next) if next.is_ascii() && ('\u{20}'..='\u{2f}').contains(&next) => {
+            while chars
+                .peek()
+                .is_some_and(|peeked| peeked.is_ascii() && ('\u{20}'..='\u{2f}').contains(peeked))
+            {
+                let _ = chars.next();
+            }
+            if chars
+                .peek()
+                .is_some_and(|peeked| peeked.is_ascii() && ('\u{30}'..='\u{7e}').contains(peeked))
+            {
+                let _ = chars.next();
+            }
+        }
+        Some(next) if next.is_ascii() && ('\u{30}'..='\u{7e}').contains(&next) => {
+            let _ = chars.next();
+        }
+        Some('\u{9c}') => {
+            let _ = chars.next();
+        }
+        _ => {}
+    }
+}
+
+/// Consume a CSI sequence through its final byte.
+fn skip_csi_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for character in chars.by_ref() {
+        if character.is_ascii() && ('\u{40}'..='\u{7e}').contains(&character) {
+            break;
+        }
+        if character == '\r' || character == '\n' {
+            break;
+        }
+    }
+}
+
+/// Consume an OSC/DCS/SOS/PM/APC string through BEL, ST, or a line break.
+fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(character) = chars.next() {
+        match character {
+            '\u{07}' | '\u{9c}' | '\r' | '\n' => break,
+            '\u{1b}' => {
+                if chars.peek() == Some(&'\\') {
+                    let _ = chars.next();
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether `character` can reorder or hide terminal text.
+///
+/// This mirrors the TUI terminal sanitizer so a control, bidi mark, or other
+/// invisible format character cannot split a credential past both redaction
+/// passes in either the interactive or fatal-error path.
+const fn is_bidi_or_format_char(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E001F}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// Small error-path helper that avoids exposing home-resolution failures.
@@ -1401,6 +1532,47 @@ mod command_result_tests {
                 exit_code_for_command_result(&cli(), Err(error)),
                 ExitCode::FAILURE
             );
+        }
+    }
+
+    #[test]
+    fn fatal_error_text_strips_esc_osc_bidi_and_redacts_a_reassembled_secret() {
+        let secret = "opaque-fatal-error-secret-9988";
+        let (head, tail) = secret.split_at(12);
+        let mut scope = SecretScope::in_memory();
+        assert!(scope.set("FATAL_ERROR_TEST_TOKEN", secret).is_ok());
+
+        let raw = format!("request failed {head}\x1b[31m{tail}\x1b]0;title\x07\u{202E}\nnext line");
+        let clean = sanitize_fatal_error_text(&raw, &scope);
+
+        assert!(clean.contains("request failed"), "{clean}");
+        assert!(!clean.contains(secret), "{clean}");
+        assert!(!clean.contains(head) && !clean.contains(tail), "{clean}");
+        assert!(!clean.contains('\x1b'), "{clean:?}");
+        assert!(!clean.contains('\x07'), "{clean:?}");
+        assert!(!clean.contains("title"), "{clean:?}");
+        assert!(!clean.contains('\u{202E}'), "{clean:?}");
+        assert!(
+            !clean.chars().any(char::is_control),
+            "fatal errors must be single-line control-free text: {clean:?}"
+        );
+    }
+
+    #[test]
+    fn fatal_error_text_strips_invisible_splitters_before_redaction() {
+        let secret = "opaque-fatal-error-secret-9988";
+        let (head, tail) = secret.split_at(12);
+        let mut scope = SecretScope::in_memory();
+        assert!(scope.set("FATAL_ERROR_TEST_TOKEN", secret).is_ok());
+
+        for splitter in ['\u{034F}', '\u{180E}', '\u{E0000}'] {
+            let raw = format!("request failed {head}{splitter}{tail}");
+            let clean = sanitize_fatal_error_text(&raw, &scope);
+
+            assert!(clean.contains("request failed"), "{clean}");
+            assert!(!clean.contains(secret), "{clean}");
+            assert!(!clean.contains(head) && !clean.contains(tail), "{clean}");
+            assert!(!clean.contains(splitter), "{clean:?}");
         }
     }
 }

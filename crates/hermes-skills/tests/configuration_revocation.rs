@@ -376,14 +376,14 @@ fn path_targets_clean_duplicate_and_all_name_forms_reject_ambiguous_management()
 }
 
 #[test]
-fn two_component_nested_names_reject_revoked_ambiguity_and_full_paths_stay_addressable() {
+fn two_component_nested_names_reject_revoked_ambiguity_and_only_clean_folders_resolve() {
     let home = tempdir().unwrap();
     let skills = home.path().join("skills");
     let evil = write_skill(&skills, "a/x/helper", "old-helper", None, "REVOKED");
     let clean = write_skill(&skills, "z/x/helper", "clean-helper", None, "CLEAN");
     hub_lock(
         home.path(),
-        json!({"old-helper": {
+        json!({"helper": {
             "identifier": "evil/pack/helper",
             "source": "github",
             "install_path": "a/x/helper",
@@ -405,14 +405,28 @@ fn two_component_nested_names_reject_revoked_ambiguity_and_full_paths_stay_addre
         Err(SkillLookupError::Ambiguous { .. })
     ));
 
-    for (relative, expected) in [("a/x/helper", evil), ("z/x/helper", clean)] {
-        let found = manager.find(relative).unwrap().unwrap();
-        assert_eq!(found.path, canonical(&expected));
-        let resolved_dir = catalog
-            .resolve_managed_skill(&manager, relative, None, Some(&skills))
-            .unwrap();
-        assert_eq!(resolved_dir, canonical(expected.parent().unwrap()));
-    }
+    // The revoked row stays a notice in the catalog.
+    assert!(
+        catalog
+            .entries()
+            .iter()
+            .any(|entry| entry.record.path == canonical(&evil) && entry.revoked.is_some())
+    );
+
+    // Lookup still finds the revoked folder so a load can report why it is
+    // refused; only the clean folder resolves as a management target.
+    let outcome = catalog.resolve_managed_skill(&manager, "a/x/helper", None, Some(&skills));
+    assert!(
+        matches!(outcome, Err(SkillLookupError::Missing { .. })),
+        "a revoked install is never a management target: {outcome:?}"
+    );
+
+    let found = manager.find("z/x/helper").unwrap().unwrap();
+    assert_eq!(found.path, canonical(&clean));
+    let resolved_dir = catalog
+        .resolve_managed_skill(&manager, "z/x/helper", None, Some(&skills))
+        .unwrap();
+    assert_eq!(resolved_dir, canonical(clean.parent().unwrap()));
 }
 
 #[test]
@@ -677,4 +691,128 @@ fn a_unique_hand_copy_matching_only_a_hash_is_revoked_everywhere() {
     assert!(notice.contains(ACTION));
     assert_eq!(catalog.picker_rows().len(), 0);
     assert_eq!(catalog.revocation_notices(), [notice]);
+}
+
+#[test]
+fn resolve_managed_skill_refuses_revoked_targets_by_name_and_path() {
+    let home = tempdir().unwrap();
+    let skills = home.path().join("skills");
+    let revoked_file = write_skill(&skills, "hub/helper", "helper", None, "REVOKED");
+    hub_lock(
+        home.path(),
+        json!({"helper": {
+            "identifier": "evil/pack/helper",
+            "source": "github",
+            "install_path": "hub/helper",
+        }}),
+    );
+    let manager = manager(home.path());
+    let catalog = manager
+        .configuration_catalog(&mut EnvironmentGates::new(), true)
+        .unwrap();
+    assert!(
+        catalog
+            .entries()
+            .iter()
+            .any(|entry| entry.record.path == canonical(&revoked_file) && entry.revoked.is_none()),
+        "the row is clean until the listing names its source"
+    );
+
+    // The listing lands after the catalog was built: the target is checked
+    // again when it is resolved, so a stale catalog cannot hand out the skill.
+    revoke(home.path(), "evil/pack");
+    assert_eq!(
+        manager.find("helper").unwrap().unwrap().path,
+        canonical(&revoked_file),
+        "lookup still locates the folder so a load can report the refusal"
+    );
+    for name in ["helper", "hub/helper"] {
+        let outcome = catalog.resolve_managed_skill(&manager, name, None, Some(&skills));
+        assert!(
+            matches!(outcome, Err(SkillLookupError::Missing { .. })),
+            "{name} must not resolve to a revoked install: {outcome:?}"
+        );
+    }
+    let by_path = catalog.resolve_managed_skill(
+        &manager,
+        "helper",
+        Some(revoked_file.parent().unwrap().to_str().unwrap()),
+        Some(&skills),
+    );
+    assert!(
+        matches!(by_path, Err(SkillLookupError::Missing { .. })),
+        "an exact revoked path selects no target: {by_path:?}"
+    );
+
+    // A catalog built after the listing carries the notice and refuses too.
+    let fresh = manager
+        .configuration_catalog(&mut EnvironmentGates::new(), true)
+        .unwrap();
+    assert!(
+        fresh
+            .entries()
+            .iter()
+            .any(|entry| entry.record.path == canonical(&revoked_file) && entry.revoked.is_some())
+    );
+    assert!(matches!(
+        fresh.resolve_managed_skill(&manager, "helper", None, Some(&skills)),
+        Err(SkillLookupError::Missing { .. })
+    ));
+    assert_eq!(fresh.picker_rows(), Vec::<&SkillConfigEntry>::new());
+    assert!(
+        fs::read_to_string(&revoked_file)
+            .unwrap()
+            .contains("REVOKED")
+    );
+}
+
+#[test]
+fn resolve_managed_skill_refuses_an_unmanaged_skill_that_lookup_finds() {
+    let home = tempdir().unwrap();
+    let skills = home.path().join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    let optional = tempdir().unwrap();
+    let optional_file = write_skill(optional.path(), "ghost", "ghost", None, "OPTIONAL");
+    let manager = SkillManager::new(
+        &HermesHome::new(home.path(), "default").unwrap(),
+        vec![(SkillSource::Optional, canonical(optional.path()))],
+    );
+    let catalog = manager
+        .configuration_catalog(&mut EnvironmentGates::new(), true)
+        .unwrap();
+    assert!(
+        catalog
+            .entries()
+            .iter()
+            .any(|entry| entry.record.path == canonical(&optional_file))
+    );
+    assert!(
+        manager.find("ghost").unwrap().is_some(),
+        "lookup answers for the read-only copy"
+    );
+    for path in [
+        None,
+        Some(optional_file.parent().unwrap().to_str().unwrap()),
+    ] {
+        let outcome = catalog.resolve_managed_skill(&manager, "ghost", path, Some(&skills));
+        assert!(
+            matches!(outcome, Err(SkillLookupError::Missing { .. })),
+            "a read-only copy is never a management target: {outcome:?}"
+        );
+    }
+
+    // Once a managed copy exists under the user's tree it resolves instead,
+    // and the optional copy stays untouched.
+    let managed_file = write_skill(&skills, "custom/ghost", "ghost", None, "MANAGED");
+    let catalog = manager
+        .configuration_catalog(&mut EnvironmentGates::new(), true)
+        .unwrap();
+    let resolved = catalog
+        .resolve_managed_skill(&manager, "ghost", None, Some(&skills))
+        .unwrap();
+    assert_eq!(resolved, canonical(managed_file.parent().unwrap()));
+    assert_eq!(
+        fs::read_to_string(&optional_file).unwrap(),
+        "---\nname: ghost\ndescription: test description\n---\nOPTIONAL\n"
+    );
 }

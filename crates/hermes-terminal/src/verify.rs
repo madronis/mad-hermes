@@ -2,7 +2,7 @@
 //!
 //! Project commands are argv-only: no recipe accepts a shell string, and every
 //! spawned process receives a filtered child environment built by
-//! [`try_build_clean_env`]. Readiness URLs
+//! `try_build_clean_env`. Readiness URLs
 //! are restricted to explicit loopback HTTP(S) targets, and Compose output is
 //! parsed from a size- and service-bounded JSON document.
 
@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::bounded::{BoundedBuffer, try_build_clean_env};
+use crate::local::{OutputStream, RedactScopes, SharedOutput, child_spawn_env, reject_symlink_cwd};
 use crate::process_group::{
     kill_optional_process_group, wait_and_cleanup_group_then, wait_error_confirms_reaped,
 };
@@ -346,10 +346,11 @@ impl fmt::Debug for VerifyError {
 /// Execute one verified argv-only recipe with a filtered environment and bounded output.
 ///
 /// `extra_env` is caller-trusted explicit environment: callers deliberately
-/// choose these entries, and [`try_build_clean_env`] validates every key and
-/// value before it reaches the child. Ambient inherited secrets are always
+/// choose these entries, and the child environment builder validates every key
+/// and value before it reaches the child. Ambient inherited secrets are always
 /// stripped: `env_clear()` removes the parent environment, and only the
-/// allowlist rebuilt by [`try_build_clean_env`] is installed.
+/// host allowlist rebuilt for children is installed, without the user-bus
+/// coordinates a confined command must never observe.
 ///
 /// On supported Unix platforms with `WNOWAIT`, the child leads a dedicated
 /// process group and timeout or cleanup paths signal that whole group, so
@@ -379,7 +380,7 @@ pub async fn run_verify_phase(
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
-    let clean_environment = try_build_clean_env(&environment)
+    let clean_environment = child_spawn_env(&environment)
         .map_err(|error| VerifyError::Environment(bounded_message(&error.to_string())))?;
 
     let canonical_cwd = canonical_verify_cwd(cwd)?;
@@ -499,6 +500,11 @@ pub async fn run_verify_phase(
 /// trailing `/` or `/.` through the final symlink, so `symlink_metadata` on
 /// the raw path would inspect the link's target and skip the rejection below.
 /// A path that normalizes to nothing is rejected outright.
+///
+/// Every component is inspected, not only the last one: a symlinked or
+/// parent-traversing ancestor would otherwise move the command into a
+/// directory other than the one the caller named, while the final component
+/// still passes its own checks.
 fn canonical_verify_cwd(cwd: &Path) -> Result<PathBuf, VerifyError> {
     let normalized = cwd.components().as_path();
     if normalized.as_os_str().is_empty() {
@@ -506,6 +512,12 @@ fn canonical_verify_cwd(cwd: &Path) -> Result<PathBuf, VerifyError> {
             "working directory is empty".to_owned(),
         ));
     }
+    reject_symlink_cwd(normalized).map_err(|_| {
+        VerifyError::WorkingDirectory(
+            "working directory must not pass through symbolic links or parent-directory traversal"
+                .to_owned(),
+        )
+    })?;
     let metadata = std::fs::symlink_metadata(normalized).map_err(|error| {
         VerifyError::WorkingDirectory(format!("working directory is unavailable: {error}"))
     })?;
@@ -1123,11 +1135,17 @@ fn parse_compose_service(value: &Value) -> Result<ComposeServiceStatus, VerifyEr
     })
 }
 
+/// Read one output stream into a bounded, redacted capture.
+///
+/// Bytes are streamed through the shared redacting capture before its
+/// head-and-tail truncation, so a credential that straddles a pipe-read
+/// boundary or the byte budget is replaced instead of surfacing as a
+/// fragment on either side of the dropped middle.
 async fn read_bounded_stream<R>(mut reader: R) -> std::io::Result<(String, bool)>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let mut buffer = BoundedBuffer::new(MAX_VERIFY_OUTPUT_BYTES);
+    let mut capture = SharedOutput::with_secrets(MAX_VERIFY_OUTPUT_BYTES, RedactScopes::default());
     let mut chunk = [0_u8; READER_CHUNK_BYTES];
     loop {
         let read = reader.read(&mut chunk).await?;
@@ -1140,10 +1158,10 @@ where
                 "output reader returned an invalid byte count",
             ));
         };
-        buffer.push(bytes);
+        capture.push(OutputStream::Stdout, bytes);
     }
-    let truncated = buffer.is_truncated();
-    Ok((buffer.finish(), truncated))
+    let (text, _, truncated) = capture.finish();
+    Ok((text, truncated))
 }
 
 async fn drain_reader_tasks(
@@ -1990,6 +2008,103 @@ mod tests {
         assert!(
             matches!(empty, VerifyError::WorkingDirectory(_)),
             "unexpected rejection for an empty path: {empty}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_verify_cwd_rejects_symlinked_ancestors() {
+        let directory = tempdir().expect("temp directory");
+        let project = directory.path().join("real").join("project");
+        std::fs::create_dir_all(&project).expect("create project directory");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(directory.path().join("real"), &link)
+            .expect("create ancestor symlink");
+
+        // The final component is a real directory; only an ancestor is a
+        // link, which would still move the command into another tree.
+        let error = canonical_verify_cwd(&link.join("project"))
+            .expect_err("a symlinked ancestor must be rejected");
+        assert!(
+            matches!(error, VerifyError::WorkingDirectory(_)),
+            "unexpected rejection: {error}"
+        );
+        assert!(
+            error.to_string().contains("symbolic link"),
+            "unexpected rejection reason: {error}"
+        );
+        assert_eq!(
+            canonical_verify_cwd(&project).expect("real directories stay valid"),
+            std::fs::canonicalize(&project).expect("canonicalize the project directory")
+        );
+        let traversal = canonical_verify_cwd(&project.join("..").join("project"));
+        assert!(
+            matches!(traversal, Err(VerifyError::WorkingDirectory(_))),
+            "parent-directory traversal must be rejected: {traversal:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_runner_never_passes_user_bus_coordinates_to_a_command() {
+        let directory = tempdir().expect("temp directory");
+        let recipe = VerifyRecipe::new(
+            VerifyPhase::Test,
+            "bus-probe",
+            "env",
+            Vec::new(),
+            Duration::from_secs(10),
+        )
+        .expect("valid env recipe");
+        let result = run_verify_phase(
+            &recipe,
+            directory.path(),
+            &[
+                ("ROW53_BUS_PROBE", "kept"),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1/bus"),
+                ("XDG_RUNTIME_DIR", "/run/user/1"),
+                ("XDG_RUNTIME_DIR", "/tmp/other"),
+            ],
+        )
+        .await
+        .expect("env probe should run");
+
+        assert!(result.success);
+        assert!(result.stdout.contains("ROW53_BUS_PROBE=kept"));
+        assert!(!result.stdout.contains("DBUS_SESSION_BUS_ADDRESS="));
+        assert!(!result.stdout.contains("XDG_RUNTIME_DIR="));
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_reader_redacts_before_truncating() {
+        let token = format!("ghp_{}", "A".repeat(36));
+
+        // The token opens inside the retained head and continues into the
+        // dropped middle: a raw head capture would keep its prefix.
+        let head = format!("{}{}{}", "P".repeat(32_760), token, "!".repeat(33_000));
+        let (captured, truncated) = read_bounded_stream(tokio::io::BufReader::new(
+            std::io::Cursor::new(head.into_bytes()),
+        ))
+        .await
+        .expect("read the head-side stream");
+        assert!(truncated);
+        assert!(
+            !captured.contains("ghp_"),
+            "captured token prefix: {captured:.48?}"
+        );
+
+        // The token closes inside the retained tail: a raw tail capture would
+        // keep its suffix.
+        let tail = format!("{}{}{}", "P".repeat(33_000), token, "!".repeat(32_760));
+        let (captured, truncated) = read_bounded_stream(tokio::io::BufReader::new(
+            std::io::Cursor::new(tail.into_bytes()),
+        ))
+        .await
+        .expect("read the tail-side stream");
+        assert!(truncated);
+        assert!(
+            !captured.contains("AAAA"),
+            "captured token suffix: {captured:.48?}"
         );
     }
 

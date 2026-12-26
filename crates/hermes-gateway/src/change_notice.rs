@@ -1410,6 +1410,7 @@ mod tests {
             message_count: 2,
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
+            turn_started_at: None,
         };
         store.create_session(&session("root-a")).expect("seed a");
         store.create_session(&session("root-b")).expect("seed b");

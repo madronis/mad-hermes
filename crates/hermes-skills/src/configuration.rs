@@ -12,9 +12,8 @@ use hermes_core::{HermesError, HermesResult};
 use serde::{Deserialize, Serialize};
 
 use crate::listing::{EnvironmentGates, EnvironmentVerdicts};
-use crate::registry::configuration_folder_key;
-use crate::revoked::InstalledRevocations;
-use crate::{SkillManager, SkillRecord, SkillSource};
+use crate::registry::{SkillManager, configuration_folder_key};
+use crate::{SkillRecord, SkillSource};
 
 /// One row shown by a revocation-aware configuration catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +265,10 @@ impl SkillConfigCatalog {
     /// Without a path, every accepted name form participates in ambiguity checks.
     /// A name that directory-first lookup cannot find still resolves through one
     /// clean catalog alias whose verified managed record is unique.
+    ///
+    /// A revoked skill is never a management target, whichever way it is
+    /// found: editing it would turn a listing by content hash into a skill
+    /// that loads. So is an unmanaged skill, even when lookup finds it first.
     pub fn resolve_managed_skill(
         &self,
         manager: &SkillManager,
@@ -273,64 +276,64 @@ impl SkillConfigCatalog {
         path: Option<&str>,
         local_root: Option<&Path>,
     ) -> Result<PathBuf, SkillLookupError> {
+        let missing = || SkillLookupError::Missing {
+            name: name.to_owned(),
+        };
         if let Some(path) = path {
-            let entry =
-                self.find_by_path(Path::new(path))
-                    .ok_or_else(|| SkillLookupError::Missing {
-                        name: name.to_owned(),
-                    })?;
-            let folder = entry.folder().ok_or_else(|| SkillLookupError::Missing {
-                name: name.to_owned(),
-            })?;
-            let record = manager
-                .managed_record_at(folder)
-                .map_err(|error| match error {
-                    HermesError::NotFound(_) => SkillLookupError::Missing {
-                        name: name.to_owned(),
-                    },
-                    error => SkillLookupError::Discovery(error),
-                })?;
-            return record.path.parent().map(Path::to_path_buf).ok_or_else(|| {
-                SkillLookupError::Missing {
-                    name: name.to_owned(),
-                }
-            });
+            let entry = self.find_by_path(Path::new(path)).ok_or_else(missing)?;
+            // A revoked row is a notice only.
+            if entry.revoked.is_some() {
+                return Err(missing());
+            }
+            let folder = entry.folder().ok_or_else(missing)?;
+            return managed_folder(manager, &entry.record, folder, missing);
         }
         self.reject_ambiguous(name, local_root)?;
+        let mut unmanaged = None;
         if let Some(found) = manager.find(name).map_err(SkillLookupError::Discovery)? {
-            return found.path.parent().map(Path::to_path_buf).ok_or_else(|| {
-                SkillLookupError::Missing {
-                    name: name.to_owned(),
-                }
-            });
+            match found
+                .path
+                .parent()
+                .ok_or_else(missing)
+                .and_then(|folder| managed_folder(manager, &found, folder, missing))
+            {
+                Ok(folder) => return Ok(folder),
+                Err(error) => unmanaged = Some(error),
+            }
         }
-        let resolved = self
-            .unambiguous_managed_record(name, local_root)
-            .ok_or_else(|| SkillLookupError::Missing {
-                name: name.to_owned(),
-            })?;
-        let folder = resolved
-            .path
-            .parent()
-            .ok_or_else(|| SkillLookupError::Missing {
-                name: name.to_owned(),
-            })?;
-        let record = manager
-            .managed_record_at(folder)
-            .map_err(|error| match error {
-                HermesError::NotFound(_) => SkillLookupError::Missing {
-                    name: name.to_owned(),
-                },
-                error => SkillLookupError::Discovery(error),
-            })?;
-        record
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| SkillLookupError::Missing {
-                name: name.to_owned(),
+        // The row lookup found is not a management target: one clean catalog
+        // alias may still own this name.
+        self.unambiguous_managed_record(name, local_root)
+            .ok_or_else(|| unmanaged.unwrap_or_else(missing))
+            .and_then(|resolved| {
+                let folder = resolved.path.parent().ok_or_else(missing)?;
+                managed_folder(manager, &resolved, folder, missing)
             })
     }
+}
+
+/// The managed folder of the skill at `folder`, when `record` describes a
+/// writable user skill that is not revoked.
+fn managed_folder(
+    manager: &SkillManager,
+    record: &SkillRecord,
+    folder: &Path,
+    missing: impl Fn() -> SkillLookupError,
+) -> Result<PathBuf, SkillLookupError> {
+    if manager.revocation_notice(record).is_some() {
+        return Err(missing());
+    }
+    let record = manager
+        .managed_record_at(folder)
+        .map_err(|error| match error {
+            HermesError::NotFound(_) => missing(),
+            error => SkillLookupError::Discovery(error),
+        })?;
+    record
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(missing)
 }
 
 /// Failure to select one safe management target by name or exact path.
@@ -370,19 +373,12 @@ impl SkillManager {
     ) -> HermesResult<SkillConfigCatalog> {
         let records = self.discover_configuration_records()?;
         let managed_records = Self::managed_record_index(&records);
-        let revocations = self.home_root().map(InstalledRevocations::new);
+        let revocations = self.installed_revocations();
         let mut answers = EnvironmentVerdicts::default();
         let mut prepared = Vec::new();
         let mut highest: BTreeMap<String, u8> = BTreeMap::new();
         for record in &records {
-            let revoked = revocations.as_ref().and_then(|installed| {
-                installed.notice(&record.path).or_else(|| {
-                    record
-                        .path
-                        .parent()
-                        .and_then(|directory| installed.hash_refusal(directory))
-                })
-            });
+            let revoked = crate::registry::record_revocation_notice(&revocations, record);
             let managed_record = record.path.parent().and_then(|folder| {
                 managed_records
                     .get(&configuration_folder_key(folder))

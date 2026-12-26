@@ -2094,34 +2094,50 @@ fn first_response_evidence(event: &AgentEvent) -> bool {
 /// child-session channel closes, so it never outlives the delegation. A
 /// failed subscription only means followers fall back to the leader's
 /// completion and the cap: the wait stays bounded.
+///
+/// Both receivers are registered before the task is spawned. A `watch`
+/// receiver only reports changes made after it was created, so subscribing
+/// inside the task would lose a leader that finished inside the spawn
+/// hand-off; [`watch::Receiver::wait_for`] additionally re-checks the current
+/// value, so an already-terminal signal ends the watcher instead of parking it
+/// on a change that will never arrive.
 fn spawn_first_response_watcher(
     agent: &AIAgent,
     child_session_id: &SessionId,
     signal: &LeaderSignal,
 ) {
-    let Ok(mut events) = agent.try_subscribe_session(child_session_id.clone()) else {
+    let Ok(events) = agent.try_subscribe_session(child_session_id.clone()) else {
         return;
     };
+    let terminal = signal.subscribe();
     let signal = signal.clone();
-    tokio::spawn(async move {
-        let mut terminal = signal.subscribe();
-        loop {
-            tokio::select! {
-                event = events.recv() => {
-                    let Some(event) = event else { break };
-                    if first_response_evidence(&event) {
-                        signal.advance(LeaderProgress::FirstResponse);
-                        break;
-                    }
-                }
-                changed = terminal.changed() => {
-                    if changed.is_err() || *terminal.borrow() == LeaderProgress::Terminal {
-                        break;
-                    }
+    tokio::spawn(watch_first_response(events, terminal, signal));
+}
+
+/// Wait for the first response evidence or for the leader to finish.
+///
+/// Split from [`spawn_first_response_watcher`] so the registration order can be
+/// exercised without a live agent: the progress receiver arrives already
+/// subscribed.
+async fn watch_first_response(
+    mut events: tokio::sync::mpsc::Receiver<AgentEvent>,
+    mut terminal: watch::Receiver<LeaderProgress>,
+    signal: LeaderSignal,
+) {
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else { break };
+                if first_response_evidence(&event) {
+                    signal.advance(LeaderProgress::FirstResponse);
+                    break;
                 }
             }
+            // Fails closed on a dropped sender and opens on an already-reached
+            // terminal state, because `wait_for` checks the value first.
+            _ = terminal.wait_for(|progress| *progress == LeaderProgress::Terminal) => break,
         }
-    });
+    }
 }
 
 /// Run a delegated subagent inside a new child session linked to its parent.
@@ -3213,6 +3229,68 @@ mod tests {
     use crate::engine::AgentConfig;
     use crate::interceptor::AllowAllApprovalHandler;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn first_response_watcher_stops_on_an_already_terminal_signal() {
+        let signal = LeaderSignal::pending();
+        let terminal = signal.subscribe();
+        signal.advance(LeaderProgress::Terminal);
+        // The event channel stays open, so only the pre-subscribed terminal
+        // receiver can end the watcher.
+        let (_sender, events) = tokio::sync::mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            watch_first_response(events, terminal, signal.clone()),
+        )
+        .await
+        .expect("watcher parked on a signal that was already terminal");
+        assert_eq!(*signal.subscribe().borrow(), LeaderProgress::Terminal);
+    }
+
+    #[tokio::test]
+    async fn first_response_watcher_opens_on_evidence_and_ignores_banners() {
+        let signal = LeaderSignal::pending();
+        let terminal = signal.subscribe();
+        let (sender, events) = tokio::sync::mpsc::channel(8);
+        let watcher = tokio::spawn(watch_first_response(events, terminal, signal.clone()));
+
+        sender
+            .send(AgentEvent::TurnStarted {
+                session_id: SessionId("leader".to_owned()),
+                turn: 1,
+            })
+            .await
+            .unwrap();
+        sender
+            .send(AgentEvent::TextDelta {
+                delta: "first".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), watcher)
+            .await
+            .expect("watcher did not open on the first response")
+            .unwrap();
+        assert_eq!(*signal.subscribe().borrow(), LeaderProgress::FirstResponse);
+        assert!(signal.is_open());
+    }
+
+    #[tokio::test]
+    async fn first_response_watcher_exits_when_the_child_channel_closes() {
+        let signal = LeaderSignal::pending();
+        let terminal = signal.subscribe();
+        let (sender, events) = tokio::sync::mpsc::channel(8);
+        drop(sender);
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            watch_first_response(events, terminal, signal.clone()),
+        )
+        .await
+        .expect("watcher outlived the closed child-session channel");
+        assert_eq!(*signal.subscribe().borrow(), LeaderProgress::Pending);
+    }
 
     #[test]
     fn build_child_prompt_round_trips_goal_and_sanitizes_role() {

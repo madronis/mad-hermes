@@ -15,6 +15,7 @@ pub mod cronjob_consent;
 pub mod cronjob_turn_proposals;
 pub mod deferred;
 pub mod exec_tools;
+pub mod fs_approval_preview;
 pub mod fs_tools;
 pub mod hosted_video;
 pub mod http_encoding;
@@ -41,6 +42,13 @@ pub use cronjob_consent::*;
 pub use cronjob_turn_proposals::*;
 pub use deferred::*;
 pub use exec_tools::*;
+pub use fs_approval_preview::{
+    DIFF_CONTEXT_LINES, FILE_DIFF_MAX_CHARS, FILE_WRITE_APPROVAL_KIND, GuardedWrite,
+    GuardedWritePreview, PROTECTED_INSTRUCTION_PATTERN_KEY, PROTECTED_PREVIEW_MAX_CHARS,
+    SHELL_RC_WRITE_PATTERN_KEY, SSH_CONFIG_WRITE_PATTERN_KEY, WritePreview, classify_guarded_write,
+    current_text, diff_lines, is_file_write_approval, patch_file_preview, protected_write_preview,
+    sanitize_display_text, write_file_preview,
+};
 pub use fs_tools::*;
 pub use hosted_video::*;
 pub use http_encoding::*;
@@ -1300,6 +1308,7 @@ mod tests {
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         };
         ctx.store.create_session(&session).unwrap();
         ctx.store
@@ -1665,6 +1674,7 @@ mod tests {
                     message_count: 0,
                     created_at: now,
                     updated_at: now,
+                    turn_started_at: None,
                 })
                 .unwrap();
         }
@@ -2165,6 +2175,7 @@ mod tests {
                 message_count: 0,
                 created_at: now,
                 updated_at: now,
+                turn_started_at: None,
             })
             .unwrap();
         ctx.store
@@ -2288,6 +2299,7 @@ mod tests {
                     message_count: 0,
                     created_at: now,
                     updated_at: now,
+                    turn_started_at: None,
                 })
                 .unwrap();
         };

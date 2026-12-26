@@ -475,6 +475,80 @@ fn is_commit_sha(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Validate and canonicalize a full commit SHA recorded for an installed plugin.
+///
+/// A value must be exactly 40 ASCII hexadecimal characters. Uppercase input is
+/// accepted and stored lowercase so two spellings of one commit compare equal.
+pub fn normalize_installed_commit(raw: &str) -> HermesResult<String> {
+    if !is_commit_sha(raw) {
+        return Err(HermesError::Validation(
+            "plugin installed_commit must be a full 40-hex commit SHA".to_owned(),
+        ));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+/// Ambient Git variables the HEAD probe must never inherit.
+///
+/// Repository overrides would point the probe at a different checkout, count/key/value
+/// pairs inject configuration, and trace destinations can redirect diagnostics or make
+/// the probe write files. The dynamic `GIT_CONFIG_*` / `GIT_TRACE*` families are matched
+/// by prefix below so numbered spellings cannot slip through.
+const GIT_PROBE_SCRUBBED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+];
+
+fn git_probe_scrubs_env(name: &str) -> bool {
+    GIT_PROBE_SCRUBBED_ENV.contains(&name)
+        || name.starts_with("GIT_CONFIG_")
+        || name == "GIT_TRACE"
+        || name.starts_with("GIT_TRACE_")
+        || name.starts_with("GIT_TRACE2")
+}
+
+/// Read the checked-out commit of the git repository containing `source_dir`.
+///
+/// Returns `None` when git is unavailable, the directory is not inside a repository,
+/// or `HEAD` is not a full commit SHA. The probe is read-only, runs without optional
+/// locks, and removes ambient repository, config-injection, and trace overrides so it
+/// observes the directory it was given rather than the caller's environment.
+#[must_use]
+pub fn installed_commit_from_source_dir(source_dir: &Path) -> Option<String> {
+    let mut command = std::process::Command::new("git");
+    command
+        .args(["--no-optional-locks", "-C"])
+        .arg(source_dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--verify",
+            "HEAD",
+        ]);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(git_probe_scrubs_env) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = std::str::from_utf8(&output.stdout).ok()?.trim();
+    normalize_installed_commit(raw).ok()
+}
+
 impl PluginCatalogDocument {
     /// Build one catalog document and its same-source index.
     #[must_use]
@@ -1894,11 +1968,28 @@ pub struct PluginLockEntry {
     /// only when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
+    /// Full 40-hex commit SHA of the git source the install was taken from.
+    ///
+    /// Optional and omitted from serialization when absent, so lockfiles written before
+    /// commit provenance existed stay readable and unchanged until the next install or
+    /// update. Values loaded from disk are validated and canonicalized to lowercase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_commit: Option<String>,
     /// Whether this plugin is currently enabled for loading.
     pub enabled: bool,
     /// UTC timestamp when the plugin was installed.
     #[serde(with = "time::serde::rfc3339")]
     pub installed_at: OffsetDateTime,
+}
+
+impl PluginLockEntry {
+    /// First seven characters of the recorded commit, for compact listings.
+    #[must_use]
+    pub fn short_installed_commit(&self) -> Option<&str> {
+        self.installed_commit
+            .as_deref()
+            .and_then(|commit| commit.get(..7))
+    }
 }
 
 /// Persistent `plugins.lock.json` file tracking installed plugins and integrity digests.
@@ -1936,7 +2027,7 @@ impl PluginLockFile {
             return Ok(Self::default());
         }
         let raw = read_to_string_bounded(path, MAX_PLUGIN_LOCK_BYTES, "plugin lockfile")?;
-        let parsed: Self = serde_json::from_str(&raw)?;
+        let mut parsed: Self = serde_json::from_str(&raw)?;
         if parsed.schema_version != PLUGIN_LOCK_SCHEMA_VERSION {
             return Err(HermesError::Security(format!(
                 "plugin lockfile '{}' uses unsupported schema version {} (expected {PLUGIN_LOCK_SCHEMA_VERSION})",
@@ -1944,7 +2035,7 @@ impl PluginLockFile {
                 parsed.schema_version
             )));
         }
-        for (key, entry) in &parsed.plugins {
+        for (key, entry) in &mut parsed.plugins {
             validate_slug(key, "plugin").map_err(|err| {
                 HermesError::Security(format!(
                     "plugin lockfile key '{key}' is not a valid plugin slug: {err}"
@@ -1961,6 +2052,15 @@ impl PluginLockFile {
                     "plugin lockfile key '{key}' does not match entry name '{}'",
                     entry.name
                 )));
+            }
+            if let Some(commit) = entry.installed_commit.clone() {
+                let normalized = normalize_installed_commit(&commit).map_err(|_| {
+                    HermesError::Security(format!(
+                        "plugin lockfile entry '{}' has an invalid installed_commit (expected a full 40-hex commit SHA)",
+                        entry.name
+                    ))
+                })?;
+                entry.installed_commit = Some(normalized);
             }
         }
         Ok(parsed)
@@ -3017,7 +3117,19 @@ impl PluginManager {
     /// [`Self::enable`] re-consent path re-verifies the swapped tree against the updated lock
     /// entry.
     pub fn install(&self, source_dir: &Path) -> HermesResult<PluginLockEntry> {
-        self.install_inner(source_dir, None)
+        self.install_inner(source_dir, None, None)
+    }
+
+    /// Install a plugin and record an explicit source commit.
+    ///
+    /// The commit is validated as a full 40-hex SHA before any staging directory is
+    /// created. Passing `None` falls back to reading `HEAD` from the source directory.
+    pub fn install_with_commit(
+        &self,
+        source_dir: &Path,
+        installed_commit: Option<&str>,
+    ) -> HermesResult<PluginLockEntry> {
+        self.install_inner(source_dir, None, installed_commit)
     }
 
     /// Update the already-installed plugin `installed_name` from `source_dir`.
@@ -3031,14 +3143,33 @@ impl PluginManager {
         source_dir: &Path,
     ) -> HermesResult<PluginLockEntry> {
         validate_slug(installed_name, "plugin")?;
-        self.install_inner(source_dir, Some(installed_name))
+        self.install_inner(source_dir, Some(installed_name), None)
+    }
+
+    /// Update an installed plugin and record an explicit source commit.
+    ///
+    /// The commit is validated as a full 40-hex SHA before any staging directory is
+    /// created. Passing `None` falls back to reading `HEAD` from the source directory.
+    pub fn install_update_with_commit(
+        &self,
+        installed_name: &str,
+        source_dir: &Path,
+        installed_commit: Option<&str>,
+    ) -> HermesResult<PluginLockEntry> {
+        validate_slug(installed_name, "plugin")?;
+        self.install_inner(source_dir, Some(installed_name), installed_commit)
     }
 
     fn install_inner(
         &self,
         source_dir: &Path,
         expected_name: Option<&str>,
+        installed_commit: Option<&str>,
     ) -> HermesResult<PluginLockEntry> {
+        let installed_commit = match installed_commit {
+            Some(raw) => Some(normalize_installed_commit(raw)?),
+            None => installed_commit_from_source_dir(source_dir),
+        };
         let mut manifest = load_manifest_from_dir(source_dir)?;
         manifest.sha256 = normalize_sha256_hex(&manifest.sha256)?;
         let source_verified = self
@@ -3138,6 +3269,7 @@ impl PluginManager {
             extra_files_sha256: staged_inventory,
             manifest_file: Some(staged.file_name),
             manifest_sha256: Some(staged.sha256),
+            installed_commit,
             enabled,
             installed_at,
         };
@@ -3377,6 +3509,24 @@ impl PluginManager {
         let _lock_guard = self.acquire_lock()?;
         let lock = PluginLockFile::load(&self.lock_path())?;
         Ok(lock.plugins.into_values().collect())
+    }
+
+    /// Return the lockfile metadata for one installed plugin.
+    ///
+    /// The entry includes the optional recorded source commit, so a caller can compare
+    /// two machines without walking the installed plugin tree.
+    pub fn info(&self, name: &str) -> HermesResult<PluginLockEntry> {
+        validate_slug(name, "plugin")?;
+        if !self.root_exists_checked()? {
+            return Err(HermesError::NotFound(format!(
+                "plugin '{name}' is not installed"
+            )));
+        }
+        let _lock_guard = self.acquire_lock()?;
+        let mut lock = PluginLockFile::load(&self.lock_path())?;
+        lock.plugins
+            .remove(name)
+            .ok_or_else(|| HermesError::NotFound(format!("plugin '{name}' is not installed")))
     }
 
     /// Uninstall a plugin from `<plugins_root>/<name>` via [`PathPolicy::remove_dir_recursive`]
@@ -3806,10 +3956,11 @@ mod tests {
         PluginRegistrationCategory, PluginSweepCoordinator, at_catalog_pin,
         audit_plugin_hook_isolation, catalog_block_for_install, catalog_migration_block,
         catalog_update_available, copy_directory_confined_with_limits,
-        dispatch_hosted_plugin_locale_call, env_flag_enabled, held_with_ref,
+        dispatch_hosted_plugin_locale_call, env_flag_enabled, git_probe_scrubs_env, held_with_ref,
         hosted_ctx_call_is_served, hosted_ctx_method_is_registration,
-        is_plugin_catalog_removed_file, load_hosted_locale_catalog, load_hosted_locale_dir,
-        load_manifest_from_dir, normalize_plugin_catalog_repo, normalize_plugin_extra_files,
+        installed_commit_from_source_dir, is_plugin_catalog_removed_file,
+        load_hosted_locale_catalog, load_hosted_locale_dir, load_manifest_from_dir,
+        normalize_installed_commit, normalize_plugin_catalog_repo, normalize_plugin_extra_files,
         plugin_hook_policy, read_catalog_provenance, recorded_catalog_name,
         register_hosted_category_plugin, register_hosted_locale_catalog, reviewed_link_pin,
         same_source_link, validate_plugin_catalog_entry_file_name,
@@ -3928,6 +4079,195 @@ mod tests {
             yaml_manifest_text(name, version, payload, "Test plugin"),
         )
         .unwrap();
+    }
+
+    fn git_in(source: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn init_committed_repo(source: &Path, message: &str) -> String {
+        git_in(source, &["init", "-q"]);
+        git_in(source, &["add", "-A"]);
+        git_in(source, &["commit", "-qm", message]);
+        git_in(source, &["rev-parse", "HEAD"])
+    }
+
+    fn commit_all(source: &Path, message: &str) -> String {
+        git_in(source, &["add", "-A"]);
+        git_in(source, &["commit", "-qm", message]);
+        git_in(source, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn git_probe_env_scrub_covers_config_injection_and_trace_variables() {
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_12",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_TRACE",
+            "GIT_TRACE_PACKET",
+            "GIT_TRACE2",
+            "GIT_TRACE2_EVENT",
+            "GIT_TRACE2_PERF",
+        ] {
+            assert!(git_probe_scrubs_env(name), "{name}");
+        }
+        for name in ["PATH", "GIT_AUTHOR_NAME", "GIT_TRACER", "GIT_CONFIGURATION"] {
+            assert!(!git_probe_scrubs_env(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn git_backed_install_and_update_record_and_surface_the_commit() {
+        let directory = tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        let source = repo.join("plugin-source");
+        write_valid_plugin(&source, "committed", "1.0.0", b"first");
+        let first_commit = init_committed_repo(&repo, "first");
+        assert_eq!(
+            installed_commit_from_source_dir(&source),
+            Some(first_commit.clone())
+        );
+
+        let manager = PluginManager::new(
+            directory.path().join("plugins"),
+            PluginGuard::strict_default(),
+        );
+        let installed = manager.install(&source).unwrap();
+        assert_eq!(
+            installed.installed_commit.as_deref(),
+            Some(first_commit.as_str())
+        );
+        assert_eq!(installed.short_installed_commit(), Some(&first_commit[..7]));
+        assert_eq!(
+            manager.list().unwrap()[0].installed_commit.as_deref(),
+            Some(first_commit.as_str())
+        );
+        assert_eq!(
+            manager.info("committed").unwrap().installed_commit,
+            Some(first_commit.clone())
+        );
+
+        write_valid_plugin(&source, "committed", "1.1.0", b"second");
+        let second_commit = commit_all(&repo, "second");
+        assert_ne!(second_commit, first_commit);
+        let updated = manager.install_update("committed", &source).unwrap();
+        assert_eq!(
+            updated.installed_commit.as_deref(),
+            Some(second_commit.as_str())
+        );
+        assert_eq!(
+            manager.info("committed").unwrap().installed_commit,
+            Some(second_commit)
+        );
+    }
+
+    #[test]
+    fn explicit_commit_recording_is_validated_and_normalized() {
+        let directory = tempdir().unwrap();
+        let source = directory.path().join("source");
+        write_valid_plugin(&source, "explicit", "1.0.0", b"explicit");
+        let manager = PluginManager::new(
+            directory.path().join("plugins"),
+            PluginGuard::strict_default(),
+        );
+        let uppercase = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        let installed = manager
+            .install_with_commit(&source, Some(uppercase))
+            .unwrap();
+        let lowercase = uppercase.to_ascii_lowercase();
+        assert_eq!(
+            installed.installed_commit.as_deref(),
+            Some(lowercase.as_str())
+        );
+
+        for invalid in [
+            String::new(),
+            "abc".to_owned(),
+            "g".repeat(40),
+            "a".repeat(39),
+            "a".repeat(41),
+            format!(" {uppercase}"),
+        ] {
+            assert!(normalize_installed_commit(&invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            normalize_installed_commit(uppercase).unwrap(),
+            uppercase.to_ascii_lowercase()
+        );
+
+        let rejected = manager.install_with_commit(&source, Some("not-a-commit"));
+        assert!(matches!(rejected, Err(HermesError::Validation(_))));
+        assert_eq!(manager.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn lockfiles_without_installed_commit_stay_readable_and_unchanged() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("plugins.lock.json");
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "plugins": {
+                "legacy": {
+                    "name": "legacy",
+                    "version": "1.0.0",
+                    "entry": "entry.wasm",
+                    "sha256": "a".repeat(64),
+                    "capabilities": ["tools"],
+                    "enabled": true,
+                    "installed_at": "2026-01-01T00:00:00Z"
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let lock = PluginLockFile::load(&path).unwrap();
+        assert_eq!(lock.plugins["legacy"].installed_commit, None);
+        let serialized = serde_json::to_string(&lock).unwrap();
+        assert!(!serialized.contains("installed_commit"));
+
+        let commit = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        let mut with_commit = legacy.clone();
+        with_commit["plugins"]["legacy"]["installed_commit"] = serde_json::json!(commit);
+        std::fs::write(&path, serde_json::to_vec_pretty(&with_commit).unwrap()).unwrap();
+        let lock = PluginLockFile::load(&path).unwrap();
+        let lowercase = commit.to_ascii_lowercase();
+        assert_eq!(
+            lock.plugins["legacy"].installed_commit.as_deref(),
+            Some(lowercase.as_str())
+        );
+
+        let mut invalid = legacy;
+        invalid["plugins"]["legacy"]["installed_commit"] = serde_json::json!("not-a-commit");
+        std::fs::write(&path, serde_json::to_vec_pretty(&invalid).unwrap()).unwrap();
+        assert!(matches!(
+            PluginLockFile::load(&path),
+            Err(HermesError::Security(_))
+        ));
     }
 
     #[test]

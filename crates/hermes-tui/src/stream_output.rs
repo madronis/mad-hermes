@@ -1039,11 +1039,27 @@ mod tests {
             painter.join().unwrap();
         }
         let ran = snapshot(&events);
-        assert_eq!(ran.len(), 2 + PAINTERS * PAINTS_PER_THREAD);
+        // The in-flight paint and the footer it owed lead: the ordering window
+        // only closes once the footer has been drained, so nothing else paints
+        // ahead of it.
         assert_eq!(&ran[..2], &["paint", "footer"]);
+        // Every line is painted exactly once. One queued while the window was
+        // open is drained by the release, and one offered after it closed is
+        // handed back and painted inline right away; none is painted twice or
+        // left behind in the queue.
         assert_eq!(
             ran.iter().filter(|tag| **tag == "deferred").count(),
             PAINTERS * PAINTS_PER_THREAD
+        );
+        let inline = ran.iter().filter(|tag| **tag == "immediate").count();
+        assert_eq!(ran.len(), 2 + PAINTERS * PAINTS_PER_THREAD + inline);
+        // An inline paint is only ever handed back once the window has
+        // closed, which is after the footer was drained.
+        assert!(
+            ran.iter()
+                .position(|tag| *tag == "immediate")
+                .is_none_or(|position| position > 1),
+            "an inline paint preceded the footer: {ran:?}"
         );
     }
 

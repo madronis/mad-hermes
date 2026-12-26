@@ -387,21 +387,9 @@ pub fn validate_feishu_receive_id<'a>(
     Ok(trimmed)
 }
 
-/// Parse a callback timestamp expressed in seconds or milliseconds.
+/// Parse a callback timestamp expressed in canonical seconds or milliseconds.
 fn parse_timestamp_secs(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 20
-        || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let value = trimmed.parse::<i64>().ok()?;
-    if trimmed.len() >= 13 {
-        value.checked_div(1_000)
-    } else {
-        Some(value)
-    }
+    crate::parse_vendor_timestamp_secs(raw)
 }
 
 /// Whether a timestamp is inside the bounded replay window around `now`.
@@ -587,19 +575,14 @@ pub enum FeishuReservedWebhook {
     },
 }
 
-/// SHA-256 replay digest over the normalized fields of a verified callback.
+/// Replay digest of a verified callback.
 ///
-/// Each field is length-prefixed so distinct tuples cannot collide by
-/// concatenation.
-fn replay_digest(timestamp: &str, nonce: &str, signature: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for part in [timestamp, nonce, signature] {
-        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-        hasher.update(part.as_bytes());
-    }
-    let mut digest = [0_u8; 32];
-    digest.copy_from_slice(&hasher.finalize());
-    digest
+/// Keyed on what the signature proves, the signature and the body it was
+/// computed over, rather than on the timestamp and nonce spellings, which a
+/// replay can shift between the two headers. See
+/// [`crate::callback_replay_digest`].
+fn replay_digest(signature: &str, body: &[u8], timestamp: &str) -> [u8; 32] {
+    crate::callback_replay_digest(signature, body, parse_timestamp_secs(timestamp))
 }
 
 /// Lock the replay cache, recovering from lock poisoning.
@@ -660,13 +643,16 @@ impl FeishuAdapter {
 
     /// Atomically reserve a verified callback against committed and in-flight
     /// replay state.
+    ///
+    /// `body` is what the signature was computed over and so is part of the
+    /// reservation.
     fn reserve_callback_replay(
         &self,
         timestamp: &str,
-        nonce: &str,
         signature: &str,
+        body: &[u8],
     ) -> Option<FeishuCallbackReplay> {
-        let digest = replay_digest(timestamp.trim(), nonce.trim(), signature.trim());
+        let digest = replay_digest(signature, body, timestamp);
         let reserved = lock_replay_cache(&self.replay_cache).reserve(digest);
         if !reserved {
             return None;
@@ -833,7 +819,7 @@ impl FeishuAdapter {
             ));
         }
         let replay = self
-            .reserve_callback_replay(timestamp.trim(), nonce.trim(), signature.trim())
+            .reserve_callback_replay(timestamp.trim(), signature.trim(), body)
             .ok_or_else(|| {
                 HermesError::Security(
                     "feishu callback was already verified and cannot be replayed".to_owned(),
@@ -1749,6 +1735,65 @@ mod tests {
         assert!(adapter.verify_webhook_token(&verification));
         assert!(!adapter.verify_verification_token(""));
         assert!(!adapter.verify_verification_token(&format!("{verification}x")));
+    }
+
+    #[test]
+    fn timestamp_nonce_boundary_shift_cannot_replay_a_callback() {
+        let adapter = default_adapter();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let body = br#"{"header":{"token":"test-verification-placeholder","event_type":"im.message.receive_v1","create_time":"1700000000000"},"event":{"sender":{"sender_id":{"open_id":"ou_sender_1"}},"message":{"message_type":"text","chat_id":"oc_chat_1","content":"{\"text\":\"hello\"}"}}}"#;
+        let encrypt = test_secret("encrypt");
+        let encrypt_key = encrypt.as_str();
+
+        // Feishu signs `timestamp + nonce + key + body` in that order, so a
+        // digit moved across the boundary keeps one signed string: `17000000000`
+        // followed by `00` and `1700000000` followed by `000` both concatenate
+        // to `1700000000000` and share one signature.
+        let shifted = callback_signature(encrypt_key, "17000000000", "00", body);
+        let canonical = callback_signature(encrypt_key, "1700000000", "000", body);
+        assert_eq!(shifted, canonical);
+
+        // The shifted spelling is not one the vendor sends and is refused: its
+        // timestamp parses to an instant far outside the replay window.
+        assert!(!adapter.verify_webhook_signature_at("17000000000", "00", body, &shifted, now));
+        // The canonical spelling is admitted once and refused as a replay
+        // after: the replay key binds the signature and the payload, not the
+        // boundary spelling, so a shifted copy of one tuple cannot re-enter.
+        let messages = adapter
+            .verify_and_parse_webhook_at(body, "1700000000", "000", &canonical, now)
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        let replay = adapter
+            .verify_and_parse_webhook_at(body, "1700000000", "000", &canonical, now)
+            .unwrap_err();
+        assert!(matches!(replay, HermesError::Security(_)), "{replay}");
+    }
+
+    #[test]
+    fn replay_digest_follows_the_signature_and_the_payload() {
+        let body = br#"{"type":"event_callback"}"#;
+        let signature =
+            callback_signature(test_secret("encrypt").as_str(), "1700000000", "n", body);
+
+        // Seconds and millisecond spellings of one instant key alike.
+        assert_eq!(
+            replay_digest(&signature, body, "1700000000"),
+            replay_digest(&signature, body, "1700000000123")
+        );
+        // Letter case and surrounding whitespace of a verified signature do not
+        // change the key; the body does.
+        assert_eq!(
+            replay_digest(&signature, body, "1700000000"),
+            replay_digest(&signature.to_ascii_uppercase(), body, " 1700000000 ")
+        );
+        assert_ne!(
+            replay_digest(&signature, body, "1700000000"),
+            replay_digest(&signature, br#"{"type":"other"}"#, "1700000000")
+        );
+        assert_ne!(
+            replay_digest(&signature, body, "1700000000"),
+            replay_digest(&signature, body, "1700000001")
+        );
     }
 
     #[test]

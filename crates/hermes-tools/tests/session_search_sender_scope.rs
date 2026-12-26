@@ -52,6 +52,7 @@ fn seed_session(
             message_count: 0,
             created_at: now,
             updated_at: now,
+            turn_started_at: None,
         })
         .unwrap();
     ctx.store
