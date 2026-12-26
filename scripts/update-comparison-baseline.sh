@@ -2,18 +2,28 @@
 #
 # update-comparison-baseline.sh - refresh the recorded upstream tree metrics
 # from a local Git commit, optionally replacing startup/RSS and matched
-# 100-string redaction captures. No network access or wall-clock reads.
+# 100-string redaction captures and optionally recounting the recorded
+# security-hardening commit count. No network access or wall-clock reads.
 #
-# With no optional capture arguments, every benchmark field and the two
-# Rust-specific hardening fields are preserved exactly.
+# With no optional capture or recount arguments, every benchmark field and
+# the two Rust-specific hardening fields are preserved exactly.
 #
 # Usage:
 #   scripts/update-comparison-baseline.sh [UPSTREAM_REF]
 #       [--bench-json PATH] [--benchmark-upstream-sha SHA]
 #       [--redact-json PATH] [--warmup N]
+#       [--recount-security-commits | --security-commits-ref REF]
 #
 # UPSTREAM_REF defaults to SYNC_STATE.toml commit_sha. The ref must already
 # exist in this repository's object database; this script never fetches it.
+#
+# security_hardening_commits is preserved unless a recount is requested.
+# A recount lists the non-merge commits of "BASE..HEAD" with
+# "git rev-list --no-merges" and counts those whose commit subject matches
+# SECURITY_SUBJECT below, case-insensitively. --recount-security-commits
+# uses UPSTREAM_REF as BASE; --security-commits-ref uses the local commit
+# REF as BASE. The result depends only on BASE and the local history
+# reachable from HEAD.
 
 set -euo pipefail
 export LC_ALL=C
@@ -26,6 +36,8 @@ BENCH_JSON=""
 REDACT_JSON=""
 WARMUP=""
 BENCHMARK_UPSTREAM_SHA=""
+RECOUNT_SECURITY_COMMITS=0
+SECURITY_COMMITS_REF=""
 
 die() {
     printf '%s: error: %s\n' "$PROGRAM" "$*" >&2
@@ -48,6 +60,14 @@ usage: scripts/${PROGRAM} [UPSTREAM_REF] [--bench-json PATH]
                      rust_redact_100_median_ms/upstream_redact_100_median_ms
   --warmup N         recorded warm-up count when replacing --bench-json data
                      (default: preserve the existing baseline value)
+  --recount-security-commits
+                     recount security_hardening_commits from the non-merge
+                     commits in UPSTREAM_REF..HEAD whose subject matches
+                     the documented security-hardening expression
+  --security-commits-ref REF
+                     recount security_hardening_commits the same way with
+                     the local commit REF as the range base instead of
+                     UPSTREAM_REF
 USAGE
     exit "$status"
 }
@@ -72,6 +92,19 @@ while [ "$#" -gt 0 ]; do
         --warmup)
             [ "$#" -ge 2 ] || die "--warmup requires a count"
             WARMUP="$2"
+            shift 2
+            ;;
+        --recount-security-commits)
+            [ "$RECOUNT_SECURITY_COMMITS" -eq 0 ] \
+                || die "--recount-security-commits may be supplied only once"
+            RECOUNT_SECURITY_COMMITS=1
+            shift
+            ;;
+        --security-commits-ref)
+            [ "$#" -ge 2 ] || die "--security-commits-ref requires a ref"
+            [ -z "$SECURITY_COMMITS_REF" ] \
+                || die "only one --security-commits-ref may be supplied"
+            SECURITY_COMMITS_REF="$2"
             shift 2
             ;;
         -h|--help)
@@ -109,6 +142,9 @@ if [ -n "$BENCHMARK_UPSTREAM_SHA" ]; then
     [[ "$BENCHMARK_UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]] \
         || die "--benchmark-upstream-sha must be a lowercase 40-hex SHA"
 fi
+if [ "$RECOUNT_SECURITY_COMMITS" -eq 1 ] && [ -n "$SECURITY_COMMITS_REF" ]; then
+    die "pass either --recount-security-commits or --security-commits-ref, not both"
+fi
 
 SYNC_REPO="$(sed -n 's/^upstream_repo = "\([^"]*\)"$/\1/p' SYNC_STATE.toml)"
 SYNC_SHA="$(sed -n 's/^commit_sha = "\([^"]*\)"$/\1/p' SYNC_STATE.toml)"
@@ -128,6 +164,19 @@ RESOLVED_SHA="$(git rev-parse --verify --end-of-options "${UPSTREAM_REF}^{commit
     || die "local upstream commit is unavailable: $UPSTREAM_REF"
 [[ "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]] \
     || die "resolved upstream commit is not a 40-hex SHA"
+# Either recount flag requests the recount; an explicit ref replaces
+# UPSTREAM_REF as the range base.
+SECURITY_BASE_SHA=""
+if [ "$RECOUNT_SECURITY_COMMITS" -eq 1 ] || [ -n "$SECURITY_COMMITS_REF" ]; then
+    if [ -z "$SECURITY_COMMITS_REF" ]; then
+        SECURITY_BASE_SHA="$RESOLVED_SHA"
+    else
+        SECURITY_BASE_SHA="$(git rev-parse --verify --end-of-options "${SECURITY_COMMITS_REF}^{commit}")" \
+            || die "local security-commits base is unavailable: $SECURITY_COMMITS_REF"
+        [[ "$SECURITY_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            || die "resolved security-commits base is not a 40-hex SHA"
+    fi
+fi
 if [ -n "$BENCH_JSON" ] && [ -z "$WARMUP" ]; then
     printf '%s: notice: preserving recorded warmup; pass --warmup if it changed\n' \
         "$PROGRAM" >&2
@@ -139,7 +188,7 @@ trap cleanup EXIT
 
 python3 - "$RESOLVED_SHA" "$SYNC_REPO" "$BASELINE" "$BENCH_JSON" \
     "$REDACT_JSON" "$WARMUP" "$BENCHMARK_UPSTREAM_SHA" \
-    "$WORK/upstream-baseline.json" <<'PY_BASELINE'
+    "$SECURITY_BASE_SHA" "$WORK/upstream-baseline.json" <<'PY_BASELINE'
 import json
 import math
 import re
@@ -148,8 +197,18 @@ import sys
 
 (
     resolved_sha, sync_repo, baseline_path, bench_path, redact_path, warmup,
-    benchmark_upstream_sha, output_path,
+    benchmark_upstream_sha, security_base_sha, output_path,
 ) = sys.argv[1:]
+
+# Substring match against a commit subject, case-insensitively. The same
+# expression is documented in docs/BENCHMARKS.md; change both together.
+SECURITY_SUBJECT = re.compile(
+    r"security|harden|ssrf|redact|forbid|symlink|travers|sandbox|inject|csrf|hmac"
+    r"|auth|fail-closed|confin|secret|audit|bypass|escape|spoof|smuggl|tamper"
+    r"|poison|privilege|allowlist|blocklist|csp|xss|toctou|replay|nonce"
+    r"|constant-time|zeroiz|untrusted|owner|pin|guard",
+    re.IGNORECASE,
+)
 
 
 def fail(message):
@@ -178,9 +237,10 @@ def line_count(data):
     return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
 
 
-def git_bytes(*args):
+def git_bytes(*args, stdin=None):
     completed = subprocess.run(
-        ["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False
+        ["git", *args], input=stdin,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False
     )
     if completed.returncode != 0:
         detail = completed.stderr.decode("utf-8", "replace").strip().splitlines()
@@ -272,6 +332,36 @@ baseline.update(
     upstream_runtime_py_files=runtime_py_files,
     upstream_forbid_unsafe_crates=forbid_crates,
 )
+
+if security_base_sha:
+    # The documented formula: list the non-merge commits of BASE..HEAD with
+    # "git rev-list --no-merges", then match each listed subject. Subjects
+    # are read back for exactly the listed commits, in one batch, without
+    # walking history a second time. A subject is always a single line.
+    listed = git_bytes("rev-list", "--no-merges", f"{security_base_sha}..HEAD")
+    commits = listed.split()
+    if any(re.fullmatch(rb"[0-9a-f]{40}", commit) is None for commit in commits):
+        fail("git rev-list returned a malformed commit identity")
+    subjects = []
+    if commits:
+        subjects = git_bytes(
+            "log", "--no-walk=unsorted", "--no-color", "--format=%s", "--stdin",
+            stdin=listed,
+        ).split(b"\n")
+        if subjects[-1] == b"":
+            subjects.pop()
+        if len(subjects) != len(commits):
+            fail("git log returned fewer or more subjects than git rev-list listed commits")
+    baseline["security_hardening_commits"] = sum(
+        1 for subject in subjects
+        if SECURITY_SUBJECT.search(subject.decode("utf-8", "replace"))
+    )
+    print(
+        f"update-comparison-baseline.sh: notice: security_hardening_commits="
+        f"{baseline['security_hardening_commits']} of {len(commits)} non-merge commits in "
+        f"{security_base_sha}..HEAD match the security-hardening subject expression",
+        file=sys.stderr,
+    )
 
 benchmark = baseline.get("benchmark")
 if not isinstance(benchmark, dict):
