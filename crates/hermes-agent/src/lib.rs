@@ -180,7 +180,7 @@ pub use turn_retry_receipt::{
 };
 pub use usage_anchor::{
     UsageAnchor, anchor_matches, anchored_context_tokens, capture_usage_anchor, persisted_value,
-    release_discarded_reply, restore_persisted, unpriced_delta,
+    release_discarded_reply, repriced_usage_anchor, restore_persisted, unpriced_delta,
 };
 
 /// Crate version string.

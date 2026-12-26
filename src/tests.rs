@@ -934,6 +934,63 @@ mod cli_tests {
     }
 
     #[tokio::test]
+    async fn sessions_delete_removes_projection_archives_and_refuses_links() {
+        let home = tempdir().unwrap();
+        let session_id = SessionId("session-archives".to_owned());
+        seed_session(home.path(), session_id.as_str(), "Archives", "saved result");
+        let archive =
+            hermes_storage::saved_results::projection_archive_dir(home.path(), &session_id);
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("result.txt"), "archived result").unwrap();
+        let unrelated = archive.parent().unwrap().join("unrelated.txt");
+        std::fs::write(&unrelated, "unrelated result").unwrap();
+
+        invoke(&home, &["sessions", "delete", session_id.as_str()]).await;
+
+        assert!(!archive.exists());
+        assert_eq!(
+            std::fs::read_to_string(&unrelated).unwrap(),
+            "unrelated result"
+        );
+
+        #[cfg(unix)]
+        {
+            let linked_id = SessionId("session-linked-archives".to_owned());
+            seed_session(
+                home.path(),
+                linked_id.as_str(),
+                "Linked archives",
+                "saved result",
+            );
+            let linked_archive =
+                hermes_storage::saved_results::projection_archive_dir(home.path(), &linked_id);
+            std::fs::create_dir_all(linked_archive.parent().unwrap()).unwrap();
+            let target = tempdir().unwrap();
+            std::fs::write(target.path().join("kept.txt"), "keep this result").unwrap();
+            std::os::unix::fs::symlink(target.path(), &linked_archive).unwrap();
+
+            let error = invoke_result(&home, &["sessions", "delete", linked_id.as_str()])
+                .await
+                .unwrap_err();
+
+            assert!(matches!(error, hermes_core::HermesError::Security(_)));
+            assert_eq!(
+                std::fs::read_to_string(target.path().join("kept.txt")).unwrap(),
+                "keep this result"
+            );
+            assert!(
+                linked_archive
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let store = StateStore::open(&home.path().join("state.db")).unwrap();
+            assert!(store.get_session(&linked_id).unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn skills_create_list_search_show_and_remove_are_live() {
         let home = tempdir().unwrap();
         let created = decoded(

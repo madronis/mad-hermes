@@ -848,6 +848,10 @@ async fn run_sessions_loaded(
         }
         SessionsCommand::Delete { id } => {
             let id = SessionId(id.clone());
+            hermes_storage::saved_results::delete_session_projection_archives(
+                &environment.home,
+                &id,
+            )?;
             if !store.delete_session(&id)? {
                 return Err(HermesError::NotFound(format!("session {id}")));
             }

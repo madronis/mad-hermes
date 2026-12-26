@@ -1541,6 +1541,63 @@ pub struct PruneReport {
     pub archived_paths: Vec<PathBuf>,
 }
 
+/// An accepted projection candidate that still owns its speculative archives.
+///
+/// Dropping this value removes the archives. Only `into_committed` disarms that
+/// rollback after the transcript compare-and-swap has succeeded.
+pub(crate) struct ProjectionPrune {
+    report: PruneReport,
+    rollback: ArchiveRollbackGuard,
+}
+
+impl ProjectionPrune {
+    pub(crate) const fn report(&self) -> &PruneReport {
+        &self.report
+    }
+
+    pub(crate) fn into_committed(mut self) -> PruneReport {
+        self.rollback.disarm();
+        std::mem::take(&mut self.report)
+    }
+}
+
+/// Build a fully recoverable projection and ask whether it may commit.
+///
+/// Every rewritten body must have a bounded archive pointer. The current turn
+/// beginning at `turn_start` remains byte-identical. Rejection and all error
+/// paths remove every archive written for the candidate, leaving the input and
+/// any durable transcript untouched.
+pub(crate) fn prune_old_tool_results_for_projection(
+    messages: &[Message],
+    keep_recent_messages: usize,
+    max_tool_result_bytes: usize,
+    archive_dir: &Path,
+    turn_start: usize,
+    secrets: Option<&SecretScope>,
+    accept: impl FnOnce(&PruneReport) -> bool,
+) -> HermesResult<Option<ProjectionPrune>> {
+    let mut pruner =
+        ToolResultPruner::new_projection(messages, archive_dir, MAX_TOOL_ARCHIVE_BYTES, secrets)?;
+    let oversized_mask = pruner.prune_oversized(
+        keep_recent_messages,
+        max_tool_result_bytes,
+        Some(turn_start),
+    )?;
+    pruner.prune_to_total_budget(keep_recent_messages, 0, &oversized_mask, Some(turn_start))?;
+    if pruner.report.pruned_count == 0 {
+        return Ok(None);
+    }
+    let report = std::mem::take(&mut pruner.report);
+    if !accept(&report) {
+        return Ok(None);
+    }
+    let rollback = pruner
+        .projection_rollback
+        .take()
+        .unwrap_or_else(ArchiveRollbackGuard::new);
+    Ok(Some(ProjectionPrune { report, rollback }))
+}
+
 /// Result of one context-compression pass.
 #[derive(Debug, Clone)]
 pub struct CompressionOutcome {
@@ -5383,8 +5440,9 @@ fn without_skill_safety_suffix(content: &str) -> &str {
 /// Return the rooted archive path at the end of a compact prune stub.
 ///
 /// The path may contain spaces, but it must occupy one unquoted line and end in
-/// the canonical archive directory and a simple file name. Quoted stubs inside
-/// another envelope therefore never count as already archived.
+/// the canonical archive directory, an optional single session directory, and a
+/// simple file name. Quoted stubs inside another envelope therefore never count
+/// as already archived.
 #[must_use]
 pub fn archive_pointer_path(content: &str) -> Option<&str> {
     if content.chars().count() >= 2_000 {
@@ -5414,11 +5472,20 @@ pub fn archive_pointer_path(content: &str) -> Option<&str> {
     }
     let (marker_at, _) = path.match_indices("/cache/pruned/").last()?;
     let name = path.get(marker_at + "/cache/pruned/".len()..)?;
-    if name.is_empty()
-        || !name.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-')
-        })
-    {
+    let valid_component = |component: &str| {
+        !component.is_empty()
+            && !matches!(component, "." | "..")
+            && component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    };
+    let mut components = name.split('/');
+    let valid = match (components.next(), components.next(), components.next()) {
+        (Some(file), None, None) => valid_component(file),
+        (Some(session), Some(file), None) => valid_component(session) && valid_component(file),
+        _ => false,
+    };
+    if !valid {
         return None;
     }
     Some(candidate)
@@ -5796,6 +5863,8 @@ struct ToolResultPruner<'a> {
     total_archived_bytes: usize,
     secrets: Option<&'a SecretScope>,
     report: PruneReport,
+    require_archive: bool,
+    projection_rollback: Option<ArchiveRollbackGuard>,
 }
 
 impl<'a> ToolResultPruner<'a> {
@@ -5819,7 +5888,21 @@ impl<'a> ToolResultPruner<'a> {
                 messages: messages.to_vec(),
                 ..PruneReport::default()
             },
+            require_archive: false,
+            projection_rollback: None,
         })
+    }
+
+    fn new_projection(
+        messages: &[Message],
+        archive_dir: &'a Path,
+        max_archive_bytes: usize,
+        secrets: Option<&'a SecretScope>,
+    ) -> HermesResult<Self> {
+        let mut pruner = Self::new(messages, Some(archive_dir), max_archive_bytes, secrets)?;
+        pruner.require_archive = true;
+        pruner.projection_rollback = Some(ArchiveRollbackGuard::new());
+        Ok(pruner)
     }
 
     fn prune_oversized(
@@ -5913,6 +5996,11 @@ impl<'a> ToolResultPruner<'a> {
         if source.role != Role::Tool {
             return Ok(false);
         }
+        if self.require_archive
+            && (!source.images.is_empty() || !source.videos.is_empty() || !source.audio.is_empty())
+        {
+            return Ok(false);
+        }
         if source.content.starts_with("[tool result pruned:")
             || is_outcome_stub(&source.content)
             || has_archive_pointer(&source.content)
@@ -5975,6 +6063,9 @@ impl<'a> ToolResultPruner<'a> {
                 }
             }
         }
+        if self.require_archive && archive.is_none() {
+            return Ok(false);
+        }
         if require_savings && stub.len() >= original_bytes {
             return Ok(false);
         }
@@ -5985,6 +6076,9 @@ impl<'a> ToolResultPruner<'a> {
                 self.archive_dir_ready = true;
             }
             write_archived_tool_result(&path, redacted_spill.as_bytes())?;
+            if let Some(rollback) = self.projection_rollback.as_mut() {
+                rollback.paths.push(path.clone());
+            }
             self.total_archived_bytes = self.total_archived_bytes.saturating_add(spill_bytes);
             self.report.archived_paths.push(path);
         }
@@ -6023,6 +6117,35 @@ impl Drop for ArchiveFileGuard {
     fn drop(&mut self) {
         if self.armed {
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Owns every archive written for one uncommitted projection candidate.
+struct ArchiveRollbackGuard {
+    paths: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl ArchiveRollbackGuard {
+    const fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            armed: true,
+        }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ArchiveRollbackGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for path in &self.paths {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -6121,7 +6244,7 @@ fn inspect_existing_archive_dir(dir: &Path) -> HermesResult<bool> {
     }
 }
 
-fn ensure_private_archive_dir(dir: &Path) -> HermesResult<()> {
+pub(crate) fn ensure_private_archive_dir(dir: &Path) -> HermesResult<()> {
     validate_archive_dir_path(dir)?;
     verify_archive_dir_ancestors(dir)?;
     #[cfg_attr(not(unix), allow(unused_mut))]
@@ -8089,6 +8212,100 @@ mod tests {
             capped.messages[1].content,
             format!("[tool result pruned: {} bytes]", payload.len())
         );
+    }
+
+    #[test]
+    fn projection_rejection_discards_every_archive_and_preserves_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_dir = temp.path().join("pruned");
+        let messages = vec![
+            Message::system("SYS"),
+            Message::tool_result("old", "read", "x".repeat(1_000)),
+            Message::user("current"),
+            Message::tool_result("new", "read", "y".repeat(1_000)),
+        ];
+        let original = messages.clone();
+        let mut calls = 0;
+
+        let rejected =
+            prune_old_tool_results_for_projection(&messages, 0, 64, &archive_dir, 2, None, |_| {
+                calls += 1;
+                false
+            })
+            .unwrap();
+
+        assert!(rejected.is_none());
+        assert_eq!(calls, 1);
+        assert_eq!(messages, original);
+        assert!(!archive_dir.exists() || fs::read_dir(archive_dir).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn recoverable_projection_skips_tool_rows_with_unarchived_media() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_dir = temp.path().join("pruned");
+        let mut media = Message::tool_result("old", "read", "x".repeat(1_000));
+        media.images.push(hermes_core::ImageInput {
+            media_type: "image/png".to_owned(),
+            data_base64: "aW1hZ2U=".to_owned(),
+            detail: None,
+        });
+        media.videos.push(VideoInput {
+            media_type: "video/mp4".to_owned(),
+            data_base64: "dmlkZW8=".to_owned(),
+        });
+        media.audio.push(hermes_core::AudioInput {
+            media_type: "audio/wav".to_owned(),
+            data_base64: "YXVkaW8=".to_owned(),
+        });
+        let messages = vec![Message::system("SYS"), media, Message::user("current")];
+        let original = messages.clone();
+
+        let projection =
+            prune_old_tool_results_for_projection(&messages, 0, 64, &archive_dir, 2, None, |_| {
+                true
+            })
+            .unwrap();
+
+        assert!(projection.is_none());
+        assert_eq!(messages, original);
+        assert!(!archive_dir.exists());
+    }
+
+    #[test]
+    fn committed_projection_is_recoverable_and_protects_the_current_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_dir = temp.path().join("pruned");
+        let mut old = Message::tool_result("old", "read", "original body ".repeat(100));
+        old.ensure_uid();
+        let old_uid = old.uid.clone();
+        let original_body = old.content.clone();
+        let current_tool = Message::tool_result("new", "read", "y".repeat(1_000));
+        let messages = vec![
+            Message::system("SYS"),
+            old,
+            Message::user("current"),
+            Message::assistant("working", None, Vec::new()),
+            current_tool.clone(),
+        ];
+
+        let projection =
+            prune_old_tool_results_for_projection(&messages, 0, 64, &archive_dir, 2, None, |_| {
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(projection.report().archived_paths.len(), 1);
+        let report = projection.into_committed();
+
+        assert_eq!(report.messages[1].uid, old_uid);
+        assert!(report.messages[1].content.contains("archived at"));
+        assert_eq!(report.messages[2..], messages[2..]);
+        assert_eq!(
+            fs::read_to_string(&report.archived_paths[0]).unwrap(),
+            original_body
+        );
+        assert_eq!(report.messages[4], current_tool);
     }
 
     #[cfg(unix)]
@@ -11867,6 +12084,29 @@ mod tests {
             archive_display_path(Path::new(windows)),
             "C:/Hermes Data/cache/pruned/a.txt"
         );
+    }
+
+    #[test]
+    fn archive_pointer_accepts_one_nested_session_component() {
+        let nested = "~/.hermes/cache/pruned/session-0123456789abcdef/a.txt";
+        let content = format!("[executor] result{ARCHIVE_POINTER_SEP}{nested}");
+        assert_eq!(archive_pointer_path(&content), Some(nested));
+        assert_eq!(
+            pruned_archive_refs(&[Message::tool_result("c", "executor", content)]),
+            vec!["cache/pruned/session-0123456789abcdef/a.txt"]
+        );
+
+        for suffix in [
+            "../a.txt",
+            "./a.txt",
+            "session//a.txt",
+            "session/../a.txt",
+            "session/nested/a.txt",
+        ] {
+            let path = format!("~/.hermes/cache/pruned/{suffix}");
+            let content = format!("[executor] result{ARCHIVE_POINTER_SEP}{path}");
+            assert!(archive_pointer_path(&content).is_none(), "{path}");
+        }
     }
 
     #[test]

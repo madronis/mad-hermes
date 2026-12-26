@@ -313,6 +313,42 @@ pub fn anchored_context_tokens(messages: &[Message], anchor: &UsageAnchor) -> Op
     Some(usize::try_from(total).unwrap_or(usize::MAX))
 }
 
+/// Reprice an anchor after replacing message bodies without changing row count.
+///
+/// Only rough savings inside the originally priced prefix reduce the provider
+/// count, preserving the full provider-versus-estimate gap. Later rewritten rows
+/// remain in the unpriced delta. Repricing fails closed when the original anchor
+/// is stale, the prefix grows, or no positive provider count would remain.
+#[must_use]
+pub fn repriced_usage_anchor(
+    anchor: &UsageAnchor,
+    before: &[Message],
+    after: &[Message],
+) -> Option<UsageAnchor> {
+    if before.len() != after.len()
+        || anchor.base_count == 0
+        || anchor.base_count > before.len()
+        || !anchor_matches(before, anchor)
+    {
+        return None;
+    }
+    let base = anchor.base_count;
+    let before_tokens = transcript_tokens(&before[..base]);
+    let after_tokens = transcript_tokens(&after[..base]);
+    let credit = before_tokens.checked_sub(after_tokens)?;
+    let credit = u64::try_from(credit).ok()?;
+    let prompt_tokens = anchor
+        .prompt_tokens
+        .checked_sub(credit)
+        .filter(|tokens| *tokens > 0)?;
+    let mut repriced = anchor.clone();
+    repriced.prompt_tokens = prompt_tokens;
+    repriced.base_last_role = after.get(base - 1).map(|message| message.role);
+    repriced.base_last_fp = after.get(base - 1).map(fingerprint_message);
+    repriced.base_prefix_fp = Some(fingerprint_prefix(&after[..base]));
+    Some(repriced)
+}
+
 /// Release a discarded reply from the current anchor.
 ///
 /// Only the anchor that priced the reply is rewritten, and only while it still
@@ -390,6 +426,119 @@ mod tests {
         assert!(!anchor.prompt_only);
         assert!(anchor_matches(&messages, &anchor));
         assert_eq!(capture_usage_anchor(&messages, TokenUsage::default()), None);
+    }
+
+    #[test]
+    fn reprice_keeps_whole_provider_gap_and_anchor_fields() {
+        let mut before = transcript();
+        before[1].content = "original body ".repeat(200);
+        before[3].content = "original current row ".repeat(100);
+        let prompt_tokens = u64::try_from(transcript_tokens(&before)).unwrap() + 73;
+        let mut anchor = capture_usage_anchor(&before, usage(prompt_tokens, 11)).unwrap();
+        anchor.priced_reply_fp = Some(0x1234);
+        let mut after = before.clone();
+        after[1].content = "short".to_owned();
+        after[3].content = "current".to_owned();
+        let credit = transcript_tokens(&before) - transcript_tokens(&after);
+
+        let repriced = repriced_usage_anchor(&anchor, &before, &after).unwrap();
+
+        assert_eq!(
+            repriced.prompt_tokens,
+            anchor.prompt_tokens - u64::try_from(credit).unwrap()
+        );
+        assert_eq!(repriced.completion_tokens, anchor.completion_tokens);
+        assert_eq!(repriced.base_count, anchor.base_count);
+        assert_eq!(repriced.priced_reply_fp, anchor.priced_reply_fp);
+        assert_eq!(repriced.prompt_only, anchor.prompt_only);
+        assert_eq!(repriced.base_last_role, Some(Role::User));
+        assert_eq!(repriced.base_last_fp, after.last().map(fingerprint_message));
+        assert_eq!(repriced.base_prefix_fp, Some(fingerprint_prefix(&after)));
+        assert!(anchor_matches(&after, &repriced));
+        assert_eq!(
+            usize::try_from(repriced.prompt_tokens).unwrap() - transcript_tokens(&after),
+            usize::try_from(anchor.prompt_tokens).unwrap() - transcript_tokens(&before)
+        );
+    }
+
+    #[test]
+    fn reprice_credits_only_the_priced_prefix() {
+        let before = vec![
+            Message::system("system"),
+            Message::user("request"),
+            Message::assistant("call one", None, Vec::new()),
+            Message::tool_result("one", "read", "priced body ".repeat(100)),
+            Message::assistant("call two", None, Vec::new()),
+            Message::tool_result("two", "read", "unpriced body ".repeat(100)),
+            Message::user("current"),
+        ];
+        let base_count = 4;
+        let prompt_tokens = u64::try_from(transcript_tokens(&before[..base_count])).unwrap() + 61;
+        let anchor = capture_usage_anchor(&before[..base_count], usage(prompt_tokens, 7)).unwrap();
+        let mut after = before.clone();
+        after[3].content = "priced stub".to_owned();
+        after[5].content = "unpriced stub".to_owned();
+
+        let repriced = repriced_usage_anchor(&anchor, &before, &after).unwrap();
+        let expected_credit =
+            transcript_tokens(&before[..base_count]) - transcript_tokens(&after[..base_count]);
+        assert_eq!(
+            anchor.prompt_tokens - repriced.prompt_tokens,
+            u64::try_from(expected_credit).unwrap()
+        );
+        assert_eq!(
+            usize::try_from(repriced.prompt_tokens).unwrap()
+                - transcript_tokens(&after[..base_count]),
+            usize::try_from(anchor.prompt_tokens).unwrap()
+                - transcript_tokens(&before[..base_count])
+        );
+    }
+
+    #[test]
+    fn reprice_fails_closed_for_stale_changed_growing_or_empty_inputs() {
+        let before = transcript();
+        let anchor = capture_usage_anchor(&before, usage(500, 0)).unwrap();
+        let after = before.clone();
+        let mut stale = before.clone();
+        stale[1].content.push_str(" changed");
+        assert_eq!(repriced_usage_anchor(&anchor, &stale, &after), None);
+        assert_eq!(
+            repriced_usage_anchor(&anchor, &before, &after[..after.len() - 1]),
+            None
+        );
+
+        let mut growing = before.clone();
+        growing[1].content.push_str(" growth");
+        assert_eq!(repriced_usage_anchor(&anchor, &before, &growing), None);
+
+        let empty = UsageAnchor {
+            base_count: 0,
+            ..anchor.clone()
+        };
+        assert_eq!(repriced_usage_anchor(&empty, &before, &after), None);
+        assert_eq!(repriced_usage_anchor(&empty, &[], &[]), None);
+
+        let mut long_before = before.clone();
+        long_before[1].content = "long body ".repeat(100);
+        let low = capture_usage_anchor(&long_before, usage(1, 0)).unwrap();
+        assert_eq!(repriced_usage_anchor(&low, &long_before, &before), None);
+    }
+
+    #[test]
+    fn repriced_anchor_round_trips_and_old_anchor_no_longer_matches() {
+        let before = transcript();
+        let prompt_tokens = u64::try_from(transcript_tokens(&before)).unwrap() + 31;
+        let anchor = capture_usage_anchor(&before, usage(prompt_tokens, 4)).unwrap();
+        let mut after = before.clone();
+        after[1].content.clear();
+        let repriced = repriced_usage_anchor(&anchor, &before, &after).unwrap();
+
+        let value = persisted_value(&repriced).unwrap();
+        assert_eq!(restore_persisted(&after, &value), Some(repriced));
+        assert_eq!(
+            restore_persisted(&after, &persisted_value(&anchor).unwrap()),
+            None
+        );
     }
 
     #[test]

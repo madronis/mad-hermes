@@ -3086,9 +3086,12 @@ pub(crate) trait GatewayAgent: Send + Sync {
         Ok(forked)
     }
 
-    /// Delete a session and evict backend-owned per-session state. Backends
-    /// that do not cache approval grants fall back to the shared store.
+    /// Delete a session's projection archives and evict backend-owned state.
+    /// Backends without a home only use the shared store.
     fn delete_session(&self, store: &StateStore, session_id: &SessionId) -> HermesResult<bool> {
+        if let Some(home) = self.hermes_home() {
+            hermes_storage::saved_results::delete_session_projection_archives(home, session_id)?;
+        }
         store.delete_session(session_id)
     }
 

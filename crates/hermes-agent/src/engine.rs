@@ -70,8 +70,9 @@ use crate::compaction_wait::{
 };
 use crate::compressor::{
     AutomationCarryBundle, AutomationCarryKind, COMPRESSION_TASK_ID, CompressionOutcome,
-    ContextCompressor, collect_automation_carry_records_with_secrets, prune_old_tool_results,
-    prune_old_tool_results_with_pressure, tag_compression_task_note,
+    ContextCompressor, ProjectionPrune, PruneReport, collect_automation_carry_records_with_secrets,
+    prune_old_tool_results_for_projection, prune_old_tool_results_with_pressure,
+    tag_compression_task_note, transcript_tokens,
 };
 use crate::deferred_send::{
     DeferredRoute, deferred_send_decision, estimate_assembled_request_tokens,
@@ -97,7 +98,8 @@ use crate::turn_compaction_guard::{TurnCompactionGuard, TurnWindow};
 use crate::turn_loop_errors::{OuterLoopError, handle_outer_loop_error, provider_handled_failure};
 use crate::turn_retry_receipt::{RetryCause, RetryOutcome, RetryReceipt, RetryReceiptLog};
 use crate::usage_anchor::{
-    UsageAnchor, anchored_context_tokens, capture_usage_anchor, release_discarded_reply,
+    UsageAnchor, anchored_context_tokens, capture_usage_anchor, persisted_value,
+    release_discarded_reply, repriced_usage_anchor, restore_persisted,
 };
 
 /// Default broadcast capacity for live [`AgentEvent`] subscribers.
@@ -718,20 +720,47 @@ fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
     messages
 }
 
+fn turn_model_messages_at(
+    messages: &[Message],
+    turn_start: Option<usize>,
+    model_user_input: Option<&str>,
+) -> Vec<Message> {
+    let mut model_messages = messages.to_vec();
+    if let (Some(model_user_input), Some(index)) = (model_user_input, turn_start)
+        && let Some(user) = model_messages.get_mut(index)
+    {
+        model_user_input.clone_into(&mut user.content);
+    }
+    model_messages
+}
+
 fn turn_model_messages(
     messages: &[Message],
     anchor: Option<&TurnAnchor>,
     model_user_input: Option<&str>,
 ) -> Vec<Message> {
-    let mut model_messages = messages.to_vec();
-    if let (Some(model_user_input), Some(index)) = (
-        model_user_input,
+    turn_model_messages_at(
+        messages,
         anchor.and_then(|anchor| anchor.current_turn_user_idx),
-    ) && let Some(user) = model_messages.get_mut(index)
-    {
-        model_user_input.clone_into(&mut user.content);
-    }
-    model_messages
+        model_user_input,
+    )
+}
+
+/// Provider-bound request rows used by preflight pressure and projection fits.
+fn projection_model_messages(
+    messages: &[Message],
+    turn_start: Option<usize>,
+    model_user_input: Option<&str>,
+) -> Vec<Message> {
+    model_context_messages(turn_model_messages_at(
+        messages,
+        turn_start,
+        model_user_input,
+    ))
+}
+
+fn pressure_with_real_floor(estimate: usize, last_real: u64) -> usize {
+    estimate.max(usize::try_from(last_real).unwrap_or(usize::MAX))
 }
 
 fn compaction_thread_usage(usage: TokenUsage) -> Option<ThreadUsage> {
@@ -1465,10 +1494,80 @@ impl CompactionWorkerStore for SessionCompactionArchive<'_> {
 }
 
 /// Inputs a cleared foreground-compression preflight hands to the compress
-/// attempt: the compressor and any outcome a prepared pass already produced.
+/// attempt: the compressor, a matching prepared outcome, and request pressure.
 struct CompressionPreflight {
     compressor: ContextCompressor,
     prepared_outcome: Option<CompressionOutcome>,
+    pressure_tokens: usize,
+}
+
+/// Provider usage and prompt meters owned by one running turn.
+#[derive(Debug, Default)]
+pub(crate) struct TurnUsageState {
+    anchor: Option<UsageAnchor>,
+    last_prompt_tokens: u64,
+    last_real_prompt_tokens: u64,
+}
+
+impl TurnUsageState {
+    fn from_anchor(anchor: Option<UsageAnchor>) -> Self {
+        let prompt_tokens = anchor.as_ref().map_or(0, |anchor| anchor.prompt_tokens);
+        Self {
+            anchor,
+            last_prompt_tokens: prompt_tokens,
+            last_real_prompt_tokens: prompt_tokens,
+        }
+    }
+
+    fn note_response(&mut self, usage: TokenUsage) {
+        self.last_prompt_tokens = usage.input_tokens;
+        if usage.input_tokens > 0 {
+            self.last_real_prompt_tokens = usage.input_tokens;
+        }
+    }
+
+    fn note_projection_committed(&mut self, credit: u64) {
+        if self.last_prompt_tokens > 0 && self.last_prompt_tokens != self.last_real_prompt_tokens {
+            self.last_prompt_tokens = 0;
+        } else if credit > 0 && self.last_prompt_tokens > 0 {
+            self.last_prompt_tokens = self.last_prompt_tokens.saturating_sub(credit).max(1);
+        }
+        if credit > 0 && self.last_real_prompt_tokens > 0 {
+            self.last_real_prompt_tokens =
+                self.last_real_prompt_tokens.saturating_sub(credit).max(1);
+        }
+    }
+}
+
+/// Staged steer rows removed from a projection view and restorable by position.
+#[derive(Debug, Default)]
+struct DetachedSteerRows {
+    rows: Vec<(usize, Message)>,
+}
+
+impl DetachedSteerRows {
+    fn projected_turn_start(&self, turn_start: usize) -> usize {
+        let removed_before = self
+            .rows
+            .iter()
+            .filter(|(index, _)| *index < turn_start)
+            .count();
+        turn_start.saturating_sub(removed_before)
+    }
+
+    fn restore(&self, candidate: &[Message]) -> Vec<Message> {
+        let mut restored = candidate.to_vec();
+        for (index, message) in &self.rows {
+            restored.insert((*index).min(restored.len()), message.clone());
+        }
+        restored
+    }
+}
+
+/// A projection outcome that determines whether the original summary may run.
+enum ProjectionAttempt {
+    Committed,
+    NotCommitted,
 }
 
 /// Orchestrates prompt-stable agent turns over a provider, tools, and state store.
@@ -3572,8 +3671,12 @@ impl AIAgent {
         }
     }
 
-    /// Delete a session from persistent storage and evict its in-memory state.
+    /// Delete a session's projection archives, persistent state, and cached state.
     pub fn delete_session(&self, session_id: &SessionId) -> HermesResult<bool> {
+        hermes_storage::saved_results::delete_session_projection_archives(
+            &self.config.home,
+            session_id,
+        )?;
         let deleted = self.store.delete_session(session_id)?;
         self.delegations.clear_owed_output_schema(session_id);
         self.evict_session_state(session_id);
@@ -4165,6 +4268,26 @@ impl AIAgent {
             .get_session(session_id)?
             .ok_or_else(|| HermesError::NotFound(format!("session {session_id}")))?;
         let mut messages = self.load_or_init_messages(session_id)?;
+        let restored_usage_anchor = match self.store.session_usage_anchor(session_id) {
+            Ok(value) => value.and_then(|value| {
+                let restored = restore_persisted(&model_context_messages(messages.clone()), &value);
+                if restored.is_none() {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        "ignoring a stale session usage anchor"
+                    );
+                }
+                restored
+            }),
+            Err(error) => {
+                let reason = Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref()));
+                tracing::warn!(
+                    session_id = %session_id,
+                    "failed to restore the session usage anchor; {reason}"
+                );
+                None
+            }
+        };
         let mut retry_receipt_log = RetryReceiptLog::new();
         let mut compaction_turn = CompactionTurn {
             threshold_tokens: self.compaction_threshold_tokens(),
@@ -4259,7 +4382,7 @@ impl AIAgent {
         }
 
         let mut usage = TokenUsage::default();
-        let mut latest_prompt_tokens = 0_u64;
+        let mut turn_usage = TurnUsageState::from_anchor(restored_usage_anchor);
         let mut iterations = 0_usize;
         let mut compressed = false;
         // Fresh per user turn: pauses elective compaction after repeated
@@ -4279,7 +4402,6 @@ impl AIAgent {
         let mut turn_checkpoint: Option<CheckpointInfo> = None;
         let mut checkpoint_attempted = false;
         let mut turn_landed_writes: Vec<PathBuf> = Vec::new();
-        let mut usage_anchor: Option<UsageAnchor> = None;
         let turn_fast_retry = (delegation_depth == 0
             && is_attended_platform(&session.platform))
         .then(|| Arc::new(TurnFastRetryState::new()));
@@ -4289,10 +4411,19 @@ impl AIAgent {
             iterations = iterations.saturating_add(1);
             let turn_anchor_snapshot =
                 capture_turn_anchor_snapshot(&messages, turn_anchor.as_ref());
-            let anchored_reading = usage_anchor
+            let provider_messages = projection_model_messages(
+                &messages,
+                turn_anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.current_turn_user_idx),
+                model_user_input.as_deref(),
+            );
+            let anchored_reading = turn_usage
+                .anchor
                 .as_ref()
-                .and_then(|anchor| anchored_context_tokens(&messages, anchor));
+                .and_then(|anchor| anchored_context_tokens(&provider_messages, anchor));
             let mut prepared_deferral = None;
+            let mut projection_commit = false;
             let committed_compaction = self
                 .maybe_compress_in_turn(
                     session_id,
@@ -4302,12 +4433,21 @@ impl AIAgent {
                     anchored_reading,
                     &mut prepared_deferral,
                     &mut turn_compaction_guard,
+                    turn_anchor
+                        .as_ref()
+                        .and_then(|anchor| anchor.current_turn_user_idx),
+                    model_user_input.as_deref(),
+                    &mut turn_usage,
+                    &mut projection_commit,
                 )
                 .await?;
+            if projection_commit {
+                compaction_turn.usage = None;
+            }
             if committed_compaction {
                 // Compaction rewrote the priced prefix; the next provider reading
                 // must anchor a fresh one and must replace pre-compaction usage.
-                usage_anchor = None;
+                self.set_usage_anchor(session_id, &mut turn_usage, None, false);
                 compaction_turn.usage = None;
             }
             if let Some(anchor) = turn_anchor.as_mut() {
@@ -4394,11 +4534,21 @@ impl AIAgent {
             self.note_model_response(session_id);
             let ProviderCompletion { response, metadata } = completion;
             usage.add_assign(response.usage);
-            latest_prompt_tokens = response.usage.input_tokens;
-            let current_usage_anchor = capture_usage_anchor(&messages, response.usage);
-            if let Some(anchor) = current_usage_anchor.as_ref() {
-                usage_anchor = Some(anchor.clone());
-            }
+            turn_usage.note_response(response.usage);
+            let provider_messages = projection_model_messages(
+                &messages,
+                turn_anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.current_turn_user_idx),
+                model_user_input.as_deref(),
+            );
+            let current_usage_anchor = capture_usage_anchor(&provider_messages, response.usage);
+            self.set_usage_anchor(
+                session_id,
+                &mut turn_usage,
+                current_usage_anchor.clone(),
+                true,
+            );
             validate_tool_call_count(response.message.tool_calls.len())?;
             let is_blank_stop = crate::turn_policy::is_blank_stop(
                 &response.message,
@@ -4416,10 +4566,11 @@ impl AIAgent {
                 )
             {
                 release_usage_anchor_for_discarded_reply(
-                    &mut usage_anchor,
+                    &mut turn_usage.anchor,
                     current_usage_anchor.as_ref(),
-                    &messages,
+                    &provider_messages,
                 );
+                self.persist_usage_anchor(session_id, turn_usage.anchor.as_ref(), false);
                 had_error_recovery = true;
                 if blank_stop_retries >= MAX_BLANK_STOP_RETRIES {
                     self.persist_turn_usage(session_id, session.usage, usage)?;
@@ -4490,10 +4641,11 @@ impl AIAgent {
                     if malformed_argument_retries < MAX_MALFORMED_ARGUMENT_RETRIES {
                         malformed_argument_retries = malformed_argument_retries.saturating_add(1);
                         release_usage_anchor_for_discarded_reply(
-                            &mut usage_anchor,
+                            &mut turn_usage.anchor,
                             current_usage_anchor.as_ref(),
-                            &messages,
+                            &provider_messages,
                         );
+                        self.persist_usage_anchor(session_id, turn_usage.anchor.as_ref(), false);
                         continue;
                     }
                     self.resolve_retry_receipt(
@@ -4516,10 +4668,11 @@ impl AIAgent {
                         Duration::ZERO,
                     );
                     release_usage_anchor_for_discarded_reply(
-                        &mut usage_anchor,
+                        &mut turn_usage.anchor,
                         current_usage_anchor.as_ref(),
-                        &messages,
+                        &provider_messages,
                     );
+                    self.persist_usage_anchor(session_id, turn_usage.anchor.as_ref(), false);
                     self.resolve_retry_receipt(
                         session_id,
                         &mut retry_receipt_log,
@@ -4542,10 +4695,11 @@ impl AIAgent {
                     );
                     malformed_argument_retries = malformed_argument_retries.saturating_add(1);
                     release_usage_anchor_for_discarded_reply(
-                        &mut usage_anchor,
+                        &mut turn_usage.anchor,
                         current_usage_anchor.as_ref(),
-                        &messages,
+                        &provider_messages,
                     );
+                    self.persist_usage_anchor(session_id, turn_usage.anchor.as_ref(), false);
                     continue;
                 }
                 // The response is kept: its assistant row and one error result per
@@ -4749,10 +4903,19 @@ impl AIAgent {
             Self::ensure_not_cancelled(&cancel)?;
             let turn_anchor_snapshot =
                 capture_turn_anchor_snapshot(&messages, turn_anchor.as_ref());
-            let anchored_reading = usage_anchor
+            let provider_messages = projection_model_messages(
+                &messages,
+                turn_anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.current_turn_user_idx),
+                model_user_input.as_deref(),
+            );
+            let anchored_reading = turn_usage
+                .anchor
                 .as_ref()
-                .and_then(|anchor| anchored_context_tokens(&messages, anchor));
+                .and_then(|anchor| anchored_context_tokens(&provider_messages, anchor));
             let mut prepared_deferral = None;
+            let mut projection_commit = false;
             let committed_compaction = self
                 .maybe_compress_in_turn(
                     session_id,
@@ -4762,9 +4925,19 @@ impl AIAgent {
                     anchored_reading,
                     &mut prepared_deferral,
                     &mut turn_compaction_guard,
+                    turn_anchor
+                        .as_ref()
+                        .and_then(|anchor| anchor.current_turn_user_idx),
+                    model_user_input.as_deref(),
+                    &mut turn_usage,
+                    &mut projection_commit,
                 )
                 .await?;
+            if projection_commit {
+                compaction_turn.usage = None;
+            }
             if committed_compaction {
+                self.set_usage_anchor(session_id, &mut turn_usage, None, false);
                 compaction_turn.usage = None;
             }
             if let Some(anchor) = turn_anchor.as_mut() {
@@ -4812,7 +4985,21 @@ impl AIAgent {
             let ProviderCompletion { response, metadata } = completion;
             iterations = iterations.saturating_add(1);
             usage.add_assign(response.usage);
-            latest_prompt_tokens = response.usage.input_tokens;
+            turn_usage.note_response(response.usage);
+            let provider_messages = projection_model_messages(
+                &messages,
+                turn_anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.current_turn_user_idx),
+                model_user_input.as_deref(),
+            );
+            let current_usage_anchor = capture_usage_anchor(&provider_messages, response.usage);
+            self.set_usage_anchor(
+                session_id,
+                &mut turn_usage,
+                current_usage_anchor,
+                true,
+            );
             compaction_turn.usage = compaction_thread_usage(response.usage);
 
             let content = response.message.content.trim();
@@ -4882,7 +5069,7 @@ impl AIAgent {
             self.maybe_prepare_compaction(
                 session_id,
                 &messages,
-                latest_prompt_tokens,
+                turn_usage.last_prompt_tokens,
                 delegation_depth,
             )
         };
@@ -4955,6 +5142,47 @@ impl AIAgent {
         cumulative.add_assign(turn_usage);
         self.store
             .update_session_usage(session_id, cumulative, message_count)
+    }
+
+    /// Install a turn's usage anchor and mirror it to durable session state.
+    fn set_usage_anchor(
+        &self,
+        session_id: &SessionId,
+        state: &mut TurnUsageState,
+        next: Option<UsageAnchor>,
+        reading: bool,
+    ) {
+        state.anchor = next;
+        self.persist_usage_anchor(session_id, state.anchor.as_ref(), reading);
+    }
+
+    /// Persist an anchor without making a storage failure fail the turn.
+    fn persist_usage_anchor(
+        &self,
+        session_id: &SessionId,
+        anchor: Option<&UsageAnchor>,
+        reading: bool,
+    ) {
+        let value = anchor.and_then(persisted_value);
+        let measured = reading && anchor.is_some_and(|anchor| !anchor.prompt_only);
+        let result = if measured {
+            let model = self.current_model();
+            self.store.persist_usage_anchor(
+                session_id,
+                value.as_ref(),
+                Some((self.provider.name(), model.as_str())),
+            )
+        } else {
+            self.store
+                .persist_usage_anchor(session_id, value.as_ref(), None)
+        };
+        if let Err(error) = result {
+            let reason = Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref()));
+            tracing::debug!(
+                session_id = %session_id,
+                "failed to persist the session usage anchor; {reason}"
+            );
+        }
     }
 
     /// Build and persist a session, optionally linked to a parent.
@@ -5453,6 +5681,63 @@ impl AIAgent {
             global_texts: drain.global_texts,
             session_texts: drain.session_texts,
         });
+    }
+
+    /// Detach uniquely identified staged steer rows from a projection view.
+    ///
+    /// The durable staging queue is only snapshotted, never drained. Rows with
+    /// missing or ambiguous identities stay in the protected running-turn
+    /// suffix, and projection never settles their delivery evidence.
+    fn detach_undispatched_steer_rows(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+    ) -> (Vec<Message>, DetachedSteerRows) {
+        let staged_uids: Vec<String> = {
+            let rows = match self.steer_undispatched_rows.lock() {
+                Ok(rows) => rows,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            rows.iter()
+                .filter(|row| row.session_id == *session_id)
+                .filter_map(|row| row.message_uid.clone())
+                .collect()
+        };
+        let mut seen = HashSet::new();
+        let mut duplicated = HashSet::new();
+        for uid in &staged_uids {
+            if !seen.insert(uid.clone()) {
+                duplicated.insert(uid.clone());
+            }
+        }
+        let mut detachable = HashSet::new();
+        for uid in staged_uids {
+            if duplicated.contains(&uid) {
+                continue;
+            }
+            let mut matching = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| message.uid.as_deref() == Some(uid.as_str()));
+            if matching.next().is_some() && matching.next().is_none() {
+                detachable.insert(uid);
+            }
+        }
+
+        let mut projected = Vec::with_capacity(messages.len());
+        let mut detached = DetachedSteerRows::default();
+        for (index, message) in messages.iter().enumerate() {
+            if message
+                .uid
+                .as_ref()
+                .is_some_and(|uid| detachable.contains(uid))
+            {
+                detached.rows.push((index, message.clone()));
+            } else {
+                projected.push(message.clone());
+            }
+        }
+        (projected, detached)
     }
 
     /// The dispatch boundary: a model request carrying every staged steer row is
@@ -6512,12 +6797,11 @@ impl AIAgent {
         true
     }
 
-    /// Prune and compress using an optional provider-anchored token reading.
+    /// Compress using an optional provider-anchored token reading.
     ///
-    /// The threshold decision runs first. A concrete matching running pass then
-    /// defers only a fitting request, returning before pruning or foreground work.
-    /// Its marker outlives worker completion for this completion attempt cycle.
-    /// Returns whether a new compaction committed over the preceding usage reading.
+    /// Manual and test-only callers provide no running-turn projection context,
+    /// so their behavior remains summary-only with the original guarded lease
+    /// and compare-and-swap transaction.
     #[cfg(test)]
     pub(crate) async fn maybe_compress_with_reading(
         &self,
@@ -6528,6 +6812,8 @@ impl AIAgent {
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
     ) -> HermesResult<bool> {
+        let mut usage = TurnUsageState::default();
+        let mut projection_commit = false;
         self.compress_with_reading(
             session_id,
             messages,
@@ -6536,6 +6822,10 @@ impl AIAgent {
             anchored_reading,
             deferred,
             None,
+            None,
+            None,
+            &mut usage,
+            &mut projection_commit,
         )
         .await
     }
@@ -6543,12 +6833,11 @@ impl AIAgent {
     /// Elective in-turn compaction for one turn iteration, gated by this
     /// turn's convergence guard.
     ///
-    /// While the guard has paused elective compaction for this turn, a
-    /// request that still fits the window with its output reserve is sent
-    /// without the elective pass; a committed elective summary is scored so
-    /// repeated re-read-only summaries are what pause the next one, while
-    /// prune-only passes never are. Manual compaction and forced recovery
-    /// paths never route through here.
+    /// A fitting recoverable projection replaces an elective summary without
+    /// counting as a compaction boundary. Manual compaction and forced recovery
+    /// never route through here. `projection_commit` distinguishes that rewrite
+    /// from the unchanged and summary outcomes without changing the return API.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn maybe_compress_in_turn(
         &self,
         session_id: &SessionId,
@@ -6558,6 +6847,10 @@ impl AIAgent {
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
         turn_guard: &mut TurnCompactionGuard,
+        turn_start: Option<usize>,
+        model_user_input: Option<&str>,
+        usage: &mut TurnUsageState,
+        projection_commit: &mut bool,
     ) -> HermesResult<bool> {
         self.compress_with_reading(
             session_id,
@@ -6567,10 +6860,15 @@ impl AIAgent {
             anchored_reading,
             deferred,
             Some(turn_guard),
+            turn_start,
+            model_user_input,
+            usage,
+            projection_commit,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn compress_with_reading(
         &self,
         session_id: &SessionId,
@@ -6580,10 +6878,16 @@ impl AIAgent {
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
         turn_guard: Option<&mut TurnCompactionGuard>,
+        turn_start: Option<usize>,
+        model_user_input: Option<&str>,
+        usage: &mut TurnUsageState,
+        projection_commit: &mut bool,
     ) -> HermesResult<bool> {
+        *projection_commit = false;
         let Some(CompressionPreflight {
             compressor,
             prepared_outcome,
+            pressure_tokens,
         }) = self
             .preflight_compression(
                 session_id,
@@ -6592,6 +6896,9 @@ impl AIAgent {
                 anchored_reading,
                 deferred,
                 turn_guard.as_deref(),
+                turn_start,
+                model_user_input,
+                usage,
             )
             .await?
         else {
@@ -6601,25 +6908,25 @@ impl AIAgent {
             self.collect_automation_carry_bundle(session_id.as_str()),
             Arc::clone(&self.secrets),
         );
-
         let snapshot = messages.clone();
-        let keep_recent_messages = compressor
-            .config()
-            .keep_recent_turns
-            .max(1)
-            .saturating_mul(2);
-        // Elective pruning must not demote the protected tail before compress()
-        // rechecks the candidate threshold and scores a committed compaction.
-        let prune_report = prune_old_tool_results(
-            &snapshot,
-            keep_recent_messages,
-            MAX_PRUNABLE_TOOL_RESULT_BYTES,
-            None,
-        )?;
-        let pruned_count = prune_report.pruned_count;
-        let bytes_saved = prune_report.bytes_saved;
-        let candidate = prune_report.messages;
-
+        let mut pruned_count = 0;
+        let candidate = if turn_start.is_none() {
+            let keep_recent_messages = compressor
+                .config()
+                .keep_recent_turns
+                .max(1)
+                .saturating_mul(2);
+            let report = crate::compressor::prune_old_tool_results(
+                &snapshot,
+                keep_recent_messages,
+                MAX_PRUNABLE_TOOL_RESULT_BYTES,
+                None,
+            )?;
+            pruned_count = report.pruned_count;
+            report.messages
+        } else {
+            snapshot.clone()
+        };
         Self::ensure_not_cancelled(cancel)?;
         let lease = match self.acquire_compression_lease(session_id) {
             Ok(lease) => lease,
@@ -6632,29 +6939,58 @@ impl AIAgent {
             }
             Err(error) => return Err(error),
         };
-        let mut outcome = match prepared_outcome {
+
+        if let Some(attempt) = self.project_instead_of_summary(
+            session_id,
+            &compressor,
+            &snapshot,
+            pressure_tokens,
+            turn_start,
+            model_user_input,
+            usage,
+            messages,
+            compressed,
+            &lease,
+            cancel,
+        )? {
+            *projection_commit = matches!(attempt, ProjectionAttempt::Committed);
+            return Ok(false);
+        }
+
+        let outcome = match prepared_outcome {
             Some(outcome) => outcome,
             None => {
                 Self::await_with_cancel(cancel, self.compression_outcome(&compressor, &candidate))
                     .await??
             }
         };
-        outcome = tag_compression_task_note(outcome);
+        let outcome = tag_compression_task_note(outcome);
         if !outcome.compressed {
-            if pruned_count == 0 {
-                return Ok(false);
+            if turn_start.is_none() && pruned_count > 0 {
+                Self::ensure_not_cancelled(cancel)?;
+                let outcome = CompressionOutcome {
+                    messages: candidate,
+                    compressed: false,
+                    before_messages: snapshot.len(),
+                    after_messages: snapshot.len(),
+                    note: format!(
+                        "proactive tool-result pruning; pruned={pruned_count} [task=compression]"
+                    ),
+                };
+                self.persist_compression_outcome(
+                    session_id, &snapshot, outcome, messages, compressed, &lease,
+                )?;
             }
-            outcome.note = format!(
-                "proactive tool-result pruning; pruned={pruned_count}; bytes_saved={bytes_saved} [task=compression]"
-            );
+            return Ok(false);
         }
         Self::ensure_not_cancelled(cancel)?;
-        let did_compress = outcome.compressed;
         let committed = self.persist_compression_outcome(
             session_id, &snapshot, outcome, messages, compressed, &lease,
         )?;
+        if committed {
+            self.set_usage_anchor(session_id, usage, None, false);
+        }
         if committed
-            && did_compress
             && let Some(guard) = turn_guard
             && let Some(warning) = guard.note_compaction(true, true)
         {
@@ -6666,13 +7002,181 @@ impl AIAgent {
                 },
             );
         }
-        Ok(committed && did_compress)
+        Ok(committed)
+    }
+
+    /// Offer a fully archived candidate before the original summary runs.
+    ///
+    /// Rejection leaves every original and usage meter untouched. A successful
+    /// compare-and-swap disarms archive rollback and installs the re-priced
+    /// provider anchor; a lost race performs neither action.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn project_instead_of_summary(
+        &self,
+        session_id: &SessionId,
+        compressor: &ContextCompressor,
+        snapshot: &[Message],
+        pressure: usize,
+        turn_start: Option<usize>,
+        model_user_input: Option<&str>,
+        usage: &mut TurnUsageState,
+        messages: &mut Vec<Message>,
+        compressed: &mut bool,
+        lease: &CompressionLeaseGuard,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> HermesResult<Option<ProjectionAttempt>> {
+        let Some(turn_start) = turn_start else {
+            return Ok(None);
+        };
+        if canonical_provider_name(self.provider.name()) == "moa"
+            || !snapshot
+                .get(turn_start)
+                .is_some_and(|message| message.role == Role::User)
+        {
+            return Ok(None);
+        }
+
+        let request_before =
+            projection_model_messages(snapshot, Some(turn_start), model_user_input);
+        let rough_before = transcript_tokens(&request_before);
+        let tools = self.tool_definitions(session_id);
+        let request_only = estimate_assembled_request_tokens(&[], &tools);
+        let overhead = pressure.saturating_sub(rough_before).max(request_only);
+        let anchor_before = usage.anchor.as_ref().and_then(|anchor| {
+            anchored_context_tokens(&request_before, anchor)
+                .map(|reading| (anchor.clone(), reading))
+        });
+        let carried = anchor_before
+            .as_ref()
+            .map_or(0, |(_, reading)| pressure.saturating_sub(*reading));
+        let (detached_snapshot, detached) =
+            self.detach_undispatched_steer_rows(session_id, snapshot);
+        let projected_turn_start = detached.projected_turn_start(turn_start);
+        let detached_before = projection_model_messages(
+            &detached_snapshot,
+            Some(projected_turn_start),
+            model_user_input,
+        );
+        let keep_recent_messages = compressor
+            .config()
+            .keep_recent_turns
+            .max(1)
+            .saturating_mul(2);
+        let archive_dir = hermes_storage::saved_results::projection_archive_dir(
+            self.config.home.root(),
+            session_id,
+        );
+        let pruned_root = self.config.home.cache_dir().join("pruned");
+        if let Err(error) = crate::compressor::ensure_private_archive_dir(&pruned_root) {
+            let reason = Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref()));
+            tracing::warn!(
+                task = COMPRESSION_TASK_ID,
+                session_id = %session_id,
+                "recoverable projection failed; using the original summary; {reason}"
+            );
+            return Ok(None);
+        }
+        let mut accepted_repriced = None;
+
+        let candidate: ProjectionPrune = match prune_old_tool_results_for_projection(
+            &detached_snapshot,
+            keep_recent_messages,
+            MAX_PRUNABLE_TOOL_RESULT_BYTES,
+            &archive_dir,
+            projected_turn_start,
+            Some(self.secrets.as_ref()),
+            |report: &PruneReport| {
+                let restored = detached.restore(&report.messages);
+                let restored_model =
+                    projection_model_messages(&restored, Some(turn_start), model_user_input);
+                let rough_after = transcript_tokens(&restored_model);
+                let fit = if let Some((anchor, _)) = anchor_before.as_ref() {
+                    let detached_after = projection_model_messages(
+                        &report.messages,
+                        Some(projected_turn_start),
+                        model_user_input,
+                    );
+                    let Some(repriced) =
+                        repriced_usage_anchor(anchor, &detached_before, &detached_after)
+                    else {
+                        return false;
+                    };
+                    let Some(anchored_after) = anchored_context_tokens(&restored_model, &repriced)
+                    else {
+                        return false;
+                    };
+                    accepted_repriced = Some(repriced);
+                    anchored_after
+                        .saturating_add(carried)
+                        .max(rough_after.saturating_add(request_only))
+                } else {
+                    pressure_with_real_floor(
+                        rough_after.saturating_add(overhead),
+                        usage.last_real_prompt_tokens,
+                    )
+                };
+                !compressor.should_compress_with_reading(
+                    &restored_model,
+                    self.config.context_window,
+                    Some(fit),
+                )
+            },
+        ) {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => return Ok(None),
+            Err(error @ HermesError::Cancelled(_)) => return Err(error),
+            Err(error) => {
+                let reason = Redactor::redact_text(&error.to_string(), Some(self.secrets.as_ref()));
+                tracing::warn!(
+                    task = COMPRESSION_TASK_ID,
+                    session_id = %session_id,
+                    "recoverable projection failed; using the original summary; {reason}"
+                );
+                return Ok(None);
+            }
+        };
+
+        let candidate_messages = detached.restore(&candidate.report().messages);
+        let pruned_count = candidate.report().pruned_count;
+        let bytes_saved = candidate.report().bytes_saved;
+        let outcome = CompressionOutcome {
+            messages: candidate_messages,
+            compressed: false,
+            before_messages: snapshot.len(),
+            after_messages: snapshot.len(),
+            note: format!(
+                "recoverable tool-result projection; pruned={pruned_count}; bytes_saved={bytes_saved} [task=compression]"
+            ),
+        };
+        Self::ensure_not_cancelled(cancel)?;
+        if !self.persist_compression_outcome(
+            session_id, snapshot, outcome, messages, compressed, lease,
+        )? {
+            return Ok(Some(ProjectionAttempt::NotCommitted));
+        }
+
+        let credit = match (anchor_before.as_ref(), accepted_repriced.as_ref()) {
+            (Some((before, _)), Some(after)) => {
+                before.prompt_tokens.saturating_sub(after.prompt_tokens)
+            }
+            _ => 0,
+        };
+        drop(candidate.into_committed());
+        if accepted_repriced.is_some() {
+            self.set_usage_anchor(session_id, usage, accepted_repriced, false);
+        }
+        usage.note_projection_committed(credit);
+        self.update_compaction_verdict(session_id, |verdict| {
+            verdict.note_projection_committed(credit);
+        });
+        Ok(Some(ProjectionAttempt::Committed))
     }
 
     /// Run the threshold, elective-skip, and prepared-pass checks for one
     /// foreground compression attempt.
     ///
     /// Returns `None` when the attempt should return without compressing.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn preflight_compression(
         &self,
         session_id: &SessionId,
@@ -6681,36 +7185,49 @@ impl AIAgent {
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
         turn_guard: Option<&TurnCompactionGuard>,
+        turn_start: Option<usize>,
+        model_user_input: Option<&str>,
+        usage: &TurnUsageState,
     ) -> HermesResult<Option<CompressionPreflight>> {
         Self::ensure_not_cancelled(cancel)?;
         *deferred = None;
         let compressor = ContextCompressor::new(self.config.config.compression.clone());
-        let hard_limit = compressor.estimated_tokens(messages) >= self.config.context_window;
+        let request_messages = projection_model_messages(messages, turn_start, model_user_input);
+        let hard_limit =
+            compressor.estimated_tokens(&request_messages) >= self.config.context_window;
         if self.compaction_awaits_real_usage(session_id, hard_limit) {
             return Ok(None);
         }
+        let model_anchored_reading = usage
+            .anchor
+            .as_ref()
+            .and_then(|anchor| anchored_context_tokens(&request_messages, anchor));
+        let effective_anchored_reading = model_anchored_reading.or(anchored_reading);
+        let pressure = effective_anchored_reading.unwrap_or_else(|| {
+            pressure_with_real_floor(
+                compressor.estimated_tokens(&request_messages),
+                usage.last_real_prompt_tokens,
+            )
+        });
         if !compressor.should_compress_with_reading(
-            messages,
+            &request_messages,
             self.config.context_window,
-            anchored_reading,
+            Some(pressure),
         ) {
             return Ok(None);
         }
-        let request_tokens =
-            anchored_reading.unwrap_or_else(|| compressor.estimated_tokens(messages));
         if let Some(guard) = turn_guard {
-            // A provider reading already prices the exact request the turn
-            // sent, tool schemas included. A usage-less provider only has the
-            // transcript estimate, which prices none of them, so the paused
-            // admission re-prices the full assembled request before it may
-            // skip; unpaused turns never pay for that estimate.
-            let skip_request_tokens = match anchored_reading {
-                Some(tokens) => tokens,
+            // Only a paused admission pays for a usage-less full assembled
+            // estimate, including tool schemas and fixed provider framing.
+            let skip_request_tokens = match effective_anchored_reading {
                 None if guard.paused => {
                     let tools = self.tool_definitions(session_id);
-                    estimate_assembled_request_tokens(messages, &tools)
+                    pressure_with_real_floor(
+                        estimate_assembled_request_tokens(&request_messages, &tools),
+                        usage.last_real_prompt_tokens,
+                    )
                 }
-                None => request_tokens,
+                Some(_) | None => pressure,
             };
             if guard.admits_skip(self.turn_skip_window(), skip_request_tokens) {
                 tracing::info!(
@@ -6727,7 +7244,7 @@ impl AIAgent {
             Some(&prepared),
             messages,
             session_id,
-            Some(request_tokens),
+            Some(pressure),
             output_reserve,
             self.config.context_window,
             false,
@@ -6761,6 +7278,7 @@ impl AIAgent {
         Ok(Some(CompressionPreflight {
             compressor,
             prepared_outcome,
+            pressure_tokens: pressure,
         }))
     }
 
@@ -21186,5 +21704,670 @@ mod tests {
         assert_eq!(super::memory_delta_note(third_user), None);
         let requests = provider.recorded_requests();
         assert_eq!(requests[1].messages[0], requests[2].messages[0]);
+    }
+
+    fn projection_agent(threshold: usize) -> (AIAgent, tempfile::TempDir) {
+        projection_agent_with_responses(threshold, Vec::new())
+    }
+
+    fn projection_agent_with_responses(
+        threshold: usize,
+        responses: Vec<ChatResponse>,
+    ) -> (AIAgent, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let home = HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
+        let skills = Arc::new(SkillManager::new(&home, Vec::new()));
+        let provider = Arc::new(MockProvider::new(responses));
+        let mut config = HermesConfig::default();
+        config.compression.enabled = true;
+        config.compression.prepare_ahead = false;
+        config.compression.threshold_pct = 50;
+        config.compression.keep_recent_turns = 1;
+        let agent = AIAgent::new(
+            AgentConfig {
+                config,
+                context_window: threshold.saturating_mul(2),
+                workspace_root: workspace,
+                home,
+            },
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(StateStore::open_in_memory().unwrap()),
+            skills,
+            Arc::new(SecretScope::in_memory()),
+            Arc::new(AllowAllApprovalHandler),
+            Arc::new(NullTerminal),
+            background,
+            Vec::new(),
+        )
+        .unwrap();
+        (agent, dir)
+    }
+
+    fn seed_projection_transcript(
+        agent: &AIAgent,
+        ask: &str,
+    ) -> (hermes_core::SessionMetadata, Vec<Message>) {
+        let session = agent.new_session("projection preflight", "test").unwrap();
+        agent
+            .store
+            .append_message(&session.id, &Message::user("read the old results"))
+            .unwrap();
+        for index in 0..7 {
+            let call_id = format!("old-{index}");
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::assistant(
+                        "",
+                        None,
+                        vec![ToolCall {
+                            id: call_id.clone(),
+                            name: "read_file".to_owned(),
+                            arguments: serde_json::json!({"path": format!("old-{index}.txt")}),
+                        }],
+                    ),
+                )
+                .unwrap();
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::tool_result(
+                        &call_id,
+                        "read_file",
+                        format!("OLD{index} {}", "x".repeat(12_000)),
+                    ),
+                )
+                .unwrap();
+        }
+        agent
+            .store
+            .append_message(
+                &session.id,
+                &Message::assistant("delivered reply", None, Vec::new()),
+            )
+            .unwrap();
+        agent
+            .store
+            .append_message(&session.id, &Message::user(ask))
+            .unwrap();
+        let messages = agent.store.load_messages(&session.id).unwrap();
+        (session, messages)
+    }
+
+    async fn run_projection_preflight(
+        agent: &AIAgent,
+        session_id: &SessionId,
+        messages: &mut Vec<Message>,
+        compressed: &mut bool,
+        usage: &mut super::TurnUsageState,
+    ) -> HermesResult<bool> {
+        run_projection_preflight_with_input(agent, session_id, messages, compressed, usage, None)
+            .await
+    }
+
+    async fn run_projection_preflight_with_input(
+        agent: &AIAgent,
+        session_id: &SessionId,
+        messages: &mut Vec<Message>,
+        compressed: &mut bool,
+        usage: &mut super::TurnUsageState,
+        model_user_input: Option<&str>,
+    ) -> HermesResult<bool> {
+        let turn_start = messages.len().checked_sub(1);
+        let request_messages =
+            super::projection_model_messages(messages, turn_start, model_user_input);
+        let anchored_reading = usage
+            .anchor
+            .as_ref()
+            .and_then(|anchor| crate::anchored_context_tokens(&request_messages, anchor));
+        let mut deferred = None;
+        let mut projection_commit = false;
+        agent
+            .maybe_compress_in_turn(
+                session_id,
+                messages,
+                compressed,
+                &mut watch::channel(false).1,
+                anchored_reading,
+                &mut deferred,
+                &mut crate::TurnCompactionGuard::new(),
+                turn_start,
+                model_user_input,
+                usage,
+                &mut projection_commit,
+            )
+            .await
+    }
+
+    fn projection_archive_paths(agent: &AIAgent) -> Vec<std::path::PathBuf> {
+        let mut directories = vec![agent.config.home.cache_dir().join("pruned")];
+        let mut paths = Vec::new();
+        while let Some(directory) = directories.pop() {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                continue;
+            };
+            for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+                if path.is_dir() {
+                    directories.push(path);
+                } else {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        paths
+    }
+
+    fn projection_summary_provider() -> Arc<MockProvider> {
+        Arc::new(MockProvider::new(vec![ChatResponse {
+            message: Message::assistant("short summary", None, Vec::new()),
+            ..stop_response()
+        }]))
+    }
+
+    #[test]
+    fn usage_meter_commit_rolls_back_seed_and_credits_real_reading() {
+        let mut speculative = super::TurnUsageState {
+            anchor: None,
+            last_prompt_tokens: 900,
+            last_real_prompt_tokens: 0,
+        };
+        speculative.note_projection_committed(100);
+        assert_eq!(speculative.last_prompt_tokens, 0);
+        assert_eq!(speculative.last_real_prompt_tokens, 0);
+
+        let mut real = super::TurnUsageState {
+            anchor: None,
+            last_prompt_tokens: 1_000,
+            last_real_prompt_tokens: 1_000,
+        };
+        real.note_projection_committed(300);
+        assert_eq!(real.last_prompt_tokens, 700);
+        assert_eq!(real.last_real_prompt_tokens, 700);
+        real.note_projection_committed(1_000);
+        assert_eq!(real.last_prompt_tokens, 1);
+        assert_eq!(real.last_real_prompt_tokens, 1);
+
+        let mut zero = super::TurnUsageState::default();
+        zero.note_projection_committed(100);
+        assert_eq!(zero.last_prompt_tokens, 0);
+        assert_eq!(zero.last_real_prompt_tokens, 0);
+    }
+
+    #[test]
+    fn reading_false_persists_repriced_anchor_without_changing_route() {
+        let (agent, _directory) = projection_agent(20_000);
+        let session = agent.new_session("persisted usage route", "test").unwrap();
+        let messages = agent.store.load_messages(&session.id).unwrap();
+        let anchor = capture_usage_anchor(
+            &messages,
+            TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 5,
+                ..TokenUsage::default()
+            },
+        )
+        .unwrap();
+        let original_model = agent.current_model();
+        let mut usage = super::TurnUsageState::default();
+        agent.set_usage_anchor(&session.id, &mut usage, Some(anchor.clone()), true);
+        let stored = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(stored.provider, "mock");
+        assert_eq!(stored.model, original_model);
+
+        agent.set_model("fallback-model").unwrap();
+        let mut repriced = anchor.clone();
+        repriced.prompt_tokens = 900;
+        agent.set_usage_anchor(&session.id, &mut usage, Some(repriced), false);
+        let stored = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(stored.provider, "mock");
+        assert_eq!(stored.model, original_model);
+        let persisted = agent
+            .store
+            .session_usage_anchor(&session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted["prompt_tokens"], 900);
+
+        agent.set_model("next-model").unwrap();
+        agent.set_usage_anchor(&session.id, &mut usage, Some(anchor), true);
+        let stored = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(stored.model, "next-model");
+        agent.set_usage_anchor(&session.id, &mut usage, None, false);
+        let stored = agent.store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(stored.model, "next-model");
+        assert_eq!(agent.store.session_usage_anchor(&session.id).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn post_projection_provider_error_preserves_credited_compaction_verdict() {
+        let first_response = ChatResponse {
+            message: Message::assistant(
+                "",
+                None,
+                vec![ToolCall {
+                    id: "projection-tool".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({"path": "old-0.txt"}),
+                }],
+            ),
+            usage: TokenUsage {
+                input_tokens: 30_000,
+                output_tokens: 10,
+                ..TokenUsage::default()
+            },
+            finish_reason: "tool_calls".to_owned(),
+            ..stop_response()
+        };
+        let (agent, _directory) = projection_agent_with_responses(20_000, vec![first_response]);
+        let summary = projection_summary_provider();
+        let agent = agent.with_compression_provider(summary.clone(), "mock-model");
+        let (session, _) = seed_projection_transcript(&agent, "continue");
+        agent
+            .store
+            .append_message(&session.id, &Message::assistant("noted", None, Vec::new()))
+            .unwrap();
+        let messages = agent.load_or_init_messages(&session.id).unwrap();
+        let low_reading = capture_usage_anchor(
+            &super::model_context_messages(messages),
+            TokenUsage {
+                input_tokens: 100,
+                output_tokens: 5,
+                ..TokenUsage::default()
+            },
+        )
+        .unwrap();
+        let mut seed_state = super::TurnUsageState::default();
+        agent.set_usage_anchor(&session.id, &mut seed_state, Some(low_reading), true);
+        agent.update_compaction_verdict(&session.id, |verdict| {
+            verdict.last_prompt_tokens = Some(30_000);
+        });
+
+        agent
+            .run_turn_with_limit(&session.id, "after tools", watch::channel(false).1, 1, 0)
+            .await
+            .unwrap_err();
+
+        assert_eq!(summary.recorded_requests().len(), 0);
+        assert_eq!(projection_archive_paths(&agent).len(), 7);
+        let stored_anchor = agent
+            .store
+            .session_usage_anchor(&session.id)
+            .unwrap()
+            .unwrap();
+        let repriced_prompt = stored_anchor["prompt_tokens"].as_u64().unwrap();
+        assert!(repriced_prompt < 30_000);
+        assert_eq!(
+            compaction_verdict(&agent, &session.id).last_prompt_tokens,
+            Some(repriced_prompt)
+        );
+    }
+
+    #[tokio::test]
+    async fn anchored_projection_keeps_provider_composed_current_user_rows() {
+        let (agent, _directory) = projection_agent(20_000);
+        let summary = projection_summary_provider();
+        let agent = agent.with_compression_provider(summary.clone(), "mock-model");
+        let (session, mut messages) = seed_projection_transcript(&agent, "continue");
+        let turn_start = messages.len() - 1;
+        let model_user_input = Some("provider composed current input");
+        messages[turn_start]
+            .display_metadata
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(
+                super::MEMORY_DELTA_METADATA_KEY.to_owned(),
+                serde_json::Value::String("provider memory sidecar".to_owned()),
+            );
+        agent
+            .store
+            .replace_messages_compressed(
+                &session.id,
+                &messages,
+                "staged provider composition fixture",
+            )
+            .unwrap();
+        let before_model =
+            super::projection_model_messages(&messages, Some(turn_start), model_user_input);
+        let anchor = capture_usage_anchor(
+            &before_model,
+            TokenUsage {
+                input_tokens: u64::try_from(crate::compressor::transcript_tokens(&before_model))
+                    .unwrap()
+                    + 6_000,
+                output_tokens: 9,
+                ..TokenUsage::default()
+            },
+        )
+        .unwrap();
+        let old_prompt = anchor.prompt_tokens;
+        let mut usage = super::TurnUsageState::from_anchor(Some(anchor));
+        agent.update_compaction_verdict(&session.id, |verdict| {
+            verdict.last_prompt_tokens = Some(old_prompt);
+        });
+        let mut compressed = false;
+
+        assert!(
+            !run_projection_preflight_with_input(
+                &agent,
+                &session.id,
+                &mut messages,
+                &mut compressed,
+                &mut usage,
+                model_user_input,
+            )
+            .await
+            .unwrap()
+        );
+
+        assert!(!compressed);
+        assert_eq!(summary.recorded_requests().len(), 0);
+        assert_eq!(projection_archive_paths(&agent).len(), 7);
+        assert_eq!(agent.store.load_messages(&session.id).unwrap(), messages);
+        assert_eq!(messages[turn_start].content, "continue");
+        let repriced = usage.anchor.as_ref().unwrap();
+        assert_eq!(repriced.base_count, before_model.len());
+        assert!(repriced.prompt_tokens < old_prompt);
+        assert!(usage.last_real_prompt_tokens < 20_000);
+        assert_eq!(
+            compaction_verdict(&agent, &session.id).last_prompt_tokens,
+            Some(usage.last_real_prompt_tokens)
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn projection_that_fits_replaces_summary_and_is_recoverable() {
+        let (agent, _directory) = projection_agent(20_000);
+        let summary = projection_summary_provider();
+        let agent = agent.with_compression_provider(summary.clone(), "mock-model");
+        let (session, mut messages) = seed_projection_transcript(&agent, "continue");
+        let before = messages.clone();
+        let turn_start = messages.len() - 1;
+        let before_model = super::projection_model_messages(&before, Some(turn_start), None);
+        let rough_prefix = crate::compressor::transcript_tokens(&before_model[..turn_start]);
+        let anchor = capture_usage_anchor(
+            &before[..turn_start],
+            TokenUsage {
+                input_tokens: u64::try_from(rough_prefix).unwrap() + 6_000,
+                output_tokens: 9,
+                ..TokenUsage::default()
+            },
+        )
+        .unwrap();
+        let original_gap = usize::try_from(anchor.prompt_tokens).unwrap() - rough_prefix;
+        let old_prompt = anchor.prompt_tokens;
+        let old_real = old_prompt;
+        let mut usage = super::TurnUsageState::from_anchor(Some(anchor));
+        agent.update_compaction_verdict(&session.id, |verdict| {
+            verdict.last_prompt_tokens = Some(old_real);
+        });
+        let mut compressed = false;
+
+        assert!(
+            !run_projection_preflight(
+                &agent,
+                &session.id,
+                &mut messages,
+                &mut compressed,
+                &mut usage,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!compressed);
+        assert_eq!(summary.recorded_requests().len(), 0);
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        assert_eq!(stored, messages);
+        assert_eq!(messages.len(), before.len());
+        assert_eq!(messages[turn_start].content, "continue");
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.uid.clone())
+                .collect::<Vec<_>>(),
+            before
+                .iter()
+                .map(|message| message.uid.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(
+                    |message| message.role == Role::Tool && message.content.contains("archived at")
+                )
+                .count(),
+            7
+        );
+        let archive_paths = projection_archive_paths(&agent);
+        assert_eq!(archive_paths.len(), 7);
+        let archived_text = archive_paths
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for index in 0..7 {
+            assert!(archived_text.contains(&format!("OLD{index} ")));
+        }
+        let repriced = usage.anchor.as_ref().unwrap();
+        assert!(repriced.prompt_tokens < old_prompt);
+        let after_model = super::projection_model_messages(&messages, Some(turn_start), None);
+        let after_prefix = crate::compressor::transcript_tokens(&after_model[..turn_start]);
+        assert_eq!(
+            usize::try_from(repriced.prompt_tokens).unwrap() - after_prefix,
+            original_gap
+        );
+        assert!(usage.last_real_prompt_tokens < 20_000);
+        assert_eq!(
+            compaction_verdict(&agent, &session.id).last_prompt_tokens,
+            Some(usage.last_real_prompt_tokens)
+        );
+        assert_eq!(
+            agent.store.compression_lock_holder(&session.id).unwrap(),
+            None
+        );
+
+        assert!(
+            !run_projection_preflight(
+                &agent,
+                &session.id,
+                &mut messages,
+                &mut compressed,
+                &mut usage,
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(summary.recorded_requests().len(), 0);
+        assert_eq!(projection_archive_paths(&agent).len(), 7);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_session_removes_only_its_projection_archives() {
+        let (agent, _directory) = projection_agent(20_000);
+        let summary = projection_summary_provider();
+        let agent = agent.with_compression_provider(summary.clone(), "mock-model");
+        let (session, mut messages) = seed_projection_transcript(&agent, "continue");
+        let mut usage = super::TurnUsageState::default();
+        let mut compressed = false;
+        assert!(
+            !run_projection_preflight(
+                &agent,
+                &session.id,
+                &mut messages,
+                &mut compressed,
+                &mut usage,
+            )
+            .await
+            .unwrap()
+        );
+        let archive_dir = hermes_storage::saved_results::projection_archive_dir(
+            agent.config.home.root(),
+            &session.id,
+        );
+        assert!(archive_dir.is_dir());
+        assert_eq!(projection_archive_paths(&agent).len(), 7);
+        let unrelated = agent
+            .config
+            .home
+            .cache_dir()
+            .join("pruned")
+            .join("other-session.txt");
+        std::fs::write(&unrelated, "other session output").unwrap();
+
+        assert!(agent.delete_session(&session.id).unwrap());
+
+        assert!(!archive_dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(&unrelated).unwrap(),
+            "other session output"
+        );
+        assert!(agent.store.get_session(&session.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn projection_above_real_usage_floor_falls_back_to_original_summary() {
+        let (agent, _directory) = projection_agent(20_000);
+        let summary = projection_summary_provider();
+        let agent = agent.with_compression_provider(summary.clone(), "mock-model");
+        let (session, mut messages) = seed_projection_transcript(&agent, "continue");
+        let before = messages.clone();
+        let mut usage = super::TurnUsageState {
+            anchor: None,
+            last_prompt_tokens: 20_000,
+            last_real_prompt_tokens: 20_000,
+        };
+        let mut compressed = false;
+
+        assert!(
+            run_projection_preflight(
+                &agent,
+                &session.id,
+                &mut messages,
+                &mut compressed,
+                &mut usage,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(compressed);
+        let requests = summary.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let summary_input = requests
+            .iter()
+            .flat_map(|request| request.messages.iter())
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prefix = format!("OLD0 {}", "x".repeat(64));
+        let original = before
+            .iter()
+            .find(|message| message.content.starts_with("OLD0 "))
+            .unwrap();
+        assert!(original.content.starts_with(&prefix));
+        assert!(summary_input.contains(&prefix));
+        assert!(!summary_input.contains("archived at"));
+        assert!(!summary_input.contains("[tool result pruned"));
+        assert_eq!(projection_archive_paths(&agent).len(), 0);
+        assert_eq!(usage.last_real_prompt_tokens, 20_000);
+    }
+
+    #[tokio::test]
+    async fn real_usage_wait_precedes_projection_and_clears_before_retry() {
+        let (agent, _directory) = projection_agent(20_000);
+        let summary = projection_summary_provider();
+        let agent = agent.with_compression_provider(summary.clone(), "mock-model");
+        let (session, mut messages) = seed_projection_transcript(&agent, "continue");
+        let before = messages.clone();
+        agent.update_compaction_verdict(&session.id, |verdict| {
+            verdict.awaiting_real_usage = true;
+            verdict.verify_compaction_cleared = true;
+        });
+        let mut usage = super::TurnUsageState::default();
+        let mut compressed = false;
+
+        assert!(
+            !run_projection_preflight(
+                &agent,
+                &session.id,
+                &mut messages,
+                &mut compressed,
+                &mut usage,
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(messages, before);
+        assert_eq!(summary.recorded_requests().len(), 0);
+        assert_eq!(projection_archive_paths(&agent).len(), 0);
+
+        agent.update_compaction_verdict(&session.id, |verdict| {
+            verdict.accept_usage(
+                crate::compaction_wait::ContractUsage {
+                    prompt_tokens: 100,
+                    completion_tokens: 5,
+                    total_tokens: 105,
+                },
+                |_| {},
+            );
+        });
+        assert!(
+            !run_projection_preflight(
+                &agent,
+                &session.id,
+                &mut messages,
+                &mut compressed,
+                &mut usage,
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(summary.recorded_requests().len(), 0);
+        assert_eq!(projection_archive_paths(&agent).len(), 7);
+        assert_eq!(agent.store.load_messages(&session.id).unwrap(), messages);
+    }
+
+    #[tokio::test]
+    async fn malformed_persisted_usage_anchor_does_not_fail_session_load() {
+        let response = ChatResponse {
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 5,
+                ..TokenUsage::default()
+            },
+            ..stop_response()
+        };
+        let (agent, _directory) = projection_agent_with_responses(20_000, vec![response]);
+        let session = agent
+            .new_session("malformed usage restore", "test")
+            .unwrap();
+        agent
+            .store
+            .persist_usage_anchor(
+                &session.id,
+                Some(&serde_json::json!({"prompt_tokens": "not-a-number"})),
+                None,
+            )
+            .unwrap();
+
+        agent
+            .run_turn(&session.id, "continue", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let restored = agent
+            .store
+            .session_usage_anchor(&session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored["prompt_tokens"], 100);
+        assert_eq!(restored["completion_tokens"], 5);
     }
 }
