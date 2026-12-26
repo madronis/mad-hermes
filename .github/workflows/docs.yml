@@ -65,7 +65,6 @@ jobs:
     timeout-minutes: 10
     permissions: { contents: read }
     env:
-      CARGO_HOME: ${{ runner.temp }}/cargo-home
       # Digest-pinned prebuilt mdBook archive (x86_64-linux), following the
       # same pinning rules as the supply-chain tools in
       # rust-workspace.yml; the archive is verified against its SHA-256 on
@@ -102,6 +101,8 @@ jobs:
             xtask-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Validate book.toml, SUMMARY.md, and chapter links
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
         run: cargo run --manifest-path xtask/Cargo.toml --locked -- docs-check --site docs/site
 
       - name: Restore pinned mdBook archive
