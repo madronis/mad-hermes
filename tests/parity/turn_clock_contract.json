@@ -1,7 +1,8 @@
 {
+  "upstream_sha": "6a133942eef9ec1ea3e2ceeef19dc043e1083326",
   "family": "turn_clock_contract",
   "description": "Turn clock wire contract: optional turn_started_at on the four canonical session schemas, an optional turn_clock adoption flag, and anonymized sample payloads.",
-  "derivation": "Derived from the upstream turn clock contract chain. This repository does not vendor gateway-contract.openrpc.json, so the fixture pins the turn clock objects and sample payloads directly. If the upstream OpenRPC document is later imported, replace this fixture with the generated contract.",
+  "derivation": "Derived from the upstream turn clock OpenRPC and session schema contracts (6e15c2a9328..6a133942eef), pinning the turn_started_at wire shapes and sample payloads.",
   "source_commits": [
     "6e15c2a9328",
     "54b59aca045",

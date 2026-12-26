@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "NousResearch/hermes-agent",
-  "upstream_commit": "584faaea58acf567bf1df268a33c3773f515804f",
+  "upstream_commit": "020844476813274394a13ef3a58a800005bea03b",
   "items": [
     {
       "id": "platform-bluebubbles",
@@ -1021,7 +1021,8 @@
       "golden_fixtures": [
         "gateway_detached_dispatch_contract.json",
         "gateway_prompt_submit_contract.json",
-        "gateway_ws_rpc_contract.json"
+        "gateway_ws_rpc_contract.json",
+        "turn_clock_contract.json"
       ],
       "test_targets": [
         "crates/hermes-gateway/tests/parity_golden_detached.rs",

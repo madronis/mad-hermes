@@ -460,11 +460,11 @@ of `-`.
 | Rust port (`hermes`) | `<tag or commit>` | `unmeasured` | `-` | `-` | `-` | `-` | `-` | `-` | `-` |
 | Upstream at pin | `<merge-base>` | `unmeasured` | `-` | `-` | `-` | `-` | `-` | `-` | `0` |
 
-## Single-host Linux `x86_64` comparison at `<!-- stats:begin:benchmark_measured_commit_short -->54b5ea7527be<!-- stats:end:benchmark_measured_commit_short -->`
+## Single-host Linux `x86_64` comparison at `<!-- stats:begin:benchmark_measured_commit_short -->f1743d130341<!-- stats:end:benchmark_measured_commit_short -->`
 
 This measured, hardware-matched comparison covers the Rust release binary at
-`<!-- stats:begin:measured_commit -->54b5ea7527bed56410827fe38658eaedfe9b57bf<!-- stats:end:measured_commit -->` and
-`NousResearch/hermes-agent` at `<!-- stats:begin:upstream_measured_sha -->c7b0f5bd2c06178706a360ee02aff4529cac7555<!-- stats:end:upstream_measured_sha -->`.
+`<!-- stats:begin:measured_commit -->f1743d130341e81e03715ffe802042cf7041c753<!-- stats:end:measured_commit -->` and
+`NousResearch/hermes-agent` at `<!-- stats:begin:upstream_measured_sha -->020844476813274394a13ef3a58a800005bea03b<!-- stats:end:upstream_measured_sha -->`.
 Both startup targets ran on <!-- stats:begin:os -->Linux<!-- stats:end:os --> `<!-- stats:begin:arch -->x86_64<!-- stats:end:arch -->` with `<!-- stats:begin:cpu_count -->24<!-- stats:end:cpu_count -->` CPUs in one invocation,
 with <!-- stats:begin:runs -->25<!-- stats:end:runs --> measured runs after <!-- stats:begin:warmup -->3<!-- stats:end:warmup --> warm-ups. The capture records no hostname,
 username, absolute path, command string, or timestamp. Every value in this
@@ -486,8 +486,8 @@ release binary; the interpreted upstream entry point has no equivalent cell.
 
 | Implementation | Commit | Status | Environment (`os`, `arch`, `cpu_count`) | Binary size (bytes) | Cold startup median / min / max (ms) | Peak RSS (KiB) | Runs / warmup |
 |---|---|---|---|---:|---:|---:|---:|
-| Rust release binary (`hermes --version`) | `<!-- stats:begin:measured_commit -->54b5ea7527bed56410827fe38658eaedfe9b57bf<!-- stats:end:measured_commit -->` | `measured` | `<!-- stats:begin:os -->Linux<!-- stats:end:os -->`, `<!-- stats:begin:arch -->x86_64<!-- stats:end:arch -->`, `<!-- stats:begin:cpu_count -->24<!-- stats:end:cpu_count -->` | `<!-- stats:begin:rust_binary_bytes -->49269768<!-- stats:end:rust_binary_bytes -->` | `<!-- stats:begin:rust_startup_median_ms -->3.953<!-- stats:end:rust_startup_median_ms -->` / `<!-- stats:begin:rust_startup_min_ms -->3.608<!-- stats:end:rust_startup_min_ms -->` / `<!-- stats:begin:rust_startup_max_ms -->4.594<!-- stats:end:rust_startup_max_ms -->` | `<!-- stats:begin:rust_peak_rss_kib -->15408<!-- stats:end:rust_peak_rss_kib -->` | `<!-- stats:begin:runs -->25<!-- stats:end:runs -->` / `<!-- stats:begin:warmup -->3<!-- stats:end:warmup -->` |
-| Upstream reference (`NousResearch/hermes-agent`) | `<!-- stats:begin:upstream_measured_sha -->c7b0f5bd2c06178706a360ee02aff4529cac7555<!-- stats:end:upstream_measured_sha -->` | `measured` | `<!-- stats:begin:os -->Linux<!-- stats:end:os -->`, `<!-- stats:begin:arch -->x86_64<!-- stats:end:arch -->`, `<!-- stats:begin:cpu_count -->24<!-- stats:end:cpu_count -->` | Not applicable | `<!-- stats:begin:upstream_startup_median_ms -->109.524<!-- stats:end:upstream_startup_median_ms -->` / `<!-- stats:begin:upstream_startup_min_ms -->106.894<!-- stats:end:upstream_startup_min_ms -->` / `<!-- stats:begin:upstream_startup_max_ms -->113.344<!-- stats:end:upstream_startup_max_ms -->` | `<!-- stats:begin:upstream_peak_rss_kib -->27800<!-- stats:end:upstream_peak_rss_kib -->` | `<!-- stats:begin:runs -->25<!-- stats:end:runs -->` / `<!-- stats:begin:warmup -->3<!-- stats:end:warmup -->` |
+| Rust release binary (`hermes --version`) | `<!-- stats:begin:measured_commit -->f1743d130341e81e03715ffe802042cf7041c753<!-- stats:end:measured_commit -->` | `measured` | `<!-- stats:begin:os -->Linux<!-- stats:end:os -->`, `<!-- stats:begin:arch -->x86_64<!-- stats:end:arch -->`, `<!-- stats:begin:cpu_count -->24<!-- stats:end:cpu_count -->` | `<!-- stats:begin:rust_binary_bytes -->59684592<!-- stats:end:rust_binary_bytes -->` | `<!-- stats:begin:rust_startup_median_ms -->3.841<!-- stats:end:rust_startup_median_ms -->` / `<!-- stats:begin:rust_startup_min_ms -->3.538<!-- stats:end:rust_startup_min_ms -->` / `<!-- stats:begin:rust_startup_max_ms -->4.061<!-- stats:end:rust_startup_max_ms -->` | `<!-- stats:begin:rust_peak_rss_kib -->15300<!-- stats:end:rust_peak_rss_kib -->` | `<!-- stats:begin:runs -->25<!-- stats:end:runs -->` / `<!-- stats:begin:warmup -->3<!-- stats:end:warmup -->` |
+| Upstream reference (`NousResearch/hermes-agent`) | `<!-- stats:begin:upstream_measured_sha -->020844476813274394a13ef3a58a800005bea03b<!-- stats:end:upstream_measured_sha -->` | `measured` | `<!-- stats:begin:os -->Linux<!-- stats:end:os -->`, `<!-- stats:begin:arch -->x86_64<!-- stats:end:arch -->`, `<!-- stats:begin:cpu_count -->24<!-- stats:end:cpu_count -->` | Not applicable | `<!-- stats:begin:upstream_startup_median_ms -->127.118<!-- stats:end:upstream_startup_median_ms -->` / `<!-- stats:begin:upstream_startup_min_ms -->125.908<!-- stats:end:upstream_startup_min_ms -->` / `<!-- stats:begin:upstream_startup_max_ms -->170.403<!-- stats:end:upstream_startup_max_ms -->` | `<!-- stats:begin:upstream_peak_rss_kib -->32532<!-- stats:end:upstream_peak_rss_kib -->` | `<!-- stats:begin:runs -->25<!-- stats:end:runs -->` / `<!-- stats:begin:warmup -->3<!-- stats:end:warmup -->` |
 
 This is a commit-pinned capture, not a published-release-tag claim.
 Release-artifact measurements and published artifacts remain `UNVERIFIED`
@@ -496,14 +496,14 @@ until independently captured and verified at a published tag.
 ### Capture constraint at the current upstream pin
 
 The measured comparison above is commit-pinned to Rust release binary
-`<!-- stats:begin:benchmark_measured_commit_short -->54b5ea7527be<!-- stats:end:benchmark_measured_commit_short -->`
+`<!-- stats:begin:benchmark_measured_commit_short -->f1743d130341<!-- stats:end:benchmark_measured_commit_short -->`
 versus upstream
-`<!-- stats:begin:benchmark_upstream_sha_short -->c7b0f5bd2c06<!-- stats:end:benchmark_upstream_sha_short -->`.
+`<!-- stats:begin:benchmark_upstream_sha_short -->020844476813<!-- stats:end:benchmark_upstream_sha_short -->`.
 [`generated/upstream-baseline.json`](generated/upstream-baseline.json) records
 the measured upstream commit (`benchmark.upstream_measured_sha`) separately
 from the pinned upstream commit (`upstream_sha`). Whenever the two differ, the
 current upstream pin
-`<!-- stats:begin:upstream_sha_short -->584faaea58ac<!-- stats:end:upstream_sha_short -->`
+`<!-- stats:begin:upstream_sha_short -->020844476813<!-- stats:end:upstream_sha_short -->`
 has not been captured on the measuring host, and no benchmark numbers are
 inferred or fabricated for it. A capture at the current pin is recorded by
 following [Refreshing the upstream baseline and captures](#refreshing-the-upstream-baseline-and-captures).
@@ -595,7 +595,7 @@ contents, and it is the count at the `HEAD` of the recount, so re-run it after
 history changes and commit the regenerated baseline with that change.
 `scripts/gen-stats.sh` copies the recorded count and never re-derives it.
 Against the current pin the recorded count is
-<!-- stats:begin:security_hardening_commits -->425<!-- stats:end:security_hardening_commits -->.
+<!-- stats:begin:security_hardening_commits -->428<!-- stats:end:security_hardening_commits -->.
 
 ### Comparison histogram palette
 
