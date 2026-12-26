@@ -188,27 +188,19 @@ impl ServingRotation {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if !state
+        if state
             .current
             .as_ref()
-            .is_some_and(|key| key.as_str() == credential)
+            .is_none_or(|key| key.as_str() != credential)
         {
             return;
         }
-        match cooldown {
-            Some(cooldown) => match Instant::now().checked_add(cooldown) {
-                Some(until) => state.cooldown_until = Some(until),
-                None => {
-                    state.current = None;
-                    state.dead = true;
-                    state.cooldown_until = None;
-                }
-            },
-            None => {
-                state.current = None;
-                state.dead = true;
-                state.cooldown_until = None;
-            }
+        if let Some(until) = cooldown.and_then(|duration| Instant::now().checked_add(duration)) {
+            state.cooldown_until = Some(until);
+        } else {
+            state.current = None;
+            state.dead = true;
+            state.cooldown_until = None;
         }
     }
 }

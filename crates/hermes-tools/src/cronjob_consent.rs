@@ -329,12 +329,31 @@ enum McpInventory<'a> {
     Unknown,
 }
 
+/// Load enabled MCP server names from one explicit profile home.
+///
+/// Missing configuration yields an empty list because
+/// [`HermesConfig::load_for_home`] treats an absent file as defaults. A config
+/// that exists but cannot be read or validated is an error so callers can fail
+/// closed instead of assuming no MCP server is enabled.
+///
+/// # Errors
+/// Returns an error when that profile's configuration file cannot be read or
+/// parsed safely.
+pub fn load_enabled_mcp_server_names_in(
+    home: &HermesHome,
+) -> hermes_core::HermesResult<Vec<String>> {
+    Ok(HermesConfig::load_for_home(home)?.enabled_mcp_server_names())
+}
+
 /// Load enabled MCP server names from the active profile configuration.
 ///
 /// Missing configuration yields an empty list because
 /// [`HermesConfig::load_default`] treats an absent file as defaults. A config
 /// that exists but cannot be read or validated is an error so callers can fail
 /// closed instead of assuming no MCP server is enabled.
+///
+/// # Errors
+/// Returns an error when the configuration file cannot be read or parsed.
 pub fn load_enabled_mcp_server_names() -> hermes_core::HermesResult<Vec<String>> {
     Ok(HermesConfig::load_default()?.enabled_mcp_server_names())
 }
@@ -468,6 +487,13 @@ pub fn offer_card_covers(job: &ConsentJob, reach: &[String]) -> bool {
     outward_reasons(job).as_slice() == reach
 }
 
+/// Whether the card that offered `job` still covers saving it, reading the
+/// enabled MCP server list from `home` instead of the ambient default profile.
+#[must_use]
+pub fn offer_card_covers_in(job: &ConsentJob, reach: &[String], home: &HermesHome) -> bool {
+    outward_reasons_in(job, home).as_slice() == reach
+}
+
 /// Whether the card that offered `job` still covers saving it, with the
 /// configured MCP servers known.
 #[must_use]
@@ -494,6 +520,16 @@ pub fn runs_code(job: &ConsentJob) -> bool {
 #[must_use]
 pub fn outward_reasons(job: &ConsentJob) -> Vec<String> {
     match load_enabled_mcp_server_names() {
+        Ok(servers) => outward_reasons_with(job, &servers),
+        Err(_) => outward_reasons_inventory(job, McpInventory::Unknown),
+    }
+}
+
+/// Why the job as saved can act outside the requester's own chat, reading the
+/// enabled MCP server list from `home` instead of the ambient default profile.
+#[must_use]
+pub fn outward_reasons_in(job: &ConsentJob, home: &HermesHome) -> Vec<String> {
+    match load_enabled_mcp_server_names_in(home) {
         Ok(servers) => outward_reasons_with(job, &servers),
         Err(_) => outward_reasons_inventory(job, McpInventory::Unknown),
     }
@@ -828,6 +864,40 @@ impl<'a> JobReviewInput<'a> {
             }),
             Self::Validated(review) => review.approves(request),
         }
+    }
+}
+
+/// Plan a model-initiated create against one explicit profile home's MCP
+/// server inventory, so multi-profile sessions never leak ambient `$HOME`
+/// state into consent classification.
+pub fn plan_create_in(
+    job: &mut ConsentJob,
+    request: Option<&str>,
+    user_steered: bool,
+    review: Option<&JobReviewInput<'_>>,
+    home: &HermesHome,
+) -> ConsentPlan {
+    let configured: Vec<String> = READ_ONLY_TOOLSETS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    match load_enabled_mcp_server_names_in(home) {
+        Ok(mcp_servers) => plan_create_inventory(
+            job,
+            request,
+            user_steered,
+            review,
+            &configured,
+            McpInventory::Known(&mcp_servers),
+        ),
+        Err(_) => plan_create_inventory(
+            job,
+            request,
+            user_steered,
+            review,
+            &configured,
+            McpInventory::Unknown,
+        ),
     }
 }
 
@@ -3618,13 +3688,16 @@ mod tests {
 
     #[test]
     fn an_offered_job_saves_on_its_card_alone_only_while_it_reaches_nothing_more() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(dir.path(), "default")
+            .unwrap_or_else(|error| panic!("hermes home: {error}"));
         let mut job = notify_only_job();
         job.enabled_toolsets = Some(vec!["file".to_owned(), NO_MCP.to_owned()]);
         job.toolsets_defaulted = false;
         let reach = outward_reasons_with(&job, &[]);
         assert_eq!(reach, vec!["it can use file".to_owned()]);
         assert!(offer_card_covers_with(&job, &reach, &[]));
-        assert!(offer_card_covers(&job, &reach));
+        assert!(offer_card_covers_in(&job, &reach, &home));
         assert!(!offer_card_covers_with(&job, &[], &[]));
 
         job.enabled_toolsets = Some(vec![

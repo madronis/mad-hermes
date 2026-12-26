@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::cronjob_consent::{
-    ConsentDisposition, ConsentJob, ScheduleKind, ScheduleSpec, plan_create, plan_edit,
+    ConsentDisposition, ConsentJob, ScheduleKind, ScheduleSpec, plan_create_in, plan_edit,
 };
 use crate::trait_def::{ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult};
 
@@ -2259,6 +2259,7 @@ impl ApprovalGrantHandle for CronApprovalGrant {
 
 fn cron_consent_job_for_approval(
     args: &Value,
+    home: &hermes_core::HermesHome,
 ) -> Option<(ConsentJob, ConsentDisposition, &'static str)> {
     let action = action(args).ok()?;
     match action {
@@ -2292,7 +2293,7 @@ fn cron_consent_job_for_approval(
                 prompt,
                 ..ConsentJob::default()
             };
-            let plan = plan_create(&mut job, None, false, None);
+            let plan = plan_create_in(&mut job, None, false, None, home);
             Some((job, plan.disposition, plan.pattern_key))
         }
         "update" => {
@@ -2335,7 +2336,9 @@ impl Tool for CronTool {
         args: &Value,
         ctx: &ToolContext,
     ) -> HermesResult<Option<PreparedApproval>> {
-        let Some((_job, disposition, pattern_key)) = cron_consent_job_for_approval(args) else {
+        let Some((_job, disposition, pattern_key)) =
+            cron_consent_job_for_approval(args, &ctx.hermes_home)
+        else {
             return Ok(None);
         };
         let action = action(args)?;

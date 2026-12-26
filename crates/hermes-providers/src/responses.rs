@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hermes_core::{HermesError, HermesResult, Message, Role, TokenUsage, ToolCall};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -278,6 +278,7 @@ impl OpenAiResponsesProvider {
     /// Without a cancellation channel this is a plain [`Self::send_once`].
     /// With one, a `true` flip wins the race and drops the in-flight request
     /// future, and the attempt fails with [`ProviderError::Cancelled`].
+    #[allow(clippy::too_many_arguments)]
     async fn send_once_cancellable(
         &self,
         model: &str,
@@ -3566,7 +3567,7 @@ mod tests {
         );
         assert!(!retry_window_allows(MAX_RETRY_WALL_CLOCK, Duration::ZERO));
         assert!(!retry_window_allows(
-            MAX_RETRY_WALL_CLOCK - Duration::from_secs(1),
+            MAX_RETRY_WALL_CLOCK.saturating_sub(Duration::from_secs(1)),
             Duration::from_secs(2)
         ));
     }

@@ -507,8 +507,8 @@ impl SecretScope {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
         self.file_entries.remove(&key);
-        self.entries.insert(key.clone(), value);
         self.advance_revision(&key);
+        self.entries.insert(key, value);
         Ok(())
     }
 
@@ -805,13 +805,15 @@ impl SecretScope {
             crate::paths::ensure_private_dir(parent)?;
         }
         let tmp = path.with_extension(format!("env.tmp.{}", uuid::Uuid::new_v4()));
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&tmp)?;
+        let mut file = {
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            options.open(&tmp)?
+        };
         let mut guard = crate::paths::TempFileGuard::new(&tmp);
         file.write_all(buf.as_bytes())?;
         file.sync_all()?;
@@ -2072,16 +2074,16 @@ mod tests {
     #[test]
     fn set_replaces_captured_values_and_preserves_explicit_empty() {
         const KEY: &str = "ROTATION_KEY";
+        fn assignments(contents: &str) -> Vec<&str> {
+            contents
+                .lines()
+                .filter(|line| line.starts_with("ROTATION_KEY="))
+                .collect()
+        }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(".env");
         write_test_env(&path, "ROTATION_KEY=before\n");
         let mut scope = super::SecretScope::load(&path, false).unwrap();
-        let assignments = |contents: &str| {
-            contents
-                .lines()
-                .filter(|line| line.starts_with("ROTATION_KEY="))
-                .collect::<Vec<_>>()
-        };
 
         scope.set_captured(KEY, "captured-value").unwrap();
         scope.save_atomic().unwrap();

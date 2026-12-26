@@ -16648,12 +16648,15 @@ mod wal_check_tests {
         assert_eq!(
             results
                 .iter()
-                .filter(|result| result.as_ref().is_ok_and(|value| value.is_some()))
+                .filter(|result| result.as_ref().is_ok_and(std::option::Option::is_some))
                 .count(),
             1,
             "{results:?}"
         );
-        assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
+        assert!(
+            results.iter().all(std::result::Result::is_ok),
+            "{results:?}"
+        );
         assert_eq!(fs::read(&existing).unwrap(), b"damaged-wal");
         assert!(!wal_path.exists());
         assert!(!shm_path.exists());

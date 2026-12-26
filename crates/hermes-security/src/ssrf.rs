@@ -353,7 +353,7 @@ impl SsrfPolicy {
 
                     (domain, port)
                         .to_socket_addrs()
-                        .map(|addrs| addrs.collect())
+                        .map(std::iter::Iterator::collect)
                 })?
             }
             None => {
@@ -451,7 +451,7 @@ struct DnsLookupSlot {
 impl DnsLookupSlot {
     fn try_acquire(inflight: &'static AtomicUsize, limit: usize) -> Option<Self> {
         inflight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < limit).then_some(active.saturating_add(1))
             })
             .ok()

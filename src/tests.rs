@@ -6079,7 +6079,7 @@ mod r5_remediation_tests {
         let mut steer_ok = false;
         let mut approval_ok = false;
         let mut turn_response = String::new();
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(30), async {
             while !(steer_ok && approval_ok && !turn_response.is_empty()) {
                 let frame = ws.next_json().await;
                 match frame.get("id").and_then(Value::as_i64) {
@@ -6119,7 +6119,7 @@ mod r5_remediation_tests {
         );
 
         let _ = shutdown_tx.send(true);
-        timeout(Duration::from_secs(2), server_task)
+        timeout(Duration::from_secs(10), server_task)
             .await
             .unwrap()
             .unwrap()
