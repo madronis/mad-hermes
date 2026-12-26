@@ -96,6 +96,22 @@ pub fn disk_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Render a saved entry safely for prompt injection without hiding it from live listings.
+#[must_use]
+pub fn prompt_safe_entry(entry: &str, target: MemoryTarget) -> String {
+    if entry.is_empty() || entry.starts_with("[BLOCKED:") {
+        return entry.to_owned();
+    }
+    if scan_memory_content(entry).is_none() {
+        return entry.to_owned();
+    }
+    let filename = target.file_name();
+    format!(
+        "[BLOCKED: {filename} entry contained threat pattern(s). Removed from system prompt; use \
+         memory(action=remove, target='{target}') to delete the original.]"
+    )
+}
+
 /// Stable, reload-order deduplication after newline normalization.
 #[must_use]
 pub fn final_entries(entries: &[String]) -> Vec<String> {
