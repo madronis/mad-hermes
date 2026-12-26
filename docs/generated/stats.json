@@ -24,7 +24,7 @@
   "python_runtime_core_count": 0,
   "rust_tracked_files": 1889,
   "rust_tracked_lines": 1344757,
-  "rust_tracked_bytes": 58012647,
+  "rust_tracked_bytes": 58012641,
   "rust_code_lines": 1111113,
   "forbid_unsafe_crates": 17,
   "forbid_unsafe_files": 229,

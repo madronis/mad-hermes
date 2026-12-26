@@ -151,7 +151,7 @@
       <text class="caption" x="44" y="682">14,739 runtime Python files eliminated</text>
     </g>
   </g>
-  <g id="panel-execution-speed-footprint" data-kind="panel" role="region" data-metric="execution-speed-footprint" data-direction="lower-better" data-mad-hermes="3.953;0.1993;15408;58012647" data-upstream="109.524;4.5382;27800;337966742" data-delta="27.7× faster;22.8× faster;-44.6% RAM;-82.8%" aria-label="Execution Speed &amp; Footprint. Lower is faster. Cold CLI startup (--version). Mad Hermes (Rust): 3.95 ms. Upstream: 109.52 ms. Verified delta: 27.7× faster. Same-host median, 25 runs. Secret redaction (100). Mad Hermes (Rust): 0.20 ms. Upstream: 4.54 ms. Verified delta: 22.8× faster. Direct function latency median. Peak process RSS. Mad Hermes (Rust): 15.0 MiB. Upstream: 27.1 MiB. Verified delta: -44.6% RAM. Per-child isolated wait4 max RSS. Tracked source size. Mad Hermes (Rust): 55.3 MiB. Upstream: 322.3 MiB. Verified delta: -82.8%. -267.0 MiB repository footprint.">
+  <g id="panel-execution-speed-footprint" data-kind="panel" role="region" data-metric="execution-speed-footprint" data-direction="lower-better" data-mad-hermes="3.953;0.1993;15408;58012641" data-upstream="109.524;4.5382;27800;337966742" data-delta="27.7× faster;22.8× faster;-44.6% RAM;-82.8%" aria-label="Execution Speed &amp; Footprint. Lower is faster. Cold CLI startup (--version). Mad Hermes (Rust): 3.95 ms. Upstream: 109.52 ms. Verified delta: 27.7× faster. Same-host median, 25 runs. Secret redaction (100). Mad Hermes (Rust): 0.20 ms. Upstream: 4.54 ms. Verified delta: 22.8× faster. Direct function latency median. Peak process RSS. Mad Hermes (Rust): 15.0 MiB. Upstream: 27.1 MiB. Verified delta: -44.6% RAM. Per-child isolated wait4 max RSS. Tracked source size. Mad Hermes (Rust): 55.3 MiB. Upstream: 322.3 MiB. Verified delta: -82.8%. -267.0 MiB repository footprint.">
     <rect x="414" y="198" width="372" height="520" rx="16" fill="url(#panelGrad)" stroke="#263350"/>
     <text class="panel-title" x="430" y="226">Execution Speed &amp; Footprint</text>
     <rect x="668" y="211" width="102" height="20" rx="10" fill="#1E293B" stroke="#3B4D70"/>
@@ -220,7 +220,7 @@
       <text class="caption" x="430" y="568">Per-child isolated wait4 max RSS</text>
     </g>
     <line x1="430" y1="592" x2="770" y2="592" stroke="#1E293B" stroke-opacity="0.7"/>
-    <g id="metric-tracked-source-size" data-kind="metric" role="group" data-metric="tracked-source-size" data-unit="bytes" data-direction="lower-better" data-mad-hermes="58012647" data-upstream="337966742" data-delta="-82.8%" aria-label="Tracked source size. Mad Hermes (Rust): 55.3 MiB. Upstream: 322.3 MiB. Verified delta: -82.8%. -267.0 MiB repository footprint.">
+    <g id="metric-tracked-source-size" data-kind="metric" role="group" data-metric="tracked-source-size" data-unit="bytes" data-direction="lower-better" data-mad-hermes="58012641" data-upstream="337966742" data-delta="-82.8%" aria-label="Tracked source size. Mad Hermes (Rust): 55.3 MiB. Upstream: 322.3 MiB. Verified delta: -82.8%. -267.0 MiB repository footprint.">
       <text class="metric-label" x="430" y="612">Tracked source size</text>
       <rect class="advantage-pill" x="704" y="598" width="66" height="20" rx="10" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>
       <text class="pill" x="737" y="612" text-anchor="middle">-82.8%</text>
@@ -229,7 +229,7 @@
       <line x1="521" y1="630" x2="521" y2="642" stroke="#253354" stroke-width="1"/>
       <line x1="574" y1="630" x2="574" y2="642" stroke="#253354" stroke-width="1"/>
       <line x1="627" y1="630" x2="627" y2="642" stroke="#253354" stroke-width="1"/>
-      <rect class="rust-bar" data-value="58012647" x="468" y="629" width="36.390" height="14" rx="7" fill="url(#rustBar)"/>
+      <rect class="rust-bar" data-value="58012641" x="468" y="629" width="36.390" height="14" rx="7" fill="url(#rustBar)"/>
       <text class="rust-value" x="770" y="640" text-anchor="end">55.3 MiB</text>
       <text class="upstream-label" x="430" y="662">Upst</text>
       <rect class="bar-track" x="468" y="651" width="212" height="14" rx="7" fill="#1A243D"/>
