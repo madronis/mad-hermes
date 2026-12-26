@@ -10,6 +10,7 @@
 pub mod coordination;
 pub mod history_identity;
 pub mod models;
+pub mod saved_results;
 pub mod schema;
 pub mod store;
 
