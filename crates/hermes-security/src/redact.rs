@@ -8,6 +8,7 @@
 
 use std::io::Write;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hermes_core::SecretScope;
 use hmac::{Hmac, Mac};
@@ -156,6 +157,28 @@ fn may_have_assignment_key(input: &str) -> bool {
 /// callers can retain an unclosed block that may still grow across deltas and
 /// finalize it at end of stream.
 const INCOMPLETE_PEM_SPEC: &str = r"-----BEGIN[ A-Z0-9]+PRIVATE KEY(?: BLOCK)?-----[^\r\n]*(?:(?:\r\n|\n|\r)[ \t]*[A-Za-z0-9-]+: [^\r\n]*)*(?:(?:(?:\r\n|\n|\r)[ \t]*(?:\r\n|\n|\r)[ \t]*[A-Za-z0-9+/=]+|(?:\r\n|\n|\r)[ \t]*[A-Za-z0-9+/=]+)(?:[ \t]*(?:\r\n|\n|\r)[ \t]*[A-Za-z0-9+/=]+)*(?m:[ \t]*$)?)?";
+
+static DERIVED_REDACTION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Return the generation of the published derived-redaction pattern set.
+///
+/// Acquire ordering pairs with publication by
+/// [`invalidate_derived_redaction_patterns`], so request-local caches can discard
+/// entries built from an older pattern set before their next lookup.
+#[must_use]
+pub fn derived_redaction_generation() -> u64 {
+    DERIVED_REDACTION_GENERATION.load(Ordering::Acquire)
+}
+
+/// Advance the derived-redaction generation after publishing replacement patterns.
+///
+/// Call this only after the complete replacement pattern set, including an empty
+/// or removal set, is visible. Release ordering makes that publication precede
+/// observation of the new generation. The current built-in patterns are immutable;
+/// this is the rebuild seam for a future published pattern registry.
+pub fn invalidate_derived_redaction_patterns() {
+    DERIVED_REDACTION_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
 
 /// Compiled credential-shape patterns.
 ///
@@ -475,6 +498,15 @@ impl Redactor {
     /// replaces an unclosed private-key block.
     pub fn redact_text(input: &str, secrets: Option<&SecretScope>) -> String {
         Redactor::redact_text_with_options(input, secrets, true)
+    }
+
+    /// Redact exact scoped secret values and their encoded variants only.
+    ///
+    /// This deliberately does not apply credential-shape, authorization, or
+    /// assignment redaction. The scope rereads its live fallback values on every
+    /// call, so callers must not reuse this result after a scope change.
+    pub fn redact_exact_values(input: &str, secrets: Option<&SecretScope>) -> String {
+        secrets.map_or_else(|| input.to_owned(), |scope| scope.redact(input))
     }
 
     /// Redact every secret except incomplete PEM armor.
@@ -1120,6 +1152,24 @@ mod tests {
             assert_eq!(Redactor::redact_text(input, Some(&scope)), expected);
             assert_eq!(Redactor::redact_file_content(input, Some(&scope)), expected);
         }
+    }
+
+    #[test]
+    fn exact_values_refresh_keys_without_replacing_full_span_union() {
+        let input = "sk-AAAAAA0123456789abcdef Bearer mysecret_tail";
+        let mut scope = SecretScope::in_memory();
+        scope.set("TEST_SECRET", "mysecret").unwrap();
+
+        assert_eq!(
+            Redactor::redact_exact_values(input, Some(&scope)),
+            "sk-AAAAAA0123456789abcdef Bearer [REDACTED]_tail"
+        );
+        assert_eq!(
+            Redactor::redact_text(input, Some(&scope)),
+            "[REDACTED] Bearer [REDACTED]"
+        );
+        assert!(scope.remove("TEST_SECRET"));
+        assert_eq!(Redactor::redact_exact_values(input, Some(&scope)), input);
     }
 
     #[test]
