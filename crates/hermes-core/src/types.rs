@@ -1376,6 +1376,9 @@ pub enum AgentEvent {
         risk: String,
         /// Human-readable explanation surfaced with the approval prompt.
         reason: String,
+        /// A job suggestion the person may dismiss by typing a message.
+        #[serde(default)]
+        optional: bool,
     },
     /// Active session switched (resume, `/new`, or subagent hand-off).
     SessionSwitched {

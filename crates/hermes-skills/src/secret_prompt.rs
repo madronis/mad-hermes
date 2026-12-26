@@ -23,9 +23,10 @@
 pub const SECRET_PROMPT_TIMEOUT_S: u64 = 120;
 
 /// How the run carrying a skill was started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SecretPromptRun {
     /// A local viewer's interactive turn: a person is there to answer.
+    #[default]
     Interactive,
     /// A single-query run: it ends its run, so nobody can answer a prompt.
     Finite,
@@ -227,7 +228,7 @@ mod tests {
             SecretPromptRun::Unattended,
         ] {
             let capture = capture_required_environment_variables(&entries(), ready, run, true);
-            assert!(capture.missing_names.is_empty());
+            assert_eq!(capture.missing_names.len(), 0);
             assert!(!capture.prompted);
             assert!(!capture.gateway_setup_hint);
         }

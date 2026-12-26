@@ -1334,6 +1334,8 @@ mod error_redaction_tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 
@@ -1488,6 +1490,8 @@ mod canonical_alias_tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 

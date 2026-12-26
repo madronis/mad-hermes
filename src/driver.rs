@@ -1,7 +1,7 @@
 //! In-process `AIAgent` adapter for the terminal UI driver.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
@@ -13,10 +13,11 @@ use std::time::Duration;
 use hermes_agent::{AIAgent, ApprovalHandler, ApprovalRequest, RetryTakebackGuard};
 use hermes_core::{
     AgentEvent, ApprovalChoice, ApprovalMode, HermesError, HermesResult, SecretScope, SessionId,
-    SessionMetadata, TokenUsage,
+    SessionMetadata, TokenUsage, steer_refusal_error,
 };
 use hermes_security::approval::PreapprovedRegistry;
 use hermes_security::{Redactor, RiskLevel};
+use hermes_skills::{RequiredEnvEntry, SECRET_PROMPT_TIMEOUT_S, SecretPromptRun};
 use hermes_storage::StateStore;
 use hermes_tui::{ApprovalsCommand, DriverFuture, TuiDriver, TuiEventReceiver};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast, mpsc, oneshot, watch};
@@ -81,6 +82,12 @@ const MAX_ERROR_MESSAGE_CHARS: usize = 256;
 
 type PendingApproval = (String, oneshot::Sender<ApprovalChoice>);
 
+/// One interactive skill-secret question waiting for a person's answer.
+struct PendingSecret {
+    name: String,
+    sender: std::sync::mpsc::Sender<String>,
+}
+
 /// Human approval broker shared by [`AIAgent`] and [`AgentTuiDriver`].
 ///
 /// Concurrent prompts are serialized so a second gated tool call waits for the
@@ -91,10 +98,16 @@ pub struct InteractiveApprovalHandler {
     pending: Arc<Mutex<Option<PendingApproval>>>,
     prompt_gate: AsyncMutex<()>,
     events: broadcast::Sender<AgentEvent>,
-    driver_events: Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>,
+    driver_events: Arc<Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>>,
     secrets: Arc<SecretScope>,
     next_call_id: AtomicU64,
     response_timeout: Duration,
+    /// One skill-secret question currently waiting for the person.
+    pending_secret: Arc<Mutex<Option<PendingSecret>>>,
+    /// Answers supplied before the matching skill load asked for them.
+    secret_answers: Arc<Mutex<HashMap<String, String>>>,
+    /// How long a skill-secret question waits for the person.
+    secret_response_timeout: Duration,
 }
 
 impl InteractiveApprovalHandler {
@@ -112,10 +125,13 @@ impl InteractiveApprovalHandler {
             pending: Arc::new(Mutex::new(None)),
             prompt_gate: AsyncMutex::new(()),
             events,
-            driver_events: Mutex::new(None),
+            driver_events: Arc::new(Mutex::new(None)),
             secrets,
             next_call_id: AtomicU64::new(1),
             response_timeout,
+            pending_secret: Arc::new(Mutex::new(None)),
+            secret_answers: Arc::new(Mutex::new(HashMap::new())),
+            secret_response_timeout: Duration::from_secs(SECRET_PROMPT_TIMEOUT_S),
         }
     }
 
@@ -132,6 +148,117 @@ impl InteractiveApprovalHandler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
         receiver
+    }
+
+    /// Build the callback bound into interactive agent turns.
+    ///
+    /// The callback first serves an answer queued before the prompt, then
+    /// publishes one pending question as a status event naming the variable and
+    /// its sanitized prompt, and waits for [`Self::respond_secret_prompt`].
+    /// The value is returned to the tool, which stores it in the shared secret
+    /// scope; this broker never logs it.
+    pub(crate) fn secret_capture_callback(&self) -> hermes_tools::trait_def::SecretCaptureCallback {
+        let pending = Arc::clone(&self.pending_secret);
+        let answers = Arc::clone(&self.secret_answers);
+        let driver_events = Arc::clone(&self.driver_events);
+        let broadcast_events = self.events.clone();
+        let secrets = Arc::clone(&self.secrets);
+        let timeout = self.secret_response_timeout;
+        Arc::new(move |entry: &RequiredEnvEntry| {
+            let name = entry.name.clone();
+            if let Some(value) = answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&name)
+                && !value.trim().is_empty()
+            {
+                return Some(value);
+            }
+            let (sender, receiver) = std::sync::mpsc::channel();
+            {
+                let mut slot = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(previous) = slot.take() {
+                    let _ = previous.sender.send(String::new());
+                }
+                *slot = Some(PendingSecret {
+                    name: name.clone(),
+                    sender,
+                });
+            }
+            // Present the question on the live TUI stream before parking for
+            // the answer. The variable name and the skill-authored prompt are
+            // safe to show; the answer itself never enters this event.
+            let display_name =
+                truncate_inline_head_tail(&sanitize_inline(&name), APPROVAL_TOOL_MAX_CHARS);
+            let prompt =
+                scrub_inline_text(&entry.prompt, secrets.as_ref(), MAX_ERROR_MESSAGE_CHARS);
+            let notice = if prompt.is_empty() {
+                format!("Secret required for {display_name}.")
+            } else {
+                format!("Secret required for {display_name}: {prompt}")
+            };
+            let event = status_event("info", &notice);
+            let driver_sender = driver_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(sender) = driver_sender {
+                let _ = sender.send(event.clone());
+            }
+            let _ = broadcast_events.send(event);
+            match receiver.recv_timeout(timeout) {
+                Ok(value) if !value.trim().is_empty() => Some(value),
+                _ => {
+                    let mut slot = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.as_ref().is_some_and(|waiting| waiting.name == name) {
+                        slot.take();
+                    }
+                    None
+                }
+            }
+        })
+    }
+
+    /// Answer the pending skill-secret question with the person's value.
+    ///
+    /// When no question is pending yet, the answer is queued by variable name
+    /// for the next matching prompt. An empty value cancels the question.
+    pub(crate) fn respond_secret_prompt(&self, name: &str, value: &str) -> bool {
+        let pending = {
+            let mut slot = self
+                .pending_secret
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|waiting| waiting.name == name) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pending) = pending {
+            return pending.sender.send(value.to_owned()).is_ok();
+        }
+        if value.trim().is_empty() {
+            return false;
+        }
+        self.secret_answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_owned(), value.to_owned());
+        true
+    }
+
+    /// Name of the skill-secret question currently waiting for an answer.
+    pub(crate) fn pending_secret_name(&self) -> Option<String> {
+        self.pending_secret
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|waiting| waiting.name.clone())
     }
 
     /// Park until the terminal answers `request`; concurrent callers serialize
@@ -167,6 +294,7 @@ impl InteractiveApprovalHandler {
             command_preview,
             risk: risk_label(request.risk).to_owned(),
             reason,
+            optional: request.optional,
         };
         let driver_sender = self
             .driver_events
@@ -232,6 +360,14 @@ impl InteractiveApprovalHandler {
 // are written directly in the boxed shape `#[async_trait]` generates for the
 // trait.  Both entry points park on the same pending prompt.
 impl ApprovalHandler for InteractiveApprovalHandler {
+    fn answers_secret_prompts(&self) -> bool {
+        true
+    }
+
+    fn secret_capture_callback(&self) -> Option<hermes_tools::trait_def::SecretCaptureCallback> {
+        Some(InteractiveApprovalHandler::secret_capture_callback(self))
+    }
+
     fn request_approval<'life0, 'async_trait>(
         &'life0 self,
         request: ApprovalRequest,
@@ -289,6 +425,13 @@ impl AgentTuiDriver {
         secrets: Arc<SecretScope>,
         active_session: SessionId,
     ) -> Self {
+        // Interactive turns own the person's terminal input: bind the broker's
+        // secret callback and classify the run as Interactive so a missing
+        // skill variable asks here rather than returning the finite hint.
+        agent.set_secret_prompt_run(SecretPromptRun::Interactive);
+        agent.set_secret_capture_callback(InteractiveApprovalHandler::secret_capture_callback(
+            approval.as_ref(),
+        ));
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
         let mut broadcast_rx = agent.subscribe();
         let bridge_tx = event_tx.clone();
@@ -325,6 +468,14 @@ impl AgentTuiDriver {
     /// Deliver a best-effort status notice without waiting on a slow TUI.
     fn emit_status(&self, level: &str, message: &str) {
         let _ = self.event_tx.try_send(status_event(level, message));
+    }
+
+    /// Answer the pending skill-secret question with the person's value.
+    ///
+    /// The value travels only to the broker and the shared secret scope; it is
+    /// never echoed as status text or transcript content.
+    pub(crate) fn respond_secret_prompt(&self, name: &str, value: &str) -> bool {
+        self.approval.respond_secret_prompt(name, value)
     }
 
     /// Deliver a state-synchronizing event with a bounded wait.
@@ -501,12 +652,24 @@ impl TuiDriver for AgentTuiDriver {
 
     fn steer(&self, prompt: String) -> DriverFuture<'_, ()> {
         Box::pin(async move {
+            if let Some(name) = self.approval.pending_secret_name()
+                && self.respond_secret_prompt(&name, prompt.trim())
+            {
+                let notice = format!("Received secret for {name}.");
+                self.emit_status("info", &notice);
+                return Ok(());
+            }
             if prompt.trim().is_empty() {
                 return Err(HermesError::Validation(
                     "steering instructions must not be empty".to_owned(),
                 ));
             }
             let session_id = self.active_session.read().await.clone();
+            if self.running.load(Ordering::Acquire)
+                && let Some(detail) = self.agent.steer_refusal(&session_id)
+            {
+                return Err(steer_refusal_error(detail));
+            }
             self.agent
                 .try_steer_session(&session_id, prompt)
                 .map_err(|error| self.redact_error(error))?;
@@ -542,6 +705,9 @@ impl TuiDriver for AgentTuiDriver {
             }
             self.cancel_tx.send_replace(true);
             let _ = self.approval.deny_all_pending();
+            if let Some(name) = self.approval.pending_secret_name() {
+                let _ = self.respond_secret_prompt(&name, "");
+            }
             self.emit_status("info", "Cancellation requested.");
             Ok(())
         })
@@ -702,6 +868,7 @@ impl TuiDriver for AgentTuiDriver {
             // is cancelled, or its task is aborted mid-turn, the guard
             // restores the exact exchange and rolls the retry's tombstones
             // back, so the prior exchange is never destroyed.
+            hermes_gateway::reset_read_tracking(&self.store, session_id.as_str());
             let retry_guard = RetryTakebackGuard::arm(&self.agent, &session_id, takeback);
             self.cancel_tx.send_replace(false);
             let cancel_rx = self.cancel_tx.subscribe();
@@ -1450,8 +1617,12 @@ fn validate_fork_label(label: Option<String>) -> HermesResult<Option<String>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hermes_agent::PlanMode;
-    use hermes_providers::types::ChatResponse;
+    use hermes_agent::{AgentConfig, PlanMode};
+    use hermes_core::{HermesConfig, Message, TokenUsage};
+    use hermes_providers::types::{ChatResponse, LlmProvider, MockProvider};
+    use hermes_skills::SkillManager;
+    use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
+    use hermes_tools::build_default_registry;
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
 
@@ -1469,6 +1640,7 @@ mod tests {
             allow_always: true,
             allow_session: true,
             audience: hermes_core::ApprovalAudience::default(),
+            optional: false,
         }
     }
 
@@ -1478,6 +1650,177 @@ mod tests {
                 return call_id;
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn interactive_turn_stores_a_captured_skill_secret_without_leaking_it() {
+        const KEY: &str = "HERMES_LIVE_SECRET_KEY_FIXTURE";
+        const SECRET: &str = "captured-secret-value-271828";
+
+        let dir = tempdir().unwrap();
+        let home = hermes_core::HermesHome::new(dir.path().join("home"), "default").unwrap();
+        home.ensure_layout().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let skills = Arc::new(SkillManager::new(&home, Vec::new()));
+        let skill_dir = home.skills_dir().join("custom/needs-key");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: needs-key\ndescription: Needs a key.\nrequired_environment_variables:\n  - name: HERMES_LIVE_SECRET_KEY_FIXTURE\n    prompt: \"Paste the fixture key\"\n---\n# Needs key\n",
+        )
+        .unwrap();
+        skills.reload();
+
+        let secrets = Arc::new(SecretScope::in_memory());
+        let approval = Arc::new(InteractiveApprovalHandler::new(Arc::clone(&secrets)));
+        let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![
+            ChatResponse {
+                message: Message::assistant(
+                    "",
+                    None,
+                    vec![hermes_core::ToolCall {
+                        id: "skill-secret-call".to_owned(),
+                        name: "skill_view".to_owned(),
+                        arguments: json!({ "name": "needs-key" }),
+                    }],
+                ),
+                usage: TokenUsage::default(),
+                finish_reason: "tool_calls".to_owned(),
+                model: "mock-model".to_owned(),
+            },
+            ChatResponse {
+                message: Message::assistant("done", None, Vec::new()),
+                usage: TokenUsage::default(),
+                finish_reason: "stop".to_owned(),
+                model: "mock-model".to_owned(),
+            },
+        ]));
+        let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(workspace.clone()));
+        let background = Arc::new(BackgroundProcessRegistry::new(&workspace));
+        let mut config = HermesConfig::default();
+        config.approval.mode = hermes_core::ApprovalMode::Yolo;
+        let agent = Arc::new(
+            AIAgent::new(
+                AgentConfig {
+                    config,
+                    context_window: 128_000,
+                    workspace_root: workspace,
+                    home,
+                },
+                provider,
+                Arc::new(build_default_registry()),
+                Arc::clone(&store),
+                skills,
+                Arc::clone(&secrets),
+                Arc::clone(&approval) as Arc<dyn ApprovalHandler>,
+                terminal,
+                background,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let session = agent.new_session("secret capture", "tui").unwrap();
+        let driver = AgentTuiDriver::new(
+            Arc::clone(&agent),
+            Arc::clone(&store),
+            Arc::clone(&approval),
+            Arc::clone(&secrets),
+            session.id.clone(),
+        );
+        assert_eq!(
+            agent.default_secret_prompt_run(),
+            Some(SecretPromptRun::Interactive)
+        );
+        assert!(agent.secret_capture_callback_bound());
+
+        let mut driver_events = driver.subscribe_events().await.unwrap();
+        let mut agent_events = agent.subscribe();
+        let turn_agent = Arc::clone(&agent);
+        let turn_session = session.id.clone();
+        let turn = tokio::spawn(async move {
+            turn_agent
+                .run_turn(
+                    &turn_session,
+                    "load the keyed skill",
+                    watch::channel(false).1,
+                )
+                .await
+        });
+
+        // The live TUI stream itself must present the question; the private
+        // broker is never polled and never answered directly.
+        let prompt_event = loop {
+            let event = within_two_seconds(driver_events.recv())
+                .await
+                .expect("the TUI event stream closed before the secret prompt");
+            let is_prompt = matches!(
+                &event,
+                AgentEvent::Status { message, .. }
+                    if message.contains(KEY) && message.contains("Paste the fixture key")
+            );
+            if is_prompt {
+                break event;
+            }
+        };
+        let (level, message) = match &prompt_event {
+            AgentEvent::Status { level, message } => (level, message),
+            other => panic!("expected a secret prompt status event, got {other:?}"),
+        };
+        assert_eq!(level.as_str(), "info");
+        assert_eq!(
+            message.as_str(),
+            "Secret required for HERMES_LIVE_SECRET_KEY_FIXTURE: Paste the fixture key"
+        );
+        assert!(
+            !message.contains(SECRET),
+            "the prompt never shows the answer"
+        );
+
+        TuiDriver::steer(&driver, SECRET.to_owned()).await.unwrap();
+
+        let outcome = turn.await.unwrap().unwrap();
+        assert_eq!(
+            secrets.get(KEY).as_ref().map(|value| value.as_str()),
+            Some(SECRET),
+            "the captured value is stored in the shared secret scope"
+        );
+        assert!(
+            !outcome.final_response.contains(SECRET),
+            "the model reply never echoes the secret"
+        );
+        let mut rendered_events = vec![format!("{prompt_event:?}")];
+        loop {
+            let event = within_two_seconds(driver_events.recv())
+                .await
+                .expect("the TUI event stream closed before the turn completed");
+            let completed = matches!(
+                &event,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::TurnFailed { .. }
+            );
+            rendered_events.push(format!("{event:?}"));
+            if completed {
+                break;
+            }
+        }
+        while let Ok(event) = agent_events.try_recv() {
+            rendered_events.push(format!("{event:?}"));
+        }
+        for rendered in rendered_events {
+            assert!(
+                !rendered.contains(SECRET),
+                "event leaked the secret: {rendered}"
+            );
+        }
+        let stored = store.load_messages(&session.id).unwrap();
+        assert!(
+            stored
+                .iter()
+                .all(|message| !message.content.contains(SECRET)),
+            "the transcript never stores the secret value"
+        );
     }
 
     #[tokio::test]

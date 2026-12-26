@@ -94,6 +94,12 @@ impl CompressLanes {
         Self::default()
     }
 
+    /// Whether `session_id` currently has a running compress lane.
+    #[must_use]
+    pub fn is_active(&self, session_id: &str) -> bool {
+        self.lanes.contains_key(session_id)
+    }
+
     /// Whether `frame` names a session whose lane exists: those frames hold
     /// their lane, everything else keeps moving.
     #[must_use]
@@ -115,12 +121,9 @@ impl CompressLanes {
         if !COMPRESS_OVERTAKE_METHODS.contains(&frame.method.as_str()) {
             return false;
         }
-        self.lanes.get(session_id).is_some_and(|lane| {
-            lane.len() == 1
-                && lane
-                    .front()
-                    .is_some_and(|compress| starts_compress_frame(compress))
-        })
+        self.lanes
+            .get(session_id)
+            .is_some_and(|lane| lane.len() == 1 && lane.front().is_some_and(starts_compress_frame))
     }
 
     /// Start a session's compress lane, or queue `frame` on the one its
@@ -158,10 +161,9 @@ impl CompressLanes {
     /// The frames queued on a session's lane, oldest first.
     #[must_use]
     pub fn queued(&self, session_id: &str) -> Vec<&LaneFrame> {
-        self.lanes.get(session_id).map_or_else(Vec::new, |lane| {
-            let (front, _) = lane.as_slices();
-            front.to_vec()
-        })
+        self.lanes
+            .get(session_id)
+            .map_or_else(Vec::new, |lane| lane.iter().collect())
     }
 }
 
@@ -217,7 +219,7 @@ mod tests {
         // lane is gone, so the chat's next frames keep moving.
         assert_eq!(owned_ids(&lanes.release("A")), vec!["compress", "send-A"]);
         assert!(!lanes.holds(&LaneFrame::frame("prompt.submit", Some("A"), "send-A-2")));
-        assert!(lanes.release("A").is_empty());
+        assert_eq!(lanes.release("A").len(), 0);
     }
 
     #[test]

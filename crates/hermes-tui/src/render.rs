@@ -564,6 +564,7 @@ mod tests {
             risk: RiskLevel::High,
             reason: "fixture reason".to_owned(),
             selected: 0,
+            optional: false,
         };
 
         let default = render_state_buffer(&state, width, height);

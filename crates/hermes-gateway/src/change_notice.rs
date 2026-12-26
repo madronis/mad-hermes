@@ -530,21 +530,60 @@ impl SessionWatch {
     }
 }
 
+/// Per-profile watcher state and monotonic notice log shared by the live
+/// gateway watcher task.
+#[derive(Debug, Default)]
+pub struct SessionWatchSet {
+    log: ChangeNoticeLog,
+    watches: BTreeMap<String, SessionWatch>,
+}
+
+impl SessionWatchSet {
+    /// A watcher with no profile read yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Refresh one profile's watch with a bounded snapshot read and return the
+    /// change notice to broadcast, if any.
+    pub fn refresh_profile(
+        &mut self,
+        profile: &str,
+        store: &StateStore,
+        track: usize,
+    ) -> Option<ProfileSessionsChange> {
+        let log = &self.log;
+        let watch = self.watches.entry(profile.to_owned()).or_default();
+        watch.refresh(profile, || watch_session_sig(store, track), log)
+    }
+
+    /// The watcher state kept for one profile, when it has read.
+    #[must_use]
+    pub fn profile(&self, profile: &str) -> Option<&SessionWatch> {
+        self.watches.get(profile)
+    }
+}
+
 /// Read one watcher signature from a state store's committed snapshot.
 ///
 /// The watcher must never queue behind the writer connection a held write or
 /// an in-flight token-accounting update can block, so the listing is read
-/// through the store's query-only snapshot reader, which takes SQLite's last
-/// committed snapshot without waiting for the writer. Contention-class
-/// storage failures map to [`WatchRead::Busy`]; every other failure maps to
-/// [`WatchRead::Failed`] with the rendered reason.
+/// through the store's read-only watcher snapshot connection with the exact
+/// [`WATCH_READ_BUSY_TIMEOUT_MS`] SQLite busy timeout and no writer fallback.
+/// Contention-class storage failures map to [`WatchRead::Busy`]; every other
+/// failure maps to [`WatchRead::Failed`] with the rendered reason.
 ///
 /// # Errors
 ///
 /// The read result never errors: both failure classes are carried in the
 /// [`WatchRead`] the watch records or skips.
 pub fn watch_session_sig(store: &StateStore, track: usize) -> WatchRead {
-    match store.list_sessions_snapshot(track, 0) {
+    match store.list_sessions_watch_snapshot(
+        track,
+        0,
+        std::time::Duration::from_millis(WATCH_READ_BUSY_TIMEOUT_MS),
+    ) {
         Ok(sessions) => WatchRead::Fresh(session_sig_from_rows(&sessions, track)),
         Err(error) => {
             let reason = error.to_string();
@@ -1236,7 +1275,7 @@ mod tests {
         assert_eq!(log.next_sessions_seq("alpha"), 1);
     }
 
-    fn changed(session_id: &str, placement: &str) -> SessionFingerprint {
+    fn changed(_session_id: &str, placement: &str) -> SessionFingerprint {
         SessionFingerprint {
             source: "cli".to_owned(),
             placement: placement.to_owned(),

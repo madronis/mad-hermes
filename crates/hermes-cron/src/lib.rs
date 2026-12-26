@@ -35,6 +35,7 @@ pub use plugin_sdk::{
 };
 pub use routine_offer::{
     MAX_ROUTINE_OFFER_SESSIONS, ROUTINE_OFFER_MAX_ASKS, RoutineOfferLedger, RoutineOfferState,
+    shared_routine_offer_ledger,
 };
 pub use scheduler::{
     CronScheduler, CronSpreadConfig, DEFAULT_JOB_TIMEOUT, JobDispatchResult, JobExecutor,

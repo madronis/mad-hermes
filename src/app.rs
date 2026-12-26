@@ -30,7 +30,7 @@ use hermes_sandbox::{
     CodeExecutionKernel, CodeExecutionTool, DaytonaConfig, DaytonaTerminal, KernelLimits,
     ModalConfig, ModalTerminal, VercelSandboxConfig, VercelSandboxTerminal,
 };
-use hermes_skills::{SkillManager, SkillSource};
+use hermes_skills::{SecretPromptRun, SkillManager, SkillSource};
 use hermes_storage::{CronJobRecord, StateStore};
 use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend, backend_from_config};
 use hermes_tools::{
@@ -316,7 +316,17 @@ impl Environment {
         register_mcp_tools(&config, self.secrets.as_ref(), &mut registry).await;
         let tool_names = registry.names();
         let tools = Arc::new(registry);
-        let agent = Arc::new(AIAgent::new(
+        // The interactive surface classifies its ordinary turns as
+        // Interactive; a non-interactive builder is Finite. A scheduled cron
+        // agent is classified separately below so its derivation can never be
+        // overridden by the interactive default.
+        let secret_prompt_run = if include_cron_agent || approval_handler.answers_secret_prompts() {
+            SecretPromptRun::Interactive
+        } else {
+            SecretPromptRun::Finite
+        };
+        let secret_capture = approval_handler.secret_capture_callback();
+        let agent = AIAgent::new(
             AgentConfig {
                 config: config.clone(),
                 context_window,
@@ -332,7 +342,13 @@ impl Environment {
             Arc::clone(&terminal),
             Arc::clone(&background),
             Vec::new(),
-        )?);
+        )?
+        .with_secret_prompt_run(secret_prompt_run);
+        let agent = match secret_capture {
+            Some(callback) => agent.with_secret_capture_callback(callback),
+            None => agent,
+        };
+        let agent = Arc::new(agent);
         let cron_agent = if include_cron_agent {
             let native = build_native_tooling_with_vision(
                 &kernel_root,
@@ -343,7 +359,7 @@ impl Environment {
             )?;
             let mut cron_registry = native.registry;
             register_mcp_tools(&config, self.secrets.as_ref(), &mut cron_registry).await;
-            Some(Arc::new(AIAgent::new(
+            let cron_agent = AIAgent::new(
                 AgentConfig {
                     config: config.clone(),
                     context_window,
@@ -359,7 +375,9 @@ impl Environment {
                 terminal,
                 background,
                 Vec::new(),
-            )?))
+            )?
+            .with_secret_prompt_run(SecretPromptRun::Scheduled);
+            Some(Arc::new(cron_agent))
         } else {
             None
         };

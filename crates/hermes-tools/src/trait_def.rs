@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope, SessionId};
 use hermes_security::{ApprovalEngine, PathPolicy};
-use hermes_skills::SkillManager;
+use hermes_skills::{RequiredEnvEntry, SecretPromptRun, SkillManager};
 use hermes_storage::StateStore;
 use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend};
 
@@ -57,6 +57,9 @@ pub const SCREENSHOT_DELIVERY_TICKET_FIELD: &str = "screenshot_delivery_ticket";
 
 /// Metadata flag marking a screenshot whose delivery is not confirmed yet.
 pub const SCREENSHOT_DELIVERY_PENDING_FIELD: &str = "screenshot_delivery_pending";
+
+/// Interactive callback that asks a person for one required environment value.
+pub type SecretCaptureCallback = Arc<dyn Fn(&RequiredEnvEntry) -> Option<String> + Send + Sync>;
 
 /// Asynchronous callback used by delegation tools to start and await a
 /// subagent, receiving the delegated prompt, a short task label, and a shared
@@ -108,6 +111,11 @@ pub struct ToolContext {
     pub max_delegation_depth: usize,
     /// Optional callback for spawning delegated subagents.
     pub subagent_runner: Option<SubagentCallback>,
+    /// How the run carrying this tool call was started, deciding whether a
+    /// missing skill secret may prompt anyone.
+    pub secret_prompt_run: SecretPromptRun,
+    /// Interactive secret-capture callback bound for this turn, if any.
+    pub secret_capture: Option<SecretCaptureCallback>,
 }
 
 /// Operator-facing summary and deferred grant for one prepared invocation.
@@ -116,12 +124,17 @@ pub struct PreparedApproval {
     pub summary_fields: serde_json::Map<String, serde_json::Value>,
     /// Grant issuer whose implementation revokes unconsumed grants on drop.
     pub grant: Box<dyn ApprovalGrantHandle>,
+    /// Whether this invocation is a routine offer governed by the shared
+    /// per-chat budget. A spent budget suppresses the card entirely instead
+    /// of re-emitting it as a required one.
+    pub routine_offer: bool,
 }
 
 impl std::fmt::Debug for PreparedApproval {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedApproval")
             .field("summary_fields", &self.summary_fields)
+            .field("routine_offer", &self.routine_offer)
             .field("grant", &"<ApprovalGrantHandle>")
             .finish()
     }

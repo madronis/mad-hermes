@@ -155,6 +155,11 @@ pub struct SecretScope {
     file_entries: BTreeMap<String, Zeroizing<String>>,
     revisions: BTreeMap<String, u64>,
     fallback_process_env: bool,
+    /// Values captured interactively during this process, shared by every
+    /// clone of the scope. A captured value is persisted to the `.env` file
+    /// when the scope is file-backed, and stays readable through `get` even
+    /// when a caller only holds a shared `Arc<SecretScope>`.
+    captured: Arc<RwLock<BTreeMap<String, Zeroizing<String>>>>,
 }
 
 #[allow(clippy::missing_fields_in_debug)]
@@ -188,6 +193,7 @@ impl SecretScope {
             file_entries: BTreeMap::new(),
             revisions: BTreeMap::new(),
             fallback_process_env: false,
+            captured: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -347,6 +353,7 @@ impl SecretScope {
             file_entries: BTreeMap::new(),
             revisions,
             fallback_process_env,
+            captured: Arc::new(RwLock::new(BTreeMap::new())),
         };
         if fallback_process_env {
             scope.load_file_secrets_with(&file_env)?;
@@ -430,9 +437,13 @@ impl SecretScope {
 
     /// Retrieve a secret value wrapped in `Zeroizing<String>`.
     pub fn get(&self, key: &str) -> Option<Zeroizing<String>> {
-        if let Some(val) = self.effective_entry(key)
-            && !val.is_empty()
-        {
+        if let Some(val) = self.file_entries.get(key).filter(|value| !value.is_empty()) {
+            return Some(val.clone());
+        }
+        if let Some(val) = self.captured_entry(key) {
+            return Some(val);
+        }
+        if let Some(val) = self.entries.get(key).filter(|value| !value.is_empty()) {
             return Some(val.clone());
         }
         if self.fallback_process_env
@@ -446,16 +457,32 @@ impl SecretScope {
 
     /// Retrieve a value while preserving an explicitly configured empty string.
     ///
-    /// A file-backed or persistent entry present in this scope always wins, including
-    /// an empty entry. Process-environment fallback is consulted only when the key is absent.
+    /// A file-backed, interactively captured, or persistent entry present in
+    /// this scope always wins, including an empty entry. Process-environment
+    /// fallback is consulted only when the key is absent.
     pub fn get_respecting_empty(&self, key: &str) -> Option<Zeroizing<String>> {
-        if let Some(value) = self.effective_entry(key) {
+        if let Some(value) = self.file_entries.get(key) {
+            return Some(value.clone());
+        }
+        if let Some(value) = self.captured_entry(key) {
+            return Some(value);
+        }
+        if let Some(value) = self.entries.get(key) {
             return Some(value.clone());
         }
         if self.fallback_process_env {
             return std::env::var(key).ok().map(Zeroizing::new);
         }
         None
+    }
+
+    /// One interactively captured value, when present.
+    fn captured_entry(&self, key: &str) -> Option<Zeroizing<String>> {
+        self.captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
     }
 
     /// Insert or update a secret value in memory, advancing its revision.
@@ -473,11 +500,48 @@ impl SecretScope {
         Ok(())
     }
 
+    /// Store one value captured from an interactive skill-secret prompt.
+    ///
+    /// The value is persisted atomically to the profile `.env` file when this
+    /// scope is file-backed, then exposed through [`Self::get`] for the skill
+    /// and environment lookup path. Callers must never log the value; this
+    /// method only reports validation and storage errors by key.
+    pub fn set_captured(&self, key: &str, value: impl Into<String>) -> HermesResult<()> {
+        let key = validate_env_key(key)?;
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Ok(());
+        }
+        if value.contains('\0') {
+            return Err(HermesError::Validation(format!(
+                "secret value for '{key}' must not contain NUL bytes"
+            )));
+        }
+        if let Some(path) = self.path.clone() {
+            let persisted = value.clone();
+            Self::mutate_locked(&path, self.fallback_process_env, |scope| {
+                scope.set(&key, persisted)?;
+                Ok((true, ()))
+            })?;
+        }
+        self.captured
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, Zeroizing::new(value));
+        Ok(())
+    }
+
     /// Remove a secret key from memory, retaining a revision tombstone.
     pub fn remove(&mut self, key: &str) -> bool {
         let removed_persistent = self.entries.remove(key).is_some();
         let removed_file = self.file_entries.remove(key).is_some();
-        let removed = removed_persistent || removed_file;
+        let removed_captured = self
+            .captured
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key)
+            .is_some();
+        let removed = removed_persistent || removed_file || removed_captured;
         if removed {
             self.advance_revision(key);
         }
@@ -500,9 +564,14 @@ impl SecretScope {
 
     /// List configured secret key names (never values).
     pub fn keys(&self) -> Vec<String> {
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.entries
             .keys()
             .chain(self.file_entries.keys())
+            .chain(captured.keys())
             .cloned()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -516,14 +585,20 @@ impl SecretScope {
     /// permits that fallback, and only values long enough for text redaction.
     #[must_use]
     pub fn max_secret_len(&self) -> usize {
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stored = self
             .entries
             .values()
             .chain(self.file_entries.values())
+            .chain(captured.values())
             .filter(|value| value.len() >= 6)
             .flat_map(|value| secret_redaction_variants(value.as_str()))
             .map(|variant| variant.len())
             .fold(0, usize::max);
+        drop(captured);
         if !self.fallback_process_env {
             return stored;
         }
@@ -546,14 +621,20 @@ impl SecretScope {
     /// suffix behind when it is longer than the raw form.
     #[must_use]
     pub fn max_secret_variant_continuation(&self, prefix: &str) -> Option<usize> {
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let continuation = self
             .entries
             .values()
             .chain(self.file_entries.values())
+            .chain(captured.values())
             .flat_map(|value| secret_redaction_variants(value.as_str()))
             .filter(|variant| variant.len() > prefix.len() && variant.starts_with(prefix))
             .map(|variant| variant.len() - prefix.len())
             .max();
+        drop(captured);
         if !self.fallback_process_env {
             return continuation;
         }
@@ -583,13 +664,19 @@ impl SecretScope {
             return 0;
         }
 
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut values: Vec<String> = self
             .entries
             .values()
             .chain(self.file_entries.values())
+            .chain(captured.values())
             .filter(|value| value.len() >= 6)
             .flat_map(|value| secret_redaction_variants(value.as_str()))
             .collect();
+        drop(captured);
         if self.fallback_process_env {
             for key in KNOWN_ENV_SECRET_KEYS {
                 if let Ok(value) = std::env::var(key)
@@ -618,12 +705,18 @@ impl SecretScope {
     /// suppresses the fallback instead of leaking it.
     #[must_use]
     pub fn contains_secret_bytes(&self, haystack: &[u8]) -> bool {
-        if self
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = self
             .entries
             .values()
             .chain(self.file_entries.values())
-            .any(|value| secret_value_occurs(haystack, value.as_str()))
-        {
+            .chain(captured.values())
+            .any(|value| secret_value_occurs(haystack, value.as_str()));
+        drop(captured);
+        if stored {
             return true;
         }
         if !self.fallback_process_env {
@@ -655,6 +748,17 @@ impl SecretScope {
             buf.push_str(&quote_env_value(v));
             buf.push('\n');
         }
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (k, v) in captured.iter() {
+            buf.push_str(k);
+            buf.push('=');
+            buf.push_str(&quote_env_value(v));
+            buf.push('\n');
+        }
+        drop(captured);
         for (key, revision) in &self.revisions {
             buf.push_str(SECRET_REVISION_PREFIX);
             buf.push_str(key);
@@ -700,13 +804,19 @@ impl SecretScope {
     /// or the shadowed value's uncovered prefix could survive.
     #[must_use]
     pub fn redaction_values(&self) -> Vec<Zeroizing<String>> {
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut values: Vec<Zeroizing<String>> = self
             .entries
             .values()
             .chain(self.file_entries.values())
+            .chain(captured.values())
             .filter(|value| value.len() >= 6)
             .cloned()
             .collect();
+        drop(captured);
         values.sort_by(|left, right| {
             right
                 .len()
@@ -1812,6 +1922,51 @@ mod tests {
     }
 
     #[test]
+    fn captured_values_are_readable_redacted_and_persisted_to_the_env_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(&path, "EXISTING_KEY=keep-me\n");
+        let scope = super::SecretScope::load(&path, false).unwrap();
+        scope
+            .set_captured("CAPTURED_KEY", "captured-value-123")
+            .unwrap();
+
+        assert_eq!(
+            scope
+                .get("CAPTURED_KEY")
+                .as_ref()
+                .map(|value| value.as_str()),
+            Some("captured-value-123")
+        );
+        assert!(
+            scope
+                .redaction_values()
+                .iter()
+                .any(|value| { value.as_str() == "captured-value-123" })
+        );
+        assert_eq!(
+            scope.keys(),
+            vec!["CAPTURED_KEY".to_owned(), "EXISTING_KEY".to_owned()]
+        );
+
+        let reloaded = super::SecretScope::load(&path, false).unwrap();
+        assert_eq!(
+            reloaded
+                .get("CAPTURED_KEY")
+                .as_ref()
+                .map(|value| value.as_str()),
+            Some("captured-value-123")
+        );
+        assert_eq!(
+            reloaded
+                .get("EXISTING_KEY")
+                .as_ref()
+                .map(|value| value.as_str()),
+            Some("keep-me")
+        );
+    }
+
+    #[test]
     fn redaction_covers_short_percent_encoded_and_base64_variants() {
         let mut scope = super::SecretScope::in_memory();
         scope.set("SHORT_VALUE", "abcde").unwrap();
@@ -1848,6 +2003,51 @@ mod tests {
             clamped <= start,
             "split crossed an encoded secret at {start}"
         );
+    }
+
+    #[test]
+    fn captured_values_are_included_in_streaming_split_protection() {
+        const KEY: &str = "CAPTURED_STREAM_KEY";
+        const CAPTURED: &str = "captured-stream-secret-314159";
+
+        let scope = super::SecretScope::in_memory();
+        let prefix = &CAPTURED[..12];
+        assert_eq!(
+            scope.max_secret_variant_continuation(prefix),
+            None,
+            "nothing is stored before the capture"
+        );
+
+        scope.set_captured(KEY, CAPTURED).unwrap();
+
+        let continuation = scope
+            .max_secret_variant_continuation(prefix)
+            .expect("the captured value must guard a proper prefix");
+        assert!(
+            continuation >= CAPTURED.len() - prefix.len(),
+            "captured continuation was {continuation}"
+        );
+
+        let text = format!("prefix {CAPTURED} suffix");
+        let start = text.find(CAPTURED).unwrap();
+        let requested = start + 9;
+        assert_eq!(
+            scope.max_secret_variant_continuation(&text[start..requested]),
+            Some(CAPTURED.len() - 9),
+            "the arriving tail must include the remainder of the capture"
+        );
+        let clamped = scope.clamp_split_for_secrets(&text, requested);
+        assert_eq!(
+            clamped, start,
+            "the split must move to the start of the captured secret"
+        );
+        let (head, tail) = text.split_at(clamped);
+        let streamed = format!("{}{}", scope.redact(head), scope.redact(tail));
+        assert!(
+            !streamed.contains(CAPTURED),
+            "a captured value leaked across chunks: {streamed}"
+        );
+        assert_eq!(streamed, "prefix [REDACTED] suffix");
     }
 
     #[test]
@@ -2854,6 +3054,9 @@ mod tests {
                 file_entries: std::collections::BTreeMap::new(),
                 revisions: std::collections::BTreeMap::new(),
                 fallback_process_env: false,
+                captured: std::sync::Arc::new(std::sync::RwLock::new(
+                    std::collections::BTreeMap::new(),
+                )),
             };
             let save_err = scope_to_symlink.save_atomic().unwrap_err();
             assert!(

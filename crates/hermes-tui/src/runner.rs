@@ -18,7 +18,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use hermes_core::{AgentEvent, ApprovalChoice, HermesError, HermesResult};
+use hermes_core::{AgentEvent, ApprovalChoice, HermesError, HermesResult, is_steer_refusal};
 use hermes_security::Redactor;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -293,6 +293,7 @@ pub async fn run_interactive_tui(
     loop {
         let _ = drain_events_bounded(&mut state, &mut events, MAX_EVENTS_PER_FRAME);
         flush_pending_denials(&mut state, &driver).await;
+        flush_queued_next_prompts(&mut state, &driver).await;
         state.tick_spinner();
         terminal.draw(|frame| crate::render::render(frame, &state))?;
 
@@ -375,22 +376,19 @@ pub(crate) async fn dispatch_action(
             }
         }
         UiAction::Steer(prompt) => {
-            // A steer the running turn provably cannot take (it is past its
-            // last tool call, or is busy asking itself a follow-up question)
-            // used to be lost with an error banner. The text is the person's
-            // words, so it is queued as the next message instead - exactly as
-            // plain typing during steer mode already is.
+            // Only a provable turn-cannot-accept-steer refusal becomes the
+            // next message. Validation, capacity, and transport errors stay
+            // visible errors and never silently reissue the text as a prompt.
             if let Err(error) = driver.steer(prompt.clone()).await {
-                match driver.submit_prompt(prompt).await {
-                    Ok(()) => report_driver_notice(
+                if is_steer_refusal(&error) {
+                    state.queue_next_prompt(prompt);
+                    report_driver_notice(
                         state,
                         "info",
                         "Steer was not taken; queued as the next message.",
-                    ),
-                    Err(submit_error) => {
-                        report_driver_error(state, &error);
-                        report_driver_error(state, &submit_error);
-                    }
+                    );
+                } else {
+                    report_driver_error(state, &error);
                 }
             }
         }
@@ -519,6 +517,24 @@ pub(crate) async fn flush_pending_denials(state: &mut AppState, driver: &Arc<dyn
         {
             report_driver_error(state, &error);
         }
+    }
+}
+
+/// Submit the next prompt queued after a steer the active turn refused once
+/// that turn has ended.
+pub(crate) async fn flush_queued_next_prompts(state: &mut AppState, driver: &Arc<dyn TuiDriver>) {
+    if state.is_busy {
+        return;
+    }
+    while let Some(prompt) = state.take_next_prompt() {
+        if let Err(error) = driver.submit_prompt(prompt).await {
+            report_driver_error(state, &error);
+            state.is_busy = false;
+            continue;
+        }
+        state.is_busy = true;
+        state.auto_follow = true;
+        break;
     }
 }
 
@@ -757,8 +773,8 @@ mod tests {
                 .unwrap()
                 .push(format!("steer:{prompt}"));
             Box::pin(async {
-                Err(HermesError::Validation(
-                    "the turn can no longer take steering".to_owned(),
+                Err(hermes_core::steer_refusal_error(
+                    "the turn is past its last tool call",
                 ))
             })
         }
@@ -786,8 +802,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_steer_is_queued_as_the_next_message_instead_of_lost() {
+    async fn a_refused_steer_is_queued_as_the_next_message_until_the_turn_ends() {
         let mut state = notice_state();
+        state.is_busy = true;
         let driver = std::sync::Arc::new(RefusingSteerDriver {
             operations: std::sync::Mutex::new(Vec::new()),
         });
@@ -800,8 +817,24 @@ mod tests {
         )
         .await;
         assert!(!quit);
-        // The steer was refused and then the same words ran as the next
-        // message, so nothing the person typed was dropped.
+        // The refused steer is held for after the active turn; no prompt is
+        // blindly reissued while the turn still runs.
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec!["steer:also check the calendar".to_owned()]
+        );
+        assert!(state.has_queued_next_prompt());
+        flush_queued_next_prompts(&mut state, &dyn_driver).await;
+        assert_eq!(
+            *driver.operations.lock().unwrap(),
+            vec!["steer:also check the calendar".to_owned()]
+        );
+        state.apply_agent_event(AgentEvent::TurnCompleted {
+            session_id: SessionId("sess-1".to_owned()),
+            final_response: "done".to_owned(),
+            usage: hermes_core::TokenUsage::default(),
+        });
+        flush_queued_next_prompts(&mut state, &dyn_driver).await;
         assert_eq!(
             *driver.operations.lock().unwrap(),
             vec![
@@ -809,12 +842,75 @@ mod tests {
                 "submit:also check the calendar".to_owned(),
             ]
         );
+        assert!(!state.has_queued_next_prompt());
         let (level, message) = state.status_banner.clone().unwrap();
         assert_eq!(level, "info");
         assert!(
             message.contains("queued as the next message"),
             "expected a queued notice, got: {message}"
         );
+    }
+
+    struct GenericSteerErrorDriver {
+        submitted: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TuiDriver for GenericSteerErrorDriver {
+        fn submit_prompt(&self, prompt: String) -> DriverFuture<'_, ()> {
+            self.submitted.lock().unwrap().push(prompt);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn steer(&self, _prompt: String) -> DriverFuture<'_, ()> {
+            Box::pin(async {
+                Err(HermesError::Validation(
+                    "session already has queued steering instructions".to_owned(),
+                ))
+            })
+        }
+
+        fn cancel(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn new_session(&self) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn switch_session(&self, _session_id: String) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn respond_approval(&self, _choice: ApprovalChoice) -> DriverFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> DriverFuture<'_, TuiEventReceiver> {
+            let (_tx, rx) = mpsc::channel(1);
+            Box::pin(async move { Ok(rx) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generic_steer_error_is_not_requeued_as_a_prompt() {
+        let mut state = notice_state();
+        state.is_busy = true;
+        let driver = std::sync::Arc::new(GenericSteerErrorDriver {
+            submitted: std::sync::Mutex::new(Vec::new()),
+        });
+        let dyn_driver: std::sync::Arc<dyn TuiDriver> = driver.clone();
+
+        let quit = dispatch_action(
+            &mut state,
+            &dyn_driver,
+            UiAction::Steer("also check the calendar".to_owned()),
+        )
+        .await;
+        assert!(!quit);
+        assert!(!state.has_queued_next_prompt());
+        assert!(driver.submitted.lock().unwrap().is_empty());
+        let (level, _) = state.status_banner.clone().unwrap();
+        assert_eq!(level, "error");
     }
 
     #[tokio::test]
@@ -861,6 +957,7 @@ mod tests {
             command_preview: "rm -rf /tmp/a".to_owned(),
             risk: "high".to_owned(),
             reason: "destructive".to_owned(),
+            optional: false,
         });
         state.apply_agent_event(AgentEvent::ApprovalRequested {
             call_id: "call-current".to_owned(),
@@ -868,6 +965,7 @@ mod tests {
             command_preview: "rm -rf /tmp/b".to_owned(),
             risk: "high".to_owned(),
             reason: "destructive".to_owned(),
+            optional: false,
         });
 
         let driver = std::sync::Arc::new(QuitRecordingDriver::default());

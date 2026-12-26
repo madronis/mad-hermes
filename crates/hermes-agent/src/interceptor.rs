@@ -32,6 +32,8 @@ pub struct ApprovalRequest {
     pub allow_session: bool,
     /// Who may answer this approval and which chat raised it.
     pub audience: ApprovalAudience,
+    /// A job suggestion the person may dismiss by typing a message instead.
+    pub optional: bool,
 }
 
 impl ApprovalRequest {
@@ -56,6 +58,7 @@ impl ApprovalRequest {
             allow_always: false,
             allow_session: false,
             audience: ApprovalAudience::default(),
+            optional: false,
         }
     }
 
@@ -87,6 +90,13 @@ impl ApprovalRequest {
         self
     }
 
+    /// Mark this request as a job suggestion the person may type past.
+    #[must_use]
+    pub fn with_optional(mut self, optional: bool) -> Self {
+        self.optional = optional;
+        self
+    }
+
     /// The audience line to render on a card, empty for the default audience.
     #[must_use]
     pub fn audience_line(&self) -> String {
@@ -110,6 +120,7 @@ impl fmt::Debug for ApprovalRequest {
             .field("allow_always", &self.allow_always)
             .field("allow_session", &self.allow_session)
             .field("audience", &self.audience)
+            .field("optional", &self.optional)
             .finish()
     }
 }
@@ -136,6 +147,21 @@ pub trait ApprovalHandler: Send + Sync {
     #[must_use]
     fn is_automated(&self) -> bool {
         false
+    }
+
+    /// Whether this surface can answer an interactive skill secret prompt.
+    #[must_use]
+    fn answers_secret_prompts(&self) -> bool {
+        false
+    }
+
+    /// The interactive secret-capture callback this surface binds, if any.
+    ///
+    /// Agent builders bind it so a skill load missing a required variable can
+    /// ask the person for the value through the same interactive surface.
+    #[must_use]
+    fn secret_capture_callback(&self) -> Option<hermes_tools::trait_def::SecretCaptureCallback> {
+        None
     }
 }
 

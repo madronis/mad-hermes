@@ -5351,6 +5351,34 @@ mod driver_tests {
     }
 
     #[tokio::test]
+    async fn build_agent_classifies_non_interactive_runs_as_finite_without_a_callback() {
+        let home = tempdir().unwrap();
+        HermesConfig::default()
+            .save_atomic(&home.path().join("config.yaml"))
+            .unwrap();
+        let cli = Cli::try_parse_from(["hermes", "--home", home.path().to_str().unwrap(), "chat"])
+            .unwrap();
+        let environment = Environment::load(&cli).unwrap();
+        let runtime = environment.build_agent(&cli).await.unwrap();
+        assert_eq!(
+            runtime.agent.default_secret_prompt_run(),
+            Some(hermes_skills::SecretPromptRun::Finite)
+        );
+        assert!(
+            !runtime.agent.secret_capture_callback_bound(),
+            "a non-interactive builder binds no interactive secret callback"
+        );
+        let session = runtime
+            .agent
+            .new_session("finite classification", "cli")
+            .unwrap();
+        assert_eq!(
+            runtime.agent.secret_prompt_run_for(&session.id),
+            hermes_skills::SecretPromptRun::Finite
+        );
+    }
+
+    #[tokio::test]
     async fn driver_set_model_and_steer_delegate_to_agent_without_duplicate_failures() {
         let harness = DriverHarness::new();
         let driver = Arc::new(AgentTuiDriver::new(
@@ -6294,6 +6322,8 @@ mod provider_allowlist_tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 

@@ -3094,6 +3094,7 @@ mod tests {
             risk: RiskLevel::High,
             reason: "why\x1b\u{9b}\u{202E}\r\n".to_owned(),
             selected: 0,
+            optional: false,
         };
 
         let view = UiView::from_state(&state);
@@ -3197,6 +3198,7 @@ mod tests {
             risk: RiskLevel::High,
             reason: "destructive command".to_owned(),
             selected: DEFAULT_APPROVAL_SELECTION,
+            optional: false,
         };
         let view = UiView::from_state(&state);
         let lines = approval_modal_lines(&view, &palette, None);
@@ -3225,6 +3227,7 @@ mod tests {
             risk: RiskLevel::Critical,
             reason: long_reason,
             selected: DEFAULT_APPROVAL_SELECTION,
+            optional: false,
         };
         let mut view = UiView::from_state(&state);
         view.approval_selected = usize::MAX;

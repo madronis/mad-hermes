@@ -16,7 +16,7 @@
 //! a handle without a session cannot be keyed, so its budget stays fresh.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// Routine questions one chat may be asked before further offers stop.
 pub const ROUTINE_OFFER_MAX_ASKS: usize = 3;
@@ -31,6 +31,20 @@ pub struct RoutineOfferState {
     pub offered: bool,
     /// Routine questions asked so far.
     pub asked: usize,
+}
+
+/// The process-wide routine-offer budget every rebuilt chat handle shares.
+static SHARED_ROUTINE_OFFER_LEDGER: LazyLock<RoutineOfferLedger> =
+    LazyLock::new(RoutineOfferLedger::new);
+
+/// Return the process-wide routine-offer budget keyed by chat/session id.
+///
+/// A gateway rebuilds a chat's agent between messages, so the count must not
+/// live on one handle. Every turn and approval path consults this instance;
+/// compression rotates a chat's id through [`RoutineOfferLedger::rekey`].
+#[must_use]
+pub fn shared_routine_offer_ledger() -> &'static RoutineOfferLedger {
+    &SHARED_ROUTINE_OFFER_LEDGER
 }
 
 /// Per-session routine-offer state, shared by every handle serving the chat.
@@ -63,7 +77,7 @@ impl RoutineOfferLedger {
         if session_id.is_empty() {
             return RoutineOfferState::default();
         }
-        let mut inner = self.lock();
+        let inner = self.lock();
         inner.state_for(session_id)
     }
 
@@ -149,13 +163,9 @@ impl RoutineOfferState {
 }
 
 impl LedgerInner {
-    /// The chat's state, registering it when it is new.
-    fn state_for(&mut self, session_id: &str) -> RoutineOfferState {
-        if let Some(state) = self.states.get(session_id) {
-            return *state;
-        }
-        self.insert_state(session_id.to_owned(), RoutineOfferState::default());
-        RoutineOfferState::default()
+    /// The chat's state, defaulting fresh without mutating tracked entries.
+    fn state_for(&self, session_id: &str) -> RoutineOfferState {
+        self.states.get(session_id).copied().unwrap_or_default()
     }
 
     /// Set one chat's state, registering it as the newest tracked chat.
@@ -253,7 +263,7 @@ mod tests {
         // rekey onto the same id.
         ledger.rekey("missing", "elsewhere");
         ledger.rekey("new-id", "new-id");
-        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger.len(), 1);
     }
 
     #[test]
@@ -265,6 +275,19 @@ mod tests {
         assert_eq!(ledger.len(), 0);
         ledger.forget("");
         assert_eq!(ledger.len(), 0);
+    }
+
+    #[test]
+    fn the_shared_ledger_follows_a_chat_across_a_compression_id_rotation() {
+        let ledger = shared_routine_offer_ledger();
+        let old = "shared-routine-rotation-old";
+        let next = "shared-routine-rotation-new";
+        ledger.record_offer(old);
+        assert!(!ledger.should_offer(old));
+        ledger.rekey(old, next);
+        assert!(!ledger.should_offer(next));
+        assert!(ledger.should_offer(old));
+        ledger.forget(next);
     }
 
     #[test]

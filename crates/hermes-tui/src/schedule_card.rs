@@ -1394,7 +1394,7 @@ pub fn starts_message(key: &str, paged: bool) -> bool {
     }
     key.chars()
         .next()
-        .is_none_or(|ch| !(ch.is_ascii_digit() || (paged && ch.eq_ignore_ascii_case('v'))))
+        .is_none_or(|ch| !(ch.is_ascii_digit() || (paged && ch.eq_ignore_ascii_case(&'v'))))
 }
 
 /// An Enter this many milliseconds after a message was sent past the card is
@@ -1423,6 +1423,7 @@ pub fn overlay_blocks_composer(overlay_open: bool, optional: bool, composing: bo
 }
 
 /// One key as an open suggestion card sees it.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SuggestionKey<'a> {
     /// The text the key carries; a chunk paste may hold several characters.
@@ -1483,7 +1484,7 @@ pub enum SuggestionKeyRoute {
 /// never read as the card's answer. After the message is sent, an Enter
 /// inside [`REPEAT_ENTER_MS`] is a second press of the one that sent it and
 /// answers nothing. A required card keeps every key.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SuggestionKeyGate {
     passing: bool,
     wrote_at_ms: Option<u64>,

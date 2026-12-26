@@ -3528,10 +3528,13 @@ impl TelegramPoller {
             // turn, so a coordinator stop cancels the re-run promptly and the
             // retry restores the taken-back exchange.
             match self.agent.retry_last_turn(session_id, cancel_rx).await {
-                Ok(Some(retried)) => format!(
-                    "Retried the last exchange ({} messages removed):\n{}",
-                    retried.removed_rows, retried.output.content
-                ),
+                Ok(Some(retried)) => {
+                    crate::read_tracking::reset_read_tracking(&self.store, session_id.as_str());
+                    format!(
+                        "Retried the last exchange ({} messages removed):\n{}",
+                        retried.removed_rows, retried.output.content
+                    )
+                }
                 Ok(None) => "No user exchange is available to retry.".to_owned(),
                 Err(HermesError::Conflict(_)) => RETRY_BUSY_NOTICE.to_owned(),
                 Err(HermesError::NotFound(_)) => "Session or exchange not found.".to_owned(),
@@ -8915,6 +8918,7 @@ mod tests {
             command_preview: "rm -rf /tmp/x".to_owned(),
             reason: "dangerous".to_owned(),
             risk: "high".to_owned(),
+            optional: false,
         })
         .await
         .unwrap();
@@ -9748,6 +9752,7 @@ mod tests {
             command_preview: "echo hi".to_owned(),
             reason: "test".to_owned(),
             risk: "high".to_owned(),
+            optional: false,
         })
         .await
         .unwrap();
@@ -10175,6 +10180,7 @@ mod tests {
             command_preview: "echo ok".to_owned(),
             reason: "needs review".to_owned(),
             risk: "high".to_owned(),
+            optional: false,
         })
         .await
         .unwrap();
@@ -10253,6 +10259,7 @@ mod tests {
             command_preview: "echo hi".to_owned(),
             reason: "test".to_owned(),
             risk: "high".to_owned(),
+            optional: false,
         })
         .await
         .unwrap();

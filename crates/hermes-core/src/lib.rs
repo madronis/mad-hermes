@@ -63,7 +63,9 @@ pub use effect_fence::{
 pub use elision::{
     DEFAULT_RESULT_SIZE_CHARS, elide_long_bytes, elide_long_text, truncation_notice,
 };
-pub use error::{HermesError, HermesResult};
+pub use error::{
+    HermesError, HermesResult, STEER_REFUSAL_MARKER, is_steer_refusal, steer_refusal_error,
+};
 pub use i18n::{I18nCatalog, normalize_language};
 pub use paths::{
     DEFAULT_PROFILE, HermesHome, ensure_private_dir, open_regular_nofollow, validate_profile_name,
