@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -341,7 +341,7 @@ impl SecretScope {
                     };
                     let key = validate_env_key(k.trim())?;
                     let val = unquote_env_value(v.trim());
-                    entries.insert(key, Zeroizing::new(val));
+                    entries.insert(key, val);
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -488,14 +488,26 @@ impl SecretScope {
     /// Insert or update a secret value in memory, advancing its revision.
     pub fn set(&mut self, key: &str, value: impl Into<String>) -> HermesResult<()> {
         let key = validate_env_key(key)?;
-        let value = value.into();
+        self.set_zeroizing(key, Zeroizing::new(value.into()))
+    }
+
+    /// Insert one key and zeroizing value after validating its contents.
+    ///
+    /// NUL bytes are rejected before any in-memory entry is changed, matching
+    /// the validation contract of [`Self::set`] and keeping invalid values out
+    /// of the backing `.env` file.
+    fn set_zeroizing(&mut self, key: String, value: Zeroizing<String>) -> HermesResult<()> {
         if value.contains('\0') {
             return Err(HermesError::Validation(format!(
                 "secret value for '{key}' must not contain NUL bytes"
             )));
         }
+        self.captured
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
         self.file_entries.remove(&key);
-        self.entries.insert(key.clone(), Zeroizing::new(value));
+        self.entries.insert(key.clone(), value);
         self.advance_revision(&key);
         Ok(())
     }
@@ -508,7 +520,7 @@ impl SecretScope {
     /// method only reports validation and storage errors by key.
     pub fn set_captured(&self, key: &str, value: impl Into<String>) -> HermesResult<()> {
         let key = validate_env_key(key)?;
-        let value = value.into();
+        let value = Zeroizing::new(value.into());
         if value.trim().is_empty() {
             return Ok(());
         }
@@ -520,14 +532,14 @@ impl SecretScope {
         if let Some(path) = self.path.clone() {
             let persisted = value.clone();
             Self::mutate_locked(&path, self.fallback_process_env, |scope| {
-                scope.set(&key, persisted)?;
+                scope.set_zeroizing(key.clone(), persisted)?;
                 Ok((true, ()))
             })?;
         }
         self.captured
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, Zeroizing::new(value));
+            .insert(key, value);
         Ok(())
     }
 
@@ -604,7 +616,7 @@ impl SecretScope {
         }
         let from_process_env = KNOWN_ENV_SECRET_KEYS
             .iter()
-            .filter_map(|key| std::env::var(key).ok())
+            .filter_map(|key| std::env::var(key).ok().map(Zeroizing::new))
             .filter(|value| value.len() >= 6)
             .flat_map(|value| secret_redaction_variants(&value))
             .map(|variant| variant.len())
@@ -668,7 +680,7 @@ impl SecretScope {
             .captured
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut values: Vec<String> = self
+        let mut values: Vec<Zeroizing<String>> = self
             .entries
             .values()
             .chain(self.file_entries.values())
@@ -679,7 +691,7 @@ impl SecretScope {
         drop(captured);
         if self.fallback_process_env {
             for key in KNOWN_ENV_SECRET_KEYS {
-                if let Ok(value) = std::env::var(key)
+                if let Ok(value) = std::env::var(key).map(Zeroizing::new)
                     && value.len() >= 6
                 {
                     values.extend(secret_redaction_variants(&value));
@@ -728,12 +740,13 @@ impl SecretScope {
         })
     }
 
-    /// Persist only persistent entries atomically to the owning `.env` file with `0600` permissions.
+    /// Persist effective persistent entries atomically to the owning `.env` file with `0600` permissions.
     ///
     /// The temporary file is created directly with owner-only `0600` permissions
     /// (via [`std::fs::OpenOptions::create_new`] plus `mode(0o600)` on Unix) before
     /// any secret bytes are written, eliminating the `0644 -> 0600` umask race of
-    /// create-then-chmod, and then renamed over the `.env` path.
+    /// create-then-chmod. File contents are synced before the rename, and the
+    /// parent directory is synced on Unix after publication.
     pub fn save_atomic(&self) -> HermesResult<()> {
         let Some(path) = &self.path else {
             return Err(HermesError::Config(
@@ -741,17 +754,21 @@ impl SecretScope {
             ));
         };
         self.validate_stored_telegram_chat_allowlist()?;
+        let captured = self
+            .captured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut buf = Zeroizing::new(String::new());
-        for (k, v) in &self.entries {
+        for (k, v) in self
+            .entries
+            .iter()
+            .filter(|(key, _)| !captured.contains_key(*key))
+        {
             buf.push_str(k);
             buf.push('=');
             buf.push_str(&quote_env_value(v));
             buf.push('\n');
         }
-        let captured = self
-            .captured
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (k, v) in captured.iter() {
             buf.push_str(k);
             buf.push('=');
@@ -788,10 +805,25 @@ impl SecretScope {
             crate::paths::ensure_private_dir(parent)?;
         }
         let tmp = path.with_extension(format!("env.tmp.{}", uuid::Uuid::new_v4()));
-        crate::paths::write_private_new(&tmp, buf.as_bytes())?;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp)?;
         let mut guard = crate::paths::TempFileGuard::new(&tmp);
+        file.write_all(buf.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, path)?;
         guard.disarm();
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -851,22 +883,22 @@ impl SecretScope {
     /// them with matches from other detectors before rendering replacements.
     #[must_use]
     pub fn redaction_spans(&self, text: &str) -> Vec<(usize, usize)> {
-        self.redaction_spans_with_env(text, |key| std::env::var(key).ok())
+        self.redaction_spans_with_env(text, |key| std::env::var(key).ok().map(Zeroizing::new))
     }
 
     #[cfg(test)]
     fn redact_with_env<F>(&self, text: &str, env: F) -> String
     where
-        F: Fn(&str) -> Option<String>,
+        F: Fn(&str) -> Option<Zeroizing<String>>,
     {
         redact_spans(text, &self.redaction_spans_with_env(text, env))
     }
 
     fn redaction_spans_with_env<F>(&self, text: &str, env: F) -> Vec<(usize, usize)>
     where
-        F: Fn(&str) -> Option<String>,
+        F: Fn(&str) -> Option<Zeroizing<String>>,
     {
-        let mut values: Vec<String> = self
+        let mut values: Vec<Zeroizing<String>> = self
             .redaction_values()
             .into_iter()
             .flat_map(|value| secret_redaction_variants(value.as_str()))
@@ -880,8 +912,13 @@ impl SecretScope {
                 }
             }
         }
-        values.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-        values.dedup();
+        values.sort_by(|left, right| {
+            right
+                .len()
+                .cmp(&left.len())
+                .then_with(|| left.as_str().cmp(right.as_str()))
+        });
+        values.dedup_by(|left, right| left.as_str() == right.as_str());
         secret_redaction_spans(text, &values)
     }
 }
@@ -891,7 +928,7 @@ impl SecretScope {
 /// Overlapping occurrences coalesce into clusters during scanning, bounding the
 /// collected spans by the number of separated match clusters rather than by the
 /// number of byte offsets. The returned spans are sorted by start and end.
-fn secret_redaction_spans(text: &str, values: &[String]) -> Vec<(usize, usize)> {
+fn secret_redaction_spans(text: &str, values: &[Zeroizing<String>]) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for value in values {
         if value.is_empty() {
@@ -971,65 +1008,35 @@ fn redact_spans(text: &str, spans: &[(usize, usize)]) -> String {
 
 /// Move `split` left when `secret` would otherwise be bisected by it.
 ///
-/// The scan uses a prefix table so overlapping complete matches are detected,
-/// and it retains the longest prefix of `secret` that is a suffix of `text` to
-/// cover a value that is still arriving.
+/// Overlapping complete matches are detected without allocating a prefix table,
+/// and the longest prefix of `secret` that is a suffix of `text` covers a value
+/// that is still arriving.
 fn clamp_split_for_secret(text: &str, secret: &str, split: &mut usize) {
-    let haystack = text.as_bytes();
-    let needle = secret.as_bytes();
-    if needle.is_empty() {
+    if secret.is_empty() {
         return;
     }
 
-    let mut prefix = vec![0_usize; needle.len()];
-    let mut border = 0_usize;
-    for index in 1..needle.len() {
-        while border > 0 && needle[index] != needle[border] {
-            border = prefix[border - 1];
+    let mut cursor = 0_usize;
+    while let Some(found) = text.get(cursor..).and_then(|rest| rest.find(secret)) {
+        let start = cursor + found;
+        let Some(end) = start.checked_add(secret.len()) else {
+            break;
+        };
+        if start < *split && end > *split {
+            *split = start;
         }
-        if needle[index] == needle[border] {
-            border += 1;
-        }
-        prefix[index] = border;
+        let advance = text[start..].chars().next().map_or(1, char::len_utf8);
+        cursor = start.saturating_add(advance);
     }
 
-    let mut matched = 0_usize;
-    for (index, byte) in haystack.iter().copied().enumerate() {
-        while matched > 0 && byte != needle[matched] {
-            matched = prefix[matched - 1];
-        }
-        if byte == needle[matched] {
-            matched += 1;
-        }
-        if matched == needle.len() {
-            let end = index + 1;
-            if let Some(start) = end.checked_sub(needle.len()) {
-                let start = text.floor_char_boundary(start);
-                if start < *split && end > *split {
-                    *split = (*split).min(start);
-                }
-            }
-            if end < haystack.len() {
-                matched = prefix[matched - 1];
-            }
-        }
-    }
-
-    if matched == 0 {
-        return;
-    }
-    let Some(candidate) = haystack.len().checked_sub(matched) else {
-        return;
-    };
-    let candidate = text.floor_char_boundary(candidate);
-    if candidate >= *split {
-        return;
-    }
-    let Some(suffix) = text.get(candidate..) else {
-        return;
-    };
-    if !suffix.is_empty() && suffix.len() <= secret.len() && secret.starts_with(suffix) {
-        *split = (*split).min(candidate);
+    let candidate = text.char_indices().find_map(|(index, _)| {
+        let suffix = text.get(index..)?;
+        (suffix.len() <= secret.len() && secret.starts_with(suffix)).then_some(index)
+    });
+    if let Some(candidate) = candidate
+        && candidate < *split
+    {
+        *split = candidate;
     }
 }
 
@@ -1044,13 +1051,13 @@ fn secret_value_occurs(haystack: &[u8], secret: &str) -> bool {
 ///
 /// Variants are ordered longest-first so redaction cannot leave a shorter
 /// encoded prefix behind after a longer match has already been replaced.
-fn secret_redaction_variants(secret: &str) -> Vec<String> {
+fn secret_redaction_variants(secret: &str) -> Vec<Zeroizing<String>> {
     if secret.is_empty() {
         return Vec::new();
     }
 
     let mut variants = Vec::with_capacity(7);
-    variants.push(secret.to_owned());
+    variants.push(Zeroizing::new(secret.to_owned()));
     variants.push(percent_encode_secret(secret, true));
     variants.push(percent_encode_secret(secret, false));
     variants.extend([
@@ -1060,16 +1067,21 @@ fn secret_redaction_variants(secret: &str) -> Vec<String> {
         base64_encode_secret(secret, true, false),
     ]);
 
-    variants.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-    variants.dedup();
+    variants.sort_by(|left, right| {
+        right
+            .len()
+            .cmp(&left.len())
+            .then_with(|| left.as_str().cmp(right.as_str()))
+    });
+    variants.dedup_by(|left, right| left.as_str() == right.as_str());
     variants
 }
 
-fn percent_encode_secret(value: &str, uppercase: bool) -> String {
+fn percent_encode_secret(value: &str, uppercase: bool) -> Zeroizing<String> {
     const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
     const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
     let hex = if uppercase { UPPER_HEX } else { LOWER_HEX };
-    let mut encoded = String::with_capacity(value.len());
+    let mut encoded = Zeroizing::new(String::with_capacity(value.len()));
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             encoded.push(char::from(byte));
@@ -1082,18 +1094,18 @@ fn percent_encode_secret(value: &str, uppercase: bool) -> String {
     encoded
 }
 
-fn base64_encode_secret(value: &str, url_safe: bool, padding: bool) -> String {
+fn base64_encode_secret(value: &str, url_safe: bool, padding: bool) -> Zeroizing<String> {
     const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let table = if url_safe { URL_SAFE } else { STANDARD };
     let bytes = value.as_bytes();
-    let mut encoded = String::with_capacity(
+    let mut encoded = Zeroizing::new(String::with_capacity(
         bytes
             .len()
             .saturating_mul(4)
             .saturating_div(3)
             .saturating_add(4),
-    );
+    ));
 
     for chunk in bytes.chunks(3) {
         let Some((&first, rest)) = chunk.split_first() else {
@@ -1383,7 +1395,7 @@ impl SecretStore for ScopeBoundSecretStore {
                 "secret '{key}' changed before the edit; re-read it before saving"
             )));
         }
-        next.set(&key, value.as_str())?;
+        next.set_zeroizing(key.clone(), value)?;
         let new_revision = next.current_revision(&key);
         persist_mutation(&next, "set", &key)?;
         *scope = next;
@@ -1832,14 +1844,14 @@ fn validate_env_key(raw: &str) -> HermesResult<String> {
     Ok(raw.to_owned())
 }
 
-fn unquote_env_value(raw: &str) -> String {
+fn unquote_env_value(raw: &str) -> Zeroizing<String> {
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
         return unescape_env_value(&raw[1..raw.len() - 1]);
     }
     if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
-        return raw[1..raw.len() - 1].to_owned();
+        return Zeroizing::new(raw[1..raw.len() - 1].to_owned());
     }
-    raw.to_owned()
+    Zeroizing::new(raw.to_owned())
 }
 
 /// Unescape a quoted `.env` value in a single left-to-right character pass.
@@ -1848,8 +1860,8 @@ fn unquote_env_value(raw: &str) -> String {
 /// `\"` -> `"`. Any other sequence is preserved verbatim. A single pass means a
 /// literal `\\n` (escaped backslash followed by `n`) correctly yields the two
 /// characters `\n` instead of an escaped-backslash-plus-newline.
-fn unescape_env_value(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len());
+fn unescape_env_value(inner: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(inner.len()));
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
@@ -1871,21 +1883,28 @@ fn unescape_env_value(inner: &str) -> String {
     out
 }
 
-fn quote_env_value(raw: &str) -> String {
-    if raw
+fn quote_env_value(raw: &str) -> Zeroizing<String> {
+    let quoted = raw
         .chars()
-        .any(|ch| ch.is_whitespace() || matches!(ch, '#' | '"' | '\'' | '$' | '\\'))
-    {
-        let escaped = raw
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
-        format!("\"{escaped}\"")
-    } else {
-        raw.to_owned()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '#' | '"' | '\'' | '$' | '\\'));
+    let mut encoded = Zeroizing::new(String::with_capacity(raw.len().saturating_add(2)));
+    if quoted {
+        encoded.push('"');
     }
+    for ch in raw.chars() {
+        match ch {
+            '\\' => encoded.push_str("\\\\"),
+            '"' => encoded.push_str("\\\""),
+            '\n' => encoded.push_str("\\n"),
+            '\r' => encoded.push_str("\\r"),
+            '\t' => encoded.push_str("\\t"),
+            other => encoded.push(other),
+        }
+    }
+    if quoted {
+        encoded.push('"');
+    }
+    encoded
 }
 
 #[cfg(test)]
@@ -2051,17 +2070,86 @@ mod tests {
     }
 
     #[test]
+    fn set_replaces_captured_values_and_preserves_explicit_empty() {
+        const KEY: &str = "ROTATION_KEY";
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(&path, "ROTATION_KEY=before\n");
+        let mut scope = super::SecretScope::load(&path, false).unwrap();
+        let assignments = |contents: &str| {
+            contents
+                .lines()
+                .filter(|line| line.starts_with("ROTATION_KEY="))
+                .collect::<Vec<_>>()
+        };
+
+        scope.set_captured(KEY, "captured-value").unwrap();
+        scope.save_atomic().unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(assignments(&on_disk), ["ROTATION_KEY=captured-value"]);
+
+        scope.set(KEY, "rotated-value").unwrap();
+        assert_eq!(scope.get(KEY).unwrap().as_str(), "rotated-value");
+        assert_eq!(
+            scope.get_respecting_empty(KEY).unwrap().as_str(),
+            "rotated-value"
+        );
+        scope.save_atomic().unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(assignments(&on_disk), ["ROTATION_KEY=rotated-value"]);
+        assert_eq!(
+            super::SecretScope::load(&path, false)
+                .unwrap()
+                .get(KEY)
+                .unwrap()
+                .as_str(),
+            "rotated-value"
+        );
+
+        scope.set(KEY, "").unwrap();
+        assert!(scope.get(KEY).is_none());
+        assert_eq!(scope.get_respecting_empty(KEY).unwrap().as_str(), "");
+        scope.save_atomic().unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(assignments(&on_disk), ["ROTATION_KEY="]);
+        let reloaded = super::SecretScope::load(&path, false).unwrap();
+        assert!(reloaded.get(KEY).is_none());
+        assert_eq!(reloaded.get_respecting_empty(KEY).unwrap().as_str(), "");
+    }
+
+    #[test]
+    fn split_clamping_covers_overlapping_matches_and_trailing_prefixes() {
+        let mut split = 4_usize;
+        super::clamp_split_for_secret("aaaaa", "aaaa", &mut split);
+        assert_eq!(split, 1);
+
+        let mut split = 6_usize;
+        super::clamp_split_for_secret("xxaaaa", "aaaaaa", &mut split);
+        assert_eq!(split, 2);
+
+        let mut split = 4_usize;
+        super::clamp_split_for_secret("plain", "different", &mut split);
+        assert_eq!(split, 4);
+    }
+
+    #[test]
     fn base64_encoding_matches_standard_vectors() {
         assert_eq!(
-            super::base64_encode_secret("base64-secret", false, true),
+            super::base64_encode_secret("base64-secret", false, true).as_str(),
             "YmFzZTY0LXNlY3JldA=="
         );
         assert_eq!(
-            super::base64_encode_secret("base64-secret", false, false),
+            super::base64_encode_secret("base64-secret", false, false).as_str(),
             "YmFzZTY0LXNlY3JldA"
         );
-        assert_eq!(super::base64_encode_secret("~~~", false, true), "fn5+");
-        assert_eq!(super::base64_encode_secret("~~~", true, true), "fn5-");
+        assert_eq!(
+            super::base64_encode_secret("~~~", false, true).as_str(),
+            "fn5+"
+        );
+        assert_eq!(
+            super::base64_encode_secret("~~~", true, true).as_str(),
+            "fn5-"
+        );
     }
 
     #[test]
@@ -2412,7 +2500,8 @@ mod tests {
         let path = directory.path().join(".env");
         let input = "provider output: synthetic-hindsight-secret";
         let env = |key: &str| {
-            (key == "HINDSIGHT_LLM_API_KEY").then(|| "synthetic-hindsight-secret".to_owned())
+            (key == "HINDSIGHT_LLM_API_KEY")
+                .then(|| super::Zeroizing::new("synthetic-hindsight-secret".to_owned()))
         };
 
         let fallback = super::SecretScope::load_with_file_env(&path, true, |_| None).unwrap();
@@ -2640,6 +2729,51 @@ mod tests {
         let debug = format!("{bound:?}");
         assert!(!debug.contains("local-secret"), "{debug}");
         assert!(debug.contains("LOCAL_KEY"), "{debug}");
+    }
+
+    #[test]
+    fn secret_store_writes_reject_nul_values_without_touching_the_env_file() {
+        use super::{HermesError, LocalSecretStore, SecretLevel, SecretStore};
+        use zeroize::Zeroizing;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".env");
+        write_test_env(&path, "EXISTING_KEY=keep-me\n");
+        let before = std::fs::read(&path).unwrap();
+        let store = LocalSecretStore::load(&path).unwrap();
+
+        let error = store
+            .set(
+                "NUL_KEY",
+                Zeroizing::new("prefix\0suffix".to_owned()),
+                SecretLevel::Agent,
+            )
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Validation(_)));
+        assert!(error.to_string().contains("must not contain NUL bytes"));
+        assert!(!error.to_string().contains("prefix"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(store.get("NUL_KEY").unwrap().is_none());
+
+        let error = store
+            .set_with_revision(
+                "NUL_KEY",
+                Zeroizing::new("prefix\0suffix".to_owned()),
+                SecretLevel::Agent,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Validation(_)));
+        assert!(error.to_string().contains("must not contain NUL bytes"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(store.get("NUL_KEY").unwrap().is_none());
+
+        let reopened = LocalSecretStore::load(&path).unwrap();
+        assert!(reopened.get("NUL_KEY").unwrap().is_none());
+        assert_eq!(
+            reopened.get("EXISTING_KEY").unwrap().unwrap().as_str(),
+            "keep-me"
+        );
     }
 
     #[test]
@@ -3020,7 +3154,7 @@ mod tests {
             "line1\rline2\\end"
         );
         assert_eq!(
-            unquote_env_value(&quote_env_value("a\rb\nc\\d\te")),
+            unquote_env_value(&quote_env_value("a\rb\nc\\d\te")).as_str(),
             "a\rb\nc\\d\te"
         );
 
@@ -3081,8 +3215,11 @@ mod tests {
         use zeroize::Zeroizing;
 
         // Single-quoted values are verbatim; double-quoted values unescape.
-        assert_eq!(unquote_env_value(r#"'a\nb\"c\\d'"#), r#"a\nb\"c\\d"#);
-        assert_eq!(unquote_env_value(r#""a\nb\"c\\d""#), "a\nb\"c\\d");
+        assert_eq!(
+            unquote_env_value(r#"'a\nb\"c\\d'"#).as_str(),
+            r#"a\nb\"c\\d"#
+        );
+        assert_eq!(unquote_env_value(r#""a\nb\"c\\d""#).as_str(), "a\nb\"c\\d");
 
         let dir = tempfile::tempdir().unwrap();
         let env_path = dir.path().join(".env");

@@ -377,32 +377,49 @@ fn newline_quoted_end(input: &str) -> Option<usize> {
         Some(b'\'') => b'\'',
         _ => return None,
     };
-    let after_quote = input.get(1..)?;
-    let newline_len = if after_quote.starts_with("\r\n") {
-        2
-    } else if after_quote.starts_with('\r') || after_quote.starts_with('\n') {
-        1
-    } else {
-        return None;
+    let mut opening_end = 1_usize;
+    let content_start = loop {
+        match input.as_bytes().get(opening_end) {
+            Some(&b'\\') => {
+                opening_end = opening_end.saturating_add(1);
+                if opening_end < input.len() {
+                    opening_end = opening_end.saturating_add(character_len(input, opening_end));
+                }
+            }
+            Some(&byte) if byte == quote => return None,
+            Some(&b'\r' | &b'\n') => {
+                let newline_len = usize::from(
+                    input.as_bytes().get(opening_end) == Some(&b'\r')
+                        && input.as_bytes().get(opening_end + 1) == Some(&b'\n'),
+                ) + 1;
+                break opening_end.saturating_add(newline_len);
+            }
+            Some(_) => opening_end = opening_end.saturating_add(character_len(input, opening_end)),
+            None => return None,
+        }
     };
-    let content_start = 1 + newline_len;
-    let end = line_end(input, content_start);
-    // A complete source statement (`let tenant = "visible";`) after the newline
-    // is program text following an unterminated value, not the value itself;
-    // bailing out before the quote scan keeps the line's quoted literals from
-    // being mistaken for the value's closing quote.
+    let first_content_line_end = line_end(input, content_start);
+    // A complete source statement (`let tenant = "visible";`) on the first
+    // content line is program text following an unterminated value, not the
+    // value itself; bailing out before the quote scan keeps that line's quoted
+    // literals from being mistaken for the value's closing quote. Later lines
+    // are always scanned so a multiline secret cannot hide its closing quote or
+    // leak a suffix after the first content line.
     if input
-        .get(content_start..end)
-        .is_some_and(|line| complete_source_statement(line, quote))
+        .get(1..opening_end)
+        .is_none_or(|line| line.trim().is_empty())
+        && input
+            .get(content_start..first_content_line_end)
+            .is_some_and(|line| complete_source_statement(line, quote))
     {
         return None;
     }
     let mut cursor = content_start;
-    while cursor < end {
+    while cursor < input.len() {
         match input.as_bytes().get(cursor) {
             Some(&b'\\') => {
                 cursor = cursor.saturating_add(1);
-                if cursor < end {
+                if cursor < input.len() {
                     cursor = cursor.saturating_add(character_len(input, cursor));
                 }
             }
@@ -411,7 +428,7 @@ fn newline_quoted_end(input: &str) -> Option<usize> {
             None => break,
         }
     }
-    Some(end)
+    Some(input.len())
 }
 
 fn multiline_assignment_end(input: &str) -> Option<usize> {
@@ -966,10 +983,7 @@ mod tests {
     fn unterminated_quoted_assignment_values_fail_closed() {
         let cases = [
             (r#"password="secret with spaces"#, "password=[REDACTED]"),
-            (
-                "token='secret with spaces\nnext=ok",
-                "token=[REDACTED]\nnext=ok",
-            ),
+            ("token='secret with spaces\nnext=ok", "token=[REDACTED]"),
         ];
 
         for (input, expected) in cases {
@@ -1027,10 +1041,12 @@ mod tests {
     }
 
     #[test]
-    fn escaped_carriage_return_does_not_cross_quoted_value_boundary() {
+    fn escaped_carriage_returns_and_quotes_keep_value_bytes_in_scope() {
+        // An escaped CR alone does not start a multiline value. A real LF after
+        // it does, and the unterminated value is redacted through end of input.
         let cases = [
             ("password=\"abc\\\rnext=ok", "password=[REDACTED]\rnext=ok"),
-            ("token='abc\\\r\nnext=ok", "token=[REDACTED]\r\nnext=ok"),
+            ("token='abc\\\r\nnext=ok", "token=[REDACTED]"),
             ("password=\"abc\\\"def\"", "password=[REDACTED]"),
         ];
 
@@ -1736,12 +1752,12 @@ mod tests {
     }
 
     #[test]
-    fn unterminated_newline_quotes_redact_the_secret_value_line() {
+    fn unterminated_newline_quotes_fail_closed_through_end_of_input() {
         let cases = [
             ("password = \"\nUNKNOWN_SECRET", "password = [REDACTED]"),
             (
                 "password = \"\r\nUNKNOWN_SECRET\r\nnext=ok",
-                "password = [REDACTED]\r\nnext=ok",
+                "password = [REDACTED]",
             ),
         ];
 
