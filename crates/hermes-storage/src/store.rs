@@ -1910,8 +1910,11 @@ impl StateStore {
     ///
     /// The watcher shares one thread across every profile, so this connection
     /// uses a real SQLite busy timeout of `busy_timeout` (never the writer's
-    /// multi-second default) and never falls back to the writer lock. A busy
-    /// or unavailable snapshot returns an error the watcher classifies.
+    /// multi-second default) and never falls back to the writer lock. On a
+    /// WAL store the reader observes the last committed snapshot without
+    /// waiting for a writer; on a rollback-journal store the same timeout
+    /// bounds any SHARED-lock wait. A busy or unavailable snapshot returns an
+    /// error the watcher classifies.
     pub fn list_sessions_watch_snapshot(
         &self,
         limit: usize,
@@ -5690,6 +5693,11 @@ impl StateStore {
 
     /// Open the watcher's strictly read-only snapshot connection with a real
     /// bounded busy timeout and no writer fallback.
+    ///
+    /// A WAL reader takes the last committed snapshot even while another
+    /// connection holds an exclusive write transaction; a rollback-journal
+    /// reader waits at most `busy_timeout` for its SHARED lock. Neither path
+    /// ever touches the writer connection.
     fn watch_snapshot_connection(
         &self,
         busy_timeout: std::time::Duration,
@@ -14368,6 +14376,18 @@ mod tests {
         let database = directory.path().join("watch-timeout.db");
         let store = StateStore::open(&database)?;
         seed_snapshot_session(&store, "root", None, TokenUsage::default())?;
+
+        // WAL readers take the last committed snapshot even while another
+        // connection holds an exclusive write transaction, so a WAL fixture
+        // cannot exercise the bounded busy timeout. The upstream watcher
+        // fixture used a rollback-journal database; switch this store to that
+        // journal mode so the reader's SHARED lock really waits (and fails)
+        // within the watcher's 50 ms budget.
+        let mode: String = store
+            .lock()?
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .storage()?;
+        assert_eq!(mode, "delete", "fixture must use rollback journal mode");
 
         let lock = Connection::open(&database).storage()?;
         lock.execute_batch("BEGIN EXCLUSIVE").storage()?;

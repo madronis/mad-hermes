@@ -17,17 +17,19 @@ use hermes_skills::SkillViewDedup;
 use hermes_storage::StateStore;
 
 /// The stored ids one conversation ran under: the session plus every ancestor
-/// segment it continues.
+/// segment recorded through its `parent_session_id` chain.
 ///
 /// A rotating compression moves a conversation to a new id while the rows it
 /// leaves behind keep the old one, and calls dispatched before the rotation
 /// stay stamped with the old id. A rewind can prune rows in any of those
-/// physical segments, so a read-tracking reset must cover them all. A store
-/// that cannot answer the lineage walk falls back to the id itself: the reset
-/// then covers exactly what the store could prove.
+/// physical segments, so a read-tracking reset must cover them all. The walk
+/// follows every stored parent link, not only verified compression links, and
+/// keeps a recorded parent id even when the parent row itself was pruned. A
+/// store that cannot answer the lineage walk falls back to the id itself: the
+/// reset then covers exactly what the store could prove.
 #[must_use]
 pub fn physical_segment_targets(store: &StateStore, session_id: &str) -> Vec<String> {
-    match store.session_compression_lineage(session_id) {
+    match store.session_physical_lineage(session_id) {
         Ok(lineage) if !lineage.is_empty() => lineage,
         _ => vec![session_id.to_owned()],
     }

@@ -959,6 +959,25 @@ impl StateStore {
         list_inflight_delegations_on(&connection)
     }
 
+    /// The stored ids of one conversation's physical segments: the session and
+    /// every ancestor recorded through its `parent_session_id` chain, tip
+    /// first.
+    ///
+    /// Unlike [`StateStore::session_compression_lineage`], this walk does not
+    /// require a parent to have ended with the durable `compression` stop
+    /// reason: a rewind can prune rows under any stored ancestor segment, and
+    /// a recorded parent link remains a segment id even when the parent row
+    /// itself was already pruned. The walk is bounded by
+    /// [`MAX_SESSION_LINEAGE_IDS`] and stops on a repeated id.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the read fails.
+    pub fn session_physical_lineage(&self, session_id: &str) -> HermesResult<Vec<String>> {
+        let connection = self.lock()?;
+        physical_lineage_on(&connection, session_id)
+    }
+
     /// The stored ids of one session's conversation: the session and the
     /// ancestors it continues through verified compression links (a rotating
     /// compression moves a conversation to a new id while calls dispatched
@@ -1116,6 +1135,34 @@ impl StateStore {
         let rows = self.list_finished_delegations(selectors, DELEGATION_OUTCOME_ROW_LIMIT, now)?;
         Ok(uncut_finished_calls(rows, &running))
     }
+}
+
+/// Walk recorded `parent_session_id` links without requiring a compression
+/// stop reason or the parent row itself to still exist.
+fn physical_lineage_on(connection: &Connection, session_id: &str) -> HermesResult<Vec<String>> {
+    let mut lineage = vec![session_id.to_owned()];
+    let mut current = session_id.to_owned();
+    while lineage.len() < MAX_SESSION_LINEAGE_IDS {
+        let parent = connection
+            .query_row(
+                "SELECT parent_session_id FROM sessions WHERE id = ?1",
+                params![current],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|error| storage_error(&error))?
+            .flatten();
+        let Some(parent) = parent else {
+            break;
+        };
+        let parent = parent.trim();
+        if parent.is_empty() || lineage.iter().any(|id| id == parent) {
+            break;
+        }
+        lineage.push(parent.to_owned());
+        parent.clone_into(&mut current);
+    }
+    Ok(lineage)
 }
 
 /// One lineage hop's minimal session columns.
