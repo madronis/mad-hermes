@@ -15,7 +15,7 @@ use hermes_core::{
 use hermes_security::Redactor;
 use serde::{Deserialize, Serialize};
 
-use crate::delegate_waves::{
+use crate::delegate_batch::{
     FanoutCallOutcome, FanoutTaskIdentity, FanoutTaskOutcome, FanoutTaskStatus,
     MAX_FANOUT_IDENTIFIER_BYTES, MAX_FANOUT_TEXT_CHARS,
 };
@@ -237,7 +237,7 @@ impl FanoutDispatchCards {
         Ok(true)
     }
 
-    /// Persist a scheduler-produced complete call in manifest order.
+    /// Persist a complete call in manifest order.
     pub fn record_call(
         &self,
         owner: &ReceiptOwner,
@@ -395,15 +395,12 @@ pub fn recover_fanout_unit(
             FanoutTaskOutcome {
                 task_index: index,
                 child_id: identity.child_id.clone(),
-                key: identity.key.clone(),
                 group: identity.group.clone(),
                 status: entry.status,
                 summary: entry.summary.clone(),
                 error: entry.error.clone(),
                 spend_micros: entry.spend_micros,
                 not_started: entry.not_started,
-                cancel_requested_by: None,
-                waiting_on_resume: false,
             },
         );
     }
@@ -436,18 +433,10 @@ fn validate_acceptance(
         )));
     }
     let mut indexes = BTreeSet::new();
-    let mut keys = BTreeSet::new();
     for task in tasks {
         if !indexes.insert(task.task_index) {
             return Err(HermesError::Validation(
                 "fan-out card task indexes must be unique".to_owned(),
-            ));
-        }
-        if let Some(key) = task.key.as_ref()
-            && !keys.insert(key)
-        {
-            return Err(HermesError::Validation(
-                "fan-out card task keys must be unique".to_owned(),
             ));
         }
     }
@@ -502,15 +491,12 @@ fn canonical_outcome(
     FanoutTaskOutcome {
         task_index: outcome.task_index,
         child_id: identity.child_id.clone(),
-        key: identity.key.clone(),
         group: identity.group.clone(),
         status: outcome.status,
         summary: outcome.summary.as_deref().map(redacted_text),
         error: outcome.error.as_deref().map(redacted_text),
         spend_micros: outcome.spend_micros,
         not_started: outcome.not_started,
-        cancel_requested_by: outcome.cancel_requested_by,
-        waiting_on_resume: outcome.waiting_on_resume,
     }
 }
 

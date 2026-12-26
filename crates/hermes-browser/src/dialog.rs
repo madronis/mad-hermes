@@ -1138,6 +1138,7 @@ mod tests {
         let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
         ToolContext {
             call_id: Some("dialog-test-call".to_owned()),
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: PathPolicy::new(root).unwrap(),
             approval: hermes_security::ApprovalEngine::new(ApprovalConfig {
@@ -1155,6 +1156,8 @@ mod tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 

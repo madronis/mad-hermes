@@ -422,7 +422,14 @@ impl SkillPendingStore {
         {
             return bound_preview_text(format!("## {gist}\n\n{notice}\n"));
         }
-        let diff = preview_op(manager, payload, &mut BTreeMap::new(), 0).text;
+        let diff = preview_op(
+            manager,
+            payload,
+            &mut BTreeMap::new(),
+            0,
+            &mut PreviewPatchHistory::default(),
+        )
+        .text;
         bound_preview_text(format!("## {gist}\n\n{diff}"))
     }
 
@@ -965,6 +972,135 @@ fn lenient_frontmatter_field(content: &str, field: &str) -> Option<String> {
 /// Per-skill staged file contents folded from earlier operations of a batch.
 type StagedFiles = BTreeMap<String, BTreeMap<String, String>>;
 
+/// Refusal shown when a same-batch patch would only match an unchanged twin
+/// of text an earlier operation replaced.
+const STALE_PATCH_MESSAGE: &str = "old_string is text that an earlier operation in this batch already replaced. The closest text left is a different passage, so it was not changed. Write old_string as the earlier operations leave the file, or combine both changes into one operation.";
+
+/// One earlier patch of a staged file: the anchor it replaced and the text
+/// that existed before it.
+struct PreviewPatch {
+    anchor: String,
+    before: String,
+}
+
+/// Per-file patch history across one previewed batch.
+///
+/// A later operation that reuses text an earlier anchor replaced must not
+/// preview a diff against a similar passage the batch never wrote.
+#[derive(Default)]
+struct PreviewPatchHistory {
+    entries: BTreeMap<(String, String), Vec<PreviewPatch>>,
+}
+
+impl PreviewPatchHistory {
+    fn stale_error(
+        &self,
+        name: &str,
+        label: &str,
+        content: &str,
+        old_text: &str,
+    ) -> Option<String> {
+        let entries = self.entries.get(&(name.to_owned(), label.to_owned()))?;
+        if !entries.iter().any(|entry| entry.anchor.contains(old_text)) {
+            return None;
+        }
+        let occurrences = content.matches(old_text).count();
+        if occurrences == 0 {
+            return Some(STALE_PATCH_MESSAGE.to_owned());
+        }
+        if occurrences > 1 {
+            return None;
+        }
+        let (start, matched) = content.match_indices(old_text).next()?;
+        let end = start.saturating_add(matched.len());
+        let left = content
+            .get(..start)
+            .and_then(|head| head.rfind('\n'))
+            .map_or(0, |index| index.saturating_add(1));
+        let search_from = start.max(end.saturating_sub(1));
+        let right = content.get(search_from..).map_or(content.len(), |tail| {
+            tail.find('\n')
+                .map_or(content.len(), |index| search_from.saturating_add(index))
+        });
+        let block = content.get(left..right)?.trim_end_matches('\r');
+        if block.is_empty() || (!old_text.contains('\n') && block.trim_end() != old_text.trim_end())
+        {
+            return None;
+        }
+        let needle = format!("\n{block}\n");
+        let unchanged_everywhere = entries
+            .iter()
+            .all(|entry| format!("\n{}\n", entry.before.replace("\r\n", "\n")).contains(&needle));
+        unchanged_everywhere.then(|| STALE_PATCH_MESSAGE.to_owned())
+    }
+
+    fn record(&mut self, name: &str, label: &str, anchor: &str, before: &str) {
+        self.entries
+            .entry((name.to_owned(), label.to_owned()))
+            .or_default()
+            .push(PreviewPatch {
+                anchor: anchor.to_owned(),
+                before: before.to_owned(),
+            });
+    }
+}
+
+/// One skill a staged operation resolved to.
+struct PreviewOwner {
+    path: PathBuf,
+    canonical: String,
+}
+
+/// Resolve an operation name the way the preview stages it.
+///
+/// A display name an earlier operation staged wins over the disk resolver, so
+/// transferring `name: oldalias` from one skill to another sends later
+/// operations to the skill that now owns it.
+fn resolve_preview_owner(
+    manager: &SkillManager,
+    name: &str,
+    labels: &BTreeMap<PathBuf, Option<String>>,
+    aliases: &mut BTreeMap<PathBuf, String>,
+) -> Option<PreviewOwner> {
+    if name.is_empty() {
+        return None;
+    }
+    if let Some((path, _)) = labels
+        .iter()
+        .find(|(_, label)| label.as_deref() == Some(name))
+    {
+        let canonical = aliases
+            .entry(path.clone())
+            .or_insert_with(|| name.to_owned())
+            .clone();
+        return Some(PreviewOwner {
+            path: path.clone(),
+            canonical,
+        });
+    }
+    let record = find_skill(manager, name)?;
+    let canonical = aliases
+        .entry(record.path.clone())
+        .or_insert_with(|| name.to_owned())
+        .clone();
+    Some(PreviewOwner {
+        path: record.path,
+        canonical,
+    })
+}
+
+/// Normalize a staged file label so `./references/x.md` and
+/// `references/x.md` fold into the same staged file.
+fn normalize_staged_label(label: &str) -> String {
+    let mut normalized = PathBuf::new();
+    for component in Path::new(label).components() {
+        if component != std::path::Component::CurDir {
+            normalized.push(component.as_os_str());
+        }
+    }
+    normalized.to_string_lossy().into_owned()
+}
+
 /// The preview text of one operation plus the action its staged folding uses,
 /// or `None` when the operation is rejected and must not contribute staged
 /// content for the operations after it.
@@ -980,6 +1116,7 @@ fn preview_op(
     payload: &PendingSkillOp,
     staged: &mut StagedFiles,
     depth: usize,
+    history: &mut PreviewPatchHistory,
 ) -> PreviewOutcome {
     if depth > MAX_PENDING_BATCH_DEPTH {
         return PreviewOutcome {
@@ -1040,6 +1177,14 @@ fn preview_op(
             let new = if action == PendingAction::Patch && payload.old_string.is_some() {
                 let old_string = payload.old_string.as_deref().unwrap_or("");
                 let new_string = payload.new_string.as_deref().unwrap_or("");
+                if let Some(error) =
+                    history.stale_error(&payload.name, &target_label, &current, old_string)
+                {
+                    return PreviewOutcome {
+                        text: format!("(patch would fail: {error})"),
+                        fold_action: None,
+                    };
+                }
                 match fold_patch(&current, old_string, new_string, payload.replace_all) {
                     Ok(folded) => folded,
                     Err(error) => {
@@ -1144,9 +1289,25 @@ fn batch_pending_diff(
     let operations = payload.operations.as_deref().unwrap_or(&[]);
     let total = operations.len();
     let mut parts = Vec::with_capacity(total);
+    let mut history = PreviewPatchHistory::default();
+    let mut aliases = BTreeMap::new();
+    let mut labels = BTreeMap::new();
     for (index, op) in operations.iter().enumerate() {
         let gist = skill_gist(op.action, &op.name, gist_fields(op));
-        let outcome = preview_op(manager, op, staged, depth + 1);
+        let owner = manager
+            .and_then(|manager| resolve_preview_owner(manager, &op.name, &labels, &mut aliases));
+        let mut resolved = op.clone();
+        if let Some(owner) = &owner {
+            resolved.name.clone_from(&owner.canonical);
+        }
+        if let Some(label) = resolved
+            .file_path
+            .as_deref()
+            .filter(|label| !label.is_empty())
+        {
+            resolved.file_path = Some(normalize_staged_label(label));
+        }
+        let outcome = preview_op(manager, &resolved, staged, depth + 1, &mut history);
         parts.push(format!(
             "## op {}/{}: {gist}\n\n{}",
             index + 1,
@@ -1154,7 +1315,14 @@ fn batch_pending_diff(
             outcome.text
         ));
         if let Some(fold_action) = outcome.fold_action {
-            fold_staged(manager, staged, fold_action, op);
+            fold_staged_with_history(manager, staged, fold_action, &resolved, &mut history);
+            if let Some(owner) = owner
+                && let Some(text) = staged
+                    .get(&resolved.name)
+                    .and_then(|files| files.get(SKILL_LABEL))
+            {
+                labels.insert(owner.path, lenient_frontmatter_field(text, "name"));
+            }
         }
     }
     if parts.is_empty() {
@@ -1202,6 +1370,19 @@ fn fold_staged(
     action: PendingAction,
     op: &PendingSkillOp,
 ) {
+    let mut history = PreviewPatchHistory::default();
+    fold_staged_with_history(manager, staged, action, op, &mut history);
+}
+
+/// Fold one operation while retaining the per-file patch history a preview
+/// uses to reject stale same-batch anchors.
+fn fold_staged_with_history(
+    manager: Option<&SkillManager>,
+    staged: &mut StagedFiles,
+    action: PendingAction,
+    op: &PendingSkillOp,
+    history: &mut PreviewPatchHistory,
+) {
     if action == PendingAction::Delete {
         staged.remove(&op.name);
         return;
@@ -1232,7 +1413,12 @@ fn fold_staged(
                 return;
             };
             let base = staged_base(manager, &op.name, &label, staged);
-            if let Ok(folded) = fold_patch(&base, old_string, new_string, op.replace_all) {
+            if history
+                .stale_error(&op.name, &label, &base, old_string)
+                .is_none()
+                && let Ok(folded) = fold_patch(&base, old_string, new_string, op.replace_all)
+            {
+                history.record(&op.name, &label, old_string, &base);
                 staged
                     .entry(op.name.clone())
                     .or_default()
@@ -2547,6 +2733,63 @@ mod tests {
             category: Some("custom".to_owned()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn stale_patch_preview_tracks_the_same_file_across_dot_paths() {
+        let home = tempdir().unwrap();
+        let hermes = HermesHome::new(home.path(), "default").unwrap();
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let lesson = "- Run the smoke tests with a 30 second timeout on the api service.";
+        let sibling = "- Run the smoke tests with a 90 second timeout on the web service.";
+        let label = "references/build.md";
+        let payload = PendingSkillOp::new(PendingAction::Batch, "").with_operations(vec![
+            PendingSkillOp::new(PendingAction::WriteFile, "probe")
+                .with_file_path(label)
+                .with_file_content(format!("{lesson}\n{sibling}\n")),
+            PendingSkillOp::new(PendingAction::Patch, "probe")
+                .with_file_path(label)
+                .with_replacement(lesson, "- Run CI."),
+            PendingSkillOp::new(PendingAction::Patch, "probe")
+                .with_file_path(format!("./{label}"))
+                .with_replacement(lesson, "- Use a separate terminal."),
+        ]);
+        let preview = batch_pending_diff(Some(&manager), &payload, &mut BTreeMap::new(), 0);
+        assert!(
+            preview.contains("patch would fail: old_string is text"),
+            "{preview}"
+        );
+    }
+
+    #[test]
+    fn batch_preview_follows_a_transferred_display_name() {
+        let home = tempdir().unwrap();
+        let hermes = HermesHome::new(home.path(), "default").unwrap();
+        let manager = SkillManager::new(&hermes, Vec::new());
+        let skills_root = manager.skills_root().to_path_buf();
+        let lesson = "- Run the smoke tests with a 30 second timeout on the api service.";
+        let sibling = "- Run the smoke tests with a 90 second timeout on the web service.";
+        for (folder, display) in [("alpha", "oldalias"), ("beta", "beta")] {
+            write_skill(
+                &skills_root.join(folder),
+                &format!("---\nname: {display}\ndescription: fixture\n---\n{lesson}\n{sibling}\n"),
+            )
+            .unwrap();
+        }
+        let operations = vec![
+            PendingSkillOp::new(PendingAction::Patch, "alpha")
+                .with_replacement(lesson, "- Use CI."),
+            PendingSkillOp::new(PendingAction::Patch, "alpha")
+                .with_replacement("name: oldalias", "name: freshalias"),
+            PendingSkillOp::new(PendingAction::Patch, "beta")
+                .with_replacement("name: beta", "name: oldalias"),
+            PendingSkillOp::new(PendingAction::Patch, "oldalias")
+                .with_replacement(lesson, "- Run locally."),
+        ];
+        let payload = PendingSkillOp::new(PendingAction::Batch, "").with_operations(operations);
+        let preview = batch_pending_diff(Some(&manager), &payload, &mut BTreeMap::new(), 0);
+        assert!(!preview.contains("patch would fail"), "{preview}");
+        assert!(preview.contains("+- Run locally."), "{preview}");
     }
 
     #[test]

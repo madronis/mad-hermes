@@ -871,6 +871,7 @@ dependencies = [
 name = "hermes-core"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -1094,6 +1095,7 @@ version = "0.1.0"
 dependencies = [
  "hermes-core",
  "hermes-security",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",

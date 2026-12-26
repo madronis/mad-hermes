@@ -391,18 +391,24 @@ mod cli_tests {
     fn parses_oneshot_and_short_prompt_aliases_identically() {
         let baseline = Cli::try_parse_from(["hermes", "-p", "hi"]).unwrap();
         assert_eq!(baseline.prompt.as_deref(), Some("hi"));
+        assert!(!baseline.scripted_surface());
         assert!(baseline.command.is_none());
 
-        for args in [
-            vec!["hermes", "--prompt", "hi"],
-            vec!["hermes", "--oneshot", "hi"],
-            vec!["hermes", "-z", "hi"],
+        for (args, scripted) in [
+            (vec!["hermes", "--prompt", "hi"], false),
+            (vec!["hermes", "--oneshot", "hi"], true),
+            (vec!["hermes", "-z", "hi"], true),
         ] {
             let cli = Cli::try_parse_from(args.clone()).unwrap();
             assert_eq!(
-                cli.prompt.as_deref(),
+                cli.headless_prompt(),
                 Some("hi"),
                 "prompt mismatch for {args:?}"
+            );
+            assert_eq!(
+                cli.scripted_surface(),
+                scripted,
+                "surface mismatch for {args:?}"
             );
             assert!(
                 cli.command.is_none(),
@@ -411,16 +417,21 @@ mod cli_tests {
             );
         }
 
-        for args in [
-            vec!["hermes", "chat", "--prompt", "hi"],
-            vec!["hermes", "chat", "--oneshot", "hi"],
-            vec!["hermes", "chat", "-z", "hi"],
+        for (args, scripted) in [
+            (vec!["hermes", "chat", "--prompt", "hi"], false),
+            (vec!["hermes", "chat", "--oneshot", "hi"], true),
+            (vec!["hermes", "chat", "-z", "hi"], true),
         ] {
             let cli = Cli::try_parse_from(args.clone()).unwrap();
             assert_eq!(
-                cli.prompt.as_deref(),
+                cli.headless_prompt(),
                 Some("hi"),
                 "prompt mismatch for {args:?}"
+            );
+            assert_eq!(
+                cli.scripted_surface(),
+                scripted,
+                "surface mismatch for {args:?}"
             );
             assert!(
                 matches!(
@@ -430,6 +441,52 @@ mod cli_tests {
                 "unexpected command for {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn scripted_short_prompt_surface_is_tracked_for_unattended_audience() {
+        for args in [
+            vec!["hermes", "-z", "check the service"],
+            vec!["hermes", "--oneshot", "check the service"],
+            vec!["hermes", "chat", "-z", "check the service"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            assert_eq!(cli.headless_prompt(), Some("check the service"));
+            assert!(
+                cli.scripted_surface(),
+                "expected scripted surface for {args:?}"
+            );
+        }
+        for args in [
+            vec!["hermes", "-p", "check the service"],
+            vec!["hermes", "--prompt", "check the service"],
+            vec!["hermes", "chat", "-q", "check the service"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            assert!(
+                !cli.scripted_surface(),
+                "unexpected scripted surface for {args:?}"
+            );
+        }
+
+        let scripted = Cli::try_parse_from(["hermes", "-z", "check the service"]).unwrap();
+        let model = format!("vendor/{}-next", ["g", "p", "t"].concat());
+        let config = HermesConfig {
+            model: model.clone(),
+            ..Default::default()
+        };
+        let audience = hermes_agent::PromptAudience::for_session(model, Some("cli"), 0, true)
+            .with_unattended(scripted.scripted_surface());
+        let prompt = hermes_agent::render_system_prompt_with_audience(
+            &config,
+            &hermes_core::LoadedContext::default(),
+            Path::new("work"),
+            "",
+            "",
+            &audience,
+        );
+        assert!(prompt.contains("Do not widen it"), "{prompt}");
+        assert!(!prompt.contains("is a request to fix it"), "{prompt}");
     }
 
     #[tokio::test]
@@ -1034,6 +1091,63 @@ mod cli_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn sessions_delete_removes_projection_archives_and_refuses_links() {
+        let home = tempdir().unwrap();
+        let session_id = SessionId("session-archives".to_owned());
+        seed_session(home.path(), session_id.as_str(), "Archives", "saved result");
+        let archive =
+            hermes_storage::saved_results::projection_archive_dir(home.path(), &session_id);
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("result.txt"), "archived result").unwrap();
+        let unrelated = archive.parent().unwrap().join("unrelated.txt");
+        std::fs::write(&unrelated, "unrelated result").unwrap();
+
+        invoke(&home, &["sessions", "delete", session_id.as_str()]).await;
+
+        assert!(!archive.exists());
+        assert_eq!(
+            std::fs::read_to_string(&unrelated).unwrap(),
+            "unrelated result"
+        );
+
+        #[cfg(unix)]
+        {
+            let linked_id = SessionId("session-linked-archives".to_owned());
+            seed_session(
+                home.path(),
+                linked_id.as_str(),
+                "Linked archives",
+                "saved result",
+            );
+            let linked_archive =
+                hermes_storage::saved_results::projection_archive_dir(home.path(), &linked_id);
+            std::fs::create_dir_all(linked_archive.parent().unwrap()).unwrap();
+            let target = tempdir().unwrap();
+            std::fs::write(target.path().join("kept.txt"), "keep this result").unwrap();
+            std::os::unix::fs::symlink(target.path(), &linked_archive).unwrap();
+
+            let error = invoke_result(&home, &["sessions", "delete", linked_id.as_str()])
+                .await
+                .unwrap_err();
+
+            assert!(matches!(error, hermes_core::HermesError::Security(_)));
+            assert_eq!(
+                std::fs::read_to_string(target.path().join("kept.txt")).unwrap(),
+                "keep this result"
+            );
+            assert!(
+                linked_archive
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let store = StateStore::open(&home.path().join("state.db")).unwrap();
+            assert!(store.get_session(&linked_id).unwrap().is_some());
+        }
     }
 
     #[tokio::test]
@@ -5511,6 +5625,34 @@ mod driver_tests {
     }
 
     #[tokio::test]
+    async fn build_agent_classifies_non_interactive_runs_as_finite_without_a_callback() {
+        let home = tempdir().unwrap();
+        HermesConfig::default()
+            .save_atomic(&home.path().join("config.yaml"))
+            .unwrap();
+        let cli = Cli::try_parse_from(["hermes", "--home", home.path().to_str().unwrap(), "chat"])
+            .unwrap();
+        let environment = Environment::load(&cli).unwrap();
+        let runtime = environment.build_agent(&cli).await.unwrap();
+        assert_eq!(
+            runtime.agent.default_secret_prompt_run(),
+            Some(hermes_skills::SecretPromptRun::Finite)
+        );
+        assert!(
+            !runtime.agent.secret_capture_callback_bound(),
+            "a non-interactive builder binds no interactive secret callback"
+        );
+        let session = runtime
+            .agent
+            .new_session("finite classification", "cli")
+            .unwrap();
+        assert_eq!(
+            runtime.agent.secret_prompt_run_for(&session.id),
+            hermes_skills::SecretPromptRun::Finite
+        );
+    }
+
+    #[tokio::test]
     async fn driver_set_model_and_steer_delegate_to_agent_without_duplicate_failures() {
         let harness = DriverHarness::new();
         let driver = Arc::new(AgentTuiDriver::new(
@@ -6450,10 +6592,13 @@ mod provider_allowlist_tests {
             bg_processes: Arc::new(BackgroundProcessRegistry::new(root.to_path_buf())),
             session_id: hermes_core::SessionId::generate(),
             call_id: None,
+            cancel_rx: None,
             secrets: Arc::new(SecretScope::in_memory()),
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 

@@ -57,6 +57,7 @@
     ],
     "hermes backup": [
       "create",
+      "restore",
       "verify"
     ],
     "hermes browser": [
@@ -219,6 +220,10 @@
     [
       "backup",
       "create"
+    ],
+    [
+      "backup",
+      "restore"
     ],
     [
       "backup",
@@ -2950,6 +2955,14 @@
       "path": [
         "backup",
         "create"
+      ],
+      "classification": "local_only"
+    },
+    {
+      "name": "local_backup_restore",
+      "path": [
+        "backup",
+        "restore"
       ],
       "classification": "local_only"
     },

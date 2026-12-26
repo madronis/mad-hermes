@@ -45,13 +45,106 @@ pub struct SessionStop {
     pub stopped_at: OffsetDateTime,
 }
 
+/// Ordering for transcript search results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchSort {
+    /// Backend relevance order (the default).
+    #[default]
+    Relevance,
+    /// Newest message timestamp first.
+    Newest,
+    /// Oldest message timestamp first.
+    Oldest,
+}
+
+impl SearchSort {
+    /// Parse a case-insensitive sort name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "relevance" => Some(Self::Relevance),
+            "newest" => Some(Self::Newest),
+            "oldest" => Some(Self::Oldest),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase sort name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Relevance => "relevance",
+            Self::Newest => "newest",
+            Self::Oldest => "oldest",
+        }
+    }
+}
+
+/// How a stored row relates to its session's live transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowVisibility {
+    /// A live row in the session transcript.
+    Active,
+    /// An original row retired by an in-place compaction.
+    CompactionArchived,
+    /// A row taken back by a rewind or retry.
+    Rewound,
+}
+
+/// One stored message located by its SQLite row id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMessage {
+    /// SQLite row id (or the original id of a compaction-archived copy).
+    pub id: i64,
+    /// Owning session.
+    pub session_id: SessionId,
+    /// Decoded message payload.
+    pub message: Message,
+    /// Live, archived, or taken-back disposition.
+    pub visibility: RowVisibility,
+}
+
+/// Up to `window` messages on each side of an anchor row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchoredWindow {
+    /// Matching rows in ascending row-id order.
+    pub window: Vec<StoredMessage>,
+    /// Number of rows returned before the anchor.
+    pub before: usize,
+    /// Number of rows returned after the anchor.
+    pub after: usize,
+}
+
+/// An anchored window with role-slimmed rows and session bookends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchoredView {
+    /// Window rows after the role projection (the anchor is always kept).
+    pub window: Vec<StoredMessage>,
+    /// Number of raw rows before the anchor in the anchored window.
+    pub before: usize,
+    /// Number of raw rows after the anchor in the anchored window.
+    pub after: usize,
+    /// Leading eligible rows strictly before the window.
+    pub bookend_start: Vec<StoredMessage>,
+    /// Trailing eligible rows strictly after the window.
+    pub bookend_end: Vec<StoredMessage>,
+}
+
 /// A full-text session search result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
+    /// SQLite row id of the matching message.
+    pub message_id: i64,
     /// Session containing the matching message.
     pub session_id: SessionId,
     /// Human-readable title of the matching session.
     pub session_title: String,
+    /// Matching row role.
+    pub role: String,
+    /// Matching row creation time as Unix seconds, when parseable.
+    pub timestamp: Option<i64>,
     /// Matched excerpt from the message content.
     pub snippet: String,
     /// Raw SQLite FTS5 BM25 rank (lower values sort before higher values).
@@ -156,6 +249,12 @@ pub struct ToolSnapshotPin {
         deserialize_with = "deserialize_memory_names"
     )]
     pub memory_provider_tool_names: Option<Vec<String>>,
+    /// Output schema an unfinished delegated child still owes on continuation.
+    ///
+    /// Travels with the persisted session metadata so a fresh process still
+    /// enforces the child's machine-validated output contract after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_output_schema: Option<serde_json::Value>,
 }
 
 impl ToolPin {
@@ -460,6 +559,7 @@ mod tool_pin_tests {
             tools: Vec::new(),
             delegation_backend: Some("b\u{00e9}".repeat(32)),
             memory_provider_tool_names: Some(vec!["m\u{00e9}".repeat(128)]),
+            owed_output_schema: None,
         };
         assert!(ToolPin::Snapshot(valid.clone()).to_json().is_ok());
 
@@ -507,6 +607,7 @@ mod tool_pin_tests {
             tools: vec![serde_json::Value::String("x".repeat(MAX_TOOL_PIN_BYTES))],
             delegation_backend: None,
             memory_provider_tool_names: Some(vec!["mem_recall".to_owned()]),
+            owed_output_schema: None,
         });
         assert!(pin.to_json().is_err());
     }

@@ -7,9 +7,13 @@
 #![forbid(unsafe_code)]
 
 pub mod cdp;
+pub mod computer_use_controls;
+pub mod computer_use_followup;
 pub mod cua_driver;
 pub mod dialog;
 pub mod exec_harness;
+pub mod page_refs;
+mod page_refs_redaction;
 pub mod real_profile;
 pub mod run_steps;
 pub mod screenshot_dedup;
@@ -31,6 +35,11 @@ pub use dialog::{
     BrowserDialogTool, DialogQueue, DialogRegistry, MAX_DIALOG_ID_BYTES, MAX_DIALOG_TEXT_BYTES,
     MAX_PENDING_DIALOGS, PendingDialog, validate_dialog_id,
 };
+pub use page_refs::{
+    DEFAULT_PAGE_LIST_ITEMS, FieldMetadata, MAX_PAGE_ACTION_CHANGES, MAX_PAGE_FIND_CHARS,
+    MAX_PAGE_LIST_ITEMS, MAX_PAGE_LIST_TEXT_CHARS, MAX_PAGE_REF_BYTES, click_ref, document_ref_tag,
+    fill_ref, is_sensitive_field, page_list, page_list_with_limit, redact_browser_input,
+};
 pub use real_profile::{
     ActiveOwnerRecord, ActiveProfileRegistry, BrowserCandidate, CleanupDisposition,
     PreservedProfileCopy, ProfileCopyStore, RealProfileCandidates, RealProfileChoice,
@@ -45,7 +54,8 @@ pub use real_profile::{
 pub use run_steps::{
     AllowAllLease, BatchReceipt, BatchStep, BatchValidationError, BatchValidationErrorKind,
     LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepAbort, StepAction, StepBatch,
-    StepDispatcher, StepErrorKind, StepReceipt, StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps,
+    StepDispatcher, StepErrorKind, StepOutcome, StepReceipt, StepVerdict, UNCERTAIN_OUTCOME_NOTE,
+    run_steps,
 };
 pub use screenshot_dedup::{
     DeliveryTicket, FrameKey, MAX_CONSECUTIVE_OMISSIONS, MAX_TRACKED_SESSIONS, ScreenshotDelivery,

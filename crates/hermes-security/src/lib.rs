@@ -76,7 +76,9 @@ pub use pairing::{
 #[cfg(unix)]
 pub use path::PinnedDirEntry;
 pub use path::{FileIdentity, PathPolicy, WriteOutcome, file_identity};
-pub use redact::{Redactor, Sha256Writer};
+pub use redact::{
+    Redactor, Sha256Writer, derived_redaction_generation, invalidate_derived_redaction_patterns,
+};
 pub use schedule_card::{
     ALREADY_ALLOWED, AnswerTarget, ApprovalKind, DISMISSED_BY_INPUT, DismissedApproval,
     NO_SCHEDULE_CARD_PLATFORMS, NO_SCHEDULE_CARD_SOURCES, NOBODY_CAN_ANSWER, PendingApprovalEntry,

@@ -499,17 +499,15 @@ impl SkillManager {
     /// Returns a validation error for an invalid directory name or damaged
     /// sidecar, and an I/O or security error when the update cannot be saved.
     pub fn set_skill_locked(&self, directory_name: &str, locked: bool) -> HermesResult<()> {
-        if directory_name.is_empty()
-            || directory_name == "."
-            || directory_name == ".."
-            || directory_name.contains(['/', '\\'])
-        {
-            return Err(HermesError::Validation(
-                "skill lock key must be one directory name".to_owned(),
-            ));
-        }
+        validate_usage_key(directory_name)?;
         let _write_guard = self.write_lock();
+        // The usage ledger serializes its bumps through this same sidecar
+        // lock, so a lock-flag update and a concurrent view/use bump can
+        // never overwrite each other with a stale read.
+        let _usage_lock =
+            crate::ledger::acquire_lock_in_dir(self.skills_root(), ".usage.json.lock", "usage")?;
         let mut records = read_usage_records(self.skills_root())?;
+        ensure_usage_insert_allowed(&records, directory_name)?;
         let record = records
             .entry(directory_name.to_owned())
             .or_insert_with(|| serde_json::json!({}));
@@ -539,10 +537,55 @@ impl SkillManager {
     }
 }
 
-fn read_usage_records(skills_root: &Path) -> HermesResult<BTreeMap<String, serde_json::Value>> {
+/// Maximum serialized size of the usage sidecar, including its final newline.
+pub(crate) const MAX_USAGE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum number of distinct usage records accepted for insertion.
+pub(crate) const MAX_USAGE_RECORDS: usize = 4_096;
+
+const MAX_USAGE_KEY_BYTES: usize = 255;
+
+/// Validate one bounded usage-sidecar key: a single visible directory name.
+pub(crate) fn validate_usage_key(name: &str) -> HermesResult<()> {
+    if name.is_empty()
+        || name.len() > MAX_USAGE_KEY_BYTES
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+    {
+        return Err(HermesError::Validation(format!(
+            "skill usage key must be one directory name of at most {MAX_USAGE_KEY_BYTES} bytes"
+        )));
+    }
+    if name
+        .chars()
+        .any(|ch| ch == '\0' || ch.is_control() || crate::frontmatter::is_dangerous_invisible(ch))
+    {
+        return Err(HermesError::Validation(
+            "skill usage key must not contain control or invisible formatting characters"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_usage_insert_allowed(
+    records: &BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> HermesResult<()> {
+    if !records.contains_key(key) && records.len() >= MAX_USAGE_RECORDS {
+        return Err(HermesError::Validation(format!(
+            "skill usage sidecar exceeds the {MAX_USAGE_RECORDS}-record limit"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_usage_records(
+    skills_root: &Path,
+) -> HermesResult<BTreeMap<String, serde_json::Value>> {
     use std::io::Read as _;
 
-    const MAX_USAGE_BYTES: u64 = 1024 * 1024;
     let path = skills_root.join(".usage.json");
     let Some((file, metadata)) = hermes_core::open_regular_nofollow(&path, "skill usage", false)?
     else {
@@ -556,15 +599,16 @@ fn read_usage_records(skills_root: &Path) -> HermesResult<BTreeMap<String, serde
     let mut bytes = Vec::new();
     file.take(MAX_USAGE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_USAGE_BYTES {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_USAGE_BYTES {
         return Err(HermesError::Validation(
             "skill usage sidecar exceeds the size limit".to_owned(),
         ));
     }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(BTreeMap::new());
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
     let object = value.as_object().ok_or_else(|| {
         HermesError::Validation("skill usage sidecar must contain an object".to_owned())
     })?;
@@ -575,40 +619,18 @@ fn read_usage_records(skills_root: &Path) -> HermesResult<BTreeMap<String, serde
         .collect())
 }
 
-fn write_usage_records(
+pub(crate) fn write_usage_records(
     skills_root: &Path,
     records: &BTreeMap<String, serde_json::Value>,
 ) -> HermesResult<()> {
-    use std::io::Write as _;
-
-    hermes_core::ensure_private_dir(skills_root)?;
-    let path = skills_root.join(".usage.json");
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let temporary = skills_root.join(format!(".usage.{}.{unique}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&temporary);
-    let result: HermesResult<()> = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        let bytes = serde_json::to_vec_pretty(records)?;
-        file.write_all(&bytes)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let mut payload = serde_json::to_vec_pretty(records)?;
+    payload.push(b'\n');
+    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_USAGE_BYTES {
+        return Err(HermesError::Validation(format!(
+            "skill usage sidecar exceeds the {MAX_USAGE_BYTES}-byte limit"
+        )));
     }
-    result
+    crate::ledger::write_private_atomic(skills_root, &skills_root.join(".usage.json"), &payload)
 }
 
 fn slash_path(path: &Path) -> String {

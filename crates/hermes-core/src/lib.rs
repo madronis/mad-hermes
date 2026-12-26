@@ -63,7 +63,9 @@ pub use effect_fence::{
 pub use elision::{
     DEFAULT_RESULT_SIZE_CHARS, elide_long_bytes, elide_long_text, truncation_notice,
 };
-pub use error::{HermesError, HermesResult};
+pub use error::{
+    HermesError, HermesResult, STEER_REFUSAL_MARKER, is_steer_refusal, steer_refusal_error,
+};
 pub use i18n::{I18nCatalog, normalize_language};
 pub use paths::{
     DEFAULT_PROFILE, HermesHome, ensure_private_dir, open_regular_nofollow, validate_profile_name,
@@ -117,7 +119,9 @@ pub use systemd_env::{
 };
 pub use timestamps::strip_leading_timestamp_prefixes;
 pub use tool_outcomes::{
-    is_interrupted_tool_result, is_unfinished_message_result, is_unfinished_tool_result,
+    ARCHIVE_POINTER_SEP, EFFECT_UNKNOWN_ADVICE, is_interrupted_tool_result, is_outcome_stub,
+    is_unfinished_message_result, is_unfinished_tool_result, message_effect_disposition,
+    summarize_unfinished_tool_result, tool_result_with_outcome, unfinished_outcome,
 };
 pub use types::{
     AgentEvent, ApprovalAudience, ApprovalChoice, AudioInput, ImageInput, MAX_AUDIO_BASE64_BYTES,

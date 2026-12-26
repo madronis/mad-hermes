@@ -8,8 +8,10 @@ pub mod expr;
 pub mod external;
 pub mod natural;
 pub mod plugin_sdk;
+pub mod routine_offer;
 pub mod scheduler;
 pub mod session_notes;
+pub mod skill_prompt;
 pub mod store;
 
 pub use delivery::{
@@ -32,10 +34,18 @@ pub use plugin_sdk::{
     CronServiceResult, MemoryCronBackend, PluginCronBackend, PluginCronJob, PluginCronService,
     StandaloneSendResult,
 };
+pub use routine_offer::{
+    MAX_ROUTINE_OFFER_SESSIONS, ROUTINE_OFFER_MAX_ASKS, RoutineOfferLedger, RoutineOfferState,
+    shared_routine_offer_ledger,
+};
 pub use scheduler::{
     CronScheduler, CronSpreadConfig, DEFAULT_JOB_TIMEOUT, JobDispatchResult, JobExecutor,
     JobFuture, MAX_CRON_SPREAD_SECS, MissedRunPolicy, cron_spread_offset_secs, effective_due_at,
     validate_cron_spread_secs, validate_platform_charset, validate_target_format,
+};
+pub use skill_prompt::{
+    CronSkillPromptEntry, CronSkillPromptError, MAX_CRON_SKILL_CONTENT_BYTES,
+    MAX_CRON_SKILL_ENTRIES, SKILL_DIR_NOTE, render_cron_skill_parts,
 };
 pub use store::{
     CronJobRecord, CronStore, JobStore, SkillRefRewrite, SkillRefRewriteReport,

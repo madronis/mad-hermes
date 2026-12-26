@@ -18,6 +18,7 @@ import {
   type CompactSessionResponse,
   type ConnectionState,
   type CreateJobRequest,
+  type CreateLocalRoomRequest,
   type CronJobRecord,
   type CronRunRecord,
   type DashboardMemoryEntry,
@@ -32,6 +33,10 @@ import {
   type JobToggleResponse,
   JSONRPC_VERSION,
   type KanbanCardItem,
+  type LocalRoom,
+  type LocalRoomDeletionResult,
+  type LocalRoomMembershipResult,
+  type LocalRoomsResponse,
   type MemoryEntry,
   type MemoryScope,
   type MemorySearchResponse,
@@ -77,6 +82,12 @@ const MAX_ERROR_BODY_BYTES = 16 * 1024;
 const MAX_ERROR_MESSAGE_CHARS = 512;
 export const MAX_MEMORY_QUERY_BYTES = 256;
 export const MAX_MODEL_NAME_BYTES = 128;
+/** Maximum characters of a sanitized room title or description. */
+export const MAX_ROOM_TEXT_CHARS = 128;
+/** Maximum number of local rooms the gateway keeps. */
+export const MAX_LOCAL_ROOMS = 64;
+/** Maximum number of sessions one local room keeps. */
+export const MAX_ROOM_MEMBERS = 32;
 
 export class GatewayRpcError extends Error {
   readonly code: number;
@@ -556,6 +567,25 @@ export function normalizeSettledDelegationTask(value: unknown): SettledDelegatio
     delegationId: asString(rec.delegation_id),
     taskIndex: asNumber(rec.task_index),
     status: asString(rec.status),
+  };
+}
+
+/**
+ * Normalize one local workspace room as the gateway reports it over `room.*`.
+ * Missing or malformed fields fall back to inert values instead of throwing in
+ * the renderer.
+ */
+export function normalizeLocalRoom(value: unknown): LocalRoom {
+  const rec = asRecord(value) ?? {};
+  const session_ids = asStringArray(rec.session_ids);
+  return {
+    id: asString(rec.id),
+    title: asString(rec.title),
+    description: asString(rec.description),
+    session_ids,
+    member_count: isNonNegativeSafeInteger(rec.member_count)
+      ? rec.member_count
+      : session_ids.length,
   };
 }
 
@@ -2611,6 +2641,53 @@ export class HermesGatewayClient {
     return asRecordArrayField<unknown>(result, "sessions").map(normalizeSessionMetadata);
   }
 
+  /** Read the local workspace rooms kept in the gateway's Hermes home. */
+  async listLocalRooms(): Promise<LocalRoomsResponse> {
+    const result = await this.request<unknown>("room.list", {});
+    const rooms = asRecordArrayField<unknown>(result, "rooms").map(normalizeLocalRoom);
+    return { rooms, count: asNumber(asRecord(result)?.count, rooms.length) };
+  }
+
+  /** Create a local room; the gateway sanitizes the text onto one line. */
+  async createLocalRoom(input: CreateLocalRoomRequest): Promise<LocalRoom> {
+    const result = await this.request<unknown>("room.create", { ...input });
+    return normalizeLocalRoom(asRecord(result)?.room);
+  }
+
+  /** Add a session to a local room. Resolving `changed: false` means it was already a member. */
+  async joinLocalRoom(roomId: string, sessionId: string): Promise<LocalRoomMembershipResult> {
+    const result = await this.request<unknown>("room.join", {
+      room_id: roomId,
+      session_id: sessionId,
+    });
+    return {
+      room: normalizeLocalRoom(asRecord(result)?.room),
+      changed: asRecord(result)?.joined === true,
+    };
+  }
+
+  /** Remove a session from a local room. Resolving `changed: false` means it was not a member. */
+  async leaveLocalRoom(roomId: string, sessionId: string): Promise<LocalRoomMembershipResult> {
+    const result = await this.request<unknown>("room.leave", {
+      room_id: roomId,
+      session_id: sessionId,
+    });
+    return {
+      room: normalizeLocalRoom(asRecord(result)?.room),
+      changed: asRecord(result)?.left === true,
+    };
+  }
+
+  /** Delete a local room. Deleting an absent room resolves `deleted: false`. */
+  async deleteLocalRoom(roomId: string): Promise<LocalRoomDeletionResult> {
+    const result = await this.request<unknown>("room.delete", { room_id: roomId });
+    const record = asRecord(result);
+    return {
+      room_id: asString(record?.room_id, roomId),
+      deleted: record?.deleted === true,
+    };
+  }
+
   async getSessionHistory(sessionId: string): Promise<Message[]> {
     const result = await this.request<unknown>("session.history", { session_id: sessionId });
     return asRecordArrayField<Message>(result, "messages", "history");
@@ -2719,3 +2796,9 @@ export class HermesGatewayClient {
     }
   }
 }
+
+/** The room methods the workspace rooms panel needs, satisfied by a client or a test double. */
+export type LocalRoomsClient = Pick<
+  HermesGatewayClient,
+  "createLocalRoom" | "deleteLocalRoom" | "joinLocalRoom" | "leaveLocalRoom" | "listLocalRooms"
+>;

@@ -959,10 +959,35 @@ impl StateStore {
         list_inflight_delegations_on(&connection)
     }
 
+    /// The stored ids of one conversation's physical segments: the session and
+    /// every ancestor recorded through its `parent_session_id` chain, tip
+    /// first.
+    ///
+    /// Unlike [`StateStore::session_compression_lineage`], this walk does not
+    /// require a parent to have ended with the durable `compression` stop
+    /// reason: a rewind can prune rows under any stored ancestor segment, and
+    /// a recorded parent link remains a segment id even when the parent row
+    /// itself was already pruned. The walk is bounded by
+    /// [`MAX_SESSION_LINEAGE_IDS`] and stops on a repeated id.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the read fails.
+    pub fn session_physical_lineage(&self, session_id: &str) -> HermesResult<Vec<String>> {
+        let connection = self.lock()?;
+        physical_lineage_on(&connection, session_id)
+    }
+
     /// The stored ids of one session's conversation: the session and the
-    /// ancestors it continues (a rotating compression moves a conversation to
-    /// a new id while calls dispatched before it stay stamped with the old
-    /// one). The walk is bounded and cycle-safe.
+    /// ancestors it continues through verified compression links (a rotating
+    /// compression moves a conversation to a new id while calls dispatched
+    /// before it stay stamped with the old one). Each hop requires the parent
+    /// to have ended with the durable `compression` stop reason, so branch,
+    /// reset, and delegation parents are never traversed. The walk is bounded
+    /// and cycle-safe.
+    ///
+    /// Each hop reads only the ancestor's `parent_session_id` and stop reason,
+    /// once, never the rest of the session row.
     ///
     /// # Errors
     ///
@@ -970,27 +995,82 @@ impl StateStore {
     pub fn session_compression_lineage(&self, session_id: &str) -> HermesResult<Vec<String>> {
         let connection = self.lock()?;
         let mut lineage = vec![session_id.to_owned()];
-        let mut current = session_id.to_owned();
+        let mut current_row = lineage_row_on(&connection, session_id)?;
         while lineage.len() < MAX_SESSION_LINEAGE_IDS {
-            let parent: Option<Option<String>> = connection
+            let Some(row) = current_row.take() else {
+                break;
+            };
+            let Some(parent) = row
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|parent| !parent.is_empty())
+            else {
+                break;
+            };
+            if lineage.iter().any(|id| id == parent) {
+                break;
+            }
+            let Some(parent_row) = lineage_row_on(&connection, parent)? else {
+                break;
+            };
+            if parent_row.end_reason.as_deref().map(str::trim) != Some("compression") {
+                break;
+            }
+            lineage.push(parent.to_owned());
+            current_row = Some(parent_row);
+        }
+        Ok(lineage)
+    }
+
+    /// The newest continuation of `session_id`: the terminal session reached
+    /// by walking forward along `parent_session_id` edges, taking the newest
+    /// child whenever a session continued more than once.
+    ///
+    /// Returns `Ok(None)` when the session has no child continuation, and
+    /// `Ok(Some(tip))` when a continuation chain exists. The walk is bounded
+    /// by [`MAX_SESSION_LINEAGE_IDS`] and cycle-safe: a continuation cycle
+    /// and a chain longer than the bound are corrupt lineage, answered with
+    /// an error rather than a tip that no live session provably holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the read fails, when the lineage contains
+    /// a continuation cycle, or when the chain exceeds
+    /// [`MAX_SESSION_LINEAGE_IDS`].
+    pub fn session_continuation_tip(&self, session_id: &str) -> HermesResult<Option<String>> {
+        let connection = self.lock()?;
+        let mut seen = BTreeSet::from([session_id.to_owned()]);
+        let mut current = session_id.to_owned();
+        let mut continued = false;
+        while seen.len() < MAX_SESSION_LINEAGE_IDS {
+            let child: Option<String> = connection
                 .query_row(
-                    "SELECT parent_session_id FROM sessions WHERE id = ?1",
+                    "SELECT id FROM sessions WHERE parent_session_id = ?1 \
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     params![current],
                     |row| row.get(0),
                 )
                 .optional()
                 .map_err(|e| storage_error(&e))?;
-            let Some(Some(parent)) = parent else {
-                break;
+            let Some(child) = child else {
+                return Ok(continued.then_some(current));
             };
-            let parent = parent.trim();
-            if parent.is_empty() || lineage.iter().any(|id| id == parent) {
-                break;
+            let child = child.trim();
+            if child.is_empty() {
+                return Ok(continued.then_some(current));
             }
-            lineage.push(parent.to_owned());
-            parent.clone_into(&mut current);
+            if !seen.insert(child.to_owned()) {
+                return Err(HermesError::Storage(
+                    "session continuation lineage contains a cycle".to_owned(),
+                ));
+            }
+            continued = true;
+            child.clone_into(&mut current);
         }
-        Ok(lineage)
+        Err(HermesError::Storage(
+            "session continuation lineage exceeds the stored lineage limit".to_owned(),
+        ))
     }
 
     /// Finished outcomes for a reloaded fan-out card.
@@ -1055,6 +1135,60 @@ impl StateStore {
         let rows = self.list_finished_delegations(selectors, DELEGATION_OUTCOME_ROW_LIMIT, now)?;
         Ok(uncut_finished_calls(rows, &running))
     }
+}
+
+/// Walk recorded `parent_session_id` links without requiring a compression
+/// stop reason or the parent row itself to still exist.
+fn physical_lineage_on(connection: &Connection, session_id: &str) -> HermesResult<Vec<String>> {
+    let mut lineage = vec![session_id.to_owned()];
+    let mut current = session_id.to_owned();
+    while lineage.len() < MAX_SESSION_LINEAGE_IDS {
+        let parent = connection
+            .query_row(
+                "SELECT parent_session_id FROM sessions WHERE id = ?1",
+                params![current],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|error| storage_error(&error))?
+            .flatten();
+        let Some(parent) = parent else {
+            break;
+        };
+        let parent = parent.trim();
+        if parent.is_empty() || lineage.iter().any(|id| id == parent) {
+            break;
+        }
+        lineage.push(parent.to_owned());
+        parent.clone_into(&mut current);
+    }
+    Ok(lineage)
+}
+
+/// One lineage hop's minimal session columns.
+struct LineageRow {
+    parent_session_id: Option<String>,
+    end_reason: Option<String>,
+}
+
+/// Read only the columns a lineage hop needs, never a full session row.
+fn lineage_row_on(connection: &Connection, session_id: &str) -> HermesResult<Option<LineageRow>> {
+    connection
+        .query_row(
+            "SELECT s.parent_session_id, st.reason
+             FROM sessions s
+             LEFT JOIN session_stops st ON st.session_id = s.id
+             WHERE s.id = ?1",
+            params![session_id],
+            |row| {
+                Ok(LineageRow {
+                    parent_session_id: row.get(0)?,
+                    end_reason: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| storage_error(&error))
 }
 
 fn list_finished_delegations_on(
@@ -1155,7 +1289,7 @@ fn list_inflight_delegations_on(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use hermes_core::{SessionId, SessionMetadata, TokenUsage};
+    use hermes_core::{HermesError, SessionId, SessionMetadata, TokenUsage};
     use serde_json::json;
     use tempfile::tempdir;
     use time::OffsetDateTime;
@@ -1673,7 +1807,13 @@ mod tests {
         };
         store.create_session(&session("grandparent", None)).unwrap();
         store
+            .stop_session(&SessionId("grandparent".to_owned()), "compression")
+            .unwrap();
+        store
             .create_session(&session("parent", Some("grandparent")))
+            .unwrap();
+        store
+            .stop_session(&SessionId("parent".to_owned()), "compression")
             .unwrap();
         store
             .create_session(&session("child", Some("parent")))
@@ -1694,6 +1834,156 @@ mod tests {
         assert_eq!(
             store.session_compression_lineage("missing").unwrap(),
             vec!["missing".to_owned()]
+        );
+
+        // A deep compression chain reads each ancestor once and stays ordered
+        // root-to-tip when collected without loading session prompts.
+        for depth in 0..12 {
+            let id = format!("deep-{depth:02}");
+            let parent = (depth > 0).then(|| format!("deep-{:02}", depth - 1));
+            store
+                .create_session(&session(&id, parent.as_deref()))
+                .unwrap();
+            if depth < 11 {
+                store
+                    .stop_session(&SessionId(id.clone()), "compression")
+                    .unwrap();
+            }
+        }
+        let deep = store.session_compression_lineage("deep-11").unwrap();
+        assert_eq!(deep.len(), 12);
+        assert_eq!(deep.first().map(String::as_str), Some("deep-11"));
+        assert_eq!(deep.last().map(String::as_str), Some("deep-00"));
+        assert_eq!(
+            deep.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            deep.len(),
+            "every ancestor appears once"
+        );
+    }
+
+    #[test]
+    fn a_compression_lineage_walk_rejects_non_compression_parents() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session = |id: &str, parent: Option<&str>| SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("session {id}"),
+            platform: "fixture".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: String::new(),
+            parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        for (parent, reason) in [
+            ("plain-parent", None),
+            ("reset-parent", Some("session_reset")),
+            ("branch-parent", Some("branched")),
+            ("delegate-parent", Some("delegated")),
+        ] {
+            store.create_session(&session(parent, None)).unwrap();
+            if let Some(reason) = reason {
+                store
+                    .stop_session(&SessionId(parent.to_owned()), reason)
+                    .unwrap();
+            }
+            let child = format!("child-of-{parent}");
+            store
+                .create_session(&session(&child, Some(parent)))
+                .unwrap();
+            assert_eq!(
+                store.session_compression_lineage(&child).unwrap(),
+                vec![child.clone()],
+                "{reason:?} parent must not join a compression lineage"
+            );
+        }
+    }
+
+    /// One session row of a continuation fixture.
+    fn continued_session(id: &str, parent: Option<&str>) -> SessionMetadata {
+        SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("session {id}"),
+            platform: "fixture".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn a_continuation_tip_walk_takes_the_newest_child_to_the_terminal() {
+        let store = StateStore::open_in_memory().unwrap();
+        store
+            .create_session(&continued_session("root", None))
+            .unwrap();
+        store
+            .create_session(&continued_session("first", Some("root")))
+            .unwrap();
+        store
+            .create_session(&continued_session("second", Some("root")))
+            .unwrap();
+        store
+            .create_session(&continued_session("leaf", Some("second")))
+            .unwrap();
+
+        // The newest child of a branch wins, and the walk ends at that
+        // branch's terminal session.
+        assert_eq!(
+            store.session_continuation_tip("root").unwrap(),
+            Some("leaf".to_owned())
+        );
+        assert_eq!(
+            store.session_continuation_tip("second").unwrap(),
+            Some("leaf".to_owned())
+        );
+        // A session without a child continuation answers none.
+        assert_eq!(store.session_continuation_tip("leaf").unwrap(), None);
+        assert_eq!(store.session_continuation_tip("first").unwrap(), None);
+        assert_eq!(store.session_continuation_tip("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn a_continuation_tip_cycle_and_overlong_chain_fail_closed() {
+        let store = StateStore::open_in_memory().unwrap();
+        store
+            .create_session(&continued_session("loop-a", Some("loop-b")))
+            .unwrap();
+        store
+            .create_session(&continued_session("loop-b", Some("loop-a")))
+            .unwrap();
+        for id in ["loop-a", "loop-b"] {
+            let error = store.session_continuation_tip(id).unwrap_err();
+            assert!(
+                matches!(&error, HermesError::Storage(message) if message.contains("cycle")),
+                "{id}: {error}"
+            );
+        }
+
+        // A chain longer than the stored lineage bound never claims a tip.
+        let deep = MAX_SESSION_LINEAGE_IDS + 1;
+        store
+            .create_session(&continued_session("chain-0", None))
+            .unwrap();
+        for index in 1..deep {
+            store
+                .create_session(&continued_session(
+                    &format!("chain-{index}"),
+                    Some(&format!("chain-{}", index - 1)),
+                ))
+                .unwrap();
+        }
+        let error = store.session_continuation_tip("chain-0").unwrap_err();
+        assert!(
+            matches!(&error, HermesError::Storage(message) if message.contains("lineage limit")),
+            "{error}"
         );
     }
 

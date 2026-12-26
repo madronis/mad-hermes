@@ -10,6 +10,7 @@
 pub mod coordination;
 pub mod history_identity;
 pub mod models;
+pub mod saved_results;
 pub mod schema;
 pub mod store;
 
@@ -28,9 +29,10 @@ pub use history_identity::{
     resolve_history_with_lineage, visible_history_ids,
 };
 pub use models::{
-    CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessageEnds,
-    MessagePage, SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
-    ToolPin, ToolSnapshotPin,
+    AnchoredView, AnchoredWindow, CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry,
+    MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit, SearchSort, SenderScope,
+    SessionOrigin, SessionStop, SteerEvidence, StoredMessage, StoredResponse, ToolPin,
+    ToolSnapshotPin,
 };
 pub use schema::{HERMES_RUST_APPLICATION_ID, SCHEMA_VERSION};
 pub use store::{
@@ -229,6 +231,7 @@ mod tests {
             })],
             delegation_backend: Some("local".to_owned()),
             memory_provider_tool_names: Some(vec!["mem_recall".to_owned()]),
+            owed_output_schema: None,
         });
         assert!(store.set_session_tool_pin(&session_id, Some(&pin)).unwrap());
         assert_eq!(
@@ -1558,7 +1561,7 @@ mod tests {
 
     #[test]
     fn schema_v11_adds_display_kind_and_round_trips_message_classification() {
-        assert_eq!(SCHEMA_VERSION, 20);
+        assert_eq!(SCHEMA_VERSION, 22);
         let directory = tempdir().unwrap();
         let database = directory.path().join("v10-to-v11.db");
         let connection = Connection::open(&database).unwrap();
@@ -2464,7 +2467,7 @@ mod tests {
 
     #[test]
     fn schema_v8_through_v11_upgrade_v7_databases() {
-        assert_eq!(SCHEMA_VERSION, 20);
+        assert_eq!(SCHEMA_VERSION, 22);
         let directory = tempdir().unwrap();
         let database = directory.path().join("state.db");
         {

@@ -143,6 +143,7 @@ fn build_state(spec: &StateSpec) -> AppState {
             risk: RiskLevel::Medium,
             reason: "fixture reason".to_owned(),
             selected: DEFAULT_APPROVAL_SELECTION,
+            optional: false,
         },
         Some("help") => ModalKind::Help,
         Some("sessionPicker") => ModalKind::SessionPicker {

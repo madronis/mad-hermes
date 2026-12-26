@@ -120,6 +120,11 @@ impl ToolRuntime {
         Arc::clone(&self.registry)
     }
 
+    /// Whether this pinned surface advertises at least one tool.
+    pub(crate) fn has_tools(&self) -> bool {
+        !self.definitions.is_empty()
+    }
+
     pub(crate) fn definitions(&self) -> &[ToolDefinition] {
         &self.definitions
     }
@@ -235,6 +240,7 @@ impl ToolRuntime {
             tools,
             delegation_backend: self.delegation_backend.clone(),
             memory_provider_tool_names,
+            owed_output_schema: None,
         }))
     }
 
@@ -638,6 +644,7 @@ mod tests {
             delegation_backend: Some("local".to_owned()),
             memory_provider_tool_names: memory_names
                 .map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
+            owed_output_schema: None,
         })
     }
 

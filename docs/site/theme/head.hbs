@@ -1,0 +1,55 @@
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{ title }}">
+<meta property="og:description" content="{{ description }}">
+<meta property="og:site_name" content="{{ book_title }}">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="{{ title }}">
+<meta name="twitter:description" content="{{ description }}">
+{{#unless is_print}}
+{{#if (eq path "index.md")}}
+<link rel="canonical" href="https://madronis.github.io/mad-hermes/" />
+<meta property="og:url" content="https://madronis.github.io/mad-hermes/">
+{{/if}}
+{{#if (eq path "introduction.md")}}
+<link rel="canonical" href="https://madronis.github.io/mad-hermes/" />
+<meta property="og:url" content="https://madronis.github.io/mad-hermes/">
+{{/if}}
+{{#if (eq path "quickstart.md")}}
+<link rel="canonical" href="https://madronis.github.io/mad-hermes/quickstart.html" />
+<meta property="og:url" content="https://madronis.github.io/mad-hermes/quickstart.html">
+{{/if}}
+{{#if (eq path "coexistence.md")}}
+<link rel="canonical" href="https://madronis.github.io/mad-hermes/coexistence.html" />
+<meta property="og:url" content="https://madronis.github.io/mad-hermes/coexistence.html">
+{{/if}}
+{{#if (eq path "security.md")}}
+<link rel="canonical" href="https://madronis.github.io/mad-hermes/security.html" />
+<meta property="og:url" content="https://madronis.github.io/mad-hermes/security.html">
+{{/if}}
+{{#if (eq path "parity.md")}}
+<link rel="canonical" href="https://madronis.github.io/mad-hermes/parity.html" />
+<meta property="og:url" content="https://madronis.github.io/mad-hermes/parity.html">
+{{/if}}
+{{#if (eq path "releases.md")}}
+<link rel="canonical" href="https://madronis.github.io/mad-hermes/releases.html" />
+<meta property="og:url" content="https://madronis.github.io/mad-hermes/releases.html">
+{{/if}}
+{{#if (eq path "contributing.md")}}
+<link rel="canonical" href="https://madronis.github.io/mad-hermes/contributing.html" />
+<meta property="og:url" content="https://madronis.github.io/mad-hermes/contributing.html">
+{{/if}}
+{{/unless}}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "mad-hermes",
+  "description": "An unofficial, independent MIT-licensed Rust port of Hermes Agent. No upstream affiliation or endorsement is claimed.",
+  "url": "https://github.com/madronis/mad-hermes",
+  "codeRepository": "https://github.com/madronis/mad-hermes",
+  "license": "https://opensource.org/license/mit",
+  "programmingLanguage": "Rust",
+  "operatingSystem": "Linux, macOS, Windows",
+  "isBasedOn": "https://github.com/NousResearch/hermes-agent"
+}
+</script>

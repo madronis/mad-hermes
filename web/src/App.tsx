@@ -246,6 +246,7 @@ export function App({
               onSelectSession={(id) => void dashboard.selectSession(id)}
               onSwitchSessionModel={dashboard.switchSessionModel}
               onUndoSession={dashboard.undoSession}
+              roomsClient={dashboard.localRoomsClient}
               selectedModel={dashboard.selectedModel}
               sessionActionPending={dashboard.sessionActionPending}
               sessions={dashboard.sessions}

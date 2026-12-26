@@ -36,7 +36,8 @@ pub use cloud::{
 };
 pub use kernel::{
     CodeExecutionKernel, CodeExecutionOutput, CodeExecutionRequest, CodeLanguage,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, KernelLimits, MAX_CODE_BYTES,
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, KernelLimits, MAX_CODE_BYTES, NestedToolCalls,
+    in_flight_fields, saved_output_advice,
 };
 pub use tools::CodeExecutionTool;
 

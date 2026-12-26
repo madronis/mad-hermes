@@ -35,6 +35,7 @@ pub mod listing;
 pub mod pending_preview;
 pub mod registry;
 pub mod revoked;
+pub mod secret_prompt;
 pub mod stat_cache;
 pub mod view_dedup;
 pub mod warmup;
@@ -59,7 +60,7 @@ pub use hub_search::{
 pub use injection::{SkillInjection, build_user_message_injection, parse_slash_skill};
 pub use ledger::{
     LedgerEntry, MAX_LEDGER_BLOB_BYTES, MAX_LEDGER_ENTRIES_PER_SKILL, MAX_LEDGER_SKILL_NAME_BYTES,
-    PurgeOutcome, SkillLedger,
+    PurgeOutcome, SkillLedger, SkillUsageLedger, UsageFacts,
 };
 pub use linter::{LintFinding, LintReport, LintSeverity, lint_skill_dir, lint_skill_markdown};
 pub use listing::{
@@ -82,11 +83,16 @@ pub use revoked::{
     read_lock_records, resolve_install_dir, resolve_install_path, revocations_for_home,
     save_feed_bytes, saved_feed_path, source_repos, strip_utf8_bom,
 };
+pub use secret_prompt::{
+    RequiredEnvCapture, RequiredEnvEntry, SECRET_PROMPT_TIMEOUT_S, SecretPromptRun,
+    binds_turn_secret_callback, capture_required_environment_variables, no_user_can_answer,
+};
 pub use stat_cache::{
-    DeclaredNameStatCache, FileStamp, FilesystemTypeResolver, LOCAL_POSIX_FILESYSTEMS,
-    MOUNTINFO_MAX_BYTES, NAME_BLOCK_MAX_BYTES, NAME_STAT_CACHE_MAX, NAME_STAT_TTL, SETTLE_WINDOW,
-    StatClock, SystemClock, SystemFilesystemTypeResolver, device_major, device_minor,
-    filesystem_type, fs_type_from_mountinfo, is_local_posix_filesystem, settled_stamps_supported,
+    DEVICE_VERDICTS_MAX, DeclaredNameStatCache, FileStamp, FilesystemTypeResolver,
+    LOCAL_POSIX_FILESYSTEMS, MOUNTINFO_MAX_BYTES, MountTableWatch, NAME_BLOCK_MAX_BYTES,
+    NAME_STAT_CACHE_MAX, NAME_STAT_TTL, ProcMountinfoWatch, SETTLE_WINDOW, StatClock, SystemClock,
+    SystemFilesystemTypeResolver, device_major, device_minor, filesystem_type,
+    fs_type_from_mountinfo, is_local_posix_filesystem, settled_stamps_supported,
 };
 pub use view_dedup::{
     LinkedFileSource, ReplacedSkillViewRow, SKILL_VIEW_DEDUP_CAP, SKILL_VIEW_DEDUP_MESSAGE,

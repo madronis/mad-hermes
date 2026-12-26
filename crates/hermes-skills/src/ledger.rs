@@ -12,7 +12,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-#[cfg(not(unix))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(unix))]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +24,7 @@ use hermes_security::Redactor;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::configuration::{read_usage_records, validate_usage_key, write_usage_records};
 use crate::frontmatter::is_dangerous_invisible;
 
 /// Maximum length in bytes of a skill identifier accepted by [`SkillLedger`].
@@ -50,6 +50,9 @@ const INDEX_FILE_NAME: &str = "index.json";
 
 /// Filename of the per-skill advisory exclusive lock guarding `record`.
 const LOCK_FILE_NAME: &str = ".ledger.lock";
+
+/// Filename of the advisory exclusive lock guarding usage-sidecar updates.
+const USAGE_LOCK_FILE_NAME: &str = ".usage.json.lock";
 
 /// Maximum retry attempts when the per-skill lock file is displaced before or during locking.
 const MAX_LOCK_RETRIES: usize = 3;
@@ -396,6 +399,200 @@ impl SkillLedger {
     }
 }
 
+/// Counters recorded for one skill by a usage event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageFacts {
+    /// Total views recorded for the skill after this event.
+    pub view_count: u64,
+    /// Total uses recorded for the skill after this event.
+    pub use_count: u64,
+    /// Whether this use reused an already-counted skill.
+    pub reused: bool,
+    /// Whether this use is the first reuse since the last recorded patch.
+    pub reuse_after_patch: bool,
+}
+
+/// Which counters one usage event records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageEvent {
+    /// A view only.
+    View,
+    /// A use only.
+    Use,
+    /// A view and a use together, recorded by one write.
+    ViewAndUse,
+}
+
+/// Usage-counter sidecar ledger anchored at the skills root.
+///
+/// Views and uses are recorded in the `.usage.json` sidecar keyed by skill
+/// directory name, keeping telemetry out of skill documents and off bundled
+/// skills. [`record_view_and_use`](Self::record_view_and_use) bumps a view and
+/// a use inside one locked read-modify-write cycle that ends in a single
+/// durable atomic write of the sidecar, so the two counters always land
+/// together and a recorded view costs one write instead of two. The write
+/// keeps the atomic, symlink-refusing, owner-only semantics of every other
+/// sidecar update, and the cross-process lock serializes concurrent bumps.
+#[derive(Debug)]
+pub struct SkillUsageLedger {
+    root: PathBuf,
+    writes: AtomicU64,
+}
+
+impl SkillUsageLedger {
+    /// Open the usage ledger anchored at the skills `root`.
+    ///
+    /// The root must be a real (non-symlink) directory and is tightened to
+    /// owner-only permissions, matching the skill tree it records.
+    ///
+    /// # Errors
+    ///
+    /// Returns a security error for parent traversal or a symlinked or
+    /// non-directory root, and any directory-creation error.
+    pub fn open(root: impl Into<PathBuf>) -> HermesResult<Self> {
+        let root = root.into();
+        if root
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(HermesError::Security(format!(
+                "refusing parent-directory traversal in usage ledger root: {}",
+                root.display()
+            )));
+        }
+        ensure_private_dir(&root)?;
+        ensure_existing_real_dir(&root, "usage ledger root")?;
+        Ok(Self {
+            root,
+            writes: AtomicU64::new(0),
+        })
+    }
+
+    /// The skills root this ledger records under.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Completed durable sidecar writes performed by this ledger.
+    #[must_use]
+    pub fn completed_writes(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// Record one view and one use of `skill_name` in a single durable write.
+    ///
+    /// Viewing is actively loading the skill to act on it, so one
+    /// view-and-use event bumps `view_count` and `last_viewed_at` alongside
+    /// `use_count`, `last_used_at`, and the patch-reuse bookkeeping, all
+    /// inside one locked cycle whose sidecar write lands both counters
+    /// together or neither.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for an invalid skill name, and any lock or
+    /// I/O error from the sidecar update.
+    pub fn record_view_and_use(&self, skill_name: &str) -> HermesResult<UsageFacts> {
+        self.locked_bump(skill_name, UsageEvent::ViewAndUse)
+    }
+
+    /// Record one use of `skill_name` without a view.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for an invalid skill name, and any lock or
+    /// I/O error from the sidecar update.
+    pub fn record_use(&self, skill_name: &str) -> HermesResult<UsageFacts> {
+        self.locked_bump(skill_name, UsageEvent::Use)
+    }
+
+    /// Record one view of `skill_name` without a use.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for an invalid skill name, and any lock or
+    /// I/O error from the sidecar update.
+    pub fn record_view(&self, skill_name: &str) -> HermesResult<()> {
+        self.locked_bump(skill_name, UsageEvent::View).map(|_| ())
+    }
+
+    /// One locked read-modify-write cycle over the sidecar, ending in a
+    /// single durable atomic write.
+    fn locked_bump(&self, skill_name: &str, event: UsageEvent) -> HermesResult<UsageFacts> {
+        validate_usage_key(skill_name)?;
+        let _lock = acquire_lock_in_dir(&self.root, USAGE_LOCK_FILE_NAME, "skill usage lock")?;
+        let mut records = read_usage_records(&self.root)?;
+        crate::configuration::ensure_usage_insert_allowed(&records, skill_name)?;
+        let record = records
+            .entry(skill_name.to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let object = record.as_object_mut().ok_or_else(|| {
+            HermesError::Validation(format!(
+                "skill usage record for '{skill_name}' must be an object"
+            ))
+        })?;
+        let views = non_negative_u64(object.get("view_count"));
+        let uses = non_negative_u64(object.get("use_count"));
+        let counted_view = matches!(event, UsageEvent::View | UsageEvent::ViewAndUse);
+        let counted_use = matches!(event, UsageEvent::Use | UsageEvent::ViewAndUse);
+        let now = now_rfc3339();
+        if counted_view {
+            object.insert(
+                "view_count".to_owned(),
+                serde_json::json!(views.saturating_add(1)),
+            );
+            object.insert("last_viewed_at".to_owned(), serde_json::json!(now));
+        }
+        let mut facts = UsageFacts {
+            view_count: views.saturating_add(u64::from(counted_view)),
+            use_count: uses,
+            reused: false,
+            reuse_after_patch: false,
+        };
+        if counted_use {
+            let generation = non_negative_u64(object.get("patch_generation"));
+            let last_reused =
+                non_negative_u64(object.get("last_reused_patch_generation")).min(generation);
+            let reuse_after_patch = uses > 0 && generation > last_reused;
+            let anchored = if reuse_after_patch {
+                generation
+            } else {
+                last_reused
+            };
+            object.insert(
+                "use_count".to_owned(),
+                serde_json::json!(uses.saturating_add(1)),
+            );
+            object.insert("last_used_at".to_owned(), serde_json::json!(now));
+            object.insert("patch_generation".to_owned(), serde_json::json!(generation));
+            object.insert(
+                "last_reused_patch_generation".to_owned(),
+                serde_json::json!(anchored),
+            );
+            facts.use_count = uses.saturating_add(1);
+            facts.reused = uses > 0;
+            facts.reuse_after_patch = reuse_after_patch;
+        }
+        write_usage_records(&self.root, &records)?;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(facts)
+    }
+}
+
+/// Counter value read defensively from the sidecar: a missing, boolean,
+/// fractional, negative, or non-numeric value counts as zero, and a maximal
+/// counter saturates instead of overflowing.
+fn non_negative_u64(value: Option<&serde_json::Value>) -> u64 {
+    value.and_then(serde_json::Value::as_u64).unwrap_or(0)
+}
+
+/// Current UTC time as an RFC 3339 timestamp for sidecar records.
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// Error class used when a bounded file exceeds its byte limit.
 #[derive(Clone, Copy)]
 pub(crate) enum OversizeErrorKind {
@@ -697,42 +894,50 @@ enum LockIdentity {
 }
 
 fn acquire_skill_lock(skill_dir: &Path) -> HermesResult<fs::File> {
-    let lock_path = skill_dir.join(LOCK_FILE_NAME);
-    for attempt in 0..=MAX_LOCK_RETRIES {
-        if attempt > 0 {
-            ensure_private_dir(skill_dir)?;
-            ensure_existing_real_dir(skill_dir, "skill ledger directory")?;
-        }
-        let Some(file) = open_lock_file_once(&lock_path)? else {
+    acquire_lock_in_dir(skill_dir, LOCK_FILE_NAME, "skill ledger lock")
+}
+
+/// Acquire the advisory exclusive lock named `file_name` inside `dir`, held
+/// across one read-modify-write cycle.
+pub(crate) fn acquire_lock_in_dir(
+    dir: &Path,
+    file_name: &str,
+    label: &str,
+) -> HermesResult<fs::File> {
+    let lock_path = dir.join(file_name);
+    for _ in 0..=MAX_LOCK_RETRIES {
+        ensure_private_dir(dir)?;
+        ensure_existing_real_dir(dir, "lock directory")?;
+        let Some(file) = open_lock_file_once(&lock_path, label)? else {
             continue;
         };
         let opened_meta = file.metadata()?;
-        ensure_lock_meta_regular(&lock_path, &opened_meta)?;
+        ensure_lock_meta_regular(&lock_path, &opened_meta, label)?;
         if matches!(
-            verify_lock_identity(&lock_path, &file)?,
+            verify_lock_identity(&lock_path, &file, label)?,
             LockIdentity::Displaced
         ) {
             continue;
         }
         file.lock()?;
         let locked_meta = file.metadata()?;
-        ensure_lock_meta_regular(&lock_path, &locked_meta)?;
+        ensure_lock_meta_regular(&lock_path, &locked_meta, label)?;
         if matches!(
-            verify_lock_identity(&lock_path, &file)?,
+            verify_lock_identity(&lock_path, &file, label)?,
             LockIdentity::Matches
         ) {
             return Ok(file);
         }
     }
     Err(HermesError::Security(format!(
-        "skill ledger lock '{}' was displaced while waiting to acquire lock",
+        "{label} '{}' was displaced while waiting to acquire lock",
         lock_path.display()
     )))
 }
 
-fn open_lock_file_once(lock_path: &Path) -> HermesResult<Option<fs::File>> {
+fn open_lock_file_once(lock_path: &Path, label: &str) -> HermesResult<Option<fs::File>> {
     match fs::symlink_metadata(lock_path) {
-        Ok(meta) => ensure_lock_meta_regular(lock_path, &meta)?,
+        Ok(meta) => ensure_lock_meta_regular(lock_path, &meta, label)?,
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
@@ -755,7 +960,7 @@ fn open_lock_file_once(lock_path: &Path) -> HermesResult<Option<fs::File>> {
     match opts.open(lock_path) {
         Ok(file) => Ok(Some(file)),
         Err(err) if is_symlink_open_error(lock_path, &err) => Err(HermesError::Security(format!(
-            "refusing symlink skill ledger lock: {}",
+            "refusing symlink {label}: {}",
             lock_path.display()
         ))),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -763,31 +968,39 @@ fn open_lock_file_once(lock_path: &Path) -> HermesResult<Option<fs::File>> {
     }
 }
 
-fn ensure_lock_meta_regular(lock_path: &Path, meta: &fs::Metadata) -> HermesResult<()> {
+fn ensure_lock_meta_regular(
+    lock_path: &Path,
+    meta: &fs::Metadata,
+    label: &str,
+) -> HermesResult<()> {
     if meta.file_type().is_symlink() {
         return Err(HermesError::Security(format!(
-            "refusing symlink skill ledger lock: {}",
+            "refusing symlink {label}: {}",
             lock_path.display()
         )));
     }
     if !meta.is_file() {
         return Err(HermesError::Security(format!(
-            "refusing non-regular skill ledger lock: {}",
+            "refusing non-regular {label}: {}",
             lock_path.display()
         )));
     }
     Ok(())
 }
 
-fn verify_lock_identity(lock_path: &Path, opened: &fs::File) -> HermesResult<LockIdentity> {
+fn verify_lock_identity(
+    lock_path: &Path,
+    opened: &fs::File,
+    label: &str,
+) -> HermesResult<LockIdentity> {
     let opened_meta = opened.metadata()?;
-    ensure_lock_meta_regular(lock_path, &opened_meta)?;
+    ensure_lock_meta_regular(lock_path, &opened_meta, label)?;
     let link_meta = match fs::symlink_metadata(lock_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LockIdentity::Displaced),
         Err(err) => return Err(err.into()),
     };
-    ensure_lock_meta_regular(lock_path, &link_meta)?;
+    ensure_lock_meta_regular(lock_path, &link_meta, label)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -800,7 +1013,7 @@ fn verify_lock_identity(lock_path: &Path, opened: &fs::File) -> HermesResult<Loc
     {
         let opened_id = hermes_security::file_identity(opened).map_err(|error| {
             HermesError::Security(format!(
-                "cannot verify skill ledger lock identity '{}': {error}",
+                "cannot verify {label} identity '{}': {error}",
                 lock_path.display()
             ))
         })?;
@@ -810,14 +1023,14 @@ fn verify_lock_identity(lock_path: &Path, opened: &fs::File) -> HermesResult<Loc
             .open(lock_path)
             .map_err(|error| {
                 HermesError::Security(format!(
-                    "cannot reopen skill ledger lock '{}' for identity verification: {error}",
+                    "cannot reopen {label} '{}' for identity verification: {error}",
                     lock_path.display()
                 ))
             })?;
-        ensure_lock_meta_regular(lock_path, &reopened.metadata()?)?;
+        ensure_lock_meta_regular(lock_path, &reopened.metadata()?, label)?;
         let link_id = hermes_security::file_identity(&reopened).map_err(|error| {
             HermesError::Security(format!(
-                "cannot verify skill ledger lock identity '{}': {error}",
+                "cannot verify {label} identity '{}': {error}",
                 lock_path.display()
             ))
         })?;
@@ -828,7 +1041,7 @@ fn verify_lock_identity(lock_path: &Path, opened: &fs::File) -> HermesResult<Loc
     #[cfg(not(any(unix, windows)))]
     {
         Err(HermesError::Security(format!(
-            "platform cannot verify skill ledger lock identity: {}",
+            "platform cannot verify lock identity: {}",
             lock_path.display()
         )))
     }
@@ -996,12 +1209,12 @@ fn is_symlink_open_error(lock_path: &Path, _err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
-fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
+pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
     write_private_atomic_pinned(dir, dest, bytes)
 }
 
 #[cfg(not(unix))]
-fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
+pub(crate) fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> HermesResult<()> {
     write_private_atomic_portable(dir, dest, bytes)
 }
 
@@ -1125,6 +1338,8 @@ fn remove_regular_if_present(path: &Path) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use tempfile::tempdir;
 
@@ -1449,18 +1664,18 @@ mod tests {
         let ledger = SkillLedger::open(dir.path().join("ledger")).unwrap();
         ledger.record("ops", b"payload", None).unwrap();
         let lock_path = ledger.root().join("ops").join(LOCK_FILE_NAME);
-        let opened = open_lock_file_once(&lock_path)
+        let opened = open_lock_file_once(&lock_path, "skill ledger lock")
             .unwrap()
             .unwrap_or_else(|| panic!("lock file must exist after record"));
         assert!(matches!(
-            verify_lock_identity(&lock_path, &opened).unwrap(),
+            verify_lock_identity(&lock_path, &opened, "skill ledger lock").unwrap(),
             LockIdentity::Matches
         ));
 
         fs::remove_file(&lock_path).unwrap();
         fs::write(&lock_path, b"replacement").unwrap();
         assert!(matches!(
-            verify_lock_identity(&lock_path, &opened).unwrap(),
+            verify_lock_identity(&lock_path, &opened, "skill ledger lock").unwrap(),
             LockIdentity::Displaced
         ));
     }
@@ -1474,11 +1689,11 @@ mod tests {
         fs::create_dir(&skill_dir).unwrap();
         let lock_path = skill_dir.join(LOCK_FILE_NAME);
         fs::write(&lock_path, b"lock").unwrap();
-        let opened = open_lock_file_once(&lock_path)
+        let opened = open_lock_file_once(&lock_path, "skill ledger lock")
             .unwrap()
             .unwrap_or_else(|| panic!("lock file must exist"));
         assert!(matches!(
-            verify_lock_identity(&lock_path, &opened),
+            verify_lock_identity(&lock_path, &opened, "skill ledger lock"),
             Err(HermesError::Security(_))
         ));
     }
@@ -1614,5 +1829,263 @@ mod tests {
         handle
             .join()
             .unwrap_or_else(|_| panic!("reader thread panicked"));
+    }
+
+    fn read_sidecar(root: &Path) -> BTreeMap<String, serde_json::Value> {
+        read_usage_records(root).unwrap()
+    }
+
+    fn sidecar_record<'a>(
+        records: &'a BTreeMap<String, serde_json::Value>,
+        name: &str,
+    ) -> &'a serde_json::Value {
+        records
+            .get(name)
+            .unwrap_or_else(|| panic!("record '{name}' must exist"))
+    }
+
+    #[test]
+    fn view_and_use_land_together_in_one_durable_write() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("skills");
+        let ledger = SkillUsageLedger::open(&root).unwrap();
+
+        let facts = ledger.record_view_and_use("seen").unwrap();
+        assert_eq!(
+            (
+                facts.view_count,
+                facts.use_count,
+                facts.reused,
+                facts.reuse_after_patch
+            ),
+            (1, 1, false, false)
+        );
+        assert_eq!(ledger.completed_writes(), 1);
+
+        let records = read_sidecar(&root);
+        let seen = sidecar_record(&records, "seen");
+        assert_eq!(
+            seen.get("view_count").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            seen.get("use_count").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        let viewed = seen
+            .get("last_viewed_at")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("last_viewed_at must be recorded"));
+        let used = seen
+            .get("last_used_at")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("last_used_at must be recorded"));
+        assert_ne!(viewed, "");
+        assert_ne!(used, "");
+        assert!(
+            time::OffsetDateTime::parse(viewed, &time::format_description::well_known::Rfc3339)
+                .is_ok()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = fs::symlink_metadata(root.join(".usage.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn separate_view_and_use_bumps_cost_two_writes_one_call_costs_one() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("skills");
+        let split = SkillUsageLedger::open(&root).unwrap();
+        split.record_view("seen").unwrap();
+        split.record_use("seen").unwrap();
+        assert_eq!(split.completed_writes(), 2);
+        let records = read_sidecar(&root);
+        let seen = sidecar_record(&records, "seen");
+        assert_eq!(
+            seen.get("view_count").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            seen.get("use_count").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        let combined = SkillUsageLedger::open(&root).unwrap();
+        let facts = combined.record_view_and_use("other").unwrap();
+        assert_eq!((facts.view_count, facts.use_count), (1, 1));
+        assert_eq!(combined.completed_writes(), 1);
+    }
+
+    #[test]
+    fn malformed_counters_recover_and_neighbors_survive() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("skills");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(".usage.json"),
+            concat!(
+                r#"{"damaged-neighbor": {"locked": true},"#,
+                r#""seen": {"view_count": -3, "use_count": 2, "patch_generation": true,"#,
+                r#""last_reused_patch_generation": 9, "locked": true}}"#
+            ),
+        )
+        .unwrap();
+        let ledger = SkillUsageLedger::open(&root).unwrap();
+
+        let facts = ledger.record_view_and_use("seen").unwrap();
+        // A negative view counter reads as zero; a boolean generation reads
+        // as zero; the anchored reuse generation is clamped to it.
+        assert_eq!((facts.view_count, facts.use_count), (1, 3));
+        assert!(!facts.reuse_after_patch);
+
+        let records = read_sidecar(&root);
+        let seen = sidecar_record(&records, "seen");
+        assert_eq!(
+            seen.get("view_count").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            seen.get("use_count").and_then(serde_json::Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            seen.get("patch_generation")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            seen.get("last_reused_patch_generation")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            seen.get("locked").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            sidecar_record(&records, "damaged-neighbor")
+                .get("locked")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn maximal_counters_saturate_instead_of_overflowing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("skills");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(".usage.json"),
+            r#"{"seen": {"view_count": 18446744073709551615, "use_count": 0}}"#,
+        )
+        .unwrap();
+        let ledger = SkillUsageLedger::open(&root).unwrap();
+
+        let facts = ledger.record_view_and_use("seen").unwrap();
+        assert_eq!(facts.view_count, u64::MAX);
+        assert_eq!(facts.use_count, 1);
+        let records = read_sidecar(&root);
+        let seen = sidecar_record(&records, "seen");
+        assert_eq!(
+            seen.get("view_count").and_then(serde_json::Value::as_u64),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn invalid_names_are_refused_without_touching_the_sidecar() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("skills");
+        let ledger = SkillUsageLedger::open(&root).unwrap();
+        for bad in ["", ".", "..", "a/b", "a\\b", "nested/dir"] {
+            assert!(
+                matches!(
+                    ledger.record_view_and_use(bad),
+                    Err(HermesError::Validation(_))
+                ),
+                "name {bad:?} must be refused"
+            );
+        }
+        assert_eq!(ledger.completed_writes(), 0);
+        assert!(!root.join(".usage.json").exists());
+        assert!(!root.join(USAGE_LOCK_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn view_and_use_facts_track_reuse_after_a_patch() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("skills");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(".usage.json"),
+            r#"{"seen": {"use_count": 5, "patch_generation": 2, "last_reused_patch_generation": 0}}"#,
+        )
+        .unwrap();
+        let ledger = SkillUsageLedger::open(&root).unwrap();
+
+        let reused = ledger.record_use("seen").unwrap();
+        assert_eq!(
+            (reused.use_count, reused.reused, reused.reuse_after_patch),
+            (6, true, true)
+        );
+        let records = read_sidecar(&root);
+        let seen = sidecar_record(&records, "seen");
+        assert_eq!(
+            seen.get("last_reused_patch_generation")
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+
+        let again = ledger.record_view_and_use("seen").unwrap();
+        assert!(again.reused);
+        assert!(!again.reuse_after_patch);
+    }
+
+    #[test]
+    fn concurrent_view_and_use_bumps_keep_every_update() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("skills");
+        let ledger = Arc::new(SkillUsageLedger::open(&root).unwrap());
+        let threads = 4;
+        let per_thread = 25;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let ledger = Arc::clone(&ledger);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..per_thread {
+                    ledger.record_view_and_use("shared").unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .unwrap_or_else(|_| panic!("bump thread panicked"));
+        }
+        let records = read_sidecar(&root);
+        let shared = sidecar_record(&records, "shared");
+        assert_eq!(
+            shared.get("view_count").and_then(serde_json::Value::as_u64),
+            Some(u64::try_from(threads * per_thread).unwrap())
+        );
+        assert_eq!(
+            shared.get("use_count").and_then(serde_json::Value::as_u64),
+            Some(u64::try_from(threads * per_thread).unwrap())
+        );
     }
 }

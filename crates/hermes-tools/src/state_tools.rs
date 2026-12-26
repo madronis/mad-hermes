@@ -11,12 +11,14 @@ use async_trait::async_trait;
 use hermes_core::{
     HermesError, HermesResult, Message, SecretScope, SessionId, validate_subagent_schema_definition,
 };
-use hermes_security::Redactor;
+use hermes_security::{Redactor, derived_redaction_generation};
 use hermes_skills::{
-    SkillFrontmatter, SkillLoadOutcome, SkillViewDedup, SkillViewOutcome, serve_skill_file,
+    SkillFrontmatter, SkillLoadOutcome, SkillRecord, SkillUsageLedger, SkillViewDedup,
+    SkillViewOutcome, capture_required_environment_variables, serve_skill_file,
 };
 use hermes_storage::{
-    CronJobRecord, CronRunRecord, MemoryScope, SenderScope, SessionOrigin, StateStore,
+    AnchoredView, CronJobRecord, CronRunRecord, MemoryScope, RowVisibility, SearchHit, SearchSort,
+    SenderScope, SessionOrigin, StateStore, StoredMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,11 +27,22 @@ use time::{OffsetDateTime, UtcOffset};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::trait_def::{Tool, ToolContext, ToolResult};
+use crate::cronjob_consent::{
+    ConsentDisposition, ConsentJob, ScheduleKind, ScheduleSpec, plan_create, plan_edit,
+};
+use crate::trait_def::{ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult};
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 100;
 const MAX_SEARCH_QUERY_BYTES: usize = 512;
+const DEFAULT_SCROLL_WINDOW: usize = 5;
+const MAX_SCROLL_WINDOW: usize = 100;
+const LATER_PROMPTS: usize = 8;
+const LATER_PROMPT_CHARS: usize = 300;
+const HYDRATED_WINDOW_CHARS: usize = 4_000;
+const BOOKEND_CHARS: usize = 1_200;
+const SCROLL_TOTAL_CHARS: usize = 8_000;
+const SCROLL_MESSAGE_CHARS: usize = 4_000;
 const MAX_SESSION_ID_ARG_BYTES: usize = 256;
 const DEFAULT_MEMORY_LIST_LIMIT: usize = 50;
 const MAX_MEMORY_LIST_LIMIT: usize = 100;
@@ -409,6 +422,84 @@ impl SessionSearchTool {
     }
 }
 
+const DERIVED_CACHE_MAX_ENTRIES: usize = 256;
+const DERIVED_CACHE_MAX_BYTES: usize = 1_000_000;
+
+enum DerivedCacheValue {
+    Same,
+    Changed(String),
+}
+
+struct DerivedTextCache {
+    entries: HashMap<String, DerivedCacheValue>,
+    retained_bytes: usize,
+    generation: u64,
+    full_scans: usize,
+}
+
+impl Default for DerivedTextCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DerivedTextCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            retained_bytes: 0,
+            generation: derived_redaction_generation(),
+            full_scans: 0,
+        }
+    }
+
+    fn redact(&mut self, text: &str, secrets: Option<&SecretScope>) -> String {
+        let generation = derived_redaction_generation();
+        self.redact_with(text, secrets, generation, Redactor::redact_text)
+    }
+
+    fn redact_with(
+        &mut self,
+        text: &str,
+        secrets: Option<&SecretScope>,
+        generation: u64,
+        scan: impl FnOnce(&str, Option<&SecretScope>) -> String,
+    ) -> String {
+        let key = Redactor::redact_exact_values(text, secrets);
+        if generation != self.generation {
+            self.entries.clear();
+            self.retained_bytes = 0;
+            self.generation = generation;
+        }
+        if let Some(value) = self.entries.get(&key) {
+            return match value {
+                DerivedCacheValue::Same => key.clone(),
+                DerivedCacheValue::Changed(output) => output.clone(),
+            };
+        }
+
+        self.full_scans = self.full_scans.saturating_add(1);
+        let output = scan(text, secrets);
+        let output_cost = if output == key { 0 } else { output.len() };
+        let Some(cost) = key.len().checked_add(output_cost) else {
+            return output;
+        };
+        if self.entries.len() < DERIVED_CACHE_MAX_ENTRIES
+            && let Some(retained_bytes) = self.retained_bytes.checked_add(cost)
+            && retained_bytes <= DERIVED_CACHE_MAX_BYTES
+        {
+            let value = if output == key {
+                DerivedCacheValue::Same
+            } else {
+                DerivedCacheValue::Changed(output.clone())
+            };
+            self.entries.insert(key, value);
+            self.retained_bytes = retained_bytes;
+        }
+        output
+    }
+}
+
 /// How much recall the caller keeps under `group_sessions.recall_scope`.
 ///
 /// A config that cannot be read fails closed: it reads as the sender scope
@@ -621,10 +712,555 @@ fn optional_search_query(args: &Value) -> HermesResult<Option<String>> {
 fn redact_search_hit_snippets(
     hits: &mut [hermes_storage::SearchHit],
     secrets: &hermes_core::SecretScope,
+    mask: &mut DerivedTextCache,
 ) {
     for hit in hits {
-        hit.snippet = Redactor::redact_text(&hit.snippet, Some(secrets));
+        hit.snippet = mask.redact(&hit.snippet, Some(secrets));
     }
+}
+
+fn optional_sort(args: &Value) -> HermesResult<Option<SearchSort>> {
+    let Some(raw) = optional_string(args, "sort")? else {
+        return Ok(None);
+    };
+    validate_inline_text("session_search", "sort", raw, 32)?;
+    SearchSort::parse(raw).map(Some).ok_or_else(|| {
+        HermesError::Validation("'sort' must be relevance, newest, or oldest".to_owned())
+    })
+}
+
+fn optional_role_filter(args: &Value) -> HermesResult<Option<Vec<String>>> {
+    let Some(value) = args.get("role_filter").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    if let Some(raw) = value.as_str() {
+        validate_inline_text("session_search", "role_filter", raw, 64)?;
+        let trimmed = raw.trim();
+        return Ok((!trimmed.is_empty()).then(|| vec![trimmed.to_owned()]));
+    }
+    let roles = string_array(Some(value))?;
+    Ok((!roles.is_empty()).then_some(roles))
+}
+
+fn optional_message_id(args: &Value) -> HermesResult<Option<i64>> {
+    match args.get("around_message_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let parsed = value.as_i64().filter(|value| *value > 0).ok_or_else(|| {
+                HermesError::Validation("'around_message_id' must be a positive integer".to_owned())
+            })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn sort_search_hits(hits: &mut [SearchHit], sort: SearchSort) {
+    match sort {
+        SearchSort::Relevance => hits.sort_by(|left, right| {
+            left.rank
+                .total_cmp(&right.rank)
+                .then_with(|| {
+                    right
+                        .timestamp
+                        .unwrap_or(0)
+                        .cmp(&left.timestamp.unwrap_or(0))
+                })
+                .then_with(|| left.message_id.cmp(&right.message_id))
+        }),
+        SearchSort::Newest => hits.sort_by(|left, right| {
+            right
+                .timestamp
+                .unwrap_or(0)
+                .cmp(&left.timestamp.unwrap_or(0))
+                .then_with(|| left.rank.total_cmp(&right.rank))
+                .then_with(|| right.message_id.cmp(&left.message_id))
+        }),
+        SearchSort::Oldest => hits.sort_by(|left, right| {
+            left.timestamp
+                .unwrap_or(0)
+                .cmp(&right.timestamp.unwrap_or(0))
+                .then_with(|| left.rank.total_cmp(&right.rank))
+                .then_with(|| left.message_id.cmp(&right.message_id))
+        }),
+    }
+}
+
+fn search_hits_for_session(
+    store: &StateStore,
+    session_id: &SessionId,
+    query: &str,
+    role_filter: Option<&[String]>,
+    limit: usize,
+    sort: SearchSort,
+    scope: Option<&SenderScope>,
+) -> HermesResult<Vec<SearchHit>> {
+    let own = [session_id.clone()];
+    let mut hits = store.search_messages(
+        query,
+        Some(own.as_slice()),
+        role_filter,
+        limit,
+        0,
+        sort,
+        scope,
+        false,
+    )?;
+    if hits.len() >= limit {
+        return Ok(hits);
+    }
+    let lineage = store
+        .session_compression_lineage(session_id.as_str())
+        .unwrap_or_else(|_| vec![session_id.as_str().to_owned()]);
+    let others: Vec<SessionId> = lineage
+        .into_iter()
+        .filter(|id| id.as_str() != session_id.as_str())
+        .map(SessionId)
+        .collect();
+    if others.is_empty() {
+        return Ok(hits);
+    }
+    let archived = store.search_messages(
+        query,
+        Some(&others),
+        role_filter,
+        limit,
+        0,
+        sort,
+        scope,
+        true,
+    )?;
+    for hit in archived {
+        if !hits.iter().any(|existing| {
+            existing.message_id == hit.message_id && existing.session_id == hit.session_id
+        }) {
+            hits.push(hit);
+        }
+    }
+    sort_search_hits(&mut hits, sort);
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+fn shaped_stored_message(
+    stored: &StoredMessage,
+    secrets: &hermes_core::SecretScope,
+    max_chars: Option<usize>,
+    anchor: bool,
+    mask: &mut DerivedTextCache,
+) -> Value {
+    let redacted = mask.redact(&stored.message.content, Some(secrets));
+    let total_chars = redacted.chars().count();
+    let (content, truncated) = match max_chars {
+        Some(max) if total_chars > max => {
+            let mut cut: String = redacted.chars().take(max).collect();
+            if max > 0 {
+                cut.push('…');
+            }
+            (cut, true)
+        }
+        _ => (redacted, false),
+    };
+    let mut redact = |text: &str| mask.redact(text, Some(secrets));
+    let mut entry = json!({
+        "id": stored.id,
+        "role": stored.message.role,
+        "content": content,
+        "timestamp": stored.message.created_at.unix_timestamp(),
+    });
+    if truncated {
+        entry["content_truncated"] = json!(true);
+        entry["original_content_chars"] = json!(total_chars);
+    }
+    if let Some(tool_name) = stored
+        .message
+        .name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+    {
+        entry["tool_name"] = json!(redacted_read_field_with(tool_name, &mut redact));
+    }
+    if let Some(call_id) = stored
+        .message
+        .tool_call_id
+        .as_deref()
+        .filter(|call_id| !call_id.is_empty())
+    {
+        entry["tool_call_id"] = json!(redacted_read_field_with(call_id, &mut redact));
+    }
+    if !stored.message.tool_calls.is_empty() {
+        entry["tool_calls"] = json!(
+            stored
+                .message
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    let arguments =
+                        redacted_json_strings_with(&call.arguments, &mut redact).to_string();
+                    let mut arguments = redacted_read_field_with(&arguments, &mut redact);
+                    if arguments.chars().count() > 1_000 {
+                        let mut cut: String = arguments.chars().take(1_000).collect();
+                        cut.push('…');
+                        arguments = cut;
+                    }
+                    json!({
+                        "id": redacted_read_field_with(&call.id, &mut redact),
+                        "name": redacted_read_field_with(&call.name, &mut redact),
+                        "arguments": arguments,
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    if anchor {
+        entry["anchor"] = json!(true);
+    }
+    entry
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_search_entry(
+    ctx: &ToolContext,
+    hit: &SearchHit,
+    view: &AnchoredView,
+    full: bool,
+    first: bool,
+    sort: SearchSort,
+    scope_is_none: bool,
+    secrets: &SecretScope,
+    mask: &mut DerivedTextCache,
+) -> Value {
+    let detail_label = if full { "full" } else { "compact" };
+    let mut entry = json!({
+        "message_id": hit.message_id,
+        "match_message_id": hit.message_id,
+        "session_id": hit.session_id,
+        "session_title": hit.session_title,
+        "role": hit.role,
+        "matched_role": hit.role,
+        "timestamp": hit.timestamp,
+        "snippet": hit.snippet,
+        "rank": hit.rank,
+        "messages_before": view.before,
+        "messages_after": view.after,
+        "detail": detail_label,
+    });
+    entry["messages"] = Value::Array(
+        view.window
+            .iter()
+            .map(|stored| {
+                shaped_stored_message(
+                    stored,
+                    secrets,
+                    Some(HYDRATED_WINDOW_CHARS),
+                    stored.id == hit.message_id,
+                    mask,
+                )
+            })
+            .collect(),
+    );
+    let bookend_start: &[StoredMessage] = if full {
+        view.bookend_start.as_slice()
+    } else {
+        &[]
+    };
+    let bookend_end: &[StoredMessage] = if full {
+        view.bookend_end.as_slice()
+    } else {
+        &[]
+    };
+    entry["bookend_start"] = Value::Array(
+        bookend_start
+            .iter()
+            .map(|stored| shaped_stored_message(stored, secrets, Some(BOOKEND_CHARS), false, mask))
+            .collect(),
+    );
+    entry["bookend_end"] = Value::Array(
+        bookend_end
+            .iter()
+            .map(|stored| {
+                shaped_stored_message(
+                    stored,
+                    secrets,
+                    Some(BOOKEND_CHARS),
+                    stored.id == hit.message_id,
+                    mask,
+                )
+            })
+            .collect(),
+    );
+    if first
+        && hit.role == "user"
+        && sort == SearchSort::Relevance
+        && scope_is_none
+        && view.after >= DEFAULT_SCROLL_WINDOW
+    {
+        let later_after_id = view
+            .window
+            .last()
+            .map_or(hit.message_id, |stored| stored.id);
+        let mut later = ctx
+            .store
+            .read_later_prompts(&hit.session_id, later_after_id, LATER_PROMPTS + 1)
+            .unwrap_or_default();
+        if ctx.session_id.as_str() == hit.session_id.as_str()
+            && later
+                .iter()
+                .any(|stored| stored.visibility == RowVisibility::Active)
+        {
+            later.retain(|stored| stored.visibility != RowVisibility::Active);
+        }
+        let shown: HashSet<i64> = view
+            .window
+            .iter()
+            .chain(view.bookend_end.iter())
+            .map(|stored| stored.id)
+            .collect();
+        let listed: Vec<Value> = later
+            .iter()
+            .take(LATER_PROMPTS)
+            .filter(|stored| !shown.contains(&stored.id))
+            .map(|stored| {
+                let mut value =
+                    shaped_stored_message(stored, secrets, Some(LATER_PROMPT_CHARS), false, mask);
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("role");
+                    object.remove("timestamp");
+                }
+                value
+            })
+            .collect();
+        if !listed.is_empty() {
+            entry["later_user_messages"] = Value::Array(listed);
+        }
+        if later.len() > LATER_PROMPTS
+            && later
+                .last()
+                .is_some_and(|stored| !shown.contains(&stored.id))
+            && let Some(last) = later.last()
+        {
+            entry["later_user_messages_continue_at"] = json!(last.id);
+        }
+    }
+    entry
+}
+
+fn search_payload(
+    ctx: &ToolContext,
+    query: &str,
+    session_id: Option<&str>,
+    hits: Vec<SearchHit>,
+    sort: SearchSort,
+    detail: &str,
+    scope_is_none: bool,
+) -> Value {
+    let mut mask = DerivedTextCache::new();
+    search_payload_using(
+        ctx,
+        query,
+        session_id,
+        hits,
+        sort,
+        detail,
+        scope_is_none,
+        &mut mask,
+        || Arc::clone(&ctx.secrets),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_payload_using(
+    ctx: &ToolContext,
+    query: &str,
+    session_id: Option<&str>,
+    mut hits: Vec<SearchHit>,
+    sort: SearchSort,
+    detail: &str,
+    scope_is_none: bool,
+    mask: &mut DerivedTextCache,
+    after_snippets: impl FnOnce() -> Arc<SecretScope>,
+) -> Value {
+    redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref(), mask);
+    let secrets = after_snippets();
+    let total = hits.len();
+    let keep_roles = ["user".to_owned(), "assistant".to_owned()];
+    let mut full_keys: HashSet<(String, i64)> = HashSet::new();
+    let mut grouped: HashMap<String, (SessionId, Vec<i64>, bool)> = HashMap::new();
+    for (index, hit) in hits.iter().enumerate() {
+        let full = detail == "full" || index == 0;
+        if full {
+            full_keys.insert((hit.session_id.as_str().to_owned(), hit.message_id));
+        }
+        let group = grouped
+            .entry(hit.session_id.as_str().to_owned())
+            .or_insert_with(|| (hit.session_id.clone(), Vec::new(), false));
+        group.1.push(hit.message_id);
+        if full {
+            group.2 = true;
+        }
+    }
+    let mut views: HashMap<(String, i64), AnchoredView> = HashMap::new();
+    for (session_key, (session_id, anchors, wants_bookends)) in grouped {
+        let bookend = if wants_bookends { 3 } else { 0 };
+        let loaded = ctx
+            .store
+            .read_anchored_views(
+                &session_id,
+                &anchors,
+                DEFAULT_SCROLL_WINDOW,
+                bookend,
+                Some(&keep_roles),
+                true,
+            )
+            .unwrap_or_default();
+        for (anchor, view) in loaded {
+            views.insert((session_key.clone(), anchor), view);
+        }
+    }
+    let values: Vec<Value> = hits
+        .iter()
+        .enumerate()
+        .map(|(index, hit)| {
+            let first = index == 0;
+            let key = (hit.session_id.as_str().to_owned(), hit.message_id);
+            let full = full_keys.contains(&key);
+            let view = views.remove(&key).unwrap_or_default();
+            build_search_entry(
+                ctx,
+                hit,
+                &view,
+                full,
+                first,
+                sort,
+                scope_is_none,
+                secrets.as_ref(),
+                mask,
+            )
+        })
+        .collect();
+    let mut payload = json!({
+        "query": query,
+        "hits": values,
+        "count": total,
+    });
+    if let Some(session_id) = session_id {
+        payload["session_id"] = json!(session_id);
+    }
+    payload
+}
+
+fn lineage_related(store: &StateStore, left: &SessionId, right: &SessionId) -> bool {
+    if left == right {
+        return true;
+    }
+    let contains = |from: &SessionId, needle: &SessionId| {
+        store
+            .session_compression_lineage(from.as_str())
+            .is_ok_and(|lineage| lineage.iter().any(|id| id.as_str() == needle.as_str()))
+    };
+    contains(left, right) || contains(right, left)
+}
+
+fn scroll_result(
+    ctx: &ToolContext,
+    requested_id: &SessionId,
+    anchor: i64,
+    window: usize,
+    scope: Option<&SenderScope>,
+) -> HermesResult<ToolResult> {
+    let mut target = requested_id.clone();
+    let mut warning: Option<String> = None;
+    let mut view = ctx.store.read_around(&target, anchor, window, true)?;
+    if view.window.is_empty()
+        && let Some(owner) = ctx.store.message_owner(anchor)?
+        && owner != target
+        && lineage_related(&ctx.store, &target, &owner)
+        && session_in_scope(ctx, scope, owner.as_str())
+    {
+        warning = Some(format!(
+            "around_message_id {anchor} lives in {owner} (child of {requested_id}); rebound transparently"
+        ));
+        target = owner;
+        view = ctx.store.read_around(&target, anchor, window, true)?;
+    }
+    let mut around = anchor;
+    if (view.window.is_empty() || !view.window.iter().any(|stored| stored.id == anchor))
+        && let Some(nearest) = ctx.store.nearest_recall_id(&target, anchor)?
+    {
+        let snapped = ctx.store.read_around(&target, nearest, window, true)?;
+        if !snapped.window.is_empty() {
+            around = nearest;
+            view = snapped;
+            let message = format!(
+                "around_message_id {anchor} not in session_id {requested_id}; showing nearest message {nearest}"
+            );
+            warning = Some(match warning {
+                Some(existing) => format!("{existing}; {message}"),
+                None => message,
+            });
+        }
+    }
+    if view.window.is_empty() {
+        return Ok(ToolResult {
+            output: format!("around_message_id {anchor} not in session_id {requested_id}"),
+            is_error: true,
+            metadata: json!({
+                "error": "message_not_found",
+                "session_id": requested_id.as_str(),
+                "around_message_id": anchor,
+            }),
+        });
+    }
+    let messages = shaped_scroll_messages(&view.window, ctx.secrets.as_ref(), around);
+    let mut payload = json!({
+        "success": true,
+        "mode": "scroll",
+        "action": "scroll",
+        "session_id": target.as_str(),
+        "around_message_id": around,
+        "messages": messages,
+        "messages_before": view.before,
+        "messages_after": view.after,
+    });
+    if let Some(warning) = warning {
+        payload["warning"] = json!(warning);
+    }
+    json_output(payload)
+}
+
+/// Shape scroll rows within one shared character budget so a long window can
+/// never return unbounded transcript content.
+fn shaped_scroll_messages(
+    window: &[StoredMessage],
+    secrets: &SecretScope,
+    anchor: i64,
+) -> Vec<Value> {
+    let total = window.len();
+    let mut remaining = SCROLL_TOTAL_CHARS;
+    let mut messages = Vec::with_capacity(total);
+    let mut mask = DerivedTextCache::new();
+    for (index, stored) in window.iter().enumerate() {
+        let slots_left = total.saturating_sub(index).max(1);
+        let share = remaining / slots_left;
+        let max_chars = if share > 1 {
+            (share - 1).min(SCROLL_MESSAGE_CHARS)
+        } else {
+            0
+        };
+        let value = shaped_stored_message(
+            stored,
+            secrets,
+            Some(max_chars),
+            stored.id == anchor,
+            &mut mask,
+        );
+        let used = value
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or(0, |content| content.chars().count());
+        remaining = remaining.saturating_sub(used);
+        messages.push(value);
+    }
+    messages
 }
 
 fn session_not_found(session_id: &str) -> ToolResult {
@@ -641,7 +1277,16 @@ fn session_not_found(session_id: &str) -> ToolResult {
 /// The complete text is redacted before the cap so a secret straddling the
 /// truncation boundary cannot leak as a partial value.
 fn redacted_read_content(content: &str, secrets: &SecretScope) -> (String, bool) {
-    let redacted = Redactor::redact_text(content, Some(secrets));
+    redacted_read_content_with(content, &mut |text| {
+        Redactor::redact_text(text, Some(secrets))
+    })
+}
+
+fn redacted_read_content_with(
+    content: &str,
+    redact: &mut dyn FnMut(&str) -> String,
+) -> (String, bool) {
+    let redacted = redact(content);
     let boundary = redacted.floor_char_boundary(redacted.len().min(READ_MAX_CONTENT_BYTES));
     let truncated = boundary < redacted.len();
     (redacted[..boundary].to_owned(), truncated)
@@ -649,7 +1294,13 @@ fn redacted_read_content(content: &str, secrets: &SecretScope) -> (String, bool)
 
 /// Redact and bound one read field that carries no separate truncation flag.
 fn redacted_read_field(value: &str, secrets: &SecretScope) -> String {
-    redacted_read_content(value, secrets).0
+    redacted_read_field_with(value, &mut |text| {
+        Redactor::redact_text(text, Some(secrets))
+    })
+}
+
+fn redacted_read_field_with(value: &str, redact: &mut dyn FnMut(&str) -> String) -> String {
+    redacted_read_content_with(value, redact).0
 }
 
 /// Recursively redact every string leaf and object key in `value` before it
@@ -661,21 +1312,26 @@ fn redacted_read_field(value: &str, secrets: &SecretScope) -> String {
 /// first redacts the raw value, and the caller still bounds the serialized
 /// and redacted result.
 fn redacted_json_strings(value: &Value, secrets: &SecretScope) -> Value {
+    redacted_json_strings_with(value, &mut |text| {
+        Redactor::redact_text(text, Some(secrets))
+    })
+}
+
+fn redacted_json_strings_with(value: &Value, redact: &mut dyn FnMut(&str) -> String) -> Value {
     match value {
-        Value::String(text) => Value::String(Redactor::redact_text(text, Some(secrets))),
+        Value::String(text) => Value::String(redact(text)),
         Value::Array(values) => Value::Array(
             values
                 .iter()
-                .map(|value| redacted_json_strings(value, secrets))
+                .map(|value| redacted_json_strings_with(value, redact))
                 .collect(),
         ),
         Value::Object(object) => {
             let mut redacted = serde_json::Map::new();
             for (key, value) in object {
-                redacted.insert(
-                    Redactor::redact_text(key, Some(secrets)),
-                    redacted_json_strings(value, secrets),
-                );
+                let key = redact(key);
+                let value = redacted_json_strings_with(value, redact);
+                redacted.insert(key, value);
             }
             Value::Object(redacted)
         }
@@ -749,7 +1405,17 @@ impl Tool for SessionSearchTool {
             "properties": {
                 "query": {"type": "string", "maxLength": MAX_SEARCH_QUERY_BYTES},
                 "session_id": {"type": "string", "maxLength": MAX_SESSION_ID_ARG_BYTES},
-                "limit": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_LIMIT}
+                "limit": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_LIMIT},
+                "sort": {"type": "string", "enum": ["relevance", "newest", "oldest"]},
+                "role_filter": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}}
+                    ]
+                },
+                "detail": {"type": "string", "enum": ["adaptive", "full"]},
+                "around_message_id": {"type": "integer", "minimum": 1},
+                "window": {"type": "integer", "minimum": 0, "maximum": MAX_SCROLL_WINDOW}
             },
             "additionalProperties": false
         })
@@ -759,6 +1425,21 @@ impl Tool for SessionSearchTool {
         let query = optional_search_query(&args)?;
         let session_id = optional_session_id(&args)?;
         let limit = search_limit(&args)?;
+        let sort = optional_sort(&args)?.unwrap_or_default();
+        let role_filter = optional_role_filter(&args)?;
+        let around_message_id = optional_message_id(&args)?;
+        let window = optional_usize(&args, "window", DEFAULT_SCROLL_WINDOW, MAX_SCROLL_WINDOW)?;
+        let detail = optional_string(&args, "detail")?.unwrap_or("adaptive");
+        if !matches!(detail, "adaptive" | "full") {
+            return Err(HermesError::Validation(
+                "'detail' must be adaptive or full".to_owned(),
+            ));
+        }
+        if around_message_id.is_some() && session_id.is_none() {
+            return Err(HermesError::Validation(
+                "'around_message_id' requires 'session_id'".to_owned(),
+            ));
+        }
         let scope = match recall_config(ctx) {
             RecallConfig::Shared => None,
             RecallConfig::Sender { operators } => sender_recall_scope(ctx, &operators),
@@ -768,17 +1449,38 @@ impl Tool for SessionSearchTool {
             if !session_in_scope(ctx, scope.as_ref(), session_id) {
                 return Ok(session_not_found(session_id));
             }
+            if query.is_none()
+                && let Some(anchor) = around_message_id
+            {
+                return scroll_result(
+                    ctx,
+                    &SessionId(session_id.to_owned()),
+                    anchor,
+                    window,
+                    scope.as_ref(),
+                );
+            }
             if let Some(query) = query.as_deref() {
-                let mut hits =
-                    ctx.store
-                        .search_session(&SessionId(session_id.to_owned()), query, limit)?;
-                redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref());
-                return json_output(json!({
-                    "query": query,
-                    "session_id": session_id,
-                    "hits": hits,
-                    "count": hits.len()
-                }));
+                let target = SessionId(session_id.to_owned());
+                let hits = search_hits_for_session(
+                    &ctx.store,
+                    &target,
+                    query,
+                    role_filter.as_deref(),
+                    limit,
+                    sort,
+                    scope.as_ref(),
+                )?;
+                let payload = search_payload(
+                    ctx,
+                    query,
+                    Some(session_id),
+                    hits,
+                    sort,
+                    detail,
+                    scope.is_none(),
+                );
+                return json_output(payload);
             }
             // Read shape: the session's stored summary plus the visible ends
             // of its transcript, so a long session's reply never loads the
@@ -822,9 +1524,17 @@ impl Tool for SessionSearchTool {
             if scope.is_some() && !session_in_scope(ctx, scope.as_ref(), ctx.session_id.as_str()) {
                 return json_output(json!({"query": query, "hits": [], "count": 0}));
             }
-            let mut hits = ctx.store.search_session(&ctx.session_id, query, limit)?;
-            redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref());
-            return json_output(json!({"query": query, "hits": hits, "count": hits.len()}));
+            let hits = search_hits_for_session(
+                &ctx.store,
+                &ctx.session_id,
+                query,
+                role_filter.as_deref(),
+                limit,
+                sort,
+                scope.as_ref(),
+            )?;
+            let payload = search_payload(ctx, query, None, hits, sort, detail, scope.is_none());
+            return json_output(payload);
         }
         // Browse shape: recent sessions the caller may recall. The current
         // session's lineage root is already in the caller's live context, so it
@@ -1027,12 +1737,90 @@ impl SkillViewTool {
             metadata,
         }
     }
+
+    /// Best-effort telemetry: a successful view is also a use, so one locked
+    /// sidecar write bumps both counters. A read-only root, a bundled skill
+    /// outside the user tree, or a damaged sidecar must never fail the view.
+    fn record_usage(ctx: &ToolContext, skill_name: &str) {
+        let _ = SkillUsageLedger::open(ctx.skills.skills_root())
+            .and_then(|ledger| ledger.record_view_and_use(skill_name));
+    }
 }
 
 impl Default for SkillViewTool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+async fn live_required_environment(ctx: &ToolContext, skill: &SkillRecord) -> Option<Value> {
+    let entries = match ctx.skills.required_environment_variables(skill) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                skill = %skill.name,
+                error = %Redactor::redact_text(&error.to_string(), Some(ctx.secrets.as_ref())),
+                "could not read skill required environment declarations"
+            );
+            return None;
+        }
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let present = |name: &str| {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+            || ctx.secrets.get(name).is_some()
+    };
+    let capture = capture_required_environment_variables(
+        &entries,
+        present,
+        ctx.secret_prompt_run,
+        ctx.secret_capture.is_some(),
+    );
+    let mut missing = capture.missing_names.clone();
+    if capture.prompted
+        && let Some(callback) = ctx.secret_capture.as_ref()
+    {
+        let mut still_missing = Vec::new();
+        for entry in &entries {
+            if !missing.contains(&entry.name) {
+                continue;
+            }
+            let callback = Arc::clone(callback);
+            let entry_owned = entry.clone();
+            let captured = tokio::task::spawn_blocking(move || callback(&entry_owned))
+                .await
+                .ok()
+                .flatten();
+            match captured {
+                Some(value) if !value.trim().is_empty() => {
+                    if let Err(error) = ctx.secrets.set_captured(&entry.name, value) {
+                        tracing::warn!(
+                            variable = %entry.name,
+                            error = %Redactor::redact_text(&error.to_string(), Some(ctx.secrets.as_ref())),
+                            "could not store the captured skill secret"
+                        );
+                        still_missing.push(entry.name.clone());
+                    }
+                }
+                _ => still_missing.push(entry.name.clone()),
+            }
+        }
+        missing = still_missing;
+    }
+    let setup_hint = capture.gateway_setup_hint.then(|| {
+        format!(
+            "Set {} in your environment or profile secrets, then retry.",
+            missing.join(", ")
+        )
+    });
+    Some(json!({
+        "missing_names": missing,
+        "prompted": capture.prompted,
+        "gateway_setup_hint": capture.gateway_setup_hint,
+        "setup_hint": setup_hint,
+    }))
 }
 
 #[async_trait]
@@ -1083,6 +1871,7 @@ impl Tool for SkillViewTool {
                 }));
             }
         };
+        let required_environment = live_required_environment(ctx, &skill).await;
         if let Some(file_path) = file_path {
             let Some(skill_root) = skill.path.parent() else {
                 return Err(HermesError::Tool(format!(
@@ -1094,7 +1883,8 @@ impl Tool for SkillViewTool {
             let payload: Value = serde_json::from_str(&outcome.result).map_err(|error| {
                 HermesError::Tool(format!("skill file view payload is invalid: {error}"))
             })?;
-            if payload.get("success") == Some(&Value::Bool(true))
+            let succeeded = payload.get("success") == Some(&Value::Bool(true));
+            if succeeded
                 && let Some(stub) = self.dedup.dedup_skill_view(
                     Some(ctx.session_id.as_str()),
                     &skill.name,
@@ -1106,18 +1896,26 @@ impl Tool for SkillViewTool {
             {
                 return Ok(Self::json_text_output(stub));
             }
+            if succeeded {
+                Self::record_usage(ctx, &skill.name);
+            }
             return Ok(Self::json_text_output(outcome.result));
         }
         let redacted = Redactor::redact_text(&body, Some(ctx.secrets.as_ref()));
         let (content, truncated) = bounded_skill_body(&redacted);
         let skill_name = skill.name.clone();
-        let payload = json!({
+        let mut payload = json!({
             "success": true,
             "name": skill_name.clone(),
             "skill": skill,
             "content": content,
             "truncated": truncated
         });
+        if let Some(environment) = required_environment
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert("required_environment".to_owned(), environment);
+        }
         let result = json_output(payload.clone())?;
         let outcome = SkillViewOutcome::document(result.output.clone());
         if let Some(stub) = self.dedup.dedup_skill_view(
@@ -1130,6 +1928,7 @@ impl Tool for SkillViewTool {
         ) {
             return Ok(Self::json_text_output(stub));
         }
+        Self::record_usage(ctx, &skill_name);
         Ok(result)
     }
 }
@@ -1450,6 +2249,73 @@ impl CronTool {
     }
 }
 
+struct CronApprovalGrant;
+
+impl ApprovalGrantHandle for CronApprovalGrant {
+    fn issue(&self) -> HermesResult<()> {
+        Ok(())
+    }
+}
+
+fn cron_consent_job_for_approval(
+    args: &Value,
+) -> Option<(ConsentJob, ConsentDisposition, &'static str)> {
+    let action = action(args).ok()?;
+    match action {
+        "create" => {
+            let name = raw_optional_string(args, "name")
+                .ok()
+                .flatten()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let schedule = raw_optional_string(args, "schedule")
+                .ok()
+                .flatten()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let prompt = raw_optional_string(args, "prompt")
+                .ok()
+                .flatten()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let mut job = ConsentJob {
+                name,
+                schedule_display: schedule.clone(),
+                schedule: ScheduleSpec {
+                    kind: ScheduleKind::Other,
+                    source: (!schedule.is_empty()).then_some(schedule),
+                    ..ScheduleSpec::default()
+                },
+                prompt,
+                ..ConsentJob::default()
+            };
+            let plan = plan_create(&mut job, None, false, None);
+            Some((job, plan.disposition, plan.pattern_key))
+        }
+        "update" => {
+            let id = raw_optional_string(args, "id")
+                .ok()
+                .flatten()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let plan = plan_edit();
+            Some((
+                ConsentJob {
+                    id,
+                    ..ConsentJob::default()
+                },
+                plan.disposition,
+                plan.pattern_key,
+            ))
+        }
+        _ => None,
+    }
+}
+
 #[async_trait]
 impl Tool for CronTool {
     fn name(&self) -> &str {
@@ -1462,6 +2328,34 @@ impl Tool for CronTool {
 
     fn toolset(&self) -> &str {
         "cron"
+    }
+
+    fn prepare_approval(
+        &self,
+        args: &Value,
+        ctx: &ToolContext,
+    ) -> HermesResult<Option<PreparedApproval>> {
+        let Some((_job, disposition, pattern_key)) = cron_consent_job_for_approval(args) else {
+            return Ok(None);
+        };
+        let action = action(args)?;
+        let kind = if action == "update" {
+            "schedule_edit"
+        } else {
+            "schedule"
+        };
+        let proposed = matches!(disposition, ConsentDisposition::Proposed);
+        let optional = proposed
+            && hermes_cron::shared_routine_offer_ledger().should_offer(ctx.session_id.as_str());
+        let mut summary_fields = serde_json::Map::new();
+        summary_fields.insert("kind".to_owned(), json!(kind));
+        summary_fields.insert("pattern_key".to_owned(), json!(pattern_key));
+        summary_fields.insert("optional".to_owned(), json!(optional));
+        Ok(Some(PreparedApproval {
+            summary_fields,
+            grant: Box::new(CronApprovalGrant),
+            routine_offer: proposed,
+        }))
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1766,6 +2660,21 @@ impl DelegateTaskTool {
             return Err(HermesError::Validation(
                 "delegation 'tasks' array must not be empty".to_owned(),
             ));
+        }
+        let cap = hermes_core::HermesConfig::load(&ctx.hermes_home.config_file())
+            .map_or(MAX_PARALLEL_DELEGATE_TASKS, |config| {
+                config.delegation.max_concurrent_children.max(1)
+            });
+        if values.len() > cap {
+            return Err(HermesError::Validation(format!(
+                concat!(
+                    "Too many tasks: {} provided, but max_concurrent_children is {}. ",
+                    "Either reduce the task count, split into multiple delegate_task calls, ",
+                    "or increase delegation.max_concurrent_children."
+                ),
+                values.len(),
+                cap
+            )));
         }
         if values.len() > MAX_PARALLEL_DELEGATE_TASKS {
             return Err(HermesError::Validation(format!(
@@ -2622,6 +3531,7 @@ mod state_tool_security_tests {
             Arc::new(hermes_terminal::LocalTerminal::new(root.to_path_buf()));
         ToolContext {
             call_id: None,
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: hermes_security::PathPolicy::new(root).unwrap(),
             approval: hermes_security::ApprovalEngine::new(hermes_core::ApprovalConfig {
@@ -2641,6 +3551,8 @@ mod state_tool_security_tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 
@@ -2846,6 +3758,371 @@ mod state_tool_security_tests {
             assert!(!snippet.contains(SCOPED_VALUE));
             assert!(snippet.contains("[REDACTED]"));
             assert!(snippet.contains("uniquemarker"));
+        }
+    }
+
+    fn search_fixture(root: &Path, session_id: &str, bodies: &[String]) -> ToolContext {
+        let mut ctx = test_context(root);
+        ctx.session_id = SessionId(session_id.to_owned());
+        let now = OffsetDateTime::now_utc();
+        let session = hermes_core::SessionMetadata {
+            id: ctx.session_id.clone(),
+            title: "Derived cache fixture".to_owned(),
+            platform: "cli".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+            cwd: root.display().to_string(),
+            parent_session_id: None,
+            usage: hermes_core::TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        ctx.store.create_session(&session).unwrap();
+        for body in bodies {
+            ctx.store
+                .append_message(&session.id, &hermes_core::Message::user(body.clone()))
+                .unwrap();
+        }
+        ctx
+    }
+
+    fn search_payload_for_test(
+        ctx: &ToolContext,
+        session_id: Option<&str>,
+        detail: &str,
+        limit: usize,
+        mask: &mut DerivedTextCache,
+    ) -> Value {
+        let hits = search_hits_for_session(
+            &ctx.store,
+            &ctx.session_id,
+            "needleword",
+            None,
+            limit,
+            SearchSort::Relevance,
+            None,
+        )
+        .unwrap();
+        search_payload_using(
+            ctx,
+            "needleword",
+            session_id,
+            hits,
+            SearchSort::Relevance,
+            detail,
+            true,
+            mask,
+            || Arc::clone(&ctx.secrets),
+        )
+    }
+
+    #[test]
+    fn match_is_redacted_once_per_search() {
+        let body = format!("needleword {}", "plain filler text ".repeat(400));
+        let expected = Redactor::redact_text(&body, None);
+        let mut seen = Vec::new();
+        let mut first_mask = DerivedTextCache::new();
+        let first = first_mask.redact_with(&body, None, 0, |text, secrets| {
+            seen.push(text.to_owned());
+            Redactor::redact_text(text, secrets)
+        });
+        assert_eq!(
+            first_mask.redact_with(&body, None, 0, |text, secrets| {
+                seen.push(text.to_owned());
+                Redactor::redact_text(text, secrets)
+            }),
+            expected
+        );
+        assert_eq!(first_mask.full_scans, 1);
+        assert_eq!(seen, vec![body.clone()]);
+
+        let mut second_mask = DerivedTextCache::new();
+        assert_eq!(
+            second_mask.redact_with(&body, None, 0, |text, secrets| {
+                seen.push(text.to_owned());
+                Redactor::redact_text(text, secrets)
+            }),
+            expected
+        );
+        assert_eq!(first, expected);
+        assert_eq!(second_mask.full_scans, 1);
+        assert_eq!(seen, vec![body.clone(), body.clone()]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = search_fixture(directory.path(), "s_one", &[body]);
+        let mut first_search_mask = DerivedTextCache::new();
+        let first_payload =
+            search_payload_for_test(&ctx, None, "adaptive", 1, &mut first_search_mask);
+        assert_eq!(first_search_mask.full_scans, 2);
+        let mut second_search_mask = DerivedTextCache::new();
+        let second_payload =
+            search_payload_for_test(&ctx, None, "adaptive", 1, &mut second_search_mask);
+        assert_eq!(second_search_mask.full_scans, 2);
+        assert_eq!(second_payload, first_payload);
+    }
+
+    #[test]
+    fn neighbouring_matches_redact_shared_rows_once() {
+        let bodies: Vec<String> = (0..8)
+            .map(|index| format!("needleword entry {index} {}", "filler ".repeat(50)))
+            .collect();
+        let mut seen = Vec::new();
+        let mut recording = DerivedTextCache::new();
+        for body in bodies.iter().cycle().take(bodies.len() * 2) {
+            recording.redact_with(body, None, 0, |text, secrets| {
+                seen.push(text.to_owned());
+                Redactor::redact_text(text, secrets)
+            });
+        }
+        assert_eq!(recording.full_scans, bodies.len());
+        for body in &bodies {
+            assert_eq!(
+                seen.iter()
+                    .filter(|text| text.as_str() == body.as_str())
+                    .count(),
+                1
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = search_fixture(directory.path(), "s_near", &bodies);
+        let mut mask = DerivedTextCache::new();
+        let payload = search_payload_for_test(&ctx, Some("s_near"), "full", 8, &mut mask);
+        assert_eq!(payload["hits"].as_array().unwrap().len(), 8);
+        for body in &bodies {
+            assert!(mask.entries.contains_key(body));
+        }
+        assert_eq!(mask.full_scans, 16);
+    }
+
+    #[test]
+    fn similar_messages_keep_their_own_text() {
+        let lead = format!("needleword {}", "same opening words ".repeat(30));
+        let token = format!("ghp_{}{}", "A1b2C3d4E5f6G7h8I9j0", "K1l2M3n4O5p6Q7r8");
+        let bodies = vec![
+            format!("{lead} first ending"),
+            format!("{lead} token {token} second ending"),
+            format!("\x1b[1m{lead}\x1b[0m third ending"),
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = search_fixture(directory.path(), "s_twin", &bodies);
+        let mut mask = DerivedTextCache::new();
+        let payload = search_payload_for_test(&ctx, Some("s_twin"), "full", 3, &mut mask);
+        assert_eq!(payload["hits"].as_array().unwrap().len(), 2);
+        for hit in payload["hits"].as_array().unwrap() {
+            let messages = hit["messages"].as_array().unwrap();
+            let endings: Vec<&str> = messages
+                .iter()
+                .map(|message| {
+                    let content = message["content"].as_str().unwrap();
+                    ["first", "second", "third"]
+                        .into_iter()
+                        .find(|ending| content.contains(&format!("{ending} ending")))
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(endings, vec!["first", "second", "third"]);
+        }
+        assert!(!payload.to_string().contains(&token));
+    }
+
+    #[test]
+    fn masking_refresh_between_snippet_and_message() {
+        let sample = "samplebird-abcdefghijklmnopqrstuvw";
+        for session_id in [None, Some("s_change")] {
+            for adding in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut ctx = search_fixture(
+                    directory.path(),
+                    "s_change",
+                    &[format!("needleword {sample}")],
+                );
+                let mut initial = SecretScope::in_memory();
+                if !adding {
+                    initial.set("REFRESH_TEST_VALUE", sample).unwrap();
+                }
+                ctx.secrets = Arc::new(initial);
+                let hits = search_hits_for_session(
+                    &ctx.store,
+                    &ctx.session_id,
+                    "needleword",
+                    None,
+                    1,
+                    SearchSort::Relevance,
+                    None,
+                )
+                .unwrap();
+                let mut updated = SecretScope::in_memory();
+                if adding {
+                    updated.set("REFRESH_TEST_VALUE", sample).unwrap();
+                }
+                let updated = Arc::new(updated);
+                let mut mask = DerivedTextCache::new();
+                let payload = search_payload_using(
+                    &ctx,
+                    "needleword",
+                    session_id,
+                    hits,
+                    SearchSort::Relevance,
+                    "full",
+                    true,
+                    &mut mask,
+                    || Arc::clone(&updated),
+                );
+                let hit = &payload["hits"][0];
+                let snippet = hit["snippet"].as_str().unwrap();
+                let content = hit["messages"][0]["content"].as_str().unwrap();
+                assert_eq!(snippet.contains(sample), adding);
+                assert_ne!(content.contains(sample), adding);
+            }
+        }
+    }
+
+    #[test]
+    fn derived_pattern_generation_change_clears_cached_matches() {
+        let sample = "samplebird-abcdefghijklmnopqrstuvw";
+        for adding in [false, true] {
+            let mut mask = DerivedTextCache::new();
+            let first = mask.redact_with(sample, None, 0, |text, _| {
+                if adding {
+                    text.to_owned()
+                } else {
+                    text.replace(sample, "[REDACTED]")
+                }
+            });
+            let second = mask.redact_with(sample, None, 1, |text, _| {
+                if adding {
+                    text.replace(sample, "[REDACTED]")
+                } else {
+                    text.to_owned()
+                }
+            });
+            let third = mask.redact_with(sample, None, 1, |_, _| "unexpected rescan".to_owned());
+            let expected_first = if adding { sample } else { "[REDACTED]" };
+            let expected_second = if adding { "[REDACTED]" } else { sample };
+            assert_eq!(first, expected_first);
+            assert_eq!(second, expected_second);
+            assert_eq!(third, expected_second);
+            assert_eq!(mask.full_scans, 2);
+        }
+    }
+
+    #[test]
+    fn large_and_distinct_messages_cannot_exhaust_memory() {
+        let mut mask = DerivedTextCache::new();
+        let large = "z".repeat(1_000_001);
+        for _ in 0..2 {
+            assert_eq!(
+                mask.redact_with(&large, None, 0, |text, _| text.to_owned()),
+                large
+            );
+        }
+        assert_eq!(mask.full_scans, 2);
+        assert!(mask.entries.is_empty());
+        assert_eq!(mask.retained_bytes, 0);
+
+        for index in 0..12 {
+            let distinct = format!("{index}{}", "z".repeat(100_000));
+            mask.redact_with(&distinct, None, 0, |text, _| text.to_owned());
+        }
+        assert!(mask.entries.len() <= DERIVED_CACHE_MAX_ENTRIES);
+        assert!(mask.retained_bytes <= DERIVED_CACHE_MAX_BYTES);
+        let stored_bytes: usize = mask
+            .entries
+            .iter()
+            .map(|(key, value)| {
+                key.len()
+                    + match value {
+                        DerivedCacheValue::Same => 0,
+                        DerivedCacheValue::Changed(output) => output.len(),
+                    }
+            })
+            .sum();
+        assert_eq!(stored_bytes, mask.retained_bytes);
+
+        let mut utf8 = DerivedTextCache::new();
+        let multibyte = "é".repeat(250_001);
+        utf8.redact_with(&multibyte, None, 0, |text, _| text.to_owned());
+        assert_eq!(utf8.entries.len(), 1);
+        assert_eq!(utf8.retained_bytes, multibyte.len());
+        assert_eq!(utf8.retained_bytes, 500_002);
+    }
+
+    #[test]
+    fn entry_cap_stops_admission_without_evicting_hits() {
+        let mut mask = DerivedTextCache::new();
+        for index in 0..DERIVED_CACHE_MAX_ENTRIES {
+            let text = format!("entry-{index}");
+            let output = mask.redact_with(&text, None, 0, |text, _| {
+                if index == 0 {
+                    format!("{text}-changed")
+                } else {
+                    text.to_owned()
+                }
+            });
+            if index == 0 {
+                assert_eq!(output, "entry-0-changed");
+            }
+        }
+        assert_eq!(mask.entries.len(), DERIVED_CACHE_MAX_ENTRIES);
+        for _ in 0..2 {
+            assert_eq!(
+                mask.redact_with("entry-256", None, 0, |text, _| text.to_owned()),
+                "entry-256"
+            );
+        }
+        assert_eq!(mask.full_scans, DERIVED_CACHE_MAX_ENTRIES + 2);
+        assert!(!mask.entries.contains_key("entry-256"));
+        assert_eq!(
+            mask.redact_with("entry-0", None, 0, |_, _| "unexpected rescan".to_owned()),
+            "entry-0-changed"
+        );
+        assert_eq!(mask.full_scans, DERIVED_CACHE_MAX_ENTRIES + 2);
+        assert_eq!(mask.entries.len(), DERIVED_CACHE_MAX_ENTRIES);
+        assert!(mask.retained_bytes <= DERIVED_CACHE_MAX_BYTES);
+        let stored_bytes: usize = mask
+            .entries
+            .iter()
+            .map(|(key, value)| {
+                key.len()
+                    + match value {
+                        DerivedCacheValue::Same => 0,
+                        DerivedCacheValue::Changed(output) => output.len(),
+                    }
+            })
+            .sum();
+        assert_eq!(stored_bytes, mask.retained_bytes);
+    }
+
+    #[test]
+    fn scoped_shape_overlaps_stay_merged_through_cache() {
+        let cases = [
+            (
+                "sk-AAAAAA0123456789abcdef",
+                "sk-AAAAAA",
+                "[REDACTED]",
+                "[REDACTED]",
+            ),
+            (
+                "Bearer mysecret_tail",
+                "mysecret",
+                "Bearer [REDACTED]",
+                "Bearer mysecret_tail",
+            ),
+        ];
+        for (input, secret, expected, after_removal) in cases {
+            let mut scope = SecretScope::in_memory();
+            scope.set("TEST_SECRET", secret).unwrap();
+            let mut mask = DerivedTextCache::new();
+            assert_eq!(mask.redact(input, Some(&scope)), expected);
+            assert_eq!(mask.redact(input, Some(&scope)), expected);
+            assert_eq!(Redactor::redact_text(input, Some(&scope)), expected);
+            assert_eq!(mask.full_scans, 1);
+            assert!(scope.remove("TEST_SECRET"));
+            assert_eq!(mask.redact(input, Some(&scope)), after_removal);
+            assert_eq!(Redactor::redact_text(input, Some(&scope)), after_removal);
+            assert_eq!(mask.full_scans, 2);
         }
     }
 
@@ -3551,6 +4828,47 @@ mod state_tool_security_tests {
             assert_eq!(back.get("dedup"), None);
         }
     }
+
+    /// A successful `skill_view` writes both usage counters in one sidecar
+    /// update, so a view that actively loads a skill also counts as a use.
+    #[tokio::test]
+    async fn skill_view_records_one_view_and_use_in_one_sidecar_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = test_context(directory.path());
+        ctx.skills
+            .create(
+                &hermes_skills::SkillFrontmatter {
+                    name: "usage-telemetry".to_owned(),
+                    description: "usage telemetry fixture".to_owned(),
+                    ..Default::default()
+                },
+                "Telemetry body.",
+            )
+            .unwrap();
+        let tool = SkillViewTool::new();
+
+        let result = tool
+            .execute(json!({"name": "usage-telemetry"}), &ctx)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(payload["success"], true);
+
+        let sidecar_path = ctx.skills.skills_root().join(".usage.json");
+        let sidecar: Value =
+            serde_json::from_str(&std::fs::read_to_string(sidecar_path).unwrap()).unwrap();
+        let skill_name = payload["name"].as_str().unwrap();
+        let usage = &sidecar[skill_name];
+        assert_eq!(usage["view_count"], 1);
+        assert_eq!(usage["use_count"], 1);
+        assert!(
+            usage
+                .get("last_viewed_at")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert!(usage.get("last_used_at").and_then(Value::as_str).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -3571,6 +4889,7 @@ mod cron_tool_tests {
             Arc::new(hermes_terminal::LocalTerminal::new(root.to_path_buf()));
         ToolContext {
             call_id: None,
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: hermes_security::PathPolicy::new(root).unwrap(),
             approval: hermes_security::ApprovalEngine::new(hermes_core::ApprovalConfig {
@@ -3590,6 +4909,8 @@ mod cron_tool_tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 
@@ -4139,5 +5460,160 @@ mod cron_tool_tests {
                 .unwrap()
                 .contains("December 2026 campaign review")
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod secret_prompt_live_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hermes_skills::SecretPromptRun;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn context(root: &Path) -> ToolContext {
+        let home = hermes_core::HermesHome::new(root, "default").unwrap();
+        home.ensure_layout().unwrap();
+        let terminal: Arc<dyn hermes_terminal::TerminalBackend> =
+            Arc::new(hermes_terminal::LocalTerminal::new(root.to_path_buf()));
+        ToolContext {
+            call_id: None,
+            workspace_root: root.to_path_buf(),
+            path_policy: hermes_security::PathPolicy::new(root).unwrap(),
+            approval: hermes_security::ApprovalEngine::new(hermes_core::ApprovalConfig {
+                mode: hermes_core::ApprovalMode::Yolo,
+                ..hermes_core::ApprovalConfig::default()
+            })
+            .unwrap(),
+            store: Arc::new(StateStore::open_in_memory().unwrap()),
+            skills: Arc::new(hermes_skills::SkillManager::new(&home, Vec::new())),
+            hermes_home: home,
+            terminal,
+            bg_processes: Arc::new(hermes_terminal::BackgroundProcessRegistry::new(
+                root.to_path_buf(),
+            )),
+            session_id: SessionId::generate(),
+            secrets: Arc::new(hermes_core::SecretScope::in_memory()),
+            delegation_depth: 0,
+            max_delegation_depth: 2,
+            subagent_runner: None,
+            cancel_rx: None,
+            secret_prompt_run: SecretPromptRun::Interactive,
+            secret_capture: None,
+        }
+    }
+
+    fn write_skill(ctx: &ToolContext) {
+        let dir = ctx.hermes_home.skills_dir().join("custom/needs-key");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: needs-key\ndescription: Needs a key.\nrequired_environment_variables:\n  - name: HERMES_LIVE_SECRET_KEY_FIXTURE\n    prompt: \"Paste the fixture key\"\n---\n# Needs key\n",
+        )
+        .unwrap();
+        ctx.skills.reload();
+    }
+
+    fn payload(result: HermesResult<ToolResult>) -> Value {
+        let result = result.unwrap();
+        serde_json::from_str(&result.output).unwrap()
+    }
+
+    #[tokio::test]
+    async fn finite_and_scheduled_turns_skip_an_inherited_secret_callback() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = context(directory.path());
+        write_skill(&ctx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        for run in [
+            SecretPromptRun::Finite,
+            SecretPromptRun::Scheduled,
+            SecretPromptRun::Unattended,
+        ] {
+            let calls_for_run = Arc::clone(&calls);
+            ctx.session_id = SessionId::generate();
+            ctx.secret_prompt_run = run;
+            ctx.secret_capture = Some(Arc::new(move |_entry: &hermes_skills::RequiredEnvEntry| {
+                calls_for_run.fetch_add(1, Ordering::SeqCst);
+                Some("captured".to_owned())
+            }));
+            let viewed = payload(
+                SkillViewTool::new()
+                    .execute(json!({"name": "needs-key"}), &ctx)
+                    .await,
+            );
+            let environment = &viewed["required_environment"];
+            assert_eq!(
+                environment["missing_names"],
+                json!(["HERMES_LIVE_SECRET_KEY_FIXTURE"]),
+                "{run:?}: {viewed}"
+            );
+            assert_eq!(environment["prompted"], json!(false), "{run:?}: {viewed}");
+            assert_eq!(
+                environment["gateway_setup_hint"],
+                json!(true),
+                "{run:?}: {viewed}"
+            );
+            assert!(
+                environment["setup_hint"]
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("HERMES_LIVE_SECRET_KEY_FIXTURE")),
+                "{run:?}: {viewed}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_interactive_turn_invokes_the_bound_secret_callback() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = context(directory.path());
+        write_skill(&ctx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_run = Arc::clone(&calls);
+        ctx.secret_capture = Some(Arc::new(move |entry: &hermes_skills::RequiredEnvEntry| {
+            assert_eq!(entry.name, "HERMES_LIVE_SECRET_KEY_FIXTURE");
+            calls_for_run.fetch_add(1, Ordering::SeqCst);
+            Some("captured-secret-value-314159".to_owned())
+        }));
+        let viewed = payload(
+            SkillViewTool::new()
+                .execute(json!({"name": "needs-key"}), &ctx)
+                .await,
+        );
+        let environment = &viewed["required_environment"];
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{viewed}");
+        assert_eq!(environment["prompted"], json!(true), "{viewed}");
+        assert_eq!(environment["missing_names"], json!([]), "{viewed}");
+        assert_eq!(environment["gateway_setup_hint"], json!(false), "{viewed}");
+        assert_eq!(
+            ctx.secrets
+                .get("HERMES_LIVE_SECRET_KEY_FIXTURE")
+                .as_ref()
+                .map(|value| value.as_str()),
+            Some("captured-secret-value-314159"),
+            "the captured value is stored in the shared secret scope"
+        );
+
+        // The next skill load reads the stored value through the same lookup
+        // path, so it no longer reports the variable as missing and never
+        // asks for it again. A fresh session id avoids the per-session view
+        // dedup stub while keeping the same secret scope.
+        ctx.session_id = SessionId::generate();
+        let again = payload(
+            SkillViewTool::new()
+                .execute(json!({"name": "needs-key"}), &ctx)
+                .await,
+        );
+        assert_eq!(
+            again["required_environment"]["missing_names"],
+            json!([]),
+            "{again}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{again}");
     }
 }

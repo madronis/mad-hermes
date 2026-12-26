@@ -710,7 +710,11 @@ fn is_nofollow_errno(code: Option<i32>) -> bool {
     code.is_some_and(|raw| CODES.contains(&raw))
 }
 
-/// Open `path` read-only with `O_NOFOLLOW | O_NONBLOCK` on Unix.
+/// Open `path` read-only without following a final symbolic link.
+///
+/// On Unix this is `O_NOFOLLOW | O_NONBLOCK`. On Windows the reparse point
+/// itself is opened instead of being followed, so a caller judges the opened
+/// handle rather than a lookup of the path made before the open.
 pub(crate) fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -721,10 +725,37 @@ pub(crate) fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::Fi
             .custom_flags(unix_nofollow_nonblock_flags())
             .open(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         std::fs::File::open(path)
     }
+}
+
+/// Whether a Windows entry is a symbolic link or another reparse point.
+///
+/// Reparse points are refused as a class: the attribute is carried by the
+/// handle that `open_readonly_nofollow` returns when the path names a link,
+/// so it holds for the opened file itself and cannot be outraced by a later
+/// lookup of the path.
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.file_type().is_symlink()
 }
 
 /// Open `path` as a regular file without following symlinks or blocking on FIFOs.
@@ -732,6 +763,11 @@ pub(crate) fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::Fi
 /// Returns `Ok(None)` when `path` does not exist, and `Err(HermesError::Security)` if
 /// `path` is a symlink, non-regular file (unless `skip_dir` is true and it is a directory),
 /// or swapped between `symlink_metadata` and `open`.
+///
+/// On Unix the swap is detected by comparing the device and inode of the opened
+/// handle with the earlier lookup. On Windows the handle is the reparse point
+/// itself when `path` names one, so the attributes of the opened handle settle
+/// whether `path` is a link, whatever the path was when it was looked up.
 pub fn open_regular_nofollow(
     path: &Path,
     label: &str,
@@ -745,6 +781,13 @@ pub fn open_regular_nofollow(
         Err(err) => return Err(err.into()),
     };
     if lmeta.file_type().is_symlink() {
+        return Err(HermesError::Security(format!(
+            "refusing symlink {label}: {}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    if is_reparse_point(&lmeta) {
         return Err(HermesError::Security(format!(
             "refusing symlink {label}: {}",
             path.display()
@@ -775,6 +818,13 @@ pub fn open_regular_nofollow(
     if !fmeta.is_file() {
         return Err(HermesError::Security(format!(
             "refusing non-regular {label}: {}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    if is_reparse_point(&fmeta) {
+        return Err(HermesError::Security(format!(
+            "refusing symlink {label}: {}",
             path.display()
         )));
     }
@@ -821,28 +871,71 @@ pub(crate) fn read_regular_string_bounded(
     Ok(Some(text))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn current_effective_uid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
-        }
-    }
-    None
+#[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-const fn current_effective_uid() -> Option<u32> {
-    None
+/// Validate ownership and mode of a private leaf directory.
+///
+/// Returns the mode to apply with `fchmod` when group/other permission bits are
+/// present, or `Ok(None)` when the leaf already has no group/other bits.
+///
+/// Ownership handling is deliberately fail-closed for both non-root and root
+/// processes:
+/// - An unknown effective UID is a security error, even when the leaf already
+///   has tight permissions.
+/// - A non-root process cannot tighten a foreign-owned leaf, and even a leaf
+///   already at `0o700` remains under the foreign owner's control (they can
+///   tighten or loosen it at will).
+/// - A root process can technically chmod any directory, but a foreign-owned
+///   leaf is still controlled by another user who can replace its contents or
+///   restore broad permissions, so it is not a trustworthy private state dir.
+///   Only a root-owned leaf is accepted when `euid == 0`.
+#[cfg(unix)]
+fn validate_private_leaf_ownership_and_mode(
+    uid: u32,
+    euid: Option<u32>,
+    mode: u32,
+) -> HermesResult<Option<u32>> {
+    let Some(euid) = euid else {
+        return Err(HermesError::Security(format!(
+            "cannot determine effective uid to validate private state directory owned by uid {uid}"
+        )));
+    };
+    if uid != euid {
+        return Err(HermesError::Security(format!(
+            "private state directory owned by uid {uid}, expected effective uid {euid}"
+        )));
+    }
+    let tightened = mode & 0o700;
+    if tightened == mode {
+        return Ok(None);
+    }
+    Ok(Some(0o700))
+}
+
+/// Map a failed `fchmod` on a leaf that still has group/other permission bits
+/// to a fail-closed security error.
+#[cfg(unix)]
+fn map_private_leaf_tighten_error(path: &Path, err: std::io::Error) -> HermesError {
+    use std::io::ErrorKind;
+
+    const EROFS: i32 = 30;
+
+    if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(EROFS) {
+        HermesError::Security(format!(
+            "cannot remove group/other permissions from private state directory: {}: {err}",
+            path.display()
+        ))
+    } else {
+        err.into()
+    }
 }
 
 #[cfg(unix)]
 fn tighten_private_dir_leaf(path: &Path) -> HermesResult<()> {
-    use std::io::ErrorKind;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    const EROFS: i32 = 30;
 
     let file = match open_readonly_nofollow(path) {
         Ok(file) => file,
@@ -862,24 +955,13 @@ fn tighten_private_dir_leaf(path: &Path) -> HermesResult<()> {
         )));
     }
     let mode = meta.permissions().mode() & 0o777;
-    let tightened = mode & 0o700;
-    if tightened == mode {
+    let Some(tightened) =
+        validate_private_leaf_ownership_and_mode(meta.uid(), Some(current_effective_uid()), mode)?
+    else {
         return Ok(());
-    }
-    if let Some(euid) = current_effective_uid()
-        && meta.uid() != euid
-    {
-        return Ok(());
-    }
-    match file.set_permissions(std::fs::Permissions::from_mode(tightened)) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(EROFS) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
+    };
+    file.set_permissions(std::fs::Permissions::from_mode(tightened))
+        .map_err(|err| map_private_leaf_tighten_error(path, err))
 }
 
 #[cfg(not(unix))]
@@ -955,6 +1037,146 @@ mod tests {
         assert!(!target.join("child").exists());
         assert!(matches!(
             ensure_private_dir(&root.path().join("level1").join("..").join("escape")),
+            Err(HermesError::Security(_))
+        ));
+    }
+
+    #[test]
+    fn private_leaf_rejects_mismatched_owner_fail_closed() {
+        for mode in [0o777, 0o755, 0o700, 0o070, 0o007] {
+            // Foreign UID for a non-root process, including root-owned leaves.
+            for foreign_uid in [0, 2000] {
+                assert!(
+                    matches!(
+                        super::validate_private_leaf_ownership_and_mode(
+                            foreign_uid,
+                            Some(1000),
+                            mode
+                        ),
+                        Err(HermesError::Security(_))
+                    ),
+                    "mode {mode:o} owned by uid {foreign_uid} must fail closed"
+                );
+            }
+            // Root also refuses a foreign-owned leaf: the other owner retains
+            // control of contents and can restore broad permissions.
+            assert!(matches!(
+                super::validate_private_leaf_ownership_and_mode(1000, Some(0), mode),
+                Err(HermesError::Security(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn private_leaf_accepts_tight_self_owned_and_tightens_loose_modes() {
+        // Already tight self-owned 0o700 needs no fchmod.
+        assert_eq!(
+            super::validate_private_leaf_ownership_and_mode(1000, Some(1000), 0o700).ok(),
+            Some(None)
+        );
+        // Root-owned 0o700 for root is also already tight.
+        assert_eq!(
+            super::validate_private_leaf_ownership_and_mode(0, Some(0), 0o700).ok(),
+            Some(None)
+        );
+        // Group/other bits require tightening to 0o700.
+        for mode in [0o777, 0o755, 0o770, 0o707, 0o077, 0o071] {
+            assert_eq!(
+                super::validate_private_leaf_ownership_and_mode(1000, Some(1000), mode).ok(),
+                Some(Some(0o700)),
+                "mode {mode:o} must be tightened"
+            );
+        }
+
+        // When the effective UID is unavailable, validation fails closed even
+        // for already-tight modes.
+        for mode in [0o755, 0o700] {
+            assert!(matches!(
+                super::validate_private_leaf_ownership_and_mode(1000, None, mode),
+                Err(HermesError::Security(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn private_leaf_tighten_errors_fail_closed_when_group_bits_remain() {
+        let needs_tightening =
+            super::validate_private_leaf_ownership_and_mode(1000, Some(1000), 0o777).ok();
+        assert_eq!(needs_tightening, Some(Some(0o700)));
+        let path = std::path::Path::new("private-leaf");
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            super::map_private_leaf_tighten_error(path, denied),
+            HermesError::Security(_)
+        ));
+
+        // EROFS is errno 30 on the supported Unix targets.
+        let erofs = std::io::Error::from_raw_os_error(30);
+        assert!(matches!(
+            super::map_private_leaf_tighten_error(path, erofs),
+            HermesError::Security(_)
+        ));
+
+        // Unrelated I/O failures propagate as I/O errors rather than succeeding.
+        let other = std::io::Error::from_raw_os_error(5);
+        assert!(matches!(
+            super::map_private_leaf_tighten_error(path, other),
+            HermesError::Io(_)
+        ));
+    }
+
+    #[test]
+    fn ensure_private_dir_accepts_already_tight_self_owned_leaf() {
+        let root = tempfile::tempdir().unwrap();
+        let leaf = root.path().join("tight-leaf");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        ensure_private_dir(&leaf).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&leaf)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn open_regular_nofollow_opens_regular_files_and_refuses_links() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("state.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let (opened, metadata) = super::open_regular_nofollow(&file, "test file", false)
+            .unwrap()
+            .unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(opened.metadata().unwrap().len(), 2);
+        assert!(
+            super::open_regular_nofollow(&root.path().join("absent"), "absent file", false)
+                .unwrap()
+                .is_none()
+        );
+
+        let link = root.path().join("link.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(matches!(
+            super::open_regular_nofollow(&link, "test file", false),
+            Err(HermesError::Security(_))
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+
+        let directory = root.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(
+            super::open_regular_nofollow(&directory, "test directory", true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            super::open_regular_nofollow(&directory, "test directory", false),
             Err(HermesError::Security(_))
         ));
     }
@@ -1209,5 +1431,52 @@ mod tests {
                 "{ordinary:?} must not be reserved"
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod windows_tests {
+    use super::{is_reparse_point, open_readonly_nofollow, open_regular_nofollow};
+    use crate::HermesError;
+
+    #[test]
+    fn open_regular_nofollow_opens_regular_files_and_reports_missing_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("state.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let (opened, metadata) = open_regular_nofollow(&file, "test file", false)
+            .unwrap()
+            .unwrap();
+        assert!(metadata.is_file());
+        assert!(!is_reparse_point(&metadata));
+        assert_eq!(opened.metadata().unwrap().len(), 2);
+        assert!(
+            open_regular_nofollow(&root.path().join("absent"), "absent file", false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn open_regular_nofollow_refuses_a_link_by_the_handle_it_opens() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.json");
+        std::fs::write(&target, b"target").unwrap();
+        let link = root.path().join("link.json");
+        // Creating a file link needs a privilege that the test user may not hold.
+        if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
+            eprintln!("not exercised: this user cannot create file links: {error}");
+            return;
+        }
+
+        // The link itself is opened, never its target.
+        let opened = open_readonly_nofollow(&link).unwrap();
+        assert!(is_reparse_point(&opened.metadata().unwrap()));
+        assert!(matches!(
+            open_regular_nofollow(&link, "test file", false),
+            Err(HermesError::Security(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
     }
 }

@@ -458,6 +458,23 @@ pub fn tool_reach_with(job: &ConsentJob, mcp_servers: &[String]) -> ToolReach {
     }
 }
 
+/// Whether the card that offered `job` still covers saving it.
+///
+/// That card said what the job can do beyond messaging the user (`reach`, as
+/// the card showed it). The job saves on that card alone only while it reaches
+/// nothing now that the card did not say; anything more asks on its own card.
+#[must_use]
+pub fn offer_card_covers(job: &ConsentJob, reach: &[String]) -> bool {
+    outward_reasons(job).as_slice() == reach
+}
+
+/// Whether the card that offered `job` still covers saving it, with the
+/// configured MCP servers known.
+#[must_use]
+pub fn offer_card_covers_with(job: &ConsentJob, reach: &[String], mcp_servers: &[String]) -> bool {
+    outward_reasons_with(job, mcp_servers).as_slice() == reach
+}
+
 /// Whether a job runs code on this machine.
 #[must_use]
 pub fn runs_code(job: &ConsentJob) -> bool {
@@ -960,6 +977,47 @@ pub fn plan_edit() -> ConsentPlan {
         once_only: true,
         reasons: vec!["it changes an existing job".to_owned()],
     }
+}
+
+/// Plan the card for a job Hermes itself offers after a finished task.
+///
+/// Nobody asked for an offer, so it never saves on a review: it is proposed, and
+/// reaches the person only through its turn-end card, whatever it can reach. A
+/// job that reaches beyond the chat is asked every time, so its card offers no
+/// standing grant.
+pub fn plan_offered(job: &mut ConsentJob) -> ConsentPlan {
+    let configured: Vec<String> = READ_ONLY_TOOLSETS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    match load_enabled_mcp_server_names() {
+        Ok(mcp_servers) => {
+            plan_offered_inventory(job, &configured, McpInventory::Known(&mcp_servers))
+        }
+        Err(_) => plan_offered_inventory(job, &configured, McpInventory::Unknown),
+    }
+}
+
+/// Plan the card for an offered job, with the configured MCP servers known.
+pub fn plan_offered_with(job: &mut ConsentJob, mcp_servers: &[String]) -> ConsentPlan {
+    let configured: Vec<String> = READ_ONLY_TOOLSETS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    plan_offered_inventory(job, &configured, McpInventory::Known(mcp_servers))
+}
+
+fn plan_offered_inventory(
+    job: &mut ConsentJob,
+    configured_read_only: &[String],
+    inventory: McpInventory<'_>,
+) -> ConsentPlan {
+    let mut plan = plan_create_inventory(job, None, false, None, configured_read_only, inventory);
+    let outward = outward_reasons_inventory(job, inventory);
+    plan.disposition = ConsentDisposition::Proposed;
+    plan.once_only = !outward.is_empty();
+    plan.reasons = outward;
+    plan
 }
 
 /// Whether the model may propose jobs on its own (`cron.proactive`).
@@ -1518,6 +1576,32 @@ pub fn proposal_why(request: Option<&str>) -> String {
         quoted
     };
     format!("Why: you said \"{shown}\"")
+}
+
+/// The card lines of a job Hermes offers after a finished task: why it is
+/// offered, and what it can do beyond messaging the user.
+#[must_use]
+pub fn why_offered(reach: &[String]) -> String {
+    let mut why = "Why: you just had this done once; Hermes can repeat it for you".to_owned();
+    if !reach.is_empty() {
+        why.push_str("\nNote: ");
+        why.push_str(&reach.join("; "));
+    }
+    why
+}
+
+/// How a schedule card ended, in the word the offer bookkeeping reads.
+///
+/// A card the person dismissed by writing instead of answering comes back from
+/// the gate as `cancelled`, with a message that says so. That card counts as
+/// `dismissed`, which keeps its offer from being offered again.
+#[must_use]
+pub fn card_outcome<'a>(gate_outcome: &'a str, message: &str) -> &'a str {
+    if gate_outcome == "cancelled" && message.contains(hermes_security::DISMISSED_BY_INPUT) {
+        "dismissed"
+    } else {
+        gate_outcome
+    }
 }
 
 /// One script path, its bounded preview, and the digest observed together.
@@ -3466,6 +3550,104 @@ mod tests {
         assert_eq!(plan.pattern_key, EDIT_KEY);
         assert!(plan.once_only);
         assert!(!plan.is_optional_card());
+    }
+
+    #[test]
+    fn why_offered_names_the_finished_task_and_what_the_job_can_reach() {
+        let why = "Why: you just had this done once; Hermes can repeat it for you";
+        assert_eq!(why_offered(&[]), why);
+        let reach = vec![
+            "it can use file".to_owned(),
+            "it copies its results into the chat's history".to_owned(),
+        ];
+        let note = "it can use file; it copies its results into the chat's history";
+        assert_eq!(why_offered(&reach), format!("{why}\nNote: {note}"));
+    }
+
+    #[test]
+    fn an_offered_job_is_only_ever_proposed() {
+        let mut quiet = notify_only_job();
+        let plan = plan_offered_with(&mut quiet, &[]);
+        assert_eq!(plan.disposition, ConsentDisposition::Proposed);
+        assert!(!plan.once_only);
+        assert!(!plan.may_save_without_card());
+        assert!(plan.is_optional_card());
+
+        let mut reaching = notify_only_job();
+        reaching.enabled_toolsets = Some(vec!["file".to_owned(), NO_MCP.to_owned()]);
+        reaching.toolsets_defaulted = false;
+        let plan = plan_offered_with(&mut reaching, &[]);
+        assert_eq!(plan.disposition, ConsentDisposition::Proposed);
+        assert!(plan.once_only);
+        assert!(
+            plan.reasons
+                .iter()
+                .any(|reason| reason.as_str() == "it can use file"),
+            "{:?}",
+            plan.reasons
+        );
+
+        // The same job, asked for in the person's own words and approved by a
+        // review, would save at once; offered, it still waits for its card.
+        let request = "remind me tomorrow at 9";
+        let review = JobReviewInput::answer("APPROVE \"remind me tomorrow at 9\"", request);
+        let mut asked_for = notify_only_job();
+        let ordinary = plan_create_with(
+            &mut asked_for,
+            Some(request),
+            false,
+            Some(&review),
+            &configured_read_only(),
+            &[],
+        );
+        assert_eq!(ordinary.disposition, ConsentDisposition::Asked);
+        let plan = plan_offered_with(&mut asked_for, &[]);
+        assert_eq!(plan.disposition, ConsentDisposition::Proposed);
+        assert!(!plan.may_save_without_card());
+
+        // MCP servers that cannot be read fail closed: the card asks every time.
+        let mut unreadable = notify_only_job();
+        let plan = plan_offered_inventory(
+            &mut unreadable,
+            &configured_read_only(),
+            McpInventory::Unknown,
+        );
+        assert_eq!(plan.disposition, ConsentDisposition::Proposed);
+        assert!(plan.once_only);
+    }
+
+    #[test]
+    fn an_offered_job_saves_on_its_card_alone_only_while_it_reaches_nothing_more() {
+        let mut job = notify_only_job();
+        job.enabled_toolsets = Some(vec!["file".to_owned(), NO_MCP.to_owned()]);
+        job.toolsets_defaulted = false;
+        let reach = outward_reasons_with(&job, &[]);
+        assert_eq!(reach, vec!["it can use file".to_owned()]);
+        assert!(offer_card_covers_with(&job, &reach, &[]));
+        assert!(offer_card_covers(&job, &reach));
+        assert!(!offer_card_covers_with(&job, &[], &[]));
+
+        job.enabled_toolsets = Some(vec![
+            "file".to_owned(),
+            "terminal".to_owned(),
+            NO_MCP.to_owned(),
+        ]);
+        assert!(!offer_card_covers_with(&job, &reach, &[]));
+        let wider = outward_reasons_with(&job, &[]);
+        assert!(offer_card_covers_with(&job, &wider, &[]));
+    }
+
+    #[test]
+    fn a_card_dismissed_by_new_input_is_read_as_dismissed() {
+        let by_input = hermes_security::DISMISSED_BY_INPUT;
+        assert_eq!(card_outcome("cancelled", by_input), "dismissed");
+        assert_eq!(
+            card_outcome("cancelled", "nobody could answer"),
+            "cancelled"
+        );
+        assert_eq!(card_outcome("denied", by_input), "denied");
+        assert_eq!(card_outcome("timeout", ""), "timeout");
+        assert_eq!(card_outcome("", ""), "");
     }
 
     #[test]

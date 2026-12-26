@@ -37,6 +37,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::VaultPreviewRedactor;
+pub use crate::page_refs::redact_browser_input as redact_browser_input_for_display;
 use crate::real_profile::ensure_real_profile_route;
 
 /// Maximum accepted size of one script read through [`PathPolicy`].
@@ -3239,7 +3240,17 @@ impl Tool for BrowserExecTool {
                 cwd_identity: prepared_invocation.cwd_identity,
                 issued: Mutex::new(None),
             }),
+            routine_offer: false,
         }))
+    }
+
+    fn redact_preview_arguments(&self, arguments: &mut Value) {
+        if let Some(code) = arguments.get("code").and_then(Value::as_str) {
+            let redacted = redact_browser_input_for_display(code);
+            if let Some(fields) = arguments.as_object_mut() {
+                fields.insert("code".to_owned(), Value::String(redacted));
+            }
+        }
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> HermesResult<ToolResult> {
@@ -3626,6 +3637,7 @@ mod tests {
         let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
         ToolContext {
             call_id: Some(call_id.to_owned()),
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: PathPolicy::new(root).unwrap(),
             approval: ApprovalEngine::new(ApprovalConfig {
@@ -3643,6 +3655,8 @@ mod tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 

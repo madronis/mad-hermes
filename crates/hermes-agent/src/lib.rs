@@ -8,10 +8,11 @@
 
 pub mod checkpoints;
 pub mod compaction_state;
+pub mod compaction_wait;
 pub mod compressor;
 pub mod deferred_send;
 pub mod delegate;
-pub mod delegate_waves;
+pub mod delegate_batch;
 pub mod dispatch_receipts;
 pub mod engine;
 pub mod error_surface;
@@ -20,6 +21,8 @@ pub mod hooks;
 pub mod image_replay;
 pub mod inline_images;
 pub mod interceptor;
+pub mod memory_delta;
+pub mod model_guidance;
 pub mod native_video;
 pub mod observer;
 pub mod plan;
@@ -31,6 +34,7 @@ pub mod redact_structured;
 pub mod stream_fence;
 mod tool_runtime;
 pub mod trajectory;
+pub mod turn_compaction_guard;
 mod turn_loop_errors;
 pub mod turn_policy;
 pub mod turn_retry_receipt;
@@ -46,12 +50,18 @@ pub use compaction_state::{
     ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
     RequestSettlement, RequestState, ToolRefresh, ToolSnapshot,
 };
+pub use compaction_wait::{
+    CompactionTurn, CompactionVerdict, ContractUsage, HygieneGate, ThreadUsage, TurnSettlement,
+    names_context_overflow,
+};
 pub use compressor::{
     CHILD_BRIEF_CLOSE, CHILD_BRIEF_OPEN, COMPRESSION_TASK_ID, CompressionDeadline,
     CompressionOutcome, ContextCompressor, MAX_CHILD_BRIEF_CHARS, MAX_HARD_CEILING,
-    MAX_TOOL_ARCHIVE_BYTES, PruneReport, RefillWatch, extract_child_brief, format_child_brief,
-    hard_ceiling_from_seconds, hard_ceiling_from_value, prune_old_tool_results,
-    prune_tool_results_to_budget,
+    MAX_TOOL_ARCHIVE_BYTES, PruneReport, RefillWatch, archive_pointer_path, extract_child_brief,
+    format_child_brief, hard_ceiling_from_seconds, hard_ceiling_from_value, has_archive_pointer,
+    pressure_demote_tail, prune_old_tool_results, prune_old_tool_results_with_pressure,
+    prune_old_tool_results_with_pressure_and_secrets, prune_tool_results_to_budget,
+    pruned_archive_refs,
 };
 pub use deferred_send::{
     DeferredCompression, DeferredRoute, DeferredSendDecision, deferred_request_fits,
@@ -67,12 +77,10 @@ pub use delegate::{
     run_subagent_with_receipt_and_secrets, run_subagents_parallel,
     run_subagents_parallel_with_secrets, validate_subagent_output_schema,
 };
-pub use delegate_waves::{
-    FailFastTrigger, FanoutCall, FanoutCallOutcome, FanoutControl, FanoutManifest,
-    FanoutRosterEntry, FanoutStop, FanoutTaskIdentity, FanoutTaskOutcome, FanoutTaskSpec,
-    FanoutTaskStatus, FanoutTerminal, FanoutWorkerContext, FanoutWorkerOutcome,
-    MAX_FANOUT_GOAL_BYTES, MAX_FANOUT_IDENTIFIER_BYTES, MAX_FANOUT_TEXT_CHARS, ValidatedFanout,
-    spawn_fanout, spawn_fanout_with_config,
+pub use delegate_batch::{
+    FanoutCallOutcome, FanoutTaskIdentity, FanoutTaskOutcome, FanoutTaskStatus, FanoutTerminal,
+    MAX_FANOUT_GOAL_BYTES, MAX_FANOUT_IDENTIFIER_BYTES, MAX_FANOUT_TEXT_CHARS,
+    refuse_overlong_task_list,
 };
 pub use dispatch_receipts::{
     Admission, AutoResumePolicy, AutoResumeReceipt, AutoResumeVerdict, ClaimOutcome,
@@ -110,6 +118,11 @@ pub use interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, DenyAllApprovalHandler,
     NoopToolInterceptor, ToolInterceptor,
 };
+pub use memory_delta::{
+    KnownEntries, MEMORY_DELTA_HEAD, MEMORY_DELTA_METADATA_KEY, SavedMemoryStore, apply_delta_note,
+    apply_own_write, drop_superseded_notes, entries_in_prompt, known_entries,
+    prompt_block_for_entries, render_delta, stage_memory_note, wire_content, without_memory_note,
+};
 pub use native_video::{
     MAX_VIDEO_DECISIONS, MAX_VIDEO_ROUTES, NOUS_REQUEST_BODY_BYTES, NOUS_REQUEST_VIDEO_BYTES,
     NativeVideoLimits, NativeVideoPreparation, NativeVideoRoute, NativeVideoState,
@@ -125,7 +138,10 @@ pub use prepared_compaction::{
     defer_for_running_prepared, deferred_prepared_send_decision, has_deferred_prepared_guard,
     scope_prepared_deferral,
 };
-pub use prompt::{DEFAULT_SKILL_INDEX_LIMIT, build_system_prompt, render_system_prompt};
+pub use prompt::{
+    DEFAULT_SKILL_INDEX_LIMIT, PromptAudience, build_system_prompt,
+    build_system_prompt_with_audience, render_system_prompt, render_system_prompt_with_audience,
+};
 pub use receipts::{
     CHECK_RECEIPT_NOTE, CheckReceipt, CheckReceiptStatus, CheckTranscriptCall, CheckTranscriptRow,
     MAX_CHECK_RECEIPT_FILES, MAX_CHECK_RECEIPT_PATH_CHARS, MAX_CHECK_RECEIPTS,
@@ -148,6 +164,10 @@ pub use trajectory::{
     MAX_TRAJECTORY_LINE_BYTES, TrajectoryReader, TrajectoryTurn, TrajectoryWriter, export_atif,
     export_sharegpt,
 };
+pub use turn_compaction_guard::{
+    MAX_FINGERPRINTS, MIN_LINE_CHARS, NOVEL_MIN_CHARS, NOVEL_MIN_FRACTION, PAUSE_STRIKES,
+    TurnCompactionGuard, TurnWindow, mask_screenshot_paths, request_fits_with_output_reserve,
+};
 pub use turn_policy::{
     BatchTraceEntry, BatchTraceReason, MAX_BATCH_TRACE_ENTRIES, MAX_BATCH_TRACE_LINE_CHARS,
     TurnFailureReason, failed_turn_notice, failed_turn_slice, failure_reason_from_error,
@@ -160,7 +180,7 @@ pub use turn_retry_receipt::{
 };
 pub use usage_anchor::{
     UsageAnchor, anchor_matches, anchored_context_tokens, capture_usage_anchor, persisted_value,
-    release_discarded_reply, restore_persisted, unpriced_delta,
+    release_discarded_reply, repriced_usage_anchor, restore_persisted, unpriced_delta,
 };
 
 /// Crate version string.
@@ -4227,6 +4247,7 @@ mod tests {
                     command_preview,
                     risk,
                     reason,
+                    ..
                 } => Some((
                     call_id.clone(),
                     tool.clone(),

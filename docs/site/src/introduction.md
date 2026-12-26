@@ -90,6 +90,39 @@ This project is pre-release and says so plainly:
   CI; public hosting is pending `TODO(owner):github-pages` in
   `docs/OWNER_ACTIONS.md`.
 
+## Verify Every Claim in 30 Seconds
+
+Run these commands from the repository root. The first block records the Rust
+version and exact checkout, then checks repository invariants and recorded
+statistics without compiling the workspace:
+
+```bash
+cargo --version
+git rev-parse HEAD
+scripts/check-no-python.sh
+scripts/check-no-emdash.sh
+scripts/check-oci-smoke.sh --self-test
+HERMES_STATS_OFFLINE=1 scripts/gen-stats.sh --check
+```
+
+The second block runs the core workspace and dependency review gates; see
+`./scripts/ci-local.sh` for the full local gate sequence, including formatting,
+rustdoc, xtask, and fuzz lockfile checks. These can take longer than 30 seconds
+on a cold checkout. `cargo audit`, `cargo deny`, and `cargo vet` require their
+respective Cargo add-ons:
+
+```bash
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo audit
+cargo deny check
+cargo vet --locked
+```
+
+A passing result verifies the named source checks and gates. It does not imply
+that a release has been published or that this documentation is publicly
+hosted; see [Honest status](#honest-status) and [Release engineering](releases.md).
+
 ## Where to go next
 
 - Build and verify the workspace in [Quickstart](quickstart.md).

@@ -21,7 +21,7 @@ use crate::server::{
 };
 
 pub(crate) const INVALID_PARAMS: i64 = -32602;
-const INTERNAL_ERROR: i64 = -32603;
+pub(crate) const INTERNAL_ERROR: i64 = -32603;
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const NOT_FOUND: i64 = -32004;
 const MAX_CATALOG_ENTRIES: usize = 512;
@@ -89,6 +89,7 @@ const READ_METHODS: &[&str] = &[
     "rollback.diff",
     "rollback.list",
     "rollback.session_diff",
+    "room.list",
     "session.context_breakdown",
     "session.control.read",
     "session.events.since",
@@ -114,6 +115,10 @@ const WRITE_METHODS: &[&str] = &[
     "process.kill",
     "process.stop",
     "rollback.restore",
+    "room.create",
+    "room.delete",
+    "room.join",
+    "room.leave",
     "session.resume",
     "skills.manage",
     "skills.reload",
@@ -1704,9 +1709,10 @@ async fn resume_session(
     // keeps that label; the row's local owner chat id decides, so a resume by
     // a compression/reset segment opens the logical owner (same
     // conversation, same owner checks) instead of the physical segment.
+    let requested_session = session_id;
     let session_id = {
         let store = Arc::clone(&state.store);
-        let lookup = session_id.clone();
+        let lookup = requested_session.clone();
         let owner = run_blocking_storage(&state.storage_permits, move || {
             store.local_segment_owner_snapshot(&lookup)
         })
@@ -1718,6 +1724,10 @@ async fn resume_session(
             Err(error) => return Err(internal_error(&error)),
         }
     };
+    if session_id != requested_session {
+        hermes_cron::shared_routine_offer_ledger()
+            .rekey(requested_session.as_str(), session_id.as_str());
+    }
     let store = Arc::clone(&state.store);
     let lookup = session_id.clone();
     let metadata = run_blocking_storage(&state.storage_permits, move || {
@@ -1727,6 +1737,23 @@ async fn resume_session(
     .map_err(|error| internal_error(&error))?
     .ok_or_else(|| (NOT_FOUND, "Session not found".to_owned()))?;
     let newly_claimed = connection.claim(&session_id)?;
+    // The resumed tab anchors on the logical owner conversation: the
+    // notification router records the key the tab left behind, and a tab
+    // nobody registered yet opens as live on the owner key.
+    let notifications = state.notifications();
+    let owner = session_id.as_str();
+    let segment = requested_session.as_str();
+    let adopted = owner != segment && notifications.adopt_continuation_key(segment, owner);
+    if !adopted
+        && notifications.session(owner).is_none()
+        && notifications.session(segment).is_none()
+    {
+        notifications.open_session(crate::session_notifications::LiveSession::new(
+            owner.to_owned(),
+            crate::session_notifications::GATEWAY_STORE_PROFILE,
+            owner,
+        ));
+    }
     Ok(json!({
         "session_id": session_id,
         "resumed": true,
@@ -2124,6 +2151,7 @@ fn dispatch_ws_rpc_read_sessions(
         }
         "usage.bars" => usage_bars(state, conn_id, object),
         "insights.get" => insights(state, conn_id),
+        "room.list" => crate::rooms::room_list(state, conn_id),
         _ => crate::ws_rpc_ops::dispatch_read(method, object, state, conn_id)
             .unwrap_or(Ok(Value::Null)),
     }
@@ -2206,6 +2234,9 @@ pub(crate) async fn handle_ws_rpc_write(
             "skills.reload" => skills_manage(state, object, true).await,
             "session.resume" => resume_session(state, connection, required_session(object)?).await,
             "cron.manage" => cron_manage(state, object, connection.conn_id).await,
+            "room.create" | "room.join" | "room.leave" | "room.delete" => {
+                crate::rooms::handle_room_write(method, state, connection.conn_id, object).await
+            }
             _ => crate::ws_rpc_ops::dispatch_write(method, object, state, connection.conn_id)
                 .await
                 .unwrap_or_else(|| Err((METHOD_NOT_FOUND, "Method not found".to_owned()))),

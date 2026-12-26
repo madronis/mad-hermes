@@ -100,12 +100,24 @@ impl CodeExecutionTool {
             return Err(request.language.unavailable_interpreter_error());
         }
         let output = self.kernel.execute_with_secrets(request, secrets).await?;
-        let metadata = json!({
+        let mut metadata = json!({
             "exit_code": output.exit_code,
             "duration_ms": output.duration_ms,
             "truncated": output.truncated,
             "language": output.language.slug(),
         });
+        if let Some(path) = output.stdout_spill_path.as_deref() {
+            metadata["stdout_spill_path"] = json!(path);
+        }
+        if let Some(warning) = output.warning.as_deref() {
+            metadata["warning"] = json!(warning);
+        }
+        if let Some(tool) = output.tool_in_flight.as_deref() {
+            metadata["tool_in_flight"] = json!(tool);
+        }
+        if let Some(note) = output.tool_in_flight_note.as_deref() {
+            metadata["tool_in_flight_note"] = json!(note);
+        }
         Ok(ToolResult {
             output: render_output(&output),
             is_error: output.exit_code != 0,

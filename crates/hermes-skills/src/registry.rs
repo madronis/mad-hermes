@@ -16,9 +16,9 @@ use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-#[cfg(unix)]
-use std::time::UNIX_EPOCH;
-use std::time::{Duration, SystemTime};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::SystemTime;
 
 use hermes_core::{HermesError, HermesHome, HermesResult, ensure_private_dir};
 use hermes_security::PathPolicy;
@@ -65,11 +65,9 @@ const FILE_CACHE_MAX_ENTRIES: usize = 2_048;
 /// Oversized raw files or decoded records are never retained in the cache.
 pub(crate) const FILE_CACHE_MAX_DOCUMENT_BYTES: u64 = frontmatter::MAX_SKILL_FILE_BYTES as u64;
 
-/// Fresh timestamps can remain unchanged across a same-tick write, so they cannot back a cache hit yet.
-const RACY_STAT_WINDOW: Duration = Duration::from_secs(2);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileSignature {
+    mount_generation: u64,
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
@@ -92,6 +90,7 @@ impl FileSignature {
                 i128::from(seconds) * i128::from(1_000_000_000_u32) + i128::from(subsecond)
             };
             Self {
+                mount_generation: 0,
                 len: metadata.len(),
                 modified: metadata.modified().ok(),
                 modified_ns: nanos(metadata.mtime(), metadata.mtime_nsec()),
@@ -102,26 +101,30 @@ impl FileSignature {
         }
         #[cfg(not(unix))]
         Self {
+            mount_generation: 0,
             len: metadata.len(),
             modified: metadata.modified().ok(),
         }
     }
 
-    #[cfg(unix)]
-    fn is_racy(self, window: Duration) -> bool {
-        if window.is_zero() {
-            return false;
+    fn with_mount_generation(self, mount_generation: u64) -> Self {
+        Self {
+            mount_generation,
+            ..self
         }
-        let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-            return true;
-        };
-        let now_ns = i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX);
-        let window_ns = i128::try_from(window.as_nanos()).unwrap_or(i128::MAX);
-        now_ns.saturating_sub(self.modified_ns.max(self.ctime_ns)) < window_ns
+    }
+
+    #[cfg(unix)]
+    fn matches_stamp(self, stamp: crate::stat_cache::FileStamp) -> bool {
+        self.len == stamp.len
+            && self.modified_ns == stamp.modified_ns
+            && self.ctime_ns == stamp.changed_ns
+            && self.inode == stamp.inode
+            && self.device == stamp.device
     }
 
     #[cfg(not(unix))]
-    fn is_racy(self, _window: Duration) -> bool {
+    fn matches_stamp(self, _stamp: crate::stat_cache::FileStamp) -> bool {
         false
     }
 
@@ -146,7 +149,6 @@ struct SkillFileCache {
     lru: BTreeMap<u64, FileCacheKey>,
     access_tick: u64,
     max_entries: usize,
-    racy_window: Duration,
     reuse_enabled: bool,
     generation: u64,
     hits: u64,
@@ -160,7 +162,6 @@ impl SkillFileCache {
             lru: BTreeMap::new(),
             access_tick: 0,
             max_entries,
-            racy_window: RACY_STAT_WINDOW,
             reuse_enabled: cfg!(unix),
             generation: 0,
             hits: 0,
@@ -175,7 +176,7 @@ impl SkillFileCache {
         signature: FileSignature,
     ) -> Option<SkillRecord> {
         let key = (source, path.to_path_buf());
-        let cached = if self.reuse_enabled && !signature.is_racy(self.racy_window) {
+        let cached = if self.reuse_enabled {
             self.entries
                 .get(&key)
                 .filter(|entry| entry.signature == signature)
@@ -372,6 +373,21 @@ impl SkillManager {
     /// Construct a registry over the user home plus additional read-only roots.
     #[must_use]
     pub fn new(home: &HermesHome, extra_roots: Vec<(SkillSource, PathBuf)>) -> Self {
+        Self::with_declared_name_cache(home, extra_roots, Arc::new(DeclaredNameStatCache::new()))
+    }
+
+    /// Construct a registry with an injected declared-name stat cache.
+    ///
+    /// The same cache supplies the mount generation and settled-stamp trust
+    /// decision for the parsed-record cache. Embedders can inject deterministic
+    /// clock, filesystem resolver, and mount-watch implementations through
+    /// [`DeclaredNameStatCache::with_components`].
+    #[must_use]
+    pub fn with_declared_name_cache(
+        home: &HermesHome,
+        extra_roots: Vec<(SkillSource, PathBuf)>,
+        declared_names: Arc<DeclaredNameStatCache>,
+    ) -> Self {
         let home_skills_dir = home.skills_dir();
         let mut roots = Vec::with_capacity(extra_roots.len().saturating_add(1));
         roots.push((SkillSource::UserHome, home_skills_dir.clone()));
@@ -380,7 +396,7 @@ impl SkillManager {
             roots,
             home_skills_dir,
             file_cache: Arc::new(Mutex::new(SkillFileCache::new(FILE_CACHE_MAX_ENTRIES))),
-            declared_names: Arc::new(DeclaredNameStatCache::new()),
+            declared_names,
             write_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -491,10 +507,24 @@ impl SkillManager {
         V: FnOnce() -> Option<FileSignature>,
     {
         let signature = FileSignature::from_metadata(metadata);
-        let (cached, generation, racy_window) = {
+        let stamp = self
+            .declared_names
+            .settled_stamp(path)
+            .filter(|stamp| signature.matches_stamp(*stamp));
+        let (cached, generation) = {
             let mut cache = self.cache_lock();
-            let cached = cache.lookup(source, path, signature);
-            (cached, cache.generation, cache.racy_window)
+            let cached = if let Some(stamp) = stamp {
+                cache.lookup(
+                    source,
+                    path,
+                    signature.with_mount_generation(stamp.mount_generation),
+                )
+            } else {
+                cache.clear();
+                cache.misses = cache.misses.saturating_add(1);
+                None
+            };
+            (cached, cache.generation)
         };
         if let Some(record) = cached {
             return Ok(record);
@@ -507,25 +537,37 @@ impl SkillManager {
         frontmatter::validate_ingested_frontmatter(&parsed.frontmatter)?;
         let record = record_from_parsed_at(source, path.to_path_buf(), &parsed, signature);
         let unchanged_after_read = post_signature().is_some_and(|current| current == signature);
-        if signature.len <= FILE_CACHE_MAX_DOCUMENT_BYTES
-            && !signature.is_racy(racy_window)
-            && unchanged_after_read
-        {
+        let cache_signature =
+            if signature.len <= FILE_CACHE_MAX_DOCUMENT_BYTES && unchanged_after_read {
+                self.declared_names
+                    .settled_stamp(path)
+                    .filter(|current| Some(*current) == stamp && signature.matches_stamp(*current))
+                    .map(|current| signature.with_mount_generation(current.mount_generation))
+            } else {
+                None
+            };
+        if let Some(cache_signature) = cache_signature {
             self.cache_lock()
-                .publish(source, path, signature, record.clone(), generation);
+                .publish(source, path, cache_signature, record.clone(), generation);
         }
         Ok(record)
     }
 
     #[cfg(test)]
-    fn configure_file_cache(&self, max_entries: usize, racy_window: Duration) {
-        let mut cache = self.cache_lock();
-        cache.max_entries = max_entries;
-        cache.racy_window = racy_window;
+    fn configure_file_cache(&self, max_entries: usize) {
+        self.cache_lock().max_entries = max_entries;
     }
 
     #[cfg(test)]
     fn file_cache_stats(&self) -> (usize, u64, u64) {
+        let cache = self.cache_lock();
+        (cache.entries.len(), cache.hits, cache.misses)
+    }
+
+    /// Return `(entries, hits, misses)` for integration-test cache assertions.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn file_cache_stats_for_tests(&self) -> (usize, u64, u64) {
         let cache = self.cache_lock();
         (cache.entries.len(), cache.hits, cache.misses)
     }
@@ -2118,6 +2160,21 @@ impl SkillManager {
         Ok((frontmatter::parse_offer_gates(&raw), digest))
     }
 
+    /// Parse the required environment variables this skill declares in its
+    /// `required_environment_variables` frontmatter list.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read or parse error when the backing document cannot be read
+    /// or its frontmatter is malformed.
+    pub fn required_environment_variables(
+        &self,
+        record: &SkillRecord,
+    ) -> HermesResult<Vec<crate::secret_prompt::RequiredEnvEntry>> {
+        let (raw, _) = self.read_raw_with_signature(record)?;
+        crate::frontmatter::parse_required_environment_variables(&raw)
+    }
+
     /// Environment-gate tags declared by a discovered skill's document,
     /// together with the SHA-256 digest of the exact bytes the tags were
     /// extracted from.
@@ -2857,12 +2914,75 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[derive(Debug)]
+    struct RegistryTestClock {
+        wall: Mutex<SystemTime>,
+    }
+
+    impl RegistryTestClock {
+        fn new(wall: SystemTime) -> Self {
+            Self {
+                wall: Mutex::new(wall),
+            }
+        }
+
+        #[cfg(unix)]
+        fn set_wall(&self, wall: SystemTime) {
+            *self
+                .wall
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = wall;
+        }
+    }
+
+    impl crate::stat_cache::StatClock for RegistryTestClock {
+        fn wall_clock(&self) -> SystemTime {
+            *self
+                .wall
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn monotonic_now(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    #[derive(Debug)]
+    struct RegistryTestWatch;
+
+    impl crate::stat_cache::MountTableWatch for RegistryTestWatch {
+        fn generation(&self) -> Option<u64> {
+            Some(1)
+        }
+    }
+
+    fn declared_names_for_test(clock: Arc<RegistryTestClock>) -> DeclaredNameStatCache {
+        let resolver = Arc::new(
+            |_path: &Path, _st_dev: u64| -> std::io::Result<Option<String>> {
+                Ok(Some("ext4".to_owned()))
+            },
+        );
+        DeclaredNameStatCache::with_components(resolver, clock, Arc::new(RegistryTestWatch))
+    }
+
+    fn manager_with_file_cache(
+        home: &HermesHome,
+        extra_roots: Vec<(SkillSource, PathBuf)>,
+    ) -> SkillManager {
+        let clock = Arc::new(RegistryTestClock::new(
+            SystemTime::now() + Duration::from_secs(60),
+        ));
+        let declared_names = declared_names_for_test(clock);
+        SkillManager::with_declared_name_cache(home, extra_roots, Arc::new(declared_names))
+    }
+
     fn manager_with_one_skill(description: &str) -> (tempfile::TempDir, SkillManager, PathBuf) {
         let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let home = HermesHome::new(directory.path(), "default")
             .unwrap_or_else(|error| panic!("home: {error}"));
-        let manager = SkillManager::new(&home, Vec::new());
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        let manager = manager_with_file_cache(&home, Vec::new());
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES);
         let skill_dir = home.skills_dir().join("custom/memo");
         std::fs::create_dir_all(&skill_dir)
             .unwrap_or_else(|error| panic!("skill directory: {error}"));
@@ -2883,7 +3003,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("home: {error}"));
         (
             directory,
-            SkillManager::new(&home, Vec::new()),
+            manager_with_file_cache(&home, Vec::new()),
             home.skills_dir(),
         )
     }
@@ -2976,8 +3096,9 @@ mod tests {
         let home = HermesHome::new(directory.path(), "default")
             .unwrap_or_else(|error| panic!("home: {error}"));
         let project_root = directory.path().join("project-skills");
-        let manager = SkillManager::new(&home, vec![(SkillSource::Project, project_root.clone())]);
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        let manager =
+            manager_with_file_cache(&home, vec![(SkillSource::Project, project_root.clone())]);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES);
 
         let high_dir = home.skills_dir().join("custom/high-folder");
         let low_dir = project_root.join("custom/low-folder");
@@ -2998,7 +3119,7 @@ mod tests {
         // the declared-name prefilter and reaches the post-reopen check.
         let metadata =
             std::fs::metadata(&high_path).unwrap_or_else(|error| panic!("high metadata: {error}"));
-        let signature = FileSignature::from_metadata(&metadata);
+        let signature = FileSignature::from_metadata(&metadata).with_mount_generation(1);
         let edited = frontmatter::parse_frontmatter_metadata(
             "---\nname: omega\ndescription: edited during lookup\n---\nbody\n",
         )
@@ -3037,14 +3158,14 @@ mod tests {
             .unwrap_or_else(|error| panic!("skill directory: {error}"));
         write_skill(&skill_dir.join(SKILL_FILE), "overlap", "shared root");
 
-        let manager = SkillManager::new(
+        let manager = manager_with_file_cache(
             &home,
             vec![
                 (SkillSource::Optional, shared_root.clone()),
                 (SkillSource::Project, shared_root),
             ],
         );
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES);
         let discovered = manager.discover().unwrap_or_else(|e| panic!("{e}"));
         let skill = discovered
             .iter()
@@ -3076,8 +3197,8 @@ mod tests {
         for (_, root) in &extra_roots {
             std::fs::create_dir_all(root).unwrap_or_else(|error| panic!("mkdir: {error}"));
         }
-        let manager = SkillManager::new(&home, extra_roots);
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        let manager = manager_with_file_cache(&home, extra_roots);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES);
 
         // Four configured roots with the three extras holding no skills must
         // not cap the user home at a quarter of the global budget.
@@ -3109,7 +3230,7 @@ mod tests {
         );
 
         // Roots missing from disk must not consume a budget share either.
-        let missing = SkillManager::new(
+        let missing = manager_with_file_cache(
             &home,
             vec![
                 (
@@ -3126,7 +3247,7 @@ mod tests {
                 ),
             ],
         );
-        missing.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        missing.configure_file_cache(FILE_CACHE_MAX_ENTRIES);
         let rediscovered = missing.discover().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(rediscovered.len(), expected);
     }
@@ -3162,8 +3283,8 @@ mod tests {
         for (_, root) in &extra_roots {
             std::fs::create_dir_all(root).unwrap_or_else(|error| panic!("mkdir: {error}"));
         }
-        let manager = SkillManager::new(&home, extra_roots);
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        let manager = manager_with_file_cache(&home, extra_roots);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES);
         write_skills(&home.skills_dir(), "home", 900, "from the user home");
 
         let discovered = manager.discover().unwrap_or_else(|e| panic!("{e}"));
@@ -3182,8 +3303,9 @@ mod tests {
             .unwrap_or_else(|error| panic!("home: {error}"));
         let extra_root = directory.path().join("project-skills");
         std::fs::create_dir_all(&extra_root).unwrap_or_else(|error| panic!("mkdir: {error}"));
-        let manager = SkillManager::new(&home, vec![(SkillSource::Project, extra_root.clone())]);
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        let manager =
+            manager_with_file_cache(&home, vec![(SkillSource::Project, extra_root.clone())]);
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES);
         write_skills(&home.skills_dir(), "home", 1_000, "from the user home");
         write_skills(&extra_root, "extra", 50, "from the project root");
 
@@ -3269,8 +3391,8 @@ mod tests {
         let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let home = HermesHome::new(directory.path(), "default")
             .unwrap_or_else(|error| panic!("home: {error}"));
-        let manager = SkillManager::new(&home, Vec::new());
-        manager.configure_file_cache(CAP, Duration::ZERO);
+        let manager = manager_with_file_cache(&home, Vec::new());
+        manager.configure_file_cache(CAP);
         for index in 0..CAP + 3 {
             let skill_dir = home.skills_dir().join(format!("custom/skill-{index}"));
             std::fs::create_dir_all(&skill_dir)
@@ -3331,25 +3453,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn racy_file_is_reread_until_its_signature_settles() {
-        let (_directory, manager, path) = manager_with_one_skill("settling");
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, RACY_STAT_WINDOW);
+    fn file_cache_requires_settled_stamps_and_refuses_wall_clock_rollback() {
+        let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let home = HermesHome::new(directory.path(), "default")
+            .unwrap_or_else(|error| panic!("home: {error}"));
+        let skill_dir = home.skills_dir().join("custom/settling");
+        std::fs::create_dir_all(&skill_dir)
+            .unwrap_or_else(|error| panic!("skill directory: {error}"));
+        let path = skill_dir.join(SKILL_FILE);
+        write_skill(&path, "settling", "record");
+        let wall = SystemTime::now();
+        let clock = Arc::new(RegistryTestClock::new(wall));
+        let manager = SkillManager::with_declared_name_cache(
+            &home,
+            Vec::new(),
+            Arc::new(declared_names_for_test(clock.clone())),
+        );
         let reads = Cell::new(0);
+
         load_record(&manager, &path, &reads).unwrap_or_else(|e| panic!("{e}"));
         load_record(&manager, &path, &reads).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(reads.get(), 2);
-        assert_eq!(manager.file_cache_stats().0, 0);
+        assert_eq!(manager.file_cache_stats(), (0, 0, 2));
 
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        clock.set_wall(wall + crate::stat_cache::SETTLE_WINDOW + Duration::from_secs(1));
         load_record(&manager, &path, &reads).unwrap_or_else(|e| panic!("{e}"));
         load_record(&manager, &path, &reads).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(reads.get(), 3);
         assert_eq!(manager.file_cache_stats(), (1, 1, 3));
 
-        // Re-entering a racy window (e.g. backward clock step) must bypass cached hits.
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, RACY_STAT_WINDOW);
+        // A backward wall-clock step invalidates both name and record caches.
+        clock.set_wall(wall);
         load_record(&manager, &path, &reads).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(reads.get(), 4);
+        assert_eq!(manager.file_cache_stats(), (0, 1, 4));
     }
 
     #[test]
@@ -3522,7 +3659,7 @@ mod tests {
         let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let home = HermesHome::new(directory.path(), "default")
             .unwrap_or_else(|error| panic!("home: {error}"));
-        let manager = SkillManager::new(&home, Vec::new());
+        let manager = manager_with_file_cache(&home, Vec::new());
         let fm = SkillFrontmatter {
             name: "foo".to_owned(),
             description: "Original description".to_owned(),
@@ -3573,7 +3710,7 @@ mod tests {
         let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let home = HermesHome::new(directory.path(), "default")
             .unwrap_or_else(|error| panic!("home: {error}"));
-        let manager = SkillManager::new(&home, Vec::new());
+        let manager = manager_with_file_cache(&home, Vec::new());
         let custom_dir = home.skills_dir().join("custom");
         let keep_dir = custom_dir.join("keep");
         let parent_dir = custom_dir.join("parent");
@@ -3645,7 +3782,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("alias symlink: {error}"));
         let aliased_home = HermesHome::new(&alias_home, "default")
             .unwrap_or_else(|error| panic!("aliased home: {error}"));
-        let aliased = SkillManager::new(&aliased_home, Vec::new());
+        let aliased = manager_with_file_cache(&aliased_home, Vec::new());
         let aliased_root = aliased.skills_root().to_path_buf();
         assert_ne!(
             aliased_root,
@@ -3914,7 +4051,7 @@ mod tests {
         let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let home = HermesHome::new(directory.path(), "default")
             .unwrap_or_else(|error| panic!("home: {error}"));
-        let manager = SkillManager::new(&home, Vec::new());
+        let manager = manager_with_file_cache(&home, Vec::new());
         let custom_dir = home.skills_dir().join("custom");
 
         #[cfg(unix)]
@@ -4236,7 +4373,7 @@ mod tests {
         // Even if a stale cache entry matches the tampered file's signature, `get` fails closed.
         let tampered_meta =
             std::fs::metadata(&path).unwrap_or_else(|error| panic!("metadata: {error}"));
-        let tampered_sig = FileSignature::from_metadata(&tampered_meta);
+        let tampered_sig = FileSignature::from_metadata(&tampered_meta).with_mount_generation(1);
         {
             let mut cache = manager.cache_lock();
             cache.reuse_enabled = true;
@@ -4259,8 +4396,8 @@ mod tests {
         let directory = tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let home = HermesHome::new(directory.path(), "default")
             .unwrap_or_else(|error| panic!("home: {error}"));
-        let manager = SkillManager::new(&home, Vec::new());
-        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES, Duration::ZERO);
+        let manager = manager_with_file_cache(&home, Vec::new());
+        manager.configure_file_cache(FILE_CACHE_MAX_ENTRIES);
 
         let staged_dir = home.skills_dir().join("custom/.install-staging-999-1");
         std::fs::create_dir_all(&staged_dir).unwrap_or_else(|error| panic!("mkdir: {error}"));

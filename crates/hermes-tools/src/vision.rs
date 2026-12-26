@@ -1035,6 +1035,7 @@ mod tests {
             Arc::new(hermes_terminal::LocalTerminal::new(root.to_path_buf()));
         ToolContext {
             call_id: None,
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: hermes_security::PathPolicy::new(root).unwrap(),
             approval: hermes_security::ApprovalEngine::new(hermes_core::ApprovalConfig {
@@ -1054,6 +1055,8 @@ mod tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 

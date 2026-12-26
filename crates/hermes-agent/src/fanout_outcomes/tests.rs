@@ -1,22 +1,16 @@
 use super::*;
-use crate::delegate_waves::FanoutTerminal;
+use crate::delegate_batch::FanoutTerminal;
 
-fn identity(index: usize, key: &str) -> FanoutTaskIdentity {
+fn identity(index: usize) -> FanoutTaskIdentity {
     FanoutTaskIdentity::recovered(
         index,
-        Some(key.to_owned()),
         format!("group-{}", index / 2),
         "identical sibling goal".to_owned(),
     )
 }
 
 fn completed(identity: &FanoutTaskIdentity, text: &str) -> FanoutTaskOutcome {
-    FanoutTaskOutcome::from_terminal(
-        identity,
-        FanoutTerminal::Completed(text.to_owned()),
-        125,
-        false,
-    )
+    FanoutTaskOutcome::from_terminal(identity, FanoutTerminal::Completed(text.to_owned()), 125)
 }
 
 fn recovered(index: Option<usize>, status: FanoutTaskStatus) -> RecoveredFanoutEntry {
@@ -31,8 +25,8 @@ fn recovered(index: Option<usize>, status: FanoutTaskStatus) -> RecoveredFanoutE
 }
 
 #[test]
-fn same_goal_recovery_uses_only_explicit_indexes_and_retains_keys() {
-    let identities = vec![identity(0, "alpha"), identity(1, "beta")];
+fn same_goal_recovery_uses_only_explicit_indexes() {
+    let identities = vec![identity(0), identity(1)];
     let serialized = serde_json::to_vec(&identities).unwrap();
     let reloaded: Vec<FanoutTaskIdentity> = serde_json::from_slice(&serialized).unwrap();
     let recovered = recover_fanout_unit(
@@ -45,7 +39,6 @@ fn same_goal_recovery_uses_only_explicit_indexes_and_retains_keys() {
     );
     assert_eq!(recovered.len(), 2);
     assert_eq!(recovered[0].task_index, 0);
-    assert_eq!(recovered[0].key.as_deref(), Some("alpha"));
     assert_eq!(recovered[0].status, FanoutTaskStatus::Unknown);
     assert!(
         recovered[0]
@@ -55,7 +48,6 @@ fn same_goal_recovery_uses_only_explicit_indexes_and_retains_keys() {
             .contains("task_index")
     );
     assert_eq!(recovered[1].task_index, 1);
-    assert_eq!(recovered[1].key.as_deref(), Some("beta"));
     assert_eq!(recovered[1].status, FanoutTaskStatus::Completed);
     assert_eq!(recovered[1].summary.as_deref(), Some("recovered"));
 }
@@ -65,7 +57,7 @@ fn settled_cards_survive_rotation_and_never_publish_partial_outcomes() {
     let temp = tempfile::tempdir().unwrap();
     let owner = ReceiptOwner::for_session("segment-a", Some("lineage-root"));
     let cards = FanoutDispatchCards::with_home(temp.path());
-    let tasks = vec![identity(0, "alpha"), identity(1, "beta")];
+    let tasks = vec![identity(0), identity(1)];
     cards
         .accept(&owner, "before-rotation", "segment-a", &tasks)
         .unwrap();
@@ -87,7 +79,6 @@ fn settled_cards_survive_rotation_and_never_publish_partial_outcomes() {
                     &tasks[0],
                     FanoutTerminal::Failed("duplicate overwrite".to_owned()),
                     999,
-                    false,
                 ),
             )
             .unwrap()
@@ -95,7 +86,7 @@ fn settled_cards_survive_rotation_and_never_publish_partial_outcomes() {
     cards
         .settle(&owner, "before-rotation", &completed(&tasks[1], "second"))
         .unwrap();
-    let after = vec![identity(0, "after")];
+    let after = vec![identity(0)];
     cards
         .accept(&owner, "after-rotation", "segment-b", &after)
         .unwrap();
@@ -119,8 +110,6 @@ fn settled_cards_survive_rotation_and_never_publish_partial_outcomes() {
     assert_eq!(durable.len(), 2);
     assert_eq!(durable[0].summary.as_deref(), Some("first"));
     assert_eq!(durable[0].spend_micros, 125);
-    assert_eq!(durable[0].key.as_deref(), Some("alpha"));
-    assert_eq!(durable[1].key.as_deref(), Some("beta"));
     let current_only = reloaded.cards_for_lineage(&owner, ["segment-b"]).unwrap();
     assert_eq!(current_only.len(), 1);
     assert_eq!(current_only[0].call_id, "after-rotation");
@@ -134,7 +123,7 @@ fn settled_cards_survive_rotation_and_never_publish_partial_outcomes() {
 fn a_truncated_call_is_withheld_whole() {
     let owner = ReceiptOwner::for_session("segment-a", Some("lineage-root"));
     let cards = FanoutDispatchCards::new();
-    let tasks = vec![identity(0, "alpha"), identity(1, "beta")];
+    let tasks = vec![identity(0), identity(1)];
     cards
         .accept(&owner, "truncated", "segment-a", &tasks)
         .unwrap();
@@ -163,10 +152,10 @@ fn settlement_rejects_unaccepted_indexes_and_unknown_calls() {
     let cards = FanoutDispatchCards::new();
     assert!(
         cards
-            .settle(&owner, "missing", &completed(&identity(0, "alpha"), "bad"))
+            .settle(&owner, "missing", &completed(&identity(0), "bad"))
             .is_err()
     );
-    let tasks = vec![identity(0, "alpha")];
+    let tasks = vec![identity(0)];
     cards
         .accept(&owner, "accepted", "segment-a", &tasks)
         .unwrap();
@@ -215,7 +204,7 @@ fn nonexistent_settlements_leave_the_lock_pool_bounded() {
     let home = temp.path();
     let owner = ReceiptOwner::new("owner");
     let cards = FanoutDispatchCards::with_home(home);
-    let outcome = completed(&identity(0, "alpha"), "never stored");
+    let outcome = completed(&identity(0), "never stored");
     for index in 0..200 {
         let call_id = format!("missing-{index}");
         assert!(
@@ -249,7 +238,7 @@ fn one_owner_cannot_exhaust_the_store_with_ongoing_cards() {
     let cards = FanoutDispatchCards::new();
     let attacker = ReceiptOwner::new("attacker");
     let victim = ReceiptOwner::new("victim");
-    let tasks = vec![identity(0, "shared")];
+    let tasks = vec![identity(0)];
     for index in 0..MAX_CARDS_PER_OWNER {
         cards
             .accept(
@@ -279,7 +268,7 @@ fn persisted_stores_share_quota_and_observe_external_settlements() {
     let owner = ReceiptOwner::new("owner");
     let first = FanoutDispatchCards::with_home(home);
     let second = FanoutDispatchCards::with_home(home);
-    let tasks = vec![identity(0, "shared")];
+    let tasks = vec![identity(0)];
     for index in 0..MAX_CARDS_PER_OWNER {
         let cards = if index % 2 == 0 { &first } else { &second };
         cards
@@ -312,7 +301,7 @@ fn persisted_stores_share_quota_and_observe_external_settlements() {
 fn whitespace_padded_oversized_call_ids_are_rejected() {
     let cards = FanoutDispatchCards::new();
     let owner = ReceiptOwner::new("owner");
-    let tasks = vec![identity(0, "alpha")];
+    let tasks = vec![identity(0)];
     let body = "a".repeat(MAX_FANOUT_IDENTIFIER_BYTES - 1);
     let padded = format!("{body}  ");
     assert!(padded.len() > MAX_FANOUT_IDENTIFIER_BYTES);
@@ -401,7 +390,7 @@ fn accept_prunes_oldest_on_disk_cards_after_a_restart() {
     let directory = fanout_cards_dir(home);
     ensure_card_directory(&directory).unwrap();
     let owner = ReceiptOwner::for_session("segment-a", Some("lineage-root"));
-    let tasks = vec![identity(0, "alpha")];
+    let tasks = vec![identity(0)];
     for index in 0..MAX_STORED_CARDS {
         let record = stored_call(&format!("call-{index}"), index as u64, BTreeSet::new());
         fs::write(
@@ -443,7 +432,7 @@ fn oversized_restart_hydration_keeps_memory_and_disk_in_sync() {
     let directory = fanout_cards_dir(home);
     ensure_card_directory(&directory).unwrap();
     let owner = ReceiptOwner::for_session("segment-a", Some("lineage-root"));
-    let tasks = vec![identity(0, "alpha")];
+    let tasks = vec![identity(0)];
     for index in 0..=MAX_STORED_CARDS {
         let record = stored_call(&format!("call-{index}"), index as u64, BTreeSet::new());
         fs::write(

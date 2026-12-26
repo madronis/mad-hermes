@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use hermes_core::{HermesError, HermesHome, HermesResult, SecretScope, SessionId};
 use hermes_security::{ApprovalEngine, PathPolicy};
-use hermes_skills::SkillManager;
+use hermes_skills::{RequiredEnvEntry, SecretPromptRun, SkillManager};
 use hermes_storage::StateStore;
 use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend};
 
@@ -58,6 +58,9 @@ pub const SCREENSHOT_DELIVERY_TICKET_FIELD: &str = "screenshot_delivery_ticket";
 /// Metadata flag marking a screenshot whose delivery is not confirmed yet.
 pub const SCREENSHOT_DELIVERY_PENDING_FIELD: &str = "screenshot_delivery_pending";
 
+/// Interactive callback that asks a person for one required environment value.
+pub type SecretCaptureCallback = Arc<dyn Fn(&RequiredEnvEntry) -> Option<String> + Send + Sync>;
+
 /// Asynchronous callback used by delegation tools to start and await a
 /// subagent, receiving the delegated prompt, a short task label, and a shared
 /// optional JSON Schema enforced against the child turn's final response.
@@ -100,6 +103,8 @@ pub struct ToolContext {
     pub session_id: SessionId,
     /// Authoritative upstream call identifier, never read from model arguments.
     pub call_id: Option<String>,
+    /// Cooperative cancellation signal for the active turn, when one is available.
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     /// Secret scope used for redaction and explicit secret lookup.
     pub secrets: Arc<SecretScope>,
     /// Current delegation nesting depth (zero for the root agent).
@@ -108,6 +113,11 @@ pub struct ToolContext {
     pub max_delegation_depth: usize,
     /// Optional callback for spawning delegated subagents.
     pub subagent_runner: Option<SubagentCallback>,
+    /// How the run carrying this tool call was started, deciding whether a
+    /// missing skill secret may prompt anyone.
+    pub secret_prompt_run: SecretPromptRun,
+    /// Interactive secret-capture callback bound for this turn, if any.
+    pub secret_capture: Option<SecretCaptureCallback>,
 }
 
 /// Operator-facing summary and deferred grant for one prepared invocation.
@@ -116,12 +126,17 @@ pub struct PreparedApproval {
     pub summary_fields: serde_json::Map<String, serde_json::Value>,
     /// Grant issuer whose implementation revokes unconsumed grants on drop.
     pub grant: Box<dyn ApprovalGrantHandle>,
+    /// Whether this invocation is a routine offer governed by the shared
+    /// per-chat budget. A spent budget suppresses the card entirely instead
+    /// of re-emitting it as a required one.
+    pub routine_offer: bool,
 }
 
 impl std::fmt::Debug for PreparedApproval {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedApproval")
             .field("summary_fields", &self.summary_fields)
+            .field("routine_offer", &self.routine_offer)
             .field("grant", &"<ApprovalGrantHandle>")
             .finish()
     }
@@ -241,6 +256,13 @@ pub trait Tool: Send + Sync {
     fn output_class(&self) -> ToolOutputClass {
         ToolOutputClass::GeneralOutput
     }
+
+    /// Remove input secrets from a cloned argument preview before it is shown.
+    ///
+    /// This hook never changes the arguments used for execution. Implementations
+    /// should redact only tool-specific typed input or source text that generic
+    /// credential matching cannot recognize; the default leaves previews intact.
+    fn redact_preview_arguments(&self, _arguments: &mut serde_json::Value) {}
 
     /// JSON Schema describing the accepted argument object.
     fn parameters_schema(&self) -> serde_json::Value;

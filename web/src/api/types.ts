@@ -174,6 +174,44 @@ export interface PairingStatusResponse {
   locked: boolean;
 }
 
+/**
+ * Wire DTO mirroring `hermes_gateway::rooms::LocalRoom` as one connection sees
+ * it: `session_ids` withholds members owned by another live connection while
+ * `member_count` reports every member of the room.
+ */
+export interface LocalRoom {
+  id: string;
+  title: string;
+  description: string;
+  session_ids: string[];
+  member_count: number;
+}
+
+/** Body of the `room.create` WebSocket JSON-RPC request. */
+export interface CreateLocalRoomRequest {
+  title: string;
+  description?: string;
+  session_ids?: string[];
+}
+
+/** Result of the `room.list` WebSocket JSON-RPC request. */
+export interface LocalRoomsResponse {
+  rooms: LocalRoom[];
+  count: number;
+}
+
+/** Result of `room.join` and `room.leave`: the room and whether it changed. */
+export interface LocalRoomMembershipResult {
+  room: LocalRoom;
+  changed: boolean;
+}
+
+/** Result of `room.delete`: the room ID and whether a room was removed. */
+export interface LocalRoomDeletionResult {
+  room_id: string;
+  deleted: boolean;
+}
+
 /** Per-toolset entry mirroring `dashboard_api::ToolsetSummary` (`GET /v1/toolsets`). */
 export interface ToolsetSummary {
   name: string;

@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_core::{
-    DEFAULT_PROFILE, HermesConfig, HermesError, HermesHome, McpServerConfig, SecretScope,
+    DEFAULT_PROFILE, HermesConfig, HermesError, HermesHome, HermesResult, McpServerConfig,
+    SecretScope,
 };
 use hermes_security::{Redactor, SsrfPolicy};
 use reqwest::redirect::Policy;
@@ -30,6 +31,10 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::McpToolDescriptor;
+use crate::connector_search::{
+    ConnectorGroup, MAX_QUERIES_PER_CALL, QUERY_BATCH_TOO_LARGE, search_connectors_from_reply,
+    unavailable_connector_groups,
+};
 
 /// Prefix selecting a configured MCP server instead of a hosted connector.
 pub const MCP_CONNECTOR_PREFIX: &str = "mcp:";
@@ -333,10 +338,14 @@ fn parse_disabled_connectors(value: &Value) -> Option<BTreeSet<String>> {
 }
 
 /// Candidate portal slugs for a requested tool, in resolution order.
+///
+/// Uppercasing uses Unicode rules, exactly like
+/// [`crate::connector_search::format_connector_name`], so non-ASCII connector
+/// slugs compose and resolve consistently.
 #[must_use]
 pub fn vendor_slug_candidates(connector: &str, tool: &str) -> [String; 2] {
     [
-        format!("{}_{}", connector.to_ascii_uppercase(), tool),
+        format!("{}_{}", connector.to_uppercase(), tool),
         tool.to_owned(),
     ]
 }
@@ -1253,6 +1262,25 @@ pub trait HostedConnectorTransport: Send + Sync {
         arguments: Value,
         expired: &AtomicBool,
     ) -> Result<Value, ConnectorReadError>;
+
+    /// Search hosted connectors for a bounded batch of use cases.
+    ///
+    /// The default answer is an explicit unsupported failure: a transport that
+    /// cannot search must never be mistaken for one that searched and found
+    /// nothing. Implementations must reject batches larger than
+    /// [`MAX_QUERIES_PER_CALL`] with a validation error before any network
+    /// request, and must never mask a validation error as an unavailable
+    /// group.
+    async fn search_connectors(
+        &self,
+        _use_cases: &[String],
+        _settings: &ConnectorSettings,
+    ) -> Result<(Vec<ConnectorGroup>, bool), ConnectorReadError> {
+        Err(ConnectorReadError::new(
+            "UNSUPPORTED",
+            "This connector transport does not support hosted connector search.",
+        ))
+    }
 }
 
 /// Read one hosted connector tool, re-checking the freshest listing and the
@@ -1393,6 +1421,50 @@ impl HttpHostedConnectorTransport {
         })
     }
 
+    /// Search hosted connectors for a bounded batch of use cases.
+    ///
+    /// A globally disabled surface returns the same unavailable groups as a
+    /// transport failure without sending a request, and an oversized query
+    /// batch is rejected with a validation error before any network call.
+    pub async fn search_connectors(
+        &self,
+        use_cases: &[String],
+        settings: &ConnectorSettings,
+    ) -> HermesResult<(Vec<ConnectorGroup>, bool)> {
+        self.search_connectors_batch(use_cases, settings).await
+    }
+
+    async fn search_connectors_batch(
+        &self,
+        use_cases: &[String],
+        settings: &ConnectorSettings,
+    ) -> HermesResult<(Vec<ConnectorGroup>, bool)> {
+        if use_cases.len() > MAX_QUERIES_PER_CALL {
+            return Err(HermesError::Validation(QUERY_BATCH_TOO_LARGE.to_owned()));
+        }
+        if !settings.enabled {
+            return Ok((unavailable_connector_groups(use_cases.len()), true));
+        }
+        let body = json!({"useCases": use_cases});
+        let raw = match self
+            .send_raw(
+                reqwest::Method::POST,
+                "/api/v1/connectors/search",
+                Some(&body),
+                "CONNECTORS_UNAVAILABLE",
+            )
+            .await
+        {
+            Ok(raw) => raw,
+            Err(error) => {
+                tracing::warn!(code = %error.code, "hosted connector search request failed");
+                return Ok((unavailable_connector_groups(use_cases.len()), true));
+            }
+        };
+        search_connectors_from_reply(use_cases, &raw, &settings.disabled_connectors)
+            .map_err(|reason| HermesError::Validation(reason.to_owned()))
+    }
+
     async fn pinned_client(&self) -> Result<reqwest::Client, ConnectorReadError> {
         if matches!(self.origin.host(), Some(url::Host::Domain(_))) {
             let (origin, addresses) =
@@ -1424,6 +1496,22 @@ impl HttpHostedConnectorTransport {
         body: Option<&Value>,
         not_found_code: &str,
     ) -> Result<Value, ConnectorReadError> {
+        let raw = self.send_raw(method, path, body, not_found_code).await?;
+        serde_json::from_str::<Value>(&raw).map_err(|_| {
+            ConnectorReadError::new(
+                "INVALID_RESPONSE",
+                "The connector portal returned invalid JSON.",
+            )
+        })
+    }
+
+    async fn send_raw(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        not_found_code: &str,
+    ) -> Result<String, ConnectorReadError> {
         let url = self.url_for(path);
         let client = self.pinned_client().await?;
         let mut request = client
@@ -1466,14 +1554,14 @@ impl HttpHostedConnectorTransport {
             }
             bytes.extend_from_slice(chunk.as_ref());
         }
-        let payload = serde_json::from_slice::<Value>(&bytes).ok();
         if !status.is_success() {
+            let payload = serde_json::from_slice::<Value>(&bytes).ok();
             return Err(self.status_error(status, payload.as_ref(), not_found_code));
         }
-        payload.ok_or_else(|| {
+        String::from_utf8(bytes).map_err(|_| {
             ConnectorReadError::new(
                 "INVALID_RESPONSE",
-                "The connector portal returned invalid JSON.",
+                "The connector portal returned non-UTF-8 JSON.",
             )
         })
     }
@@ -1627,6 +1715,25 @@ impl HostedConnectorTransport for HttpHostedConnectorTransport {
             "INVALID_RESPONSE",
             "The connector gateway returned no result.",
         ))
+    }
+
+    async fn search_connectors(
+        &self,
+        use_cases: &[String],
+        settings: &ConnectorSettings,
+    ) -> Result<(Vec<ConnectorGroup>, bool), ConnectorReadError> {
+        self.search_connectors_batch(use_cases, settings)
+            .await
+            .map_err(hosted_search_read_error)
+    }
+}
+
+/// Convert a hosted search failure into a connector read error, keeping the
+/// batch-bound validation failure distinct from an unavailable portal.
+fn hosted_search_read_error(error: HermesError) -> ConnectorReadError {
+    match error {
+        HermesError::Validation(message) => ConnectorReadError::new("INVALID_REQUEST", message),
+        other => ConnectorReadError::new("CONNECTORS_UNAVAILABLE", other.to_string()),
     }
 }
 
@@ -2393,5 +2500,226 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "TIMEOUT");
         assert_eq!(transport.executed.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn hosted_search_short_circuits_when_disabled_or_oversized() {
+        let transport = HttpHostedConnectorTransport::new("http://127.0.0.1:9/", "token").unwrap();
+        let disabled = ConnectorSettings {
+            enabled: false,
+            disabled_connectors: BTreeSet::new(),
+        };
+        let (groups, hosted_failure) = transport
+            .search_connectors(&["send mail".to_owned()], &disabled)
+            .await
+            .unwrap();
+        assert!(hosted_failure);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].is_connectors_degraded());
+
+        let too_many: Vec<String> = (0..=MAX_QUERIES_PER_CALL)
+            .map(|index| format!("q{index}"))
+            .collect();
+        let error = transport
+            .search_connectors(&too_many, &ConnectorSettings::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn hosted_search_enforces_the_seven_query_bound_before_any_request() {
+        use std::sync::Arc;
+
+        use axum::{Router, extract::Json as AxumJson, routing::post};
+        use tokio::sync::Mutex;
+
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let state = requests.clone();
+        let app = Router::new().route(
+            "/api/v1/connectors/search",
+            post(move |AxumJson(body): AxumJson<Value>| {
+                let state = state.clone();
+                async move {
+                    let use_cases =
+                        if let Some(items) = body.get("useCases").and_then(Value::as_array) {
+                            items.clone()
+                        } else {
+                            Vec::new()
+                        };
+                    state.lock().await.push(body);
+                    let results: Vec<Value> = use_cases
+                        .iter()
+                        .enumerate()
+                        .map(|(index, use_case)| {
+                            json!({"index": index, "useCase": use_case, "tools": []})
+                        })
+                        .collect();
+                    AxumJson(json!({"results": results}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let transport = HttpHostedConnectorTransport::new(
+            &format!("http://127.0.0.1:{}/", address.port()),
+            "token",
+        )
+        .unwrap();
+
+        // A full seven-query batch is sent once and answered group per query.
+        let seven: Vec<String> = (0..MAX_QUERIES_PER_CALL)
+            .map(|index| format!("q{index}"))
+            .collect();
+        let (groups, hosted_failure) = transport
+            .search_connectors(&seven, &ConnectorSettings::default())
+            .await
+            .unwrap();
+        assert!(!hosted_failure);
+        assert_eq!(groups.len(), MAX_QUERIES_PER_CALL);
+        assert!(groups.iter().all(|group| group.degraded.is_empty()));
+        assert_eq!(requests.lock().await.len(), 1);
+
+        // An eight-query batch is rejected upfront without any further request.
+        let eight: Vec<String> = (0..=MAX_QUERIES_PER_CALL)
+            .map(|index| format!("q{index}"))
+            .collect();
+        let error = transport
+            .search_connectors(&eight, &ConnectorSettings::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HermesError::Validation(_)));
+        assert_eq!(
+            requests.lock().await.len(),
+            1,
+            "the oversized batch must never reach the portal"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn trait_search_connectors_defaults_to_unsupported_and_validates_upfront() {
+        let fake = FakeHosted {
+            listings: std::sync::Mutex::new(Vec::new()),
+            executed: std::sync::Mutex::new(Vec::new()),
+        };
+        let error = fake
+            .search_connectors(&["send mail".to_owned()], &ConnectorSettings::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED");
+
+        // Port 9 refuses connections, so a validation failure proves no
+        // request was attempted for the oversized batch.
+        let http = HttpHostedConnectorTransport::new("http://127.0.0.1:9/", "token").unwrap();
+        let too_many: Vec<String> = (0..=MAX_QUERIES_PER_CALL)
+            .map(|index| format!("q{index}"))
+            .collect();
+        let error = <HttpHostedConnectorTransport as HostedConnectorTransport>::search_connectors(
+            &http,
+            &too_many,
+            &ConnectorSettings::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "INVALID_REQUEST");
+        assert!(error.message.contains("batch exceeds maximum size"));
+    }
+
+    #[tokio::test]
+    async fn hosted_search_posts_use_cases_and_parses_the_reply() {
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        use axum::{Router, extract::Json as AxumJson, http::HeaderMap, routing::post};
+
+        let captured: Arc<Mutex<Option<(HeaderMap, Value)>>> = Arc::new(Mutex::new(None));
+        let state = captured.clone();
+        let app = Router::new().route(
+            "/api/v1/connectors/search",
+            post(move |headers: HeaderMap, AxumJson(body): AxumJson<Value>| {
+                let state = state.clone();
+                async move {
+                    *state.lock().await = Some((headers, body));
+                    AxumJson(json!({
+                        "results": [{
+                            "index": 0,
+                            "useCase": "send mail",
+                            "tools": ["GMAIL_SEND_EMAIL"]
+                        }],
+                        "schemas": {
+                            "GMAIL_SEND_EMAIL": {
+                                "connector": "gmail",
+                                "tool": "GMAIL_SEND_EMAIL"
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let transport = HttpHostedConnectorTransport::new(
+            &format!("http://127.0.0.1:{}/", address.port()),
+            "token",
+        )
+        .unwrap();
+        let (groups, hosted_failure) = transport
+            .search_connectors(&["send mail".to_owned()], &ConnectorSettings::default())
+            .await
+            .unwrap();
+        assert!(!hosted_failure);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].entries[0].name,
+            "connectors__gmail__SEND_EMAIL".to_owned()
+        );
+
+        let (headers, body) = captured.lock().await.take().expect("request captured");
+        assert_eq!(
+            headers
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer token")
+        );
+        assert_eq!(body, json!({"useCases": ["send mail"]}));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hosted_search_turns_http_errors_into_unavailable_groups() {
+        use axum::{Router, http::StatusCode, routing::post};
+
+        let app = Router::new().route(
+            "/api/v1/connectors/search",
+            post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let transport = HttpHostedConnectorTransport::new(
+            &format!("http://127.0.0.1:{}/", address.port()),
+            "token",
+        )
+        .unwrap();
+        let (groups, hosted_failure) = transport
+            .search_connectors(
+                &["send mail".to_owned(), "read mail".to_owned()],
+                &ConnectorSettings::default(),
+            )
+            .await
+            .unwrap();
+        assert!(hosted_failure);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(ConnectorGroup::is_connectors_degraded));
+        server.abort();
     }
 }

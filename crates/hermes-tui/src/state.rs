@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+use std::time::Instant;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_core::{
     AgentEvent, ApprovalChoice, HermesError, SecretScope, SessionId, SessionMetadata, ThemeName,
@@ -14,6 +17,9 @@ use time::OffsetDateTime;
 use crate::reasoning::{
     LeadingReasoningTracker, split_reasoning, starts_with_partial_opening_tag,
     visible_junction_opens_reasoning, visible_stream_projection,
+};
+use crate::schedule_card::{
+    SuggestionKey, SuggestionKeyGate, SuggestionKeyRoute, typing_past_suggestion, writing_past_card,
 };
 use crate::theme::Palette;
 
@@ -188,6 +194,8 @@ pub enum ModalKind {
         reason: String,
         /// Selected choice: once, session, or deny (zero through two; defaults to deny).
         selected: usize,
+        /// A job suggestion the person may dismiss by typing a message.
+        optional: bool,
     },
     /// Searchable slash-command picker.
     CommandPalette {
@@ -398,6 +406,8 @@ pub struct AppState {
     pub spinner_tick: usize,
     /// Whether an agent turn is currently active.
     pub is_busy: bool,
+    /// Whether a cancelled turn must keep rejecting its late agent events.
+    turn_output_sealed: bool,
     /// Whether read-only plan mode is currently enabled.
     pub plan_mode: bool,
     /// Optional `(level, message)` status banner.
@@ -406,6 +416,12 @@ pub struct AppState {
     pub should_quit: bool,
     /// Superseded approval call identifiers awaiting an explicit deny reply.
     pending_denials: Vec<String>,
+    /// Routes keys typed over an optional job-suggestion card.
+    approval_key_gate: SuggestionKeyGate,
+    /// Monotonic origin for the suggestion gate's repeat-Enter window.
+    approval_clock_origin: Instant,
+    /// Prompts queued to run after the active turn ends.
+    pending_next_prompts: VecDeque<String>,
 }
 
 /// Convenience alias for [`AppState`] for callers referring to `TuiState`.
@@ -453,11 +469,33 @@ impl AppState {
             modal: ModalKind::None,
             spinner_tick: 0,
             is_busy: false,
+            turn_output_sealed: false,
             plan_mode: false,
             status_banner: None,
             should_quit: false,
             pending_denials: Vec::new(),
+            approval_key_gate: SuggestionKeyGate::new(),
+            approval_clock_origin: Instant::now(),
+            pending_next_prompts: VecDeque::new(),
         }
+    }
+
+    /// Queue a prompt to submit once the active turn ends.
+    pub fn queue_next_prompt(&mut self, prompt: String) {
+        if !prompt.trim().is_empty() {
+            self.pending_next_prompts.push_back(prompt);
+        }
+    }
+
+    /// Take the oldest prompt queued for after the active turn.
+    pub fn take_next_prompt(&mut self) -> Option<String> {
+        self.pending_next_prompts.pop_front()
+    }
+
+    /// Whether any prompt is queued for after the active turn.
+    #[must_use]
+    pub fn has_queued_next_prompt(&self) -> bool {
+        !self.pending_next_prompts.is_empty()
     }
 
     /// Attaches a loaded translation catalog to this state.
@@ -587,8 +625,27 @@ impl AppState {
     }
 
     /// Applies one structured agent event to the visible state.
+    ///
+    /// After an in-flight cancellation, only the current session's next
+    /// `TurnStarted` or a `SessionSwitched` event can reopen the general event
+    /// path. Driver statuses remain visible, and the next submitted turn's early
+    /// `TurnFailed` can settle its optimistic busy state.
     #[allow(clippy::too_many_lines)]
     pub fn apply_agent_event(&mut self, event: AgentEvent) {
+        if self.turn_output_sealed {
+            match &event {
+                AgentEvent::TurnStarted { session_id, .. } if session_id == &self.session_id => {
+                    self.turn_output_sealed = false;
+                }
+                AgentEvent::SessionSwitched { .. } => {
+                    self.turn_output_sealed = false;
+                }
+                AgentEvent::Status { .. } => {}
+                AgentEvent::TurnFailed { session_id, .. }
+                    if session_id == &self.session_id && self.is_busy => {}
+                _ => return,
+            }
+        }
         match event {
             AgentEvent::TurnStarted { session_id, .. } => {
                 if session_id != self.session_id {
@@ -714,6 +771,7 @@ impl AppState {
                 command_preview,
                 risk,
                 reason,
+                optional,
             } => {
                 let command_preview = redact_and_sanitize_inline(&command_preview);
                 let reason = redact_and_sanitize_inline(&reason);
@@ -725,6 +783,7 @@ impl AppState {
                     let previous = previous.clone();
                     self.queue_approval_denial(previous);
                 }
+                self.approval_key_gate = SuggestionKeyGate::new();
                 self.modal = ModalKind::Approval {
                     call_id,
                     tool,
@@ -732,6 +791,7 @@ impl AppState {
                     reason,
                     risk: parse_risk_level(&risk),
                     selected: DEFAULT_APPROVAL_SELECTION,
+                    optional,
                 };
             }
             AgentEvent::SessionSwitched {
@@ -755,6 +815,7 @@ impl AppState {
                 self.is_busy = false;
                 self.scroll_offset = 0;
                 self.auto_follow = true;
+                self.pending_next_prompts.clear();
             }
             AgentEvent::ReplySegmentSealed { .. } => {
                 self.commit_streaming(None);
@@ -1055,36 +1116,11 @@ impl AppState {
                 None
             }
             ModalKind::Approval {
-                call_id, selected, ..
-            } => match key.code {
-                KeyCode::Left | KeyCode::Up => {
-                    self.set_approval_selection(previous_selection(selected, 3));
-                    None
-                }
-                KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
-                    self.set_approval_selection(next_selection(selected, 3));
-                    None
-                }
-                KeyCode::Enter => {
-                    let choice = match selected {
-                        0 => ApprovalChoice::ApproveOnce,
-                        1 => ApprovalChoice::ApproveSession,
-                        _ => ApprovalChoice::Deny,
-                    };
-                    self.modal = ModalKind::None;
-                    Some(UiAction::ApprovalDecision { call_id, choice })
-                }
-                KeyCode::Char('1') => {
-                    Some(self.decide_approval(call_id, ApprovalChoice::ApproveOnce))
-                }
-                KeyCode::Char('2') => {
-                    Some(self.decide_approval(call_id, ApprovalChoice::ApproveSession))
-                }
-                KeyCode::Esc | KeyCode::Char('3') => {
-                    Some(self.decide_approval(call_id, ApprovalChoice::Deny))
-                }
-                _ => None,
-            },
+                call_id,
+                selected,
+                optional,
+                ..
+            } => self.handle_approval_modal_key(key, call_id, selected, optional),
             ModalKind::CommandPalette { query, selected } => match key.code {
                 KeyCode::Esc => {
                     self.modal = ModalKind::None;
@@ -1175,6 +1211,110 @@ impl AppState {
     fn set_approval_selection(&mut self, selection: usize) {
         if let ModalKind::Approval { selected, .. } = &mut self.modal {
             *selected = selection;
+        }
+    }
+
+    fn handle_approval_modal_key(
+        &mut self,
+        key: KeyEvent,
+        call_id: String,
+        selected: usize,
+        optional: bool,
+    ) -> Option<UiAction> {
+        if optional {
+            let now_ms =
+                u64::try_from(self.approval_clock_origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let key_text = match key.code {
+                KeyCode::Char(ch) => ch.to_string(),
+                _ => String::new(),
+            };
+            let suggestion = SuggestionKey {
+                text: &key_text,
+                enter: matches!(key.code, KeyCode::Enter),
+                ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+                meta: key.modifiers.contains(KeyModifiers::ALT),
+                escape: matches!(key.code, KeyCode::Esc),
+            };
+            let composing = !self.composer.is_empty();
+            let route = if writing_past_card(optional, composing)
+                && !matches!(key.code, KeyCode::Esc)
+                && matches!(
+                    key.code,
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Enter
+                ) {
+                SuggestionKeyRoute::Composer
+            } else {
+                self.approval_key_gate.route(optional, suggestion, now_ms)
+            };
+            match route {
+                SuggestionKeyRoute::Ignore => return None,
+                SuggestionKeyRoute::Composer => match key.code {
+                    KeyCode::Enter => {
+                        let composed = self.composer.trim().to_owned();
+                        if !composed.is_empty()
+                            && typing_past_suggestion(optional, true, false, &composed)
+                        {
+                            match self.submit_composer() {
+                                Some(UiAction::SubmitPrompt(prompt)) => {
+                                    self.queue_next_prompt(prompt);
+                                    self.approval_key_gate.writing_ended(now_ms);
+                                    return Some(
+                                        self.decide_approval(call_id, ApprovalChoice::Deny),
+                                    );
+                                }
+                                Some(action) => return Some(action),
+                                None => {}
+                            }
+                        }
+                        return None;
+                    }
+                    KeyCode::Char(ch)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        self.composer.push(ch);
+                        self.history_index = None;
+                        self.refresh_slash_suggestions();
+                        return None;
+                    }
+                    KeyCode::Backspace => {
+                        let _ = self.composer.pop();
+                        self.history_index = None;
+                        self.refresh_slash_suggestions();
+                        return None;
+                    }
+                    _ => return None,
+                },
+                SuggestionKeyRoute::Card => {}
+            }
+        }
+        match key.code {
+            KeyCode::Left | KeyCode::Up => {
+                self.set_approval_selection(previous_selection(selected, 3));
+                None
+            }
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
+                self.set_approval_selection(next_selection(selected, 3));
+                None
+            }
+            KeyCode::Enter => {
+                let choice = match selected {
+                    0 => ApprovalChoice::ApproveOnce,
+                    1 => ApprovalChoice::ApproveSession,
+                    _ => ApprovalChoice::Deny,
+                };
+                self.modal = ModalKind::None;
+                Some(UiAction::ApprovalDecision { call_id, choice })
+            }
+            KeyCode::Char('1') => Some(self.decide_approval(call_id, ApprovalChoice::ApproveOnce)),
+            KeyCode::Char('2') => {
+                Some(self.decide_approval(call_id, ApprovalChoice::ApproveSession))
+            }
+            KeyCode::Esc | KeyCode::Char('3') => {
+                Some(self.decide_approval(call_id, ApprovalChoice::Deny))
+            }
+            _ => None,
         }
     }
 
@@ -1500,7 +1640,37 @@ impl AppState {
         self.status_banner = Some((level.into(), message.into()));
     }
 
-    fn cancel_turn(&mut self) -> UiAction {
+    fn settle_cancelled_work(&mut self) {
+        for entry in &mut self.transcript {
+            if let TranscriptEntry::Tool(card) = entry
+                && card.running
+            {
+                card.running = false;
+                card.ok = Some(false);
+                "Cancelled before completion.".clone_into(&mut card.preview);
+            }
+        }
+        for agent in &mut self.subagents {
+            let normalized = agent.state.to_ascii_lowercase();
+            if normalized.contains("run")
+                || normalized.contains("active")
+                || normalized.contains("pending")
+                || normalized.contains("working")
+            {
+                "cancelled".clone_into(&mut agent.state);
+            }
+        }
+    }
+
+    /// Seal the active turn's late output, settle running UI work, and request
+    /// driver cancellation.
+    pub fn cancel_turn(&mut self) -> UiAction {
+        if self.is_busy {
+            self.turn_output_sealed = true;
+            self.reset_streaming();
+            self.settle_cancelled_work();
+            self.set_status("info", "Cancellation requested.");
+        }
         self.is_busy = false;
         UiAction::CancelTurn
     }
@@ -1737,6 +1907,161 @@ mod tests {
         state.apply_agent_event(AgentEvent::TextDelta {
             delta: delta.to_owned(),
         });
+    }
+
+    #[test]
+    fn cancelled_turn_seals_every_late_event_until_the_next_turn_starts() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+        push_text(&mut state, "abandoned partial reply");
+        assert_eq!(state.cancel_turn(), UiAction::CancelTurn);
+        assert!(!state.is_busy);
+        assert!(state.turn_output_sealed);
+        assert_eq!(state.streaming_text, "");
+
+        for event in [
+            AgentEvent::TextDelta {
+                delta: "late text".to_owned(),
+            },
+            AgentEvent::ReasoningDelta {
+                delta: "late reasoning".to_owned(),
+            },
+            AgentEvent::ToolStarted {
+                call_id: "late-call".to_owned(),
+                name: "terminal".to_owned(),
+                summary: "late tool".to_owned(),
+            },
+            AgentEvent::ToolCompleted {
+                call_id: "late-call".to_owned(),
+                name: "terminal".to_owned(),
+                ok: true,
+                duration_ms: 1,
+                preview: "late result".to_owned(),
+            },
+            AgentEvent::TurnCompleted {
+                session_id: SessionId("sess-1".to_owned()),
+                final_response: "abandoned response".to_owned(),
+                usage: TokenUsage::default(),
+            },
+            AgentEvent::TurnFailed {
+                session_id: SessionId("sess-1".to_owned()),
+                error: "abandoned failure".to_owned(),
+            },
+        ] {
+            state.apply_agent_event(event);
+        }
+        assert_eq!(state.transcript.len(), 0);
+        assert_eq!(
+            state.status_banner,
+            Some(("info".to_owned(), "Cancellation requested.".to_owned()))
+        );
+        assert_eq!(state.streaming_text, "");
+        assert_eq!(state.streaming_reasoning, "");
+
+        state.apply_agent_event(AgentEvent::Status {
+            level: "info".to_owned(),
+            message: "post-cancel driver status".to_owned(),
+        });
+        assert_eq!(
+            state.status_banner,
+            Some(("info".to_owned(), "post-cancel driver status".to_owned()))
+        );
+
+        state.apply_agent_event(AgentEvent::TurnStarted {
+            session_id: SessionId("elsewhere".to_owned()),
+            turn: 2,
+        });
+        assert!(state.turn_output_sealed);
+        state.apply_agent_event(AgentEvent::TurnStarted {
+            session_id: SessionId("sess-1".to_owned()),
+            turn: 2,
+        });
+        assert!(!state.turn_output_sealed);
+        assert!(state.is_busy);
+        push_text(&mut state, "fresh text");
+        state.apply_agent_event(AgentEvent::TurnCompleted {
+            session_id: SessionId("sess-1".to_owned()),
+            final_response: "fresh response".to_owned(),
+            usage: TokenUsage::default(),
+        });
+        assert!(state.transcript.iter().any(|entry| matches!(
+            entry,
+            TranscriptEntry::Assistant { content, .. } if content == "fresh response"
+        )));
+        assert!(state.transcript.iter().all(|entry| match entry {
+            TranscriptEntry::Assistant { content, .. } => content != "abandoned response",
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn early_failure_of_the_next_turn_settles_the_sealed_busy_state() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+        assert_eq!(state.cancel_turn(), UiAction::CancelTurn);
+        state.is_busy = true;
+
+        state.apply_agent_event(AgentEvent::TurnFailed {
+            session_id: state.session_id.clone(),
+            error: "next turn could not start".to_owned(),
+        });
+
+        assert!(!state.is_busy);
+        assert!(state.turn_output_sealed);
+        assert_eq!(
+            state.status_banner,
+            Some(("error".to_owned(), "next turn could not start".to_owned()))
+        );
+        push_text(&mut state, "still stale");
+        assert_eq!(state.streaming_text, "");
+    }
+
+    #[test]
+    fn cancellation_finalizes_running_tools_and_subagents_only() {
+        let mut state = test_state();
+        begin_turn(&mut state);
+        for (call_id, ok) in [("running", None), ("completed", Some(true))] {
+            state.apply_agent_event(AgentEvent::ToolStarted {
+                call_id: call_id.to_owned(),
+                name: "terminal".to_owned(),
+                summary: call_id.to_owned(),
+            });
+            if let Some(ok) = ok {
+                state.apply_agent_event(AgentEvent::ToolCompleted {
+                    call_id: call_id.to_owned(),
+                    name: "terminal".to_owned(),
+                    ok,
+                    duration_ms: 1,
+                    preview: "done".to_owned(),
+                });
+            }
+        }
+        for (child_id, lifecycle) in [("child-running", "running"), ("child-done", "completed")] {
+            state.apply_agent_event(AgentEvent::SubagentUpdated {
+                child_id: SessionId(child_id.to_owned()),
+                label: "worker".to_owned(),
+                state: lifecycle.to_owned(),
+                delegation_id: None,
+            });
+        }
+
+        assert_eq!(state.cancel_turn(), UiAction::CancelTurn);
+
+        for card in state.transcript.iter().filter_map(|entry| match entry {
+            TranscriptEntry::Tool(card) => Some(card),
+            _ => None,
+        }) {
+            assert!(!card.running);
+            assert_eq!(card.ok, Some(card.call_id != "running"));
+        }
+        assert!(state.subagents.iter().all(|agent| {
+            agent.state
+                == if agent.child_id.as_str() == "child-running" {
+                    "cancelled"
+                } else {
+                    "completed"
+                }
+        }));
     }
 
     #[test]
@@ -2551,6 +2876,7 @@ mod tests {
         state.apply_agent_event(AgentEvent::ApprovalRequested {
             call_id: "call-2".to_owned(),
             tool: "terminal".to_owned(),
+            optional: false,
             command_preview: format!("rm {split_secret}\x1b]52;c;z\x07\u{9b}\r\n--force"),
             risk: "high".to_owned(),
             reason: format!("why {split_secret}\u{202E}\u{9b}\r\n"),
@@ -2591,5 +2917,34 @@ mod tests {
         let mut unscoped = test_state();
         unscoped.set_session_title(&format!("chat about {secret} settings"));
         assert!(unscoped.session_title.contains(secret), "{unscoped:?}");
+    }
+
+    #[test]
+    fn typing_over_an_optional_card_routes_to_the_composer_and_never_approves() {
+        let mut state = test_state();
+        state.apply_agent_event(AgentEvent::ApprovalRequested {
+            call_id: "optional-card".to_owned(),
+            tool: "cronjob".to_owned(),
+            command_preview: "schedule".to_owned(),
+            risk: "medium".to_owned(),
+            reason: "routine offer".to_owned(),
+            optional: true,
+        });
+        for ch in ['w', 'h', 'a', 't', ' ', '1'] {
+            let action = state.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            assert_eq!(action, None);
+        }
+        assert_eq!(state.composer, "what 1");
+        assert!(matches!(state.modal, ModalKind::Approval { .. }));
+        let action = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            Some(UiAction::ApprovalDecision {
+                call_id: "optional-card".to_owned(),
+                choice: ApprovalChoice::Deny,
+            })
+        );
+        assert_eq!(state.modal, ModalKind::None);
+        assert_eq!(state.take_next_prompt().as_deref(), Some("what 1"));
     }
 }

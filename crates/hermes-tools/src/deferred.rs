@@ -21,18 +21,32 @@
 //! `downgrade_to_oneshot`, and `is_mutating_tool` (or unwrap it in
 //! `execute_with_approval` so interactive approval, interceptors, and
 //! checkpoints inspect the inner tool).
+//!
+//! [`ToolSearchTool`] additionally accepts an optional hosted connector search
+//! transport via [`ToolSearchTool::with_hosted_connector_search`]. When one is
+//! configured, every search also queries the hosted connectors for its
+//! `queries` (or its single `query`), bounded by
+//! [`MAX_QUERIES_PER_CALL`], and merges the hosted matches plus the
+//! incomplete-search status into the returned payload so a partial or failed
+//! hosted leg is never mistaken for a complete search.
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use hermes_core::{ApprovalMode, HermesResult};
 use hermes_security::{ApprovalDecision, ApprovalEngine};
 
 use crate::bounded_compact_json;
+use crate::connector_read::{ConnectorSettings, HostedConnectorTransport};
+use crate::connector_search::{
+    ConnectorSearchStore, MAX_QUERIES_PER_CALL, search_record_outcome, tool_search_metric_outcome,
+    unavailable_connector_groups,
+};
 use crate::registry::{ToolRegistry, canonical_tool_name};
 use crate::trait_def::{Tool, ToolContext, ToolError, ToolResult};
 
@@ -251,15 +265,91 @@ impl DeferredToolCatalog {
 }
 
 /// Meta-tool that searches the deferred catalog for matching tools.
+///
+/// An optional hosted connector search transport can be attached with
+/// [`ToolSearchTool::with_hosted_connector_search`]; without one the tool
+/// keeps its local-only behavior and argument surface.
 pub struct ToolSearchTool {
     catalog: Arc<DeferredToolCatalog>,
+    hosted_connector_search: Option<Arc<dyn HostedConnectorTransport>>,
+    hosted_connector_settings: ConnectorSettings,
 }
 
 impl ToolSearchTool {
     /// Construct a `tool_search` meta-tool over `catalog`.
     #[must_use]
     pub fn new(catalog: Arc<DeferredToolCatalog>) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            hosted_connector_search: None,
+            hosted_connector_settings: ConnectorSettings::default(),
+        }
+    }
+
+    /// Attach hosted connector search to this meta-tool.
+    ///
+    /// With hosted search configured, `tool_search` also accepts a bounded
+    /// `queries` argument (at most [`MAX_QUERIES_PER_CALL`] use cases, or its
+    /// single `query` when `queries` is absent) and every call searches the
+    /// hosted connectors for those use cases. The payload then reports the
+    /// merged hosted matches plus the incomplete-search status, and a failed
+    /// or unsupported hosted leg surfaces as `unavailable` instead of
+    /// pretending every connector was searched. The local catalog search and
+    /// the [`ToolSearchTool::new`] constructor are unchanged.
+    #[must_use]
+    pub fn with_hosted_connector_search(
+        self,
+        transport: Arc<dyn HostedConnectorTransport>,
+        settings: ConnectorSettings,
+    ) -> Self {
+        Self {
+            catalog: self.catalog,
+            hosted_connector_search: Some(transport),
+            hosted_connector_settings: settings,
+        }
+    }
+
+    /// Run the optional hosted connector search leg for one parsed request.
+    ///
+    /// Returns `Ok(None)` when no hosted search is configured or the request
+    /// names no use case. The batch bound is validated before the transport
+    /// is called, so an oversized batch never reaches the network. A transport
+    /// failure becomes a failed store rather than an error, mirroring the
+    /// upstream partial-failure reporting.
+    async fn hosted_search(
+        &self,
+        request: &ToolSearchRequest,
+    ) -> HermesResult<Option<ConnectorSearchStore>> {
+        let Some(transport) = self.hosted_connector_search.as_ref() else {
+            return Ok(None);
+        };
+        let use_cases: Vec<String> = if request.queries.is_empty() {
+            let Some(query) = request.query.as_ref() else {
+                return Ok(None);
+            };
+            vec![query.clone()]
+        } else {
+            request.queries.clone()
+        };
+        if use_cases.len() > MAX_QUERIES_PER_CALL {
+            return Err(ToolError::InvalidArguments(format!(
+                "tool_search accepts at most {MAX_QUERIES_PER_CALL} queries per call"
+            ))
+            .into());
+        }
+        let (groups, hosted_failure) = match transport
+            .search_connectors(&use_cases, &self.hosted_connector_settings)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(code = %error.code, "hosted connector search leg failed");
+                (unavailable_connector_groups(use_cases.len()), true)
+            }
+        };
+        let mut store = ConnectorSearchStore::new();
+        store.ingest(use_cases, groups, hosted_failure);
+        Ok(Some(store))
     }
 }
 
@@ -279,7 +369,7 @@ impl Tool for ToolSearchTool {
     }
 
     fn parameters_schema(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string", "maxLength": MAX_TOOL_SEARCH_QUERY_BYTES},
@@ -287,11 +377,38 @@ impl Tool for ToolSearchTool {
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TOOL_SEARCH_LIMIT}
             },
             "additionalProperties": false
-        })
+        });
+        if self.hosted_connector_search.is_some()
+            && let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        {
+            properties.insert(
+                "queries".to_owned(),
+                json!({
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": MAX_TOOL_SEARCH_QUERY_BYTES},
+                    "maxItems": MAX_QUERIES_PER_CALL,
+                    "description": "Hosted connector use cases searched alongside the deferred \
+                                    catalog; at most one batch per call"
+                }),
+            );
+        }
+        schema
     }
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> HermesResult<ToolResult> {
         let request = parse_tool_search_args(&args)?;
+        if request.queries.len() > MAX_QUERIES_PER_CALL {
+            return Err(ToolError::InvalidArguments(format!(
+                "tool_search accepts at most {MAX_QUERIES_PER_CALL} queries per call"
+            ))
+            .into());
+        }
+        if !request.queries.is_empty() && self.hosted_connector_search.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "tool_search 'queries' requires hosted connector search wiring".to_owned(),
+            )
+            .into());
+        }
         let (results, truncated) = self.catalog.search_with_truncation(
             request.query.as_deref(),
             request.toolset.as_deref(),
@@ -299,27 +416,116 @@ impl Tool for ToolSearchTool {
         );
         let count = results.len();
         let total_deferred = self.catalog.deferred_tool_count();
-        let envelope = json!({
-            "tools": results,
-            "count": count,
-            "total_deferred": total_deferred,
-            "truncated": truncated,
-        });
+        let store = self.hosted_search(&request).await?;
+        let mut envelope = Map::new();
+        envelope.insert("tools".to_owned(), json!(results));
+        envelope.insert("count".to_owned(), json!(count));
+        envelope.insert("total_deferred".to_owned(), json!(total_deferred));
+        envelope.insert("truncated".to_owned(), json!(truncated));
+        let mut metadata = Map::new();
+        metadata.insert("count".to_owned(), json!(count));
+        metadata.insert("total_deferred".to_owned(), json!(total_deferred));
+        metadata.insert("truncated".to_owned(), json!(truncated));
+        if let Some(store) = store.as_ref() {
+            envelope.insert("connectors".to_owned(), hosted_connectors_section(store));
+            metadata.insert(
+                "connectors".to_owned(),
+                json!({
+                    "status": hosted_search_status(store),
+                    "hosted_failure": store.hosted_failure(),
+                    "complete": store.is_complete(),
+                    "unavailable_queries": store.unavailable_queries(),
+                }),
+            );
+            let hosted_names: BTreeSet<&str> = store
+                .groups()
+                .iter()
+                .flat_map(|group| group.entries.iter())
+                .map(|entry| entry.name.as_str())
+                .collect();
+            let outcome = tool_search_metric_outcome(
+                store.hosted_failure(),
+                count + hosted_names.len(),
+                store.groups(),
+            );
+            metadata.insert("search_outcome".to_owned(), json!(outcome.as_str()));
+        }
         let output = bounded_compact_json(
-            &envelope,
+            &Value::Object(envelope),
             MAX_TOOL_SEARCH_OUTPUT_BYTES,
             "tool_search result",
         )?;
         Ok(ToolResult {
             output,
             is_error: false,
-            metadata: json!({
-                "count": count,
-                "total_deferred": total_deferred,
-                "truncated": truncated,
-            }),
+            metadata: Value::Object(metadata),
         })
     }
+}
+
+/// Stable status of the hosted connector leg for one `tool_search` payload.
+fn hosted_search_status(store: &ConnectorSearchStore) -> &'static str {
+    if store.hosted_failure() {
+        "unavailable"
+    } else if store.is_complete() {
+        "complete"
+    } else {
+        "partial"
+    }
+}
+
+/// Maximum characters of one hosted match description echoed into the payload.
+const MAX_HOSTED_MATCH_DESCRIPTION_CHARS: usize = 512;
+
+/// Bound one gateway-supplied description for the model-facing payload.
+fn bounded_match_description(description: &str) -> String {
+    let mut characters = description.chars();
+    let head: String = characters
+        .by_ref()
+        .take(MAX_HOSTED_MATCH_DESCRIPTION_CHARS)
+        .collect();
+    if characters.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+/// Render one merged hosted search outcome as the payload `connectors`
+/// section: one record per query with its matches, outcome, and degradation
+/// labels, plus the batch-wide incomplete-search status.
+fn hosted_connectors_section(store: &ConnectorSearchStore) -> Value {
+    let groups: Vec<Value> = store
+        .queries()
+        .iter()
+        .zip(store.groups())
+        .map(|(query, group)| {
+            let matches: Vec<Value> = group
+                .entries
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "connector": entry.connector,
+                        "description": bounded_match_description(&entry.description),
+                    })
+                })
+                .collect();
+            json!({
+                "query": query,
+                "outcome": search_record_outcome(matches.len(), &group.degraded).as_str(),
+                "matches": matches,
+                "degraded": group.degraded,
+            })
+        })
+        .collect();
+    json!({
+        "status": hosted_search_status(store),
+        "hosted_failure": store.hosted_failure(),
+        "complete": store.is_complete(),
+        "unavailable_queries": store.unavailable_queries(),
+        "groups": groups,
+    })
 }
 
 /// Meta-tool that invokes one deferred tool discovered through
@@ -507,20 +713,25 @@ fn enforce_output_budget(summaries: Vec<DeferredToolSummary>) -> Vec<DeferredToo
 /// Validated arguments for one `tool_search` invocation.
 struct ToolSearchRequest {
     query: Option<String>,
+    queries: Vec<String>,
     toolset: Option<String>,
     limit: usize,
 }
 
 /// Validate `tool_search` arguments: a JSON object accepting only `query`,
-/// `toolset`, and `limit`, with bounded control-character-free strings and an
-/// integer limit in `1..=MAX_TOOL_SEARCH_LIMIT`.
+/// `queries`, `toolset`, and `limit`, with bounded control-character-free
+/// strings and an integer limit in `1..=MAX_TOOL_SEARCH_LIMIT`.
+///
+/// `queries` is the optional hosted connector use-case list; the per-call
+/// batch bound is enforced by [`ToolSearchTool::execute`] before any
+/// transport call.
 fn parse_tool_search_args(args: &Value) -> HermesResult<ToolSearchRequest> {
     let object = args.as_object().ok_or_else(|| {
         ToolError::InvalidArguments("tool_search arguments must be a JSON object".to_owned())
     })?;
     if object
         .keys()
-        .any(|key| !matches!(key.as_str(), "query" | "toolset" | "limit"))
+        .any(|key| !matches!(key.as_str(), "query" | "queries" | "toolset" | "limit"))
     {
         return Err(ToolError::InvalidArguments(
             "tool_search arguments contain an unknown field".to_owned(),
@@ -528,6 +739,10 @@ fn parse_tool_search_args(args: &Value) -> HermesResult<ToolSearchRequest> {
         .into());
     }
     let query = parse_search_filter("query", object, MAX_TOOL_SEARCH_QUERY_BYTES)?;
+    let queries = match object.get("queries") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => parse_queries_array(value)?,
+    };
     let toolset = parse_search_filter("toolset", object, MAX_TOOL_SEARCH_TOOLSET_BYTES)?;
     let limit = match object.get("limit") {
         None | Some(Value::Null) => DEFAULT_TOOL_SEARCH_LIMIT,
@@ -549,9 +764,47 @@ fn parse_tool_search_args(args: &Value) -> HermesResult<ToolSearchRequest> {
     };
     Ok(ToolSearchRequest {
         query,
+        queries,
         toolset,
         limit,
     })
+}
+
+/// Read the optional `queries` array: every element must be a bounded,
+/// control-character-free, non-blank string.
+fn parse_queries_array(value: &Value) -> HermesResult<Vec<String>> {
+    let items = value.as_array().ok_or_else(|| {
+        ToolError::InvalidArguments("tool_search 'queries' must be an array of strings".to_owned())
+    })?;
+    let mut queries = Vec::new();
+    for item in items {
+        let raw = item.as_str().ok_or_else(|| {
+            ToolError::InvalidArguments(
+                "tool_search 'queries' must contain only strings".to_owned(),
+            )
+        })?;
+        if raw.len() > MAX_TOOL_SEARCH_QUERY_BYTES {
+            return Err(ToolError::InvalidArguments(format!(
+                "tool_search 'queries' entries must not exceed {MAX_TOOL_SEARCH_QUERY_BYTES} bytes"
+            ))
+            .into());
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(ToolError::InvalidArguments(
+                "tool_search 'queries' entries must not contain control characters".to_owned(),
+            )
+            .into());
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ToolError::InvalidArguments(
+                "tool_search 'queries' entries must not be blank".to_owned(),
+            )
+            .into());
+        }
+        queries.push(trimmed.to_owned());
+    }
+    Ok(queries)
 }
 
 /// Read one optional string filter from a `tool_search` argument object,
@@ -665,7 +918,7 @@ fn validate_deferred_tool_name(raw: &str) -> HermesResult<()> {
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use hermes_core::{ApprovalConfig, HermesError, HermesHome, SecretScope, SessionId};
     use hermes_security::PathPolicy;
@@ -675,6 +928,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::connector_read::{ConnectorReadError, ConnectorToolsListing};
+    use crate::connector_search::{ConnectorGroup, ConnectorToolEntry};
 
     const TEST_SECRET: &str = "synthetic-deferred-search-secret-7f3a";
 
@@ -738,6 +993,7 @@ mod tests {
         secrets.set("DEFERRED_TEST_SECRET", TEST_SECRET).unwrap();
         ToolContext {
             call_id: None,
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: PathPolicy::new(root).unwrap(),
             approval: approval_engine(mode),
@@ -751,6 +1007,8 @@ mod tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 
@@ -1228,5 +1486,282 @@ mod tests {
         let (empty_res, empty_trunc) = empty.search_with_truncation(None, None, 0);
         assert_eq!(empty_res.len(), 0);
         assert!(!empty_trunc);
+    }
+
+    struct MockHostedConnector {
+        outcome: std::sync::Mutex<Result<(Vec<ConnectorGroup>, bool), String>>,
+        calls: AtomicUsize,
+        seen: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl MockHostedConnector {
+        fn new(outcome: Result<(Vec<ConnectorGroup>, bool), String>) -> Arc<Self> {
+            Arc::new(Self {
+                outcome: std::sync::Mutex::new(outcome),
+                calls: AtomicUsize::new(0),
+                seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostedConnectorTransport for MockHostedConnector {
+        async fn tools(
+            &self,
+            _connector: &str,
+        ) -> Result<ConnectorToolsListing, ConnectorReadError> {
+            Err(ConnectorReadError::new(
+                "UNSUPPORTED",
+                "mock has no listing",
+            ))
+        }
+
+        async fn execute(
+            &self,
+            _connector: &str,
+            _tool: &str,
+            _arguments: Value,
+            _expired: &AtomicBool,
+        ) -> Result<Value, ConnectorReadError> {
+            Err(ConnectorReadError::new(
+                "UNSUPPORTED",
+                "mock does not execute",
+            ))
+        }
+
+        async fn search_connectors(
+            &self,
+            use_cases: &[String],
+            _settings: &ConnectorSettings,
+        ) -> Result<(Vec<ConnectorGroup>, bool), ConnectorReadError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen.lock().unwrap().push(use_cases.to_vec());
+            let outcome = self.outcome.lock().unwrap();
+            match &*outcome {
+                Ok((groups, hosted_failure)) => Ok((groups.clone(), *hosted_failure)),
+                Err(message) => Err(ConnectorReadError::new(
+                    "CONNECTORS_UNAVAILABLE",
+                    message.clone(),
+                )),
+            }
+        }
+    }
+
+    /// A transport that inherits the default unsupported `search_connectors`.
+    struct DefaultMockHostedConnector;
+
+    #[async_trait::async_trait]
+    impl HostedConnectorTransport for DefaultMockHostedConnector {
+        async fn tools(
+            &self,
+            _connector: &str,
+        ) -> Result<ConnectorToolsListing, ConnectorReadError> {
+            Err(ConnectorReadError::new(
+                "UNSUPPORTED",
+                "mock has no listing",
+            ))
+        }
+
+        async fn execute(
+            &self,
+            _connector: &str,
+            _tool: &str,
+            _arguments: Value,
+            _expired: &AtomicBool,
+        ) -> Result<Value, ConnectorReadError> {
+            Err(ConnectorReadError::new(
+                "UNSUPPORTED",
+                "mock does not execute",
+            ))
+        }
+    }
+
+    fn hosted_entry(name: &str, connector: &str) -> ConnectorToolEntry {
+        ConnectorToolEntry {
+            name: name.to_owned(),
+            connector: connector.to_owned(),
+            description: format!("Send an email via {connector}"),
+            parameters: json!({"type": "object", "properties": {}}),
+            file_downloadable: None,
+            source: "composio".to_owned(),
+            semantic: true,
+            display_name: String::new(),
+            search_hint: String::new(),
+        }
+    }
+
+    fn hosted_group(entries: Vec<ConnectorToolEntry>) -> ConnectorGroup {
+        ConnectorGroup {
+            entries,
+            ..ConnectorGroup::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_search_returns_hosted_matches_alongside_local_deferred_matches() {
+        let catalog = catalog_with(vec![ProbeTool::new("todo", "planning", "Checklist items")]);
+        let mock = MockHostedConnector::new(Ok((
+            vec![hosted_group(vec![hosted_entry(
+                "connectors__gmail__SEND_EMAIL",
+                "gmail",
+            )])],
+            false,
+        )));
+        let tool = ToolSearchTool::new(catalog)
+            .with_hosted_connector_search(mock.clone(), ConnectorSettings::default());
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path(), ApprovalMode::Yolo);
+
+        let schema = tool.parameters_schema();
+        assert_eq!(
+            schema["properties"]["queries"]["maxItems"],
+            MAX_QUERIES_PER_CALL
+        );
+
+        let result = tool
+            .execute(json!({"query": "todo", "queries": ["send mail"]}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *mock.seen.lock().unwrap(),
+            vec![vec!["send mail".to_owned()]]
+        );
+
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(value["tools"][0]["name"], "todo");
+        assert_eq!(value["count"], 1);
+        assert_eq!(value["connectors"]["status"], "complete");
+        assert_eq!(value["connectors"]["hosted_failure"], false);
+        assert_eq!(value["connectors"]["complete"], true);
+        assert_eq!(value["connectors"]["unavailable_queries"], json!([]));
+        assert_eq!(value["connectors"]["groups"][0]["query"], "send mail");
+        assert_eq!(value["connectors"]["groups"][0]["outcome"], "found");
+        assert_eq!(
+            value["connectors"]["groups"][0]["matches"][0]["name"],
+            "connectors__gmail__SEND_EMAIL"
+        );
+        assert_eq!(result.metadata["connectors"]["status"], "complete");
+        assert_eq!(result.metadata["search_outcome"], "hits");
+    }
+
+    #[tokio::test]
+    async fn tool_search_surfaces_partial_and_unavailable_hosted_searches() {
+        let catalog = catalog_with(vec![ProbeTool::new("todo", "planning", "Checklist items")]);
+        let partial = MockHostedConnector::new(Ok((
+            vec![
+                hosted_group(vec![hosted_entry("connectors__gmail__SEND_EMAIL", "gmail")]),
+                ConnectorGroup::degraded_connectors(),
+            ],
+            false,
+        )));
+        let tool = ToolSearchTool::new(Arc::clone(&catalog)).with_hosted_connector_search(
+            Arc::clone(&partial) as Arc<dyn HostedConnectorTransport>,
+            ConnectorSettings::default(),
+        );
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path(), ApprovalMode::Yolo);
+
+        // A degraded sibling query must surface as partial, never as a clean
+        // batch-wide answer.
+        let result = tool
+            .execute(json!({"queries": ["send mail", "read mail"]}), &ctx)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(value["connectors"]["status"], "partial");
+        assert_eq!(value["connectors"]["complete"], false);
+        assert_eq!(
+            value["connectors"]["unavailable_queries"],
+            json!(["read mail"])
+        );
+        assert_eq!(value["connectors"]["groups"][0]["outcome"], "found");
+        assert_eq!(value["connectors"]["groups"][1]["outcome"], "partial");
+        assert_eq!(result.metadata["search_outcome"], "hits");
+
+        // A transport failure keeps local results but reports the hosted leg
+        // as unavailable instead of pretending every connector was searched.
+        let failed = MockHostedConnector::new(Err("gateway exploded".to_owned()));
+        let failed_tool = ToolSearchTool::new(catalog).with_hosted_connector_search(
+            Arc::clone(&failed) as Arc<dyn HostedConnectorTransport>,
+            ConnectorSettings::default(),
+        );
+        let result = failed_tool
+            .execute(json!({"query": "todo"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(failed.calls.load(Ordering::SeqCst), 1);
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(value["connectors"]["status"], "unavailable");
+        assert_eq!(value["connectors"]["hosted_failure"], true);
+        assert_eq!(value["connectors"]["unavailable_queries"], json!(["todo"]));
+        assert_eq!(value["tools"][0]["name"], "todo");
+        assert_eq!(result.metadata["search_outcome"], "connector_unavailable");
+    }
+
+    #[tokio::test]
+    async fn tool_search_rejects_oversized_query_batches_before_the_transport() {
+        let catalog = catalog_with(vec![ProbeTool::new("todo", "planning", "Checklist items")]);
+        let mock = MockHostedConnector::new(Ok((Vec::new(), false)));
+        let tool = ToolSearchTool::new(Arc::clone(&catalog)).with_hosted_connector_search(
+            Arc::clone(&mock) as Arc<dyn HostedConnectorTransport>,
+            ConnectorSettings::default(),
+        );
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path(), ApprovalMode::Yolo);
+
+        let queries: Vec<Value> = (0..=MAX_QUERIES_PER_CALL)
+            .map(|index| json!(format!("q{index}")))
+            .collect();
+        let error = tool
+            .execute(json!({"queries": queries}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, HermesError::Tool(_)));
+        let expected = format!("at most {MAX_QUERIES_PER_CALL} queries per call");
+        assert!(error.to_string().contains(&expected));
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+
+        // Without hosted wiring the local-only tool stays backward compatible:
+        // no `connectors` section, and `queries` is refused instead of ignored.
+        let plain = ToolSearchTool::new(catalog);
+        assert!(
+            plain.parameters_schema()["properties"]
+                .get("queries")
+                .is_none()
+        );
+        let result = plain.execute(json!({"query": "todo"}), &ctx).await.unwrap();
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        assert!(value.get("connectors").is_none());
+        for bad in [
+            json!({"queries": "send mail"}),
+            json!({"queries": [5]}),
+            json!({"queries": [""]}),
+            json!({"queries": ["   "]}),
+            json!({"queries": ["bad\nquery"]}),
+            json!({"queries": ["send mail"]}),
+        ] {
+            let error = plain.execute(bad.clone(), &ctx).await.unwrap_err();
+            assert!(matches!(&error, HermesError::Tool(_)), "{bad}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_search_reports_unsupported_hosted_search_as_unavailable() {
+        let catalog = catalog_with(vec![ProbeTool::new("todo", "planning", "Checklist items")]);
+        let tool = ToolSearchTool::new(catalog).with_hosted_connector_search(
+            Arc::new(DefaultMockHostedConnector),
+            ConnectorSettings::default(),
+        );
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path(), ApprovalMode::Yolo);
+
+        let result = tool.execute(json!({"query": "todo"}), &ctx).await.unwrap();
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(value["connectors"]["status"], "unavailable");
+        assert_eq!(value["connectors"]["hosted_failure"], true);
+        assert_eq!(value["connectors"]["groups"][0]["outcome"], "partial");
+        assert_eq!(value["tools"][0]["name"], "todo");
+        assert_eq!(result.metadata["search_outcome"], "connector_unavailable");
     }
 }

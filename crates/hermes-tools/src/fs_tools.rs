@@ -25,6 +25,7 @@ use hermes_security::{
     OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, Redactor, check_raw_path,
     strip_windows_verbatim_drive,
 };
+use hermes_storage::saved_results::open_relocated_saved_result;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
@@ -818,19 +819,28 @@ impl Tool for ReadFileTool {
         let hermes_home = ctx.hermes_home.clone();
         let (mut page, resolved, actual_offset) =
             tokio::task::spawn_blocking(move || -> HermesResult<_> {
+                let requested = Path::new(&requested_path);
                 let anchored_path =
-                    anchor_requested_path(&workspace_root, Path::new(&requested_path))
-                        .map_err(file_safety_error)?;
+                    anchor_requested_path(&workspace_root, requested).map_err(file_safety_error)?;
                 let safety_policy = file_safety_policy_for(&workspace_root, &hermes_home)
                     .map_err(file_safety_error)?;
-                safety_policy
-                    .check_read_path(&anchored_path)
-                    .map_err(file_safety_error)?;
-                let (mut file, resolved) =
-                    path_policy.open_read_resolved(Path::new(&requested_path))?;
-                safety_policy
-                    .check_read_path(&strip_windows_verbatim_drive(&resolved))
-                    .map_err(file_safety_error)?;
+                let (mut file, resolved) = if let Some((file, canonical)) =
+                    open_relocated_saved_result(requested, &anchored_path, hermes_home.root())?
+                {
+                    safety_policy
+                        .check_read_path(&strip_windows_verbatim_drive(&canonical))
+                        .map_err(file_safety_error)?;
+                    (file, canonical)
+                } else {
+                    safety_policy
+                        .check_read_path(&anchored_path)
+                        .map_err(file_safety_error)?;
+                    let (file, resolved) = path_policy.open_read_resolved(requested)?;
+                    safety_policy
+                        .check_read_path(&strip_windows_verbatim_drive(&resolved))
+                        .map_err(file_safety_error)?;
+                    (file, resolved)
+                };
                 let (page, actual_offset) = match tail {
                     Some(tail_lines) => {
                         read_file_tail_page(&mut file, &resolved, tail_lines, limit)?
@@ -1729,7 +1739,8 @@ fn ensure_patched_size_within_limit(
     })
 }
 
-/// Apply exact replacement semantics first, then one bounded fuzzy pass.
+/// Apply CRLF-aware exact replacement semantics first, then one bounded
+/// whole-line fuzzy pass.
 fn patch_contents(
     resolved: &Path,
     raw_bytes: &[u8],
@@ -1743,57 +1754,164 @@ fn patch_contents(
             "stream did not contain valid UTF-8",
         ))
     })?;
-    let occurrences = original.matches(old_text).count();
+    let matches = exact_matches(original, old_text);
     if replace_all {
-        if occurrences == 0 {
+        if matches.is_empty() {
             return Err(not_found_error(resolved));
         }
+        let count = matches.len();
+        let removed = matches
+            .iter()
+            .map(|(start, end)| end.saturating_sub(*start))
+            .fold(0_usize, usize::saturating_add);
         ensure_patched_size_within_limit(
             resolved,
             original.len(),
-            old_text.len(),
-            new_text.len(),
-            occurrences,
+            removed,
+            new_text.len().saturating_mul(count),
+            1,
         )?;
-        return Ok((
-            original.replace(old_text, new_text).into_bytes(),
-            occurrences,
-            false,
-        ));
+        let mut updated = String::with_capacity(original.len());
+        let mut cursor = 0_usize;
+        for (start, end) in matches {
+            updated.push_str(&original[cursor..start]);
+            updated.push_str(&localized_replacement(original, start, end, new_text));
+            cursor = end;
+        }
+        updated.push_str(&original[cursor..]);
+        return Ok((updated.into_bytes(), count, false));
     }
-    match occurrences {
-        0 => fuzzy_patch(resolved, original, old_text, new_text),
-        1 => {
+    match matches.as_slice() {
+        [] => fuzzy_patch(resolved, original, old_text, new_text),
+        [(start, end)] => {
             ensure_patched_size_within_limit(
                 resolved,
                 original.len(),
-                old_text.len(),
+                end - start,
                 new_text.len(),
                 1,
             )?;
-            Ok((
-                original.replacen(old_text, new_text, 1).into_bytes(),
-                1,
-                false,
-            ))
+            let mut updated = String::with_capacity(original.len().saturating_add(new_text.len()));
+            updated.push_str(&original[..*start]);
+            updated.push_str(&localized_replacement(original, *start, *end, new_text));
+            updated.push_str(&original[*end..]);
+            Ok((updated.into_bytes(), 1, false))
         }
-        count => Err(ToolError::Execution(format!(
-            "search text occurs {count} times in {}; patch requires exactly one match",
+        _ => Err(ToolError::Execution(format!(
+            "search text occurs {} times in {}; patch requires exactly one match",
+            matches.len(),
             resolved.display()
         ))
         .into()),
     }
 }
 
-fn not_found_error(resolved: &Path) -> HermesError {
-    ToolError::Execution(format!(
-        "search text was not found in {}",
-        resolved.display()
-    ))
-    .into()
+/// Non-overlapping exact matches, promoting a bare LF in the search text to
+/// either LF or CRLF in content that uses CRLF rows.
+///
+/// The promoted form is anchored to whole rows unless the search text itself
+/// starts or ends with a newline. An explicit CRLF in the search text therefore
+/// names only CRLF rows, while a bare LF still matches both endings. Indentation
+/// and every other byte, including Windows path backslashes, stay literal.
+fn exact_matches(content: &str, pattern: &str) -> Vec<(usize, usize)> {
+    let mut spans = content
+        .match_indices(pattern)
+        .map(|(start, matched)| (start, start.saturating_add(matched.len())))
+        .collect::<Vec<_>>();
+    if pattern.contains('\n') && content.contains("\r\n") {
+        spans.extend(promoted_matches(content, pattern));
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    let mut matches = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if matches
+            .last()
+            .is_none_or(|&(_, previous_end)| start >= previous_end)
+        {
+            matches.push((start, end));
+        }
+    }
+    matches
 }
 
-/// Attempt one unique, line-aligned trailing-whitespace-normalized match.
+/// Row-anchored matches for a search text whose bare LFs may meet CRLF rows.
+fn promoted_matches(content: &str, pattern: &str) -> Vec<(usize, usize)> {
+    let segments = split_bare_lf(pattern);
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let starts_with_newline = pattern.starts_with('\n') || pattern.starts_with("\r\n");
+    let ends_with_newline = pattern.ends_with('\n');
+    let mut matches = Vec::new();
+    let mut start = 0_usize;
+    while start <= content.len() {
+        let at_line_start =
+            start == 0 || content.as_bytes().get(start.saturating_sub(1)) == Some(&b'\n');
+        if (starts_with_newline || at_line_start)
+            && let Some(end) = match_promoted_at(content, start, &segments)
+            && (ends_with_newline
+                || content.get(end..).is_some_and(|tail| {
+                    tail.is_empty() || tail.starts_with('\n') || tail.starts_with("\r\n")
+                }))
+        {
+            matches.push((start, end));
+        }
+        if starts_with_newline {
+            start = start.saturating_add(1);
+            continue;
+        }
+        let Some(next) = content.get(start..).and_then(|tail| tail.find('\n')) else {
+            break;
+        };
+        start = start.saturating_add(next).saturating_add(1);
+    }
+    matches
+}
+
+/// Split a search text on bare LFs only, keeping explicit CRLF pairs intact.
+fn split_bare_lf(pattern: &str) -> Vec<&str> {
+    let bytes = pattern.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0_usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r') {
+            segments.push(&pattern[start..index]);
+            start = index.saturating_add(1);
+        }
+    }
+    segments.push(&pattern[start..]);
+    segments
+}
+
+/// Match the already split search segments at `start`, trying CRLF before LF
+/// at each row boundary. Returns the end offset when every segment matches.
+fn match_promoted_at(content: &str, start: usize, segments: &[&str]) -> Option<usize> {
+    let mut position = start;
+    for (index, segment) in segments.iter().enumerate() {
+        if !content.get(position..)?.starts_with(segment) {
+            return None;
+        }
+        position = position.saturating_add(segment.len());
+        if index + 1 < segments.len() {
+            if content.get(position..)?.starts_with("\r\n") {
+                position = position.saturating_add(2);
+            } else if content.get(position..)?.starts_with('\n') {
+                position = position.saturating_add(1);
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(position)
+}
+
+/// Attempt one unique, whole-line match after removing trailing whitespace.
+///
+/// If no line matches with its indentation intact, a second pass trims leading
+/// whitespace too. The replacement then borrows the matched line's indentation
+/// and line ending, so an indented block can never bind to its unindented twin
+/// and a CRLF row keeps its bytes.
 fn fuzzy_patch(
     resolved: &Path,
     original: &str,
@@ -1803,31 +1921,17 @@ fn fuzzy_patch(
     if original.len() > FUZZY_MAX_FILE_BYTES || old_text.len() > FUZZY_MAX_NEEDLE_BYTES {
         return Err(not_found_error(resolved));
     }
-    let needle = NormalizedText::new(old_text).text;
-    if needle.is_empty() {
+    let needle = needle_lines(old_text);
+    if needle.bodies.is_empty() {
         return Err(not_found_error(resolved));
     }
-    let normalized = NormalizedText::new(original);
-    let mut first = None;
-    let mut matches = 0_usize;
-    let mut cursor = 0_usize;
-    while cursor <= normalized.text.len() {
-        let Some(relative) = normalized.text[cursor..].find(&needle) else {
-            break;
-        };
-        let start = cursor.saturating_add(relative);
-        let end = start.saturating_add(needle.len());
-        if is_line_aligned(&normalized.text, start, end) {
-            matches = matches.saturating_add(1);
-            if matches > 1 {
-                break;
-            }
-            first = Some((start, end));
-        }
-        let Some(next_newline) = normalized.text[start..].find('\n') else {
-            break;
-        };
-        cursor = start.saturating_add(next_newline).saturating_add(1);
+    let lines = patch_lines(original);
+    if lines.len() < needle.bodies.len() {
+        return Err(not_found_error(resolved));
+    }
+    let (mut matches, mut first) = fuzzy_match_count(&lines, &needle, false);
+    if matches == 0 {
+        (matches, first) = fuzzy_match_count(&lines, &needle, true);
     }
     if matches > 1 {
         return Err(ToolError::Execution(format!(
@@ -1836,126 +1940,300 @@ fn fuzzy_patch(
         ))
         .into());
     }
-    let Some((start, end)) = first else {
+    let Some(start_index) = first.take() else {
         return Err(not_found_error(resolved));
     };
-    let start_original = normalized.offsets[start];
-    let end_original = original_match_end(&normalized, original, start_original, end);
+    let last_index = start_index
+        .saturating_add(needle.bodies.len())
+        .saturating_sub(1);
+    let Some(last_line) = lines.get(last_index) else {
+        return Err(not_found_error(resolved));
+    };
+    let start = lines.get(start_index).map_or(0, |line| line.start);
+    let end = if needle.include_ending {
+        last_line.line_end
+    } else {
+        last_line.line_end.saturating_sub(last_line.ending.len())
+    };
+    let replacement = render_fuzzy_replacement(
+        &lines,
+        start_index,
+        needle.bodies.len(),
+        new_text,
+        needle.include_ending,
+    );
     let capacity = ensure_patched_size_within_limit(
         resolved,
         original.len(),
-        end_original.saturating_sub(start_original),
-        new_text.len(),
+        end.saturating_sub(start),
+        replacement.len(),
         1,
     )?;
     let mut updated = String::with_capacity(capacity);
-    updated.push_str(&original[..start_original]);
-    updated.push_str(new_text);
-    updated.push_str(&original[end_original..]);
+    updated.push_str(&original[..start]);
+    updated.push_str(&replacement);
+    updated.push_str(&original[end..]);
     Ok((updated.into_bytes(), 1, true))
 }
 
-/// Normalized text plus the original byte offset of every normalized byte.
-struct NormalizedText {
-    text: String,
-    offsets: Vec<usize>,
-}
-
-impl NormalizedText {
-    fn new(original: &str) -> Self {
-        let bytes = original.as_bytes();
-        let mut normalized = Vec::with_capacity(bytes.len());
-        let mut offsets = Vec::with_capacity(bytes.len());
-        let mut line_start = 0_usize;
-        while line_start < bytes.len() {
-            let Some(relative) = bytes[line_start..].iter().position(|byte| *byte == b'\n') else {
-                append_normalized_line(bytes, line_start, None, &mut normalized, &mut offsets);
-                break;
-            };
-            let newline = line_start.saturating_add(relative);
-            append_normalized_line(
-                bytes,
-                line_start,
-                Some(newline),
-                &mut normalized,
-                &mut offsets,
-            );
-            line_start = newline.saturating_add(1);
-        }
-        let text = String::from_utf8(normalized)
-            .unwrap_or_else(|error| String::from_utf8_lossy(&error.into_bytes()).into_owned());
-        Self { text, offsets }
-    }
-}
-
-fn append_normalized_line(
-    bytes: &[u8],
+/// One logical line with the original offsets needed to rebuild it literally.
+struct PatchLine<'a> {
+    body: &'a str,
+    indent: &'a str,
+    ending: &'a str,
     start: usize,
-    newline: Option<usize>,
-    text: &mut Vec<u8>,
-    offsets: &mut Vec<usize>,
-) {
-    let mut content_end = newline.unwrap_or(bytes.len());
-    if newline.is_some() && content_end > start && bytes[content_end - 1] == b'\r' {
-        content_end = content_end.saturating_sub(1);
-    }
-    let mut trimmed_end = content_end;
-    while trimmed_end > start && matches!(bytes[trimmed_end - 1], b' ' | b'\t') {
-        trimmed_end = trimmed_end.saturating_sub(1);
-    }
-    for (relative, byte) in bytes[start..trimmed_end].iter().enumerate() {
-        text.push(*byte);
-        offsets.push(start.saturating_add(relative));
-    }
-    if let Some(newline_index) = newline {
-        text.push(b'\n');
-        offsets.push(newline_index);
-    }
+    line_end: usize,
 }
 
-/// Require a fuzzy span to cover whole lines rather than line suffixes.
-fn is_line_aligned(text: &str, start: usize, end: usize) -> bool {
-    let start_aligned = start == 0 || text.as_bytes().get(start.saturating_sub(1)) == Some(&b'\n');
-    let end_aligned = end == text.len()
-        || text.as_bytes().get(end) == Some(&b'\n')
-        || (end > start && text.as_bytes().get(end.saturating_sub(1)) == Some(&b'\n'));
-    start_aligned && end_aligned
-}
-
-/// Map a normalized match end back to an original byte end, consuming trailing
-/// spaces/tabs on the last matched line while preserving its LF or CRLF ending.
-fn original_match_end(
-    normalized: &NormalizedText,
-    original: &str,
-    start_original: usize,
-    end: usize,
-) -> usize {
-    if end == 0 {
-        return 0;
-    }
-    if normalized.text.as_bytes().get(end.saturating_sub(1)) == Some(&b'\n') {
-        // The matched needle already covers its line terminator: end exactly
-        // after that preserved LF/CRLF instead of consuming a following
-        // blank or whitespace-only line, or trailing EOF whitespace.
-        return normalized.offsets[end.saturating_sub(1)]
-            .saturating_add(1)
-            .min(original.len());
-    }
-    if end >= normalized.text.len() {
-        return original.len();
-    }
-    if normalized.text.as_bytes().get(end) == Some(&b'\n') {
-        let newline = normalized.offsets[end];
-        if newline > start_original
-            && original.as_bytes().get(newline.saturating_sub(1)) == Some(&b'\r')
-        {
-            return newline.saturating_sub(1);
+/// Split `text` into logical lines carrying their indentation and ending.
+fn patch_lines(text: &str) -> Vec<PatchLine<'_>> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0_usize;
+    while start < text.len() {
+        let line_end = text[start..].find('\n').map_or(text.len(), |relative| {
+            start.saturating_add(relative).saturating_add(1)
+        });
+        let ending_start = if line_end > start && bytes[line_end.saturating_sub(1)] == b'\n' {
+            if line_end >= start.saturating_add(2) && bytes[line_end.saturating_sub(2)] == b'\r' {
+                line_end.saturating_sub(2)
+            } else {
+                line_end.saturating_sub(1)
+            }
+        } else {
+            line_end
+        };
+        let mut body_end = ending_start;
+        while body_end > start && matches!(bytes[body_end.saturating_sub(1)], b' ' | b'\t') {
+            body_end = body_end.saturating_sub(1);
         }
-        return newline;
+        let body = text.get(start..body_end).unwrap_or("");
+        let indent_len = body
+            .len()
+            .saturating_sub(body.trim_start_matches([' ', '\t']).len());
+        let indent = text
+            .get(start..start.saturating_add(indent_len))
+            .unwrap_or("");
+        let ending = text.get(ending_start..line_end).unwrap_or("");
+        lines.push(PatchLine {
+            body,
+            indent,
+            ending,
+            start,
+            line_end,
+        });
+        start = line_end;
     }
-    normalized.offsets[end.saturating_sub(1)]
-        .saturating_add(1)
-        .min(original.len())
+    lines
+}
+
+/// Search text split into logical lines, independent of the written ending.
+struct NeedleLines<'a> {
+    bodies: Vec<&'a str>,
+    include_ending: bool,
+}
+
+fn needle_lines(old_text: &str) -> NeedleLines<'_> {
+    let include_ending = old_text.ends_with('\n');
+    let mut parts = old_text.split('\n').collect::<Vec<_>>();
+    if include_ending {
+        parts.pop();
+    }
+    NeedleLines {
+        bodies: parts
+            .into_iter()
+            .map(|part| part.strip_suffix('\r').unwrap_or(part))
+            .collect(),
+        include_ending,
+    }
+}
+
+/// Count whole-line matches and remember the first start line.
+fn fuzzy_match_count(
+    lines: &[PatchLine<'_>],
+    needle: &NeedleLines<'_>,
+    trim_indent: bool,
+) -> (usize, Option<usize>) {
+    let body_count = needle.bodies.len();
+    if body_count == 0 || lines.len() < body_count {
+        return (0, None);
+    }
+    let mut matches = 0_usize;
+    let mut first = None;
+    for start in 0..=lines.len().saturating_sub(body_count) {
+        let found = needle
+            .bodies
+            .iter()
+            .enumerate()
+            .all(|(offset, needle_body)| {
+                lines
+                    .get(start.saturating_add(offset))
+                    .is_some_and(|line| match_line(line, needle_body, trim_indent))
+            });
+        if found {
+            matches = matches.saturating_add(1);
+            if first.is_none() {
+                first = Some(start);
+            }
+        }
+    }
+    (matches, first)
+}
+
+/// Whether one content line carries the search line's text.
+fn match_line(line: &PatchLine<'_>, needle: &str, trim_indent: bool) -> bool {
+    let needle = needle.trim_end_matches([' ', '\t']);
+    if !trim_indent {
+        return line.body.trim_end_matches([' ', '\t']) == needle;
+    }
+    let trimmed = needle.trim_start_matches([' ', '\t']);
+    let indent_len = needle.len().saturating_sub(trimmed.len());
+    if indent_len == 0 {
+        return line
+            .body
+            .trim_start_matches([' ', '\t'])
+            .trim_end_matches([' ', '\t'])
+            == trimmed;
+    }
+    let indent = needle.get(..indent_len).unwrap_or("");
+    line.body
+        .strip_prefix(indent)
+        .is_some_and(|rest| rest.trim_end_matches([' ', '\t']) == trimmed)
+}
+
+/// One line of a replacement, with an explicit ending when the caller wrote one.
+struct ReplacementLine<'a> {
+    body: &'a str,
+    ending: Option<&'a str>,
+}
+
+fn replacement_lines(text: &str) -> Vec<ReplacementLine<'_>> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0_usize;
+    while start < text.len() {
+        let Some(relative) = text[start..].find('\n') else {
+            break;
+        };
+        let newline = start.saturating_add(relative);
+        let (body, ending) = if newline > start && bytes[newline.saturating_sub(1)] == b'\r' {
+            (
+                text.get(start..newline.saturating_sub(1)).unwrap_or(""),
+                "\r\n",
+            )
+        } else {
+            (text.get(start..newline).unwrap_or(""), "\n")
+        };
+        lines.push(ReplacementLine {
+            body,
+            ending: Some(ending),
+        });
+        start = newline.saturating_add(1);
+    }
+    if start < text.len() || lines.is_empty() {
+        lines.push(ReplacementLine {
+            body: text.get(start..).unwrap_or(""),
+            ending: None,
+        });
+    }
+    lines
+}
+
+/// Render replacement text with the matched lines' indentation and endings.
+fn render_fuzzy_replacement(
+    lines: &[PatchLine<'_>],
+    start_index: usize,
+    matched_count: usize,
+    new_text: &str,
+    include_last_ending: bool,
+) -> String {
+    let replacement = replacement_lines(new_text);
+    let last_matched = lines.get(start_index.saturating_add(matched_count).saturating_sub(1));
+    let last_position = replacement.len().saturating_sub(1);
+    let mut rendered = String::with_capacity(new_text.len());
+    for (index, line) in replacement.iter().enumerate() {
+        let matched = if index < matched_count {
+            lines.get(start_index.saturating_add(index))
+        } else {
+            last_matched
+        };
+        let indent = matched.map_or("", |line| line.indent);
+        if !line.body.is_empty() && !line.body.starts_with([' ', '\t']) {
+            rendered.push_str(indent);
+        }
+        rendered.push_str(line.body);
+        let Some(ending) = line.ending else {
+            continue;
+        };
+        if index == last_position && !include_last_ending {
+            // The original terminator stays in the untouched remainder.
+            continue;
+        }
+        let local = matched.map_or("", |line| line.ending);
+        let local = if local.is_empty() {
+            last_matched.map_or("\n", |line| line.ending)
+        } else {
+            local
+        };
+        if ending == "\r\n" {
+            rendered.push_str("\r\n");
+        } else {
+            rendered.push_str(if local.is_empty() { "\n" } else { local });
+        }
+    }
+    rendered
+}
+
+/// Splice replacement text over an exact match, keeping the surrounding line's
+/// ending when the file uses CRLF.
+fn localized_replacement(original: &str, start: usize, _end: usize, new_text: &str) -> String {
+    if !new_text.contains('\n') {
+        return new_text.to_owned();
+    }
+    let Some(ending) = local_line_ending(original, start) else {
+        return new_text.to_owned();
+    };
+    if ending == "\n" {
+        return new_text.to_owned();
+    }
+    convert_bare_lfs(new_text, ending)
+}
+
+/// Ending of the line containing `start`, looking forward at most one line.
+fn local_line_ending(original: &str, start: usize) -> Option<&str> {
+    let relative = original.get(start..)?.find('\n')?;
+    let newline = start.saturating_add(relative);
+    Some(
+        if newline > start && original.as_bytes().get(newline.saturating_sub(1)) == Some(&b'\r') {
+            "\r\n"
+        } else {
+            "\n"
+        },
+    )
+}
+
+/// Convert bare LFs to `ending`, leaving explicit CRLF pairs and every other
+/// byte (including Windows path backslashes) untouched.
+fn convert_bare_lfs(text: &str, ending: &str) -> String {
+    let mut converted = String::with_capacity(text.len());
+    for (index, character) in text.char_indices() {
+        if character == '\n'
+            && (index == 0 || text.as_bytes().get(index.saturating_sub(1)) != Some(&b'\r'))
+        {
+            converted.push_str(ending);
+        } else {
+            converted.push(character);
+        }
+    }
+    converted
+}
+
+fn not_found_error(resolved: &Path) -> HermesError {
+    ToolError::Execution(format!(
+        "search text was not found in {}",
+        resolved.display()
+    ))
+    .into()
 }
 
 /// Search workspace files with a regular expression.
@@ -2861,6 +3139,7 @@ mod tests {
         let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
         ToolContext {
             call_id: None,
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: hermes_security::PathPolicy::new(root).unwrap(),
             approval: hermes_security::ApprovalEngine::new(hermes_core::ApprovalConfig {
@@ -2880,6 +3159,8 @@ mod tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 
@@ -3801,6 +4082,223 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&crlf).unwrap(),
             "ONE\r\nTWO\r\nthree\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_file_matches_lf_blocks_against_crlf_rows_without_losing_indentation() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let rows = "a = 1\r\nb = 2\r\ndef f():\r\n    a = 1\r\n    b = 2\r\nend\r\n";
+        std::fs::write(directory.path().join("rows.txt"), rows).unwrap();
+
+        let exact = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "rows.txt",
+                    "old_text": "a = 1\nb = 2",
+                    "new_text": "a = 9\nb = 2"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.metadata["fuzzy"], false);
+        assert_eq!(exact.metadata["replacements"], 1);
+
+        let indented = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "rows.txt",
+                    "old_text": "    a = 1\n    b = 2",
+                    "new_text": "    a = 10\n    b = 2"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(indented.metadata["fuzzy"], false);
+        assert!(
+            std::fs::read_to_string(directory.path().join("rows.txt"))
+                .unwrap()
+                .contains("    a = 10\r\n    b = 2\r\n")
+        );
+
+        let twin = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "rows.txt",
+                    "old_text": "a = 9\nb = 2",
+                    "new_text": "a = 11\nb = 2"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(twin.metadata["fuzzy"], false);
+        assert!(
+            std::fs::read_to_string(directory.path().join("rows.txt"))
+                .unwrap()
+                .contains("    a = 10\r\n    b = 2\r\n"),
+            "the indented twin must stay untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_file_crlf_promotion_keeps_windows_paths_literal() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("paths.txt");
+        std::fs::write(&path, "folder=C:\\reports\r\n").unwrap();
+
+        let result = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "paths.txt",
+                    "old_text": "folder=C:\\reports\n",
+                    "new_text": "folder=D:\\reports\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.metadata["fuzzy"], false);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "folder=D:\\reports\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_file_trimmed_span_ending_inside_crlf_preserves_local_paths() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("trimmed.txt");
+        std::fs::write(&path, "first  \r\nfolder=C:\\reports\r\n").unwrap();
+
+        let result = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "trimmed.txt",
+                    "old_text": "first\nfolder=C:\\reports",
+                    "new_text": "first\nfolder=D:\\reports"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.metadata["fuzzy"], true);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "first\r\nfolder=D:\\reports\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_file_fuzzy_restores_indentation_and_whole_crlf_rows() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+
+        let indented = directory.path().join("indented.txt");
+        std::fs::write(&indented, "if ready:\r\n    send()\r\n\r\nfinish()\r\n").unwrap();
+        let result = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "indented.txt",
+                    "old_text": "send()\n",
+                    "new_text": "prepare()\nsend()\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["fuzzy"], true);
+        assert_eq!(
+            std::fs::read_to_string(&indented).unwrap(),
+            "if ready:\r\n    prepare()\r\n    send()\r\n\r\nfinish()\r\n"
+        );
+
+        let trailing = directory.path().join("trailing.txt");
+        std::fs::write(
+            &trailing,
+            "total = 1  \r\nshow()\r\nsubtotal = 1\r\nshow()\r\n",
+        )
+        .unwrap();
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "trailing.txt",
+                    "old_text": "total = 1\nshow()",
+                    "new_text": "total = 2\nshow()"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&trailing).unwrap(),
+            "total = 2\r\nshow()\r\nsubtotal = 1\r\nshow()\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_file_lf_copy_does_not_hide_the_crlf_copy() {
+        let directory = TempDir::new().unwrap();
+        let ctx = context(directory.path());
+        let path = directory.path().join("mixed.txt");
+        let original = "x = 1\ny\nx = 1\r\nz\n";
+        std::fs::write(&path, original).unwrap();
+
+        let error = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "mixed.txt",
+                    "old_text": "x = 1\n",
+                    "new_text": "x = 2\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("occurs 2 times"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let result = PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "mixed.txt",
+                    "old_text": "x = 1\n",
+                    "new_text": "x = 2\n",
+                    "replace_all": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["replacements"], 2);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "x = 2\ny\nx = 2\r\nz\n"
+        );
+
+        let explicit = directory.path().join("explicit.txt");
+        std::fs::write(&explicit, original).unwrap();
+        PatchFileTool::new()
+            .execute(
+                json!({
+                    "path": "explicit.txt",
+                    "old_text": "x = 1\r\n",
+                    "new_text": "x = 2\r\n"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&explicit).unwrap(),
+            "x = 1\ny\nx = 2\r\nz\n"
         );
     }
 
