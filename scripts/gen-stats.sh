@@ -1067,6 +1067,11 @@ security = [
 
 out = []
 add = out.append
+# 1px highlight strokes outline each bar and its legend swatch against the
+# bar track (#1A243D). They are presentation only: no gradient stop, bar
+# width, or data attribute changes.
+rust_stroke = ' stroke="#C084FC" stroke-opacity="0.75" stroke-width="1"'
+upstream_stroke = ' stroke="#60A5FA" stroke-opacity="0.8" stroke-width="1"'
 add('<?xml version="1.0" encoding="UTF-8"?>')
 add('<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">')
 add('  <title id="title">Mad Hermes (Rust) vs. Upstream Hermes Agent - Verified Comparison</title>')
@@ -1094,13 +1099,13 @@ description = (
 add(f'  <desc id="desc">{description}</desc>')
 add('  <defs>')
 add('    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#090D1A"/><stop offset="52%" stop-color="#0F172A"/><stop offset="100%" stop-color="#13162D"/></linearGradient>')
-add('    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#7C3AED"/><stop offset="50%" stop-color="#A855F7"/><stop offset="100%" stop-color="#34D399"/></linearGradient>')
+add('    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#5B21B6"/><stop offset="50%" stop-color="#A855F7"/><stop offset="100%" stop-color="#34D399"/></linearGradient>')
 add('    <linearGradient id="kpiGrad" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#161E38"/><stop offset="100%" stop-color="#10172C"/></linearGradient>')
 add('    <linearGradient id="panelGrad" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#121A30"/><stop offset="100%" stop-color="#0D1426"/></linearGradient>')
-add('    <linearGradient id="rustBar" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#7C3AED"/><stop offset="52%" stop-color="#A855F7"/><stop offset="100%" stop-color="#C084FC"/></linearGradient>')
-add('    <linearGradient id="upBar" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#64748B"/></linearGradient>')
+add('    <linearGradient id="rustBar" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#5B21B6"/><stop offset="52%" stop-color="#7C3AED"/><stop offset="100%" stop-color="#A855F7"/></linearGradient>')
+add('    <linearGradient id="upBar" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#0000C2"/><stop offset="52%" stop-color="#0000F2"/><stop offset="100%" stop-color="#1428FF"/></linearGradient>')
 add('  </defs>')
-add('  <style>text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif} .title{fill:#F8FAFC;font-size:22px;font-weight:700} .subtitle{fill:#94A3B8;font-size:11.5px} .badge{fill:#6EE7B7;font-size:10.5px;font-weight:700} .legend-rust{fill:#E9D5FF;font-size:11.5px;font-weight:700} .legend{fill:#94A3B8;font-size:11.5px} .legend-win{fill:#6EE7B7;font-size:11.5px} .legend-note{fill:#94A3B8;font-size:10.5px} .kpi-headline{font-size:19px;font-weight:700} .kpi-label{fill:#F1F5F9;font-size:11px;font-weight:700} .kpi-evidence{fill:#94A3B8;font-size:10px} .panel-title{fill:#F8FAFC;font-size:14px;font-weight:700} .direction{fill:#CBD5E1;font-size:9.5px;font-weight:700} .metric-label{fill:#F1F5F9;font-size:11.5px;font-weight:700} .pill{fill:#6EE7B7;font-size:10px;font-weight:700} .rust-label{fill:#C4B5FD;font-size:10px;font-weight:700} .upstream-label{fill:#94A3B8;font-size:10px} .rust-value{fill:#EDE9FE;font-size:11px;font-weight:700} .rust-zero{fill:#6EE7B7} .upstream-value{fill:#94A3B8;font-size:10.5px} .unknown-value{fill:#94A3B8;font-size:10.5px;font-style:italic} .caption{fill:#94A3B8;font-size:9.5px} .footer{fill:#94A3B8;font-size:10px}</style>')
+add('  <style>text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif} .title{fill:#F8FAFC;font-size:22px;font-weight:700} .subtitle{fill:#94A3B8;font-size:11.5px} .badge{fill:#6EE7B7;font-size:10.5px;font-weight:700} .legend-rust{fill:#E9D5FF;font-size:11.5px;font-weight:700} .legend-up{fill:#93C5FD;font-size:11.5px;font-weight:600} .legend-win{fill:#6EE7B7;font-size:11.5px} .legend-note{fill:#94A3B8;font-size:10.5px} .kpi-headline{font-size:19px;font-weight:700} .kpi-label{fill:#F1F5F9;font-size:11px;font-weight:700} .kpi-evidence{fill:#94A3B8;font-size:10px} .panel-title{fill:#F8FAFC;font-size:14px;font-weight:700} .direction{fill:#CBD5E1;font-size:9.5px;font-weight:700} .metric-label{fill:#F1F5F9;font-size:11.5px;font-weight:700} .pill{fill:#6EE7B7;font-size:10px;font-weight:700} .rust-label{fill:#DDD6FE;font-size:10px;font-weight:700} .upstream-label{fill:#93C5FD;font-size:10px} .rust-value{fill:#F5F3FF;font-size:11px;font-weight:700} .rust-zero{fill:#6EE7B7} .upstream-value{fill:#BFDBFE;font-size:10.5px} .unknown-value{fill:#94A3B8;font-size:10.5px;font-style:italic} .caption{fill:#94A3B8;font-size:9.5px} .footer{fill:#94A3B8;font-size:10px}</style>')
 add('  <rect x="0.5" y="0.5" width="1199" height="759" rx="20" fill="url(#bgGrad)" stroke="#2A3654"/>')
 add('  <rect x="24" y="1" width="1152" height="3" rx="1.5" fill="url(#accentLine)" fill-opacity="0.9"/>')
 add('  <text class="title" x="28" y="42">Mad Hermes (Rust) vs. Upstream Hermes Agent</text>')
@@ -1112,10 +1117,10 @@ subtitle = (
 add(f'  <text class="subtitle" x="28" y="64">{subtitle}</text>')
 add('  <rect x="882" y="24" width="290" height="28" rx="14" fill="#064E3B" fill-opacity="0.55" stroke="#10B981" stroke-opacity="0.7"/>')
 add(f"  <text class=\"badge\" x=\"1027\" y=\"42\" text-anchor=\"middle\">Capture {esc(values['benchmark_measured_commit_short'])} vs {esc(values['benchmark_upstream_sha_short'])}</text>")
-add('  <rect x="28" y="80" width="18" height="8" rx="4" fill="url(#rustBar)"/>')
+add(f'  <rect x="28" y="80" width="18" height="8" rx="4" fill="url(#rustBar)"{rust_stroke}/>')
 add('  <text class="legend-rust" x="52" y="88">Mad Hermes (Madronis Rust)</text>')
-add('  <rect x="252" y="80" width="18" height="8" rx="4" fill="url(#upBar)"/>')
-add('  <text class="legend" x="276" y="88">Upstream (NousResearch Python)</text>')
+add(f'  <rect x="252" y="80" width="18" height="8" rx="4" fill="url(#upBar)"{upstream_stroke}/>')
+add('  <text class="legend-up" x="276" y="88">Upstream (NousResearch Python)</text>')
 add('  <rect x="500" y="79" width="18" height="10" rx="5" fill="#064E3B" fill-opacity="0.75" stroke="#10B981" stroke-opacity="0.85"/>')
 add('  <text class="legend-win" x="524" y="88">Verified Mad Hermes gain</text>')
 add('  <text class="legend-note" x="1172" y="88" text-anchor="end">Per-row linear scales · n/m = not measured</text>')
@@ -1173,7 +1178,7 @@ def metric(x, base, item):
     add(f'      <text class="rust-label" x="{x + 16}" y="{base + 42}">Rust</text>')
     track(track_x, base + 31)
     if item["rust_value"] > 0:
-        add(f'      <rect class="rust-bar" data-value="{raw(item["rust_value"])}" x="{track_x}" y="{base + 31}" width="{rust_width:.3f}" height="14" rx="7" fill="url(#rustBar)"/>')
+        add(f'      <rect class="rust-bar" data-value="{raw(item["rust_value"])}" x="{track_x}" y="{base + 31}" width="{rust_width:.3f}" height="14" rx="7" fill="url(#rustBar)"{rust_stroke}/>')
     else:
         add(f'      <circle cx="{track_x + 7}" cy="{base + 38}" r="4.5" fill="#34D399"/>')
     zero_class = " rust-zero" if item["rust_value"] == 0 and item["direction"] == "lower-better" else ""
@@ -1182,7 +1187,10 @@ def metric(x, base, item):
     if item["upstream_value"] is not None:
         upstream_width = 212 * item["upstream_value"] / maximum
         track(track_x, base + 53)
-        add(f'      <rect class="upstream-bar" data-value="{raw(item["upstream_value"])}" x="{track_x}" y="{base + 53}" width="{upstream_width:.3f}" height="14" rx="7" fill="url(#upBar)"/>')
+        # A zero-width bar takes no stroke: stroked, it would render as a
+        # 1px vertical line instead of leaving the track empty.
+        upstream_outline = upstream_stroke if item["upstream_value"] > 0 else ""
+        add(f'      <rect class="upstream-bar" data-value="{raw(item["upstream_value"])}" x="{track_x}" y="{base + 53}" width="{upstream_width:.3f}" height="14" rx="7" fill="url(#upBar)"{upstream_outline}/>')
         add(f'      <text class="upstream-value" x="{value_x}" y="{base + 64}" text-anchor="end">{esc(item["upstream_label"])}</text>')
     else:
         track(track_x, base + 53, unknown=True)

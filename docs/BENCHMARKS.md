@@ -460,14 +460,16 @@ of `-`.
 | Rust port (`hermes`) | `<tag or commit>` | `unmeasured` | `-` | `-` | `-` | `-` | `-` | `-` | `-` |
 | Upstream at pin | `<merge-base>` | `unmeasured` | `-` | `-` | `-` | `-` | `-` | `-` | `0` |
 
-## Single-host Linux `x86_64` comparison at `54b5ea7527b`
+## Single-host Linux `x86_64` comparison at `<!-- stats:begin:benchmark_measured_commit_short -->54b5ea7527be<!-- stats:end:benchmark_measured_commit_short -->`
 
 This measured, hardware-matched comparison covers the Rust release binary at
-`54b5ea7527bed56410827fe38658eaedfe9b57bf` and
-`NousResearch/hermes-agent` at `c7b0f5bd2c06178706a360ee02aff4529cac7555`.
-Both startup targets ran on Linux `x86_64` with `24` CPUs in one invocation,
-with 25 measured runs after 3 warm-ups. The capture records no hostname,
-username, absolute path, command string, or timestamp.
+`<!-- stats:begin:measured_commit -->54b5ea7527bed56410827fe38658eaedfe9b57bf<!-- stats:end:measured_commit -->` and
+`NousResearch/hermes-agent` at `<!-- stats:begin:upstream_measured_sha -->c7b0f5bd2c06178706a360ee02aff4529cac7555<!-- stats:end:upstream_measured_sha -->`.
+Both startup targets ran on <!-- stats:begin:os -->Linux<!-- stats:end:os --> `<!-- stats:begin:arch -->x86_64<!-- stats:end:arch -->` with `<!-- stats:begin:cpu_count -->24<!-- stats:end:cpu_count -->` CPUs in one invocation,
+with <!-- stats:begin:runs -->25<!-- stats:end:runs --> measured runs after <!-- stats:begin:warmup -->3<!-- stats:end:warmup --> warm-ups. The capture records no hostname,
+username, absolute path, command string, or timestamp. Every value in this
+section is injected by `scripts/gen-stats.sh` from
+[`generated/upstream-baseline.json`](generated/upstream-baseline.json).
 
 ```bash
 ./benchmarks/bench_hermes.sh \
@@ -484,8 +486,8 @@ release binary; the interpreted upstream entry point has no equivalent cell.
 
 | Implementation | Commit | Status | Environment (`os`, `arch`, `cpu_count`) | Binary size (bytes) | Cold startup median / min / max (ms) | Peak RSS (KiB) | Runs / warmup |
 |---|---|---|---|---:|---:|---:|---:|
-| Rust release binary (`hermes --version`) | `54b5ea7527bed56410827fe38658eaedfe9b57bf` | `measured` | `Linux`, `x86_64`, `24` | `49269768` | `3.953` / `3.608` / `4.594` | `15408` | `25` / `3` |
-| Upstream reference (`NousResearch/hermes-agent`) | `c7b0f5bd2c06178706a360ee02aff4529cac7555` | `measured` | `Linux`, `x86_64`, `24` | Not applicable | `109.524` / `106.894` / `113.344` | `27800` | `25` / `3` |
+| Rust release binary (`hermes --version`) | `<!-- stats:begin:measured_commit -->54b5ea7527bed56410827fe38658eaedfe9b57bf<!-- stats:end:measured_commit -->` | `measured` | `<!-- stats:begin:os -->Linux<!-- stats:end:os -->`, `<!-- stats:begin:arch -->x86_64<!-- stats:end:arch -->`, `<!-- stats:begin:cpu_count -->24<!-- stats:end:cpu_count -->` | `<!-- stats:begin:rust_binary_bytes -->49269768<!-- stats:end:rust_binary_bytes -->` | `<!-- stats:begin:rust_startup_median_ms -->3.953<!-- stats:end:rust_startup_median_ms -->` / `<!-- stats:begin:rust_startup_min_ms -->3.608<!-- stats:end:rust_startup_min_ms -->` / `<!-- stats:begin:rust_startup_max_ms -->4.594<!-- stats:end:rust_startup_max_ms -->` | `<!-- stats:begin:rust_peak_rss_kib -->15408<!-- stats:end:rust_peak_rss_kib -->` | `<!-- stats:begin:runs -->25<!-- stats:end:runs -->` / `<!-- stats:begin:warmup -->3<!-- stats:end:warmup -->` |
+| Upstream reference (`NousResearch/hermes-agent`) | `<!-- stats:begin:upstream_measured_sha -->c7b0f5bd2c06178706a360ee02aff4529cac7555<!-- stats:end:upstream_measured_sha -->` | `measured` | `<!-- stats:begin:os -->Linux<!-- stats:end:os -->`, `<!-- stats:begin:arch -->x86_64<!-- stats:end:arch -->`, `<!-- stats:begin:cpu_count -->24<!-- stats:end:cpu_count -->` | Not applicable | `<!-- stats:begin:upstream_startup_median_ms -->109.524<!-- stats:end:upstream_startup_median_ms -->` / `<!-- stats:begin:upstream_startup_min_ms -->106.894<!-- stats:end:upstream_startup_min_ms -->` / `<!-- stats:begin:upstream_startup_max_ms -->113.344<!-- stats:end:upstream_startup_max_ms -->` | `<!-- stats:begin:upstream_peak_rss_kib -->27800<!-- stats:end:upstream_peak_rss_kib -->` | `<!-- stats:begin:runs -->25<!-- stats:end:runs -->` / `<!-- stats:begin:warmup -->3<!-- stats:end:warmup -->` |
 
 This is a commit-pinned capture, not a published-release-tag claim.
 Release-artifact measurements and published artifacts remain `UNVERIFIED`
@@ -493,26 +495,30 @@ until independently captured and verified at a published tag.
 
 ### Capture constraint at the current upstream pin
 
-A fresh same-host capture against the current upstream pin
-`5436459f7695e7f2541a11167c3b6dda72d80c4c` was not run in the current
-verification environment. Commit `5436459f7695` is present in git history and
-Python `3.14.10` is available, but the pinned upstream runtime dependencies
-listed in its `pyproject.toml` are not installed on this Rust-only host.
-The measured comparison above therefore remains commit-pinned at
-`54b5ea7527be` versus `c7b0f5bd2c06`, and no benchmark numbers are inferred or
-fabricated for `5436459f7695`.
+The measured comparison above is commit-pinned to Rust release binary
+`<!-- stats:begin:benchmark_measured_commit_short -->54b5ea7527be<!-- stats:end:benchmark_measured_commit_short -->`
+versus upstream
+`<!-- stats:begin:benchmark_upstream_sha_short -->c7b0f5bd2c06<!-- stats:end:benchmark_upstream_sha_short -->`.
+[`generated/upstream-baseline.json`](generated/upstream-baseline.json) records
+the measured upstream commit (`benchmark.upstream_measured_sha`) separately
+from the pinned upstream commit (`upstream_sha`). Whenever the two differ, the
+current upstream pin
+`<!-- stats:begin:upstream_sha_short -->584faaea58ac<!-- stats:end:upstream_sha_short -->`
+has not been captured on the measuring host, and no benchmark numbers are
+inferred or fabricated for it. A capture at the current pin is recorded by
+following [Refreshing the upstream baseline and captures](#refreshing-the-upstream-baseline-and-captures).
 
 ### Matched 100-string redaction capture
 
 The same session compared 100 identical strings, in identical order, through
 `Redactor::redact_text` and the pinned upstream
-`agent.redact.redact_sensitive_text`, with 25 measured runs after 3 warm-ups
+`agent.redact.redact_sensitive_text`, with <!-- stats:begin:runs -->25<!-- stats:end:runs --> measured runs after <!-- stats:begin:warmup -->3<!-- stats:end:warmup --> warm-ups
 for each. These direct function-latency medians exclude CLI process startup.
 
 | Implementation | Function | Inputs | Median (ms) | Runs / warmup |
 |---|---|---:|---:|---:|
-| Rust port | `Redactor::redact_text` | Same 100 strings | `0.1993` | `25` / `3` |
-| Pinned upstream | `agent.redact.redact_sensitive_text` | Same 100 strings | `4.5382` | `25` / `3` |
+| Rust port | `Redactor::redact_text` | Same 100 strings | `<!-- stats:begin:rust_redact_100_median_ms -->0.1993<!-- stats:end:rust_redact_100_median_ms -->` | `<!-- stats:begin:runs -->25<!-- stats:end:runs -->` / `<!-- stats:begin:warmup -->3<!-- stats:end:warmup -->` |
+| Pinned upstream | `agent.redact.redact_sensitive_text` | Same 100 strings | `<!-- stats:begin:upstream_redact_100_median_ms -->4.5382<!-- stats:end:upstream_redact_100_median_ms -->` | `<!-- stats:begin:runs -->25<!-- stats:end:runs -->` / `<!-- stats:begin:warmup -->3<!-- stats:end:warmup -->` |
 
 Raw anonymous measurements live in
 [`generated/upstream-baseline.json`](generated/upstream-baseline.json). Derived
@@ -560,6 +566,67 @@ All ratios are rounded once to one decimal place. Removed counts use
 | `rss_reduction_pct` | `100 * (upstream_peak_rss_kib - rust_peak_rss_kib) / upstream_peak_rss_kib` |
 | `repo_size_reduction_pct` | `100 * (upstream_tracked_bytes - rust_tracked_bytes) / upstream_tracked_bytes` |
 
+### Security-hardening commit count
+
+`security_hardening_commits` counts the non-merge commits of this Rust port
+that are reachable from `HEAD` and not from the recorded upstream snapshot. The
+baseline updater preserves the committed count unless a recount is requested,
+so a plain refresh never changes it. A recount at the current pin is:
+
+```bash
+./scripts/update-comparison-baseline.sh --recount-security-commits
+```
+
+The recount lists the range with `git rev-list --no-merges
+<upstream_sha>..HEAD`, where `<upstream_sha>` is the resolved first positional
+argument (defaulting to the `commit_sha` of `SYNC_STATE.toml`), and counts the
+listed commits whose subject contains any term of this case-insensitive
+expression:
+
+```
+security|harden|ssrf|redact|forbid|symlink|travers|sandbox|inject|csrf|hmac|auth|fail-closed|confin|secret|audit|bypass|escape|spoof|smuggl|tamper|poison|privilege|allowlist|blocklist|csp|xss|toctou|replay|nonce|constant-time|zeroiz|untrusted|owner|pin|guard
+```
+
+`--security-commits-ref REF` recounts from another local commit instead; pass
+either flag, not both. The count is a deterministic function of the range base
+and of the local history reachable from `HEAD`: it reads no clock and no
+network. It is a subject-keyword heuristic rather than a review of commit
+contents, and it is the count at the `HEAD` of the recount, so re-run it after
+history changes and commit the regenerated baseline with that change.
+`scripts/gen-stats.sh` copies the recorded count and never re-derives it.
+Against the current pin the recorded count is
+<!-- stats:begin:security_hardening_commits -->425<!-- stats:end:security_hardening_commits -->.
+
+### Comparison histogram palette
+
+[`assets/comparison-histogram.svg`](assets/comparison-histogram.svg) is
+rendered by `scripts/gen-stats.sh` from a fixed palette, so the file is
+byte-reproducible:
+
+| Element | Colors | Source |
+|---|---|---|
+| Mad Hermes bars (`rustBar`) | `#5B21B6`, `#7C3AED`, `#A855F7` | Mad Hermes deep purple |
+| Mad Hermes bar highlight stroke | `#C084FC` at opacity `0.75` | Light purple 1px outline on the Mad Hermes bars and their legend swatch |
+| Mad Hermes bar label and value | `#DDD6FE`, `#F5F3FF` | Light purple text on dark panels |
+| Upstream bars (`upBar`) | `#0000C2`, `#0000F2`, `#1428FF` | Upstream brand cobalt blue: the `<meta name="theme-color">` value `#0000F2` and the primary accents observed at the upstream project website on `2026-12-26` |
+| Upstream legend and bar label | `#93C5FD` | Light cobalt text on dark panels |
+| Upstream bar value | `#BFDBFE` | Light cobalt text on dark panels |
+| Upstream bar highlight stroke | `#60A5FA` at opacity `0.8` | Light cobalt 1px outline on the upstream bars and their legend swatch |
+| Top accent line (`accentLine`) | `#5B21B6`, `#A855F7`, `#34D399` | Mad Hermes purple through to the verified-gain green |
+
+Each bar gradient runs left to right through its three colors in the listed
+order. Measured by WCAG relative luminance, the four text colors each measure
+at least `9.58:1` against the panel gradient stops and at least `9.87:1`
+against the page background stops, above the `7:1` threshold for normal text.
+The bar fills themselves are brand colors: against the bar track `#1A243D` the
+upstream bar measures `1.30:1` to `2.04:1` and the Mad Hermes bar `1.71:1` to
+`3.89:1`, so every bar is paired with its printed value.
+
+Each bar with a nonzero width and each of the two bar legend swatches also
+carries a 1px highlight stroke in its series color at the listed opacity. The
+stroke outlines the fill against the track and is presentation only: it alters
+no gradient stop, no bar width, and no `data-*` attribute.
+
 ### Refreshing the upstream baseline and captures
 
 After a sync makes the new upstream commit available locally and updates
@@ -575,7 +642,10 @@ The updater defaults to the `SYNC_STATE.toml` commit SHA and accepts an
 explicit local ref as its first argument. It never fetches. It measures blobs
 with `git ls-tree` and `git cat-file`, refreshing upstream tree metrics while
 preserving existing benchmark fields, the security-hardening commit count, and
-the supply-chain gate count when capture options are absent.
+the supply-chain gate count when capture options are absent. To recount the
+security-hardening commit count for the refreshed pin, add
+`--recount-security-commits` as shown under
+[Security-hardening commit count](#security-hardening-commit-count).
 
 To replace the startup/RSS capture, provide anonymized `bench_hermes.sh` output
 whose comparison is labelled `upstream-python`. Pass `--warmup` if that count
