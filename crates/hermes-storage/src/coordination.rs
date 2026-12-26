@@ -162,6 +162,9 @@ impl DelegationSelectors {
             .collect();
         parents.sort();
         parents.dedup();
+        // The stored compression lineage is capped at the same bound, so a
+        // caller cannot expand the SQL `OR` predicate without limit.
+        parents.truncate(MAX_SESSION_LINEAGE_IDS);
         parents
     }
 }
@@ -807,9 +810,11 @@ impl StateStore {
         transaction.commit().map_err(|e| storage_error(&e))
     }
 
-    /// Record a terminal result for one unit.
+    /// Record a terminal result for one running unit.
     ///
-    /// Returns `false` when no dispatch row exists for the id.
+    /// Returns `false` when no running dispatch row exists for the id, either
+    /// because it is missing or because a terminal completion already settled
+    /// it. A later completion never overwrites an earlier terminal state.
     ///
     /// # Errors
     ///
@@ -834,7 +839,7 @@ impl StateStore {
             .execute(
                 "UPDATE async_delegations SET state = ?1, completed_at = ?2, updated_at = ?3, \
                  event_json = ?4, result_json = ?5, delivery_state = ?6 \
-                 WHERE delegation_id = ?7",
+                 WHERE delegation_id = ?7 AND state = 'running'",
                 params![
                     state,
                     completion.completed_at,
@@ -940,8 +945,17 @@ impl StateStore {
         limit: usize,
         now: Option<f64>,
     ) -> HermesResult<Vec<FailedDelegation>> {
-        let rows = self.list_finished_delegations(selectors, limit.max(1), now)?;
-        Ok(failed_delegations_from_rows(&rows, limit))
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Read the bounded whole-call window before filtering an inline or
+        // succeeded unit, so older failures are not hidden behind a page of
+        // rows that cannot contribute a failure.
+        let rows = self.list_finished_delegations(selectors, DELEGATION_OUTCOME_ROW_LIMIT, now)?;
+        Ok(failed_delegations_from_rows(
+            &rows,
+            limit.min(DELEGATION_OUTCOME_ROW_LIMIT),
+        ))
     }
 
     /// The newest running unit rows, bounded by
@@ -1104,9 +1118,10 @@ impl StateStore {
         now: Option<f64>,
     ) -> HermesResult<DelegationOutcomePage> {
         let rows = self.finished_delegation_rows(selectors, now)?;
-        let window = rows.len().min(failed_limit);
         Ok(DelegationOutcomePage {
-            failed: failed_delegations_from_rows(&rows[..window], failed_limit),
+            // Filter the whole bounded row window, not a pre-sliced prefix:
+            // inline and succeeded rows cannot consume the failure budget.
+            failed: failed_delegations_from_rows(&rows, failed_limit),
             outcomes: delegation_outcomes_from_rows(&rows),
         })
     }
@@ -1394,6 +1409,106 @@ mod tests {
             .unwrap();
         assert_eq!(rows[0].task["task_keys"]["1"], json!("beta"));
         assert_eq!(rows[0].task["call_task_indexes"], json!([0, 1]));
+    }
+
+    #[test]
+    fn failed_readers_filter_the_whole_window_before_applying_the_limit() {
+        let store = StateStore::open_in_memory().unwrap();
+        let selectors = DelegationSelectors::for_parent("parent").with_origin("ui-session");
+        let inline = json!({"goal": "inline goal", "inline": true});
+        let success = json!({"goal": "success"});
+        let failed = json!({"goal": "older failure"});
+        for (id, dispatched_at, task) in [
+            ("call-inline", 100.0, inline),
+            ("call-success", 101.0, success),
+            ("call-failed", 102.0, failed),
+        ] {
+            store
+                .record_delegation_dispatch(&dispatch(id, dispatched_at, task))
+                .unwrap();
+        }
+        store
+            .record_delegation_completion(&completion(
+                "call-inline",
+                220.0,
+                &json!([{"task_index": 0, "status": "error", "error": "inline"}]),
+            ))
+            .unwrap();
+        store
+            .record_delegation_completion(&completion(
+                "call-success",
+                210.0,
+                &json!([{"task_index": 0, "status": "completed"}]),
+            ))
+            .unwrap();
+        store
+            .record_delegation_completion(&completion(
+                "call-failed",
+                200.0,
+                &json!([{"task_index": 0, "status": "error", "error": "older"}]),
+            ))
+            .unwrap();
+
+        let failures = store
+            .failed_delegations_for_session(&selectors, 1, Some(300.0))
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].delegation_id, "call-failed");
+        assert_eq!(failures[0].error.as_deref(), Some("older"));
+
+        let page = store
+            .delegation_outcomes_for_session_with_limit(&selectors, 1, Some(300.0))
+            .unwrap();
+        assert_eq!(page.failed.len(), 1);
+        assert_eq!(page.failed[0].delegation_id, "call-failed");
+    }
+
+    #[test]
+    fn terminal_delegation_completion_is_never_overwritten() {
+        let store = StateStore::open_in_memory().unwrap();
+        store
+            .record_delegation_dispatch(&dispatch(
+                "call-terminal",
+                100.0,
+                json!({"goal": "terminal"}),
+            ))
+            .unwrap();
+        let first = DelegationCompletion::new(
+            "call-terminal",
+            "error",
+            200.0,
+            json!({"delegation_id": "call-terminal", "status": "error"}),
+            json!({"results": [{"task_index": 0, "status": "error", "error": "first"}]}),
+        );
+        assert!(store.record_delegation_completion(&first).unwrap());
+        assert!(
+            !store
+                .record_delegation_completion(&completion(
+                    "call-terminal",
+                    210.0,
+                    &json!([{"task_index": 0, "status": "completed"}]),
+                ))
+                .unwrap()
+        );
+
+        let rows = store
+            .list_finished_delegations(&DelegationSelectors::for_parent("parent"), 10, Some(300.0))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "error");
+        assert_eq!(rows[0].result["results"][0]["status"], json!("error"));
+    }
+
+    #[test]
+    fn normalized_parents_are_bounded() {
+        let parents = (0..MAX_SESSION_LINEAGE_IDS + 16)
+            .map(|index| format!("parent-{index:03}"))
+            .collect::<Vec<_>>();
+        let selectors = DelegationSelectors::new().with_lineage(parents);
+        assert_eq!(
+            selectors.normalized_parents().len(),
+            MAX_SESSION_LINEAGE_IDS
+        );
     }
 
     #[test]

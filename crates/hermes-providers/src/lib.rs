@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -234,15 +235,98 @@ fn build_pinned(
     build_client(builder)
 }
 
+/// Maximum number of DNS-pinned clients retained for connection reuse.
+const PINNED_CLIENT_CACHE_CAPACITY: usize = 16;
+
+/// Identity of one DNS pin: the endpoint plus the exact resolved address set.
+#[derive(Clone, PartialEq, Eq)]
+struct PinnedClientKey {
+    url: Url,
+    addrs: Vec<SocketAddr>,
+    streaming: bool,
+}
+
+/// Small bounded cache of DNS-pinned clients.
+///
+/// Reusing the `reqwest::Client` preserves its TCP/TLS/HTTP2 connection pool
+/// for repeated calls to the same provider origin while the key still pins the
+/// exact resolved addresses and transport mode. A different DNS answer produces
+/// a different key and therefore a freshly pinned client.
+#[derive(Default)]
+struct PinnedClientCache {
+    entries: VecDeque<(PinnedClientKey, Client)>,
+}
+
+impl PinnedClientCache {
+    fn get(&mut self, key: &PinnedClientKey) -> Option<Client> {
+        let index = self
+            .entries
+            .iter()
+            .position(|(candidate, _)| candidate == key)?;
+        let entry = self.entries.remove(index)?;
+        let client = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(client)
+    }
+
+    fn insert(&mut self, key: PinnedClientKey, client: Client) {
+        while self.entries.len() >= PINNED_CLIENT_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, client));
+    }
+
+    #[cfg(test)]
+    fn get_or_build<F>(&mut self, key: PinnedClientKey, build: F) -> HermesResult<Client>
+    where
+        F: FnOnce() -> HermesResult<Client>,
+    {
+        if let Some(client) = self.get(&key) {
+            return Ok(client);
+        }
+        let client = build()?;
+        self.insert(key, client.clone());
+        Ok(client)
+    }
+}
+
+static PINNED_CLIENT_CACHE: LazyLock<std::sync::Mutex<PinnedClientCache>> =
+    LazyLock::new(|| std::sync::Mutex::new(PinnedClientCache::default()));
+
+fn build_pinned_client_cached(
+    builder: ClientBuilder,
+    url: &Url,
+    addrs: &[SocketAddr],
+    streaming: bool,
+) -> HermesResult<Client> {
+    let mut sorted_addrs = addrs.to_vec();
+    sorted_addrs.sort_unstable();
+    let key = PinnedClientKey {
+        url: url.clone(),
+        addrs: sorted_addrs,
+        streaming,
+    };
+    if let Ok(mut cache) = PINNED_CLIENT_CACHE.lock()
+        && let Some(client) = cache.get(&key)
+    {
+        return Ok(client);
+    }
+    let client = build_pinned(builder, url, addrs)?;
+    if let Ok(mut cache) = PINNED_CLIENT_CACHE.lock() {
+        cache.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
 pub(crate) fn build_pinned_client(url: &Url, addrs: &[SocketAddr]) -> HermesResult<Client> {
-    build_pinned(hardened_client_builder(), url, addrs)
+    build_pinned_client_cached(hardened_client_builder(), url, addrs, false)
 }
 
 pub(crate) fn build_pinned_streaming_client(
     url: &Url,
     addrs: &[SocketAddr],
 ) -> HermesResult<Client> {
-    build_pinned(hardened_streaming_client_builder(), url, addrs)
+    build_pinned_client_cached(hardened_streaming_client_builder(), url, addrs, true)
 }
 
 /// Send one provider request with a hard deadline on the upload/write phase.
@@ -958,6 +1042,49 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
+
+    #[test]
+    fn pinned_client_cache_reuses_matching_pins_and_stays_bounded() {
+        let mut cache = PinnedClientCache::default();
+        let url = Url::parse("https://pinned-cache.example.invalid/v1/responses").unwrap();
+        let addrs = vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()];
+        let key = PinnedClientKey {
+            url: url.clone(),
+            addrs: addrs.clone(),
+            streaming: false,
+        };
+        let mut builds = 0;
+        let first = cache
+            .get_or_build(key.clone(), || {
+                builds += 1;
+                build_hardened_client()
+            })
+            .unwrap();
+        let second = cache
+            .get_or_build(key.clone(), || {
+                builds += 1;
+                build_hardened_client()
+            })
+            .unwrap();
+        assert_eq!(builds, 1);
+        drop((first, second));
+
+        for index in 0..PINNED_CLIENT_CACHE_CAPACITY + 2 {
+            let url = Url::parse(&format!(
+                "https://pinned-cache-{index}.example.invalid/v1/responses"
+            ))
+            .unwrap();
+            cache.insert(
+                PinnedClientKey {
+                    url,
+                    addrs: addrs.clone(),
+                    streaming: index % 2 == 0,
+                },
+                build_hardened_client().unwrap(),
+            );
+        }
+        assert_eq!(cache.entries.len(), PINNED_CLIENT_CACHE_CAPACITY);
+    }
 
     #[derive(Clone)]
     struct Reply {

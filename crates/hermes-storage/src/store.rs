@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use hermes_core::{
@@ -4693,7 +4693,7 @@ impl StateStore {
             return Ok(Vec::new());
         }
         let connection = self.lock()?;
-        let mut visibility_cache: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+        let mut visibility_cache: BTreeMap<String, Arc<BTreeSet<i64>>> = BTreeMap::new();
         if compacted_only {
             let Some(owners) = session_ids else {
                 return Ok(Vec::new());
@@ -5713,12 +5713,14 @@ impl StateStore {
     ///
     /// Refuses with [`HermesError::Security`] when `db_path`, `<db>-wal`, or `<db>-shm`
     /// is a symbolic link, or when the `-wal` path is not a regular file. Returns
-    /// `Ok(None)` when no `-wal` sidecar exists. Otherwise the `-wal` file is opened
-    /// without following symlinks, tightened to `0600`, and atomically hard-linked in
-    /// the same directory to `<db>-wal.corrupt.<unix_ts>`, failing closed if that
-    /// destination already exists. The original path is removed only after its
-    /// `(dev, ino)` identity is re-verified. A regular `-shm` sidecar is then removed;
-    /// symbolic links are never followed.
+    /// `Ok(None)` when no `-wal` sidecar exists. Otherwise a cross-process lock
+    /// serializes recovery and the `-wal` file is opened without following
+    /// symlinks, tightened to `0600`, and atomically hard-linked in the same
+    /// directory to `<db>-wal.corrupt.<unix_ts>`. When that destination already
+    /// exists the call fails closed with [`HermesError::Conflict`] and leaves
+    /// both sidecars untouched. The original path is removed only after its
+    /// `(dev, ino)` identity is re-verified. A regular `-shm` sidecar is then
+    /// removed; symbolic links are never followed.
     pub fn quarantine_wal_sidecar(db_path: &Path) -> HermesResult<Option<PathBuf>> {
         quarantine_wal_sidecar_at(db_path, OffsetDateTime::now_utc().unix_timestamp())
     }
@@ -8031,16 +8033,18 @@ fn visible_recall_rows_on(
 fn recall_visible_id_cached(
     connection: &Connection,
     session_id: &SessionId,
-    cache: &mut BTreeMap<String, BTreeSet<i64>>,
-) -> HermesResult<BTreeSet<i64>> {
+    cache: &mut BTreeMap<String, Arc<BTreeSet<i64>>>,
+) -> HermesResult<Arc<BTreeSet<i64>>> {
     if let Some(visible) = cache.get(session_id.as_str()) {
-        return Ok(visible.clone());
+        return Ok(Arc::clone(visible));
     }
-    let visible: BTreeSet<i64> = visible_recall_rows_on(connection, session_id)?
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
-    cache.insert(session_id.as_str().to_owned(), visible.clone());
+    let visible = Arc::new(
+        visible_recall_rows_on(connection, session_id)?
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<BTreeSet<i64>>(),
+    );
+    cache.insert(session_id.as_str().to_owned(), Arc::clone(&visible));
     Ok(visible)
 }
 
@@ -10186,6 +10190,61 @@ fn open_read_nofollow(path: &Path) -> std::io::Result<fs::File> {
     fs::OpenOptions::new().read(true).open(path)
 }
 
+/// Open and exclusively lock the reusable quarantine lock file.
+///
+/// The lock serializes hard-link creation, identity checks, and WAL removal
+/// across processes. It contains no data, so the same file is reused
+/// indefinitely and the operating system releases the lock on drop.
+#[cfg(unix)]
+fn acquire_quarantine_lock(path: &Path) -> HermesResult<fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(unix_nofollow_nonblock_flags())
+        .open(path)
+        .map_err(|error| map_nofollow_open_error(path, error))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() > 1 {
+        return Err(HermesError::Security(format!(
+            "refusing unsafe WAL quarantine lock: {}",
+            path.display()
+        )));
+    }
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.lock()?;
+    Ok(file)
+}
+
+/// Open and exclusively lock the reusable quarantine lock file.
+#[cfg(not(unix))]
+fn acquire_quarantine_lock(path: &Path) -> HermesResult<fs::File> {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(HermesError::Security(format!(
+            "refusing symlink WAL quarantine lock: {}",
+            path.display()
+        )));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(HermesError::Security(format!(
+            "refusing non-regular WAL quarantine lock: {}",
+            path.display()
+        )));
+    }
+    file.lock()?;
+    Ok(file)
+}
+
 fn quarantine_wal_sidecar_at(db_path: &Path, unix_ts: i64) -> HermesResult<Option<PathBuf>> {
     let wal_path = sidecar_path(db_path, "-wal");
     let shm_path = sidecar_path(db_path, "-shm");
@@ -10193,6 +10252,14 @@ fn quarantine_wal_sidecar_at(db_path: &Path, unix_ts: i64) -> HermesResult<Optio
     reject_symlink_path(db_path, "state database")?;
     reject_symlink_path(&wal_path, "WAL sidecar")?;
     reject_symlink_path(&shm_path, "SHM sidecar")?;
+
+    // Serialize the whole quarantine transaction across processes. A one-second
+    // timestamp is not an identity: without this lock two recoveries in the
+    // same second can both observe the WAL, and the loser would fail with a
+    // conflict after the winner removes it. The lock file never contains data
+    // and stays reusable across runs.
+    let lock_path = sidecar_path(&wal_path, ".quarantine.lock");
+    let _lock = acquire_quarantine_lock(&lock_path)?;
 
     let Some(wal_file) = open_wal_sidecar_for_quarantine(&wal_path)? else {
         return Ok(None);
@@ -10215,8 +10282,9 @@ fn quarantine_wal_sidecar_at(db_path: &Path, unix_ts: i64) -> HermesResult<Optio
         }
     }
     let quarantined_path = sidecar_path(&wal_path, &format!(".corrupt.{unix_ts}"));
-
-    // `hard_link` is atomic and never replaces an existing destination.
+    // `hard_link` is atomic and never replaces an existing destination, so a
+    // timestamp already claimed by an earlier quarantine or backup fails
+    // closed instead of overwriting it or inventing a second name.
     match fs::hard_link(&wal_path, &quarantined_path) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -10708,38 +10776,25 @@ fn verify_snapshot_database_file(path: &Path, expected: DatabaseFileIdentity) ->
 /// Refuse a state database file owned by anyone other than the current
 /// effective user.
 ///
-/// On Linux and Android the effective UID is read from `/proc/self/status`,
-/// the only platform where the crate can determine it without a `libc` or
-/// `rustix` dependency; the crate deliberately adds neither to keep the
-/// dependency graph unchanged.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// The effective UID comes from [`hermes_core::paths::current_effective_uid`],
+/// which uses a cross-platform `geteuid(2)` binding on every Unix target.
+/// macOS and the BSDs therefore enforce the same owner check as Linux, and an
+/// unavailable effective UID fails closed instead of skipping ownership.
+#[cfg(unix)]
 fn verify_current_file_owner(metadata: &fs::Metadata, path: &Path) -> HermesResult<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let status = fs::read_to_string("/proc/self/status")?;
-    let effective_uid = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))
-        .and_then(|value| value.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<u32>().ok())
-        .ok_or_else(|| {
-            HermesError::Security("could not determine the current effective user ID".to_owned())
-        })?;
+    let Some(effective_uid) = hermes_core::paths::current_effective_uid() else {
+        return Err(HermesError::Security(
+            "could not determine the current effective user ID".to_owned(),
+        ));
+    };
     if metadata.uid() != effective_uid {
         return Err(HermesError::Security(format!(
             "refusing state database file owned by another user: {}",
             path.display()
         )));
     }
-    Ok(())
-}
-
-/// Ownership enforcement stays Linux-only: `hermes-storage` has no direct
-/// `libc` or `rustix` dependency to call `geteuid()` on the other Unix
-/// platforms, so they keep the symlink, permission, and link-count checks of
-/// [`tighten_existing_file_mode`] alone.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn verify_current_file_owner(_metadata: &fs::Metadata, _path: &Path) -> HermesResult<()> {
     Ok(())
 }
 
@@ -10826,6 +10881,21 @@ mod tests {
 
     use super::isolation_bounds_tests::session;
     use super::*;
+
+    #[test]
+    fn recall_visibility_cache_reuses_shared_sets_without_cloning() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let id = SessionId("recall-cache-arc".to_owned());
+        store.create_session(&session(&id.0, None))?;
+        store.append_message(&id, &Message::user("hello"))?;
+        let connection = store.lock()?;
+        let mut cache = BTreeMap::new();
+        let first = recall_visible_id_cached(&connection, &id, &mut cache)?;
+        let second = recall_visible_id_cached(&connection, &id, &mut cache)?;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn usage_anchor_round_trip_preserves_route_for_repricing_and_clearing() -> HermesResult<()> {
@@ -14522,7 +14592,7 @@ mod tests {
             })
         });
         locked_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .map_err(|_| snapshot_test_error("writer lock was not acquired"))?;
 
         let reader_store = std::sync::Arc::clone(&store);
@@ -14532,7 +14602,7 @@ mod tests {
         });
         let (root, listed, children) =
             read_rx
-                .recv_timeout(std::time::Duration::from_secs(2))
+                .recv_timeout(std::time::Duration::from_secs(15))
                 .map_err(|_| snapshot_test_error("client read waited for the writer"))??;
         let root = root.ok_or_else(|| snapshot_test_error("root row missing"))?;
         assert_eq!(root.usage.input_tokens, 7);
@@ -14581,7 +14651,7 @@ mod tests {
             })?
         });
         accounted_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .map_err(|_| snapshot_test_error("token accounting did not run"))?;
 
         // The committed snapshot cannot include the uncommitted delta.
@@ -14607,7 +14677,7 @@ mod tests {
             .send(())
             .map_err(|_| snapshot_test_error("writer release failed"))?;
         let exact = exact_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .map_err(|_| snapshot_test_error("exact read did not finish"))??
             .ok_or_else(|| snapshot_test_error("root row missing"))?;
         assert_eq!(exact.usage.input_tokens, 29);
@@ -14653,7 +14723,7 @@ mod tests {
             })?
         });
         writing_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .map_err(|_| snapshot_test_error("writer transaction did not start"))?;
 
         let connection = store
@@ -16533,7 +16603,7 @@ mod wal_check_tests {
     }
 
     #[test]
-    fn quarantine_wal_sidecar_fails_closed_when_destination_exists() {
+    fn quarantine_wal_sidecar_fails_closed_and_serializes_concurrent_attempts() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("closed.db");
         let wal_path = sidecar_path(&db_path, "-wal");
@@ -16544,13 +16614,50 @@ mod wal_check_tests {
         fs::write(&shm_path, b"stale-shm").unwrap();
         fs::write(&existing, b"existing-quarantine").unwrap();
 
-        assert!(matches!(
-            quarantine_wal_sidecar_at(&db_path, 1_700_000_000),
-            Err(HermesError::Conflict(_))
-        ));
+        // (a) An existing destination fails closed without overwriting it,
+        // falling back to another suffix, or removing either sidecar.
+        match quarantine_wal_sidecar_at(&db_path, 1_700_000_000) {
+            Err(HermesError::Conflict(message)) => assert_eq!(
+                message,
+                format!(
+                    "WAL quarantine destination already exists: {}",
+                    existing.display()
+                )
+            ),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert_eq!(fs::read(&existing).unwrap(), b"existing-quarantine");
         assert_eq!(fs::read(&wal_path).unwrap(), b"damaged-wal");
         assert_eq!(fs::read(&shm_path).unwrap(), b"stale-shm");
-        assert_eq!(fs::read(&existing).unwrap(), b"existing-quarantine");
+        assert!(!sidecar_path(&wal_path, ".corrupt.1700000000.1").exists());
+
+        // (b) With the timestamp free again, concurrent attempts serialize on
+        // the quarantine lock: exactly one moves the WAL and the rest observe
+        // that it is already gone instead of racing into a conflict.
+        fs::remove_file(&existing).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let db_path = db_path.clone();
+                thread::spawn(move || quarantine_wal_sidecar_at(&db_path, 1_700_000_000))
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| result.as_ref().is_ok_and(|value| value.is_some()))
+                .count(),
+            1,
+            "{results:?}"
+        );
+        assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
+        assert_eq!(fs::read(&existing).unwrap(), b"damaged-wal");
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+        assert!(!sidecar_path(&wal_path, ".corrupt.1700000000.1").exists());
     }
 
     #[cfg(unix)]

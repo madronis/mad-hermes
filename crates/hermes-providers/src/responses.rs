@@ -15,6 +15,7 @@ use crate::credential_reload::{
     CredentialReload, ensure_not_cancelled, reload_rotated_credential, sleep_or_cancel,
 };
 use crate::diagnostics::{ApiAttemptTiming, FirstOutputKind};
+use crate::llm_http_response::{LlmHttpResponseObserver, notify_llm_http_response};
 use crate::openai::{provider_status, status_error};
 use crate::pool::{
     CredentialPool, LIVE_RETRY_WAIT_CAP, RetryConfig, compute_backoff, is_retryable_status,
@@ -36,6 +37,35 @@ use crate::{
 /// Hard cap on HTTP sends for one call, including request-scoped key rotation.
 const MAX_TOTAL_REQUEST_ATTEMPTS: usize = 8;
 
+/// Hard wall-clock window in which retries are allowed after the first attempt.
+const MAX_RETRY_WALL_CLOCK: Duration = Duration::from_secs(120);
+
+/// Short cooldown applied to a rejected credential while live reload may heal it.
+const AUTH_REJECTION_COOLDOWN: Duration = Duration::from_secs(30);
+
+fn retry_window_allows(elapsed: Duration, delay: Duration) -> bool {
+    elapsed < MAX_RETRY_WALL_CLOCK
+        && elapsed
+            .checked_add(delay)
+            .is_some_and(|total| total < MAX_RETRY_WALL_CLOCK)
+}
+
+fn bounded_retry_delay(
+    retry: &RetryConfig,
+    retry_after: Option<Duration>,
+    attempt: usize,
+) -> Duration {
+    let backoff = compute_backoff(retry, attempt).min(LIVE_RETRY_WAIT_CAP);
+    let advertised = retry_after.map_or(Duration::ZERO, |delay| delay.min(LIVE_RETRY_WAIT_CAP));
+    backoff.max(advertised)
+}
+
+fn auth_rejection_cooldown(advertised: Option<Duration>) -> Duration {
+    advertised.map_or(AUTH_REJECTION_COOLDOWN, |delay| {
+        AUTH_REJECTION_COOLDOWN.max(delay)
+    })
+}
+
 /// A provider implementing OpenAI-compatible `/responses` JSON and SSE protocols.
 #[derive(Debug, Clone)]
 pub struct OpenAiResponsesProvider {
@@ -47,6 +77,7 @@ pub struct OpenAiResponsesProvider {
     pool: Arc<CredentialPool>,
     retry: RetryConfig,
     credential_reload: Option<Arc<dyn CredentialReload>>,
+    http_response_observer: Option<LlmHttpResponseObserver>,
 }
 
 impl OpenAiResponsesProvider {
@@ -74,6 +105,7 @@ impl OpenAiResponsesProvider {
             pool: Arc::new(pool),
             retry,
             credential_reload: None,
+            http_response_observer: None,
         })
     }
 
@@ -93,6 +125,17 @@ impl OpenAiResponsesProvider {
         self
     }
 
+    /// Observe `llm_http_response` metadata for every HTTP response this provider
+    /// completes, including error statuses and each retry.
+    ///
+    /// The observer runs inline, is read-only, and can never alter or fail the
+    /// provider call; see [`crate::llm_http_response`] for the event contract.
+    #[must_use]
+    pub fn with_llm_http_response_observer(mut self, observer: LlmHttpResponseObserver) -> Self {
+        self.http_response_observer = Some(observer);
+        self
+    }
+
     async fn send_once(
         &self,
         model: &str,
@@ -101,6 +144,7 @@ impl OpenAiResponsesProvider {
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
         emitted_any_chunk: &AtomicBool,
+        pinned_endpoint: &mut Option<(Url, Client)>,
     ) -> Result<ChatResponse, ProviderError> {
         let timing = ApiAttemptTiming::new(
             &self.name,
@@ -115,6 +159,7 @@ impl OpenAiResponsesProvider {
                 stream_tx,
                 &timing,
                 emitted_any_chunk,
+                pinned_endpoint,
             )
             .await;
         match &result {
@@ -142,19 +187,33 @@ impl OpenAiResponsesProvider {
         stream_tx: Option<ChunkSender>,
         timing: &ApiAttemptTiming,
         emitted_any_chunk: &AtomicBool,
+        pinned_endpoint: &mut Option<(Url, Client)>,
     ) -> Result<ChatResponse, ProviderError> {
         let active_credential = credential.filter(|value| !value.is_empty());
         let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
-        let (validated_url, client) = resolve_and_pin_provider_client(
-            &self.endpoint,
-            self.allow_private,
-            active_credential.is_some(),
-            &self.client,
-            &self.streaming_client,
-            active_credential,
-            streaming,
-        )
-        .await?;
+        // Resolve and pin once per call; retries reuse the same URL and client
+        // so a DNS change mid-call cannot re-route a later attempt. A reload
+        // may introduce a credential, so credential-bearing validation also
+        // covers a pool that starts empty behind a live reload hook.
+        let (validated_url, client) = if let Some(pinned) = pinned_endpoint.clone() {
+            pinned
+        } else {
+            let credential_bearing = active_credential.is_some()
+                || self.credential_reload.is_some()
+                || !self.pool.is_empty();
+            let pinned = resolve_and_pin_provider_client(
+                &self.endpoint,
+                self.allow_private,
+                credential_bearing,
+                &self.client,
+                &self.streaming_client,
+                active_credential,
+                streaming,
+            )
+            .await?;
+            *pinned_endpoint = Some(pinned.clone());
+            pinned
+        };
         let mut request = client.post(validated_url).json(body);
         if let Some(credential) = active_credential {
             request = request.bearer_auth(credential);
@@ -170,6 +229,17 @@ impl OpenAiResponsesProvider {
         .await?;
         timing.headers();
         let status = response.status();
+        // Fired before body consumption and the status check so observers see
+        // error statuses and every retry; hook failures never abort the call.
+        notify_llm_http_response(
+            self.http_response_observer.as_ref(),
+            &self.name,
+            model,
+            status.as_u16(),
+            dispatched_at,
+            response.headers(),
+            active_credential.as_slice(),
+        );
         if !status.is_success() {
             if matches!(status.as_u16(), 429 | 503 | 529) {
                 timing.advertised_reset(response.headers());
@@ -216,6 +286,7 @@ impl OpenAiResponsesProvider {
         stream_tx: Option<ChunkSender>,
         auth_after_rotation: bool,
         emitted_any_chunk: &AtomicBool,
+        pinned_endpoint: &mut Option<(Url, Client)>,
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<ChatResponse, ProviderError> {
         let Some(cancel) = cancel else {
@@ -227,6 +298,7 @@ impl OpenAiResponsesProvider {
                     stream_tx,
                     auth_after_rotation,
                     emitted_any_chunk,
+                    pinned_endpoint,
                 )
                 .await;
         };
@@ -245,6 +317,7 @@ impl OpenAiResponsesProvider {
                 stream_tx,
                 auth_after_rotation,
                 emitted_any_chunk,
+                pinned_endpoint,
             ) => result,
         }
     }
@@ -263,6 +336,8 @@ impl OpenAiResponsesProvider {
         let mut slept_for_429_cooldown = false;
         let mut failed_credentials: Vec<zeroize::Zeroizing<String>> = Vec::new();
         let emitted_any_chunk = AtomicBool::new(false);
+        let mut pinned_endpoint: Option<(Url, Client)> = None;
+        let retry_started = Instant::now();
         loop {
             ensure_not_cancelled(cancel.as_ref())?;
             let excluded_keys = failed_credentials
@@ -301,6 +376,7 @@ impl OpenAiResponsesProvider {
                     stream_tx.clone(),
                     immediate_401_retry_used,
                     &emitted_any_chunk,
+                    &mut pinned_endpoint,
                     cancel.as_ref(),
                 )
                 .await;
@@ -315,19 +391,29 @@ impl OpenAiResponsesProvider {
             let Some(status) = provider_status(&error) else {
                 return Err(error);
             };
+            let retry_after = error.retry_after();
             if status == StatusCode::UNAUTHORIZED && !immediate_401_retry_used {
                 immediate_401_retry_used = true;
-                if let Some(fresh) = reload_rotated_credential(
-                    self.credential_reload.as_ref(),
-                    credential.as_ref(),
-                    cancel.as_ref(),
-                )
-                .await?
+                if total_attempts < MAX_TOTAL_REQUEST_ATTEMPTS
+                    && retry_window_allows(retry_started.elapsed(), Duration::ZERO)
+                    && let Some(fresh) = reload_rotated_credential(
+                        self.credential_reload.as_ref(),
+                        credential.as_ref(),
+                        cancel.as_ref(),
+                    )
+                    .await?
+                    && !failed_credentials
+                        .iter()
+                        .any(|failed| failed.as_str() == fresh.as_str())
                 {
                     tracing::info!(
                         provider = %self.name,
                         "retrying HTTP 401 immediately with a rotated credential"
                     );
+                    if let Some(rejected) = credential.as_deref() {
+                        self.pool
+                            .mark_rate_limited(rejected, auth_rejection_cooldown(retry_after));
+                    }
                     if let Some(rejected) = credential.as_ref() {
                         failed_credentials.push(rejected.clone());
                     }
@@ -348,19 +434,30 @@ impl OpenAiResponsesProvider {
                     AuthFailureAction::Fatal(error) => return Err(error),
                 }
             }
-            if !is_retryable_status(status.as_u16()) || attempt >= self.retry.max_retries {
-                return Err(error);
-            }
-            let delay = compute_backoff(&self.retry, attempt);
-            self.apply_429_policy(
+            let mut delay = bounded_retry_delay(&self.retry, retry_after, attempt);
+            let rotate_now = self.apply_429_policy(
                 status,
                 &error,
                 credential.as_ref(),
                 attempt,
-                delay,
+                &mut delay,
                 &mut rotated_credential,
                 &mut slept_for_429_cooldown,
             );
+            if !is_retryable_status(status.as_u16())
+                || attempt >= self.retry.max_retries
+                || total_attempts >= MAX_TOTAL_REQUEST_ATTEMPTS
+                || retry_started.elapsed() >= MAX_RETRY_WALL_CLOCK
+            {
+                return Err(error);
+            }
+            if rotate_now {
+                attempt = attempt.saturating_add(1);
+                continue;
+            }
+            if !retry_window_allows(retry_started.elapsed(), delay) {
+                return Err(error);
+            }
             tracing::warn!(
                 provider = %self.name,
                 status = status.as_u16(),
@@ -377,13 +474,14 @@ impl OpenAiResponsesProvider {
     /// failed attempt and decides how the retry loop must proceed.
     ///
     /// A 401 without a credential-reload hook poisons the pooled key so no
-    /// later call selects it again; a 403 is request-scoped (model,
-    /// organization, permission, or policy) far more often than it is a
-    /// revoked key, so the key stays selectable for later requests and is only
-    /// excluded from this request's rotation. When a distinct usable
-    /// credential remains within the request-attempt budget, the loop rotates
-    /// to it immediately (advancing `attempt`); otherwise the authentication
-    /// error is surfaced.
+    /// later call selects it again; with a reload hook the key gets a short
+    /// rejection cooldown so the source can heal it. A 403 is request-scoped
+    /// (model, organization, permission, or policy) far more often than it is
+    /// a revoked key, so the key stays selectable for later requests and is
+    /// only excluded from this request's rotation. For either status, when a
+    /// distinct usable credential remains within the request-attempt budget,
+    /// the loop rotates to it immediately (advancing `attempt`); otherwise the
+    /// authentication error is surfaced.
     fn handle_pooled_auth_failure(
         &self,
         status: StatusCode,
@@ -394,11 +492,14 @@ impl OpenAiResponsesProvider {
         failed_credentials: &mut Vec<zeroize::Zeroizing<String>>,
     ) -> AuthFailureAction {
         if status == StatusCode::UNAUTHORIZED {
-            if self.credential_reload.is_none()
-                && let Some(key) = credential.as_deref()
-            {
-                let reason = format!("provider rejected credential with HTTP {}", status.as_u16());
-                let _ = self.pool.mark_dead_by_key(key, &reason, true);
+            if let Some(key) = credential.as_deref() {
+                if self.credential_reload.is_some() {
+                    self.pool.mark_rate_limited(key, AUTH_REJECTION_COOLDOWN);
+                } else {
+                    let reason =
+                        format!("provider rejected credential with HTTP {}", status.as_u16());
+                    let _ = self.pool.mark_dead_by_key(key, &reason, true);
+                }
             }
         } else {
             tracing::warn!(
@@ -409,7 +510,7 @@ impl OpenAiResponsesProvider {
         if let Some(key) = credential {
             failed_credentials.push(key);
         }
-        if status == StatusCode::FORBIDDEN {
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             let excluded_keys = failed_credentials
                 .iter()
                 .map(|key| key.as_str())
@@ -424,7 +525,7 @@ impl OpenAiResponsesProvider {
                     provider = %self.name,
                     status = status.as_u16(),
                     attempt = *attempt,
-                    "rotating to a distinct credential after a request-scoped HTTP 403"
+                    "rotating to a distinct credential after an authentication rejection"
                 );
                 return AuthFailureAction::Rotate;
             }
@@ -448,15 +549,15 @@ impl OpenAiResponsesProvider {
         error: &ProviderError,
         credential: Option<&zeroize::Zeroizing<String>>,
         attempt: usize,
-        delay: Duration,
+        delay: &mut Duration,
         rotated_credential: &mut Option<zeroize::Zeroizing<String>>,
         slept_for_429_cooldown: &mut bool,
-    ) {
+    ) -> bool {
         if status != StatusCode::TOO_MANY_REQUESTS {
-            return;
+            return false;
         }
         let Some(key) = credential else {
-            return;
+            return false;
         };
         let long_first_429 = attempt == 0
             && error
@@ -468,14 +569,19 @@ impl OpenAiResponsesProvider {
                 .should_rotate_first_429(key, &self.endpoint, error.retry_after())
             {
                 self.pool
-                    .mark_rate_limited(key, error.retry_after().unwrap_or(delay));
-            } else {
-                *rotated_credential = credential.cloned();
+                    .mark_rate_limited(key, error.retry_after().unwrap_or(*delay));
+                return true;
             }
+            // Keep the only usable credential selectable. Spend the bounded
+            // configured backoff instead of sleeping through an advertised
+            // reset that exceeds the live wait cap.
+            *rotated_credential = credential.cloned();
+            *delay = compute_backoff(&self.retry, attempt).min(LIVE_RETRY_WAIT_CAP);
         } else {
-            self.pool.mark_rate_limited(key, delay);
+            self.pool.mark_rate_limited(key, *delay);
             *slept_for_429_cooldown = true;
         }
+        false
     }
 }
 
@@ -3258,7 +3364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn static_pool_marks_rejected_keys_dead_and_skips_them() {
+    async fn static_pool_rotates_after_401_and_skips_dead_keys() {
         const FIRST_KEY: &str = "key-1";
         const SECOND_KEY: &str = "key-2";
 
@@ -3270,12 +3376,10 @@ mod tests {
         .await;
         let provider = pool_provider(&base_url, &[FIRST_KEY, SECOND_KEY]);
 
-        let error = chat(&provider).await.unwrap_err();
-        assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
-        assert_eq!(
-            provider.pool.state_of(0, Instant::now()),
-            Some(CredentialState::Dead)
-        );
+        // The first 401 rotates to the sibling key within the same request.
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        assert_eq!(provider.pool.dead_count(), 1);
         assert!(
             provider
                 .pool
@@ -3283,18 +3387,12 @@ mod tests {
                 .unwrap()
                 .relogin_required
         );
-        let summary = provider.pool.summary();
-        assert_eq!(summary.dead, 1);
-        assert_eq!(summary.active, 1);
-        assert!(!summary.relogin_required);
-
-        let response = chat(&provider).await.unwrap();
-        assert_eq!(response.message.content, "ok");
         assert_eq!(
             provider.pool.state_of(1, Instant::now()),
             Some(CredentialState::Active)
         );
 
+        // The next request selects the second key, which is then rejected.
         let error = chat(&provider).await.unwrap_err();
         assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
         assert_eq!(provider.pool.dead_count(), 2);
@@ -3382,14 +3480,9 @@ mod tests {
         assert_eq!(provider.pool.dead_count(), 0);
         assert_eq!(
             provider.pool.state_of(0, Instant::now()),
-            Some(CredentialState::Active)
+            Some(CredentialState::Exhausted)
         );
-        assert!(
-            provider
-                .pool
-                .next_key_for_endpoint(provider.endpoint())
-                .is_some()
-        );
+        assert!(provider.pool.has_non_dead());
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
     }
 
@@ -3405,11 +3498,11 @@ mod tests {
         assert_eq!(provider.pool.dead_count(), 0);
         assert_eq!(
             provider.pool.state_of(0, Instant::now()),
-            Some(CredentialState::Active)
+            Some(CredentialState::Exhausted)
         );
         assert_eq!(
             provider.pool.state_of(1, Instant::now()),
-            Some(CredentialState::Active)
+            Some(CredentialState::Exhausted)
         );
         assert_eq!(server.requests.load(Ordering::SeqCst), 2);
         let keys = server.keys.lock().unwrap();
@@ -3432,5 +3525,49 @@ mod tests {
         );
         assert!(provider.pool.last_auth_error_of(0).is_none());
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn responses_provider_reports_http_observer_events() {
+        let (_server, base_url) = mock_responses(vec![StatusCode::OK]).await;
+        let events: Arc<Mutex<Vec<crate::llm_http_response::LlmHttpResponseEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let provider = pool_provider(&base_url, &["key-1"]).with_llm_http_response_observer(
+            LlmHttpResponseObserver::new(move |event| {
+                recorded.lock().unwrap().push(event.clone());
+            }),
+        );
+
+        let response = chat(&provider).await.unwrap();
+        assert_eq!(response.message.content, "ok");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].provider, "openai-responses-test");
+        assert_eq!(events[0].model, "test-model");
+        assert_eq!(events[0].status_code, 200);
+    }
+
+    #[test]
+    fn retry_after_is_capped_and_wall_clock_ceiling_fails_closed() {
+        let retry = RetryConfig {
+            max_retries: 3,
+            base_delay_ms: 100,
+            max_delay_ms: 1_000,
+        };
+        assert!(bounded_retry_delay(&retry, None, 0) >= Duration::from_millis(100));
+        assert_eq!(
+            bounded_retry_delay(&retry, Some(Duration::from_secs(5)), 0),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            bounded_retry_delay(&retry, Some(Duration::from_secs(600)), 0),
+            LIVE_RETRY_WAIT_CAP
+        );
+        assert!(!retry_window_allows(MAX_RETRY_WALL_CLOCK, Duration::ZERO));
+        assert!(!retry_window_allows(
+            MAX_RETRY_WALL_CLOCK - Duration::from_secs(1),
+            Duration::from_secs(2)
+        ));
     }
 }
