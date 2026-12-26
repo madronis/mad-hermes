@@ -327,11 +327,77 @@ pub struct HermesConfig {
     pub upstream: BTreeMap<String, serde_json::Value>,
 }
 
-static MISSING_FILE_CONFIG_CACHE: LazyLock<Mutex<BTreeMap<PathBuf, HermesConfig>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+/// Upper bound on cached default configurations for missing files.
+///
+/// Every distinct path that is probed while absent would otherwise remain in
+/// this process-global map forever. The cap is intentionally small: a process
+/// normally reads one active profile plus a handful of explicit overrides.
+const MAX_MISSING_FILE_CONFIG_CACHE_ENTRIES: usize = 64;
 
-fn missing_file_config_cache() -> HermesResult<MutexGuard<'static, BTreeMap<PathBuf, HermesConfig>>>
-{
+struct MissingFileConfigCacheEntry {
+    last_used: u64,
+    config: HermesConfig,
+    /// Whether this entry was produced through a `HermesHome` load.
+    ///
+    /// A plain [`HermesConfig::load`] of an arbitrary missing path must never
+    /// make a later `load_for_home` treat a never-initialized home as retired.
+    home_bound: bool,
+}
+
+/// Bounded least-recently-used cache of defaults for missing configuration files.
+#[derive(Default)]
+struct MissingFileConfigCache {
+    entries: BTreeMap<PathBuf, MissingFileConfigCacheEntry>,
+    clock: u64,
+}
+
+impl MissingFileConfigCache {
+    fn get(&mut self, path: &Path, home_bound: bool) -> Option<&HermesConfig> {
+        self.clock = self.clock.saturating_add(1);
+        let tick = self.clock;
+        let entry = self.entries.get_mut(path)?;
+        entry.last_used = tick;
+        entry.home_bound |= home_bound;
+        Some(&entry.config)
+    }
+
+    fn home_bound(&self, path: &Path) -> bool {
+        self.entries.get(path).is_some_and(|entry| entry.home_bound)
+    }
+
+    fn insert(&mut self, path: PathBuf, config: HermesConfig, home_bound: bool) {
+        self.clock = self.clock.saturating_add(1);
+        let tick = self.clock;
+        if let Some(existing) = self.entries.get_mut(&path) {
+            existing.last_used = tick;
+            existing.config = config;
+            existing.home_bound |= home_bound;
+            return;
+        }
+        if self.entries.len() >= MAX_MISSING_FILE_CONFIG_CACHE_ENTRIES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            path,
+            MissingFileConfigCacheEntry {
+                last_used: tick,
+                config,
+                home_bound,
+            },
+        );
+    }
+}
+
+static MISSING_FILE_CONFIG_CACHE: LazyLock<Mutex<MissingFileConfigCache>> =
+    LazyLock::new(|| Mutex::new(MissingFileConfigCache::default()));
+
+fn missing_file_config_cache() -> HermesResult<MutexGuard<'static, MissingFileConfigCache>> {
     MISSING_FILE_CONFIG_CACHE
         .lock()
         .map_err(|_| HermesError::Storage("config default cache mutex poisoned".to_owned()))
@@ -1359,6 +1425,7 @@ fn parse_approval_tools_assignment(raw_value: &str) -> HermesResult<Vec<(String,
         #[serde(deserialize_with = "deserialize_approval_tools")] Vec<(String, ToolVerb)>,
     );
 
+    crate::yaml::reject_yaml_aliases(raw_value)?;
     let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw_value).map_err(|error| {
         HermesError::Config(format!("invalid value for 'approval.tools': {error}"))
     })?;
@@ -1376,6 +1443,7 @@ fn parse_approval_tools_assignment(raw_value: &str) -> HermesResult<Vec<(String,
 
 /// Parse and validate one `approval.tools.<name>` dot-path verb assignment.
 fn parse_tool_verb_assignment(raw_value: &str, key: &str) -> HermesResult<ToolVerb> {
+    crate::yaml::reject_yaml_aliases(raw_value)?;
     let raw: PolicyString = serde_yaml_ng::from_str(raw_value)
         .map_err(|error| HermesError::Config(format!("invalid value for '{key}': {error}")))?;
     match raw.0.trim().to_lowercase().as_str() {
@@ -2499,7 +2567,7 @@ impl HermesConfig {
         if let Some(home) = home {
             Self::require_home_present(home)?;
         }
-        if let Some(config) = cache.get(&cache_key) {
+        if let Some(config) = cache.get(&cache_key, home.is_some()) {
             return Ok(config.clone());
         }
 
@@ -2512,7 +2580,7 @@ impl HermesConfig {
             return Self::load_uncached(path);
         }
         on_default_build();
-        cache.insert(cache_key, config.clone());
+        cache.insert(cache_key, config.clone(), home.is_some());
         Ok(config)
     }
 
@@ -2551,7 +2619,7 @@ impl HermesConfig {
             Ok(()) => home.ensure_layout(),
             Err(HermesError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 let cache = missing_file_config_cache()?;
-                if cache.contains_key(&home.config_file()) {
+                if cache.home_bound(&home.config_file()) {
                     return Err(HermesError::Io(error));
                 }
                 drop(cache);
@@ -2898,6 +2966,7 @@ impl HermesConfig {
         crate::paths::write_private_new(&tmp, yaml.as_bytes())?;
         let mut guard = crate::paths::TempFileGuard::new(&tmp);
         std::fs::rename(&tmp, path)?;
+        crate::paths::sync_parent_directory_best_effort(path);
         guard.disarm();
         Ok(())
     }
@@ -2931,6 +3000,7 @@ impl HermesConfig {
         // declaration order, and the `ApprovalConfig` deserializer validates
         // keys, verbs, and duplicates.
         if matches!(segments.as_slice(), ["approval"]) {
+            crate::yaml::reject_yaml_aliases(raw_value)?;
             let replacement: ApprovalConfig =
                 serde_yaml_ng::from_str(raw_value).map_err(|error| {
                     HermesError::Config(format!("invalid value for '{key}': {error}"))
@@ -3075,6 +3145,70 @@ fn parse_scalar_or_json(raw: &str) -> serde_json::Value {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_default_cache_is_bounded_and_keeps_recent_entries() {
+        let mut cache = MissingFileConfigCache::default();
+        for index in 0..MAX_MISSING_FILE_CONFIG_CACHE_ENTRIES {
+            cache.insert(
+                PathBuf::from(format!("/missing/config-{index}.yaml")),
+                HermesConfig::default(),
+                false,
+            );
+        }
+        let recent = Path::new("/missing/config-0.yaml");
+        assert!(cache.get(recent, false).is_some());
+        cache.insert(
+            PathBuf::from("/missing/config-overflow.yaml"),
+            HermesConfig::default(),
+            false,
+        );
+        assert_eq!(cache.entries.len(), MAX_MISSING_FILE_CONFIG_CACHE_ENTRIES);
+        assert!(cache.entries.contains_key(recent));
+        assert!(
+            !cache
+                .entries
+                .contains_key(Path::new("/missing/config-1.yaml"))
+        );
+        assert!(
+            cache
+                .entries
+                .contains_key(Path::new("/missing/config-overflow.yaml"))
+        );
+
+        // A plain load never makes a later home load treat a new profile as
+        // retired; a home-bound entry keeps that stronger scope on promotion.
+        let fresh_home_path = Path::new("/missing/fresh-home.yaml");
+        cache.insert(
+            fresh_home_path.to_path_buf(),
+            HermesConfig::default(),
+            false,
+        );
+        assert!(!cache.home_bound(fresh_home_path));
+        cache.insert(fresh_home_path.to_path_buf(), HermesConfig::default(), true);
+        assert!(cache.home_bound(fresh_home_path));
+        cache.insert(
+            fresh_home_path.to_path_buf(),
+            HermesConfig::default(),
+            false,
+        );
+        assert!(cache.home_bound(fresh_home_path));
+    }
+
+    #[test]
+    fn approval_dot_path_assignments_reject_yaml_aliases() {
+        let mut config = HermesConfig::default();
+        let tools = "terminal: &verb allow\nshell: *verb\n";
+        assert!(matches!(
+            config.set_dot_path("approval.tools", tools),
+            Err(HermesError::Security(_))
+        ));
+        let approval = "mode: smart\ntools: {terminal: &verb allow, shell: *verb}\n";
+        assert!(matches!(
+            config.set_dot_path("approval", approval),
+            Err(HermesError::Security(_))
+        ));
+    }
 
     #[test]
     fn structured_model_media_capabilities_reach_the_agent_route() {

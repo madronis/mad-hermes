@@ -480,6 +480,45 @@ fn validate_existing_dir(path: &Path, meta: &std::fs::Metadata) -> HermesResult<
             path.display()
         )));
     }
+    #[cfg(unix)]
+    validate_directory_ancestry(path, meta)?;
+    Ok(())
+}
+
+/// Validate one directory component beneath the trusted OS prefix anchor.
+///
+/// The trusted anchor itself (for example `/tmp`, `/home`, or `/`) is not
+/// checked because it is a shared operating-system directory with its own
+/// sticky/ownership policy. Every component the caller owns or creates below
+/// it must be controlled by the current effective user or root, and must not be
+/// world-writable unless it is sticky (for example a shared scratch directory
+/// that still prevents arbitrary unlink/rename). Group-writable directories are
+/// left accepted because they are a normal shared-development layout; the leaf
+/// private directory is separately tightened to `0700`.
+#[cfg(unix)]
+fn validate_directory_ancestry(path: &Path, meta: &std::fs::Metadata) -> HermesResult<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Some(effective_uid) = current_effective_uid() else {
+        return Err(HermesError::Security(format!(
+            "cannot determine effective uid to validate state directory: {}",
+            path.display()
+        )));
+    };
+    let owner_uid = meta.uid();
+    if owner_uid != effective_uid && owner_uid != 0 {
+        return Err(HermesError::Security(format!(
+            "state directory component is owned by uid {owner_uid}, expected effective uid {effective_uid} or root: {}",
+            path.display()
+        )));
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+        return Err(HermesError::Security(format!(
+            "refusing world-writable state directory component without the sticky bit: {}",
+            path.display()
+        )));
+    }
     Ok(())
 }
 
@@ -526,9 +565,10 @@ pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> HermesResult<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(unix_open_flag_values().0)
         .open(path)?;
     let mut guard = TempFileGuard::new(path);
-    let write_result = file.write_all(bytes);
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     write_result?;
     guard.disarm();
@@ -545,12 +585,36 @@ pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> HermesResult<()> {
         .create_new(true)
         .open(path)?;
     let mut guard = TempFileGuard::new(path);
-    let write_result = file.write_all(bytes);
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     write_result?;
     guard.disarm();
     Ok(())
 }
+
+/// Best-effort directory entry durability after an atomic rename.
+///
+/// Renaming a synced temporary file makes its contents durable, but the
+/// directory entry itself lives in the parent directory. Syncing the parent is
+/// best effort because some platforms and filesystems refuse to open or sync a
+/// directory; a failed parent sync never turns a completed rename into an
+/// error. Callers must invoke this only after the rename succeeds.
+#[cfg(unix)]
+pub(crate) fn sync_parent_directory_best_effort(path: &Path) {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return;
+    };
+    if let Ok(directory) = std::fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+}
+
+/// Non-Unix fallback: directory handles are not syncable through `std`.
+#[cfg(not(unix))]
+pub(crate) const fn sync_parent_directory_best_effort(_path: &Path) {}
 
 /// Return the exact `(O_NOFOLLOW, O_NONBLOCK)` values for the target ABI.
 ///
@@ -871,9 +935,25 @@ pub(crate) fn read_regular_string_bounded(
     Ok(Some(text))
 }
 
+/// Effective Unix user ID of the current process, when the platform exposes one.
+///
+/// `rustix::process::geteuid` is a safe, cross-platform `geteuid(2)` binding and
+/// is already a direct `hermes-core` dependency on Unix. Using it here covers
+/// macOS and the BSDs, where `/proc/self/status` does not exist, without adding
+/// a platform-specific file read or a new dependency. Non-Unix targets return
+/// `None`; ownership checks that need an effective UID must treat `None` as a
+/// fail-closed condition.
 #[cfg(unix)]
-fn current_effective_uid() -> u32 {
-    rustix::process::geteuid().as_raw()
+#[must_use]
+pub fn current_effective_uid() -> Option<u32> {
+    Some(rustix::process::geteuid().as_raw())
+}
+
+/// Effective process user ID on platforms without Unix ownership semantics.
+#[cfg(not(unix))]
+#[must_use]
+pub const fn current_effective_uid() -> Option<u32> {
+    None
 }
 
 /// Validate ownership and mode of a private leaf directory.
@@ -956,7 +1036,7 @@ fn tighten_private_dir_leaf(path: &Path) -> HermesResult<()> {
     }
     let mode = meta.permissions().mode() & 0o777;
     let Some(tightened) =
-        validate_private_leaf_ownership_and_mode(meta.uid(), Some(current_effective_uid()), mode)?
+        validate_private_leaf_ownership_and_mode(meta.uid(), current_effective_uid(), mode)?
     else {
         return Ok(());
     };
@@ -1039,6 +1119,46 @@ mod tests {
             ensure_private_dir(&root.path().join("level1").join("..").join("escape")),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[test]
+    fn current_effective_uid_is_available_on_unix() {
+        let uid = super::current_effective_uid().expect("unix exposes an effective uid");
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let proc_uid = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|value| value.split_whitespace().nth(1))
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap();
+            assert_eq!(uid, proc_uid);
+        }
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_world_writable_non_sticky_ancestry() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            ensure_private_dir(&shared.join("leaf")),
+            Err(HermesError::Security(_))
+        ));
+        assert!(!shared.join("leaf").exists());
+
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        ensure_private_dir(&shared.join("leaf")).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(shared.join("leaf"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 
     #[test]

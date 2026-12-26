@@ -99,16 +99,33 @@ pub struct AnthropicProvider {
 /// output comes from this type and never renders the token.
 #[derive(Clone, Default)]
 struct ServingRotation {
-    current: Arc<std::sync::Mutex<Option<Zeroizing<String>>>>,
+    state: Arc<std::sync::Mutex<ServingRotationState>>,
+}
+
+#[derive(Default)]
+struct ServingRotationState {
+    current: Option<Zeroizing<String>>,
+    cooldown_until: Option<Instant>,
+    dead: bool,
 }
 
 impl std::fmt::Debug for ServingRotation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock();
         formatter
             .debug_struct("ServingRotation")
             .field(
                 "current",
-                &self.current.lock().is_ok_and(|current| current.is_some()),
+                &state.as_ref().is_ok_and(|state| state.current.is_some()),
+            )
+            .field("dead", &state.as_ref().is_ok_and(|state| state.dead))
+            .field(
+                "cooling_down",
+                &state.as_ref().is_ok_and(|state| {
+                    state
+                        .cooldown_until
+                        .is_some_and(|until| until > Instant::now())
+                }),
             )
             .finish()
     }
@@ -117,18 +134,82 @@ impl std::fmt::Debug for ServingRotation {
 impl ServingRotation {
     /// Records the credential a reload produced for later turns.
     fn remember(&self, credential: &str) {
-        if let Ok(mut current) = self.current.lock() {
-            *current = Some(Zeroizing::new(credential.to_owned()));
+        if let Ok(mut state) = self.state.lock() {
+            state.current = Some(Zeroizing::new(credential.to_owned()));
+            state.cooldown_until = None;
+            state.dead = false;
         }
     }
 
     /// The stored credential, unless this call already rejected it.
     fn take_usable(&self, excluded_keys: &[&str]) -> Option<Zeroizing<String>> {
-        let current = self.current.lock().ok()?;
-        current
+        self.take_usable_at(Instant::now(), excluded_keys)
+    }
+
+    fn take_usable_at(&self, now: Instant, excluded_keys: &[&str]) -> Option<Zeroizing<String>> {
+        let mut state = self.state.lock().ok()?;
+        if state.dead {
+            return None;
+        }
+        if let Some(until) = state.cooldown_until {
+            if until > now {
+                return None;
+            }
+            state.cooldown_until = None;
+        }
+        state
+            .current
             .as_ref()
             .filter(|key| !excluded_keys.contains(&key.as_str()))
             .map(|key| Zeroizing::new(key.as_str().to_owned()))
+    }
+
+    /// Whether another usable rotated credential remains after exclusions.
+    fn has_usable(&self, excluded_keys: &[&str]) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        !state.dead
+            && state
+                .cooldown_until
+                .is_none_or(|until| until <= Instant::now())
+            && state
+                .current
+                .as_ref()
+                .is_some_and(|key| !excluded_keys.contains(&key.as_str()))
+    }
+
+    /// Sidelined a rotated credential after a rejection.
+    ///
+    /// `None` marks it permanently dead. `Some(cooldown)` keeps it available
+    /// for a later turn after the cooldown, matching the pooled-key contract
+    /// for a live credential-reload source.
+    fn mark_rejected(&self, credential: &str, cooldown: Option<Duration>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if !state
+            .current
+            .as_ref()
+            .is_some_and(|key| key.as_str() == credential)
+        {
+            return;
+        }
+        match cooldown {
+            Some(cooldown) => match Instant::now().checked_add(cooldown) {
+                Some(until) => state.cooldown_until = Some(until),
+                None => {
+                    state.current = None;
+                    state.dead = true;
+                    state.cooldown_until = None;
+                }
+            },
+            None => {
+                state.current = None;
+                state.dead = true;
+                state.cooldown_until = None;
+            }
+        }
     }
 }
 
@@ -612,11 +693,20 @@ impl AnthropicProvider {
         failed_credentials: &mut Vec<zeroize::Zeroizing<String>>,
     ) -> AuthFailureAction {
         if status == StatusCode::UNAUTHORIZED {
-            if self.credential_reload.is_none()
-                && let Some(key) = credential.as_deref()
-            {
-                let reason = format!("provider rejected credential with HTTP {}", status.as_u16());
-                let _ = self.pool.mark_dead_by_key(key, &reason, true);
+            if let Some(key) = credential.as_deref() {
+                if self.credential_reload.is_some() {
+                    // The reload hook may heal the credential, so match the
+                    // pooled-key contract with a short rejection cooldown
+                    // rather than pinning the rotated key forever.
+                    self.serving_rotation
+                        .mark_rejected(key, Some(AUTH_REJECTION_COOLDOWN));
+                    self.pool.mark_rate_limited(key, AUTH_REJECTION_COOLDOWN);
+                } else {
+                    self.serving_rotation.mark_rejected(key, None);
+                    let reason =
+                        format!("provider rejected credential with HTTP {}", status.as_u16());
+                    let _ = self.pool.mark_dead_by_key(key, &reason, true);
+                }
             }
         } else {
             tracing::warn!(
@@ -679,10 +769,12 @@ impl AnthropicProvider {
                 .is_some_and(|reset| reset > LIVE_RETRY_WAIT_CAP);
         if long_first_429 {
             let cooldown = error.retry_after().unwrap_or(pool_cooldown);
-            if self
-                .pool
-                .should_rotate_first_429(key, &self.endpoint, error.retry_after())
-            {
+            let has_sibling =
+                self.pool
+                    .should_rotate_first_429(key, &self.endpoint, error.retry_after())
+                    || self.serving_rotation.has_usable(&[key]);
+            if has_sibling {
+                self.serving_rotation.mark_rejected(key, Some(cooldown));
                 self.pool.mark_rate_limited(key, cooldown);
                 tracing::warn!(
                     provider = "anthropic",
@@ -694,9 +786,14 @@ impl AnthropicProvider {
                 *attempt = attempt.saturating_add(1);
                 return ThrottleAction::RotateNow;
             }
-            self.pool.mark_rate_limited(key, cooldown);
+            // No distinct credential exists. Fail closed without poisoning the
+            // only key for an advertised reset it cannot escape within this
+            // call, so a later turn can still use that credential.
+            *slept_for_429_cooldown = false;
             return ThrottleAction::Fatal(error);
         }
+        self.serving_rotation
+            .mark_rejected(key, Some(pool_cooldown));
         self.pool.mark_rate_limited(key, pool_cooldown);
         *slept_for_429_cooldown = true;
         ThrottleAction::RetryAfterSleep
@@ -3361,6 +3458,34 @@ mod tests {
         assert!(matches!(&error, ProviderError::Auth(_)), "{error}");
         assert_eq!(provider.pool.summary().dead, 0);
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn serving_rotation_cooldown_and_death_do_not_pin_a_rejected_key_forever() {
+        let rotation = ServingRotation::default();
+        rotation.remember("rotated-key");
+        let now = Instant::now();
+        rotation.mark_rejected("rotated-key", Some(Duration::from_secs(60)));
+        assert!(rotation.take_usable_at(now, &[]).is_none());
+        assert!(!rotation.has_usable(&[]));
+        assert!(
+            rotation
+                .take_usable_at(now + Duration::from_secs(61), &[])
+                .is_some()
+        );
+
+        rotation.mark_rejected("other-key", None);
+        assert!(
+            rotation
+                .take_usable_at(now + Duration::from_secs(62), &[])
+                .is_some()
+        );
+        rotation.mark_rejected("rotated-key", None);
+        assert!(
+            rotation
+                .take_usable_at(now + Duration::from_secs(63), &[])
+                .is_none()
+        );
     }
 
     #[tokio::test]

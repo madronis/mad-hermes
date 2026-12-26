@@ -141,7 +141,7 @@ impl FallbackProvider {
             let forwarder = stream_tx
                 .clone()
                 .map(|outer_tx| StreamForwarder::start(outer_tx, cancel.clone()));
-            let attempt_tx = forwarder.as_ref().map(|fwd| fwd.inner_tx.clone());
+            let attempt_tx = forwarder.as_ref().and_then(StreamForwarder::sender);
             let result = if let Some(cancel) = cancel.as_ref() {
                 candidate
                     .complete_with_cancellation_metadata(request, attempt_tx, cancel.clone())
@@ -256,11 +256,11 @@ impl FallbackProvider {
 }
 
 struct StreamForwarder {
-    inner_tx: ChunkSender,
+    inner_tx: Option<ChunkSender>,
     emitted: Arc<AtomicBool>,
     /// Latest cumulative usage trailer forwarded by this attempt.
     usage: Arc<Mutex<Option<TokenUsage>>>,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl StreamForwarder {
@@ -300,21 +300,39 @@ impl StreamForwarder {
             }
         });
         Self {
-            inner_tx,
+            inner_tx: Some(inner_tx),
             emitted,
             usage,
-            task,
+            task: Some(task),
         }
     }
 
-    async fn finish(self) -> (bool, Option<TokenUsage>) {
-        drop(self.inner_tx);
-        let _ = self.task.await;
+    /// Clone the attempt channel while this forwarder is live.
+    fn sender(&self) -> Option<ChunkSender> {
+        self.inner_tx.clone()
+    }
+
+    async fn finish(mut self) -> (bool, Option<TokenUsage>) {
+        drop(self.inner_tx.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
         let usage = match self.usage.lock() {
             Ok(held) => *held,
             Err(poisoned) => *poisoned.into_inner(),
         };
         (self.emitted.load(Ordering::Acquire), usage)
+    }
+}
+
+impl Drop for StreamForwarder {
+    fn drop(&mut self) {
+        // A forwarder can be dropped without `finish` when the fallback future
+        // is cancelled. Abort the forwarding task instead of detaching it while
+        // it may be blocked on the outer channel.
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -1504,6 +1522,36 @@ mod tests {
     use hermes_core::{Message, TokenUsage};
 
     use super::*;
+
+    #[tokio::test]
+    async fn stream_forwarder_drop_aborts_a_blocked_forwarding_task() {
+        let (outer_tx, mut outer_rx) = tokio::sync::mpsc::channel(1);
+        let forwarder = StreamForwarder::start(outer_tx, None);
+        let sender = forwarder.sender().expect("live forwarder has a sender");
+        sender
+            .send(StreamChunk::TextDelta("first".to_owned()))
+            .await
+            .unwrap();
+        sender
+            .send(StreamChunk::TextDelta("second".to_owned()))
+            .await
+            .unwrap();
+        for _ in 0..16 {
+            if outer_rx.len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(outer_rx.len(), 1);
+        drop(forwarder);
+
+        assert!(matches!(
+            outer_rx.recv().await,
+            Some(StreamChunk::TextDelta(text)) if text == "first"
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(outer_rx.try_recv().is_err());
+    }
 
     const AUXILIARY_CHAT_COMPLETION_BODY: &str = concat!(
         "{\"model\":\"gpt-4o-mini\",\"choices\":[",
