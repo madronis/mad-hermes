@@ -5566,7 +5566,11 @@ impl<'a> ToolResultPruner<'a> {
             let redacted_spill = Redactor::redact_text(&message.content, self.secrets);
             let spill_bytes = redacted_spill.len();
             if self.total_archived_bytes.saturating_add(spill_bytes) <= self.max_archive_bytes {
-                let path = dir.join(format!("tool-result-{index}-{}.txt", Uuid::new_v4()));
+                let filename = hermes_storage::saved_results::content_named_filename(
+                    &format!("tool-result-{index}-{}.txt", Uuid::new_v4()),
+                    redacted_spill.as_bytes(),
+                );
+                let path = dir.join(filename);
                 let archived_stub = format!(
                     "[tool result pruned: {original_bytes} bytes; archived at {}]",
                     path.display()

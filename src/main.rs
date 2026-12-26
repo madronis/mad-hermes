@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod backup_restore;
+mod backup_results;
 mod commands;
 mod commands_extra;
 mod delegation_notices;
@@ -227,7 +229,7 @@ pub(crate) enum Command {
     Doctor,
     /// Show a concise, secret-free summary of the active profile.
     Status,
-    /// Create and verify secret-free profile backup bundles.
+    /// Create, verify, and restore secret-free profile backup bundles.
     #[command(subcommand)]
     Backup(BackupCommand),
     /// Initialize the profile layout, default configuration, and database.
@@ -469,6 +471,11 @@ pub(crate) enum BackupCommand {
     /// Verify schema, allowlist, sizes, and SHA-256 digests of a backup bundle.
     Verify {
         /// Path to the JSON backup bundle to verify.
+        path: PathBuf,
+    },
+    /// Restore profile files and saved tool results from a backup bundle.
+    Restore {
+        /// Path to the JSON backup bundle to restore.
         path: PathBuf,
     },
 }

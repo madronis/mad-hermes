@@ -25,6 +25,7 @@ use hermes_security::{
     OutboundPathDenial, OutboundSafetyPolicy, PathPolicy, Redactor, check_raw_path,
     strip_windows_verbatim_drive,
 };
+use hermes_storage::saved_results::open_relocated_saved_result;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
@@ -818,19 +819,28 @@ impl Tool for ReadFileTool {
         let hermes_home = ctx.hermes_home.clone();
         let (mut page, resolved, actual_offset) =
             tokio::task::spawn_blocking(move || -> HermesResult<_> {
+                let requested = Path::new(&requested_path);
                 let anchored_path =
-                    anchor_requested_path(&workspace_root, Path::new(&requested_path))
-                        .map_err(file_safety_error)?;
+                    anchor_requested_path(&workspace_root, requested).map_err(file_safety_error)?;
                 let safety_policy = file_safety_policy_for(&workspace_root, &hermes_home)
                     .map_err(file_safety_error)?;
-                safety_policy
-                    .check_read_path(&anchored_path)
-                    .map_err(file_safety_error)?;
-                let (mut file, resolved) =
-                    path_policy.open_read_resolved(Path::new(&requested_path))?;
-                safety_policy
-                    .check_read_path(&strip_windows_verbatim_drive(&resolved))
-                    .map_err(file_safety_error)?;
+                let (mut file, resolved) = if let Some((file, canonical)) =
+                    open_relocated_saved_result(requested, &anchored_path, hermes_home.root())?
+                {
+                    safety_policy
+                        .check_read_path(&strip_windows_verbatim_drive(&canonical))
+                        .map_err(file_safety_error)?;
+                    (file, canonical)
+                } else {
+                    safety_policy
+                        .check_read_path(&anchored_path)
+                        .map_err(file_safety_error)?;
+                    let (file, resolved) = path_policy.open_read_resolved(requested)?;
+                    safety_policy
+                        .check_read_path(&strip_windows_verbatim_drive(&resolved))
+                        .map_err(file_safety_error)?;
+                    (file, resolved)
+                };
                 let (page, actual_offset) = match tail {
                     Some(tail_lines) => {
                         read_file_tail_page(&mut file, &resolved, tail_lines, limit)?

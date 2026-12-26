@@ -52,6 +52,11 @@ use crate::app::{
     ensure_session, initial_tui_state, is_safe_web_dist_dir, resolve_home, resolve_web_dist_dir,
     selected_theme,
 };
+use crate::backup_restore::{
+    MAX_RESTORE_MEMBERS, MAX_SAVED_RESULT_BYTES, MAX_TOTAL_RESTORE_BYTES, RestoreMember,
+    collect_saved_results, create_private_restore_dir, normalize_archive_parts, restore_members,
+    result_home,
+};
 use crate::driver::{AgentTuiDriver, InteractiveApprovalHandler};
 use crate::output::{
     Printer, is_sensitive_key, redact_display_text, redact_url_userinfo, redact_value,
@@ -97,8 +102,8 @@ const MAX_MCP_SERVER_PINS: usize = 256;
 const BACKUP_SCHEMA_VERSION: u32 = 1;
 /// Maximum byte length accepted for each individual file inside a backup bundle (2 MiB).
 const MAX_BACKUP_FILE_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum byte length accepted for a serialized JSON backup bundle (8 MiB).
-const MAX_BACKUP_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum byte length accepted for a serialized JSON backup bundle (256 MiB).
+const MAX_BACKUP_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of entries allowed in `BackupBundle::excluded_files`.
 const MAX_BACKUP_EXCLUDED_FILES: usize = 16;
 /// Exact, lexicographically sorted profile-root filenames eligible for backup.
@@ -2990,6 +2995,8 @@ struct BackupBundle {
     excludes_secrets: bool,
     excluded_files: Vec<String>,
     files: Vec<BackupFileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    saved_results: Vec<BackupSavedResultEntry>,
 }
 
 /// One allowlisted UTF-8 profile-root file stored inside a [`BackupBundle`].
@@ -3002,6 +3009,16 @@ struct BackupFileEntry {
     content: String,
 }
 
+/// One saved tool result stored inside a [`BackupBundle`].
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupSavedResultEntry {
+    name: String,
+    size_bytes: u64,
+    sha256: String,
+    content_base64: String,
+}
+
 #[derive(Debug, Serialize)]
 struct BackupFileSummary<'a> {
     name: &'a str,
@@ -3009,10 +3026,98 @@ struct BackupFileSummary<'a> {
     sha256: &'a str,
 }
 
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_backup_base64(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied();
+        let third = chunk.get(2).copied();
+        encoded.push(char::from(BASE64_ALPHABET[usize::from(first >> 2)]));
+        encoded.push(char::from(
+            BASE64_ALPHABET[usize::from(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4))],
+        ));
+        if let Some(second) = second {
+            encoded.push(char::from(
+                BASE64_ALPHABET[usize::from(((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6))],
+            ));
+            if let Some(third) = third {
+                encoded.push(char::from(BASE64_ALPHABET[usize::from(third & 0x3f)]));
+            } else {
+                encoded.push('=');
+            }
+        } else {
+            encoded.push('=');
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
+fn base64_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_backup_base64(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let chunk_count = bytes.len() / 4;
+    let mut decoded = Vec::with_capacity(chunk_count * 3);
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let last = index + 1 == chunk_count;
+        let first = base64_digit(chunk[0])?;
+        let second = base64_digit(chunk[1])?;
+        let pad_third = chunk[2] == b'=';
+        let pad_fourth = chunk[3] == b'=';
+        if (pad_third || pad_fourth) && !last {
+            return None;
+        }
+        if pad_third && !pad_fourth {
+            return None;
+        }
+        let third = if pad_third {
+            0
+        } else {
+            base64_digit(chunk[2])?
+        };
+        let fourth = if pad_fourth {
+            0
+        } else {
+            base64_digit(chunk[3])?
+        };
+        if pad_third && (second & 0x0f) != 0 {
+            return None;
+        }
+        if pad_fourth && !pad_third && (third & 0x03) != 0 {
+            return None;
+        }
+        decoded.push((first << 2) | (second >> 4));
+        if !pad_third {
+            decoded.push(((second & 0x0f) << 4) | (third >> 2));
+        }
+        if !pad_fourth {
+            decoded.push(((third & 0x03) << 6) | fourth);
+        }
+    }
+    Some(decoded)
+}
+
 fn run_backup(cli: &Cli, command: &BackupCommand, printer: &mut Printer<'_>) -> HermesResult<()> {
     match command {
         BackupCommand::Create { output } => run_backup_create(cli, output, printer),
         BackupCommand::Verify { path } => run_backup_verify(cli, path, printer),
+        BackupCommand::Restore { path } => run_backup_restore(cli, path, printer),
     }
 }
 
@@ -3364,6 +3469,23 @@ fn ensure_backup_text_secret_free(text: &str, secrets: &SecretScope) -> HermesRe
     Ok(())
 }
 
+/// Reject saved-result bytes that are not UTF-8 or that carry credential material.
+///
+/// Secret-free bundles fail closed on non-UTF-8 payloads so opaque binary data
+/// cannot smuggle secrets past the text redaction checks.
+fn ensure_backup_saved_result_secret_free(
+    name: &str,
+    content: &[u8],
+    secrets: &SecretScope,
+) -> HermesResult<()> {
+    let text = std::str::from_utf8(content).map_err(|_| {
+        HermesError::Validation(format!(
+            "saved tool result '{name}' is not valid UTF-8 in a secret-free backup"
+        ))
+    })?;
+    ensure_backup_entry_secret_free(name, text, secrets)
+}
+
 /// Whether `text` is altered by pattern, profile-value, or URL credential redaction.
 fn backup_text_carries_secret(text: &str, secrets: &SecretScope) -> bool {
     Redactor::redact_text(text, Some(secrets)) != text || redact_url_userinfo(text) != text
@@ -3501,6 +3623,7 @@ fn run_backup_create(cli: &Cli, output: &Path, printer: &mut Printer<'_>) -> Her
     let secrets = load_backup_secret_scope(cli, &active)?;
 
     let mut entries = Vec::new();
+    let mut saved_results = Vec::new();
     let mut total_bytes: u64 = 0;
     if let Some(root) = resolve_backup_root(cli, &active)? {
         let policy = backup_export_policy(cli, &root)?;
@@ -3526,8 +3649,46 @@ fn run_backup_create(cli: &Cli, output: &Path, printer: &mut Printer<'_>) -> Her
                 content,
             });
         }
+        for saved in collect_saved_results(&root)? {
+            let Some((handle, metadata)) =
+                hermes_core::paths::open_regular_nofollow(&saved.path, "saved tool result", false)?
+            else {
+                continue;
+            };
+            let limit = u64::try_from(MAX_SAVED_RESULT_BYTES).unwrap_or(u64::MAX);
+            if metadata.len() > limit {
+                return Err(HermesError::Validation(format!(
+                    "saved tool result '{}' exceeds the {MAX_SAVED_RESULT_BYTES}-byte cap",
+                    saved.rel
+                )));
+            }
+            let capacity = usize::try_from(saved.len).unwrap_or(0).min(64 * 1024);
+            let mut content = Vec::with_capacity(capacity);
+            handle
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut content)?;
+            if content.len() > MAX_SAVED_RESULT_BYTES {
+                return Err(HermesError::Validation(format!(
+                    "saved tool result '{}' exceeds the {MAX_SAVED_RESULT_BYTES}-byte cap",
+                    saved.rel
+                )));
+            }
+            ensure_backup_saved_result_secret_free(&saved.rel, &content, &secrets)?;
+            let size_bytes = u64::try_from(content.len()).map_err(|_| {
+                HermesError::Validation(format!("saved tool result '{}' size overflow", saved.rel))
+            })?;
+            let sha256 = Redactor::sha256_hex(&content);
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            saved_results.push(BackupSavedResultEntry {
+                name: saved.rel,
+                size_bytes,
+                sha256,
+                content_base64: encode_backup_base64(&content),
+            });
+        }
     }
 
+    let saved_result_count = saved_results.len();
     let bundle = BackupBundle {
         schema_version: BACKUP_SCHEMA_VERSION,
         profile: active.clone(),
@@ -3538,6 +3699,7 @@ fn run_backup_create(cli: &Cli, output: &Path, printer: &mut Printer<'_>) -> Her
             .map(|&item| item.to_owned())
             .collect(),
         files: entries,
+        saved_results,
     };
     let serialized = serde_json::to_vec(&bundle)
         .map_err(|_| HermesError::Validation("failed to serialize backup bundle".to_owned()))?;
@@ -3563,6 +3725,7 @@ fn run_backup_create(cli: &Cli, output: &Path, printer: &mut Printer<'_>) -> Her
             "schema_version": BACKUP_SCHEMA_VERSION,
             "profile": active,
             "file_count": summaries.len(),
+            "saved_result_count": saved_result_count,
             "total_bytes": total_bytes,
             "excludes_secrets": true,
             "excluded_files": BACKUP_EXCLUDED_FILES,
@@ -3570,7 +3733,7 @@ fn run_backup_create(cli: &Cli, output: &Path, printer: &mut Printer<'_>) -> Her
         }))
     } else {
         printer.line(&format!(
-            "Created backup bundle for profile '{active}' (schema v{BACKUP_SCHEMA_VERSION}, {} file(s), {total_bytes} byte(s); excludes secrets: {}).",
+            "Created backup bundle for profile '{active}' (schema v{BACKUP_SCHEMA_VERSION}, {} file(s), {saved_result_count} saved result(s), {total_bytes} byte(s); excludes secrets: {}).",
             summaries.len(),
             BACKUP_EXCLUDED_FILES.join(", "),
         ))
@@ -3622,7 +3785,7 @@ fn validate_backup_bundle<'a>(
         ));
     }
 
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut summaries = Vec::with_capacity(bundle.files.len());
     let mut total_bytes: u64 = 0;
     for entry in &bundle.files {
@@ -3632,7 +3795,7 @@ fn validate_backup_bundle<'a>(
                 "backup bundle contains disallowed file entry".to_owned(),
             ));
         }
-        if !seen.insert(name) {
+        if !seen.insert(name.to_owned()) {
             return Err(HermesError::Validation(format!(
                 "backup bundle contains duplicate entry '{name}'"
             )));
@@ -3671,7 +3834,76 @@ fn validate_backup_bundle<'a>(
             sha256: &entry.sha256,
         });
     }
+    validate_saved_result_entries(&bundle.saved_results, &mut seen, secrets)?;
     Ok((summaries, total_bytes))
+}
+
+/// Validate every saved tool result carried by a backup bundle.
+fn validate_saved_result_entries(
+    entries: &[BackupSavedResultEntry],
+    seen: &mut BTreeSet<String>,
+    secrets: &SecretScope,
+) -> HermesResult<()> {
+    if entries.len() > MAX_RESTORE_MEMBERS {
+        return Err(HermesError::Validation(
+            "backup bundle contains too many saved result entries".to_owned(),
+        ));
+    }
+    let mut total_saved_bytes: u64 = 0;
+    for entry in entries {
+        let parts = normalize_archive_parts(&entry.name).map_err(|_| {
+            HermesError::Validation("invalid saved result path in backup bundle".to_owned())
+        })?;
+        if result_home(&parts).is_none() {
+            return Err(HermesError::Validation(
+                "backup bundle contains disallowed saved result entry".to_owned(),
+            ));
+        }
+        if !seen.insert(entry.name.clone()) {
+            return Err(HermesError::Validation(
+                "backup bundle contains duplicate entry".to_owned(),
+            ));
+        }
+        let bytes = decode_backup_base64(&entry.content_base64).ok_or_else(|| {
+            HermesError::Validation("invalid saved result encoding in backup bundle".to_owned())
+        })?;
+        if bytes.len() > MAX_SAVED_RESULT_BYTES {
+            return Err(HermesError::Validation(format!(
+                "backup saved result exceeds maximum size of {MAX_SAVED_RESULT_BYTES} bytes"
+            )));
+        }
+        if u64::try_from(bytes.len()) != Ok(entry.size_bytes) {
+            return Err(HermesError::Validation(
+                "size mismatch for saved result entry".to_owned(),
+            ));
+        }
+        ensure_backup_saved_result_secret_free(&entry.name, &bytes, secrets)?;
+        let is_lower_hex = entry.sha256.len() == 64
+            && entry
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'));
+        if !is_lower_hex {
+            return Err(HermesError::Validation(
+                "invalid sha256 digest for saved result entry".to_owned(),
+            ));
+        }
+        let actual = Redactor::sha256_hex(&bytes);
+        if !Redactor::constant_time_eq(actual.as_bytes(), entry.sha256.as_bytes()) {
+            return Err(HermesError::Validation(
+                "checksum mismatch for saved result entry".to_owned(),
+            ));
+        }
+        total_saved_bytes = total_saved_bytes
+            .checked_add(entry.size_bytes)
+            .ok_or_else(|| HermesError::Validation("saved result size overflow".to_owned()))?;
+        if total_saved_bytes > u64::try_from(MAX_TOTAL_RESTORE_BYTES).unwrap_or(u64::MAX) {
+            return Err(HermesError::Validation(
+                "backup saved results exceed the aggregate byte cap".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn run_backup_verify(cli: &Cli, path: &Path, printer: &mut Printer<'_>) -> HermesResult<()> {
@@ -3684,6 +3916,7 @@ fn run_backup_verify(cli: &Cli, path: &Path, printer: &mut Printer<'_>) -> Herme
     let bundle: BackupBundle = serde_json::from_slice(&bytes)
         .map_err(|_| HermesError::Validation("invalid backup bundle JSON".to_owned()))?;
     let (summaries, total_bytes) = validate_backup_bundle(&bundle, &secrets)?;
+    let saved_result_count = bundle.saved_results.len();
     if printer.json {
         printer.value(&json!({
             "action": "verified",
@@ -3691,18 +3924,85 @@ fn run_backup_verify(cli: &Cli, path: &Path, printer: &mut Printer<'_>) -> Herme
             "schema_version": bundle.schema_version,
             "profile": bundle.profile,
             "file_count": summaries.len(),
+            "saved_result_count": saved_result_count,
             "total_bytes": total_bytes,
             "excludes_secrets": true,
             "files": summaries,
         }))
     } else {
         printer.line(&format!(
-            "Verified backup bundle for profile '{}' (schema v{}, {} file(s), {total_bytes} byte(s), valid).",
+            "Verified backup bundle for profile '{}' (schema v{}, {} file(s), {saved_result_count} saved result(s), {total_bytes} byte(s), valid).",
             scrub_cli_text(&bundle.profile, &secrets, true),
             bundle.schema_version,
             summaries.len(),
         ))
     }
+}
+
+fn run_backup_restore(cli: &Cli, path: &Path, printer: &mut Printer<'_>) -> HermesResult<()> {
+    let active = validate_active_profile_arg(cli)?;
+    let secrets = load_backup_secret_scope(cli, &active)?;
+    validate_backup_file_path(path, "backup bundle")?;
+    let Some(bytes) = read_backup_bytes(path, "backup bundle", MAX_BACKUP_BUNDLE_BYTES)? else {
+        return Err(HermesError::NotFound("backup bundle not found".to_owned()));
+    };
+    let bundle: BackupBundle = serde_json::from_slice(&bytes)
+        .map_err(|_| HermesError::Validation("invalid backup bundle JSON".to_owned()))?;
+    validate_backup_bundle(&bundle, &secrets)?;
+    let root = if let Some(root) = resolve_backup_root(cli, &active)? {
+        root
+    } else {
+        let home = HermesHome::resolve(cli.home.as_deref(), Some(&active))
+            .map_err(|error| redact_cli_error(error, &secrets))?;
+        let root = home.root().to_path_buf();
+        let parent = root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if check_dir_chain_nofollow(parent, "restore target parent directory")? == DirProbe::Missing
+        {
+            return Err(HermesError::NotFound(format!(
+                "restore target parent directory does not exist: {}",
+                parent.display()
+            )));
+        }
+        create_private_restore_dir(&root)?;
+        root
+    };
+    let mut members = Vec::with_capacity(bundle.files.len() + bundle.saved_results.len());
+    for entry in &bundle.files {
+        members.push(RestoreMember {
+            rel: entry.name.clone(),
+            content: entry.content.as_bytes().to_vec(),
+        });
+    }
+    for entry in &bundle.saved_results {
+        let content = decode_backup_base64(&entry.content_base64).ok_or_else(|| {
+            HermesError::Validation("invalid saved result encoding in backup bundle".to_owned())
+        })?;
+        members.push(RestoreMember {
+            rel: entry.name.clone(),
+            content,
+        });
+    }
+    let report = restore_members(&root, &members)?;
+    if printer.json {
+        printer.value(&json!({
+            "action": "restored",
+            "profile": active,
+            "published_count": report.published.len(),
+            "skipped_count": report.skipped.len(),
+            "published": report.published,
+            "skipped": report.skipped,
+        }))?;
+    } else {
+        printer.line(&format!(
+            "Restored backup bundle for profile '{active}' ({} published, {} skipped).",
+            report.published.len(),
+            report.skipped.len(),
+        ))?;
+    }
+    Ok(())
 }
 
 async fn run_gateway(
@@ -8248,6 +8548,13 @@ mod cli_parity_tests {
             Some(Command::Backup(BackupCommand::Verify { ref path }))
                 if path == Path::new("in.json")
         ));
+
+        let restore = Cli::try_parse_from(["hermes", "backup", "restore", "in.json"]).unwrap();
+        assert!(matches!(
+            restore.command,
+            Some(Command::Backup(BackupCommand::Restore { ref path }))
+                if path == Path::new("in.json")
+        ));
     }
 
     #[cfg(unix)]
@@ -8366,6 +8673,200 @@ mod cli_parity_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn backup_round_trip_restores_config_and_saved_tool_results() {
+        let (dir, home, _store) = seed_test_profile();
+        fs::write(home.root().join("config.yaml"), "model: gpt-5\n").unwrap();
+        let saved = [
+            (
+                "cache/spillover/call_1_0123456789abcdef.txt",
+                "spilled tool output\n",
+            ),
+            (
+                "cache/pruned/s1_0123456789abcdef.json",
+                "{\"output\":\"pruned\"}\n",
+            ),
+        ];
+        for (rel, content) in saved {
+            let path = home.root().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let out_dir = tempfile::tempdir().unwrap();
+        let bundle_path = out_dir.path().join("backup.json");
+        let bundle_str = bundle_path.to_str().unwrap();
+        let mut create_buf = Vec::new();
+        execute(
+            &test_cli(
+                &dir,
+                &["--json", "backup", "create", "--output", bundle_str],
+            ),
+            &mut create_buf,
+        )
+        .await
+        .unwrap();
+        let created: Value = serde_json::from_slice(&create_buf).unwrap();
+        assert_eq!(created["saved_result_count"], 2);
+
+        let mut verify_buf = Vec::new();
+        execute(
+            &test_cli(&dir, &["--json", "backup", "verify", bundle_str]),
+            &mut verify_buf,
+        )
+        .await
+        .unwrap();
+        let verified: Value = serde_json::from_slice(&verify_buf).unwrap();
+        assert_eq!(verified["saved_result_count"], 2);
+
+        let restored_dir = tempfile::tempdir().unwrap();
+        let restored_root = HermesHome::resolve(Some(restored_dir.path()), Some(PROFILE_NAME))
+            .unwrap()
+            .root()
+            .to_path_buf();
+        fs::create_dir_all(&restored_root).unwrap();
+        let mut restore_buf = Vec::new();
+        execute(
+            &test_cli(&restored_dir, &["--json", "backup", "restore", bundle_str]),
+            &mut restore_buf,
+        )
+        .await
+        .unwrap();
+        let restored: Value = serde_json::from_slice(&restore_buf).unwrap();
+        assert_eq!(restored["action"], "restored");
+        assert_eq!(restored["skipped_count"], 0);
+        assert_eq!(
+            fs::read_to_string(restored_root.join("config.yaml")).unwrap(),
+            "model: gpt-5\n"
+        );
+        for (rel, content) in saved {
+            assert_eq!(
+                fs::read_to_string(restored_root.join(rel)).unwrap(),
+                content
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backup_create_rejects_secret_bearing_and_non_utf8_saved_results() {
+        let cases = [
+            (
+                "scoped-secret",
+                format!("log line {OPAQUE_SECRET}\n").into_bytes(),
+                true,
+            ),
+            (
+                "credential-shape",
+                format!("token {PATTERN_SECRET}\n").into_bytes(),
+                true,
+            ),
+            ("non-utf8", vec![0xff, 0xfe, b'o', b'k'], false),
+        ];
+        for (label, content, is_secret) in cases {
+            let (dir, home, _store) = seed_test_profile();
+            fs::write(home.root().join("config.yaml"), "model: gpt-5\n").unwrap();
+            let saved = home.root().join("cache/pruned/call_1_0123456789abcdef.txt");
+            fs::create_dir_all(saved.parent().unwrap()).unwrap();
+            fs::write(&saved, &content).unwrap();
+            let out_dir = tempfile::tempdir().unwrap();
+            let bundle_path = out_dir.path().join("backup.json");
+            let mut buf = Vec::new();
+            let err = execute(
+                &test_cli(
+                    &dir,
+                    &[
+                        "backup",
+                        "create",
+                        "--output",
+                        bundle_path.to_str().unwrap(),
+                    ],
+                ),
+                &mut buf,
+            )
+            .await
+            .unwrap_err();
+            if is_secret {
+                assert!(matches!(err, HermesError::Security(_)), "{label}: {err}");
+                assert!(!err.to_string().contains(OPAQUE_SECRET), "{label}: {err}");
+                assert!(!err.to_string().contains(PATTERN_SECRET), "{label}: {err}");
+            } else {
+                assert!(matches!(err, HermesError::Validation(_)), "{label}: {err}");
+                assert!(
+                    err.to_string().contains("not valid UTF-8"),
+                    "{label}: {err}"
+                );
+            }
+            assert!(!bundle_path.exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn backup_verify_and_restore_reject_secret_bearing_and_non_utf8_saved_results() {
+        let (dir, home, _store) = seed_test_profile();
+        let path = dir.path().join("bundle.json");
+        let cases = [
+            (
+                "scoped-secret",
+                format!("log line {OPAQUE_SECRET}\n").into_bytes(),
+                true,
+            ),
+            (
+                "credential-shape",
+                format!("token {PATTERN_SECRET}\n").into_bytes(),
+                true,
+            ),
+            ("non-utf8", vec![0xff, 0xfe, b'o', b'k'], false),
+        ];
+        for (label, content, is_secret) in cases {
+            let mut bundle = valid_backup_json();
+            set_backup_saved_result(
+                &mut bundle,
+                "cache/pruned/call_1_0123456789abcdef.txt",
+                &content,
+            );
+            fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+            let mut verify_buf = Vec::new();
+            let verify_cli = test_cli(&dir, &["backup", "verify", path.to_str().unwrap()]);
+            let verify_err = run_backup_verify(
+                &verify_cli,
+                &path,
+                &mut Printer::new(&mut verify_buf, false),
+            )
+            .unwrap_err();
+            let mut restore_buf = Vec::new();
+            let restore_cli = test_cli(&dir, &["backup", "restore", path.to_str().unwrap()]);
+            let restore_err = run_backup_restore(
+                &restore_cli,
+                &path,
+                &mut Printer::new(&mut restore_buf, false),
+            )
+            .unwrap_err();
+
+            for err in [&verify_err, &restore_err] {
+                if is_secret {
+                    assert!(matches!(err, HermesError::Security(_)), "{label}: {err}");
+                    assert!(!err.to_string().contains(OPAQUE_SECRET), "{label}: {err}");
+                    assert!(!err.to_string().contains(PATTERN_SECRET), "{label}: {err}");
+                } else {
+                    assert!(matches!(err, HermesError::Validation(_)), "{label}: {err}");
+                    assert!(
+                        err.to_string().contains("not valid UTF-8"),
+                        "{label}: {err}"
+                    );
+                }
+            }
+            assert!(
+                !home
+                    .root()
+                    .join("cache/pruned/call_1_0123456789abcdef.txt")
+                    .exists(),
+                "{label}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn backup_create_rejects_embedded_credentials_without_writing_bundle() {
         let (dir, home, _store) = seed_test_profile();
         let out_dir = tempfile::tempdir().unwrap();
@@ -8479,6 +8980,15 @@ mod cli_parity_tests {
         value["files"][0]["content"] = json!(content);
         value["files"][0]["size_bytes"] = json!(content.len());
         value["files"][0]["sha256"] = json!(Redactor::sha256_hex(content.as_bytes()));
+    }
+
+    fn set_backup_saved_result(value: &mut Value, name: &str, content: &[u8]) {
+        value["saved_results"] = json!([{
+            "name": name,
+            "size_bytes": content.len(),
+            "sha256": Redactor::sha256_hex(content),
+            "content_base64": encode_backup_base64(content),
+        }]);
     }
 
     #[test]
