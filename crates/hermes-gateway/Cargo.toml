@@ -26,6 +26,7 @@ hermes-providers.workspace = true
 hermes-security.workspace = true
 hermes-skills.workspace = true
 hermes-storage.workspace = true
+hermes-tools.workspace = true
 hmac.workspace = true
 hex.workspace = true
 reqwest.workspace = true

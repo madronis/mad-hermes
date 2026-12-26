@@ -2693,6 +2693,9 @@ pub(crate) struct RuntimeState {
     immediate_control_permits: Arc<tokio::sync::Semaphore>,
     read_permits: Arc<tokio::sync::Semaphore>,
     pub(crate) storage_permits: Arc<tokio::sync::Semaphore>,
+    /// Serializes pending-memory approve/discard read-modify-write cycles so
+    /// concurrent HTTP approvals cannot overwrite each other's acknowledged writes.
+    pub(crate) pending_memory_lock: Arc<Mutex<()>>,
     ws_control_permits: Arc<tokio::sync::Semaphore>,
     readyz_probes: Arc<tokio::sync::Semaphore>,
     ws_conn_permits: Arc<tokio::sync::Semaphore>,
@@ -6644,6 +6647,7 @@ fn runtime_from_gateway(
         immediate_control_permits: permit_pool(MAX_CONCURRENT_IMMEDIATE_CONTROL_STREAMS),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
         storage_permits: permit_pool(MAX_CONCURRENT_STORAGE_OPS_GLOBAL),
+        pending_memory_lock: Arc::new(Mutex::new(())),
         ws_control_permits: permit_pool(MAX_CONCURRENT_WS_CONTROLS_GLOBAL),
         readyz_probes: permit_pool(READYZ_MAX_CONCURRENT_PROBES),
         ws_conn_permits: permit_pool(MAX_WS_CONNECTIONS_TOTAL),
@@ -16971,6 +16975,7 @@ pub(crate) fn build_runtime_for_test_with_options(
         storage_permits: Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_STORAGE_OPS_GLOBAL,
         )),
+        pending_memory_lock: Arc::new(Mutex::new(())),
         ws_control_permits: Arc::new(tokio::sync::Semaphore::new(
             options.max_concurrent_ws_controls_global,
         )),
@@ -17062,6 +17067,7 @@ pub(crate) async fn serve_for_test(
         immediate_control_permits: permit_pool(MAX_CONCURRENT_IMMEDIATE_CONTROL_STREAMS),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
         storage_permits: permit_pool(MAX_CONCURRENT_STORAGE_OPS_GLOBAL),
+        pending_memory_lock: Arc::new(Mutex::new(())),
         ws_control_permits: permit_pool(MAX_CONCURRENT_WS_CONTROLS_GLOBAL),
         readyz_probes: permit_pool(READYZ_MAX_CONCURRENT_PROBES),
         ws_conn_permits: permit_pool(MAX_WS_CONNECTIONS_TOTAL),

@@ -41,6 +41,7 @@
         "session_id": "golden-session",
         "payload": {
           "turn_id": "<turn-id>",
+          "turn_started_at": "<turn-started-at>",
           "user_text": "Golden input"
         }
       }

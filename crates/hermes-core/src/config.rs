@@ -1551,6 +1551,132 @@ impl Default for CompressionConfig {
     }
 }
 
+/// Normalize the upstream `memory.write_approval` enable/disable spelling.
+///
+/// Matches upstream `_normalize_enabled`: recognized truthy strings map to
+/// `true`, while every other string or type fails closed to `false`.
+fn normalize_write_approval_text(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "on" | "true" | "yes" | "1" | "approve" | "enabled"
+    )
+}
+
+struct WriteApprovalVisitor;
+
+impl<'de> serde::de::Visitor<'de> for WriteApprovalVisitor {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a boolean or an enable/disable string")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(value)
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(normalize_write_approval_text(value))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(normalize_write_approval_text(&value))
+    }
+
+    fn visit_unit<E>(self) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_none<E>(self) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<bool, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_u128<E>(self, _value: u128) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_i128<E>(self, _value: i128) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<bool, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<bool, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(false)
+    }
+}
+
+/// Deserialize `memory.write_approval` from either a YAML boolean or an
+/// upstream enable/disable string, failing closed to `false` for anything else.
+fn deserialize_write_approval_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserializer.deserialize_any(WriteApprovalVisitor)
+}
+
 /// Curated memory and learning-loop nudge settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1561,6 +1687,13 @@ pub struct MemoryConfig {
     pub nudge_every_turns: usize,
     /// Maximum stored memory entries per profile.
     pub max_entries: usize,
+    /// Stage memory writes for out-of-band review instead of committing them.
+    ///
+    /// Serialized as a plain boolean; deserialization also accepts the upstream
+    /// enable/disable spellings (`on`, `true`, `yes`, `1`, `approve`, `enabled`)
+    /// and fails closed to `false` for unrecognized values.
+    #[serde(default, deserialize_with = "deserialize_write_approval_bool")]
+    pub write_approval: bool,
 }
 
 impl Default for MemoryConfig {
@@ -1569,6 +1702,7 @@ impl Default for MemoryConfig {
             enabled: true,
             nudge_every_turns: 10,
             max_entries: 250,
+            write_approval: false,
         }
     }
 }
@@ -3226,6 +3360,54 @@ mod tests {
             config.agent.upstream.get("supports_audio"),
             Some(&serde_json::json!(true))
         );
+    }
+
+    #[test]
+    fn memory_write_approval_accepts_booleans_and_enable_strings() {
+        let enabled: HermesConfig =
+            serde_yaml_ng::from_str("memory:\n  write_approval: \"on\"\n").unwrap();
+        assert!(enabled.memory.write_approval);
+        let bogus: HermesConfig =
+            serde_yaml_ng::from_str("memory:\n  write_approval: \"bogus\"\n").unwrap();
+        assert!(!bogus.memory.write_approval);
+        let default: HermesConfig = serde_yaml_ng::from_str("{}\n").unwrap();
+        assert!(!default.memory.write_approval);
+
+        for (raw, expected) in [
+            ("write_approval: true\n", true),
+            ("write_approval: false\n", false),
+            ("write_approval: \"on\"\n", true),
+            ("write_approval: \"true\"\n", true),
+            ("write_approval: \"yes\"\n", true),
+            ("write_approval: \"1\"\n", true),
+            ("write_approval: \"approve\"\n", true),
+            ("write_approval: \"enabled\"\n", true),
+            ("write_approval: \"off\"\n", false),
+            ("write_approval: \"false\"\n", false),
+            ("write_approval: \"no\"\n", false),
+            ("write_approval: \"0\"\n", false),
+            ("write_approval: \"disabled\"\n", false),
+            ("write_approval: \"bogus\"\n", false),
+            ("write_approval: 7\n", false),
+            ("write_approval: [true]\n", false),
+            ("{}\n", false),
+        ] {
+            let parsed: MemoryConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert_eq!(parsed.write_approval, expected, "{raw:?}");
+        }
+
+        let serialized = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(
+            serialized["memory"]["write_approval"],
+            serde_json::json!(true)
+        );
+        assert!(serialized["memory"]["write_approval"].is_boolean());
+        let default_serialized = serde_json::to_value(&default).unwrap();
+        assert_eq!(
+            default_serialized["memory"]["write_approval"],
+            serde_json::json!(false)
+        );
+        assert!(default_serialized["memory"]["write_approval"].is_boolean());
     }
 
     #[test]

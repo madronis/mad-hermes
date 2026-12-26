@@ -373,7 +373,7 @@ impl PathPolicy {
     /// canonical form must stay under the root, which refuses symlinks (or symlink
     /// chains) that escape the workspace.
     pub fn check_read(&self, path: &Path) -> HermesResult<PathBuf> {
-        let resolved = self.root.join(path);
+        let resolved = strip_windows_verbatim_drive(&self.root.join(path));
         #[cfg(not(unix))]
         self.reject_symlinked_components_under_root(&resolved)?;
         let canonical = std::fs::canonicalize(&resolved).map_err(|err| {
@@ -401,7 +401,7 @@ impl PathPolicy {
             .into());
         }
 
-        let resolved = self.root.join(path);
+        let resolved = strip_windows_verbatim_drive(&self.root.join(path));
         #[cfg(not(unix))]
         self.reject_symlinked_components_under_root(&resolved)?;
         // The target already exists.
@@ -1610,8 +1610,9 @@ impl PathPolicy {
         #[cfg(not(unix))]
         {
             validate_raw_path(path, false, "removal target")?;
-            let resolved = self.check_write(path)?;
-            if resolved == self.root {
+            let resolved = strip_windows_verbatim_drive(&self.check_write(path)?);
+            let root = strip_windows_verbatim_drive(&self.root);
+            if resolved == root {
                 return Err(SecurityViolation::PathEscape(
                     "refusing to remove the workspace root itself".to_owned(),
                 )
@@ -1626,7 +1627,7 @@ impl PathPolicy {
                 .into());
             }
             let base_depth = resolved
-                .strip_prefix(&self.root)
+                .strip_prefix(&root)
                 .map_or(0, |relative| relative.components().count());
             remove_dir_bounded(&resolved, base_depth, 0)
         }
@@ -2131,14 +2132,16 @@ impl PathPolicy {
     /// [`PathPolicy::verify_confined_parent`] around the write.
     #[cfg(any(not(unix), test))]
     fn reject_symlinked_components_under_root(&self, resolved: &Path) -> HermesResult<()> {
-        let tail = resolved.strip_prefix(&self.root).map_err(|_| {
+        let resolved = strip_windows_verbatim_drive(resolved);
+        let root = strip_windows_verbatim_drive(&self.root);
+        let tail = resolved.strip_prefix(&root).map_err(|_| {
             SecurityViolation::PathEscape(format!(
                 "write target '{}' escapes workspace root '{}'",
                 resolved.display(),
-                self.root.display()
+                root.display()
             ))
         })?;
-        let mut probe = self.root.clone();
+        let mut probe = root;
         for component in tail.components() {
             let Component::Normal(name) = component else {
                 continue;
@@ -2165,6 +2168,7 @@ impl PathPolicy {
     /// still confined to the canonical workspace root.
     #[cfg(any(not(unix), test))]
     fn verify_confined_parent(&self, resolved: &Path) -> HermesResult<()> {
+        let resolved = strip_windows_verbatim_drive(resolved);
         let Some(parent) = resolved.parent() else {
             return Err(SecurityViolation::PathEscape(format!(
                 "write target '{}' has no parent",
@@ -2207,6 +2211,8 @@ impl PathPolicy {
     /// still verified as a confined directory.
     #[cfg(any(not(unix), test))]
     fn ensure_confined_parent(&self, resolved: &Path, create_parents: bool) -> HermesResult<()> {
+        let resolved = strip_windows_verbatim_drive(resolved);
+        let root = strip_windows_verbatim_drive(&self.root);
         if create_parents {
             let parent = resolved.parent().ok_or_else(|| {
                 SecurityViolation::PathEscape(format!(
@@ -2214,14 +2220,14 @@ impl PathPolicy {
                     resolved.display()
                 ))
             })?;
-            let tail = parent.strip_prefix(&self.root).map_err(|_| {
+            let tail = parent.strip_prefix(&root).map_err(|_| {
                 SecurityViolation::PathEscape(format!(
                     "write target parent '{}' escapes workspace root '{}'",
                     parent.display(),
-                    self.root.display()
+                    root.display()
                 ))
             })?;
-            let mut probe = self.root.clone();
+            let mut probe = root;
             for component in tail.components() {
                 let Component::Normal(name) = component else {
                     continue;
@@ -2244,7 +2250,7 @@ impl PathPolicy {
                 self.verify_confined_component(&probe)?;
             }
         }
-        self.verify_confined_parent(resolved)
+        self.verify_confined_parent(&resolved)
     }
 
     /// Verify one existing path component below the root is a real
@@ -2281,8 +2287,9 @@ impl PathPolicy {
     /// prevented.
     #[cfg(any(not(unix), test))]
     fn verify_renamed_target(&self, resolved: &Path) -> HermesResult<()> {
-        self.reject_symlinked_components_under_root(resolved)?;
-        let meta = std::fs::symlink_metadata(resolved)?;
+        let resolved = strip_windows_verbatim_drive(resolved);
+        self.reject_symlinked_components_under_root(&resolved)?;
+        let meta = std::fs::symlink_metadata(&resolved)?;
         if Self::metadata_is_link_or_reparse(&meta) {
             return Err(SecurityViolation::PathEscape(format!(
                 "write target '{}' is a symlink",
@@ -2297,7 +2304,7 @@ impl PathPolicy {
             ))
             .into());
         }
-        let canonical = strip_windows_verbatim_drive(&std::fs::canonicalize(resolved)?);
+        let canonical = strip_windows_verbatim_drive(&std::fs::canonicalize(&resolved)?);
         self.ensure_inside_root(&canonical).map(|_| ())
     }
 
@@ -5127,5 +5134,115 @@ mod tests {
             );
         }
         assert!(remover.join().is_ok(), "entry remover thread failed");
+    }
+
+    fn policy_with_synthetic_root(root: &str) -> PathPolicy {
+        #[cfg(unix)]
+        {
+            let directory = tempfile::tempdir()
+                .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+            let base = PathPolicy::new(directory.path())
+                .unwrap_or_else(|error| panic!("create path policy: {error}"));
+            PathPolicy {
+                root: PathBuf::from(root),
+                root_dir: std::sync::Arc::clone(&base.root_dir),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            PathPolicy {
+                root: PathBuf::from(root),
+            }
+        }
+    }
+
+    #[test]
+    fn verbatim_windows_drive_paths_stay_confined_to_the_plain_root() {
+        assert_eq!(
+            strip_windows_verbatim_drive(Path::new(r"\\?\C:\workspace\skills\a\SKILL.md")),
+            PathBuf::from(r"C:\workspace\skills\a\SKILL.md")
+        );
+        for unchanged in [
+            r"\\?\UNC\evil\share",
+            r"\\?\PhysicalDrive0",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\Harddisk0",
+        ] {
+            assert_eq!(
+                strip_windows_verbatim_drive(Path::new(unchanged)),
+                PathBuf::from(unchanged),
+                "{unchanged}"
+            );
+        }
+
+        let policy = policy_with_synthetic_root(r"C:\workspace");
+        assert_eq!(
+            policy
+                .ensure_inside_root(Path::new(r"\\?\C:\workspace/skills/a/SKILL.md"))
+                .unwrap_or_else(|error| panic!("verbatim drive path refused: {error}")),
+            PathBuf::from(r"C:\workspace/skills/a/SKILL.md")
+        );
+        policy
+            .reject_symlinked_components_under_root(Path::new(
+                r"\\?\C:\workspace/skills/a/SKILL.md",
+            ))
+            .unwrap_or_else(|error| panic!("verbatim drive components rejected: {error}"));
+
+        for escaped in [
+            r"\\?\C:\outside/secret",
+            r"\\?\UNC\evil\share",
+            r"\\?\PhysicalDrive0",
+        ] {
+            assert!(
+                matches!(
+                    policy.ensure_inside_root(Path::new(escaped)),
+                    Err(HermesError::Security(_))
+                ),
+                "verbatim escape accepted: {escaped}"
+            );
+            assert!(
+                matches!(
+                    policy.reject_symlinked_components_under_root(Path::new(escaped)),
+                    Err(HermesError::Security(_))
+                ),
+                "verbatim escape accepted by component check: {escaped}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_windows_drive_reads_and_writes_stay_confined() {
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("create temporary directory: {error}"));
+        let policy = PathPolicy::new(directory.path())
+            .unwrap_or_else(|error| panic!("create path policy: {error}"));
+        let canonical_root = strip_windows_verbatim_drive(
+            &std::fs::canonicalize(directory.path())
+                .unwrap_or_else(|error| panic!("canonicalize root: {error}")),
+        );
+        let verbatim_root = PathBuf::from(format!(r"\\?\{}", canonical_root.display()));
+        let verbatim_dir = verbatim_root.join("skills").join("a");
+        std::fs::create_dir_all(&verbatim_dir)
+            .unwrap_or_else(|error| panic!("create nested directory: {error}"));
+        let verbatim_file = verbatim_dir.join("SKILL.md");
+        policy
+            .write_atomic(&verbatim_file, b"contents", true)
+            .unwrap_or_else(|error| panic!("write verbatim drive path: {error}"));
+        let (_, resolved) = policy
+            .open_read_resolved(&verbatim_file)
+            .unwrap_or_else(|error| panic!("read verbatim drive path: {error}"));
+        assert_eq!(
+            resolved,
+            canonical_root.join("skills").join("a").join("SKILL.md")
+        );
+        assert!(matches!(
+            policy.check_read(Path::new(r"\\?\C:\outside\secret")),
+            Err(HermesError::Security(_))
+        ));
+        assert!(matches!(
+            policy.check_write(Path::new(r"\\?\UNC\evil\share\file.txt")),
+            Err(HermesError::Security(_))
+        ));
     }
 }

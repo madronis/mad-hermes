@@ -1048,7 +1048,8 @@ mod tests {
     ))]
     #[tokio::test]
     async fn exit_observation_leaves_the_leader_reapable() {
-        let mut child = Command::new("/bin/true")
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", ":"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

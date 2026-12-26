@@ -41,6 +41,12 @@ const UPSTREAM_PATHS: [&str; 4] = [
 /// string `turn_id`, never its random value.
 const TURN_ID_PLACEHOLDER: &str = "<turn-id>";
 
+/// Stable stand-in for the wall-clock stamp the gateway puts on `message.start`.
+///
+/// `turn_started_at` is epoch seconds, so a golden transcript pins that the
+/// frame carries a finite positive number, never its time-varying value.
+const TURN_STARTED_AT_PLACEHOLDER: &str = "<turn-started-at>";
+
 type ClientStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct WsFixture {
@@ -287,7 +293,9 @@ fn usage() -> Value {
 }
 
 /// Rewrite the fresh per-turn identity in a `message.start` frame to
-/// [`TURN_ID_PLACEHOLDER`] so a transcript can be compared byte for byte.
+/// [`TURN_ID_PLACEHOLDER`] and its wall-clock stamp to
+/// [`TURN_STARTED_AT_PLACEHOLDER`] so a transcript can be compared byte for
+/// byte.
 fn canonicalize_frame(frame: &mut Value) {
     if frame.get("method").and_then(Value::as_str) != Some("event") {
         return;
@@ -305,6 +313,16 @@ fn canonicalize_frame(frame: &mut Value) {
         payload.insert(
             "turn_id".to_owned(),
             Value::String(TURN_ID_PLACEHOLDER.to_owned()),
+        );
+    }
+    if payload
+        .get("turn_started_at")
+        .and_then(Value::as_f64)
+        .is_some_and(|ts| ts.is_finite() && ts > 0.0)
+    {
+        payload.insert(
+            "turn_started_at".to_owned(),
+            Value::String(TURN_STARTED_AT_PLACEHOLDER.to_owned()),
         );
     }
 }
@@ -332,6 +350,7 @@ fn upstream_events(session_id: &str, input_text: &str, reply: &str) -> Vec<Value
                 "session_id": session_id,
                 "payload": {
                     "turn_id": TURN_ID_PLACEHOLDER,
+                    "turn_started_at": TURN_STARTED_AT_PLACEHOLDER,
                     "user_text": input_text
                 }
             }
@@ -949,7 +968,8 @@ async fn prompt_submit_turn_emits_upstream_message_events_in_order() {
 }
 
 /// The public human-prompt fields a peer viewer paints before stored history
-/// catches up: prompt text, the submitter's submission id, and the turn id.
+/// catches up: prompt text, the submitter's submission id, the turn id, and
+/// when that turn started.
 #[tokio::test]
 async fn prompt_submit_start_frame_carries_peer_user_prompt_fields() {
     let mut fixture = WsFixture::connect(&["peer reply"]).await;
@@ -973,6 +993,13 @@ async fn prompt_submit_start_frame_carries_peer_user_prompt_fields() {
         payload["turn_id"].as_str().is_some_and(|id| !id.is_empty()),
         "start must stamp its turn: {start}"
     );
+    assert!(
+        payload
+            .get("turn_started_at")
+            .and_then(Value::as_f64)
+            .is_some_and(|ts| ts.is_finite() && ts > 0.0),
+        "start must stamp when its turn started: {start}"
+    );
     assert_eq!(payload["user_submission_id"], "sub-mobile-1");
     assert_eq!(payload["user_text"], "Look at these two error screenshots");
     assert!(payload.get("user_attachment_refs").is_none());
@@ -982,7 +1009,15 @@ async fn prompt_submit_start_frame_carries_peer_user_prompt_fields() {
         .as_object()
         .map_or_default(|object| object.keys().map(String::as_str).collect());
     keys.sort_unstable();
-    assert_eq!(keys, ["turn_id", "user_submission_id", "user_text"]);
+    assert_eq!(
+        keys,
+        [
+            "turn_id",
+            "turn_started_at",
+            "user_submission_id",
+            "user_text"
+        ]
+    );
 
     let events = fixture.read_events(2).await;
     assert_eq!(events[0]["params"]["type"], "message.delta");

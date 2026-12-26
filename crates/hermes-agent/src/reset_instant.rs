@@ -335,24 +335,44 @@ struct Zone {
     posix_rules: Option<PosixRules>,
 }
 
+/// Report whether a canonicalized `/etc/localtime` target lives in a tzdb tree
+/// the host controls. macOS resolves `/var` to `/private/var` and points its
+/// zoneinfo directory at a versioned `tz/<version>/` tree, so every spelling
+/// those two indirections can produce must stay trusted.
+fn is_trusted_localtime_target(path: &std::path::Path) -> bool {
+    [
+        "/usr/share/zoneinfo",
+        "/var/db/timezone/zoneinfo",
+        "/var/db/timezone/tz",
+        "/private/var/db/timezone/zoneinfo",
+        "/private/var/db/timezone/tz",
+    ]
+    .iter()
+    .any(|root| path.starts_with(std::path::Path::new(root)))
+}
+
 impl Zone {
     fn load_local() -> Option<Self> {
         let path = std::path::Path::new("/etc/localtime");
-        if !std::fs::symlink_metadata(path)
-            .ok()?
-            .file_type()
-            .is_symlink()
-        {
-            return Self::load(path);
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if !metadata.file_type().is_symlink() {
+                return Self::load(path);
+            }
+            let resolved = std::fs::canonicalize(path).ok()?;
+            if !is_trusted_localtime_target(&resolved) {
+                return None;
+            }
+            return Self::load(&resolved);
         }
-        let resolved = std::fs::canonicalize(path).ok()?;
-        let trusted = ["/usr/share/zoneinfo", "/var/db/timezone/zoneinfo"]
-            .iter()
-            .any(|root| resolved.starts_with(std::path::Path::new(root)));
-        if !trusted {
-            return None;
+        if let Ok(tz) = std::env::var("TZ") {
+            let tz = tz.trim().trim_start_matches(':');
+            if !tz.is_empty()
+                && let Some(zone) = Self::load_named(tz).or_else(|| Self::from_posix(tz))
+            {
+                return Some(zone);
+            }
         }
-        Self::load(&resolved)
+        Some(Self::fixed())
     }
 
     fn load_named(name: &str) -> Option<Self> {
@@ -370,7 +390,13 @@ impl Zone {
         {
             return None;
         }
-        Self::load(std::path::Path::new(&format!("/usr/share/zoneinfo/{name}")))
+        for zoneinfo_root in ["/usr/share/zoneinfo", "/var/db/timezone/zoneinfo"] {
+            let path = std::path::Path::new(zoneinfo_root).join(name);
+            if let Some(zone) = Self::load(&path) {
+                return Some(zone);
+            }
+        }
+        Self::builtin_posix_zone(name)
     }
 
     fn fixed() -> Self {
@@ -382,6 +408,112 @@ impl Zone {
             posix_footer: String::new(),
             posix_rules: None,
         }
+    }
+
+    /// Build a zone directly from a POSIX TZ rule string.
+    ///
+    /// The runtime uses this for the built-in table when the host has no
+    /// system tzfile (Windows). Its transition-free representation delegates
+    /// every lookup to the parsed POSIX rules, including daylight transitions.
+    fn from_posix(spec: &str) -> Option<Self> {
+        let rules = PosixRules::parse(spec)?;
+        let mut abbreviations = vec![rules.standard_name.clone()];
+        if let Some(daylight) = &rules.daylight {
+            abbreviations.push(daylight.name.clone());
+        }
+        Some(Self {
+            transitions: Vec::new(),
+            transition_types: Vec::new(),
+            offsets: vec![rules.standard_offset],
+            abbreviations,
+            posix_footer: spec.to_owned(),
+            posix_rules: Some(rules),
+        })
+    }
+
+    /// Built-in POSIX TZ rules for major IANA zones when no system tzfile exists.
+    ///
+    /// Unknown names return `None` so malformed or attacker-supplied zone
+    /// spellings still fail closed instead of guessing an offset.
+    fn builtin_posix_zone(name: &str) -> Option<Self> {
+        if let Some(suffix) = name.strip_prefix("Etc/GMT") {
+            return Self::builtin_etc_gmt_zone(suffix);
+        }
+        let spec = match name {
+            "Asia/Tokyo" => "JST-9",
+            "Asia/Seoul" => "KST-9",
+            "Asia/Shanghai" | "Asia/Taipei" => "CST-8",
+            "Asia/Hong_Kong" => "HKT-8",
+            "Asia/Singapore" | "Asia/Manila" => "SGT-8",
+            "Asia/Kolkata" | "Asia/Calcutta" => "IST-5:30",
+            "Asia/Dubai" => "GST-4",
+            "Asia/Bangkok" | "Asia/Jakarta" => "ICT-7",
+            "Asia/Karachi" => "PKT-5",
+            "Asia/Kathmandu" => "<+0545>-5:45",
+            "America/New_York" | "America/Toronto" => "EST5EDT,M3.2.0,M11.1.0",
+            "America/Chicago" => "CST6CDT,M3.2.0,M11.1.0",
+            "America/Denver" => "MST7MDT,M3.2.0,M11.1.0",
+            "America/Los_Angeles" | "America/Vancouver" => "PST8PDT,M3.2.0,M11.1.0",
+            "America/Phoenix" => "MST7",
+            "America/Anchorage" => "AKST9AKDT,M3.2.0,M11.1.0",
+            "Pacific/Honolulu" => "HST10",
+            "America/Sao_Paulo" | "America/Argentina/Buenos_Aires" => "<-03>3",
+            "America/Mexico_City" => "CST6",
+            "America/Bogota" | "America/Lima" => "<-05>5",
+            "Europe/London" => "GMT0BST,M3.5.0/1,M10.5.0",
+            "Europe/Paris" | "Europe/Berlin" | "Europe/Amsterdam" | "Europe/Zurich"
+            | "Europe/Madrid" | "Europe/Rome" | "Europe/Stockholm" | "Europe/Warsaw"
+            | "Europe/Prague" | "Europe/Vienna" | "Europe/Brussels" | "Europe/Copenhagen"
+            | "Europe/Oslo" => "CET-1CEST,M3.5.0,M10.5.0/3",
+            "Europe/Athens" | "Europe/Helsinki" | "Europe/Bucharest" | "Europe/Kyiv"
+            | "Europe/Riga" | "Europe/Tallinn" | "Europe/Vilnius" | "Europe/Sofia" => {
+                "EET-2EEST,M3.5.0/3,M10.5.0/4"
+            }
+            "Europe/Lisbon" => "WET0WEST,M3.5.0/1,M10.5.0",
+            "Europe/Moscow" => "MSK-3",
+            "Europe/Istanbul" => "<+03>-3",
+            "Australia/Sydney" | "Australia/Melbourne" => "AEST-10AEDT,M10.1.0,M4.1.0/3",
+            "Australia/Brisbane" => "AEST-10",
+            "Australia/Perth" => "AWST-8",
+            "Australia/Adelaide" => "ACST-9:30ACDT,M10.1.0,M4.1.0/3",
+            "Pacific/Auckland" => "NZST-12NZDT,M9.5.0,M4.1.0/3",
+            "Africa/Johannesburg" => "SAST-2",
+            "Africa/Lagos" => "WAT-1",
+            "Africa/Nairobi" => "EAT-3",
+            _ => return None,
+        };
+        Self::from_posix(spec)
+    }
+
+    /// Built-in `Etc/GMT+N` and `Etc/GMT-N` zones.
+    ///
+    /// IANA uses the POSIX sign convention here: `Etc/GMT+N` is UTC-N and
+    /// `Etc/GMT-N` is UTC+N, so the POSIX rule carries the same signed number.
+    fn builtin_etc_gmt_zone(suffix: &str) -> Option<Self> {
+        let (negative, digits) = match suffix.as_bytes().first()? {
+            b'+' => (false, suffix.get(1..)?),
+            b'-' => (true, suffix.get(1..)?),
+            _ => return None,
+        };
+        if digits.is_empty()
+            || digits.len() > 2
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let hours: i32 = digits.parse().ok()?;
+        if hours > 14 {
+            return None;
+        }
+        if hours == 0 {
+            return Some(Self::fixed());
+        }
+        let spec = if negative {
+            format!("GMT-{hours}")
+        } else {
+            format!("GMT{hours}")
+        };
+        Self::from_posix(&spec)
     }
 
     fn load(path: &std::path::Path) -> Option<Self> {
@@ -503,6 +635,9 @@ impl Zone {
     }
 
     fn offset_at(&self, instant: OffsetDateTime) -> Option<UtcOffset> {
+        if self.transitions.is_empty() && !self.posix_footer.is_empty() {
+            return self.footer_offset_at(instant);
+        }
         let timestamp = instant.unix_timestamp();
         let type_index = match self
             .transitions
@@ -526,7 +661,7 @@ impl Zone {
 
     fn footer_offset_at(&self, instant: OffsetDateTime) -> Option<UtcOffset> {
         if let Some(rules) = &self.posix_rules {
-            if !self.footer_is_consistent(rules) {
+            if !self.transitions.is_empty() && !self.footer_is_consistent(rules) {
                 return None;
             }
             return rules.offset_at(instant);
@@ -1767,6 +1902,33 @@ mod tests {
     }
 
     #[test]
+    fn localtime_trust_covers_every_macos_tzdb_spelling() {
+        for trusted in [
+            "/usr/share/zoneinfo/Europe/Paris",
+            "/var/db/timezone/zoneinfo/Europe/Paris",
+            "/var/db/timezone/tz/2025a.1.0/zoneinfo/Europe/Paris",
+            "/private/var/db/timezone/zoneinfo/Europe/Paris",
+            "/private/var/db/timezone/tz/2025a.1.0/zoneinfo/Europe/Paris",
+        ] {
+            assert!(
+                super::is_trusted_localtime_target(std::path::Path::new(trusted)),
+                "{trusted}"
+            );
+        }
+        for untrusted in [
+            "/etc/localtime",
+            "/tmp/zoneinfo/Europe/Paris",
+            "/usr/share/zoneinfo-evil/Europe/Paris",
+            "/var/db/timezone/tzinfo/Europe/Paris",
+        ] {
+            assert!(
+                !super::is_trusted_localtime_target(std::path::Path::new(untrusted)),
+                "{untrusted}"
+            );
+        }
+    }
+
+    #[test]
     fn dateless_clock_uses_next_occurrence_and_announced_delta_wins() {
         let text = "You've hit your weekly limit \u{b7} resets 3pm (Asia/Tokyo)";
         assert_eq!(
@@ -2027,5 +2189,61 @@ mod tests {
         let link = directory.path().join("zone-link");
         std::os::unix::fs::symlink(&path, &link).expect("symlink fixture");
         assert!(super::Zone::open_file(&link).is_none());
+    }
+
+    #[test]
+    fn builtin_posix_zones_resolve_fixed_offsets_and_dst_on_every_platform() {
+        fn instant(month: Month, day: u8) -> time::OffsetDateTime {
+            super::from_unix_nanos(epoch(2026, month, day, 12, 0, 0)).expect("valid instant")
+        }
+
+        let tokyo = super::Zone::builtin_posix_zone("Asia/Tokyo").expect("builtin Asia/Tokyo");
+        assert_eq!(
+            tokyo.offset_at(instant(Month::July, 8)),
+            Some(UtcOffset::from_hms(9, 0, 0).expect("valid offset"))
+        );
+
+        let kolkata =
+            super::Zone::builtin_posix_zone("Asia/Kolkata").expect("builtin Asia/Kolkata");
+        assert_eq!(
+            kolkata.offset_at(instant(Month::July, 8)),
+            Some(UtcOffset::from_hms(5, 30, 0).expect("valid offset"))
+        );
+
+        let new_york =
+            super::Zone::builtin_posix_zone("America/New_York").expect("builtin America/New_York");
+        assert_eq!(
+            new_york.offset_at(instant(Month::July, 8)),
+            Some(UtcOffset::from_hms(-4, 0, 0).expect("valid offset"))
+        );
+        assert_eq!(
+            new_york.offset_at(instant(Month::January, 8)),
+            Some(UtcOffset::from_hms(-5, 0, 0).expect("valid offset"))
+        );
+
+        let london =
+            super::Zone::builtin_posix_zone("Europe/London").expect("builtin Europe/London");
+        assert_eq!(
+            london.offset_at(instant(Month::July, 8)),
+            Some(UtcOffset::from_hms(1, 0, 0).expect("valid offset"))
+        );
+        assert_eq!(
+            london.offset_at(instant(Month::January, 8)),
+            Some(UtcOffset::from_hms(0, 0, 0).expect("valid offset"))
+        );
+
+        let etc_plus = super::Zone::builtin_posix_zone("Etc/GMT+5").expect("builtin Etc/GMT+5");
+        assert_eq!(
+            etc_plus.offset_at(instant(Month::July, 8)),
+            Some(UtcOffset::from_hms(-5, 0, 0).expect("valid offset"))
+        );
+        let etc_minus = super::Zone::builtin_posix_zone("Etc/GMT-5").expect("builtin Etc/GMT-5");
+        assert_eq!(
+            etc_minus.offset_at(instant(Month::July, 8)),
+            Some(UtcOffset::from_hms(5, 0, 0).expect("valid offset"))
+        );
+
+        assert!(super::Zone::builtin_posix_zone("Not/AZone").is_none());
+        assert!(super::Zone::builtin_posix_zone("Etc/GMT+15").is_none());
     }
 }

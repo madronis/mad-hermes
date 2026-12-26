@@ -6,6 +6,12 @@
 //! runs through `run`, which drives any `CompactionEngineAdapter` and folds the outcome back into
 //! the latches. `reset` returns the session to a clean slate at a session boundary.
 //!
+//! `rebase` adopts a host-resolved route policy as the baseline restored by `reset` without
+//! clearing latches or counters. Reapplying the current baseline is a no-op, preserving any
+//! provider-stated window clamp until the host adopts a different policy. The host restores durable
+//! latch state into `GuardSnapshot` and adopts the mutations carried by each `GuardDecision` back
+//! into that state.
+//!
 //! The module is pure apart from the engine call: clocks are passed in, nothing is persisted.
 
 #![forbid(unsafe_code)]
@@ -282,7 +288,18 @@ impl CompactionSession {
         self.compaction_count
     }
 
-    fn evaluate(&mut self, trigger: Trigger, now_monotonic: f64, now_wall: f64) -> GuardDecision {
+    /// Evaluate the latches for `trigger` without checking the policy threshold.
+    ///
+    /// Overflow skips the elective cooldown and rapid-refill pause, while the circuit breaker and
+    /// structural backoff still apply. Probation and recovery mutations are applied to the owned
+    /// snapshot before returning.
+    #[must_use]
+    pub fn evaluate_guard(
+        &mut self,
+        trigger: Trigger,
+        now_monotonic: f64,
+        now_wall: f64,
+    ) -> GuardDecision {
         let decision = evaluate_local(
             &self.guard_snapshot,
             now_monotonic,
@@ -306,6 +323,21 @@ impl CompactionSession {
         now_monotonic: f64,
         now_wall: f64,
     ) -> GuardDecision {
+        self.before_request_with_trigger(request_tokens, Trigger::PreApi, now_monotonic, now_wall)
+    }
+
+    /// Check the policy threshold, then evaluate the latches for `trigger`.
+    ///
+    /// An overflow recheck bypasses the elective cooldown, never the circuit breaker or structural
+    /// backoff. Every other trigger retains the ordinary automatic-admission behavior.
+    #[must_use]
+    pub fn before_request_with_trigger(
+        &mut self,
+        request_tokens: usize,
+        trigger: Trigger,
+        now_monotonic: f64,
+        now_wall: f64,
+    ) -> GuardDecision {
         self.last_prompt_tokens = request_tokens;
         if !self.policy.enabled {
             return blocked_decision("disabled");
@@ -313,7 +345,7 @@ impl CompactionSession {
         if request_tokens < self.policy.threshold {
             return blocked_decision("below_threshold");
         }
-        self.evaluate(Trigger::PreApi, now_monotonic, now_wall)
+        self.evaluate_guard(trigger, now_monotonic, now_wall)
     }
 
     /// The provider rejected `request_tokens` as too long. Learn any window it states (never
@@ -333,7 +365,7 @@ impl CompactionSession {
         if !self.policy.enabled {
             return (self.policy.clone(), blocked_decision("disabled"));
         }
-        let decision = self.evaluate(Trigger::Overflow, now_monotonic, now_wall);
+        let decision = self.evaluate_guard(Trigger::Overflow, now_monotonic, now_wall);
         (self.policy.clone(), decision)
     }
 
@@ -492,6 +524,18 @@ impl CompactionSession {
         }
     }
 
+    /// Adopt a host-resolved policy as the baseline restored by `reset`.
+    ///
+    /// This is a no-op when `policy` is already the baseline, so an unadopted provider-stated
+    /// window clamp survives. Latches and counters are never changed by a rebase.
+    pub fn rebase(&mut self, policy: CompactionPolicy) {
+        if policy == self.initial_policy {
+            return;
+        }
+        self.initial_policy = policy.clone();
+        self.policy = policy;
+    }
+
     /// Forget everything this session learned: latches, counters, and any stated window.
     pub fn reset(&mut self) {
         self.policy = self.initial_policy.clone();
@@ -511,7 +555,9 @@ mod tests {
         CompactionEngineAdapter, CompactionOutcome, CompactionPolicy, CompactionReport,
         CompactionSession, EngineResult, MANUAL_MIN_MESSAGES, SUMMARY_FAILURE_COOLDOWN_SECONDS,
     };
-    use crate::compaction::guard::{GuardDecision, GuardSnapshot, Trigger, is_tripped};
+    use crate::compaction::guard::{
+        GuardDecision, GuardSnapshot, INEFFECTIVE_BREAKER_STRIKES, Trigger, is_tripped,
+    };
     use hermes_core::Message;
 
     const WINDOWS: [usize; 6] = [8_000, 64_000, 200_000, 512_000, 1_000_000, 2_000_000];
@@ -802,6 +848,107 @@ mod tests {
                 assert_eq!(overflow.reason, None);
             }
         }
+    }
+
+    #[test]
+    fn evaluate_guard_overflow_skips_elective_latches_but_not_the_circuit_breaker() {
+        let mut session = CompactionSession::new(test_policy(200_000, true));
+        session.guard_snapshot = GuardSnapshot {
+            summary_failure_cooldown_until: 20.0,
+            refill_tripped: true,
+            ..GuardSnapshot::default()
+        };
+        let elective = session.evaluate_guard(Trigger::PreApi, 10.0, 100.0);
+        assert!(!elective.allow);
+        assert_eq!(elective.reason.as_deref(), Some("cooldown:10"));
+
+        let overflow = session.evaluate_guard(Trigger::Overflow, 10.0, 100.0);
+        assert!(overflow.allow);
+        assert_eq!(overflow.reason, None);
+
+        session.guard_snapshot.ineffective_count = INEFFECTIVE_BREAKER_STRIKES;
+        let blocked = session.evaluate_guard(Trigger::Overflow, 10.0, 100.0);
+        assert!(!blocked.allow);
+        assert_eq!(blocked.reason.as_deref(), Some("ineffective"));
+        assert_eq!(blocked.new_recovery_deadline, Some(700.0));
+        assert_eq!(session.guard_snapshot.anti_thrash_recovery_deadline, 700.0);
+    }
+
+    #[test]
+    fn overflow_request_recheck_enforces_threshold_and_skips_elective_cooldown() {
+        let policy = test_policy(200_000, true);
+        let threshold = policy.threshold;
+        let mut session = CompactionSession::new(policy);
+        session.guard_snapshot.summary_failure_cooldown_until = 20.0;
+
+        let below = session.before_request_with_trigger(
+            threshold.saturating_sub(1),
+            Trigger::Overflow,
+            10.0,
+            100.0,
+        );
+        assert!(!below.allow);
+        assert_eq!(below.reason.as_deref(), Some("below_threshold"));
+        assert_eq!(session.last_prompt_tokens, threshold.saturating_sub(1));
+
+        let elective = session.before_request_with_trigger(threshold, Trigger::PreApi, 10.0, 100.0);
+        assert!(!elective.allow);
+        assert_eq!(elective.reason.as_deref(), Some("cooldown:10"));
+
+        let overflow =
+            session.before_request_with_trigger(threshold, Trigger::Overflow, 10.0, 100.0);
+        assert!(overflow.allow);
+        assert_eq!(overflow.reason, None);
+        assert_eq!(session.last_prompt_tokens, threshold);
+
+        let mut disabled = CompactionSession::new(test_policy(200_000, false));
+        let decision =
+            disabled.before_request_with_trigger(usize::MAX, Trigger::Overflow, 10.0, 100.0);
+        assert!(!decision.allow);
+        assert_eq!(decision.reason.as_deref(), Some("disabled"));
+    }
+
+    #[test]
+    fn rebase_preserves_unadopted_clamps_and_latches() {
+        let initial = test_policy(200_000, true);
+        let mut session = CompactionSession::new(initial.clone());
+        session.guard_snapshot = GuardSnapshot {
+            summary_failure_cooldown_until: 20.0,
+            structural_no_op_backoff_until: 30.0,
+            ineffective_count: 1,
+            refill_tripped: true,
+            ..GuardSnapshot::default()
+        };
+        session.compaction_count = 3;
+        let (clamped, _) = session.on_overflow(
+            "maximum context length is 100000 tokens",
+            1_000_000,
+            10.0,
+            100.0,
+        );
+        assert_eq!(clamped.context_length, 100_000);
+        let latched = session.guard_snapshot;
+
+        session.rebase(initial.clone());
+        assert_eq!(session.initial_policy(), &initial);
+        assert_eq!(session.policy(), &clamped);
+        assert_eq!(session.guard_snapshot, latched);
+        assert_eq!(session.last_prompt_tokens, 1_000_000);
+        assert_eq!(session.compaction_count, 3);
+
+        let updated = test_policy(400_000, true);
+        session.rebase(updated.clone());
+        assert_eq!(session.initial_policy(), &updated);
+        assert_eq!(session.policy(), &updated);
+        assert_eq!(session.guard_snapshot, latched);
+        assert_eq!(session.last_prompt_tokens, 1_000_000);
+        assert_eq!(session.compaction_count, 3);
+
+        session.reset();
+        assert_eq!(session.policy(), &updated);
+        assert_eq!(session.guard_snapshot, GuardSnapshot::default());
+        assert_eq!(session.last_prompt_tokens, 0);
+        assert_eq!(session.compaction_count, 0);
     }
 
     #[test]

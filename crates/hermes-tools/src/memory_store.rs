@@ -14,6 +14,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hermes_core::{HermesError, HermesHome, HermesResult};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Separator written between memory entries.
@@ -88,6 +89,78 @@ impl From<MemoryTarget> for String {
     fn from(target: MemoryTarget) -> Self {
         target.as_str().to_owned()
     }
+}
+
+/// Coerce one staged payload field to text without failing.
+///
+/// Legacy or malformed pending records may hold a list, boolean, number, or
+/// object where the gate expects a string.  Converting every JSON shape keeps
+/// one bad record from breaking the review queue: `null` and absent values
+/// become empty text, arrays join their coerced items with newlines, booleans
+/// and numbers use their JSON spelling, and objects use their JSON text.
+#[must_use]
+pub fn coerce_staged_text(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| coerce_staged_text(Some(item)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::Object(_) => value.to_string(),
+    }
+}
+
+/// Whether a staged JSON value is empty or falsy for content fallback.
+fn staged_value_is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(flag) => !flag,
+        Value::Number(number) => number.as_f64().is_none_or(|value| value == 0.0),
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+    }
+}
+
+/// The staged operation's replacement content: `content` when present and
+/// non-empty, otherwise the `new_text` alias, coerced to text.
+pub(crate) fn staged_raw_content(operation: &Value) -> String {
+    match operation.get("content") {
+        Some(value) if !staged_value_is_empty(value) => coerce_staged_text(Some(value)),
+        _ => coerce_staged_text(operation.get("new_text")),
+    }
+}
+
+/// One staged memory operation resolved into review terms.
+///
+/// `before` is the whole entry the operation starts from (`None` for an add),
+/// `after` is the whole entry it leaves behind (`None` for a remove), and
+/// `pinned`/`stale` report whether the entry it was pinned to is still current.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMemoryOpPreview {
+    /// Operation name (`add`, `patch`, `replace`, `remove`, or legacy token).
+    pub action: String,
+    /// Memory target the operation applies to.
+    pub target: String,
+    /// Whole entry before the operation, if any.
+    pub before: Option<String>,
+    /// Whole entry after the operation, if any.
+    pub after: Option<String>,
+    /// Search span or selector carried by the staged operation.
+    pub old_text: Option<String>,
+    /// Replacement span or added content carried by the staged operation.
+    pub new_text: Option<String>,
+    /// Whether the operation names a pinned `matched_entry`.
+    pub pinned: bool,
+    /// Whether the pinned entry is no longer present in the working copy.
+    pub stale: bool,
 }
 
 /// Normalize text exactly as universal-newline disk decoding would.
@@ -378,6 +451,188 @@ impl MemoryStore {
             "target": target.as_str(),
             "matched_entry": matched_entry,
         })
+    }
+
+    /// Resolve a staged pending record's operations against live entries for review.
+    ///
+    /// `operations` is the write-approval payload's operation list (one
+    /// operation for a single write).  `live_cache` maps a target to its
+    /// untouched committed entries and is shared across the records of one
+    /// review list; each call still previews against a private working copy, so
+    /// a batch's later patch sees the entry an earlier patch produces.
+    /// Malformed legacy payloads are coerced, never raised: one bad record
+    /// cannot break the list.
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    pub fn preview_pending_operations(
+        &self,
+        target: &str,
+        operations: &[Value],
+        live_cache: &mut std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Vec<PendingMemoryOpPreview> {
+        let singleton = operations.len() == 1;
+        let mut working: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut previewed = Vec::with_capacity(operations.len());
+        for raw_operation in operations {
+            let raw_target = coerce_staged_text(raw_operation.get("target"));
+            let op_target = if raw_target.is_empty() {
+                target.to_owned()
+            } else {
+                raw_target
+            };
+            live_cache
+                .entry(op_target.clone())
+                .or_insert_with(|| self.entries_for(&op_target).unwrap_or_default());
+            let entries = working
+                .entry(op_target.clone())
+                .or_insert_with(|| live_cache.get(&op_target).cloned().unwrap_or_default());
+            let action = coerce_staged_text(raw_operation.get("action"));
+            // A `matched_entry` pin is valid only when it is a non-empty string.
+            // Non-string or empty values are never coerced into a synthetic pin.
+            let matched = raw_operation
+                .get("matched_entry")
+                .and_then(Value::as_str)
+                .filter(|entry| !entry.is_empty())
+                .unwrap_or("")
+                .to_owned();
+            let raw_old = raw_operation.get("old_text");
+            let old_text = coerce_staged_text(raw_old);
+            let old_text_field = match raw_old {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(old_text.clone()),
+            };
+            let raw_content = staged_raw_content(raw_operation);
+            let pinned = !matched.is_empty();
+            let idx = if pinned {
+                entries.iter().position(|entry| entry == &matched)
+            } else {
+                None
+            };
+            let stale = pinned && idx.is_none();
+            let preview = if action == "add" {
+                let mut content = raw_content.trim().to_owned();
+                if singleton {
+                    content = disk_text(&content);
+                }
+                if !content.is_empty() && !entries.iter().any(|entry| entry == &content) {
+                    entries.push(content.clone());
+                }
+                PendingMemoryOpPreview {
+                    action,
+                    target: op_target,
+                    before: None,
+                    after: Some(content.clone()),
+                    old_text: None,
+                    new_text: Some(content),
+                    pinned: true,
+                    stale: false,
+                }
+            } else if matches!(action.as_str(), "remove" | "delete") {
+                if let Some(index) = idx
+                    && index < entries.len()
+                {
+                    entries.remove(index);
+                }
+                let before = if matched.is_empty() {
+                    old_text_field.clone()
+                } else {
+                    Some(matched)
+                };
+                PendingMemoryOpPreview {
+                    action,
+                    target: op_target,
+                    before,
+                    after: None,
+                    old_text: old_text_field,
+                    new_text: None,
+                    pinned,
+                    stale,
+                }
+            } else if action == "replace" {
+                let mut content = raw_content.trim().to_owned();
+                if singleton {
+                    content = disk_text(&content);
+                }
+                if let Some(index) = idx
+                    && !content.is_empty()
+                    && let Some(slot) = entries.get_mut(index)
+                {
+                    slot.clone_from(&content);
+                }
+                let before = if matched.is_empty() {
+                    old_text_field.clone()
+                } else {
+                    Some(matched)
+                };
+                PendingMemoryOpPreview {
+                    action,
+                    target: op_target,
+                    before,
+                    after: Some(content.clone()),
+                    old_text: old_text_field,
+                    new_text: Some(content),
+                    pinned,
+                    stale,
+                }
+            } else if action == "patch" {
+                let unique_span = !matched.is_empty()
+                    && !old_text.is_empty()
+                    && span_occurrences(&matched, &old_text) == 1;
+                let after = if unique_span {
+                    let mut after = matched.replacen(old_text.as_str(), raw_content.as_str(), 1);
+                    if singleton {
+                        after = disk_text(after.trim());
+                    }
+                    after
+                } else if matched.is_empty() {
+                    raw_content.clone()
+                } else {
+                    matched.clone()
+                };
+                if let Some(index) = idx
+                    && unique_span
+                    && let Some(slot) = entries.get_mut(index)
+                {
+                    slot.clone_from(&after);
+                }
+                let before = Some(if matched.is_empty() {
+                    old_text.clone()
+                } else {
+                    matched.clone()
+                });
+                PendingMemoryOpPreview {
+                    action,
+                    target: op_target,
+                    before,
+                    after: Some(after),
+                    old_text: Some(old_text),
+                    new_text: Some(raw_content),
+                    pinned,
+                    stale,
+                }
+            } else {
+                let has_content = !raw_content.is_empty();
+                let before = if matched.is_empty() {
+                    raw_content.clone()
+                } else {
+                    matched
+                };
+                let after = has_content.then_some(raw_content.clone());
+                let new_text = has_content.then_some(raw_content);
+                PendingMemoryOpPreview {
+                    action,
+                    target: op_target,
+                    before: Some(before),
+                    after,
+                    old_text: old_text_field,
+                    new_text,
+                    pinned,
+                    stale,
+                }
+            };
+            previewed.push(preview);
+        }
+        previewed
     }
 
     fn add_result(&mut self, target: &str, content: &str) -> HermesResult<Value> {
@@ -2057,5 +2312,241 @@ mod tests {
             direct.entries_for("memory").unwrap(),
             vec!["short".to_owned()]
         );
+    }
+
+    #[test]
+    fn preview_pending_operations_previews_every_action_and_flags_pins() {
+        let mut store = store();
+        let first = "Deploys go through make ship on staging";
+        let second = "The staging DB is pg-staging-2";
+        assert!(success(&store.add("memory", first)));
+        assert!(success(&store.add("memory", second)));
+        let mut live = std::collections::BTreeMap::new();
+        let operations = vec![
+            json!({
+                "action": "patch",
+                "old_text": "make ship",
+                "content": "make deploy",
+                "matched_entry": first
+            }),
+            json!({
+                "action": "patch",
+                "old_text": "on staging",
+                "content": "on prod",
+                "matched_entry": "Deploys go through make deploy on staging"
+            }),
+            json!({"action": "add", "content": "  Releases are cut on Fridays  "}),
+            json!({
+                "action": "remove",
+                "old_text": "staging DB",
+                "matched_entry": second
+            }),
+            json!({
+                "action": "replace",
+                "old_text": "make deploy",
+                "content": "Deploys are released on prod",
+                "matched_entry": "Deploys go through make deploy on prod"
+            }),
+        ];
+        let preview = store.preview_pending_operations("memory", &operations, &mut live);
+        assert_eq!(preview.len(), 5);
+        assert_eq!(preview[0].before.as_deref(), Some(first));
+        assert_eq!(
+            preview[0].after.as_deref(),
+            Some("Deploys go through make deploy on staging")
+        );
+        assert_eq!(preview[0].old_text.as_deref(), Some("make ship"));
+        assert_eq!(preview[0].new_text.as_deref(), Some("make deploy"));
+        assert!(preview[0].pinned && !preview[0].stale);
+        assert_eq!(preview[0].target, "memory");
+
+        // Operation 2 sees the working entry operation 1 produced.
+        assert_eq!(
+            preview[1].before.as_deref(),
+            Some("Deploys go through make deploy on staging")
+        );
+        assert_eq!(
+            preview[1].after.as_deref(),
+            Some("Deploys go through make deploy on prod")
+        );
+        assert!(preview[1].pinned && !preview[1].stale);
+
+        assert_eq!(preview[2].before, None);
+        assert_eq!(
+            preview[2].after.as_deref(),
+            Some("Releases are cut on Fridays")
+        );
+        assert!(preview[2].pinned && !preview[2].stale);
+
+        assert_eq!(preview[3].before.as_deref(), Some(second));
+        assert_eq!(preview[3].after, None);
+        assert_eq!(preview[3].old_text.as_deref(), Some("staging DB"));
+        assert_eq!(preview[3].new_text, None);
+        assert!(preview[3].pinned && !preview[3].stale);
+
+        assert_eq!(
+            preview[4].before.as_deref(),
+            Some("Deploys go through make deploy on prod")
+        );
+        assert_eq!(
+            preview[4].after.as_deref(),
+            Some("Deploys are released on prod")
+        );
+        assert!(preview[4].pinned && !preview[4].stale);
+
+        // Previews never mutate the committed store.
+        assert_eq!(
+            store.entries_for("memory").unwrap(),
+            vec![first.to_owned(), second.to_owned()]
+        );
+
+        // A pinned entry that changed on disk previews as stale.
+        let stale = store.preview_pending_operations(
+            "memory",
+            &[json!({
+                "action": "patch",
+                "old_text": "make ship",
+                "content": "make deploy",
+                "matched_entry": "Deploys go through make ship"
+            })],
+            &mut live,
+        );
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].pinned && stale[0].stale);
+        assert_eq!(
+            stale[0].before.as_deref(),
+            Some("Deploys go through make ship")
+        );
+        assert_eq!(
+            stale[0].after.as_deref(),
+            Some("Deploys go through make deploy")
+        );
+
+        // A legacy record without a pinned entry names only its search span.
+        let unpinned = store.preview_pending_operations(
+            "memory",
+            &[json!({"action": "remove", "old_text": "staging DB"})],
+            &mut live,
+        );
+        assert!(!unpinned[0].pinned && !unpinned[0].stale);
+        assert_eq!(unpinned[0].before.as_deref(), Some("staging DB"));
+        assert_eq!(unpinned[0].old_text.as_deref(), Some("staging DB"));
+        assert_eq!(unpinned[0].after, None);
+        assert_eq!(unpinned[0].new_text, None);
+
+        // Overlapping spans are ambiguous, so the preview keeps the entry intact.
+        let overlapping = store.preview_pending_operations(
+            "memory",
+            &[json!({
+                "action": "patch",
+                "old_text": "00",
+                "content": "99",
+                "matched_entry": "Build id 1000"
+            })],
+            &mut live,
+        );
+        assert_eq!(overlapping[0].after.as_deref(), Some("Build id 1000"));
+    }
+
+    #[test]
+    fn preview_pending_operations_singleton_add_normalizes_newlines() {
+        let store = store();
+        let mut live = std::collections::BTreeMap::new();
+        let preview = store.preview_pending_operations(
+            "memory",
+            &[json!({"action": "add", "content": "  tea\r\nhot  "})],
+            &mut live,
+        );
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].before, None);
+        assert_eq!(preview[0].after.as_deref(), Some("tea\nhot"));
+        assert_eq!(preview[0].new_text.as_deref(), Some("tea\nhot"));
+        assert_eq!(preview[0].old_text, None);
+        assert!(preview[0].pinned && !preview[0].stale);
+    }
+
+    #[test]
+    fn preview_pending_operations_rejects_non_string_matched_entry_pins() {
+        let mut store = store();
+        assert!(success(&store.add("memory", "keep")));
+        let mut live = std::collections::BTreeMap::new();
+        for matched in [
+            json!(["delete"]),
+            json!({"entry": "keep"}),
+            json!(7),
+            json!(true),
+            json!(""),
+        ] {
+            let preview = store.preview_pending_operations(
+                "memory",
+                &[json!({
+                    "action": "remove",
+                    "old_text": "keep",
+                    "matched_entry": matched,
+                })],
+                &mut live,
+            );
+            assert_eq!(preview.len(), 1);
+            assert!(!preview[0].pinned, "matched_entry {matched} must not pin");
+            assert!(!preview[0].stale);
+            assert_eq!(preview[0].before.as_deref(), Some("keep"));
+            assert_eq!(preview[0].after, None);
+        }
+        let preview = store.preview_pending_operations(
+            "memory",
+            &[json!({"action": "remove", "old_text": "keep", "matched_entry": "keep"})],
+            &mut live,
+        );
+        assert!(preview[0].pinned && !preview[0].stale);
+        assert_eq!(preview[0].before.as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn preview_pending_operations_coerces_malformed_payloads_without_panicking() {
+        let mut store = store();
+        assert!(success(&store.add("memory", "entry")));
+        let mut live = std::collections::BTreeMap::new();
+        let operations = vec![
+            json!({"action": ["add"], "target": 7, "content": ["tea", 3, null]}),
+            json!({
+                "action": {"weird": true},
+                "matched_entry": ["entry"],
+                "old_text": 9,
+                "content": ["tea", 1]
+            }),
+            json!("not-an-object"),
+        ];
+        let preview = store.preview_pending_operations("memory", &operations, &mut live);
+        assert_eq!(preview.len(), 3);
+        assert_eq!(preview[0].action, "add");
+        assert_eq!(preview[0].target, "7");
+        assert_eq!(preview[0].after.as_deref(), Some("tea\n3"));
+        assert_eq!(preview[1].action, "{\"weird\":true}");
+        assert_eq!(preview[1].before.as_deref(), Some("tea\n1"));
+        assert_eq!(preview[1].old_text.as_deref(), Some("9"));
+        assert_eq!(preview[1].after.as_deref(), Some("tea\n1"));
+        assert!(!preview[1].pinned && !preview[1].stale);
+        assert_eq!(preview[2].action, "");
+        assert_eq!(preview[2].target, "memory");
+        assert_eq!(preview[2].before.as_deref(), Some(""));
+        assert_eq!(preview[2].after, None);
+        assert_eq!(preview[2].old_text, None);
+        assert_eq!(preview[2].new_text, None);
+        assert!(!preview[2].pinned && !preview[2].stale);
+    }
+
+    #[test]
+    fn coerce_staged_text_covers_every_json_shape() {
+        assert_eq!(coerce_staged_text(None), "");
+        assert_eq!(coerce_staged_text(Some(&Value::Null)), "");
+        assert_eq!(coerce_staged_text(Some(&json!("text"))), "text");
+        assert_eq!(
+            coerce_staged_text(Some(&json!(["a", 1, null, true]))),
+            "a\n1\n\ntrue"
+        );
+        assert_eq!(coerce_staged_text(Some(&json!(true))), "true");
+        assert_eq!(coerce_staged_text(Some(&json!(false))), "false");
+        assert_eq!(coerce_staged_text(Some(&json!(42))), "42");
+        assert_eq!(coerce_staged_text(Some(&json!({"a": 1}))), "{\"a\":1}");
     }
 }

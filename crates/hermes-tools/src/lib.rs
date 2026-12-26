@@ -24,6 +24,8 @@ pub mod mcp;
 pub mod mcp_discovery;
 pub mod mcp_oauth;
 pub mod memory_store;
+/// File-backed pending memory write storage, previews, and approval.
+pub mod pending_memory;
 pub mod registry;
 pub mod result_framing;
 pub mod routine_offer;
@@ -56,6 +58,7 @@ pub use mcp::*;
 pub use mcp_discovery::*;
 pub use mcp_oauth::*;
 pub use memory_store::*;
+pub use pending_memory::*;
 pub use registry::*;
 pub use result_framing::*;
 pub use routine_offer::*;

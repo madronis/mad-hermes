@@ -907,7 +907,7 @@ async fn run_prompt_task(
 
 type AcpError = (i64, &'static str);
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     value: &Value,
     agent: &Arc<dyn GatewayAgent>,
@@ -922,6 +922,45 @@ async fn handle_request(
     secrets: Option<&Arc<SecretScope>>,
     tasks: &mut JoinSet<()>,
     initialized: &mut bool,
+) -> Option<Value> {
+    handle_request_with_control_timeout(
+        value,
+        agent,
+        sessions,
+        pending_sessions,
+        created_sessions_total,
+        active_sessions,
+        controls,
+        control_slots,
+        cancel_slots,
+        outgoing,
+        secrets,
+        tasks,
+        initialized,
+        ACP_CONTROL_OP_TIMEOUT,
+    )
+    .await
+}
+
+/// `control_op_timeout` bounds only `session/new` creation. Production entry
+/// points always pass `ACP_CONTROL_OP_TIMEOUT`; the parameter exists so a test
+/// can wait out a slow panic hook without changing that production budget.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn handle_request_with_control_timeout(
+    value: &Value,
+    agent: &Arc<dyn GatewayAgent>,
+    sessions: &Arc<Mutex<HashSet<SessionId>>>,
+    pending_sessions: &PendingSessions,
+    created_sessions_total: &mut usize,
+    active_sessions: &ActiveSessions,
+    controls: &Arc<TurnControls>,
+    control_slots: &ControlSlots,
+    cancel_slots: &CancelSlots,
+    outgoing: &mpsc::Sender<Value>,
+    secrets: Option<&Arc<SecretScope>>,
+    tasks: &mut JoinSet<()>,
+    initialized: &mut bool,
+    control_op_timeout: Duration,
 ) -> Option<Value> {
     let secret_ref = secrets.map(Arc::as_ref);
     let id = value.get("id").cloned();
@@ -1006,6 +1045,7 @@ async fn handle_request(
                 response_id,
                 has_response_id,
                 secrets,
+                control_op_timeout,
             )
             .await
         }
@@ -1250,6 +1290,7 @@ async fn handle_new_session(
     response_id: Value,
     has_response_id: bool,
     secrets: Option<&Arc<SecretScope>>,
+    control_op_timeout: Duration,
 ) -> Option<Value> {
     let secret_ref = secrets.map(Arc::as_ref);
     if !initialized {
@@ -1317,13 +1358,14 @@ async fn handle_new_session(
         }
     };
     let abandoned = Arc::new(AtomicBool::new(false));
-    match create_session_bounded(
+    match create_session_bounded_with_timeout(
         agent,
         &session_id,
         control_slots,
         &abandoned,
         CreateFailureCleanup::DeleteUncommitted,
         secrets,
+        control_op_timeout,
     )
     .await
     {
@@ -2771,6 +2813,7 @@ mod tests {
         tasks: JoinSet<()>,
         initialized: bool,
         secrets: Option<Arc<SecretScope>>,
+        control_op_timeout: Duration,
     }
 
     impl AcpTestContext {
@@ -2790,6 +2833,7 @@ mod tests {
                 tasks: JoinSet::new(),
                 initialized: false,
                 secrets: None,
+                control_op_timeout: ACP_CONTROL_OP_TIMEOUT,
             }
         }
 
@@ -2806,7 +2850,7 @@ mod tests {
         }
 
         async fn request_value(&mut self, request: Value) -> Option<Value> {
-            handle_request(
+            handle_request_with_control_timeout(
                 &request,
                 &self.agent,
                 &self.sessions,
@@ -2820,6 +2864,7 @@ mod tests {
                 self.secrets.as_ref(),
                 &mut self.tasks,
                 &mut self.initialized,
+                self.control_op_timeout,
             )
             .await
         }
@@ -3697,6 +3742,7 @@ mod tests {
                 json!(id),
                 true,
                 None,
+                ACP_CONTROL_OP_TIMEOUT,
             )
             .await
             .unwrap();
@@ -6177,6 +6223,10 @@ mod tests {
         let backend: Arc<dyn GatewayAgent> = agent.clone();
         let mut context = AcpTestContext::new(backend);
         context.initialized = true;
+        // A cold debug binary can spend longer than the production budget inside
+        // the panic hook when `RUST_BACKTRACE=1` forces symbolication, so this
+        // test must wait for the unwind instead of racing it.
+        context.control_op_timeout = Duration::from_secs(30);
 
         let failed = context
             .request(Some(1), "session/new", json!({}))
@@ -6232,9 +6282,10 @@ mod tests {
         // Releasing the stalled creation lets it persist and unwind after
         // the caller already gave up; the supervisor must still join the
         // panicked task and run the bounded stop-and-delete cleanup under
-        // the same control permit.
+        // the same control permit. The generous bound tolerates a slow first
+        // unwind on a cold debug binary.
         agent.release_create.store(true, Ordering::Release);
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while agent.stopped.lock().unwrap().is_empty()
                 || context.control_slots.available_permits() != MAX_ACP_CONTROL_WORKERS
             {

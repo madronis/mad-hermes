@@ -7,6 +7,7 @@ pub mod guard;
 pub mod policy;
 pub mod row_kinds;
 pub mod session;
+pub mod skills;
 
 pub use cut_plan::{
     CutWindow, align_boundary_backward, align_boundary_forward, find_last_assistant,
@@ -29,4 +30,13 @@ pub use row_kinds::{
 pub use session::{
     CompactionEngineAdapter, CompactionOutcome, CompactionReport, CompactionSession, EngineResult,
     MANUAL_MIN_MESSAGES, SUMMARY_FAILURE_COOLDOWN_SECONDS,
+};
+pub use skills::{
+    LEAN_RECOVERY_HEADING, LEAN_SESSION_LOG_HEADING, LEAN_TAIL_CAP_TOKENS, LEAN_TAIL_FLOOR_TOKENS,
+    LEAN_USER_MESSAGE_MAX_CHARS, LEAN_USER_MESSAGES_BUDGET_CHARS, LEAN_USER_MESSAGES_HEADING,
+    PRUNED_SKILLS_SECTION_HEADING, SKILL_PRUNE_RECENT_WINDOW, SKILL_PRUNED_MARKER_PREFIX,
+    SkillViewCall, TAIL_MAX_CONTEXT_FRACTION, build_recovery_footer, collect_ghosted_skill_names,
+    collect_protected_skill_names, extract_pruned_skill_names, extract_scaffold_skill_names,
+    is_demoted_stub, is_skill_view_failed, reinject_pruned_skill_markers, skill_pruned_marker,
+    skill_view_call_sites, skill_view_calls, skill_view_names_by_call_id,
 };

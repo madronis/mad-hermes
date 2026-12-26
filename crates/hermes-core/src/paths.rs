@@ -906,6 +906,385 @@ pub fn open_regular_nofollow(
     Ok(Some((file, fmeta)))
 }
 
+/// A directory descriptor opened without following a symbolic link.
+///
+/// Every child open, stat, directory listing, and unlink is performed relative
+/// to this pinned descriptor with `openat` / `fstatat` / `unlinkat` and
+/// `O_NOFOLLOW`, so a concurrently swapped path component can never redirect an
+/// operation outside the opened directory.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct PinnedDirectory {
+    fd: rustix::fd::OwnedFd,
+}
+
+/// Monotonic sequence that keeps concurrent quarantine file names unique.
+#[cfg(unix)]
+static QUARANTINE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
+impl PinnedDirectory {
+    /// Open `path` as a directory without following a final symbolic link.
+    ///
+    /// Returns `None` when the path is missing, a symbolic link, a
+    /// non-directory, or unreadable. The open uses
+    /// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, so symbolic links fail closed.
+    #[must_use]
+    pub fn open_nofollow(path: &Path) -> Option<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        Some(Self { fd })
+    }
+
+    /// Open a single child directory relative to this pinned descriptor.
+    ///
+    /// Returns `None` when the child is missing, a symbolic link, a
+    /// non-directory, or unreadable.
+    #[must_use]
+    pub fn open_subdirectory_nofollow(&self, name: &str) -> Option<Self> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        Some(Self { fd })
+    }
+
+    /// List up to `max_entries` UTF-8 entry names from the pinned directory.
+    ///
+    /// Scanning stops after `max_entries` non-dot entries are observed so a
+    /// hostile directory can never force unbounded work. `.` and `..` are
+    /// skipped, and non-UTF-8 names count toward the bound but are omitted from
+    /// the returned list.
+    #[must_use]
+    pub fn entry_names_bounded(&self, max_entries: usize) -> Vec<String> {
+        use std::os::fd::AsFd as _;
+
+        use rustix::fs::{Dir, Mode, OFlags, openat};
+
+        let Ok(scan_fd) = openat(
+            &self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return Vec::new();
+        };
+        let Ok(mut entries) = Dir::read_from(scan_fd.as_fd()) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        let mut inspected = 0_usize;
+        while inspected < max_entries {
+            let Some(entry) = entries.read() else {
+                break;
+            };
+            let Ok(entry) = entry else {
+                break;
+            };
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            inspected = inspected.saturating_add(1);
+            if let Ok(name) = std::str::from_utf8(bytes) {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
+    /// Whether `name` names a regular, non-symlink file in the pinned directory.
+    ///
+    /// The check uses `fstatat(..., AT_SYMLINK_NOFOLLOW)` through the pinned
+    /// descriptor, so symbolic links, directories, and special files all report
+    /// `false`.
+    #[must_use]
+    pub fn is_regular_file(&self, name: &str) -> bool {
+        use rustix::fs::{AtFlags, FileType, statat};
+
+        statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
+    }
+
+    /// Read a regular file relative to the pinned directory with a hard byte cap.
+    ///
+    /// The child is opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+    /// and its opened descriptor is verified to be a regular file, so a symbolic
+    /// link, FIFO, device, or directory is refused without blocking. Returns
+    /// `None` when the file is missing, not regular, or larger than `max_bytes`.
+    #[must_use]
+    pub fn read_regular_file_bounded(&self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let file = std::fs::File::from(fd);
+        let metadata = file.metadata().ok()?;
+        if !metadata.file_type().is_file() {
+            return None;
+        }
+        let declared_len = usize::try_from(metadata.len()).ok()?;
+        if declared_len > max_bytes {
+            return None;
+        }
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut bytes = Vec::with_capacity(declared_len.min(1024));
+        file.take(limit).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > max_bytes {
+            return None;
+        }
+        Some(bytes)
+    }
+
+    /// Unlink a regular file relative to the pinned directory when its bytes match.
+    ///
+    /// When `expected_bytes` is `Some`, the entry is claimed atomically with
+    /// `renameat(dir_fd, name, dir_fd, quarantine_name)` inside the same pinned
+    /// directory, where `quarantine_name` is a unique dot-prefixed name that no
+    /// record scan will ever match. Only after the entry has been claimed
+    /// exclusively is the quarantine entry opened with
+    /// `O_NOFOLLOW | O_NONBLOCK`, verified to be a regular file no larger than
+    /// `max_bytes`, and compared byte-for-byte against `expected_bytes`. On a
+    /// match the quarantine entry is unlinked. On a mismatch or a failed
+    /// verification the entry is restored to `name` without clobbering a newer
+    /// entry that may have taken its place, and `Ok(false)` is returned.
+    /// Because the rename claim happens before the content comparison, a
+    /// concurrent external writer that replaces `name` while the comparison
+    /// runs lands on a free name and is preserved cleanly: only the exact
+    /// reviewed entry is ever unlinked.
+    ///
+    /// Cleanup and restore failures are never swallowed: when the quarantine
+    /// entry cannot be unlinked or restored, the corresponding
+    /// [`std::io::Error`] is returned. A failed quarantine unlink first
+    /// restores the entry to `name` so a pending record is never left hidden
+    /// under a `.discard-*` name.
+    ///
+    /// When `expected_bytes` is `None`, the entry is verified through the pinned
+    /// descriptor with `O_NOFOLLOW | O_NONBLOCK` and unlinked with
+    /// `unlinkat(dir_fd, name, 0)` only when it is a regular non-symlink file.
+    ///
+    /// `name` must be a single file-name component inside the pinned directory.
+    /// A missing entry, a symbolic link, a non-regular file, or a concurrently
+    /// replaced record returns `Ok(false)` and leaves the current entry
+    /// untouched.
+    pub fn unlink_regular_file_matching(
+        &self,
+        name: &str,
+        expected_bytes: Option<&[u8]>,
+        max_bytes: u64,
+    ) -> std::io::Result<bool> {
+        use std::io::Read as _;
+
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
+        use rustix::io::Errno;
+
+        let Some(expected) = expected_bytes else {
+            // No content pin: verify a regular non-symlink file and unlink it.
+            let Ok(fd) = openat(
+                &self.fd,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                return Ok(false);
+            };
+            let file = std::fs::File::from(fd);
+            let Ok(metadata) = file.metadata() else {
+                return Ok(false);
+            };
+            if !metadata.file_type().is_file() {
+                return Ok(false);
+            }
+            drop(file);
+            return match unlinkat(&self.fd, name, AtFlags::empty()) {
+                Ok(()) => Ok(true),
+                Err(Errno::NOENT) => Ok(false),
+                Err(err) => Err(err.into()),
+            };
+        };
+
+        // Never claim a symbolic link, directory, or special file into quarantine.
+        let Ok(stat) = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            return Ok(false);
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Ok(false);
+        }
+
+        // Claim the entry atomically under a unique dot-prefixed quarantine name
+        // inside the same pinned directory. The dot prefix keeps the claim
+        // invisible to `<id>.json` scans, and the rename moves the exact entry
+        // that passed the check above, so any concurrent replacement written to
+        // `name` afterwards lands on a free name and is never unlinked.
+        let quarantine_name = format!(
+            ".discard-{}-{}-{name}",
+            std::process::id(),
+            QUARANTINE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        if rustix::fs::renameat(&self.fd, name, &self.fd, &quarantine_name).is_err() {
+            return Ok(false);
+        }
+
+        // The quarantine entry is now exclusively owned by this call. Verify and
+        // compare it through the pinned descriptor before deciding its fate.
+        let matched = openat(
+            &self.fd,
+            &quarantine_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()
+        .and_then(|fd| {
+            let file = std::fs::File::from(fd);
+            let metadata = file.metadata().ok()?;
+            if !metadata.file_type().is_file() || metadata.len() > max_bytes {
+                return None;
+            }
+            let limit = u64::try_from(expected.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            let mut current = Vec::with_capacity(expected.len().min(1024));
+            (&file).take(limit).read_to_end(&mut current).ok()?;
+            (current.as_slice() == expected).then_some(())
+        })
+        .is_some();
+
+        if matched {
+            return match unlinkat(&self.fd, &quarantine_name, AtFlags::empty()) {
+                Ok(()) => Ok(true),
+                // The quarantine entry vanished between the claim and the
+                // unlink, so nothing was deleted: report `false` instead of a
+                // successful removal.
+                Err(Errno::NOENT) => Ok(false),
+                Err(unlink_err) => {
+                    // The unlink failed: restore the quarantined entry to
+                    // `name` first so the pending record is never left hidden
+                    // under a `.discard-*` name, then propagate the failure.
+                    // If the restore fails too, report both failures so the
+                    // caller never loses either error.
+                    let unlink_io = std::io::Error::from(unlink_err);
+                    if let Err(restore_err) = self.restore_quarantined_entry(&quarantine_name, name)
+                    {
+                        return Err(std::io::Error::new(
+                            unlink_io.kind(),
+                            format!(
+                                "failed to unlink matched file ({unlink_io}); restore also failed ({restore_err})"
+                            ),
+                        ));
+                    }
+                    return Err(unlink_io);
+                }
+            };
+        }
+
+        // Mismatch or failed verification: restore the entry without
+        // clobbering a newer file that may have taken `name` in the meantime,
+        // and propagate any restore or cleanup failure instead of swallowing
+        // it, so a pending record is never silently lost.
+        self.restore_quarantined_entry(&quarantine_name, name)?;
+        Ok(false)
+    }
+
+    /// Restore a quarantined entry back to `name` after a failed match.
+    ///
+    /// The restore never clobbers a newer entry that took `name` while the
+    /// entry was quarantined, and a plain overwriting `renameat` is never used.
+    /// On platforms with a non-clobbering atomic rename (`RENAME_NOREPLACE`,
+    /// which Apple platforms implement as `RENAME_EXCL`) the entry is renamed
+    /// back with `rustix::fs::RenameFlags::NOREPLACE`: the rename succeeds
+    /// atomically only while `name` is free and leaves zero stray quarantine
+    /// files behind. When `name` is occupied, the newer entry is left intact
+    /// and only the quarantine copy is removed. Platforms without
+    /// non-clobbering rename support fall back to a hard link
+    /// (`linkat`), which fails with `EEXIST` when `name` is occupied. Cleanup
+    /// failures (`Errno::NOENT` aside) are propagated instead of swallowed.
+    fn restore_quarantined_entry(&self, quarantine_name: &str, name: &str) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, linkat};
+        use rustix::io::Errno;
+
+        // Primary path: atomic non-clobbering rename where the platform
+        // supports `RENAME_NOREPLACE`.
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "redox"
+        ))]
+        {
+            use rustix::fs::{RenameFlags, renameat_with};
+
+            match renameat_with(
+                &self.fd,
+                quarantine_name,
+                &self.fd,
+                name,
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => return Ok(()),
+                // A newer entry took `name`: leave it intact and drop the
+                // quarantine copy.
+                Err(Errno::EXIST) => return self.unlink_quarantine_entry(quarantine_name),
+                // `Errno::NOSYS`, `Errno::INVAL`, and `Errno::OPNOTSUPP`
+                // report a filesystem without non-clobbering rename support
+                // (old macOS reports `NOSYS` when `renameatx_np` is
+                // unavailable); any other unexpected error also falls through
+                // so the hard-link path below gets a chance to restore the
+                // entry and report its own error.
+                Err(_) => {}
+            }
+        }
+
+        // Fallback: hard-link the quarantine entry back to `name`. `linkat`
+        // fails with `EEXIST` when `name` is occupied, so a newer entry is
+        // never clobbered and a plain overwriting `renameat` is never
+        // attempted.
+        match linkat(&self.fd, quarantine_name, &self.fd, name, AtFlags::empty()) {
+            // The hard link restored the entry, or a newer entry already took
+            // `name`: in both cases the quarantine copy is dropped and the
+            // visible entry is preserved.
+            Ok(()) | Err(Errno::EXIST) => self.unlink_quarantine_entry(quarantine_name),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Remove a quarantine entry once a restore has preserved the visible
+    /// entry at `name`.
+    ///
+    /// `Errno::NOENT` (the quarantine entry is already gone) is treated as
+    /// success; any other failure is propagated so the caller never silently
+    /// leaves a stray `.discard-*` file behind.
+    fn unlink_quarantine_entry(&self, quarantine_name: &str) -> std::io::Result<()> {
+        use rustix::fs::{AtFlags, unlinkat};
+        use rustix::io::Errno;
+
+        match unlinkat(&self.fd, quarantine_name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
 /// Read up to `max_bytes` of UTF-8 text from a regular, non-symlink file.
 pub(crate) fn read_regular_string_bounded(
     path: &Path,
@@ -1299,6 +1678,146 @@ mod tests {
             super::open_regular_nofollow(&directory, "test directory", false),
             Err(HermesError::Security(_))
         ));
+    }
+
+    #[test]
+    fn pinned_directory_helpers_refuse_symlinks_and_match_content_on_unlink() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = root.path().join("queue");
+        let child = queue.join("memory");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("aaaaaaaa.json"), b"reviewed").unwrap();
+        std::fs::write(child.join("bbbbbbbb.json"), b"replacement").unwrap();
+
+        let dir = super::PinnedDirectory::open_nofollow(&queue)
+            .unwrap()
+            .open_subdirectory_nofollow("memory")
+            .unwrap();
+        let names = dir.entry_names_bounded(16);
+        assert!(names.contains(&"aaaaaaaa.json".to_owned()));
+        assert_eq!(dir.entry_names_bounded(1).len(), 1);
+        assert!(dir.is_regular_file("aaaaaaaa.json"));
+        assert_eq!(
+            dir.read_regular_file_bounded("aaaaaaaa.json", 64)
+                .as_deref(),
+            Some(b"reviewed".as_slice())
+        );
+        assert!(dir.read_regular_file_bounded("aaaaaaaa.json", 4).is_none());
+
+        // A symlinked directory or missing child fails closed.
+        let swap = root.path().join("swap");
+        std::os::unix::fs::symlink(&child, &swap).unwrap();
+        assert!(super::PinnedDirectory::open_nofollow(&swap).is_none());
+        assert!(
+            super::PinnedDirectory::open_nofollow(&queue)
+                .unwrap()
+                .open_subdirectory_nofollow("missing")
+                .is_none()
+        );
+
+        // A symlinked record is neither readable nor unlinkable.
+        std::os::unix::fs::symlink(child.join("bbbbbbbb.json"), child.join("cccccccc.json"))
+            .unwrap();
+        assert!(dir.read_regular_file_bounded("cccccccc.json", 64).is_none());
+        assert!(
+            !dir.unlink_regular_file_matching("cccccccc.json", None, u64::MAX)
+                .unwrap()
+        );
+        assert!(!dir.is_regular_file("cccccccc.json"));
+
+        // A non-regular entry (directory) is refused without unlinking.
+        std::fs::create_dir(child.join("dddddddd.json")).unwrap();
+        assert!(dir.read_regular_file_bounded("dddddddd.json", 64).is_none());
+        assert!(
+            !dir.unlink_regular_file_matching("dddddddd.json", None, u64::MAX)
+                .unwrap()
+        );
+        assert!(child.join("dddddddd.json").is_dir());
+
+        // Content mismatch preserves the record; exact match unlinks it.
+        assert!(
+            !dir.unlink_regular_file_matching("aaaaaaaa.json", Some(b"different"), u64::MAX)
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(child.join("aaaaaaaa.json")).unwrap(),
+            b"reviewed"
+        );
+
+        // An entry larger than `max_bytes` is restored, not unlinked.
+        std::fs::write(child.join("eeeeeeee.json"), b"oversized-content").unwrap();
+        assert!(
+            !dir.unlink_regular_file_matching("eeeeeeee.json", Some(b"oversized-content"), 4)
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(child.join("eeeeeeee.json")).unwrap(),
+            b"oversized-content"
+        );
+
+        // Neither the mismatched nor the oversized attempt may leave a stray
+        // quarantine file behind.
+        let strays: Vec<String> = dir
+            .entry_names_bounded(64)
+            .into_iter()
+            .filter(|name| name.starts_with(".discard-"))
+            .collect();
+        assert!(strays.is_empty(), "stray quarantine files: {strays:?}");
+
+        assert!(
+            dir.unlink_regular_file_matching("aaaaaaaa.json", Some(b"reviewed"), u64::MAX)
+                .unwrap()
+        );
+        assert!(!child.join("aaaaaaaa.json").exists());
+    }
+
+    #[test]
+    fn quarantine_restore_never_clobbers_newer_entry_and_leaves_no_strays() {
+        let root = tempfile::tempdir().unwrap();
+        let queue = root.path().join("queue");
+        std::fs::create_dir_all(&queue).unwrap();
+        let dir = super::PinnedDirectory::open_nofollow(&queue).unwrap();
+
+        // A record hidden under a `.discard-*` quarantine name while a newer
+        // entry took its visible name before the restore runs.
+        let quarantine_name = format!(".discard-{}-1-aaaaaaaa.json", std::process::id());
+        std::fs::write(queue.join(&quarantine_name), b"quarantined-bytes").unwrap();
+        std::fs::write(queue.join("aaaaaaaa.json"), b"newer-bytes").unwrap();
+
+        // The restore must never clobber the newer entry and must leave zero
+        // stray `.discard-*` files behind.
+        dir.restore_quarantined_entry(&quarantine_name, "aaaaaaaa.json")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(queue.join("aaaaaaaa.json")).unwrap(),
+            b"newer-bytes"
+        );
+        assert!(!queue.join(&quarantine_name).exists());
+        let strays: Vec<String> = dir
+            .entry_names_bounded(16)
+            .into_iter()
+            .filter(|name| name.starts_with(".discard-"))
+            .collect();
+        assert!(strays.is_empty(), "stray quarantine files: {strays:?}");
+
+        // The same guarantee holds through the full mismatched
+        // `unlink_regular_file_matching` flow: the current entry is preserved
+        // byte-for-byte and no quarantine stray survives.
+        std::fs::write(queue.join("bbbbbbbb.json"), b"reviewed").unwrap();
+        assert!(
+            !dir.unlink_regular_file_matching("bbbbbbbb.json", Some(b"different"), u64::MAX)
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(queue.join("bbbbbbbb.json")).unwrap(),
+            b"reviewed"
+        );
+        let strays: Vec<String> = dir
+            .entry_names_bounded(16)
+            .into_iter()
+            .filter(|name| name.starts_with(".discard-"))
+            .collect();
+        assert!(strays.is_empty(), "stray quarantine files: {strays:?}");
     }
 
     #[test]

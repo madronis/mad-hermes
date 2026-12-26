@@ -27,8 +27,9 @@ use hermes_storage::is_refused_ask_row;
 use uuid::Uuid;
 
 use crate::compaction::{
-    CompactionPolicy, DEFAULT_IMAGE_COST, GuardDecision, GuardSnapshot, SMALL_WINDOW,
-    SMALL_WINDOW_RATIO, Trigger, TriggerClass, evaluate_local, trigger_class,
+    CompactionPolicy, CompactionSession, DEFAULT_IMAGE_COST, FALLBACK_CONTEXT_LENGTH,
+    GuardDecision, GuardSnapshot, SMALL_WINDOW, SMALL_WINDOW_RATIO, Trigger, TriggerClass,
+    trigger_class,
 };
 
 /// Maximum characters of old transcript retained inside a fallback summary.
@@ -1623,6 +1624,8 @@ pub struct ContextCompressor {
     automation_carry: AutomationCarryBundle,
     /// Scoped secrets applied before carried records are truncated.
     automation_carry_secrets: Option<std::sync::Arc<SecretScope>>,
+    /// Per-session policy and guard decisions owned by this compressor.
+    compaction_session: Option<CompactionSession>,
     /// Tail policy used when provider compression selects its retained window.
     tail_mode: TailMode,
 }
@@ -1639,6 +1642,7 @@ impl fmt::Debug for ContextCompressor {
                 "automation_carry_secrets",
                 &self.automation_carry_secrets.as_ref().map(|_| "<redacted>"),
             )
+            .field("compaction_session", &self.compaction_session)
             .finish()
     }
 }
@@ -1655,6 +1659,7 @@ impl ContextCompressor {
             hard_ceiling: None,
             automation_carry: AutomationCarryBundle::new(),
             automation_carry_secrets: None,
+            compaction_session: None,
             tail_mode: TailMode::Lean,
         }
     }
@@ -1883,36 +1888,69 @@ impl ContextCompressor {
         }
     }
 
+    /// Return the owned session, creating it from the fallback-window policy on first use.
+    ///
+    /// An existing session is returned unchanged, preserving its explicit route policy and any
+    /// provider-stated window clamp. Use [`ContextCompressor::compaction_session_for_policy`] when
+    /// the active route supplies an explicit context window or output reservation.
+    #[must_use]
+    pub fn compaction_session(&mut self) -> &mut CompactionSession {
+        let policy = self.policy(FALLBACK_CONTEXT_LENGTH, None);
+        self.compaction_session
+            .get_or_insert_with(|| CompactionSession::new(policy))
+    }
+
+    /// Return the owned session synchronized with `current_policy`.
+    ///
+    /// Rebasing adopts a changed policy without clearing latches or counters. Reapplying the
+    /// current baseline is a no-op, preserving a provider-stated clamp that the host has not yet
+    /// adopted.
+    #[must_use]
+    pub fn compaction_session_for_policy(
+        &mut self,
+        current_policy: CompactionPolicy,
+    ) -> &mut CompactionSession {
+        let session = self
+            .compaction_session
+            .get_or_insert_with(|| CompactionSession::new(current_policy.clone()));
+        session.rebase(current_policy);
+        session
+    }
+
+    /// Reset the owned session's policy clamp, latches, prompt reading, and counters.
+    pub fn reset_compaction_session(&mut self) {
+        if let Some(session) = self.compaction_session.as_mut() {
+            session.reset();
+        }
+    }
+
     /// Evaluate the compaction guard latches for `trigger` at explicit clocks.
     ///
-    /// A manual pass is admitted without consulting the latches. An overflow
-    /// pass ignores the summary-failure cooldown because the request was
-    /// already rejected. Every other class is evaluated as an automatic pass.
-    /// Only the decision is returned; applying its latch mutations stays with
-    /// the guard owner.
-    #[allow(clippy::unused_self)]
+    /// A manual pass is admitted without consulting the latches. Every other trigger is decided
+    /// by the owned [`CompactionSession`], using `snapshot` as the caller's durable latch state.
+    /// The session applies probation and recovery mutations before returning the decision, which
+    /// still carries those mutations for the durable-state caller.
     #[must_use]
     pub fn evaluate_guard(
-        &self,
+        &mut self,
         trigger: Trigger,
         snapshot: &GuardSnapshot,
         now_monotonic: f64,
         now_wall: f64,
     ) -> GuardDecision {
-        match trigger_class(trigger.as_str()) {
-            TriggerClass::Manual => GuardDecision {
+        if trigger_class(trigger.as_str()) == TriggerClass::Manual {
+            return GuardDecision {
                 allow: true,
                 reason: None,
                 remaining_seconds: 0.0,
                 probe_released: false,
                 new_recovery_deadline: None,
                 new_ineffective_count: None,
-            },
-            TriggerClass::Overflow => evaluate_local(snapshot, now_monotonic, now_wall, true),
-            TriggerClass::Auto | TriggerClass::Provider | TriggerClass::Unknown => {
-                evaluate_local(snapshot, now_monotonic, now_wall, false)
-            }
+            };
         }
+        let session = self.compaction_session();
+        session.guard_snapshot = *snapshot;
+        session.evaluate_guard(trigger, now_monotonic, now_wall)
     }
 
     /// Estimate prompt tokens as UTF-8 characters divided by four.
@@ -6993,7 +7031,7 @@ mod tests {
 
     #[test]
     fn evaluate_guard_admits_a_manual_pass_without_consulting_the_latches() {
-        let compressor = configured_compressor(50, true);
+        let mut compressor = configured_compressor(50, true);
         let snapshot = GuardSnapshot {
             summary_failure_cooldown_until: 20.0,
             structural_no_op_backoff_until: 20.0,
@@ -7013,7 +7051,7 @@ mod tests {
 
     #[test]
     fn evaluate_guard_ignores_the_summary_cooldown_only_for_overflow() {
-        let compressor = configured_compressor(50, true);
+        let mut compressor = configured_compressor(50, true);
         let snapshot = GuardSnapshot {
             summary_failure_cooldown_until: 20.0,
             ..GuardSnapshot::default()
@@ -7038,7 +7076,7 @@ mod tests {
 
     #[test]
     fn evaluate_guard_keeps_the_remaining_latches_for_overflow() {
-        let compressor = configured_compressor(50, true);
+        let mut compressor = configured_compressor(50, true);
         let backoff = GuardSnapshot {
             structural_no_op_backoff_until: 20.0,
             ..GuardSnapshot::default()
@@ -7063,6 +7101,121 @@ mod tests {
         assert!(probe.probe_released);
         assert_eq!(probe.new_recovery_deadline, Some(0.0));
         assert_eq!(probe.new_ineffective_count, Some(1));
+        let session = compressor.compaction_session();
+        assert_eq!(session.guard_snapshot.ineffective_count, 1);
+        assert_eq!(session.guard_snapshot.anti_thrash_recovery_deadline, 0.0);
+    }
+
+    #[test]
+    fn compaction_session_lazily_creates_preserves_rebases_and_resets() {
+        let mut compressor = configured_compressor(50, true);
+        assert!(compressor.compaction_session.is_none());
+        compressor.reset_compaction_session();
+        assert!(compressor.compaction_session.is_none());
+
+        let initial_policy = compressor.policy(FALLBACK_CONTEXT_LENGTH, None);
+        let latched = GuardSnapshot {
+            summary_failure_cooldown_until: 20.0,
+            ineffective_count: 1,
+            refill_tripped: true,
+            ..GuardSnapshot::default()
+        };
+        let clamped = {
+            let session = compressor.compaction_session();
+            assert_eq!(session.policy(), &initial_policy);
+            assert_eq!(session.initial_policy(), &initial_policy);
+            session.guard_snapshot = latched;
+            session.last_prompt_tokens = 10;
+            session.compaction_count = 2;
+            let (clamped, _) = session.on_overflow(
+                "maximum context length is 100000 tokens",
+                200_000,
+                10.0,
+                100.0,
+            );
+            clamped
+        };
+        assert!(compressor.compaction_session.is_some());
+
+        {
+            let session = compressor.compaction_session();
+            assert_eq!(session.policy(), &clamped);
+            assert_eq!(session.initial_policy(), &initial_policy);
+            assert_eq!(session.guard_snapshot, latched);
+            assert_eq!(session.last_prompt_tokens, 200_000);
+            assert_eq!(session.compaction_count, 2);
+        }
+
+        compressor.config.threshold_pct = 90;
+        let updated_policy = compressor.policy(FALLBACK_CONTEXT_LENGTH, None);
+        assert_ne!(updated_policy, initial_policy);
+        {
+            let session = compressor.compaction_session();
+            assert_eq!(session.policy(), &clamped);
+            assert_eq!(session.initial_policy(), &initial_policy);
+            assert_eq!(session.guard_snapshot, latched);
+            assert_eq!(session.last_prompt_tokens, 200_000);
+            assert_eq!(session.compaction_count, 2);
+        }
+
+        {
+            let session = compressor.compaction_session_for_policy(updated_policy.clone());
+            assert_eq!(session.policy(), &updated_policy);
+            assert_eq!(session.initial_policy(), &updated_policy);
+            assert_eq!(session.guard_snapshot, latched);
+            assert_eq!(session.last_prompt_tokens, 200_000);
+            assert_eq!(session.compaction_count, 2);
+        }
+
+        compressor.reset_compaction_session();
+        let session = compressor.compaction_session();
+        assert_eq!(session.policy(), &updated_policy);
+        assert_eq!(session.initial_policy(), &updated_policy);
+        assert_eq!(session.guard_snapshot, GuardSnapshot::default());
+        assert_eq!(session.last_prompt_tokens, 0);
+        assert_eq!(session.compaction_count, 0);
+    }
+
+    #[test]
+    fn route_policy_and_provider_clamp_survive_lazy_access_and_guard_evaluation() {
+        let mut compressor = configured_compressor(50, true);
+        let route_policy = compressor.policy(200_000, Some(20_000));
+        assert_ne!(route_policy.context_length, FALLBACK_CONTEXT_LENGTH);
+
+        let clamped = {
+            let session = compressor.compaction_session_for_policy(route_policy.clone());
+            assert_eq!(session.policy(), &route_policy);
+            assert_eq!(session.initial_policy(), &route_policy);
+            let (clamped, decision) = session.on_overflow(
+                "maximum context length is 100000 tokens",
+                200_000,
+                10.0,
+                100.0,
+            );
+            assert!(decision.allow);
+            assert_eq!(clamped.context_length, 100_000);
+            assert_eq!(clamped.input_window, 80_000);
+            clamped
+        };
+
+        {
+            let session = compressor.compaction_session();
+            assert_eq!(session.policy(), &clamped);
+            assert_eq!(session.initial_policy(), &route_policy);
+        }
+
+        let decision =
+            compressor.evaluate_guard(Trigger::PreApi, &GuardSnapshot::default(), 20.0, 200.0);
+        assert!(decision.allow);
+        {
+            let session = compressor.compaction_session();
+            assert_eq!(session.policy(), &clamped);
+            assert_eq!(session.initial_policy(), &route_policy);
+        }
+
+        let session = compressor.compaction_session_for_policy(route_policy.clone());
+        assert_eq!(session.policy(), &clamped);
+        assert_eq!(session.initial_policy(), &route_policy);
     }
 
     #[test]
@@ -11500,12 +11653,19 @@ mod tests {
         };
         let mut secrets = SecretScope::in_memory();
         secrets.set("CARRY_DEBUG_SENTINEL", sentinel).unwrap();
-        let compressor =
+        let mut compressor =
             test_compressor().with_automation_carry(bundle.clone(), std::sync::Arc::new(secrets));
+        let session = compressor.compaction_session();
+        assert_eq!(session.policy().context_length, FALLBACK_CONTEXT_LENGTH);
+        let compressor_debug = format!("{compressor:?}");
+        assert!(
+            compressor_debug.contains("compaction_session: Some(CompactionSession"),
+            "{compressor_debug}"
+        );
         for debug in [
             format!("{record:?}"),
             format!("{bundle:?}"),
-            format!("{compressor:?}"),
+            compressor_debug,
         ] {
             assert!(!debug.contains(sentinel), "{debug}");
             assert!(debug.contains("redacted"), "{debug}");

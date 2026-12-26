@@ -421,23 +421,21 @@ pub fn check_raw_path(path: &Path) -> Result<(), OutboundPathDenial> {
 /// Byte length of the `\\?\` verbatim namespace introducer that is removed.
 const VERBATIM_NAMESPACE_LEN: usize = 4;
 
-/// Byte length of the `\\?\UNC\` verbatim UNC introducer that is replaced.
-const VERBATIM_UNC_NAMESPACE_LEN: usize = 8;
-
-/// Rewrite exact Windows verbatim local-drive and UNC paths to their plain form.
+/// Rewrite an exact Windows verbatim local-drive path to its plain form.
 ///
 /// Windows `std::fs::canonicalize` returns verbatim paths such as
-/// `\\?\C:\Users\runner\workspace` or
-/// `\\?\UNC\server\share\workspace`. [`check_raw_path`] refuses every
+/// `\\?\C:\Users\runner\workspace`. [`check_raw_path`] refuses every
 /// `\\`-rooted spelling because verbatim and NT namespaces must never be
 /// honoured from caller-supplied input, so internal canonicalization results are
 /// rewritten before they are compared with operator homes, Hermes roots, and
-/// configured workspace roots. A local drive becomes `C:\...`; a verbatim UNC
-/// path becomes `\\server\share\...`.
+/// configured workspace roots.
 ///
-/// `GLOBALROOT`, device (`\\.\...`), NT (`\??\...`), drive-relative
+/// Only the exact local-drive form `\\?\<ASCII-letter>:\...` is rewritten
+/// to `C:\...`. Verbatim UNC paths (`\\?\UNC\...`), `GLOBALROOT`, device
+/// (`\\?\PhysicalDrive0`, `\\.\...`), NT (`\??\...`), drive-relative
 /// (`\\?\C:relative`), forward-slash (`//?/C:/...`), and Unix paths are
-/// returned unchanged.
+/// returned unchanged, so a verbatim UNC or device namespace can never alias a
+/// trusted local root.
 ///
 /// This helper never weakens raw-path validation: it is applied only to trusted
 /// internal results, never to the path a caller supplied.
@@ -451,9 +449,6 @@ pub fn strip_windows_verbatim_drive(path: &Path) -> PathBuf {
     if is_verbatim_drive_prefix(encoded) {
         return strip_encoded_prefix(path, VERBATIM_NAMESPACE_LEN)
             .unwrap_or_else(|| path.to_path_buf());
-    }
-    if is_verbatim_unc_prefix(encoded) {
-        return strip_verbatim_unc(path).unwrap_or_else(|| path.to_path_buf());
     }
     path.to_path_buf()
 }
@@ -472,52 +467,6 @@ fn is_verbatim_drive_prefix(encoded: &[u8]) -> bool {
             .is_some_and(u8::is_ascii_alphabetic)
         && encoded.get(VERBATIM_NAMESPACE_LEN + 1) == Some(&b':')
         && encoded.get(VERBATIM_NAMESPACE_LEN + 2) == Some(&b'\\')
-}
-
-/// Whether `encoded` starts with `\\?\UNC\` in any ASCII letter case.
-fn is_verbatim_unc_prefix(encoded: &[u8]) -> bool {
-    encoded.len() > VERBATIM_UNC_NAMESPACE_LEN
-        && encoded
-            .get(..VERBATIM_UNC_NAMESPACE_LEN)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"\\\\?\\UNC\\"))
-}
-
-/// Return a plain `\\server\share\...` spelling for a verbatim UNC path.
-#[cfg(unix)]
-fn strip_verbatim_unc(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let stripped = path
-        .as_os_str()
-        .as_encoded_bytes()
-        .get(VERBATIM_UNC_NAMESPACE_LEN..)?;
-    let mut plain = Vec::with_capacity(stripped.len().saturating_add(2));
-    plain.extend_from_slice(b"\\\\");
-    plain.extend_from_slice(stripped);
-    Some(PathBuf::from(OsStr::from_bytes(&plain)))
-}
-
-/// Return a plain `\\server\share\...` spelling for a verbatim UNC path.
-#[cfg(windows)]
-fn strip_verbatim_unc(path: &Path) -> Option<PathBuf> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-
-    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if units.len() < VERBATIM_UNC_NAMESPACE_LEN {
-        return None;
-    }
-    let mut plain = Vec::with_capacity(units.len().saturating_add(2));
-    plain.push(u16::from(b'\\'));
-    plain.push(u16::from(b'\\'));
-    plain.extend(units.drain(VERBATIM_UNC_NAMESPACE_LEN..));
-    Some(PathBuf::from(OsString::from_wide(&plain)))
-}
-
-/// No Windows-compatible encoding exists on this platform, so nothing is
-/// rewritten.
-#[cfg(not(any(unix, windows)))]
-fn strip_verbatim_unc(_path: &Path) -> Option<PathBuf> {
-    None
 }
 
 /// Return `path` without its first `prefix_len` platform-encoded bytes.
@@ -2335,16 +2284,16 @@ mod tests {
     }
 
     #[test]
-    fn verbatim_unc_prefixes_are_rewritten_to_plain_unc() {
-        for (verbatim, expected) in [
-            (r"\\?\UNC\server\share\file", r"\\server\share\file"),
-            (r"\\?\UNC\server\share", r"\\server\share"),
-            (r"\\?\unc\server\share\file.txt", r"\\server\share\file.txt"),
+    fn verbatim_unc_prefixes_are_never_rewritten() {
+        for unchanged in [
+            r"\\?\UNC\server\share\file",
+            r"\\?\UNC\server\share",
+            r"\\?\unc\server\share\file.txt",
         ] {
             assert_eq!(
-                strip_windows_verbatim_drive(Path::new(verbatim)),
-                PathBuf::from(expected),
-                "{verbatim}"
+                strip_windows_verbatim_drive(Path::new(unchanged)),
+                PathBuf::from(unchanged),
+                "{unchanged}"
             );
         }
     }
@@ -2355,6 +2304,7 @@ mod tests {
             r"\\?\UNC",
             r"\\?\UNC\",
             r"\\?\GLOBALROOT\Device\Harddisk0",
+            r"\\?\PhysicalDrive0",
             r"\\.\PhysicalDrive0",
             r"\??\C:\secret.txt",
             r"\\host\share",

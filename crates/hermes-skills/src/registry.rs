@@ -21,7 +21,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use hermes_core::{HermesError, HermesHome, HermesResult, ensure_private_dir};
-use hermes_security::PathPolicy;
+use hermes_security::{PathPolicy, strip_windows_verbatim_drive};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use walkdir::WalkDir;
@@ -839,6 +839,7 @@ impl SkillManager {
                 let Ok(target) = std::fs::canonicalize(entry.path()) else {
                     continue;
                 };
+                let target = strip_windows_verbatim_drive(&target);
                 if target == managed_root || !target.starts_with(&managed_root) {
                     continue;
                 }
@@ -1504,9 +1505,11 @@ impl SkillManager {
     ) -> HermesResult<bool> {
         let _write_guard = self.write_lock();
         let home_root = effective_root(&self.home_skills_dir);
+        let configured_root = strip_windows_verbatim_drive(&self.home_skills_dir);
+        let directory = strip_windows_verbatim_drive(directory);
         let Ok(relative) = directory
             .strip_prefix(&home_root)
-            .or_else(|_| directory.strip_prefix(&self.home_skills_dir))
+            .or_else(|_| directory.strip_prefix(&configured_root))
         else {
             return Err(HermesError::Security(format!(
                 "refusing to remove preflighted directory outside the user skills root: {}",
@@ -1819,6 +1822,7 @@ impl SkillManager {
 
     /// The (canonicalized when possible) root containing `path`, if any.
     fn root_containing(&self, path: &Path) -> Option<PathBuf> {
+        let path = strip_windows_verbatim_drive(path);
         self.roots
             .iter()
             .map(|(_, root)| effective_root(root))
@@ -1858,7 +1862,12 @@ impl SkillManager {
             )));
         };
         let home_root = effective_root(&self.home_skills_dir);
-        let Ok(relative) = skill_dir.strip_prefix(&home_root) else {
+        let configured_root = strip_windows_verbatim_drive(&self.home_skills_dir);
+        let skill_dir = strip_windows_verbatim_drive(skill_dir);
+        let Ok(relative) = skill_dir
+            .strip_prefix(&home_root)
+            .or_else(|_| skill_dir.strip_prefix(&configured_root))
+        else {
             return Err(HermesError::Security(format!(
                 "refusing to remove directory outside the user skills root: {}",
                 skill_dir.display()
@@ -1885,12 +1894,13 @@ impl SkillManager {
                 "refusing to remove staging or hidden skill directory".to_owned(),
             ));
         }
+        let skill_dir = home_root.join(relative);
         let policy = PathPolicy::new(&home_root)?;
         #[cfg(unix)]
-        let _ = policy.open_dir(skill_dir)?;
+        let _ = policy.open_dir(&skill_dir)?;
         #[cfg(not(unix))]
-        let _ = policy.check_read(skill_dir)?;
-        for entry in WalkDir::new(skill_dir).follow_links(false).min_depth(2) {
+        let _ = policy.check_read(&skill_dir)?;
+        for entry in WalkDir::new(&skill_dir).follow_links(false).min_depth(2) {
             let entry = entry.map_err(std::io::Error::from)?;
             if entry.file_name() == OsStr::new(SKILL_FILE) {
                 return Err(HermesError::Security(format!(
@@ -1901,7 +1911,7 @@ impl SkillManager {
         }
         // An interrupted removal is reported as such: some of the skill's
         // files may already be gone, so a blind retry could hide the damage.
-        if let Err(error) = policy.remove_dir_recursive(skill_dir) {
+        if let Err(error) = policy.remove_dir_recursive(&skill_dir) {
             return Err(HermesError::from(SkillError::Io(std::io::Error::other(
                 format!(
                     "Delete of '{}' did not finish ({error}). Some of its files may already be \
@@ -2450,8 +2460,13 @@ fn relevance(record: &SkillRecord, needle: &str) -> u32 {
 
 /// Canonicalize `root` when possible so path comparisons and confinement
 /// checks agree regardless of how the root was specified.
+///
+/// Windows canonicalization prefixes local drives with `\\?\`; that verbatim
+/// drive prefix is removed so every effective root uses the plain `C:\...`
+/// spelling shared by configured roots and caller-supplied paths.
 pub(crate) fn effective_root(root: &Path) -> PathBuf {
-    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    strip_windows_verbatim_drive(&canonical)
 }
 
 /// File modification time as a UTC timestamp, falling back to now.

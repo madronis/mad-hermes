@@ -35,6 +35,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use hermes_core::{HermesError, HermesResult, ensure_private_dir, open_regular_nofollow};
+use hermes_security::strip_windows_verbatim_drive;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -1177,8 +1178,8 @@ pub fn resolve_install_path(tree: &Path, name: &str, recorded: Option<&str>) -> 
 #[must_use]
 pub fn resolve_install_dir(tree: &Path, name: &str, recorded: Option<&str>) -> Option<PathBuf> {
     let folder = resolve_install_path(tree, name, recorded)?;
-    let root = std::fs::canonicalize(tree).ok()?;
-    let resolved = std::fs::canonicalize(&folder).ok()?;
+    let root = strip_windows_verbatim_drive(&std::fs::canonicalize(tree).ok()?);
+    let resolved = strip_windows_verbatim_drive(&std::fs::canonicalize(&folder).ok()?);
     if resolved == root || !resolved.starts_with(&root) {
         return None;
     }
@@ -1574,7 +1575,10 @@ impl InstalledRevocations {
         if let Some(found) = self.real_cache.borrow().get(path) {
             return found.clone();
         }
-        let found = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let found = std::fs::canonicalize(path).map_or_else(
+            |_| strip_windows_verbatim_drive(path),
+            |canonical| strip_windows_verbatim_drive(&canonical),
+        );
         self.real_cache
             .borrow_mut()
             .insert(path.to_path_buf(), found.clone());
@@ -1593,11 +1597,13 @@ impl InstalledRevocations {
     }
 
     fn same(&self, first: &Path, second: &Path) -> bool {
-        if Self::path_key(first) == Self::path_key(second) {
+        let first = strip_windows_verbatim_drive(first);
+        let second = strip_windows_verbatim_drive(second);
+        if Self::path_key(&first) == Self::path_key(&second) {
             return true;
         }
-        let real_first = self.real(first);
-        let real_second = self.real(second);
+        let real_first = self.real(&first);
+        let real_second = self.real(&second);
         if Self::path_key(&real_first) == Self::path_key(&real_second) {
             return true;
         }
@@ -1646,16 +1652,18 @@ impl InstalledRevocations {
     }
 
     fn in_folder(&self, directory: &Path, folder: &Path) -> bool {
-        if directory.starts_with(folder) {
+        let directory = strip_windows_verbatim_drive(directory);
+        let folder = strip_windows_verbatim_drive(folder);
+        if directory.starts_with(&folder) {
             return true;
         }
-        let real_directory = self.real(directory);
-        let real_folder = self.real(folder);
+        let real_directory = self.real(&directory);
+        let real_folder = self.real(&folder);
         if Self::path_key(&real_directory).starts_with(Self::path_key(&real_folder)) {
             return true;
         }
-        self.identity(folder)
-            .is_some_and(|target| self.ancestors(directory).contains(&target))
+        self.identity(&folder)
+            .is_some_and(|target| self.ancestors(&directory).contains(&target))
     }
 
     fn trees_for(&self, folder: &Path) -> Rc<[PathBuf]> {
