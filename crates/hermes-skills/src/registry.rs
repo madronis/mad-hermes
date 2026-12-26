@@ -4468,7 +4468,8 @@ mod tests {
         let mismatch = manager.load_skill_from_record("memo", &record_v1).err();
         assert!(matches!(mismatch, Some(HermesError::Validation(_))));
 
-        // Even if a stale cache entry matches the tampered file's signature, `get` fails closed.
+        // Even if a stale cache entry matches the tampered file's signature, `get`
+        // fails closed: the pre-tamper record is never served under its old name.
         let tampered_meta =
             std::fs::metadata(&path).unwrap_or_else(|error| panic!("metadata: {error}"));
         let tampered_sig = FileSignature::from_metadata(&tampered_meta).with_mount_generation(1);
@@ -4485,8 +4486,20 @@ mod tests {
                 generation,
             );
         }
-        let get_err = manager.get("memo").err();
-        assert!(matches!(get_err, Some(HermesError::Validation(_))));
+        let served = manager.get("memo");
+        assert!(
+            !matches!(&served, Ok(Some((record, _))) if record.name == "memo"),
+            "the pre-tamper record must never be served as 'memo', got {served:?}"
+        );
+        // Only Unix trusts settled file stamps, so only there can the stale entry
+        // become a directory-first cache hit: the re-read must then fail closed on
+        // the declared-name mismatch. Windows never consults the file cache and
+        // always reads fresh, so its answer carries the tampered file's own name.
+        #[cfg(unix)]
+        assert!(
+            matches!(&served, Err(HermesError::Validation(_))),
+            "a stale cache hit must fail closed on the name mismatch, got {served:?}"
+        );
     }
 
     #[test]

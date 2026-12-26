@@ -3456,21 +3456,18 @@ mod tests {
 
     #[test]
     fn probe_environment_keeps_only_absolute_search_path_entries() {
-        let mixed = std::env::join_paths([
-            Path::new("/usr/bin"),
-            Path::new("relative"),
-            Path::new("."),
-            Path::new("/bin"),
-        ])
-        .unwrap();
+        #[cfg(windows)]
+        let (first, second) = (Path::new(r"C:\Windows\System32"), Path::new(r"C:\Windows"));
+        #[cfg(not(windows))]
+        let (first, second) = (Path::new("/usr/bin"), Path::new("/bin"));
+        let mixed =
+            std::env::join_paths([first, Path::new("relative"), Path::new("."), second]).unwrap();
         assert_eq!(
             absolute_search_path(mixed.as_os_str()),
-            Some(std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).unwrap())
+            Some(std::env::join_paths([first, second]).unwrap())
         );
-        assert_eq!(
-            absolute_search_path(std::ffi::OsStr::new("relative:.")),
-            None
-        );
+        let relative = std::env::join_paths([Path::new("relative"), Path::new(".")]).unwrap();
+        assert_eq!(absolute_search_path(relative.as_os_str()), None);
         assert_eq!(absolute_search_path(std::ffi::OsStr::new("")), None);
     }
 

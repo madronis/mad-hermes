@@ -519,6 +519,7 @@ dependencies = [
  "hermes-security",
  "hermes-skills",
  "hermes-storage",
+ "hermes-tools",
  "hex",
  "hmac",
  "reqwest",

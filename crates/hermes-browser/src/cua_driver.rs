@@ -1098,14 +1098,32 @@ pub fn cua_lock_path_for_token(base_dir: &Path, token: &str) -> HermesResult<Pat
     Ok(base_dir.join(format!("{token}.lock")))
 }
 
-/// Rebuild the minimal child environment, dropping secrets and startup hooks.
+/// Rebuild the minimal child environment for the current host platform.
 ///
 /// The explicit runtime allowlist is deliberately narrower than the generic
 /// process denylist. Entries such as `PATH`, `HOME`, and Windows system roots
 /// are required by the driver and are allowed here by exact name despite their
 /// broader process-execution significance. Every other dangerous key is denied.
+/// The search path keeps only host-native absolute entries: a relative entry
+/// would be resolved from whatever directory the driver happens to be in, and
+/// a drive-relative POSIX entry is not absolute on Windows.
 #[must_use]
 pub fn sanitize_cua_driver_env(source_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    sanitize_cua_driver_env_for_platform(CuaDriverPlatform::current(), source_env)
+}
+
+/// Rebuild the minimal child environment for one explicit platform contract.
+///
+/// The key allowlist is identical on every host. `PATH` filtering follows the
+/// selected platform's separator and absolute-path rules: POSIX `:`-separated
+/// entries that start with `/` for macOS, Linux, and other POSIX hosts, and
+/// native absolute entries for Windows. A fixed platform keeps golden contract
+/// evaluation independent of the host running the tests.
+#[must_use]
+pub fn sanitize_cua_driver_env_for_platform(
+    platform: CuaDriverPlatform,
+    source_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     const SAFE_KEYS: [&str; 15] = [
         "PATH",
         "HOME",
@@ -1155,7 +1173,7 @@ pub fn sanitize_cua_driver_env(source_env: &BTreeMap<String, String>) -> BTreeMa
     // so it keeps only absolute entries: a relative entry would be resolved
     // from whatever directory the driver happens to be in.
     if let Some(path) = sanitized.get("PATH").cloned() {
-        match absolute_search_path(OsStr::new(&path)) {
+        match absolute_search_path(platform, OsStr::new(&path)) {
             Some(filtered) => {
                 sanitized.insert("PATH".to_owned(), filtered.to_string_lossy().into_owned());
             }
@@ -1167,14 +1185,77 @@ pub fn sanitize_cua_driver_env(source_env: &BTreeMap<String, String>) -> BTreeMa
     sanitized
 }
 
-/// Keep only the absolute entries of a `PATH`-style value.
-fn absolute_search_path(value: &OsStr) -> Option<OsString> {
-    let kept: Vec<std::path::PathBuf> = std::env::split_paths(value)
+/// Keep only the absolute entries of a `PATH`-style value for `platform`.
+fn absolute_search_path(platform: CuaDriverPlatform, value: &OsStr) -> Option<OsString> {
+    match platform {
+        CuaDriverPlatform::Windows => windows_absolute_search_path(value),
+        CuaDriverPlatform::MacOs | CuaDriverPlatform::Linux | CuaDriverPlatform::Other => {
+            posix_absolute_search_path(value)
+        }
+    }
+}
+
+/// Keep only POSIX absolute entries of a `:`-separated `PATH` value.
+fn posix_absolute_search_path(value: &OsStr) -> Option<OsString> {
+    let value = value.to_str()?;
+    let kept: Vec<&str> = value
+        .split(':')
+        .filter(|entry| entry.starts_with('/'))
+        .collect();
+    (!kept.is_empty()).then(|| OsString::from(kept.join(":")))
+}
+
+/// Keep only native absolute entries of a Windows `;`-separated `PATH` value.
+///
+/// On Windows, host path rules are authoritative so the sanitized value
+/// matches what the child process observes.
+#[cfg(windows)]
+fn windows_absolute_search_path(value: &OsStr) -> Option<OsString> {
+    let kept: Vec<PathBuf> = std::env::split_paths(value)
         .filter(|entry| entry.is_absolute())
         .collect();
     (!kept.is_empty())
         .then(|| std::env::join_paths(kept).ok())
         .flatten()
+}
+
+/// Keep only native absolute entries of a Windows `;`-separated `PATH` value.
+///
+/// Non-Windows hosts cannot use `Path::is_absolute` for Windows syntax, so the
+/// drive-letter and UNC forms are validated directly for explicit contract
+/// checks.
+#[cfg(not(windows))]
+fn windows_absolute_search_path(value: &OsStr) -> Option<OsString> {
+    let value = value.to_str()?;
+    let mut kept: Vec<&str> = Vec::new();
+    for entry in value.split(';') {
+        if windows_absolute_entry(entry) {
+            kept.push(entry);
+        }
+    }
+    (!kept.is_empty()).then(|| OsString::from(kept.join(";")))
+}
+
+/// Whether `entry` is an absolute Windows drive or UNC path.
+#[cfg(not(windows))]
+fn windows_absolute_entry(entry: &str) -> bool {
+    let bytes = entry.as_bytes();
+    let valid_prefix = matches!(bytes.first(), Some(first) if first.is_ascii_alphabetic())
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'/' | b'\\'));
+    if valid_prefix {
+        return true;
+    }
+    let Some(rest) = entry
+        .strip_prefix(r"\\")
+        .or_else(|| entry.strip_prefix("//"))
+    else {
+        return false;
+    };
+    rest.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .count()
+        >= 2
 }
 
 /// Bounded output from one finished direct-argv command.
@@ -2750,18 +2831,18 @@ mod tests {
 
     #[test]
     fn driver_environment_keeps_only_absolute_search_path_entries() {
-        let mixed = std::env::join_paths([
-            Path::new("/usr/bin"),
-            Path::new("relative/bin"),
-            Path::new("."),
-            Path::new("/bin"),
-        ])
-        .unwrap_or_else(|error| panic!("join mixed PATH: {error}"));
+        #[cfg(windows)]
+        let (first, second) = (Path::new(r"C:\Windows\System32"), Path::new(r"C:\Windows"));
+        #[cfg(not(windows))]
+        let (first, second) = (Path::new("/usr/bin"), Path::new("/bin"));
+        let mixed =
+            std::env::join_paths([first, Path::new("relative/bin"), Path::new("."), second])
+                .unwrap_or_else(|error| panic!("join mixed PATH: {error}"));
         let sanitized = sanitize_cua_driver_env(&BTreeMap::from([(
             "PATH".to_owned(),
             mixed.to_string_lossy().into_owned(),
         )]));
-        let expected = std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")])
+        let expected = std::env::join_paths([first, second])
             .unwrap_or_else(|error| panic!("join expected PATH: {error}"))
             .to_string_lossy()
             .into_owned();
@@ -2770,11 +2851,31 @@ mod tests {
             Some(expected.as_str())
         );
         // A search list with no absolute entry is removed rather than kept.
+        let unusable_path = std::env::join_paths([Path::new("relative/bin"), Path::new(".")])
+            .unwrap_or_else(|error| panic!("join relative PATH: {error}"));
         let unusable = sanitize_cua_driver_env(&BTreeMap::from([(
             "PATH".to_owned(),
-            "relative/bin:.".to_owned(),
+            unusable_path.to_string_lossy().into_owned(),
         )]));
         assert!(!unusable.contains_key("PATH"));
+
+        // Explicit platform contracts are identical regardless of the test host.
+        let posix = sanitize_cua_driver_env_for_platform(
+            CuaDriverPlatform::MacOs,
+            &BTreeMap::from([("PATH".to_owned(), "/usr/bin:relative/bin:.:/bin".to_owned())]),
+        );
+        assert_eq!(posix.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        let windows = sanitize_cua_driver_env_for_platform(
+            CuaDriverPlatform::Windows,
+            &BTreeMap::from([(
+                "PATH".to_owned(),
+                r"C:\Windows\System32;relative\bin;.;C:\Windows".to_owned(),
+            )]),
+        );
+        assert_eq!(
+            windows.get("PATH").map(String::as_str),
+            Some(r"C:\Windows\System32;C:\Windows")
+        );
     }
 
     #[cfg(unix)]
@@ -2824,8 +2925,12 @@ mod tests {
 
     #[test]
     fn environment_and_permission_profiles_retain_only_explicit_contracts() -> TestResult {
+        #[cfg(windows)]
+        let expected_path = r"C:\Windows\System32";
+        #[cfg(not(windows))]
+        let expected_path = "/usr/bin";
         let source = BTreeMap::from([
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("PATH".to_owned(), expected_path.to_owned()),
             ("HOME".to_owned(), "/sandbox/home/user".to_owned()),
             ("LC_ALL".to_owned(), "C".to_owned()),
             ("LC_TIME".to_owned(), "C".to_owned()),
@@ -2841,7 +2946,10 @@ mod tests {
         ]);
         let sanitized = sanitize_cua_driver_env(&source);
         assert_eq!(sanitized.len(), 5);
-        assert_eq!(sanitized.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(
+            sanitized.get("PATH").map(String::as_str),
+            Some(expected_path)
+        );
         assert!(sanitized.contains_key("HOME"));
         assert!(sanitized.contains_key("LC_ALL"));
         assert!(sanitized.contains_key("LC_TIME"));

@@ -2152,6 +2152,7 @@ mod tests {
             keep_recent_turns: 2,
             prepare_ahead: true,
             model: None,
+            ..hermes_core::CompressionConfig::default()
         });
         let first = compressor.compress_deterministic(&messages, 2);
         let second = compressor.compress_deterministic(&messages, 2);
@@ -2184,6 +2185,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            ..hermes_core::CompressionConfig::default()
         });
         let mut messages = vec![
             Message::system("EXACT SYSTEM PROMPT"),
@@ -2615,6 +2617,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            ..hermes_core::CompressionConfig::default()
         });
         let mut messages = vec![Message::system("SYS")];
         for index in 0..5 {
@@ -4216,6 +4219,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            ..hermes_core::CompressionConfig::default()
         });
         let outcome = compressor.compress_deterministic(&messages, 1);
         assert!(outcome.compressed);
@@ -4687,6 +4691,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            ..hermes_core::CompressionConfig::default()
         });
         let call = tool_call("call-c1", "read_file", serde_json::json!({"path": "a"}));
         let messages = vec![

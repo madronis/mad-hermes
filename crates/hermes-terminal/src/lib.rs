@@ -14,6 +14,9 @@ pub mod background;
 pub mod bounded;
 pub mod docker;
 pub mod local;
+pub mod machine_facts;
+pub mod machine_notes;
+pub mod machine_prompt;
 pub mod machines;
 pub mod plugin_shell;
 mod process_group;
@@ -38,7 +41,28 @@ pub use docker::{
     remove_workspace_containers, sandbox_find_argv, strip_sandbox_privileges,
 };
 pub use local::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_SECS, LocalTerminal, MAX_TIMEOUT_SECS};
-pub use machines::{MAX_REGISTERED_MACHINES, MachineBinding, MachineRegistry, MachineSpec};
+pub use machine_facts::{
+    DESCRIPTION_MAX, FACT_TEXT_MAX, FACTS_PROBE_SCRIPT, MACHINE_FACT_PROBE_MARK,
+    MACHINE_FACTS_DOCUMENT_VERSION, MACHINE_FACTS_FILE_NAME, MAX_FACT_COUNT, MAX_FACTS_GPUS,
+    MAX_MACHINE_SIDECAR_BYTES, MAX_MACHINE_SIDECAR_ENTRIES, MachineFacts, MachineFactsSnapshot,
+    MachineFactsStore, StoredMachineFacts, clean_text, facts_probe_command, format_gpu_fact,
+    hardware_summary, normalize_description, normalize_facts, os_name, parse_facts,
+    split_probe_output,
+};
+pub use machine_notes::{
+    MACHINE_NOTES_DOCUMENT_VERSION, MACHINE_NOTES_FILE_NAME, MachineNotesSnapshot,
+    MachineNotesStore, StoredMachineNote,
+};
+pub use machine_prompt::{
+    CONNECTED_MACHINES_HEADER, DEVICE_TOOL_NAMES, USER_DEVICE_HEADER, UserDeviceDescriptor,
+    agent_host_summary, connected_machines_block, device_summary, device_tool_names,
+    render_agent_user_device_prompt, render_connected_machines_prompt_block,
+    render_user_device_prompt_block, stored_prompt_matches_device, user_device_block,
+};
+pub use machines::{
+    MAX_REGISTERED_MACHINES, MachineBinding, MachineRegistry, MachineSpec, machine_target,
+    ssh_target,
+};
 pub use plugin_shell::{
     EnvironmentConnectionError, PrefixedShell, SANDBOX_KILL_WAIT, SANDBOX_LAUNCH_WAIT,
     ShellBackend, ShellOpenOptions, WorkingDirectory,
@@ -799,6 +823,8 @@ mod tests {
             identity_file: None,
             default_cwd: Some("/srv/edge".to_owned()),
             description: Some("edge worker".to_owned()),
+            note: None,
+            facts: None,
         };
         let generation = registry.register(entry).unwrap();
         assert_eq!(registry.list().len(), 1);

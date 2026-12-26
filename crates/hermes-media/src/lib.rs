@@ -518,7 +518,7 @@ mod tests {
     fn voice_wake_word_mode_opens_capture() {
         let mut controller = VoiceModeController::new(VoiceMode::WakeWord);
         let mut matcher =
-            WakeWordMatcher::new("hey hermes", std::time::Duration::from_millis(10)).unwrap();
+            WakeWordMatcher::new("hey hermes", std::time::Duration::from_secs(60)).unwrap();
         assert!(!controller.activate_wake_word(&mut matcher, "hello there"));
         assert!(controller.activate_wake_word(&mut matcher, "HEY Hermes!"));
         assert!(controller.state().listening);

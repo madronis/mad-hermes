@@ -1177,6 +1177,7 @@ mod tests {
             threshold_pct: 10,
             keep_recent_turns: 1,
             model: None,
+            ..CompressionConfig::default()
         });
         let outcome = compressor.compress_deterministic(messages, 1);
         assert!(outcome.compressed);
@@ -1981,6 +1982,7 @@ mod tests {
                     threshold_pct,
                     keep_recent_turns: 2,
                     model: None,
+                    ..CompressionConfig::default()
                 },
                 ..HermesConfig::default()
             };

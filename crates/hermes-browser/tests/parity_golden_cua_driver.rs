@@ -8,10 +8,11 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use hermes_browser::cua_driver::{
-    EmbeddedCuaDaemonConfig, EmbeddedCuaPermissionMode, build_mcp_invocation_args,
-    cua_lock_path_for_token, cua_socket_path_for_token, parse_codesign_identity,
-    resolve_cua_driver_app_bundle_path, sanitize_cua_driver_env, validate_cua_driver_manifest,
-    verify_codesign_identity, wsl_windows_path_to_posix,
+    CuaDriverPlatform, EmbeddedCuaDaemonConfig, EmbeddedCuaPermissionMode,
+    build_mcp_invocation_args, cua_lock_path_for_token, cua_socket_path_for_token,
+    parse_codesign_identity, resolve_cua_driver_app_bundle_path,
+    sanitize_cua_driver_env_for_platform, validate_cua_driver_manifest, verify_codesign_identity,
+    wsl_windows_path_to_posix,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -120,7 +121,10 @@ fn evaluate(case: &ContractCase) -> Result<Value, Box<dyn Error>> {
         "environment" => {
             let source: BTreeMap<String, String> =
                 serde_json::from_value(case.input["environment"].clone())?;
-            Ok(serde_json::to_value(sanitize_cua_driver_env(&source))?)
+            Ok(serde_json::to_value(sanitize_cua_driver_env_for_platform(
+                CuaDriverPlatform::MacOs,
+                &source,
+            ))?)
         }
         other => Err(format!("unknown fixture kind {other}").into()),
     }

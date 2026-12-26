@@ -6597,6 +6597,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            ..CompressionConfig::default()
         })
     }
 
@@ -12354,6 +12355,7 @@ mod tests {
             keep_recent_turns: 1,
             prepare_ahead: true,
             model: None,
+            ..hermes_core::CompressionConfig::default()
         });
         let prepared = compressor.prepare_deterministic_summary(&messages, 1);
         assert!(

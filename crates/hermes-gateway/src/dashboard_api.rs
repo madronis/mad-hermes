@@ -4924,7 +4924,7 @@ mod tests {
         ToolCall,
     };
     use hermes_cron::{CronScheduler, JobDispatchResult, JobExecutor, JobFuture, MissedRunPolicy};
-    use hermes_security::PairingGate;
+    use hermes_security::{PairingGate, strip_windows_verbatim_drive};
     use hermes_storage::{CronJobRecord, CronRunRecord, StateStore};
     use serde_json::{Map, Value, json};
     use tempfile::{TempDir, tempdir};
@@ -5098,8 +5098,13 @@ mod tests {
     /// Windows canonicalization returns the extended-length `\\?\` form and
     /// resolves an 8.3 short tempdir name to its long form, so responses must
     /// be compared against this spelling instead of the lexical test path.
+    /// The skills catalog strips the verbatim `\\?\` introducer from every
+    /// recorded root (`hermes_security::strip_windows_verbatim_drive`), so the
+    /// same rewrite is applied here to match the plain `C:\...` drive form the
+    /// catalog reports and accepts from callers.
     fn canonical_path(path: &Path) -> PathBuf {
-        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        strip_windows_verbatim_drive(&canonical)
     }
 
     async fn dashboard_fixture_with_options(

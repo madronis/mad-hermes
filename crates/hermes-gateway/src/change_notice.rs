@@ -1373,25 +1373,53 @@ mod tests {
             "an empty store reads as a fresh empty signature"
         );
 
-        // A store whose database file disappears reads as a failure carried
-        // by the watch, never as a store-side mutation: the next listing still
-        // answers through the writer connection.
-        let gone = directory.path().join("gone.db");
-        let failed_store = StateStore::open(&gone).expect("open store");
-        std::fs::remove_file(&gone).expect("remove database");
-        let failed = watch_session_sig(&failed_store, 100);
+        // A store with no file-backed database has no watchable snapshot
+        // target: the watch read fails and the failure stays on the watch,
+        // never as a store-side mutation. The store still serves its own
+        // callers through the writer connection.
+        let targetless = StateStore::open_in_memory().expect("open in-memory store");
+        let failed = watch_session_sig(&targetless, 100);
         assert!(matches!(failed, WatchRead::Failed(_)));
         let mut watch = SessionWatch::new();
         assert!(
             watch
                 .refresh(
                     "shared",
-                    || watch_session_sig(&failed_store, 100),
+                    || watch_session_sig(&targetless, 100),
                     &log_none()
                 )
                 .is_none()
         );
         assert!(watch.last_read_error().is_some());
+        assert!(
+            targetless.list_sessions(10, 0).is_ok(),
+            "a failed watch read never touches the store it watches"
+        );
+
+        // A store whose database file disappears reads as a failure carried
+        // by the watch, never as a store-side mutation: the next listing still
+        // answers through the writer connection. Windows refuses to unlink a
+        // database file while its store holds it open (ERROR_SHARING_VIOLATION),
+        // so the live-unlink proof is Unix-only.
+        #[cfg(unix)]
+        {
+            let gone = directory.path().join("gone.db");
+            let failed_store = StateStore::open(&gone).expect("open store");
+            std::fs::remove_file(&gone).expect("remove database");
+            let failed = watch_session_sig(&failed_store, 100);
+            assert!(matches!(failed, WatchRead::Failed(_)));
+            let mut watch = SessionWatch::new();
+            assert!(
+                watch
+                    .refresh(
+                        "shared",
+                        || watch_session_sig(&failed_store, 100),
+                        &log_none()
+                    )
+                    .is_none()
+            );
+            assert!(watch.last_read_error().is_some());
+        }
     }
 
     #[test]

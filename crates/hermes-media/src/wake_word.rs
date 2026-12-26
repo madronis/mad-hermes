@@ -364,17 +364,17 @@ fn expand_home_path(value: &str) -> PathBuf {
 
 /// Open a custom wake model without following a final-component symlink.
 ///
-/// On Unix the descriptor is opened atomically with `O_NOFOLLOW | O_NONBLOCK`: a
-/// symlink fails at open instead of after a separate metadata check, and a FIFO
+/// The path's own directory entry is inspected before the open and again when the
+/// open fails: a symlink is named as such and every other non-regular entry (a
+/// directory, a FIFO, a device) is reported as `not a regular file`. The
+/// inspection before the open is what lets a directory on Windows report its kind,
+/// because `File::open` refuses a directory outright. On Unix the descriptor is
+/// still opened atomically with `O_NOFOLLOW | O_NONBLOCK`: a symlink swapped in
+/// after that inspection fails at open instead of being followed, and a FIFO
 /// opens without blocking so the regular-file check on the opened descriptor can
-/// reject it. Every other platform keeps the explicit symlink pre-check.
+/// reject it.
 fn open_custom_model(path: &Path) -> Result<File, WakeWordConfigError> {
-    #[cfg(not(unix))]
-    {
-        if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(model_symlink_error(path));
-        }
-    }
+    reject_non_regular_entry(path)?;
     #[cfg(unix)]
     let opened = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -387,10 +387,8 @@ fn open_custom_model(path: &Path) -> Result<File, WakeWordConfigError> {
     #[cfg(not(unix))]
     let opened = std::fs::File::open(path);
     opened.map_err(|error| {
-        if std::fs::symlink_metadata(path)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return model_symlink_error(path);
+        if let Err(rejection) = reject_non_regular_entry(path) {
+            return rejection;
         }
         if error.kind() == std::io::ErrorKind::NotFound {
             return WakeWordConfigError::new(
@@ -416,6 +414,30 @@ fn model_symlink_error(path: &Path) -> WakeWordConfigError {
             path.display()
         ),
     )
+}
+
+fn model_not_regular_file_error(path: &Path) -> WakeWordConfigError {
+    WakeWordConfigError::new(
+        WakeWordSetting::Model,
+        format!("'{}' is not a regular file", path.display()),
+    )
+}
+
+/// Reject a path whose own directory entry is a symlink or not a regular file.
+///
+/// Returns `Ok` when the entry is a regular file or cannot be inspected at all,
+/// which leaves such a path to the open call and its own error.
+fn reject_non_regular_entry(path: &Path) -> Result<(), WakeWordConfigError> {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(model_symlink_error(path));
+    }
+    if !metadata.is_file() {
+        return Err(model_not_regular_file_error(path));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -536,10 +558,7 @@ fn validate_custom_model(path: &Path) -> Result<(), WakeWordConfigError> {
         return Err(model_symlink_error(path));
     }
     if !opened.is_file() {
-        return Err(WakeWordConfigError::new(
-            WakeWordSetting::Model,
-            format!("'{}' is not a regular file", path.display()),
-        ));
+        return Err(model_not_regular_file_error(path));
     }
     if opened.len() < MIN_WAKE_MODEL_BYTES {
         return Err(WakeWordConfigError::new(

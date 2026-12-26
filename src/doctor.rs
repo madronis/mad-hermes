@@ -118,6 +118,7 @@ pub(crate) fn execute(cli: &Cli, printer: &mut Printer<'_>) -> hermes_core::Herm
             None
         }
     };
+    check_deprecated_compression_settings(&config, &mut checks);
     let secrets = loaded_secrets.as_ref().unwrap_or(&fallback_secrets);
 
     if home.db_file().is_file() {
@@ -374,6 +375,23 @@ fn check_provider_key(config: &HermesConfig, secrets: &SecretScope, checks: &mut
     }
 }
 
+/// Warn about the deprecated post-turn micro-compaction opt-in.
+///
+/// Upstream generated configs still ship `compression.micro_compact` with its
+/// tuning keys, so the switch stays loadable for existing profiles. Only an
+/// effective `true` opt-in is flagged (the check runs on the post-override
+/// config), the warning never fails the report, and `config.yaml` is never
+/// rewritten.
+fn check_deprecated_compression_settings(config: &HermesConfig, checks: &mut Vec<DoctorCheck>) {
+    if config.compression.micro_compact {
+        warn(
+            checks,
+            "deprecated config",
+            "Deprecated: compression.micro_compact (use compression.micro_compact: false instead; warn-only, not auto-migrated)".to_owned(),
+        );
+    }
+}
+
 fn pass(checks: &mut Vec<DoctorCheck>, name: &'static str, detail: String) {
     checks.push(DoctorCheck {
         name,
@@ -624,5 +642,100 @@ mod tests {
         assert!(detail.len() <= 512);
         assert!(detail.ends_with(" (+4 more)"), "{detail}");
         assert!(!detail.contains("section_19"));
+    }
+
+    #[test]
+    fn deprecated_micro_compact_opt_in_warns_without_migrating_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.yaml");
+        let original = "compression:\n  micro_compact: true\n  micro_compact_every_n_turns: 5\n";
+        std::fs::write(&config_path, original).unwrap();
+        let cli = Cli::try_parse_from(["hermes", "--home", dir.path().to_str().unwrap()]).unwrap();
+        let mut output = Vec::new();
+        let mut printer = Printer::new(&mut output, true);
+        execute(&cli, &mut printer).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let flagged: Vec<&serde_json::Value> = checks
+            .iter()
+            .filter(|check| {
+                check["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("Deprecated: compression.micro_compact"))
+            })
+            .collect();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0]["status"].as_str(), Some("WARN"));
+        assert!(
+            flagged[0]["detail"].as_str().is_some_and(|detail| {
+                detail.contains("Deprecated: compression.micro_compact")
+                    && detail.contains("compression.micro_compact: false")
+            }),
+            "{}",
+            flagged[0]["detail"]
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn inactive_micro_compact_settings_emit_no_deprecated_check() {
+        for original in [
+            "compression:\n  micro_compact: 'false'\n",
+            "compression:\n  micro_compact_every_n_turns: 5\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config.yaml"), original).unwrap();
+            let cli =
+                Cli::try_parse_from(["hermes", "--home", dir.path().to_str().unwrap()]).unwrap();
+            let mut output = Vec::new();
+            let mut printer = Printer::new(&mut output, true);
+            execute(&cli, &mut printer).unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            let checks = report["checks"].as_array().unwrap();
+            assert!(
+                !checks.iter().any(|check| {
+                    check["detail"].as_str().is_some_and(|detail| {
+                        detail.contains("Deprecated: compression.micro_compact")
+                    })
+                }),
+                "unexpected deprecated micro-compaction check for {original:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deprecated_compression_settings_flag_only_effective_opt_in() {
+        let mut checks = Vec::new();
+        let enabled = HermesConfig {
+            compression: hermes_core::CompressionConfig {
+                micro_compact: true,
+                ..hermes_core::CompressionConfig::default()
+            },
+            ..HermesConfig::default()
+        };
+        check_deprecated_compression_settings(&enabled, &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "WARN");
+        assert!(
+            checks[0]
+                .detail
+                .contains("Deprecated: compression.micro_compact")
+        );
+        assert!(
+            checks[0]
+                .detail
+                .contains("compression.micro_compact: false")
+        );
+
+        checks.clear();
+        let disabled = HermesConfig {
+            compression: hermes_core::CompressionConfig {
+                micro_compact: false,
+                ..hermes_core::CompressionConfig::default()
+            },
+            ..HermesConfig::default()
+        };
+        check_deprecated_compression_settings(&disabled, &mut checks);
+        assert_eq!(checks.len(), 0);
     }
 }

@@ -1537,6 +1537,18 @@ pub struct CompressionConfig {
     /// Optional dedicated summary model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Deprecated: keep for existing profiles; leave `false` to use normal compression without an extra post-turn history rewrite.
+    #[serde(default, deserialize_with = "deserialize_truthy_bool")]
+    pub micro_compact: bool,
+    /// Deprecated post-turn micro-compaction cadence in turns (clamped >= 1; ignored unless `micro_compact` is `true`).
+    #[serde(
+        default = "default_micro_compact_every_n_turns",
+        deserialize_with = "deserialize_micro_compact_every_n_turns"
+    )]
+    pub micro_compact_every_n_turns: usize,
+    /// Deprecated rolling-summary defrag threshold in tokens (ignored unless `micro_compact` is `true`).
+    #[serde(default = "default_micro_compact_defrag_threshold_tokens")]
+    pub micro_compact_defrag_threshold_tokens: usize,
 }
 
 impl Default for CompressionConfig {
@@ -1547,7 +1559,113 @@ impl Default for CompressionConfig {
             threshold_pct: 60,
             keep_recent_turns: 4,
             model: None,
+            micro_compact: false,
+            micro_compact_every_n_turns: default_micro_compact_every_n_turns(),
+            micro_compact_defrag_threshold_tokens: default_micro_compact_defrag_threshold_tokens(),
         }
+    }
+}
+
+/// Serde default for the deprecated post-turn micro-compaction cadence in turns.
+const fn default_micro_compact_every_n_turns() -> usize {
+    1
+}
+
+/// Deserialize `compression.micro_compact_every_n_turns` so `null` falls back
+/// to the default and `0` clamps up to `1`; legacy profiles therefore never
+/// fail to load and never persist an out-of-range cadence.
+fn deserialize_micro_compact_every_n_turns<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<usize>::deserialize(deserializer)?;
+    Ok(value
+        .unwrap_or(default_micro_compact_every_n_turns())
+        .max(1))
+}
+
+/// Serde default for the deprecated rolling-summary defrag threshold in tokens.
+const fn default_micro_compact_defrag_threshold_tokens() -> usize {
+    2000
+}
+
+/// Deserialize `compression.micro_compact` from a YAML boolean or an upstream
+/// truthy string/number, matching upstream `utils/env.py` `is_truthy_value`.
+fn deserialize_truthy_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserializer.deserialize_any(TruthyBoolVisitor)
+}
+
+struct TruthyBoolVisitor;
+
+impl<'de> serde::de::Visitor<'de> for TruthyBoolVisitor {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a boolean, a truthy string, or a number")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(value)
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(value != 0)
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(value != 0)
+    }
+
+    /// Match Python `bool(float)`: `0.0` and `-0.0` are false, any other
+    /// float (including `1.5` and `-0.5`) is true.
+    fn visit_f64<E>(self, value: f64) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(value != 0.0)
+    }
+
+    fn visit_unit<E>(self) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_none<E>(self) -> Result<bool, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(false)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<bool, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -3020,6 +3138,11 @@ impl HermesConfig {
                 "compression.threshold_pct must be within 10..=95".to_owned(),
             ));
         }
+        if self.compression.micro_compact_every_n_turns < 1 {
+            return Err(HermesError::Validation(
+                "compression.micro_compact_every_n_turns must be at least 1".to_owned(),
+            ));
+        }
         if self.terminal.timeout_secs == 0 || self.terminal.timeout_secs > 86_400 {
             return Err(HermesError::Config(
                 "terminal.timeout_secs must be within 1..=86400".to_owned(),
@@ -3408,6 +3531,89 @@ mod tests {
             serde_json::json!(false)
         );
         assert!(default_serialized["memory"]["write_approval"].is_boolean());
+    }
+
+    #[test]
+    fn compression_micro_compact_defaults_are_deprecated_and_off() {
+        let defaults = CompressionConfig::default();
+        assert!(!defaults.micro_compact);
+        assert_eq!(defaults.micro_compact_every_n_turns, 1);
+        assert_eq!(defaults.micro_compact_defrag_threshold_tokens, 2000);
+    }
+
+    #[test]
+    fn compression_micro_compact_deserializes_upstream_truthy_values() {
+        for raw in [
+            "micro_compact: true\n",
+            "micro_compact: 'true'\n",
+            "micro_compact: \"YES\"\n",
+            "micro_compact: \"1\"\n",
+            "micro_compact: \"on\"\n",
+            "micro_compact: \" TRUE \"\n",
+            "micro_compact: 1\n",
+        ] {
+            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert!(parsed.micro_compact, "{raw:?}");
+        }
+        for raw in [
+            "micro_compact: false\n",
+            "micro_compact: 'false'\n",
+            "micro_compact: \"0\"\n",
+            "micro_compact: \"off\"\n",
+            "micro_compact: \"\"\n",
+            "micro_compact: null\n",
+            "micro_compact: 0\n",
+            "{}\n",
+        ] {
+            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert!(!parsed.micro_compact, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn compression_micro_compact_deserializes_upstream_float_truthiness() {
+        for raw in ["micro_compact: 1.5\n", "micro_compact: -0.5\n"] {
+            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert!(parsed.micro_compact, "{raw:?}");
+        }
+        for raw in ["micro_compact: 0.0\n", "micro_compact: -0.0\n"] {
+            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert!(!parsed.micro_compact, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn compression_micro_compact_every_n_turns_clamps_and_validates() {
+        for raw in [
+            "micro_compact_every_n_turns: 0\n",
+            "micro_compact_every_n_turns: null\n",
+        ] {
+            let parsed: CompressionConfig = serde_yaml_ng::from_str(raw).unwrap();
+            assert_eq!(parsed.micro_compact_every_n_turns, 1, "{raw:?}");
+        }
+        let parsed: CompressionConfig =
+            serde_yaml_ng::from_str("micro_compact_every_n_turns: 5\n").unwrap();
+        assert_eq!(parsed.micro_compact_every_n_turns, 5);
+
+        let mut config = HermesConfig::default();
+        assert!(config.validate().is_ok());
+        config.compression.micro_compact_every_n_turns = 0;
+        assert!(matches!(config.validate(), Err(HermesError::Validation(_))));
+    }
+
+    #[test]
+    fn compression_micro_compact_round_trips_through_hermes_config() {
+        let raw = "compression:\n  micro_compact: true\n  micro_compact_every_n_turns: 5\n  micro_compact_defrag_threshold_tokens: 3000\n";
+        let config: HermesConfig = serde_yaml_ng::from_str(raw).unwrap();
+        assert!(config.compression.micro_compact);
+        assert_eq!(config.compression.micro_compact_every_n_turns, 5);
+        assert_eq!(
+            config.compression.micro_compact_defrag_threshold_tokens,
+            3000
+        );
+        let yaml = serde_yaml_ng::to_string(&config).unwrap();
+        let reparsed: HermesConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(config, reparsed);
     }
 
     #[test]
