@@ -487,6 +487,7 @@ mod tests {
             command_preview: "rm -rf target".to_owned(),
             risk: "high".to_owned(),
             reason: "destructive command".to_owned(),
+            optional: false,
         });
         assert!(matches!(
             &state.modal,
@@ -497,12 +498,14 @@ mod tests {
                 risk,
                 reason,
                 selected,
+                optional,
             } if call_id == "call-1"
                 && tool == "terminal"
                 && command == "rm -rf target"
                 && *risk == RiskLevel::High
                 && reason == "destructive command"
                 && *selected == 2
+                && !*optional
         ));
         let view = UiView::from_state(&state);
         assert!(matches!(view.modal, Some(ModalView::Approval)));
@@ -532,6 +535,7 @@ mod tests {
                 command_preview: "echo hi".to_owned(),
                 risk: label.to_owned(),
                 reason: "gated".to_owned(),
+                optional: false,
             });
             assert_eq!(
                 state.modal,
@@ -542,6 +546,7 @@ mod tests {
                     risk: expected,
                     reason: "gated".to_owned(),
                     selected: 2,
+                    optional: false,
                 },
                 "risk label {label}"
             );
@@ -710,6 +715,7 @@ mod tests {
             command_preview: "rm -rf build".to_owned(),
             risk: "high".to_owned(),
             reason: "destructive".to_owned(),
+            optional: false,
         });
         assert!(matches!(state.modal, ModalKind::Approval { .. }));
         let action = state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -732,6 +738,7 @@ mod tests {
             command_preview: "rm -rf /".to_owned(),
             risk: "critical".to_owned(),
             reason: "destructive".to_owned(),
+            optional: false,
         });
         assert!(matches!(
             state.modal,
@@ -757,6 +764,7 @@ mod tests {
             command_preview: "chmod 777 /".to_owned(),
             risk: "high".to_owned(),
             reason: "unsafe".to_owned(),
+            optional: false,
         });
         let expected = state.modal.clone();
         assert_eq!(
@@ -786,6 +794,7 @@ mod tests {
                 command_preview: "python script.py".to_owned(),
                 risk: raw_risk.to_owned(),
                 reason: "review needed".to_owned(),
+                optional: false,
             });
             let view = UiView::from_state(&state);
             let rendered = snapshot(&view, 90, 28);
@@ -872,6 +881,7 @@ mod tests {
             command_preview: "ls".to_owned(),
             risk: "low".to_owned(),
             reason: "first".to_owned(),
+            optional: false,
         });
         state.apply_agent_event(AgentEvent::ApprovalRequested {
             call_id: "call-2".to_owned(),
@@ -879,6 +889,7 @@ mod tests {
             command_preview: "pwd".to_owned(),
             risk: "low".to_owned(),
             reason: "second".to_owned(),
+            optional: false,
         });
         assert_eq!(state.take_pending_denials(), vec!["call-1".to_owned()]);
 
@@ -1051,6 +1062,7 @@ mod tests {
             command_preview: "cat \u{202A}safe.txt\u{202E}hs.live".to_owned(),
             risk: "high".to_owned(),
             reason: "check \u{2067}cmd\u{2069}".to_owned(),
+            optional: false,
         });
         let view = UiView::from_state(&state);
         assert!(view.is_streaming);
@@ -1080,6 +1092,7 @@ mod tests {
                 command_preview: "rm -rf /tmp/x".to_owned(),
                 risk: "high".to_owned(),
                 reason: "destructive".to_owned(),
+                optional: false,
             });
             let action = state.handle_key(KeyEvent::new(
                 KeyCode::Char(key_char),
@@ -1103,6 +1116,7 @@ mod tests {
             command_preview: format!("cmd\x1b[31m\n{wide}"),
             risk: "critical".to_owned(),
             reason: format!("why\r\n\x07{wide}"),
+            optional: false,
         });
         let view = UiView::from_state(&state);
         let rendered = snapshot(&view, 90, 28);

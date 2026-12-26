@@ -11,6 +11,7 @@ pub mod acp;
 pub mod adapters;
 pub(crate) mod api_server;
 pub mod change_notice;
+pub mod compress_lane;
 pub mod compression_lock;
 pub mod dashboard_api;
 pub mod detached;
@@ -26,6 +27,7 @@ pub mod plugin_platform_reconcile;
 pub mod prompt_cache_miss;
 pub mod protocol;
 pub mod public_status;
+pub mod read_tracking;
 pub(crate) mod responses_api;
 pub mod rooms;
 pub mod server;
@@ -33,6 +35,7 @@ pub mod session_notifications;
 pub mod slack_socket;
 pub mod slash_access;
 pub mod stream;
+pub mod submit_truncation;
 pub mod telegram_media;
 pub mod telegram_poller;
 pub mod transports;
@@ -50,10 +53,12 @@ pub use adapters::*;
 pub use change_notice::{
     ALWAYS_EXCLUDED_TREE_WORKER_SOURCES, ChangeNoticeLog, DELEGATE_CHILD_WORKER_SOURCES,
     MAX_DELTA_SESSION_IDS, MAX_PROFILE_NAME_BYTES, MAX_TRACKED_PROFILES, MAX_TRACKED_ROWS,
-    ProfileSessionSig, ProfileSessionsChange, SessionFingerprint, affects_project_tree,
-    diff_profile_sessions, filter_session_listing, has_lineage_transition,
-    include_session_in_listing, is_tree_excluded_worker,
+    ProfileSessionSig, ProfileSessionsChange, SessionFingerprint, SessionWatch, SessionWatchSet,
+    WATCH_READ_BUSY_TIMEOUT_MS, WatchRead, affects_project_tree, diff_profile_sessions,
+    filter_session_listing, has_lineage_transition, include_session_in_listing,
+    is_tree_excluded_worker, watch_session_sig,
 };
+pub use compress_lane::{CompressLanes, LaneFrame, starts_compress};
 pub use compression_lock::{
     CompressionDecision, CompressionHoldCoordinator, CompressionHoldGate, CompressionLockRead,
     ConstHoldBudget, DECISION_PROBE_TIMEOUT, DEFAULT_TURN_HOLD_BUDGET, DetachedHygiene,
@@ -105,6 +110,7 @@ pub use plugin_platform_reconcile::{
     record_start_success, sanitize_blocked_reason,
 };
 pub use protocol::*;
+pub use read_tracking::{physical_segment_targets, reset_read_tracking};
 pub use server::*;
 pub use slack_socket::{
     DEFAULT_MAX_INBOUND_MEDIA_BYTES, DEFAULT_MAX_SLACK_SEEN_ENVELOPES, GlobalAttachmentReservation,
@@ -126,6 +132,9 @@ pub use slash_access::{
     private_account_only_pointer, private_account_usage_setting,
 };
 pub use stream::*;
+pub use submit_truncation::{
+    SubmitTruncation, TranscriptRow, TruncateBefore, TruncationRequest, truncate_history_for_submit,
+};
 #[cfg(feature = "media-stt")]
 pub use telegram_media::HermesMediaVoiceTranscriber;
 pub use telegram_media::{

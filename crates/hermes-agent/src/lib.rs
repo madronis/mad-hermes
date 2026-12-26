@@ -4247,6 +4247,7 @@ mod tests {
                     command_preview,
                     risk,
                     reason,
+                    ..
                 } => Some((
                     call_id.clone(),
                     tool.clone(),

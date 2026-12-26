@@ -9,6 +9,8 @@ use std::ops::Range;
 
 use hermes_core::{HermesError, HermesResult};
 use hermes_security::Redactor;
+
+use crate::secret_prompt::RequiredEnvEntry;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
@@ -372,6 +374,50 @@ pub fn parse_skill_markdown(raw: &str) -> HermesResult<ParsedSkill> {
 pub(crate) fn parse_frontmatter_metadata(raw: &str) -> HermesResult<ParsedSkill> {
     let mut parsed = parse_inner(raw).map_err(HermesError::from)?;
     parsed.body.clear();
+    Ok(parsed)
+}
+
+/// Parse the top-level `required_environment_variables` entries a skill
+/// declares, ignoring malformed rows and keeping only named entries.
+///
+/// # Errors
+///
+/// Returns a validation/security error when the frontmatter block is malformed
+/// or carries YAML aliases.
+pub fn parse_required_environment_variables(raw: &str) -> HermesResult<Vec<RequiredEnvEntry>> {
+    let (yaml, _) = split_frontmatter(raw).map_err(HermesError::from)?;
+    reject_yaml_aliases(&yaml).map_err(HermesError::from)?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml)
+        .map_err(|error| HermesError::Validation(error.to_string()))?;
+    let Some(entries) = value
+        .as_mapping()
+        .and_then(|mapping| {
+            mapping.get(serde_yaml_ng::Value::String(
+                "required_environment_variables".to_owned(),
+            ))
+        })
+        .and_then(serde_yaml_ng::Value::as_sequence)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut parsed = Vec::new();
+    for entry in entries {
+        let Some(mapping) = entry.as_mapping() else {
+            continue;
+        };
+        let field = |key: &str| {
+            mapping
+                .get(serde_yaml_ng::Value::String(key.to_owned()))
+                .and_then(serde_yaml_ng::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        let Some(name) = field("name") else {
+            continue;
+        };
+        let prompt = field("prompt").unwrap_or(name);
+        parsed.push(RequiredEnvEntry::new(name, prompt));
+    }
     Ok(parsed)
 }
 

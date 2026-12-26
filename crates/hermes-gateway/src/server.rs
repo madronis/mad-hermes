@@ -52,6 +52,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::compress_lane::{CompressLanes, LaneFrame, starts_compress};
 use crate::dashboard_api::{GatewayMessage, GatewayMessagePage};
 use crate::detached::{
     DETACHED_PRUNE_INTERVAL, DETACHED_RESULT_RETENTION_SECS, DetachedDeliveryOutcome,
@@ -61,6 +62,9 @@ use crate::lost_turn::{BootRecovery, DiscardTiming, LostTurnOutcome, LostTurnRec
 use crate::protocol::{OpenAiChatResponse, PROTOCOL_VERSION};
 use crate::session_notifications::{
     GATEWAY_STORE_PROFILE, GatewayNotificationService, LiveSession,
+};
+use crate::submit_truncation::{
+    SubmitTruncation, TranscriptRow, TruncateBefore, TruncationRequest, truncate_history_for_submit,
 };
 use crate::telegram_poller::TelegramPollerHealth;
 
@@ -192,6 +196,18 @@ const MAX_WITHDRAWN_STEERS: usize = 4_096;
 const MAX_PENDING_APPROVALS: usize = 512;
 const MAX_APPROVAL_ALIASES: usize = 1_024;
 
+/// Withdrawal cause recorded when a session's queued input withdraws an
+/// optional suggestion prompt whose card the person had already typed past.
+///
+/// A card withdrawn this way never reaches the person, so it is not counted or
+/// remembered as turned down: nobody got to answer it. Sibling of
+/// [`hermes_security::DISMISSED_BY_INPUT`], which names the person typing over
+/// an open card.
+pub const INPUT_CAME_FIRST: &str = "the user's next message was already waiting";
+
+/// Most withdrawn optional prompts remembered per broker, oldest first.
+const MAX_WITHDRAWN_SUGGESTIONS: usize = 256;
+
 /// Default and maximum row/byte bounds for `session.history` RPC reads.
 const SESSION_HISTORY_DEFAULT_LIMIT: usize = 200;
 const SESSION_HISTORY_MAX_LIMIT: usize = 1_000;
@@ -232,10 +248,28 @@ struct BrokerEntry {
     approval_id: String,
     allow_always: bool,
     allow_session: bool,
+    /// A job-suggestion prompt: the person may dismiss it by sending a
+    /// message, so waiting input withdraws it instead of holding the turn.
+    optional: bool,
     audience: String,
     audience_policy: ApprovalAudience,
     binding: Option<ApprovalTurnBinding>,
     sender: oneshot::Sender<ApprovalChoice>,
+}
+
+/// One optional prompt withdrawn because the person's input was waiting.
+///
+/// The record keeps the withdrawal cause so a card the person never saw
+/// (`INPUT_CAME_FIRST`) is never counted or remembered as a refusal, while a
+/// card typed over while open (`hermes_security::DISMISSED_BY_INPUT`) is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithdrawnSuggestion {
+    /// Session whose queued input withdrew the prompt.
+    pub session_id: String,
+    /// Per-request identifier of the withdrawn prompt.
+    pub approval_id: String,
+    /// Why the prompt was withdrawn.
+    pub cause: String,
 }
 
 impl BrokerEntry {
@@ -292,6 +326,9 @@ struct BrokerInner {
     aliases: HashMap<String, String>,
     /// Authenticated caller and turn currently owning each session.
     turn_bindings: HashMap<String, ApprovalTurnBinding>,
+    /// Optional prompts (job suggestions) withdrawn for waiting input, oldest
+    /// first, so a card nobody answered is never read as a refusal.
+    withdrawn: VecDeque<WithdrawnSuggestion>,
 }
 
 impl BrokerInner {
@@ -413,6 +450,9 @@ pub struct GatewayApprovalBroker {
     inner: Arc<Mutex<BrokerInner>>,
     next_id: AtomicU64,
     timeout: Duration,
+    /// Turn queues checked when an optional suggestion prompt parks, so input
+    /// already waiting withdraws the card instead of being held behind it.
+    turn_controls: Mutex<Option<Arc<TurnControls>>>,
 }
 
 /// Validate an approval or session identifier before emitting it in audit logs.
@@ -457,7 +497,29 @@ impl GatewayApprovalBroker {
             inner: Arc::new(Mutex::new(BrokerInner::default())),
             next_id: AtomicU64::new(1),
             timeout,
+            turn_controls: Mutex::new(None),
         }
+    }
+
+    /// Attach the turn registry whose queued user input withdraws optional
+    /// suggestion prompts when their card opens.
+    pub fn attach_turn_controls(&self, controls: Arc<TurnControls>) {
+        *self
+            .turn_controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(controls);
+    }
+
+    fn waiting_input_for(&self, session_id: &str) -> bool {
+        let controls = self
+            .turn_controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned();
+        controls.is_some_and(|controls| {
+            controls.has_queued_user_input(&SessionId(session_id.to_owned()))
+        })
     }
 
     /// Bind subsequent approvals raised in `session_id` to one authenticated
@@ -604,6 +666,7 @@ impl GatewayApprovalBroker {
             allow_session,
             audience,
             ApprovalAudience::default(),
+            false,
         )
     }
 
@@ -624,6 +687,54 @@ impl GatewayApprovalBroker {
             allow_session,
             audience,
             audience_policy,
+            false,
+        )
+    }
+
+    /// Register a pending approval scoped to `session_id` as a job
+    /// suggestion.
+    ///
+    /// An optional prompt is one the person may answer by typing a message
+    /// instead: waiting input withdraws it through
+    /// [`Self::withdraw_optional_for_session`] so the queued message runs
+    /// next. `allow_always`/`allow_session` stay whatever the request offered
+    /// - an offered job that can act beyond the chat carries neither choice
+    ///   and is still a suggestion.
+    pub fn register_scoped_optional(
+        &self,
+        approval_id: impl Into<String>,
+        session_id: impl Into<String>,
+        allow_always: bool,
+        allow_session: bool,
+        audience: impl Into<String>,
+    ) -> oneshot::Receiver<ApprovalChoice> {
+        self.register_scoped_optional_with_policy(
+            approval_id,
+            session_id,
+            allow_always,
+            allow_session,
+            audience,
+            ApprovalAudience::default(),
+        )
+    }
+
+    fn register_scoped_optional_with_policy(
+        &self,
+        approval_id: impl Into<String>,
+        session_id: impl Into<String>,
+        allow_always: bool,
+        allow_session: bool,
+        audience: impl Into<String>,
+        audience_policy: ApprovalAudience,
+    ) -> oneshot::Receiver<ApprovalChoice> {
+        self.register_scoped_with_policy(
+            approval_id,
+            session_id,
+            allow_always,
+            allow_session,
+            audience,
+            audience_policy,
+            true,
         )
     }
 
@@ -635,6 +746,7 @@ impl GatewayApprovalBroker {
         allow_session: bool,
         audience: impl Into<String>,
         audience_policy: ApprovalAudience,
+        optional: bool,
     ) -> oneshot::Receiver<ApprovalChoice> {
         let (sender, receiver) = oneshot::channel();
         let entry_id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -662,6 +774,7 @@ impl GatewayApprovalBroker {
                 approval_id,
                 allow_always,
                 allow_session,
+                optional,
                 audience: audience.into(),
                 audience_policy,
                 binding: None,
@@ -669,6 +782,74 @@ impl GatewayApprovalBroker {
             },
         );
         receiver
+    }
+
+    /// Withdraw every optional prompt parked for `session_id`.
+    ///
+    /// Called when the person's input is already waiting - a message queued
+    /// before the card opened, or one typed over an open card - so the queued
+    /// input runs next instead of being held up by a routine offer. Only
+    /// optional prompts (job suggestions) go: a required approval, a job that
+    /// acts outward, and an edit stay open for their own answer. Each waiter
+    /// settles fail-closed to [`ApprovalChoice::Deny`] (a withdrawal never
+    /// approves) outside the lock, and the withdrawal is recorded with
+    /// `cause` so a card nobody answered is never counted or remembered as
+    /// turned down.
+    pub fn withdraw_optional_for_session(
+        &self,
+        session_id: &str,
+        cause: &str,
+    ) -> Vec<WithdrawnSuggestion> {
+        let (entries, records) = {
+            let mut inner = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            inner.prune_closed_pending();
+            let keys = inner
+                .pending
+                .iter()
+                .filter(|(_, entry)| entry.session_id == session_id && entry.optional)
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            let entries = keys
+                .into_iter()
+                .filter_map(|key| inner.remove_entry(&key))
+                .collect::<Vec<_>>();
+            let records = entries
+                .iter()
+                .map(|entry| WithdrawnSuggestion {
+                    session_id: entry.session_id.clone(),
+                    approval_id: entry.approval_id.clone(),
+                    cause: cause.to_owned(),
+                })
+                .collect::<Vec<_>>();
+            inner.withdrawn.extend(records.iter().cloned());
+            while inner.withdrawn.len() > MAX_WITHDRAWN_SUGGESTIONS {
+                inner.withdrawn.pop_front();
+            }
+            (entries, records)
+        };
+        for entry in entries {
+            let settled = entry.settled(ApprovalChoice::Deny);
+            let _ = entry.sender.send(settled);
+        }
+        records
+    }
+
+    /// The optional prompts withdrawn for `session_id`, oldest first.
+    #[must_use]
+    pub fn withdrawn_suggestions(&self, session_id: &str) -> Vec<WithdrawnSuggestion> {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner
+            .withdrawn
+            .iter()
+            .filter(|record| record.session_id == session_id)
+            .cloned()
+            .collect()
     }
 
     /// Associate a live `call_id` with this session's parked approval.
@@ -1497,6 +1678,13 @@ impl GatewayApprovalBroker {
                 if let Some(binding) = entry.binding.as_ref() {
                     summary.insert("turn_id".to_owned(), json!(binding.turn_id));
                 }
+                // A job suggestion is marked optional on the prompt itself,
+                // so every surface reads that one flag instead of guessing
+                // from the choice list (an offered job that can act beyond
+                // the chat carries no standing choice at all).
+                if entry.optional {
+                    summary.insert("optional".to_owned(), json!(true));
+                }
                 summary.insert(
                     "restricted_approvers".to_owned(),
                     json!(restricted_approvers),
@@ -1726,6 +1914,7 @@ impl GatewayApprovalBroker {
         let allow_session = request.allow_session;
         let audience = request.audience_line();
         let audience_policy = request.audience.clone();
+        let optional = request.optional;
         let entry_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         {
@@ -1746,10 +1935,11 @@ impl GatewayApprovalBroker {
                 key.clone(),
                 BrokerEntry {
                     entry_id,
-                    session_id,
+                    session_id: session_id.clone(),
                     approval_id,
                     allow_always,
                     allow_session,
+                    optional,
                     audience,
                     audience_policy,
                     binding,
@@ -1762,6 +1952,9 @@ impl GatewayApprovalBroker {
             key,
             entry_id,
         };
+        if optional && self.waiting_input_for(&session_id) {
+            let _ = self.withdraw_optional_for_session(&session_id, INPUT_CAME_FIRST);
+        }
         match tokio::time::timeout(self.timeout, receiver).await {
             Ok(Ok(choice)) => Ok(choice),
             Ok(Err(_)) | Err(_) => Ok(ApprovalChoice::Deny),
@@ -2445,6 +2638,11 @@ pub(crate) struct RuntimeState {
     /// WebSocket-transport session ownership, bounded per connection by [`MAX_OWNED_SESSIONS_PER_CONN`].
     /// Single-bearer HTTP/dashboard routes do not carry a WebSocket connection ID.
     active_ws_session_owners: Arc<Mutex<HashMap<String, u64>>>,
+    /// Live change-notice watcher state, refreshed by the gateway watch task.
+    session_watch: Arc<Mutex<crate::change_notice::SessionWatchSet>>,
+    /// Live session-change notices broadcast to every authenticated gateway
+    /// subscriber, including WebSocket sessions.
+    session_changes: broadcast::Sender<crate::change_notice::ProfileSessionsChange>,
     #[cfg(test)]
     ws_read_hook: Option<Arc<WsReadHook>>,
 }
@@ -2763,6 +2961,33 @@ impl RuntimeState {
             Some(home) => crate::drain_control::drain_requested(&home),
             None => false,
         }
+    }
+
+    /// Refresh the live session watcher for one profile and return any change
+    /// notice it produced.
+    pub(crate) fn refresh_session_watch(
+        &self,
+        profile: &str,
+    ) -> Option<crate::change_notice::ProfileSessionsChange> {
+        let mut watch = self
+            .session_watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        watch.refresh_profile(profile, &self.store, crate::change_notice::MAX_TRACKED_ROWS)
+    }
+
+    /// Subscribe to live session-change notices.
+    pub(crate) fn subscribe_session_changes(
+        &self,
+    ) -> broadcast::Receiver<crate::change_notice::ProfileSessionsChange> {
+        self.session_changes.subscribe()
+    }
+
+    /// Broadcast one live session-change notice to every subscriber.
+    ///
+    /// A send with no live subscribers is a normal no-op.
+    fn publish_session_change(&self, change: crate::change_notice::ProfileSessionsChange) {
+        let _ = self.session_changes.send(change);
     }
 
     /// Build a dispatcher sharing this runtime's storage, semaphores, leases,
@@ -3474,6 +3699,8 @@ impl GatewayAgent for AIAgent {
         let Some(takeback) = AIAgent::take_back_last_user_turn(self, session_id)? else {
             return Ok(None);
         };
+        // The removed exchange may hold the result an "unchanged" stub points at.
+        crate::read_tracking::reset_read_tracking(self.state_store(), session_id.as_str());
         // The re-run is failure-, cancellation-, and abort-atomic: from the
         // takeback until the fresh turn succeeds, this guard restores the
         // exact removed exchange and rolls the retry's tombstones back, so a
@@ -4641,6 +4868,27 @@ impl TurnControls {
     ///
     /// The check alone queues nothing; the durable queue path persists the
     /// payload first and then submits through [`Self::submit_lost_admission`].
+    /// Whether a person's message is already waiting in this session's queue
+    /// (a lost-turn follower or a parked steering instruction).
+    pub(crate) fn has_queued_user_input(&self, session_id: &SessionId) -> bool {
+        let lost_queued = {
+            let lost = self.lock_lost_turns();
+            lost.get(session_id)
+                .is_some_and(|recovery| !recovery.queued_texts().is_empty())
+        };
+        if lost_queued {
+            return true;
+        }
+        let steering = self
+            .steering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        steering
+            .queues
+            .get(session_id)
+            .is_some_and(|queue| !queue.is_empty())
+    }
+
     pub(crate) fn would_queue_behind_lost_turn(&self, session_id: &SessionId) -> bool {
         let lost = self.lock_lost_turns();
         lost.get(session_id).is_some_and(|recovery| {
@@ -5232,6 +5480,7 @@ impl TurnApprovalContext {
                 .then(|| self.turn_id.clone()),
             display_kind: self.display_kind.clone(),
             display_metadata: None,
+            ..hermes_agent::TurnExecutionContext::default()
         }
     }
 }
@@ -5670,6 +5919,11 @@ async fn run_controlled_turn_traced(
         Some(pair) => pair,
         None => controls.begin(session_id.clone())?,
     };
+    if controls.has_queued_user_input(&session_id)
+        && let Some(broker) = approval_broker.as_ref()
+    {
+        let _ = broker.withdraw_optional_for_session(session_id.as_str(), INPUT_CAME_FIRST);
+    }
     if *cancel.borrow() {
         return Err(HermesError::Cancelled(
             "turn cancelled before execution".to_owned(),
@@ -5964,6 +6218,10 @@ fn resolve_state_home(
     })
 }
 
+fn permit_pool(permits: usize) -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(permits))
+}
+
 fn runtime_from_gateway(
     state: &Arc<GatewayState>,
     hermes_home: Option<PathBuf>,
@@ -6034,6 +6292,9 @@ fn runtime_from_gateway(
     let state_home = resolve_state_home(state, hermes_home.as_deref());
     let delivery_ledger = DurableDeliveryLedger::for_home(state_home.clone());
     let local_rooms = crate::rooms::LocalRooms::for_home(state_home);
+    if let Some(broker) = state.approval_broker.as_ref() {
+        broker.attach_turn_controls(Arc::clone(&state.controls));
+    }
     Arc::new(RuntimeState {
         agent: state.agent.clone(),
         delivery_ledger,
@@ -6083,15 +6344,11 @@ fn runtime_from_gateway(
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
-        storage_permits: Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_STORAGE_OPS_GLOBAL,
-        )),
-        ws_control_permits: Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_WS_CONTROLS_GLOBAL,
-        )),
-        readyz_probes: Arc::new(tokio::sync::Semaphore::new(READYZ_MAX_CONCURRENT_PROBES)),
-        ws_conn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS_TOTAL)),
-        ws_preauth_permits: Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS_PREAUTH)),
+        storage_permits: permit_pool(MAX_CONCURRENT_STORAGE_OPS_GLOBAL),
+        ws_control_permits: permit_pool(MAX_CONCURRENT_WS_CONTROLS_GLOBAL),
+        readyz_probes: permit_pool(READYZ_MAX_CONCURRENT_PROBES),
+        ws_conn_permits: permit_pool(MAX_WS_CONNECTIONS_TOTAL),
+        ws_preauth_permits: permit_pool(MAX_WS_CONNECTIONS_PREAUTH),
         shutdown,
         ws_auth_timeout: WS_AUTH_TIMEOUT,
         max_concurrent_turns_per_conn: MAX_CONCURRENT_TURNS_PER_CONN,
@@ -6103,6 +6360,8 @@ fn runtime_from_gateway(
         allowed_hosts: configured_gateway_allowed_hosts(),
         session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
+        session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
+        session_changes: session_change_sender(),
         #[cfg(test)]
         ws_read_hook: None,
     })
@@ -7399,6 +7658,278 @@ fn handle_ws_auth_frame(value: &Value, state: &RuntimeState) -> (bool, Value) {
     }
 }
 
+struct WsCompressState {
+    lanes: CompressLanes,
+    queued: HashMap<String, VecDeque<Value>>,
+    completions_tx: mpsc::UnboundedSender<String>,
+}
+
+impl WsCompressState {
+    fn new() -> (Self, mpsc::UnboundedReceiver<String>) {
+        let (completions_tx, completions_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                lanes: CompressLanes::new(),
+                queued: HashMap::new(),
+                completions_tx,
+            },
+            completions_rx,
+        )
+    }
+}
+
+fn lane_frame_for_value(value: &Value) -> Option<LaneFrame> {
+    let method = value.get("method")?.as_str()?;
+    let params = value.get("params");
+    let session_id = params
+        .and_then(|params| params.get("session_id").or_else(|| params.get("sessionId")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|session_id| !session_id.is_empty())
+        .map(str::to_owned);
+    let operation = params
+        .and_then(|params| params.get("operation"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let request_id = match value.get("id") {
+        Some(Value::String(id)) => id.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    };
+    Some(LaneFrame {
+        method: method.to_owned(),
+        session_id,
+        operation,
+        request_id,
+    })
+}
+
+fn prepare_ws_compress_session(
+    value: &Value,
+    state: &RuntimeState,
+    connection: &mut WsConnectionState,
+) -> Result<SessionId, Value> {
+    let response_id = value.get("id").cloned().unwrap_or(Value::Null);
+    if let Err(refusal) = state.check_ws_write_allowed("session.mutate") {
+        return Err(ws_rpc_error(
+            response_id,
+            refusal.ws_code(),
+            refusal.ws_reason(),
+            Some(json!({ "reason": refusal.ws_reason() })),
+            state.secrets(),
+        ));
+    }
+    let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+    let session_id = match required_ws_session(&params) {
+        Ok(session_id) => session_id,
+        Err((code, message)) => {
+            return Err(ws_rpc_error(
+                response_id,
+                code,
+                &message,
+                None,
+                state.secrets(),
+            ));
+        }
+    };
+    if params.get("operation").and_then(Value::as_str) != Some("compress") {
+        return Err(ws_rpc_error(
+            response_id,
+            -32602,
+            "session.mutate supports operation compress",
+            None,
+            state.secrets(),
+        ));
+    }
+    if let Err((code, message)) =
+        ensure_ws_request_ownership("session.mutate", &params, state, connection.conn_id)
+    {
+        return Err(ws_rpc_error(
+            response_id,
+            code,
+            &message,
+            None,
+            state.secrets(),
+        ));
+    }
+    if let Err((code, message)) = connection.claim(&session_id) {
+        return Err(ws_rpc_error(
+            response_id,
+            code,
+            &message,
+            None,
+            state.secrets(),
+        ));
+    }
+    Ok(session_id)
+}
+
+fn spawn_ws_compress_task(
+    state: Arc<RuntimeState>,
+    outgoing: SharedSender,
+    session_id: SessionId,
+    response_id: Value,
+    completions_tx: mpsc::UnboundedSender<String>,
+) {
+    tokio::spawn(async move {
+        let (cancel_guard, cancel_rx) = if let Some(shutdown) = state.shutdown.as_ref() {
+            (None, shutdown.clone())
+        } else {
+            let (sender, receiver) = watch::channel(false);
+            (Some(sender), receiver)
+        };
+        let result = state.agent.compact_session(&session_id, cancel_rx).await;
+        drop(cancel_guard);
+        let response = match result {
+            Ok(summary) => ws_rpc_result(
+                response_id,
+                json!({
+                    "session_id": session_id,
+                    "compressed": summary.compressed,
+                    "before_messages": summary.before_messages,
+                    "after_messages": summary.after_messages,
+                }),
+            ),
+            Err(HermesError::Conflict(_)) => ws_rpc_error(
+                response_id,
+                -32009,
+                "Session is busy or changed concurrently",
+                None,
+                state.secrets(),
+            ),
+            Err(HermesError::NotFound(_)) => ws_rpc_error(
+                response_id,
+                -32004,
+                "Session not found",
+                None,
+                state.secrets(),
+            ),
+            Err(HermesError::Validation(_)) => ws_rpc_error(
+                response_id,
+                -32602,
+                "Session compaction is unavailable",
+                None,
+                state.secrets(),
+            ),
+            Err(error) => ws_rpc_error(
+                response_id,
+                -32603,
+                &sanitize_hermes_error_message(&error),
+                None,
+                state.secrets(),
+            ),
+        };
+        let mut shutdown = state.shutdown.clone();
+        let _ = send_bounded(
+            &outgoing,
+            ws_text(&response),
+            &mut shutdown,
+            state.stream_send_timeout,
+        )
+        .await;
+        let _ = completions_tx.send(session_id.as_str().to_owned());
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_ws_authenticated_frame(
+    value: &Value,
+    state: &Arc<RuntimeState>,
+    outgoing: &SharedSender,
+    conn_turn_permits: &Arc<tokio::sync::Semaphore>,
+    conn_control_permits: &Arc<tokio::sync::Semaphore>,
+    read_admission: &Arc<tokio::sync::Semaphore>,
+    read_running: &Arc<tokio::sync::Semaphore>,
+    tasks: &mut JoinSet<()>,
+    connection: &mut WsConnectionState,
+    compress: &mut WsCompressState,
+) -> bool {
+    // Live dispatch executes turns immediately rather than queueing them for a
+    // successor owner, so `prompt.submit` is refused during a drain even
+    // though upstream's restart-wait allowlist keeps it open.
+    if let Some(method) = value.get("method").and_then(Value::as_str)
+        && value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && crate::drain_control::ws_method_refused_in_live_drain(
+            state.drain_requested(),
+            method,
+            false,
+        )
+    {
+        let response_id = value.get("id").cloned().unwrap_or(Value::Null);
+        let response = ws_rpc_error(
+            response_id,
+            4001,
+            "runtime_draining",
+            Some(json!({ "reason": "runtime_draining" })),
+            state.secrets(),
+        );
+        return outgoing.try_send(ws_text(&response)).is_ok();
+    }
+    if let Some(frame) = lane_frame_for_value(value) {
+        let session_key = frame.session_id.clone();
+        let starts = starts_compress(frame.method.as_str(), frame.operation.as_deref());
+        let lane_active = session_key
+            .as_deref()
+            .is_some_and(|session_id| compress.lanes.is_active(session_id));
+        if (starts || lane_active) && !compress.lanes.overtakes(&frame) {
+            if starts && !lane_active {
+                match prepare_ws_compress_session(value, state, connection) {
+                    Ok(session_id) => {
+                        compress.lanes.hold(frame);
+                        let response_id = value.get("id").cloned().unwrap_or(Value::Null);
+                        spawn_ws_compress_task(
+                            Arc::clone(state),
+                            outgoing.clone(),
+                            session_id,
+                            response_id,
+                            compress.completions_tx.clone(),
+                        );
+                    }
+                    Err(response) => {
+                        let _ = outgoing.try_send(ws_text(&response));
+                    }
+                }
+                return true;
+            }
+            if compress.lanes.hold(frame)
+                && let Some(session_id) = session_key
+            {
+                compress
+                    .queued
+                    .entry(session_id)
+                    .or_default()
+                    .push_back(value.clone());
+            }
+            return true;
+        }
+    }
+    if dispatch_ws_read(
+        value,
+        state,
+        outgoing,
+        read_admission,
+        read_running,
+        tasks,
+        connection.conn_id,
+    ) {
+        return true;
+    }
+    if let Some(response) = handle_ws_request(
+        value,
+        state,
+        outgoing,
+        conn_turn_permits,
+        conn_control_permits,
+        tasks,
+        connection,
+    )
+    .await
+    {
+        return outgoing.try_send(ws_text(&response)).is_ok();
+    }
+    true
+}
+
 #[allow(clippy::too_many_lines)]
 async fn serve_websocket(
     state: Arc<RuntimeState>,
@@ -7408,6 +7939,7 @@ async fn serve_websocket(
     mut preauth_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let mut connection = WsConnectionState::new(&state);
+    let (mut compress, mut compress_completed_rx) = WsCompressState::new();
     let (mut writer, mut reader) = socket.split();
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<WsMessage>(state.ws_outgoing_capacity);
     let (writer_closed_tx, mut writer_closed_rx) = oneshot::channel::<()>();
@@ -7453,6 +7985,7 @@ async fn serve_websocket(
     ));
     let read_running = Arc::new(tokio::sync::Semaphore::new(WS_CONCURRENT_READ_LIMIT));
     let auth_deadline = tokio::time::Instant::now() + state.ws_auth_timeout;
+    let mut session_changes = state.subscribe_session_changes();
     loop {
         if shutdown_requested(shutdown.as_ref()) {
             break;
@@ -7474,6 +8007,20 @@ async fn serve_websocket(
                 );
                 let _ = outgoing_tx.try_send(ws_text(&response));
                 break;
+            }
+            change = session_changes.recv() => {
+                match change {
+                    Ok(change) if authenticated => {
+                        if outgoing_tx
+                            .try_send(ws_text(&session_change_notification(&change)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
             incoming = reader.next() => {
                 match incoming {
@@ -7524,56 +8071,19 @@ async fn serve_websocket(
                             drop(preauth_permit.take());
                             continue;
                         }
-                        // Live dispatch executes turns immediately rather than
-                        // queueing them for a successor owner, so `prompt.submit`
-                        // is refused during a drain even though upstream's
-                        // restart-wait allowlist keeps it open.
-                        if let Some(method) = value.get("method").and_then(Value::as_str)
-                            && value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-                            && crate::drain_control::ws_method_refused_in_live_drain(
-                                state.drain_requested(),
-                                method,
-                                false,
-                            )
-                        {
-                            let response_id = match value.get("id") {
-                                Some(id) => id.clone(),
-                                None => Value::Null,
-                            };
-                            let response = ws_rpc_error(
-                                response_id,
-                                4001,
-                                "runtime_draining",
-                                Some(json!({ "reason": "runtime_draining" })),
-                                state.secrets(),
-                            );
-                            if outgoing_tx.try_send(ws_text(&response)).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                        if dispatch_ws_read(
-                            &value,
-                            &state,
-                            &outgoing_tx,
-                            &read_admission,
-                            &read_running,
-                            &mut tasks,
-                            connection.conn_id,
-                        ) {
-                            continue;
-                        }
-                        if let Some(response) = handle_ws_request(
+                        if !dispatch_ws_authenticated_frame(
                             &value,
                             &state,
                             &outgoing_tx,
                             &conn_turn_permits,
                             &conn_control_permits,
+                            &read_admission,
+                            &read_running,
                             &mut tasks,
                             &mut connection,
+                            &mut compress,
                         )
                         .await
-                            && outgoing_tx.try_send(ws_text(&response)).is_err()
                         {
                             break;
                         }
@@ -7600,6 +8110,33 @@ async fn serve_websocket(
                             break;
                         }
                     }
+                }
+            }
+            Some(session_id) = compress_completed_rx.recv() => {
+                let _ = compress.lanes.release(&session_id);
+                let queued = compress.queued.remove(&session_id).unwrap_or_default();
+                let mut alive = true;
+                for frame in queued {
+                    if !dispatch_ws_authenticated_frame(
+                        &frame,
+                        &state,
+                        &outgoing_tx,
+                        &conn_turn_permits,
+                        &conn_control_permits,
+                        &read_admission,
+                        &read_running,
+                        &mut tasks,
+                        &mut connection,
+                        &mut compress,
+                    )
+                    .await
+                    {
+                        alive = false;
+                        break;
+                    }
+                }
+                if !alive {
+                    break;
                 }
             }
             completed = tasks.join_next(), if !tasks.is_empty() => {
@@ -7646,6 +8183,7 @@ pub(crate) const WS_MUTATING_METHODS: &[&str] = &[
     "session.create",
     "session.delete",
     "session.interrupt",
+    "session.mutate",
     "session.resume",
     "session.steer",
     "session.title",
@@ -8088,14 +8626,133 @@ fn optional_ws_input_id(params: &Value, method: &str) -> Result<Option<String>, 
     }
 }
 
-type ParsedPromptSubmitParams = (SessionId, String, Option<String>, Option<String>);
+#[derive(Debug, Clone)]
+struct ParsedPromptSubmit {
+    session_id: SessionId,
+    text: String,
+    input_id: Option<String>,
+    display_kind: Option<String>,
+    truncation: Option<TruncationRequest>,
+    confirm_empty_truncate: bool,
+    confirm_deep_truncate: bool,
+}
 
-fn parse_prompt_submit_params(params: &Value) -> Result<ParsedPromptSubmitParams, (i64, String)> {
+fn optional_bool_param(params: &Value, key: &str) -> Result<bool, (i64, String)> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err((-32602, format!("prompt.submit {key} must be a boolean"))),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_submit_truncation(params: &Value) -> Result<Option<TruncationRequest>, (i64, String)> {
+    let mut anchors = 0_usize;
+    let mut before = None;
+    match params.get("truncate_before_user_ordinal") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(number)) => {
+            let ordinal = number
+                .as_u64()
+                .filter(|ordinal| *ordinal >= 1)
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "prompt.submit truncate_before_user_ordinal must be a positive integer"
+                            .to_owned(),
+                    )
+                })?;
+            let ordinal = usize::try_from(ordinal).map_err(|_| {
+                (
+                    -32602,
+                    "prompt.submit truncate_before_user_ordinal is out of range".to_owned(),
+                )
+            })?;
+            anchors = anchors.saturating_add(1);
+            before = Some(TruncateBefore::UserOrdinal(ordinal));
+        }
+        Some(_) => {
+            return Err((
+                -32602,
+                "prompt.submit truncate_before_user_ordinal must be an integer".to_owned(),
+            ));
+        }
+    }
+    match params.get("truncate_before_row_id") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(number)) => {
+            let row_id = number
+                .as_i64()
+                .filter(|row_id| *row_id >= 1)
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "prompt.submit truncate_before_row_id must be a positive integer"
+                            .to_owned(),
+                    )
+                })?;
+            anchors = anchors.saturating_add(1);
+            before = Some(TruncateBefore::RowId(row_id));
+        }
+        Some(_) => {
+            return Err((
+                -32602,
+                "prompt.submit truncate_before_row_id must be an integer".to_owned(),
+            ));
+        }
+    }
+    match params.get("truncate_before_message_id") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(message_id)) if !message_id.trim().is_empty() => {
+            if message_id.len() > 256 {
+                return Err((
+                    -32602,
+                    "prompt.submit truncate_before_message_id is too long".to_owned(),
+                ));
+            }
+            anchors = anchors.saturating_add(1);
+            before = Some(TruncateBefore::MessageId(message_id.clone()));
+        }
+        Some(Value::String(_)) => {
+            return Err((
+                -32602,
+                "prompt.submit truncate_before_message_id must not be empty".to_owned(),
+            ));
+        }
+        Some(_) => {
+            return Err((
+                -32602,
+                "prompt.submit truncate_before_message_id must be a string".to_owned(),
+            ));
+        }
+    }
+    if anchors > 1 {
+        return Err((
+            -32602,
+            "prompt.submit accepts at most one truncate_before_* anchor".to_owned(),
+        ));
+    }
+    let confirmed = optional_bool_param(params, "confirm_truncate")?;
+    Ok(before.map(|before| TruncationRequest { before, confirmed }))
+}
+
+fn parse_prompt_submit_params(params: &Value) -> Result<ParsedPromptSubmit, (i64, String)> {
     validate_upstream_params(
         params,
         "prompt.submit",
         PROMPT_SUBMIT_PARAM_KEYS,
-        &["session_id", "text", "input_id", "display_kind"],
+        &[
+            "session_id",
+            "text",
+            "input_id",
+            "display_kind",
+            "truncate_before_user_ordinal",
+            "truncate_before_row_id",
+            "truncate_before_message_id",
+            "confirm_truncate",
+            "confirm_empty_truncate",
+            "confirm_deep_truncate",
+        ],
     )?;
     let session_id = required_ws_session(params)?;
     let text = match params.get("text").and_then(Value::as_str) {
@@ -8122,7 +8779,102 @@ fn parse_prompt_submit_params(params: &Value) -> Result<ParsedPromptSubmitParams
             ));
         }
     };
-    Ok((session_id, text, input_id, display_kind))
+    let truncation = parse_submit_truncation(params)?;
+    let confirm_empty_truncate = optional_bool_param(params, "confirm_empty_truncate")?;
+    let confirm_deep_truncate = optional_bool_param(params, "confirm_deep_truncate")?;
+    Ok(ParsedPromptSubmit {
+        session_id,
+        text,
+        input_id,
+        display_kind,
+        truncation,
+        confirm_empty_truncate,
+        confirm_deep_truncate,
+    })
+}
+
+fn apply_submit_truncation(
+    state: &RuntimeState,
+    parsed: &ParsedPromptSubmit,
+) -> Result<Option<SubmitTruncation>, (i64, String)> {
+    let Some(request) = parsed.truncation.as_ref() else {
+        return Ok(None);
+    };
+    if !request.confirmed {
+        return Err((
+            -32602,
+            "prompt.submit truncation requires confirm_truncate=true".to_owned(),
+        ));
+    }
+    let headers = state
+        .store
+        .transcript_row_headers(&parsed.session_id)
+        .map_err(|error| (-32603, sanitize_hermes_error_message(&error)))?;
+    let total = headers.len();
+    let row_ids: Vec<i64> = headers.iter().map(|(row_id, _, _)| *row_id).collect();
+    let mut user_ordinal = 0_usize;
+    let mut rows: Vec<TranscriptRow> = headers
+        .iter()
+        .map(|(row_id, role, message_uid)| {
+            if role == "user" {
+                user_ordinal = user_ordinal.saturating_add(1);
+            }
+            TranscriptRow {
+                row_id: *row_id,
+                user_ordinal,
+                message_id: if message_uid.is_empty() {
+                    format!("row-{row_id}")
+                } else {
+                    message_uid.clone()
+                },
+            }
+        })
+        .collect();
+    let keep = match &request.before {
+        TruncateBefore::UserOrdinal(ordinal) => {
+            rows.partition_point(|row| row.user_ordinal < *ordinal)
+        }
+        TruncateBefore::RowId(row_id) => rows.partition_point(|row| row.row_id < *row_id),
+        TruncateBefore::MessageId(message_id) => rows
+            .iter()
+            .position(|row| row.message_id == *message_id)
+            .unwrap_or(rows.len()),
+    };
+    let removed = total.saturating_sub(keep);
+    if keep == 0 && !parsed.confirm_empty_truncate {
+        return Err((
+            -32602,
+            "prompt.submit truncation would empty the transcript; pass confirm_empty_truncate=true"
+                .to_owned(),
+        ));
+    }
+    if total > 0 && removed.saturating_mul(2) > total && !parsed.confirm_deep_truncate {
+        return Err((
+            -32602,
+            "prompt.submit truncation removes more than half the transcript; pass confirm_deep_truncate=true"
+                .to_owned(),
+        ));
+    }
+    let cut = truncate_history_for_submit(&mut rows, Some(request), parsed.session_id.as_str());
+    match cut {
+        SubmitTruncation::None => Ok(None),
+        SubmitTruncation::NeedsConfirmation => Err((
+            -32602,
+            "prompt.submit truncation requires confirm_truncate=true".to_owned(),
+        )),
+        SubmitTruncation::Cut { removed_rows } => {
+            if removed_rows > 0
+                && let Some(row_id) = row_ids.get(keep).copied()
+            {
+                state
+                    .store
+                    .delete_messages_from_row_id(&parsed.session_id, row_id)
+                    .map_err(|error| (-32603, sanitize_hermes_error_message(&error)))?;
+            }
+            crate::read_tracking::reset_read_tracking(&state.store, parsed.session_id.as_str());
+            Ok(Some(cut))
+        }
+    }
 }
 
 fn cancelled_input_receipt(
@@ -8343,6 +9095,7 @@ pub(crate) fn ensure_ws_request_ownership(
             | "session.title"
             | "session.close"
             | "session.delete"
+            | "session.mutate"
             | "session.resume"
             | "session.usage"
             | "session.context_breakdown"
@@ -8446,6 +9199,7 @@ async fn handle_ws_request(
             | "prompt.submit"
             | "prompt.cancel"
             | "detached.deliver"
+            | "session.mutate"
             | "process.kill"
             | "process.stop"
             | "rollback.restore"
@@ -8706,6 +9460,7 @@ async fn handle_ws_request(
                         connection.conn_id,
                         None,
                         None,
+                        None,
                     )
                     .await;
                 }
@@ -8717,7 +9472,11 @@ async fn handle_ws_request(
             Err(error) => Err(error),
         },
         "prompt.submit" => match parse_prompt_submit_params(&params) {
-            Ok((session_id, text, input_id, display_kind)) => {
+            Ok(parsed) => {
+                let session_id = parsed.session_id.clone();
+                let text = parsed.text.clone();
+                let input_id = parsed.input_id.clone();
+                let display_kind = parsed.display_kind.clone();
                 return spawn_ws_turn(
                     state,
                     outgoing,
@@ -8731,6 +9490,7 @@ async fn handle_ws_request(
                     connection.conn_id,
                     input_id,
                     display_kind,
+                    Some(parsed),
                 )
                 .await;
             }
@@ -8842,6 +9602,10 @@ async fn handle_ws_request(
             },
             Err(error) => Err(error),
         },
+        "session.mutate" => Err((
+            -32602,
+            "session.mutate supports operation compress on the connection dispatch lane".to_owned(),
+        )),
         "approval.respond" => handle_ws_approval_respond(&params, state, connection.conn_id),
         _ => Err((-32601, "Method not found".to_owned())),
     };
@@ -9168,6 +9932,7 @@ async fn spawn_ws_turn(
     principal_id: u64,
     input_id: Option<String>,
     display_kind: Option<String>,
+    submit_truncation: Option<ParsedPromptSubmit>,
 ) -> Option<Value> {
     let immediate_control = mode == WsTurnMode::Native
         && matches!(
@@ -9229,6 +9994,14 @@ async fn spawn_ws_turn(
             state.secrets(),
         ));
     }
+    if !immediate_control && let Some(broker) = state.approval_broker.as_ref() {
+        let cause = if state.controls.has_queued_user_input(&session_id) {
+            INPUT_CAME_FIRST
+        } else {
+            hermes_security::DISMISSED_BY_INPUT
+        };
+        let _ = broker.withdraw_optional_for_session(session_id.as_str(), cause);
+    }
     // Pre-book the active-turn slot synchronously so an immediately following
     // cancellation frame can never race the spawned `begin()` call.
     let prebooked = if immediate_control {
@@ -9278,6 +10051,20 @@ async fn spawn_ws_turn(
             }
         }
     };
+    if let Some(parsed) = submit_truncation.as_ref()
+        && let Err((code, message)) = apply_submit_truncation(state, parsed)
+    {
+        if let Some((_, active)) = prebooked.as_ref() {
+            let _ = active.mark_returned();
+        }
+        return Some(ws_rpc_error(
+            response_id,
+            code,
+            &message,
+            None,
+            state.secrets(),
+        ));
+    }
     let approval_context = TurnApprovalContext {
         principal: format!("ws:{principal_id}"),
         turn_id: if immediate_control {
@@ -11713,6 +12500,22 @@ fn ws_text(value: &Value) -> WsMessage {
     WsMessage::Text(value.to_string().into())
 }
 
+/// Render one live session-change notice as a JSON-RPC notification frame.
+fn session_change_notification(change: &crate::change_notice::ProfileSessionsChange) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "sessions.changed",
+        "params": {
+            "profile": change.profile,
+            "seq": change.seq,
+            "full_refresh": change.full_refresh,
+            "tree_changed": change.tree_changed,
+            "session_ids": change.session_ids,
+            "deleted_ids": change.deleted_ids,
+        }
+    })
+}
+
 pub(crate) fn ws_rpc_result(id: Value, result: Value) -> Value {
     let id = if is_valid_json_rpc_id(&id) {
         id
@@ -13587,6 +14390,10 @@ async fn dispatch_webhook_message(
     if plain_turn && state.controls.would_queue_behind_lost_turn(&session_id) {
         match queue_behind_lost_turn_durably(state, &session_id, text).await {
             Ok(true) => {
+                if let Some(broker) = state.approval_broker.as_ref() {
+                    let _ =
+                        broker.withdraw_optional_for_session(session_id.as_str(), INPUT_CAME_FIRST);
+                }
                 let response = json!({
                     "accepted": true,
                     "queued_behind_lost_turn": true,
@@ -15118,6 +15925,60 @@ fn spawn_detached_prune_task(
     })
 }
 
+/// Interval between live session change-notice watcher reads.
+const SESSION_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Capacity of the gateway-wide live session-change broadcast channel.
+const SESSION_CHANGE_CHANNEL_CAPACITY: usize = 128;
+
+/// Build the gateway-wide live session-change broadcast channel.
+fn session_change_sender() -> broadcast::Sender<crate::change_notice::ProfileSessionsChange> {
+    let (sender, _receiver) = broadcast::channel(SESSION_CHANGE_CHANNEL_CAPACITY);
+    sender
+}
+
+fn spawn_session_watch_task(
+    runtime: Arc<RuntimeState>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                () = wait_for_shutdown(&mut shutdown) => break,
+                _ = ticker.tick() => {
+                    let rt = Arc::clone(&runtime);
+                    let notice =
+                        tokio::task::spawn_blocking(move || rt.refresh_session_watch("default"))
+                            .await;
+                    match notice {
+                        Ok(Some(change)) => {
+                            tracing::debug!(
+                                profile = %change.profile,
+                                seq = change.seq,
+                                full_refresh = change.full_refresh,
+                                tree_changed = change.tree_changed,
+                                "session change notice produced"
+                            );
+                            // Deliver the notice to every authenticated
+                            // gateway subscriber, including live WebSocket
+                            // sessions, instead of only logging it.
+                            runtime.publish_session_change(change);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "session change watcher task aborted");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Run one session's claimed lost-turn followers, one at a time.
 ///
 /// Each follower is claimed as its own turn and settles only after that turn
@@ -15258,6 +16119,11 @@ async fn serve_runtime(
         DETACHED_RESULT_RETENTION_SECS,
         shutdown.clone(),
     );
+    let mut watch_task = spawn_session_watch_task(
+        Arc::clone(&runtime),
+        SESSION_WATCH_INTERVAL,
+        shutdown.clone(),
+    );
     let controls = Arc::clone(&runtime.controls);
     let platform_outbox = runtime.platform_outbox.clone();
     let router = match a2a {
@@ -15275,7 +16141,7 @@ async fn serve_runtime(
         })
         .await;
     if serve_result.is_ok() {
-        for task in [&mut reclaim_task, &mut prune_task] {
+        for task in [&mut reclaim_task, &mut prune_task, &mut watch_task] {
             if tokio::time::timeout(Duration::from_secs(1), &mut *task)
                 .await
                 .is_err()
@@ -15286,6 +16152,7 @@ async fn serve_runtime(
     } else {
         reclaim_task.abort();
         prune_task.abort();
+        watch_task.abort();
     }
     if let Some(outbox) = platform_outbox {
         outbox.shutdown().await;
@@ -15507,6 +16374,9 @@ pub(crate) fn build_runtime_for_test_with_options(
         .or_else(|| agent.hermes_home().map(|home| home.root().to_path_buf()));
     let local_rooms = crate::rooms::LocalRooms::for_home(delivery_ledger_home.clone());
     let delivery_ledger = DurableDeliveryLedger::for_home(delivery_ledger_home);
+    if let Some(broker) = options.approval_broker.as_ref() {
+        broker.attach_turn_controls(Arc::clone(&controls));
+    }
     Ok(Arc::new(RuntimeState {
         agent,
         delivery_ledger,
@@ -15580,6 +16450,8 @@ pub(crate) fn build_runtime_for_test_with_options(
         allowed_hosts: options.allowed_hosts,
         session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
+        session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
+        session_changes: session_change_sender(),
         ws_read_hook: options.ws_read_hook,
     }))
 }
@@ -15645,15 +16517,11 @@ pub(crate) async fn serve_for_test(
         runs: Arc::new(crate::api_server::RunRegistry::default()),
         turn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TURNS_GLOBAL)),
         read_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_READS_GLOBAL)),
-        storage_permits: Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_STORAGE_OPS_GLOBAL,
-        )),
-        ws_control_permits: Arc::new(tokio::sync::Semaphore::new(
-            MAX_CONCURRENT_WS_CONTROLS_GLOBAL,
-        )),
-        readyz_probes: Arc::new(tokio::sync::Semaphore::new(READYZ_MAX_CONCURRENT_PROBES)),
-        ws_conn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS_TOTAL)),
-        ws_preauth_permits: Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS_PREAUTH)),
+        storage_permits: permit_pool(MAX_CONCURRENT_STORAGE_OPS_GLOBAL),
+        ws_control_permits: permit_pool(MAX_CONCURRENT_WS_CONTROLS_GLOBAL),
+        readyz_probes: permit_pool(READYZ_MAX_CONCURRENT_PROBES),
+        ws_conn_permits: permit_pool(MAX_WS_CONNECTIONS_TOTAL),
+        ws_preauth_permits: permit_pool(MAX_WS_CONNECTIONS_PREAUTH),
         shutdown: Some(shutdown.clone()),
         ws_auth_timeout: WS_AUTH_TIMEOUT,
         max_concurrent_turns_per_conn: MAX_CONCURRENT_TURNS_PER_CONN,
@@ -15665,6 +16533,8 @@ pub(crate) async fn serve_for_test(
         allowed_hosts: Vec::new(),
         session_turns: Arc::new(SessionTurnHub::default()),
         active_ws_session_owners: Arc::new(Mutex::new(HashMap::new())),
+        session_watch: Arc::new(Mutex::new(crate::change_notice::SessionWatchSet::new())),
+        session_changes: session_change_sender(),
         ws_read_hook: None,
     });
     serve_runtime(listener, runtime, shutdown, None, None).await
@@ -15981,6 +16851,117 @@ mod approval_tests {
         assert_eq!(choice, ApprovalChoice::Deny);
         assert_eq!(broker.pending_count(), MAX_PENDING_APPROVALS);
         drop(live);
+    }
+
+    #[test]
+    fn waiting_input_withdraws_only_optional_prompts_and_records_the_cause() {
+        let broker = GatewayApprovalBroker::new();
+
+        // A suggestion the person may type past, offered without any
+        // standing choice (a job that can act beyond the chat): still
+        // withdrawn, because withdrawal reads the optional marking, never the
+        // "allow for this chat" choice.
+        let mut once_only = broker.register_scoped_optional("jobs", "s1", false, false, "viewer");
+        // A required approval (a job that acts outward) stays open.
+        let mut outward = broker.register_scoped("outward", "s1", false, false, "viewer");
+        // A plain command approval is required and stays open too.
+        let mut command = broker.register_scoped("command", "s1", true, true, "viewer");
+        // Another session's suggestion is untouched.
+        let mut other = broker.register_scoped_optional("other", "s2", true, true, "viewer");
+        assert_eq!(broker.pending_count(), 4);
+
+        let withdrawn = broker.withdraw_optional_for_session("s1", INPUT_CAME_FIRST);
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].session_id, "s1");
+        assert_eq!(withdrawn[0].approval_id, "jobs");
+        assert_eq!(withdrawn[0].cause, INPUT_CAME_FIRST);
+        assert_eq!(broker.pending_count(), 3);
+
+        // The withdrawn waiter settles fail-closed - a withdrawal never
+        // approves - while every required prompt still waits.
+        assert!(matches!(once_only.try_recv(), Ok(ApprovalChoice::Deny)));
+        assert!(outward.try_recv().is_err());
+        assert!(command.try_recv().is_err());
+        assert!(other.try_recv().is_err());
+
+        // The card nobody answered is remembered by its cause, never as a
+        // refusal the person gave.
+        assert_eq!(
+            broker.withdrawn_suggestions("s1"),
+            vec![WithdrawnSuggestion {
+                session_id: "s1".to_owned(),
+                approval_id: "jobs".to_owned(),
+                cause: INPUT_CAME_FIRST.to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn withdrawing_optional_prompts_is_idempotent_and_keeps_each_cause() {
+        let broker = GatewayApprovalBroker::new();
+        let mut card = broker.register_scoped_optional("card", "chat", true, true, "viewer");
+
+        let typed_over =
+            broker.withdraw_optional_for_session("chat", hermes_security::DISMISSED_BY_INPUT);
+        assert_eq!(typed_over.len(), 1);
+        assert_eq!(
+            broker
+                .withdraw_optional_for_session("chat", INPUT_CAME_FIRST)
+                .len(),
+            0
+        );
+        assert!(matches!(card.try_recv(), Ok(ApprovalChoice::Deny)));
+
+        // The one withdrawal keeps the cause it was made with.
+        let records = broker.withdrawn_suggestions("chat");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].cause, hermes_security::DISMISSED_BY_INPUT);
+    }
+
+    #[tokio::test]
+    async fn parked_optional_routine_offer_sets_the_optional_flag() {
+        let broker = Arc::new(GatewayApprovalBroker::new());
+        let session = SessionId("parked-optional".to_owned());
+        let parked = Arc::clone(&broker);
+        let task = tokio::spawn(async move {
+            parked
+                .park(
+                    ApprovalRequest::new(
+                        session,
+                        "cronjob".to_owned(),
+                        json!({"action": "create"}),
+                        "routine offer".to_owned(),
+                        hermes_security::approval::RiskLevel::Medium,
+                    )
+                    .with_request_id("offer-1")
+                    .with_optional(true),
+                )
+                .await
+        });
+        wait_until_pending(&broker, 1).await;
+        let summaries = broker.pending_summary(|_| true);
+        assert_eq!(summaries[0]["optional"], json!(true), "{summaries:?}");
+        assert!(broker.respond_for_session("parked-optional", "offer-1", ApprovalChoice::Deny));
+        assert_eq!(task.await.unwrap().unwrap(), ApprovalChoice::Deny);
+    }
+
+    #[test]
+    fn pending_summary_marks_suggestions_optional_for_every_surface() {
+        let broker = GatewayApprovalBroker::new();
+        let _required = broker.register_scoped("command", "s1", true, true, "viewer");
+        let _suggestion = broker.register_scoped_optional("jobs", "s1", false, false, "viewer");
+
+        let summaries = broker.pending_summary(|_| true);
+        let by_id = |approval_id: &str| {
+            summaries
+                .iter()
+                .find(|summary| summary["approval_id"] == json!(approval_id))
+                .unwrap_or_else(|| panic!("missing summary for {approval_id}"))
+        };
+        // A required prompt carries no optional key; a suggestion carries
+        // exactly one optional flag, whatever choices it offered.
+        assert_eq!(by_id("command").get("optional"), None);
+        assert_eq!(by_id("jobs").get("optional"), Some(&json!(true)));
     }
 
     async fn wait_until_pending(broker: &GatewayApprovalBroker, expected: usize) {
@@ -23708,6 +24689,253 @@ mod security_hardening_tests {
         );
         assert_eq!(refused["error"]["message"], "Session not found");
     }
+
+    struct CompressGateAgent {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl GatewayAgent for CompressGateAgent {
+        async fn execute_turn(
+            &self,
+            _session_id: &SessionId,
+            _prompt: &str,
+            _events: Option<EventSender>,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<TurnOutput> {
+            Ok(TurnOutput {
+                content: "ok".to_owned(),
+                usage: TokenUsage::default(),
+            })
+        }
+
+        async fn compact_session(
+            &self,
+            _session_id: &SessionId,
+            _cancel: watch::Receiver<bool>,
+        ) -> HermesResult<CompactSummary> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(CompactSummary {
+                compressed: true,
+                before_messages: 4,
+                after_messages: 2,
+            })
+        }
+    }
+
+    async fn ws_next_frame(socket: &mut TcpStream, pending: &mut Vec<u8>) -> Value {
+        let text = ws_read_text(socket, pending).await.unwrap();
+        serde_json::from_str(text.as_str()).unwrap()
+    }
+
+    async fn ws_send_json(socket: &mut TcpStream, frame: Value) {
+        ws_send_masked_text(socket, &frame.to_string()).await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_compress_lane_holds_only_its_chat_and_lets_reopen_overtake() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(CompressGateAgent {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+            test_pairing(),
+            TestRouterOptions::default(),
+        )
+        .unwrap();
+        seed_detached_session(&runtime.store, "A");
+        seed_detached_session(&runtime.store, "B");
+        let (addr, server) = spawn_runtime_router(Arc::clone(&runtime)).await;
+        let (mut socket, head, mut pending) = ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let frame = |id: &str, method: &str, params: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+        };
+
+        ws_send_json(
+            &mut socket,
+            frame(
+                "compress",
+                "session.mutate",
+                json!({"session_id": "A", "operation": "compress"}),
+            ),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+
+        // Reopening the compressing chat overtakes the running summary.
+        ws_send_json(
+            &mut socket,
+            frame("reopen-A", "session.resume", json!({"session_id": "A"})),
+        )
+        .await;
+        let reopen = tokio::time::timeout(
+            Duration::from_secs(2),
+            ws_next_frame(&mut socket, &mut pending),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopen["id"], json!("reopen-A"), "{reopen}");
+
+        // A change to the compressing chat queues behind it, in arrival order,
+        // while another chat's prompt and a heartbeat keep moving.
+        ws_send_json(
+            &mut socket,
+            frame(
+                "send-A",
+                "prompt.submit",
+                json!({"session_id": "A", "text": "queued A"}),
+            ),
+        )
+        .await;
+        ws_send_json(
+            &mut socket,
+            frame(
+                "resume-A-late",
+                "session.resume",
+                json!({"session_id": "A"}),
+            ),
+        )
+        .await;
+        ws_send_json(
+            &mut socket,
+            frame(
+                "send-B",
+                "prompt.submit",
+                json!({"session_id": "B", "text": "move B"}),
+            ),
+        )
+        .await;
+        ws_send_json(&mut socket, frame("beat", "ping", json!({}))).await;
+        let mut early_ids = Vec::new();
+        while !early_ids.contains(&json!("beat")) || !early_ids.contains(&json!("send-B")) {
+            let next = tokio::time::timeout(
+                Duration::from_secs(2),
+                ws_next_frame(&mut socket, &mut pending),
+            )
+            .await
+            .unwrap();
+            let id = next["id"].clone();
+            assert_ne!(id, json!("compress"), "{next}");
+            assert_ne!(id, json!("send-A"), "{next}");
+            assert_ne!(id, json!("resume-A-late"), "{next}");
+            early_ids.push(id);
+        }
+
+        release.notify_one();
+        let expected_later = [json!("compress"), json!("send-A"), json!("resume-A-late")];
+        let mut later_ids = Vec::new();
+        while later_ids.len() < expected_later.len() {
+            let next = tokio::time::timeout(
+                Duration::from_secs(2),
+                ws_next_frame(&mut socket, &mut pending),
+            )
+            .await
+            .unwrap();
+            let id = next["id"].clone();
+            if expected_later.contains(&id) {
+                later_ids.push(id);
+            }
+        }
+        assert_eq!(
+            later_ids,
+            vec![json!("compress"), json!("send-A"), json!("resume-A-late")]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn live_session_watch_delivers_change_notices_to_a_live_consumer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(StateStore::open(&dir.path().join("watch.db")).unwrap());
+        let runtime = build_runtime_for_test_with_options(
+            Arc::new(NoopAgent),
+            test_pairing(),
+            TestRouterOptions {
+                store: Some(store),
+                ..TestRouterOptions::default()
+            },
+        )
+        .unwrap();
+        // A real broadcast consumer and a real WebSocket session both subscribe
+        // to the gateway-wide change stream, and the production watcher task
+        // owns the file-backed read loop.
+        let mut consumer = runtime.subscribe_session_changes();
+        let (addr, server) = spawn_runtime_router(Arc::clone(&runtime)).await;
+        let (mut socket, head, mut pending) = ws_handshake(addr, &addr.to_string(), "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task =
+            spawn_session_watch_task(Arc::clone(&runtime), Duration::from_millis(20), shutdown_rx);
+
+        let first = tokio::time::timeout(Duration::from_secs(2), consumer.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.full_refresh && first.tree_changed, "{first:?}");
+        let first_frame = loop {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(2),
+                ws_next_frame(&mut socket, &mut pending),
+            )
+            .await
+            .unwrap();
+            if frame["method"] == json!("sessions.changed") {
+                break frame;
+            }
+        };
+        assert_eq!(first_frame["params"]["full_refresh"], json!(true));
+
+        // Mutate the file-backed SQLite database; the watcher must observe the
+        // committed row and deliver the live change notice to both consumers.
+        seed_detached_session(&runtime.store, "watched-session");
+        let changed = loop {
+            let notice = tokio::time::timeout(Duration::from_secs(2), consumer.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if notice.session_ids == vec!["watched-session".to_owned()] {
+                break notice;
+            }
+        };
+        assert!(changed.tree_changed, "{changed:?}");
+        assert!(!changed.full_refresh, "{changed:?}");
+        let changed_frame = loop {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(2),
+                ws_next_frame(&mut socket, &mut pending),
+            )
+            .await
+            .unwrap();
+            if frame["method"] == json!("sessions.changed")
+                && frame["params"]["session_ids"] == json!(["watched-session"])
+            {
+                break frame;
+            }
+        };
+        assert_eq!(changed_frame["params"]["tree_changed"], json!(true));
+        {
+            let watch = runtime.session_watch.lock().unwrap();
+            let profile = watch.profile("default").unwrap();
+            assert!(profile.last().is_some());
+        }
+
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap();
+        server.abort();
+    }
 }
 
 #[cfg(test)]
@@ -23977,6 +25205,7 @@ mod hs16_35_tests {
                 0,
                 None,
                 None,
+                None,
             )
             .await;
             assert!(
@@ -24007,6 +25236,7 @@ mod hs16_35_tests {
             0,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -24033,6 +25263,7 @@ mod hs16_35_tests {
             json!(4),
             WsTurnMode::Native,
             0,
+            None,
             None,
             None,
         )

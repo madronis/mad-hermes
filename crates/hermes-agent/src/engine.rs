@@ -43,8 +43,8 @@ use hermes_security::{
     unavailable_message, verify_post_approval_effect,
 };
 use hermes_skills::{
-    LearningCurator, LearningNudgeConfig, SkillLoadOutcome, SkillManager, SkillViewDedup,
-    build_user_message_injection, parse_slash_skill,
+    LearningCurator, LearningNudgeConfig, SecretPromptRun, SkillLoadOutcome, SkillManager,
+    SkillViewDedup, binds_turn_secret_callback, build_user_message_injection, parse_slash_skill,
 };
 use hermes_storage::{
     DEFAULT_COMPRESSION_LOCK_TTL_SECS, REFUSED_ASK_DISPLAY_KIND, RetryTakeback, StateStore,
@@ -54,8 +54,8 @@ use hermes_terminal::{BackgroundProcessRegistry, ExecOutput, ExecRequest, Termin
 use hermes_tools::deferred::TOOL_CALL_NAME;
 use hermes_tools::registry::ToolRegistry;
 use hermes_tools::trait_def::{
-    SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD, SubagentCallback,
-    ToolContext, ToolResult,
+    SCREENSHOT_DELIVERY_PENDING_FIELD, SCREENSHOT_DELIVERY_TICKET_FIELD, SecretCaptureCallback,
+    SubagentCallback, ToolContext, ToolResult,
 };
 use time::OffsetDateTime;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -506,6 +506,29 @@ pub struct TurnExecutionContext {
     /// Presentation metadata naming every client send this turn's opening row
     /// carries; it is never model context.
     pub display_metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Explicit run classification for skill secret prompts; `None` derives it
+    /// from the session platform and approval surface.
+    pub secret_prompt_run: Option<SecretPromptRun>,
+}
+
+#[derive(Clone, Default)]
+struct SecretPromptScope {
+    run: SecretPromptRun,
+    capture: Option<SecretCaptureCallback>,
+}
+
+tokio::task_local! {
+    static SECRET_PROMPT_SCOPE: SecretPromptScope;
+}
+
+async fn scope_secret_prompt<F: Future>(scope: SecretPromptScope, future: F) -> F::Output {
+    SECRET_PROMPT_SCOPE.scope(scope, future).await
+}
+
+fn current_secret_prompt_scope() -> SecretPromptScope {
+    SECRET_PROMPT_SCOPE
+        .try_with(Clone::clone)
+        .unwrap_or_default()
 }
 
 impl TurnExecutionContext {
@@ -777,6 +800,8 @@ fn is_content_policy_refusal(error: &HermesError) -> bool {
 #[derive(Default)]
 struct SessionActivity {
     active_turns: HashMap<SessionId, usize>,
+    /// Active turns past the point where they can accept steering.
+    steer_closed: HashSet<SessionId>,
     completed_histories: HashMap<SessionId, Vec<Option<Vec<Message>>>>,
     rolling_back: HashSet<SessionId>,
     forking: HashMap<SessionId, usize>,
@@ -857,6 +882,7 @@ impl SessionTurnGuard {
             ));
         }
         for id in &sessions {
+            state.steer_closed.remove(id);
             let count = state.active_turns.entry(id.clone()).or_insert(0);
             *count = count.saturating_add(1);
         }
@@ -926,6 +952,7 @@ impl Drop for SessionTurnGuard {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     state.active_turns.remove(id);
+                    state.steer_closed.remove(id);
                 }
             }
         }
@@ -1177,6 +1204,12 @@ pub struct AgentInner {
     preapproved: Arc<PreapprovedRegistry>,
     /// Human approval callback used when the policy requires a decision.
     approval_handler: Arc<dyn ApprovalHandler>,
+    /// Interactive skill secret-capture callback bound for this agent.
+    secret_capture_callback: RwLock<Option<SecretCaptureCallback>>,
+    /// Explicit run classification for skill secret prompts. When set, it
+    /// overrides the platform and approval-surface derivation for turns that
+    /// do not carry their own classification.
+    secret_prompt_run: RwLock<Option<SecretPromptRun>>,
     /// Foreground command backend handed to tools.
     terminal: Arc<dyn TerminalBackend>,
     /// Background process registry handed to tools.
@@ -1629,6 +1662,8 @@ impl AIAgent {
                 secrets,
                 preapproved: Arc::new(PreapprovedRegistry::new()),
                 approval_handler,
+                secret_capture_callback: RwLock::new(None),
+                secret_prompt_run: RwLock::new(None),
                 terminal,
                 bg_processes,
                 base_approval,
@@ -1943,6 +1978,119 @@ impl AIAgent {
         Arc::clone(&self.secrets)
     }
 
+    /// Shared durable session store this agent reads and writes.
+    #[must_use]
+    pub fn state_store(&self) -> &Arc<StateStore> {
+        &self.store
+    }
+
+    /// Bind the interactive callback that asks for one missing skill secret.
+    #[must_use]
+    pub fn with_secret_capture_callback(self, callback: SecretCaptureCallback) -> Self {
+        self.set_secret_capture_callback(callback);
+        self
+    }
+
+    /// Bind or replace the interactive secret-capture callback on a shared
+    /// agent handle.
+    ///
+    /// Interactive surfaces call this after constructing the agent so a skill
+    /// load missing a required variable can ask the person for the value.
+    pub fn set_secret_capture_callback(&self, callback: SecretCaptureCallback) {
+        *self
+            .inner
+            .secret_capture_callback
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(callback);
+    }
+
+    /// Whether this handle has an interactive secret-capture callback bound.
+    #[must_use]
+    pub fn secret_capture_callback_bound(&self) -> bool {
+        self.inner
+            .secret_capture_callback
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Set the default run classification for skill secret prompts.
+    #[must_use]
+    pub fn with_secret_prompt_run(self, run: SecretPromptRun) -> Self {
+        self.set_secret_prompt_run(run);
+        self
+    }
+
+    /// Set the default run classification on a shared agent handle.
+    ///
+    /// A turn's explicit [`TurnExecutionContext::secret_prompt_run`] still
+    /// wins; this value replaces the platform and approval-surface derivation
+    /// for ordinary turns.
+    pub fn set_secret_prompt_run(&self, run: SecretPromptRun) {
+        *self
+            .inner
+            .secret_prompt_run
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run);
+    }
+
+    /// The explicit default secret-prompt classification, when one is set.
+    #[must_use]
+    pub fn default_secret_prompt_run(&self) -> Option<SecretPromptRun> {
+        *self
+            .inner
+            .secret_prompt_run
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The classification an ordinary turn for `session_id` resolves to.
+    #[must_use]
+    pub fn secret_prompt_run_for(&self, session_id: &SessionId) -> SecretPromptRun {
+        self.secret_prompt_scope_for(session_id, &TurnExecutionContext::default())
+            .run
+    }
+
+    fn secret_prompt_scope_for(
+        &self,
+        session_id: &SessionId,
+        execution_context: &TurnExecutionContext,
+    ) -> SecretPromptScope {
+        let run = execution_context
+            .secret_prompt_run
+            .or_else(|| self.default_secret_prompt_run())
+            .unwrap_or_else(|| {
+                if std::env::var_os("HERMES_CRON_SESSION").is_some() {
+                    return SecretPromptRun::Scheduled;
+                }
+                let platform = self
+                    .store
+                    .get_session(session_id)
+                    .ok()
+                    .flatten()
+                    .map_or_else(String::new, |session| session.platform);
+                if platform.eq_ignore_ascii_case("cron")
+                    || session_id.as_str().starts_with("cron-run-")
+                {
+                    return SecretPromptRun::Scheduled;
+                }
+                if !platform.is_empty() && !is_attended_platform(&platform) {
+                    return SecretPromptRun::Unattended;
+                }
+                if platform.is_empty() || self.approval_handler.answers_secret_prompts() {
+                    return SecretPromptRun::Interactive;
+                }
+                SecretPromptRun::Finite
+            });
+        let capture = self
+            .secret_capture_callback
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned();
+        SecretPromptScope { run, capture }
+    }
+
     /// Enable preapproved-only behavior for one session unless a live bypass is present.
     #[must_use]
     pub fn enable_preapproved(
@@ -1965,9 +2113,41 @@ impl AIAgent {
         self.preapproved.is_active(session_id.as_str())
     }
 
+    /// Mark the active turn past its last chance to accept steering.
+    fn mark_turn_steer_closed(&self, session_id: &SessionId) {
+        let mut activity = match self.session_activity.lock() {
+            Ok(activity) => activity,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if activity
+            .active_turns
+            .get(session_id)
+            .is_some_and(|count| *count > 0)
+        {
+            activity.steer_closed.insert(session_id.clone());
+        }
+    }
+
+    /// Why this session's active turn provably cannot accept steering, if it
+    /// is past its last tool call (or asking itself a follow-up question).
+    #[must_use]
+    pub fn steer_refusal(&self, session_id: &SessionId) -> Option<&'static str> {
+        let activity = match self.session_activity.lock() {
+            Ok(activity) => activity,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let active = activity
+            .active_turns
+            .get(session_id)
+            .is_some_and(|count| *count > 0);
+        (active && activity.steer_closed.contains(session_id))
+            .then_some("the turn is past its last tool call and cannot accept steering")
+    }
+
     /// Move preapproved-only activation and its report to a rotated session identifier.
     pub fn transfer_preapproved(&self, from: &SessionId, to: &SessionId) {
         self.preapproved.transfer(from.as_str(), to.as_str());
+        hermes_tools::shared_routine_offer_ledger().rekey(from.as_str(), to.as_str());
     }
 
     /// Clone a session's current skipped-action report while the overlay is active.
@@ -2495,6 +2675,11 @@ impl AIAgent {
         };
         let _settlement = self.settle_request_state(session_id, &request, false);
         self.note_compaction_boundary(session_id);
+        // The compacted transcript is durable under its session id. When that
+        // id continues a rotated lineage, carry the chat's routine-offer
+        // budget from the previous segment so a rebuild cannot re-offer a
+        // spent suggestion under the new id.
+        self.rekey_routine_offer_budget_for_compression(session_id);
         // The transcript is durable now: post-commit annotation failures are
         // recorded and logged, and never abort the committed compaction or
         // repeat its rows.
@@ -2528,6 +2713,23 @@ impl AIAgent {
             },
         );
         Ok(outcome)
+    }
+
+    /// Carry a chat's routine-offer budget across a compression lineage.
+    ///
+    /// A rotating compression moves a conversation from an older segment id
+    /// to the current one. The current segment's immediate ancestor holds
+    /// the budget the chat spent before the rotation, so the new id inherits
+    /// it instead of starting fresh. Missing lineage or absent budget entries
+    /// are no-ops.
+    fn rekey_routine_offer_budget_for_compression(&self, session_id: &SessionId) {
+        let Ok(lineage) = self.store.session_compression_lineage(session_id.as_str()) else {
+            return;
+        };
+        let Some(previous) = lineage.get(1) else {
+            return;
+        };
+        hermes_tools::shared_routine_offer_ledger().rekey(previous.as_str(), session_id.as_str());
     }
 
     /// The transcript's index-0 system prompt, when it carries one.
@@ -3823,21 +4025,25 @@ impl AIAgent {
         trace: Option<TurnTrace>,
         entry_gate: Option<TurnEntryGate>,
     ) -> HermesResult<TurnOutcome> {
+        let scope = self.secret_prompt_scope_for(session_id, &execution_context);
         let provider_turn = ProviderTurnTracker::new();
-        scope_provider_turn(
-            provider_turn.clone(),
-            Box::pin(self.run_turn_observed(
-                session_id,
-                user_input,
-                cancel,
-                max_iterations,
-                delegation_depth,
-                max_delegation_depth,
-                execution_context,
-                trace,
-                provider_turn,
-                entry_gate,
-            )),
+        scope_secret_prompt(
+            scope,
+            scope_provider_turn(
+                provider_turn.clone(),
+                Box::pin(self.run_turn_observed(
+                    session_id,
+                    user_input,
+                    cancel,
+                    max_iterations,
+                    delegation_depth,
+                    max_delegation_depth,
+                    execution_context,
+                    trace,
+                    provider_turn,
+                    entry_gate,
+                )),
+            ),
         )
         .await
     }
@@ -4440,6 +4646,7 @@ impl AIAgent {
                     self.stage_turn_steer_row(session_id, steer, messages.last());
                     continue;
                 }
+                self.mark_turn_steer_closed(session_id);
                 final_response = if silent_no_reply {
                     String::new()
                 } else {
@@ -4621,6 +4828,7 @@ impl AIAgent {
             assistant.ensure_uid();
             self.store.append_message(session_id, &assistant)?;
             messages.push(assistant);
+            self.mark_turn_steer_closed(session_id);
             self.emit_for_session(
                 session_id,
                 AgentEvent::Status {
@@ -7991,6 +8199,15 @@ impl AIAgent {
         Ok(Some(ConnectorExecutionApproval { effect, grant }))
     }
 
+    /// Whether a prepared routine offer's per-chat budget is already spent.
+    fn is_suppressed_routine_offer(
+        prepared: Option<&hermes_tools::PreparedApproval>,
+        session_id: &SessionId,
+    ) -> bool {
+        prepared.is_some_and(|prepared| prepared.routine_offer)
+            && !hermes_tools::shared_routine_offer_ledger().should_offer(session_id.as_str())
+    }
+
     /// Apply approval policy and then run the registry tool.
     async fn execute_with_approval(
         &self,
@@ -8025,6 +8242,9 @@ impl AIAgent {
         } else {
             None
         };
+        if Self::is_suppressed_routine_offer(prepared.as_ref(), session_id) {
+            return Ok(suppressed_routine_offer_result());
+        }
 
         let decision = match (native_decision, prepared.is_some()) {
             (ApprovalDecision::Allow, true) => ApprovalDecision::RequireApproval {
@@ -8172,7 +8392,7 @@ impl AIAgent {
             || policy_reason.clone(),
             |native_reason| format!("{policy_reason}; {native_reason}"),
         );
-        let request = self.emit_approval_request(
+        let Some(request) = self.emit_approval_request(
             session_id,
             policy,
             call,
@@ -8181,7 +8401,9 @@ impl AIAgent {
             is_mcp_tool,
             prepared,
             true,
-        );
+        ) else {
+            return Ok(suppressed_routine_offer_result());
+        };
         let allow_session = request.allow_session;
         let choice = match Self::await_with_cancel(
             &mut *cancel,
@@ -8248,7 +8470,7 @@ impl AIAgent {
         if prepared.is_some() && self.approval_handler.is_automated() {
             return Ok(denied_tool_result(no_human_message(policy)));
         }
-        let request = self.emit_approval_request(
+        let Some(request) = self.emit_approval_request(
             session_id,
             policy,
             call,
@@ -8257,7 +8479,9 @@ impl AIAgent {
             is_mcp_tool,
             prepared,
             false,
-        );
+        ) else {
+            return Ok(suppressed_routine_offer_result());
+        };
         let allow_always = request.allow_always;
         let allow_session = request.allow_session;
         let choice = match Self::await_with_cancel(
@@ -8376,7 +8600,7 @@ impl AIAgent {
         is_mcp_tool: bool,
         prepared: Option<&hermes_tools::PreparedApproval>,
         is_tool_policy: bool,
-    ) -> ApprovalRequest {
+    ) -> Option<ApprovalRequest> {
         // The operator approves the resolved policy name so an upstream
         // alias like `skills_list` is presented as `skills`.
         let mut summary_fields = prepared.map_or_else(serde_json::Map::new, |prepared| {
@@ -8420,6 +8644,35 @@ impl AIAgent {
             );
             fail_closed
         };
+        let requested_optional = prepared.is_some_and(|prepared| prepared.routine_offer)
+            || summary_fields
+                .get("optional")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| {
+                    let kind = summary_fields
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("command");
+                    let pattern_key = summary_fields
+                        .get("pattern_key")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    hermes_security::is_optional_card_fields(kind, pattern_key)
+                });
+        let optional = if requested_optional {
+            let ledger = hermes_tools::shared_routine_offer_ledger();
+            if ledger.should_offer(session_id.as_str()) {
+                ledger.record_ask(session_id.as_str());
+                ledger.record_offer(session_id.as_str());
+                true
+            } else {
+                // The offer budget was spent between preparation and the
+                // card: emit nothing at all rather than a required card.
+                return None;
+            }
+        } else {
+            false
+        };
         let audience = self.approval_audience_for(session_id);
         let (allow_always, allow_session) = approval_grant_tiers(
             call,
@@ -8450,7 +8703,8 @@ impl AIAgent {
         )
         .with_metadata(summary_fields.clone())
         .with_request_id(call.id.clone())
-        .with_approval_policy(allow_always, allow_session, audience);
+        .with_approval_policy(allow_always, allow_session, audience)
+        .with_optional(optional);
         let summary = policy_preview.unwrap_or_else(|| {
             let preview_value = if summary_fields.is_empty() {
                 redacted_args.clone()
@@ -8477,9 +8731,10 @@ impl AIAgent {
                 }
                 .to_owned(),
                 reason: request.reason.clone(),
+                optional: request.optional,
             },
         );
-        request
+        Some(request)
     }
 
     fn record_session_approval(
@@ -8748,6 +9003,12 @@ impl AIAgent {
         } else {
             None
         };
+        let secret_scope = current_secret_prompt_scope();
+        let secret_capture = if binds_turn_secret_callback(secret_scope.run) {
+            secret_scope.capture
+        } else {
+            None
+        };
         Ok(ToolContext {
             workspace_root: self.config.workspace_root.clone(),
             hermes_home: self.config.home.clone(),
@@ -8764,6 +9025,8 @@ impl AIAgent {
             delegation_depth,
             max_delegation_depth,
             subagent_runner,
+            secret_prompt_run: secret_scope.run,
+            secret_capture,
         })
     }
 
@@ -9151,6 +9414,15 @@ fn tool_result_from_error(error: &HermesError) -> ToolResult {
         is_error: true,
         metadata,
     }
+}
+
+/// The clean result a spent routine-offer budget returns instead of a card.
+///
+/// The offer is intentionally not recorded again: the chat already used its
+/// budget, and a rebuilt agent must not turn the spent suggestion into a
+/// required approval.
+fn suppressed_routine_offer_result() -> ToolResult {
+    ToolResult::ok("Routine offer suppressed: this chat's routine-offer budget is spent.")
 }
 
 /// Build an approval or policy refusal with denial metadata.
@@ -10365,7 +10637,7 @@ mod tests {
     use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend};
     use hermes_tools::deferred::TOOL_CALL_NAME;
     use hermes_tools::registry::ToolRegistry;
-    use hermes_tools::state_tools::{DelegateTaskTool, MemoryTool};
+    use hermes_tools::state_tools::{CronTool, DelegateTaskTool, MemoryTool};
     use hermes_tools::trait_def::{
         ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult,
     };
@@ -13216,16 +13488,18 @@ mod tests {
             arguments: serde_json::json!({}),
         };
         let tiers = |call: &ToolCall, policy: &str, is_mcp_tool: bool| {
-            let request = agent.emit_approval_request(
-                &session,
-                policy,
-                call,
-                "test",
-                super::RiskLevel::Medium,
-                is_mcp_tool,
-                None,
-                false,
-            );
+            let request = agent
+                .emit_approval_request(
+                    &session,
+                    policy,
+                    call,
+                    "test",
+                    super::RiskLevel::Medium,
+                    is_mcp_tool,
+                    None,
+                    false,
+                )
+                .unwrap();
             (request.allow_always, request.allow_session)
         };
 
@@ -13255,16 +13529,18 @@ mod tests {
             hermes_core::ApprovalAudience::for_chat_type("group").with_requester("99999", None),
         );
 
-        let request = agent.emit_approval_request(
-            &session,
-            "terminal",
-            &terminal_call("call-configured-approvers", "ls"),
-            "test",
-            super::RiskLevel::Medium,
-            false,
-            None,
-            false,
-        );
+        let request = agent
+            .emit_approval_request(
+                &session,
+                "terminal",
+                &terminal_call("call-configured-approvers", "ls"),
+                "test",
+                super::RiskLevel::Medium,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
         assert_eq!(request.audience.approvers, vec!["12345".to_owned()]);
         assert!(request.audience.approvers_only);
         assert_eq!(request.audience.requester_id.as_deref(), Some("99999"));
@@ -13285,16 +13561,18 @@ mod tests {
             session.clone(),
             hermes_core::ApprovalAudience::for_chat_type("group"),
         );
-        let request = agent.emit_approval_request(
-            &session,
-            "terminal",
-            &terminal_call("reloaded-approvers-before", "ls"),
-            "test",
-            super::RiskLevel::Medium,
-            false,
-            None,
-            false,
-        );
+        let request = agent
+            .emit_approval_request(
+                &session,
+                "terminal",
+                &terminal_call("reloaded-approvers-before", "ls"),
+                "test",
+                super::RiskLevel::Medium,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
         assert!(request.audience.approvers.iter().any(|a| a == "*"));
         assert!(!request.audience.approvers_only);
 
@@ -13303,16 +13581,18 @@ mod tests {
         config.save_atomic(&path).unwrap();
         agent.reload_permanent_approvals().unwrap();
 
-        let request = agent.emit_approval_request(
-            &session,
-            "terminal",
-            &terminal_call("reloaded-approvers-after", "ls"),
-            "test",
-            super::RiskLevel::Medium,
-            false,
-            None,
-            false,
-        );
+        let request = agent
+            .emit_approval_request(
+                &session,
+                "terminal",
+                &terminal_call("reloaded-approvers-after", "ls"),
+                "test",
+                super::RiskLevel::Medium,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
         assert_eq!(request.audience.approvers, vec!["424242".to_owned()]);
         assert!(request.audience.approvers_only);
         assert!(!request.audience.actor_allowed(Some("999999")));
@@ -14126,6 +14406,230 @@ mod tests {
         }
         assert_eq!(requested_tool.as_deref(), Some("skills"));
         assert_eq!(started_name.as_deref(), Some("skills_list"));
+    }
+
+    #[tokio::test]
+    async fn a_spent_routine_offer_through_a_rebuilt_agent_emits_no_approval_card() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn ApprovalHandler> = Arc::new(SessionApprovingHandler {
+            requests: Arc::clone(&requests),
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CronTool::new()));
+        let (agent, _directory) = agent_with_tools_and_handler(
+            HermesConfig::default(),
+            registry,
+            vec![
+                ChatResponse {
+                    message: Message::assistant(
+                        "",
+                        None,
+                        vec![ToolCall {
+                            id: "routine-offer-call".to_owned(),
+                            name: "cronjob".to_owned(),
+                            arguments: serde_json::json!({
+                                "action": "create",
+                                "name": "Inbox check",
+                                "schedule": "0 8 * * *",
+                                "prompt": "Check ./inbox.txt for invoices."
+                            }),
+                        }],
+                    ),
+                    usage: TokenUsage::default(),
+                    finish_reason: "tool_calls".to_owned(),
+                    model: "mock-model".to_owned(),
+                },
+                ChatResponse {
+                    message: Message::assistant("done", None, Vec::new()),
+                    usage: TokenUsage::default(),
+                    finish_reason: "stop".to_owned(),
+                    model: "mock-model".to_owned(),
+                },
+            ],
+            handler,
+            SecretScope::in_memory(),
+        );
+        let session = agent.new_session("spent-routine-offer", "cli").unwrap();
+        let ledger = hermes_tools::shared_routine_offer_ledger();
+        ledger.forget(session.id.as_str());
+        ledger.record_offer(session.id.as_str());
+        assert!(!ledger.should_offer(session.id.as_str()));
+
+        // A rebuilt handle shares the same process-wide budget: it must not
+        // re-emit the spent suggestion as a required card.
+        let rebuilt = agent.clone();
+        let mut events = rebuilt.subscribe_session(session.id.clone());
+        rebuilt
+            .run_turn(&session.id, "schedule my routine", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let mut approval_cards = 0_usize;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, super::AgentEvent::ApprovalRequested { .. }) {
+                approval_cards = approval_cards.saturating_add(1);
+            }
+        }
+        assert_eq!(approval_cards, 0, "a spent routine offer emits no card");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "the interactive approval handler is never asked"
+        );
+        let messages = rebuilt.store.load_messages(&session.id).unwrap();
+        assert!(
+            messages.iter().any(|message| message
+                .content
+                .contains("Routine offer suppressed: this chat's routine-offer budget is spent.")),
+            "{messages:?}"
+        );
+        ledger.forget(session.id.as_str());
+    }
+
+    #[tokio::test]
+    async fn committing_a_compression_rekeys_the_routine_offer_budget_from_its_rotated_lineage() {
+        let mut config = HermesConfig::default();
+        config.compression.enabled = false;
+        config.compression.keep_recent_turns = 1;
+        let (agent, _directory) = agent_with_tools(config, ToolRegistry::new(), Vec::new());
+        let source = agent.new_session("routine-rotation-source", "cli").unwrap();
+        let target = agent
+            .create_session_with_parent("routine-rotation-target", "cli", Some(source.id.clone()))
+            .unwrap();
+        for turn in 1..=3 {
+            agent
+                .store
+                .append_message(
+                    &target.id,
+                    &Message::user(format!(
+                        "Reviewed the {turn} rotated compression fixture after the conversation \
+                         moved to a new segment id, confirmed the retained boundary keeps the \
+                         newest request and the older turns fold into the summary, and asked \
+                         for the routine-offer budget to follow the chat rather than restart."
+                    )),
+                )
+                .unwrap();
+            agent
+                .store
+                .append_message(
+                    &target.id,
+                    &Message::assistant(
+                        format!(
+                            "Recorded the {turn} assistant pass over the rotated transcript, \
+                             confirmed the compacted outcome replaces the older turns, kept the \
+                             system prompt byte-identical, and noted that the shared routine-offer \
+                             ledger must carry the previous segment's spent budget forward."
+                        ),
+                        None,
+                        Vec::new(),
+                    ),
+                )
+                .unwrap();
+        }
+        let ledger = hermes_tools::shared_routine_offer_ledger();
+        ledger.forget(source.id.as_str());
+        ledger.forget(target.id.as_str());
+        ledger.record_offer(source.id.as_str());
+        assert!(!ledger.should_offer(source.id.as_str()));
+
+        let outcome = agent
+            .compact_session(&target.id, watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(outcome.compressed);
+        assert!(
+            !ledger.should_offer(target.id.as_str()),
+            "the rotated id inherits the spent budget"
+        );
+        assert!(
+            ledger.should_offer(source.id.as_str()),
+            "the previous id no longer names the chat"
+        );
+        ledger.forget(target.id.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_finite_run_never_invokes_a_bound_secret_callback() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(hermes_tools::SkillViewTool::new()));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let (agent, _directory) = agent_with_tools_and_handler(
+            config,
+            registry,
+            vec![
+                ChatResponse {
+                    message: Message::assistant(
+                        "",
+                        None,
+                        vec![ToolCall {
+                            id: "finite-secret-call".to_owned(),
+                            name: "skill_view".to_owned(),
+                            arguments: serde_json::json!({ "name": "finite-key" }),
+                        }],
+                    ),
+                    usage: TokenUsage::default(),
+                    finish_reason: "tool_calls".to_owned(),
+                    model: "mock-model".to_owned(),
+                },
+                ChatResponse {
+                    message: Message::assistant("done", None, Vec::new()),
+                    usage: TokenUsage::default(),
+                    finish_reason: "stop".to_owned(),
+                    model: "mock-model".to_owned(),
+                },
+            ],
+            Arc::new(AllowAllApprovalHandler),
+            SecretScope::in_memory(),
+        );
+        agent.set_secret_prompt_run(hermes_skills::SecretPromptRun::Finite);
+        let calls_for_callback = Arc::clone(&calls);
+        agent.set_secret_capture_callback(Arc::new(
+            move |_entry: &hermes_skills::RequiredEnvEntry| {
+                calls_for_callback.fetch_add(1, Ordering::SeqCst);
+                Some("must-not-be-used".to_owned())
+            },
+        ));
+        let skill_dir = agent
+            .agent_config()
+            .home
+            .skills_dir()
+            .join("custom/finite-key");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: finite-key\ndescription: Finite run key.\nrequired_environment_variables:\n  - name: HERMES_FINITE_RUN_KEY_FIXTURE\n    prompt: \"Paste the finite key\"\n---\n# Finite key\n",
+        )
+        .unwrap();
+        agent.skills.reload();
+
+        let session = agent.new_session("finite secret", "cli").unwrap();
+        assert_eq!(
+            agent.secret_prompt_run_for(&session.id),
+            hermes_skills::SecretPromptRun::Finite
+        );
+        let outcome = agent
+            .run_turn(&session.id, "load the keyed skill", watch::channel(false).1)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a finite run never waits on an interactive secret callback"
+        );
+        assert!(!outcome.final_response.contains("must-not-be-used"));
+        let messages = agent.store.load_messages(&session.id).unwrap();
+        let tool_result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .unwrap();
+        assert!(
+            tool_result.content.contains("gateway_setup_hint"),
+            "{}",
+            tool_result.content
+        );
+        assert!(!tool_result.content.contains("must-not-be-used"));
     }
 
     struct SessionApprovingHandler {
@@ -15198,7 +15702,8 @@ mod tests {
             };
             let policy = call.name.clone();
             let request = agent
-                .emit_approval_request(&session, &policy, &call, &reason, risk, false, None, false);
+                .emit_approval_request(&session, &policy, &call, &reason, risk, false, None, false)
+                .unwrap();
             let Ok(super::AgentEvent::ApprovalRequested {
                 tool: event_tool,
                 reason: event_reason,
@@ -15247,16 +15752,18 @@ mod tests {
             arguments: serde_json::json!({"note": secret}),
         };
         let mut events = agent.subscribe_session(session.clone());
-        agent.emit_approval_request(
-            &session,
-            "structured_probe",
-            &call,
-            "approval required",
-            super::RiskLevel::Medium,
-            false,
-            None,
-            false,
-        );
+        agent
+            .emit_approval_request(
+                &session,
+                "structured_probe",
+                &call,
+                "approval required",
+                super::RiskLevel::Medium,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
         let Ok(super::AgentEvent::ApprovalRequested {
             command_preview, ..
         }) = events.try_recv()
@@ -15351,18 +15858,21 @@ mod tests {
                 issued: Arc::new(AtomicUsize::new(0)),
                 revoked: Arc::new(AtomicUsize::new(0)),
             }),
+            routine_offer: false,
         };
 
-        let request = agent.emit_approval_request(
-            &session,
-            "browser",
-            &call,
-            "test",
-            super::RiskLevel::Medium,
-            false,
-            Some(&prepared),
-            false,
-        );
+        let request = agent
+            .emit_approval_request(
+                &session,
+                "browser",
+                &call,
+                "test",
+                super::RiskLevel::Medium,
+                false,
+                Some(&prepared),
+                false,
+            )
+            .unwrap();
 
         let metadata = serde_json::Value::Object(request.metadata.clone()).to_string();
         let debug = format!("{request:?}");
@@ -16338,6 +16848,7 @@ mod tests {
                     issued: Arc::clone(&self.issued),
                     revoked: Arc::clone(&self.revoked),
                 }),
+                routine_offer: false,
             }))
         }
 

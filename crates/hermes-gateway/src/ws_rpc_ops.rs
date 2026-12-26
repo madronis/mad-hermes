@@ -584,6 +584,11 @@ async fn rollback_restore(
         .rollback_checkpoint_by_id(&session_id, &checkpoint.id)
         .await
         .map_err(|error| internal_error(&error))?;
+    // The restored checkpoint removed later transcript rows: the removed
+    // turn may hold the result an "unchanged" skill-view stub points at. The
+    // reset goes through the one shared helper, which clears the conversation's
+    // stored ids - the physical segments whose rows the rewind can prune.
+    crate::read_tracking::reset_read_tracking(&state.store, session_id.as_str());
     let directory = state.agent.workspace_root().map_or_else(
         || restored.workspace.to_string_lossy().into_owned(),
         |path| path.to_string_lossy().into_owned(),
@@ -1745,6 +1750,50 @@ mod tests {
         }
         assert!(config.validate_serialized_size().is_ok());
         config
+    }
+
+    #[test]
+    fn physical_segment_targets_cover_every_stored_id_of_a_conversation() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = hermes_storage::StateStore::open(&temp.path().join("segments.db")).unwrap();
+        let session = |id: &str, parent: Option<&str>| SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("session {id}"),
+            platform: "fixture".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: "/".to_owned(),
+            parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+            usage: hermes_core::TokenUsage::default(),
+            message_count: 0,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        store.create_session(&session("root", None)).unwrap();
+        store
+            .create_session(&session("middle", Some("root")))
+            .unwrap();
+        store
+            .create_session(&session("tip", Some("middle")))
+            .unwrap();
+
+        // A rewind of the current id also prunes rows the conversation left
+        // in the segments it rotated away from, so the reset covers them all.
+        assert_eq!(
+            crate::read_tracking::physical_segment_targets(&store, "tip"),
+            vec!["tip".to_owned(), "middle".to_owned(), "root".to_owned()]
+        );
+        // A conversation that never rotated names only itself.
+        assert_eq!(
+            crate::read_tracking::physical_segment_targets(&store, "root"),
+            vec!["root".to_owned()]
+        );
+        // An unknown id cannot prove a lineage: the id itself is the whole
+        // answer, so the reset still names what the store could prove.
+        assert_eq!(
+            crate::read_tracking::physical_segment_targets(&store, "missing"),
+            vec!["missing".to_owned()]
+        );
     }
 
     #[tokio::test]

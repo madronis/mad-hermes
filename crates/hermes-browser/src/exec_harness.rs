@@ -3240,6 +3240,7 @@ impl Tool for BrowserExecTool {
                 cwd_identity: prepared_invocation.cwd_identity,
                 issued: Mutex::new(None),
             }),
+            routine_offer: false,
         }))
     }
 
@@ -3654,6 +3655,8 @@ mod tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 

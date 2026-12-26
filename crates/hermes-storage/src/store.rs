@@ -555,17 +555,26 @@ impl SnapshotTarget {
     /// writer's `database_id`; any other database fails closed with
     /// [`HermesError::Security`].
     fn bind_snapshot_connection(&self, connection: Connection) -> HermesResult<Option<Connection>> {
+        self.bind_snapshot_connection_with_timeout(connection, std::time::Duration::ZERO, true)
+    }
+
+    fn bind_snapshot_connection_with_timeout(
+        &self,
+        connection: Connection,
+        busy_timeout: std::time::Duration,
+        allow_writer_fallback: bool,
+    ) -> HermesResult<Option<Connection>> {
         connection
             .execute_batch("PRAGMA query_only = ON;")
             .storage()?;
         self.verify()?;
-        connection
-            .busy_timeout(std::time::Duration::ZERO)
-            .storage()?;
+        connection.busy_timeout(busy_timeout).storage()?;
         let application_id: i32 =
             match connection.query_row("PRAGMA application_id", [], |row| row.get(0)) {
                 Ok(application_id) => application_id,
-                Err(error) => return self.read_only_attach_failure(&error),
+                Err(error) => {
+                    return self.read_only_attach_failure_with(&error, allow_writer_fallback);
+                }
             };
         if application_id != schema::HERMES_RUST_APPLICATION_ID {
             return Err(HermesError::Security(
@@ -580,7 +589,9 @@ impl SnapshotTarget {
             {
                 None
             }
-            Err(error) => return self.read_only_attach_failure(&error),
+            Err(error) => {
+                return self.read_only_attach_failure_with(&error, allow_writer_fallback);
+            }
         };
         if database_id.as_deref() != Some(self.database_id.as_str()) {
             return Err(HermesError::Security(format!(
@@ -595,20 +606,34 @@ impl SnapshotTarget {
     ///
     /// The path is re-verified first, so a replaced or symlinked database
     /// still fails closed with [`HermesError::Security`]. Only when the file
-    /// is the writer's own and SQLite could not attach the WAL index
-    /// read-only does the caller fall back to the hardened writer.
+    /// is the writer's own, SQLite could not attach the WAL index read-only,
+    /// and the caller permits the writer fallback does the read use the
+    /// hardened writer.
     fn read_only_attach_failure(
         &self,
         error: &rusqlite::Error,
     ) -> HermesResult<Option<Connection>> {
+        self.read_only_attach_failure_with(error, true)
+    }
+
+    fn read_only_attach_failure_with(
+        &self,
+        error: &rusqlite::Error,
+        allow_writer_fallback: bool,
+    ) -> HermesResult<Option<Connection>> {
         self.verify()?;
         if is_read_only_wal_index_error(error) {
-            debug!(
-                path = %self.path.display(),
-                error = %error,
-                "snapshot reader cannot attach the WAL index read-only; using the writer"
-            );
-            return Ok(None);
+            if allow_writer_fallback {
+                debug!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "snapshot reader cannot attach the WAL index read-only; using the writer"
+                );
+                return Ok(None);
+            }
+            return Err(HermesError::Storage(format!(
+                "watcher snapshot reader cannot attach the WAL index read-only: {error}"
+            )));
         }
         Err(HermesError::Storage(error.to_string()))
     }
@@ -1881,6 +1906,24 @@ impl StateStore {
         list_sessions_on(&connection, limit, offset)
     }
 
+    /// List root sessions through a watcher-bounded read-only connection.
+    ///
+    /// The watcher shares one thread across every profile, so this connection
+    /// uses a real SQLite busy timeout of `busy_timeout` (never the writer's
+    /// multi-second default) and never falls back to the writer lock. A busy
+    /// or unavailable snapshot returns an error the watcher classifies.
+    pub fn list_sessions_watch_snapshot(
+        &self,
+        limit: usize,
+        offset: usize,
+        busy_timeout: std::time::Duration,
+    ) -> HermesResult<Vec<SessionMetadata>> {
+        let connection = self.watch_snapshot_connection(busy_timeout)?;
+        let limit = bounded_list_limit(limit);
+        let offset = usize_to_i64(offset)?;
+        list_sessions_on(&connection, limit, offset)
+    }
+
     /// List root sessions in most-recently-updated order, keeping only sessions
     /// `scope` admits (judged on their stored platform, sender, and chat origin
     /// columns).
@@ -2260,6 +2303,124 @@ impl StateStore {
             return Ok(0);
         }
         // `messages_fts_after_delete` removes deleted rows from `messages_fts` atomically.
+        let remaining: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        let changed = transaction
+            .execute(
+                "UPDATE sessions SET message_count = ?2, updated_at = ?3 WHERE id = ?1",
+                params![
+                    session_id.as_str(),
+                    remaining,
+                    encode_time(OffsetDateTime::now_utc()),
+                ],
+            )
+            .storage()?;
+        if changed == 0 {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        transaction.commit().storage()?;
+        Ok(deleted)
+    }
+
+    /// Return `(row_id, role, message_uid)` for one session's transcript,
+    /// oldest first, bounded by the full-transcript row and byte budgets.
+    ///
+    /// The direct-submit truncation path uses row ids as exact cut anchors
+    /// without loading message bodies.
+    pub fn transcript_row_headers(
+        &self,
+        session_id: &SessionId,
+    ) -> HermesResult<Vec<(i64, String, String)>> {
+        let connection = self.lock()?;
+        let cap = usize_to_i64(MAX_LOAD_MESSAGES_ROWS.saturating_add(1))?;
+        let mut statement = connection
+            .prepare(
+                "SELECT id, role, COALESCE(message_uid, '') FROM messages \
+                 WHERE session_id = ?1 ORDER BY seq ASC, id ASC LIMIT ?2",
+            )
+            .storage()?;
+        let rows = statement
+            .query_map(params![session_id.as_str(), cap], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .storage()?;
+        let mut headers = Vec::new();
+        for row in rows {
+            if headers.len() >= MAX_LOAD_MESSAGES_ROWS {
+                return Err(HermesError::Storage(
+                    "transcript header scan exceeds the maximum transcript row budget".to_owned(),
+                ));
+            }
+            headers.push(row.storage()?);
+        }
+        Ok(headers)
+    }
+
+    /// Delete the named transcript row and everything after it in transcript
+    /// order, returning the number of removed rows.
+    ///
+    /// Used by a confirmed direct `prompt.submit` history cut (edit or
+    /// regenerate), which removes the named anchor and later rows exactly as a
+    /// rewind does while keeping the transcript sequence bookkeeping intact.
+    pub fn delete_messages_from_row_id(
+        &self,
+        session_id: &SessionId,
+        row_id: i64,
+    ) -> HermesResult<usize> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !exists {
+            return Err(HermesError::NotFound(format!("session {session_id}")));
+        }
+        let target_seq: Option<i64> = transaction
+            .query_row(
+                "SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2",
+                params![session_id.as_str(), row_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        let Some(target_seq) = target_seq else {
+            return Ok(0);
+        };
+        let removed_rows = snapshot_removed_rows_with_ids(&transaction, session_id, target_seq)?;
+        let removed_at = wall_unix_millis(OffsetDateTime::now_utc())?;
+        let takeback_seq = next_removed_identity_takeback_seq(&transaction, session_id)?;
+        write_removed_identity_rows(
+            &transaction,
+            session_id,
+            &removed_rows,
+            removed_at,
+            takeback_seq,
+        )?;
+        delete_matching_archived_copies(&transaction, session_id, &removed_rows, None)?;
+        let deleted = transaction
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2",
+                params![session_id.as_str(), target_seq],
+            )
+            .storage()?;
+        if deleted == 0 {
+            return Ok(0);
+        }
         let remaining: i64 = transaction
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
@@ -5466,6 +5627,44 @@ impl StateStore {
             Err(error) => return target.read_only_attach_failure(&error),
         };
         target.bind_snapshot_connection(connection)
+    }
+
+    /// Open the watcher's strictly read-only snapshot connection with a real
+    /// bounded busy timeout and no writer fallback.
+    fn watch_snapshot_connection(
+        &self,
+        busy_timeout: std::time::Duration,
+    ) -> HermesResult<Connection> {
+        if self.connection.is_poisoned() {
+            return Err(HermesError::Storage(
+                "state database connection mutex is poisoned".to_owned(),
+            ));
+        }
+        let Some(target) = self.snapshot_target.as_ref() else {
+            return Err(HermesError::Storage(
+                "watcher snapshot reader requires a file-backed state store".to_owned(),
+            ));
+        };
+        target.verify()?;
+        let connection = match Connection::open_with_flags(
+            &target.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) {
+            Ok(connection) => connection,
+            Err(error) => {
+                target.read_only_attach_failure_with(&error, false)?;
+                return Err(HermesError::Storage(error.to_string()));
+            }
+        };
+        target
+            .bind_snapshot_connection_with_timeout(connection, busy_timeout, false)?
+            .ok_or_else(|| {
+                HermesError::Storage(
+                    "watcher snapshot reader fell back to the writer connection".to_owned(),
+                )
+            })
     }
 
     /// Lock the database connection, converting mutex poisoning into an error.
@@ -14042,6 +14241,33 @@ mod tests {
         let listed = store.list_sessions_snapshot(50, 0)?;
         let children = store.list_child_sessions_snapshot(&SessionId("root".to_owned()))?;
         Ok((root, listed, children))
+    }
+
+    #[test]
+    fn watch_snapshot_reads_use_the_bounded_timeout_and_never_the_writer_lock() -> HermesResult<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("watch-timeout.db");
+        let store = StateStore::open(&database)?;
+        seed_snapshot_session(&store, "root", None, TokenUsage::default())?;
+
+        let lock = Connection::open(&database).storage()?;
+        lock.execute_batch("BEGIN EXCLUSIVE").storage()?;
+        let started = std::time::Instant::now();
+        let result =
+            store.list_sessions_watch_snapshot(100, 0, std::time::Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "a locked store must not answer fresh");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "watcher read waited {elapsed:?}; it leaked the writer's multi-second lock wait"
+        );
+        lock.execute_batch("ROLLBACK").storage()?;
+        drop(lock);
+        let recovered =
+            store.list_sessions_watch_snapshot(100, 0, std::time::Duration::from_millis(50))?;
+        assert_eq!(recovered.len(), 1);
+        Ok(())
     }
 
     #[test]

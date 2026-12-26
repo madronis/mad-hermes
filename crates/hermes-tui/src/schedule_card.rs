@@ -278,6 +278,10 @@ pub struct ScheduleCard {
     pub jobs: Vec<ScheduleJob>,
     /// Choices offered by the card.
     pub choices: Vec<ScheduleChoice>,
+    /// A job Hermes suggested: a message typed over the card is sent instead
+    /// of answering it. Required cards (commands, jobs that act outward,
+    /// edits) keep their keys.
+    pub optional: bool,
     /// Highlighted choice.
     pub selected: usize,
     /// Current checklist page when the card pages.
@@ -350,6 +354,93 @@ impl ScheduleCard {
         self.description = sanitize_card_text(&description);
     }
 
+    /// Mark (or unmark) the card as a job suggestion.
+    ///
+    /// A suggestion card lets the person's typing dismiss it (nothing saved)
+    /// and send the message as usual, so no key press can allow a job the
+    /// person never chose. Required cards keep their keys.
+    pub fn with_optional(mut self, optional: bool) -> Self {
+        self.optional = optional;
+        self
+    }
+
+    /// Mark (or unmark) the card as a job suggestion in place.
+    pub fn set_optional(&mut self, optional: bool) {
+        self.optional = optional;
+    }
+
+    /// Whether typing a message over this card dismisses it instead of
+    /// answering.
+    #[must_use]
+    pub fn is_optional(&self) -> bool {
+        self.optional
+    }
+
+    /// The page size the checklist currently uses.
+    fn effective_page_size(&self) -> usize {
+        if self.page_size == 0 {
+            JOBS_PAGE
+        } else {
+            self.page_size
+        }
+    }
+
+    /// Number of checklist pages the card shows.
+    fn page_count(&self) -> usize {
+        self.jobs.len().div_ceil(self.effective_page_size().max(1))
+    }
+
+    /// Whether one typed key over this card opens a message instead of
+    /// answering it: the key is the person's own words, so it is sent as the
+    /// message and nothing is saved. Digits (and `v` on a paging card) still
+    /// answer and page the card.
+    #[must_use]
+    pub fn key_starts_message(&self, key: &str) -> bool {
+        self.optional && starts_message(key, self.page_count() > 1)
+    }
+
+    /// The choice the card opens with its cursor on.
+    ///
+    /// The cursor starts on the first choice; on an optional card opened
+    /// while the composer already held unsent text, it starts on Deny, so the
+    /// Enter that sends the draft never allows a job the person did not
+    /// choose.
+    #[must_use]
+    pub fn initial_selection(&self, drafting: bool) -> ScheduleChoice {
+        if self.optional
+            && drafting
+            && self
+                .choices
+                .iter()
+                .any(|choice| matches!(choice, ScheduleChoice::Deny))
+        {
+            return ScheduleChoice::Deny;
+        }
+        self.choices
+            .first()
+            .copied()
+            .unwrap_or(ScheduleChoice::Deny)
+    }
+
+    /// Whether a typed message over this card is the person's own words, so
+    /// answering is optional: the text goes to the message box, digits and all.
+    ///
+    /// Recognition is the card's own suggestion marking, or - for a gateway
+    /// that predates it - a schedule card offering "allow for this chat",
+    /// which only Hermes's own suggestions do. A required card (a job that
+    /// acts outward, an edit, a command) is never typed past.
+    #[must_use]
+    pub fn typing_past_suggestion(&self, typed: &str) -> bool {
+        typing_past_suggestion(
+            self.optional,
+            self.kind == CardKind::Schedule || self.kind == CardKind::ScheduleBatch,
+            self.choices
+                .iter()
+                .any(|choice| matches!(choice, ScheduleChoice::Session)),
+            typed,
+        )
+    }
+
     /// Build a card from a wire job array, or `None` when it names no valid jobs
     /// or violates the card kind's required job count.
     pub fn from_wire(description: impl Into<String>, raw: &Value, kind: CardKind) -> Option<Self> {
@@ -398,6 +489,7 @@ impl ScheduleCard {
             description: sanitize_card_text(description),
             jobs,
             choices,
+            optional: false,
             selected: 0,
             page: 0,
             page_size: 0,
@@ -1265,6 +1357,190 @@ fn fit_batch_page(
     (size, rows, hint)
 }
 
+/// Whether a message typed over a schedule card is the person's own words, so
+/// answering the card is optional.
+///
+/// `optional` is the gateway's own suggestion marking (a gateway that
+/// predates it is recognized by `schedule_kind` plus a standing "allow for
+/// this chat" choice, which only Hermes's own suggestions offer). Nothing
+/// typed, a required card, and non-schedule cards are never typed past.
+#[must_use]
+pub fn typing_past_suggestion(
+    optional: bool,
+    schedule_kind: bool,
+    offers_session_choice: bool,
+    typed: &str,
+) -> bool {
+    !typed.trim().is_empty() && schedule_kind && (optional || offers_session_choice)
+}
+
+/// Keys that start a message over a job suggestion: any text but a lone digit
+/// or `v`, which answer and page it.
+///
+/// A multi-character chunk (a paste arriving in one read) always starts a
+/// message, whatever it contains; a lone digit quick-picks a choice, and `v`
+/// turns the page of a card that pages. Control-only and whitespace-only keys
+/// never start one.
+#[must_use]
+pub fn starts_message(key: &str, paged: bool) -> bool {
+    if !key
+        .chars()
+        .any(|ch| !ch.is_whitespace() && !ch.is_control())
+    {
+        return false;
+    }
+    if key.chars().count() > 1 {
+        return true;
+    }
+    key.chars()
+        .next()
+        .is_none_or(|ch| !(ch.is_ascii_digit() || (paged && ch.eq_ignore_ascii_case(&'v'))))
+}
+
+/// An Enter this many milliseconds after a message was sent past the card is
+/// a second press of the one that sent it, never an answer.
+pub const REPEAT_ENTER_MS: u64 = 1_000;
+
+/// Whether the composer holds the keys over an open card: it has unsent text
+/// and the card is an optional suggestion.
+///
+/// While this holds, every key goes to the message box - the card's own key
+/// handling is inactive - so the message a person began before the card
+/// opened keeps its keys and Enter sends the draft, never an answer.
+#[must_use]
+pub fn writing_past_card(optional: bool, composing: bool) -> bool {
+    optional && composing
+}
+
+/// Whether an open overlay keeps the composer off the screen.
+///
+/// A blocking overlay takes the keys, except an optional approval card while
+/// the person writes past it: the message box stays on screen and keeps the
+/// typing.
+#[must_use]
+pub fn overlay_blocks_composer(overlay_open: bool, optional: bool, composing: bool) -> bool {
+    overlay_open && !writing_past_card(optional, composing)
+}
+
+/// One key as an open suggestion card sees it.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuggestionKey<'a> {
+    /// The text the key carries; a chunk paste may hold several characters.
+    pub text: &'a str,
+    /// Whether this is the Enter key.
+    pub enter: bool,
+    /// Whether a control modifier is held.
+    pub ctrl: bool,
+    /// Whether a meta (alt) modifier is held.
+    pub meta: bool,
+    /// Whether this is the escape key.
+    pub escape: bool,
+}
+
+impl<'a> SuggestionKey<'a> {
+    /// A plain text key carrying `text`.
+    #[must_use]
+    pub const fn text(text: &'a str) -> Self {
+        Self {
+            text,
+            enter: false,
+            ctrl: false,
+            meta: false,
+            escape: false,
+        }
+    }
+
+    /// The Enter key.
+    #[must_use]
+    pub const fn enter() -> Self {
+        Self {
+            text: "",
+            enter: true,
+            ctrl: false,
+            meta: false,
+            escape: false,
+        }
+    }
+}
+
+/// Where one key pressed over an open card goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestionKeyRoute {
+    /// The composer: the key belongs to the person's message.
+    Composer,
+    /// The card: the key answers, moves, or pages it.
+    Card,
+    /// Nobody: an Enter that already sent the message (or shares its read
+    /// with a key that did) is not an answer.
+    Ignore,
+}
+
+/// Routes keys pressed over an open job suggestion.
+///
+/// The first key that starts a message switches the card's keys to the
+/// composer; every key sharing the rest of that read (text and the Enter
+/// that sends it can arrive together) follows it there, and the Enter is
+/// never read as the card's answer. After the message is sent, an Enter
+/// inside [`REPEAT_ENTER_MS`] is a second press of the one that sent it and
+/// answers nothing. A required card keeps every key.
+#[derive(Debug, Clone, Default)]
+pub struct SuggestionKeyGate {
+    passing: bool,
+    wrote_at_ms: Option<u64>,
+}
+
+impl SuggestionKeyGate {
+    /// A gate for a card nobody has typed over yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Route one key arriving while the card is open and owns the keys.
+    ///
+    /// `now_ms` is a monotonic reading the caller supplies so the repeat
+    /// window is deterministic.
+    pub fn route(
+        &mut self,
+        optional: bool,
+        key: SuggestionKey<'_>,
+        paged: bool,
+        now_ms: u64,
+    ) -> SuggestionKeyRoute {
+        if !optional {
+            return SuggestionKeyRoute::Card;
+        }
+        if key.enter
+            && (self.passing
+                || self
+                    .wrote_at_ms
+                    .is_some_and(|sent| now_ms.saturating_sub(sent) < REPEAT_ENTER_MS))
+        {
+            return SuggestionKeyRoute::Ignore;
+        }
+        if !key.ctrl
+            && !key.meta
+            && !key.escape
+            && (self.passing || starts_message(key.text, paged))
+        {
+            self.passing = true;
+            return SuggestionKeyRoute::Composer;
+        }
+        SuggestionKeyRoute::Card
+    }
+
+    /// The person sent the message they were writing past the card.
+    ///
+    /// Keys that shared the read with the message stop passing to the
+    /// composer, and an Enter pressed within [`REPEAT_ENTER_MS`] of `now_ms`
+    /// is treated as a repeat of the one that sent it.
+    pub fn writing_ended(&mut self, now_ms: u64) {
+        self.passing = false;
+        self.wrote_at_ms = Some(now_ms);
+    }
+}
+
 /// Strip ANSI escapes, C0/C1 controls, bidi overrides, and invisible format
 /// characters from card text while preserving line breaks.
 pub fn sanitize_card_text(text: &str) -> String {
@@ -1893,5 +2169,221 @@ mod tests {
         assert!(paged.toggle_page_digit(1));
         assert!(!paged.is_kept(4));
         assert!(!paged.toggle_page_digit(9));
+    }
+
+    #[test]
+    fn typing_a_message_dismisses_a_job_suggestion_and_sends_it() {
+        // Port of the classic-panel table: a typed message over a suggestion
+        // is the person's own words, whatever choices the card offered.
+        let cases = [
+            // A suggestion card offering the standing choice: optional.
+            (true, true, "what about Friday?", true),
+            // An offered job that can act beyond the chat: no standing choice,
+            // still a suggestion and still typed past.
+            (true, false, "what about Friday?", true),
+            // An older gateway's suggestion, recognized by its standing
+            // choice alone.
+            (false, true, "what about Friday?", true),
+            // Nothing typed: Enter answers the card as before.
+            (true, true, "", false),
+            (true, true, "   ", false),
+            // A required card keeps its keys.
+            (false, false, "what about Friday?", false),
+        ];
+        for (optional, offers_session, typed, dismissed) in cases {
+            let mut suggestion = card(1);
+            suggestion.set_optional(optional);
+            if !offers_session {
+                suggestion
+                    .choices
+                    .retain(|choice| !matches!(choice, ScheduleChoice::Session));
+            }
+            assert_eq!(
+                suggestion.typing_past_suggestion(typed),
+                dismissed,
+                "optional={optional} offers_session={offers_session} typed={typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_card_is_never_typed_past() {
+        let mut command = card(1);
+        command.kind = CardKind::Command;
+        command.set_optional(true);
+        assert!(!command.typing_past_suggestion("what about Friday?"));
+    }
+
+    #[test]
+    fn typing_over_a_job_suggestion_sends_the_message_instead_of_allowing_it() {
+        let mut suggestion = card(1);
+        suggestion.set_optional(true);
+        let mut required = card(1);
+        required
+            .choices
+            .retain(|choice| !matches!(choice, ScheduleChoice::Session));
+        required.set_optional(false);
+
+        // Word keys typed over the card start a message, so they are the
+        // person's own words: the message is sent and the card is never
+        // answered.
+        for key in ["w", "h", "a", "t", "i", "s", "?"] {
+            assert!(
+                suggestion.key_starts_message(key),
+                "the key {key:?} belongs to the message"
+            );
+        }
+        // A chunk arriving in one read starts a message whole, even a digit.
+        assert!(suggestion.key_starts_message("1 more thing"));
+        // A lone digit quick-picks a choice instead, a space answers nothing,
+        // and control keys never start one: they keep the card's keys until
+        // a message has begun (the next change makes every key that follows
+        // the first one the message's).
+        assert!(!suggestion.key_starts_message("1"));
+        assert!(!suggestion.key_starts_message(" "));
+        assert!(!suggestion.key_starts_message("\u{7}"));
+        // `v` pages a card that pages, and answers nothing on one that does
+        // not: only then does it start a message.
+        assert!(!suggestion.key_starts_message("v"));
+        let mut paged = card(12);
+        paged.set_optional(true);
+        paged.page_size = 9;
+        assert!(!paged.key_starts_message("v"));
+
+        // A required card still answers: its keys never open a message.
+        assert!(!required.key_starts_message("w"));
+        assert!(!required.key_starts_message("1 more thing"));
+    }
+
+    #[test]
+    fn an_optional_card_opened_over_a_draft_opens_on_deny() {
+        let mut suggestion = card(1);
+        suggestion.set_optional(true);
+        // The composer already held unsent text: the cursor starts on Deny,
+        // so the Enter that sends the draft never allows the job.
+        assert_eq!(suggestion.initial_selection(true), ScheduleChoice::Deny);
+        // Nothing was drafted: the cursor starts on the first choice.
+        assert_eq!(suggestion.initial_selection(false), ScheduleChoice::Once);
+
+        // A required card always opens on its first choice.
+        let mut required = card(1);
+        required.set_optional(false);
+        assert_eq!(required.initial_selection(true), ScheduleChoice::Once);
+    }
+
+    #[test]
+    fn a_message_typed_over_a_job_suggestion_stays_in_the_message_box() {
+        // The composer owns the keys exactly while it holds unsent text over
+        // an optional card; every other overlay keeps them off the screen.
+        assert!(writing_past_card(true, true));
+        assert!(!writing_past_card(true, false));
+        assert!(!writing_past_card(false, true));
+        assert!(!overlay_blocks_composer(true, true, true));
+        assert!(overlay_blocks_composer(true, false, true));
+        assert!(overlay_blocks_composer(true, true, false));
+        assert!(!overlay_blocks_composer(false, true, true));
+
+        // Words typed over the card go to the composer and stay there; the
+        // card is never answered. Once the first key has passed, every key
+        // that follows is the message's: spaces, digits, and the question
+        // mark all compose.
+        let mut gate = SuggestionKeyGate::new();
+        let mut composer = String::new();
+        for key in ["w", "hat is 17?"] {
+            assert_eq!(
+                gate.route(true, SuggestionKey::text(key), false, 0),
+                SuggestionKeyRoute::Composer
+            );
+            composer.push_str(key);
+        }
+        assert_eq!(composer, "what is 17?");
+
+        let mut spelled = SuggestionKeyGate::new();
+        let mut spelled_out = String::new();
+        for key in ["w", "h", "a", "t", " ", "i", "s", " ", "1", "7", "?"] {
+            assert_eq!(
+                spelled.route(true, SuggestionKey::text(key), false, 0),
+                SuggestionKeyRoute::Composer,
+                "after the first key, {key:?} belongs to the message"
+            );
+            spelled_out.push_str(key);
+        }
+        assert_eq!(spelled_out, "what is 17?");
+
+        // A chunk arriving in one read starts a message whole.
+        let mut chunk_gate = SuggestionKeyGate::new();
+        assert_eq!(
+            chunk_gate.route(true, SuggestionKey::text("1 more thing"), false, 0),
+            SuggestionKeyRoute::Composer
+        );
+
+        // Text and the Enter that sends it can arrive in one read: the Enter
+        // follows the text to the composer and never answers the card.
+        let mut together = SuggestionKeyGate::new();
+        assert_eq!(
+            together.route(true, SuggestionKey::text("hello"), false, 0),
+            SuggestionKeyRoute::Composer
+        );
+        assert_eq!(
+            together.route(true, SuggestionKey::enter(), false, 0),
+            SuggestionKeyRoute::Ignore
+        );
+
+        // A lone digit answers the card, and so does a plain Enter.
+        let mut answering = SuggestionKeyGate::new();
+        assert_eq!(
+            answering.route(true, SuggestionKey::text("1"), false, 0),
+            SuggestionKeyRoute::Card
+        );
+        assert_eq!(
+            answering.route(true, SuggestionKey::enter(), false, 0),
+            SuggestionKeyRoute::Card
+        );
+
+        // A required card keeps every key, words and digits alike.
+        let mut required = SuggestionKeyGate::new();
+        assert_eq!(
+            required.route(false, SuggestionKey::text("w"), false, 0),
+            SuggestionKeyRoute::Card
+        );
+        assert_eq!(
+            required.route(false, SuggestionKey::text("1 more thing"), false, 0),
+            SuggestionKeyRoute::Card
+        );
+    }
+
+    #[test]
+    fn an_enter_right_after_a_message_sent_past_the_card_is_a_repeat_press() {
+        // The message was sent at t=500; the card only sees keys again once
+        // the composer gives them back.
+        let mut gate = SuggestionKeyGate::new();
+        assert_eq!(
+            gate.route(true, SuggestionKey::text("run it"), false, 500),
+            SuggestionKeyRoute::Composer
+        );
+        gate.writing_ended(600);
+
+        // An Enter inside the repeat window is a second press of the one
+        // that sent the message: it answers nothing.
+        assert_eq!(
+            gate.route(true, SuggestionKey::enter(), false, 1_200),
+            SuggestionKeyRoute::Ignore
+        );
+        // Past the window an Enter answers again.
+        assert_eq!(
+            gate.route(true, SuggestionKey::enter(), false, 2_000),
+            SuggestionKeyRoute::Card
+        );
+        // Keys stopped passing to the composer once the message was sent.
+        let mut repeat = SuggestionKeyGate::new();
+        assert_eq!(
+            repeat.route(true, SuggestionKey::text("again"), false, 100),
+            SuggestionKeyRoute::Composer
+        );
+        repeat.writing_ended(100);
+        assert_eq!(
+            repeat.route(true, SuggestionKey::text("1"), false, 150),
+            SuggestionKeyRoute::Card
+        );
     }
 }

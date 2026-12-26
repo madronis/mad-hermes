@@ -5,6 +5,28 @@ use thiserror::Error;
 /// Canonical result type across the Hermes workspace.
 pub type HermesResult<T> = Result<T, HermesError>;
 
+/// Exact marker carried only by a provable turn-cannot-accept-steer refusal.
+///
+/// Validation, capacity, and transport errors keep their ordinary
+/// [`HermesError`] shape; the TUI never turns an arbitrary error into a
+/// queued next message.
+pub const STEER_REFUSAL_MARKER: &str = "steer_refused:";
+
+/// Build the exact validation error for a provably un-steerable turn.
+#[must_use]
+pub fn steer_refusal_error(detail: &str) -> HermesError {
+    HermesError::Validation(format!("{STEER_REFUSAL_MARKER} {detail}"))
+}
+
+/// Whether `error` is the provable turn-cannot-accept-steer refusal.
+#[must_use]
+pub fn is_steer_refusal(error: &HermesError) -> bool {
+    match error {
+        HermesError::Validation(message) => message.starts_with(STEER_REFUSAL_MARKER),
+        _ => false,
+    }
+}
+
 /// Structured error categories shared across all Hermes crates.
 #[derive(Debug, Error)]
 pub enum HermesError {

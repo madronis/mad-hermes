@@ -49,6 +49,8 @@ fn context(root: &Path, store: StateStore) -> ToolContext {
         max_delegation_depth: 2,
         subagent_runner: None,
         cancel_rx: None,
+        secret_prompt_run: hermes_skills::SecretPromptRun::Interactive,
+        secret_capture: None,
     }
 }
 

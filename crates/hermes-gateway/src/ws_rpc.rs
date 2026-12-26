@@ -1709,10 +1709,10 @@ async fn resume_session(
     // keeps that label; the row's local owner chat id decides, so a resume by
     // a compression/reset segment opens the logical owner (same
     // conversation, same owner checks) instead of the physical segment.
-    let requested = session_id.clone();
+    let requested_session = session_id;
     let session_id = {
         let store = Arc::clone(&state.store);
-        let lookup = session_id.clone();
+        let lookup = requested_session.clone();
         let owner = run_blocking_storage(&state.storage_permits, move || {
             store.local_segment_owner_snapshot(&lookup)
         })
@@ -1724,6 +1724,10 @@ async fn resume_session(
             Err(error) => return Err(internal_error(&error)),
         }
     };
+    if session_id != requested_session {
+        hermes_cron::shared_routine_offer_ledger()
+            .rekey(requested_session.as_str(), session_id.as_str());
+    }
     let store = Arc::clone(&state.store);
     let lookup = session_id.clone();
     let metadata = run_blocking_storage(&state.storage_permits, move || {
@@ -1738,7 +1742,7 @@ async fn resume_session(
     // nobody registered yet opens as live on the owner key.
     let notifications = state.notifications();
     let owner = session_id.as_str();
-    let segment = requested.as_str();
+    let segment = requested_session.as_str();
     let adopted = owner != segment && notifications.adopt_continuation_key(segment, owner);
     if !adopted
         && notifications.session(owner).is_none()

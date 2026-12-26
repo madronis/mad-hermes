@@ -13,8 +13,8 @@ use hermes_core::{
 };
 use hermes_security::{Redactor, derived_redaction_generation};
 use hermes_skills::{
-    SkillFrontmatter, SkillLoadOutcome, SkillUsageLedger, SkillViewDedup, SkillViewOutcome,
-    serve_skill_file,
+    SkillFrontmatter, SkillLoadOutcome, SkillRecord, SkillUsageLedger, SkillViewDedup,
+    SkillViewOutcome, capture_required_environment_variables, serve_skill_file,
 };
 use hermes_storage::{
     AnchoredView, CronJobRecord, CronRunRecord, MemoryScope, RowVisibility, SearchHit, SearchSort,
@@ -27,7 +27,10 @@ use time::{OffsetDateTime, UtcOffset};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::trait_def::{Tool, ToolContext, ToolResult};
+use crate::cronjob_consent::{
+    ConsentDisposition, ConsentJob, ScheduleKind, ScheduleSpec, plan_create, plan_edit,
+};
+use crate::trait_def::{ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult};
 
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 100;
@@ -1750,6 +1753,76 @@ impl Default for SkillViewTool {
     }
 }
 
+async fn live_required_environment(ctx: &ToolContext, skill: &SkillRecord) -> Option<Value> {
+    let entries = match ctx.skills.required_environment_variables(skill) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                skill = %skill.name,
+                error = %Redactor::redact_text(&error.to_string(), Some(ctx.secrets.as_ref())),
+                "could not read skill required environment declarations"
+            );
+            return None;
+        }
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let present = |name: &str| {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+            || ctx.secrets.get(name).is_some()
+    };
+    let capture = capture_required_environment_variables(
+        &entries,
+        present,
+        ctx.secret_prompt_run,
+        ctx.secret_capture.is_some(),
+    );
+    let mut missing = capture.missing_names.clone();
+    if capture.prompted
+        && let Some(callback) = ctx.secret_capture.as_ref()
+    {
+        let mut still_missing = Vec::new();
+        for entry in &entries {
+            if !missing.contains(&entry.name) {
+                continue;
+            }
+            let callback = Arc::clone(callback);
+            let entry_owned = entry.clone();
+            let captured = tokio::task::spawn_blocking(move || callback(&entry_owned))
+                .await
+                .ok()
+                .flatten();
+            match captured {
+                Some(value) if !value.trim().is_empty() => {
+                    if let Err(error) = ctx.secrets.set_captured(&entry.name, value) {
+                        tracing::warn!(
+                            variable = %entry.name,
+                            error = %Redactor::redact_text(&error.to_string(), Some(ctx.secrets.as_ref())),
+                            "could not store the captured skill secret"
+                        );
+                        still_missing.push(entry.name.clone());
+                    }
+                }
+                _ => still_missing.push(entry.name.clone()),
+            }
+        }
+        missing = still_missing;
+    }
+    let setup_hint = capture.gateway_setup_hint.then(|| {
+        format!(
+            "Set {} in your environment or profile secrets, then retry.",
+            missing.join(", ")
+        )
+    });
+    Some(json!({
+        "missing_names": missing,
+        "prompted": capture.prompted,
+        "gateway_setup_hint": capture.gateway_setup_hint,
+        "setup_hint": setup_hint,
+    }))
+}
+
 #[async_trait]
 impl Tool for SkillViewTool {
     fn name(&self) -> &str {
@@ -1798,6 +1871,7 @@ impl Tool for SkillViewTool {
                 }));
             }
         };
+        let required_environment = live_required_environment(ctx, &skill).await;
         if let Some(file_path) = file_path {
             let Some(skill_root) = skill.path.parent() else {
                 return Err(HermesError::Tool(format!(
@@ -1830,13 +1904,18 @@ impl Tool for SkillViewTool {
         let redacted = Redactor::redact_text(&body, Some(ctx.secrets.as_ref()));
         let (content, truncated) = bounded_skill_body(&redacted);
         let skill_name = skill.name.clone();
-        let payload = json!({
+        let mut payload = json!({
             "success": true,
             "name": skill_name.clone(),
             "skill": skill,
             "content": content,
             "truncated": truncated
         });
+        if let Some(environment) = required_environment
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert("required_environment".to_owned(), environment);
+        }
         let result = json_output(payload.clone())?;
         let outcome = SkillViewOutcome::document(result.output.clone());
         if let Some(stub) = self.dedup.dedup_skill_view(
@@ -2170,6 +2249,73 @@ impl CronTool {
     }
 }
 
+struct CronApprovalGrant;
+
+impl ApprovalGrantHandle for CronApprovalGrant {
+    fn issue(&self) -> HermesResult<()> {
+        Ok(())
+    }
+}
+
+fn cron_consent_job_for_approval(
+    args: &Value,
+) -> Option<(ConsentJob, ConsentDisposition, &'static str)> {
+    let action = action(args).ok()?;
+    match action {
+        "create" => {
+            let name = raw_optional_string(args, "name")
+                .ok()
+                .flatten()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let schedule = raw_optional_string(args, "schedule")
+                .ok()
+                .flatten()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let prompt = raw_optional_string(args, "prompt")
+                .ok()
+                .flatten()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let mut job = ConsentJob {
+                name,
+                schedule_display: schedule.clone(),
+                schedule: ScheduleSpec {
+                    kind: ScheduleKind::Other,
+                    source: (!schedule.is_empty()).then_some(schedule),
+                    ..ScheduleSpec::default()
+                },
+                prompt,
+                ..ConsentJob::default()
+            };
+            let plan = plan_create(&mut job, None, false, None);
+            Some((job, plan.disposition, plan.pattern_key))
+        }
+        "update" => {
+            let id = raw_optional_string(args, "id")
+                .ok()
+                .flatten()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let plan = plan_edit();
+            Some((
+                ConsentJob {
+                    id,
+                    ..ConsentJob::default()
+                },
+                plan.disposition,
+                plan.pattern_key,
+            ))
+        }
+        _ => None,
+    }
+}
+
 #[async_trait]
 impl Tool for CronTool {
     fn name(&self) -> &str {
@@ -2182,6 +2328,34 @@ impl Tool for CronTool {
 
     fn toolset(&self) -> &str {
         "cron"
+    }
+
+    fn prepare_approval(
+        &self,
+        args: &Value,
+        ctx: &ToolContext,
+    ) -> HermesResult<Option<PreparedApproval>> {
+        let Some((_job, disposition, pattern_key)) = cron_consent_job_for_approval(args) else {
+            return Ok(None);
+        };
+        let action = action(args)?;
+        let kind = if action == "update" {
+            "schedule_edit"
+        } else {
+            "schedule"
+        };
+        let proposed = matches!(disposition, ConsentDisposition::Proposed);
+        let optional = proposed
+            && hermes_cron::shared_routine_offer_ledger().should_offer(ctx.session_id.as_str());
+        let mut summary_fields = serde_json::Map::new();
+        summary_fields.insert("kind".to_owned(), json!(kind));
+        summary_fields.insert("pattern_key".to_owned(), json!(pattern_key));
+        summary_fields.insert("optional".to_owned(), json!(optional));
+        Ok(Some(PreparedApproval {
+            summary_fields,
+            grant: Box::new(CronApprovalGrant),
+            routine_offer: proposed,
+        }))
     }
 
     fn parameters_schema(&self) -> Value {
@@ -3377,6 +3551,8 @@ mod state_tool_security_tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 
@@ -4733,6 +4909,8 @@ mod cron_tool_tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 
@@ -5282,5 +5460,160 @@ mod cron_tool_tests {
                 .unwrap()
                 .contains("December 2026 campaign review")
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod secret_prompt_live_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hermes_skills::SecretPromptRun;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn context(root: &Path) -> ToolContext {
+        let home = hermes_core::HermesHome::new(root, "default").unwrap();
+        home.ensure_layout().unwrap();
+        let terminal: Arc<dyn hermes_terminal::TerminalBackend> =
+            Arc::new(hermes_terminal::LocalTerminal::new(root.to_path_buf()));
+        ToolContext {
+            call_id: None,
+            workspace_root: root.to_path_buf(),
+            path_policy: hermes_security::PathPolicy::new(root).unwrap(),
+            approval: hermes_security::ApprovalEngine::new(hermes_core::ApprovalConfig {
+                mode: hermes_core::ApprovalMode::Yolo,
+                ..hermes_core::ApprovalConfig::default()
+            })
+            .unwrap(),
+            store: Arc::new(StateStore::open_in_memory().unwrap()),
+            skills: Arc::new(hermes_skills::SkillManager::new(&home, Vec::new())),
+            hermes_home: home,
+            terminal,
+            bg_processes: Arc::new(hermes_terminal::BackgroundProcessRegistry::new(
+                root.to_path_buf(),
+            )),
+            session_id: SessionId::generate(),
+            secrets: Arc::new(hermes_core::SecretScope::in_memory()),
+            delegation_depth: 0,
+            max_delegation_depth: 2,
+            subagent_runner: None,
+            cancel_rx: None,
+            secret_prompt_run: SecretPromptRun::Interactive,
+            secret_capture: None,
+        }
+    }
+
+    fn write_skill(ctx: &ToolContext) {
+        let dir = ctx.hermes_home.skills_dir().join("custom/needs-key");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: needs-key\ndescription: Needs a key.\nrequired_environment_variables:\n  - name: HERMES_LIVE_SECRET_KEY_FIXTURE\n    prompt: \"Paste the fixture key\"\n---\n# Needs key\n",
+        )
+        .unwrap();
+        ctx.skills.reload();
+    }
+
+    fn payload(result: HermesResult<ToolResult>) -> Value {
+        let result = result.unwrap();
+        serde_json::from_str(&result.output).unwrap()
+    }
+
+    #[tokio::test]
+    async fn finite_and_scheduled_turns_skip_an_inherited_secret_callback() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = context(directory.path());
+        write_skill(&ctx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        for run in [
+            SecretPromptRun::Finite,
+            SecretPromptRun::Scheduled,
+            SecretPromptRun::Unattended,
+        ] {
+            let calls_for_run = Arc::clone(&calls);
+            ctx.session_id = SessionId::generate();
+            ctx.secret_prompt_run = run;
+            ctx.secret_capture = Some(Arc::new(move |_entry: &hermes_skills::RequiredEnvEntry| {
+                calls_for_run.fetch_add(1, Ordering::SeqCst);
+                Some("captured".to_owned())
+            }));
+            let viewed = payload(
+                SkillViewTool::new()
+                    .execute(json!({"name": "needs-key"}), &ctx)
+                    .await,
+            );
+            let environment = &viewed["required_environment"];
+            assert_eq!(
+                environment["missing_names"],
+                json!(["HERMES_LIVE_SECRET_KEY_FIXTURE"]),
+                "{run:?}: {viewed}"
+            );
+            assert_eq!(environment["prompted"], json!(false), "{run:?}: {viewed}");
+            assert_eq!(
+                environment["gateway_setup_hint"],
+                json!(true),
+                "{run:?}: {viewed}"
+            );
+            assert!(
+                environment["setup_hint"]
+                    .as_str()
+                    .is_some_and(|hint| hint.contains("HERMES_LIVE_SECRET_KEY_FIXTURE")),
+                "{run:?}: {viewed}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_interactive_turn_invokes_the_bound_secret_callback() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = context(directory.path());
+        write_skill(&ctx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_run = Arc::clone(&calls);
+        ctx.secret_capture = Some(Arc::new(move |entry: &hermes_skills::RequiredEnvEntry| {
+            assert_eq!(entry.name, "HERMES_LIVE_SECRET_KEY_FIXTURE");
+            calls_for_run.fetch_add(1, Ordering::SeqCst);
+            Some("captured-secret-value-314159".to_owned())
+        }));
+        let viewed = payload(
+            SkillViewTool::new()
+                .execute(json!({"name": "needs-key"}), &ctx)
+                .await,
+        );
+        let environment = &viewed["required_environment"];
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{viewed}");
+        assert_eq!(environment["prompted"], json!(true), "{viewed}");
+        assert_eq!(environment["missing_names"], json!([]), "{viewed}");
+        assert_eq!(environment["gateway_setup_hint"], json!(false), "{viewed}");
+        assert_eq!(
+            ctx.secrets
+                .get("HERMES_LIVE_SECRET_KEY_FIXTURE")
+                .as_ref()
+                .map(|value| value.as_str()),
+            Some("captured-secret-value-314159"),
+            "the captured value is stored in the shared secret scope"
+        );
+
+        // The next skill load reads the stored value through the same lookup
+        // path, so it no longer reports the variable as missing and never
+        // asks for it again. A fresh session id avoids the per-session view
+        // dedup stub while keeping the same secret scope.
+        ctx.session_id = SessionId::generate();
+        let again = payload(
+            SkillViewTool::new()
+                .execute(json!({"name": "needs-key"}), &ctx)
+                .await,
+        );
+        assert_eq!(
+            again["required_environment"]["missing_names"],
+            json!([]),
+            "{again}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{again}");
     }
 }

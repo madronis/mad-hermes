@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+use std::time::Instant;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_core::{
     AgentEvent, ApprovalChoice, HermesError, SecretScope, SessionId, SessionMetadata, ThemeName,
@@ -14,6 +17,9 @@ use time::OffsetDateTime;
 use crate::reasoning::{
     LeadingReasoningTracker, split_reasoning, starts_with_partial_opening_tag,
     visible_junction_opens_reasoning, visible_stream_projection,
+};
+use crate::schedule_card::{
+    SuggestionKey, SuggestionKeyGate, SuggestionKeyRoute, typing_past_suggestion, writing_past_card,
 };
 use crate::theme::Palette;
 
@@ -188,6 +194,8 @@ pub enum ModalKind {
         reason: String,
         /// Selected choice: once, session, or deny (zero through two; defaults to deny).
         selected: usize,
+        /// A job suggestion the person may dismiss by typing a message.
+        optional: bool,
     },
     /// Searchable slash-command picker.
     CommandPalette {
@@ -408,6 +416,12 @@ pub struct AppState {
     pub should_quit: bool,
     /// Superseded approval call identifiers awaiting an explicit deny reply.
     pending_denials: Vec<String>,
+    /// Routes keys typed over an optional job-suggestion card.
+    approval_key_gate: SuggestionKeyGate,
+    /// Monotonic origin for the suggestion gate's repeat-Enter window.
+    approval_clock_origin: Instant,
+    /// Prompts queued to run after the active turn ends.
+    pending_next_prompts: VecDeque<String>,
 }
 
 /// Convenience alias for [`AppState`] for callers referring to `TuiState`.
@@ -460,7 +474,28 @@ impl AppState {
             status_banner: None,
             should_quit: false,
             pending_denials: Vec::new(),
+            approval_key_gate: SuggestionKeyGate::new(),
+            approval_clock_origin: Instant::now(),
+            pending_next_prompts: VecDeque::new(),
         }
+    }
+
+    /// Queue a prompt to submit once the active turn ends.
+    pub fn queue_next_prompt(&mut self, prompt: String) {
+        if !prompt.trim().is_empty() {
+            self.pending_next_prompts.push_back(prompt);
+        }
+    }
+
+    /// Take the oldest prompt queued for after the active turn.
+    pub fn take_next_prompt(&mut self) -> Option<String> {
+        self.pending_next_prompts.pop_front()
+    }
+
+    /// Whether any prompt is queued for after the active turn.
+    #[must_use]
+    pub fn has_queued_next_prompt(&self) -> bool {
+        !self.pending_next_prompts.is_empty()
     }
 
     /// Attaches a loaded translation catalog to this state.
@@ -736,6 +771,7 @@ impl AppState {
                 command_preview,
                 risk,
                 reason,
+                optional,
             } => {
                 let command_preview = redact_and_sanitize_inline(&command_preview);
                 let reason = redact_and_sanitize_inline(&reason);
@@ -747,6 +783,7 @@ impl AppState {
                     let previous = previous.clone();
                     self.queue_approval_denial(previous);
                 }
+                self.approval_key_gate = SuggestionKeyGate::new();
                 self.modal = ModalKind::Approval {
                     call_id,
                     tool,
@@ -754,6 +791,7 @@ impl AppState {
                     reason,
                     risk: parse_risk_level(&risk),
                     selected: DEFAULT_APPROVAL_SELECTION,
+                    optional,
                 };
             }
             AgentEvent::SessionSwitched {
@@ -777,6 +815,7 @@ impl AppState {
                 self.is_busy = false;
                 self.scroll_offset = 0;
                 self.auto_follow = true;
+                self.pending_next_prompts.clear();
             }
             AgentEvent::ReplySegmentSealed { .. } => {
                 self.commit_streaming(None);
@@ -1077,36 +1116,11 @@ impl AppState {
                 None
             }
             ModalKind::Approval {
-                call_id, selected, ..
-            } => match key.code {
-                KeyCode::Left | KeyCode::Up => {
-                    self.set_approval_selection(previous_selection(selected, 3));
-                    None
-                }
-                KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
-                    self.set_approval_selection(next_selection(selected, 3));
-                    None
-                }
-                KeyCode::Enter => {
-                    let choice = match selected {
-                        0 => ApprovalChoice::ApproveOnce,
-                        1 => ApprovalChoice::ApproveSession,
-                        _ => ApprovalChoice::Deny,
-                    };
-                    self.modal = ModalKind::None;
-                    Some(UiAction::ApprovalDecision { call_id, choice })
-                }
-                KeyCode::Char('1') => {
-                    Some(self.decide_approval(call_id, ApprovalChoice::ApproveOnce))
-                }
-                KeyCode::Char('2') => {
-                    Some(self.decide_approval(call_id, ApprovalChoice::ApproveSession))
-                }
-                KeyCode::Esc | KeyCode::Char('3') => {
-                    Some(self.decide_approval(call_id, ApprovalChoice::Deny))
-                }
-                _ => None,
-            },
+                call_id,
+                selected,
+                optional,
+                ..
+            } => self.handle_approval_modal_key(key, call_id, selected, optional),
             ModalKind::CommandPalette { query, selected } => match key.code {
                 KeyCode::Esc => {
                     self.modal = ModalKind::None;
@@ -1197,6 +1211,111 @@ impl AppState {
     fn set_approval_selection(&mut self, selection: usize) {
         if let ModalKind::Approval { selected, .. } = &mut self.modal {
             *selected = selection;
+        }
+    }
+
+    fn handle_approval_modal_key(
+        &mut self,
+        key: KeyEvent,
+        call_id: String,
+        selected: usize,
+        optional: bool,
+    ) -> Option<UiAction> {
+        if optional {
+            let now_ms =
+                u64::try_from(self.approval_clock_origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let key_text = match key.code {
+                KeyCode::Char(ch) => ch.to_string(),
+                _ => String::new(),
+            };
+            let suggestion = SuggestionKey {
+                text: &key_text,
+                enter: matches!(key.code, KeyCode::Enter),
+                ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+                meta: key.modifiers.contains(KeyModifiers::ALT),
+                escape: matches!(key.code, KeyCode::Esc),
+            };
+            let composing = !self.composer.is_empty();
+            let route = if writing_past_card(optional, composing)
+                && !matches!(key.code, KeyCode::Esc)
+                && matches!(
+                    key.code,
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Enter
+                ) {
+                SuggestionKeyRoute::Composer
+            } else {
+                self.approval_key_gate
+                    .route(optional, suggestion, false, now_ms)
+            };
+            match route {
+                SuggestionKeyRoute::Ignore => return None,
+                SuggestionKeyRoute::Composer => match key.code {
+                    KeyCode::Enter => {
+                        let composed = self.composer.trim().to_owned();
+                        if !composed.is_empty()
+                            && typing_past_suggestion(optional, true, false, &composed)
+                        {
+                            match self.submit_composer() {
+                                Some(UiAction::SubmitPrompt(prompt)) => {
+                                    self.queue_next_prompt(prompt);
+                                    self.approval_key_gate.writing_ended(now_ms);
+                                    return Some(
+                                        self.decide_approval(call_id, ApprovalChoice::Deny),
+                                    );
+                                }
+                                Some(action) => return Some(action),
+                                None => {}
+                            }
+                        }
+                        return None;
+                    }
+                    KeyCode::Char(ch)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        self.composer.push(ch);
+                        self.history_index = None;
+                        self.refresh_slash_suggestions();
+                        return None;
+                    }
+                    KeyCode::Backspace => {
+                        let _ = self.composer.pop();
+                        self.history_index = None;
+                        self.refresh_slash_suggestions();
+                        return None;
+                    }
+                    _ => return None,
+                },
+                SuggestionKeyRoute::Card => {}
+            }
+        }
+        match key.code {
+            KeyCode::Left | KeyCode::Up => {
+                self.set_approval_selection(previous_selection(selected, 3));
+                None
+            }
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
+                self.set_approval_selection(next_selection(selected, 3));
+                None
+            }
+            KeyCode::Enter => {
+                let choice = match selected {
+                    0 => ApprovalChoice::ApproveOnce,
+                    1 => ApprovalChoice::ApproveSession,
+                    _ => ApprovalChoice::Deny,
+                };
+                self.modal = ModalKind::None;
+                Some(UiAction::ApprovalDecision { call_id, choice })
+            }
+            KeyCode::Char('1') => Some(self.decide_approval(call_id, ApprovalChoice::ApproveOnce)),
+            KeyCode::Char('2') => {
+                Some(self.decide_approval(call_id, ApprovalChoice::ApproveSession))
+            }
+            KeyCode::Esc | KeyCode::Char('3') => {
+                Some(self.decide_approval(call_id, ApprovalChoice::Deny))
+            }
+            _ => None,
         }
     }
 
@@ -2758,6 +2877,7 @@ mod tests {
         state.apply_agent_event(AgentEvent::ApprovalRequested {
             call_id: "call-2".to_owned(),
             tool: "terminal".to_owned(),
+            optional: false,
             command_preview: format!("rm {split_secret}\x1b]52;c;z\x07\u{9b}\r\n--force"),
             risk: "high".to_owned(),
             reason: format!("why {split_secret}\u{202E}\u{9b}\r\n"),
@@ -2798,5 +2918,34 @@ mod tests {
         let mut unscoped = test_state();
         unscoped.set_session_title(&format!("chat about {secret} settings"));
         assert!(unscoped.session_title.contains(secret), "{unscoped:?}");
+    }
+
+    #[test]
+    fn typing_over_an_optional_card_routes_to_the_composer_and_never_approves() {
+        let mut state = test_state();
+        state.apply_agent_event(AgentEvent::ApprovalRequested {
+            call_id: "optional-card".to_owned(),
+            tool: "cronjob".to_owned(),
+            command_preview: "schedule".to_owned(),
+            risk: "medium".to_owned(),
+            reason: "routine offer".to_owned(),
+            optional: true,
+        });
+        for ch in ['w', 'h', 'a', 't', ' ', '1'] {
+            let action = state.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            assert_eq!(action, None);
+        }
+        assert_eq!(state.composer, "what 1");
+        assert!(matches!(state.modal, ModalKind::Approval { .. }));
+        let action = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            action,
+            Some(UiAction::ApprovalDecision {
+                call_id: "optional-card".to_owned(),
+                choice: ApprovalChoice::Deny,
+            })
+        );
+        assert_eq!(state.modal, ModalKind::None);
+        assert_eq!(state.take_next_prompt().as_deref(), Some("what 1"));
     }
 }

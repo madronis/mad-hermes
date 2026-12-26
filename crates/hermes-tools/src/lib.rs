@@ -56,6 +56,8 @@ pub use trait_def::*;
 pub use vision::*;
 pub use web_tools::*;
 
+pub use hermes_cron::{RoutineOfferLedger, RoutineOfferState, shared_routine_offer_ledger};
+
 use std::io::Write;
 use std::sync::Arc;
 
@@ -184,6 +186,8 @@ mod tests {
             delegation_depth: 0,
             max_delegation_depth: 2,
             subagent_runner: None,
+            secret_prompt_run: hermes_skills::SecretPromptRun::default(),
+            secret_capture: None,
         }
     }
 

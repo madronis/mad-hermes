@@ -35,6 +35,7 @@ pub mod listing;
 pub mod pending_preview;
 pub mod registry;
 pub mod revoked;
+pub mod secret_prompt;
 pub mod stat_cache;
 pub mod view_dedup;
 pub mod warmup;
@@ -81,6 +82,10 @@ pub use revoked::{
     installed_notices, load_refusal, parse_feed_bytes, policy_source_id, read_feed_file,
     read_lock_records, resolve_install_dir, resolve_install_path, revocations_for_home,
     save_feed_bytes, saved_feed_path, source_repos, strip_utf8_bom,
+};
+pub use secret_prompt::{
+    RequiredEnvCapture, RequiredEnvEntry, SECRET_PROMPT_TIMEOUT_S, SecretPromptRun,
+    binds_turn_secret_callback, capture_required_environment_variables, no_user_can_answer,
 };
 pub use stat_cache::{
     DEVICE_VERDICTS_MAX, DeclaredNameStatCache, FileStamp, FilesystemTypeResolver,

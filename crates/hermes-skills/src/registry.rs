@@ -2160,6 +2160,21 @@ impl SkillManager {
         Ok((frontmatter::parse_offer_gates(&raw), digest))
     }
 
+    /// Parse the required environment variables this skill declares in its
+    /// `required_environment_variables` frontmatter list.
+    ///
+    /// # Errors
+    ///
+    /// Returns a read or parse error when the backing document cannot be read
+    /// or its frontmatter is malformed.
+    pub fn required_environment_variables(
+        &self,
+        record: &SkillRecord,
+    ) -> HermesResult<Vec<crate::secret_prompt::RequiredEnvEntry>> {
+        let (raw, _) = self.read_raw_with_signature(record)?;
+        crate::frontmatter::parse_required_environment_variables(&raw)
+    }
+
     /// Environment-gate tags declared by a discovered skill's document,
     /// together with the SHA-256 digest of the exact bytes the tags were
     /// extracted from.

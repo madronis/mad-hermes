@@ -632,6 +632,8 @@ fn tool_context(root: &Path) -> ToolContext {
         delegation_depth: 0,
         max_delegation_depth: 2,
         subagent_runner: None,
+        secret_prompt_run: hermes_skills::SecretPromptRun::Interactive,
+        secret_capture: None,
     }
 }
 
