@@ -1507,6 +1507,7 @@ pub(crate) struct TurnUsageState {
     anchor: Option<UsageAnchor>,
     last_prompt_tokens: u64,
     last_real_prompt_tokens: u64,
+    response_since_compaction: bool,
 }
 
 impl TurnUsageState {
@@ -1516,10 +1517,12 @@ impl TurnUsageState {
             anchor,
             last_prompt_tokens: prompt_tokens,
             last_real_prompt_tokens: prompt_tokens,
+            response_since_compaction: false,
         }
     }
 
     fn note_response(&mut self, usage: TokenUsage) {
+        self.response_since_compaction = true;
         self.last_prompt_tokens = usage.input_tokens;
         if usage.input_tokens > 0 {
             self.last_real_prompt_tokens = usage.input_tokens;
@@ -6663,14 +6666,20 @@ impl AIAgent {
         let _ = self.settle_compaction_turn(session_id, &turn);
     }
 
-    fn compaction_awaits_real_usage(&self, session_id: &SessionId, hard_limit: bool) -> bool {
+    fn compaction_gate(&self, session_id: &SessionId, hard_limit: bool) -> HygieneGate {
         let mut states = match self.compaction_verdicts.lock() {
             Ok(states) => states,
             Err(poisoned) => poisoned.into_inner(),
         };
         states
             .get_mut(session_id)
-            .is_some_and(|verdict| verdict.hygiene_gate(hard_limit) != HygieneGate::Evaluate)
+            .map_or(HygieneGate::Evaluate, |verdict| {
+                verdict.hygiene_gate(hard_limit)
+            })
+    }
+
+    fn compaction_awaits_real_usage(&self, session_id: &SessionId, hard_limit: bool) -> bool {
+        self.compaction_gate(session_id, hard_limit) != HygieneGate::Evaluate
     }
 
     /// Return the session's concrete prepared-compaction state. The handle is
@@ -6988,6 +6997,7 @@ impl AIAgent {
             session_id, &snapshot, outcome, messages, compressed, &lease,
         )?;
         if committed {
+            usage.response_since_compaction = false;
             self.set_usage_anchor(session_id, usage, None, false);
         }
         if committed
@@ -7195,7 +7205,15 @@ impl AIAgent {
         let request_messages = projection_model_messages(messages, turn_start, model_user_input);
         let hard_limit =
             compressor.estimated_tokens(&request_messages) >= self.config.context_window;
-        if self.compaction_awaits_real_usage(session_id, hard_limit) {
+        // A response after the latest summary unblocks only this running turn.
+        // The durable verdict still settles at turn end, so a later failure
+        // cannot consume the wait with a stale or unconfirmed reading.
+        let compaction_blocked = match self.compaction_gate(session_id, hard_limit) {
+            HygieneGate::AwaitingUsage => !usage.response_since_compaction,
+            HygieneGate::Evaluate => false,
+            HygieneGate::IneffectiveCompaction => true,
+        };
+        if compaction_blocked {
             return Ok(None);
         }
         let model_anchored_reading = usage
@@ -7417,6 +7435,7 @@ impl AIAgent {
         *messages = outcome.messages;
         if did_compress {
             *compressed = true;
+            self.rekey_routine_offer_budget_for_compression(session_id);
             self.note_compaction_boundary(session_id);
             self.emit_for_session(
                 session_id,
@@ -15011,6 +15030,7 @@ mod tests {
         config.compression.keep_recent_turns = 1;
         let (agent, _directory) = agent_with_tools(config, ToolRegistry::new(), Vec::new());
         let source = agent.new_session("routine-rotation-source", "cli").unwrap();
+        agent.store.stop_session(&source.id, "compression").unwrap();
         let target = agent
             .create_session_with_parent("routine-rotation-target", "cli", Some(source.id.clone()))
             .unwrap();
@@ -21878,6 +21898,7 @@ mod tests {
             anchor: None,
             last_prompt_tokens: 900,
             last_real_prompt_tokens: 0,
+            response_since_compaction: false,
         };
         speculative.note_projection_committed(100);
         assert_eq!(speculative.last_prompt_tokens, 0);
@@ -21887,6 +21908,7 @@ mod tests {
             anchor: None,
             last_prompt_tokens: 1_000,
             last_real_prompt_tokens: 1_000,
+            response_since_compaction: false,
         };
         real.note_projection_committed(300);
         assert_eq!(real.last_prompt_tokens, 700);
@@ -22243,6 +22265,7 @@ mod tests {
             anchor: None,
             last_prompt_tokens: 20_000,
             last_real_prompt_tokens: 20_000,
+            response_since_compaction: false,
         };
         let mut compressed = false;
 
