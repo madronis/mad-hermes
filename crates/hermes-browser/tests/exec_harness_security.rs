@@ -52,6 +52,7 @@ fn context(root: &Path, call_id: Option<&str>) -> ToolContext {
         )),
         session_id: SessionId::generate(),
         call_id: call_id.map(str::to_owned),
+        cancel_rx: None,
         secrets: Arc::new(SecretScope::in_memory()),
         delegation_depth: 0,
         max_delegation_depth: 2,

@@ -2325,6 +2325,7 @@ mod tests {
         let home = HermesHome::new(root, "default").unwrap();
         ToolContext {
             call_id: None,
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: PathPolicy::new(root).unwrap(),
             approval: ApprovalEngine::new(ApprovalConfig {

@@ -79,6 +79,7 @@ fn context(root: &Path) -> ToolContext {
     let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
     ToolContext {
         call_id: Some("dialog-parity-call".to_owned()),
+        cancel_rx: None,
         workspace_root: root.to_path_buf(),
         path_policy: PathPolicy::new(root).unwrap(),
         approval: hermes_security::ApprovalEngine::new(ApprovalConfig {

@@ -3399,6 +3399,7 @@ mod tests {
         let terminal: Arc<dyn TerminalBackend> = Arc::new(LocalTerminal::new(root.to_path_buf()));
         ToolContext {
             call_id: Some("browser-tools-test".to_owned()),
+            cancel_rx: None,
             workspace_root: root.to_path_buf(),
             path_policy: PathPolicy::new(root).unwrap(),
             approval: ApprovalEngine::new(ApprovalConfig {
