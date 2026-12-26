@@ -321,9 +321,9 @@ where
 ///
 /// The returned entries carry archive-relative paths and validated host paths,
 /// sorted for deterministic archives; callers open each file only when they
-/// need its bytes. Symlinked result files and profiles are skipped; a
-/// symlinked result directory fails closed. A per-file cap keeps one oversized
-/// result from exhausting memory while planning the archive.
+/// need its bytes. One session directory is accepted below `pruned`. Linked
+/// result files and profiles are skipped; a linked result directory fails
+/// closed. A per-file cap keeps one oversized result from exhausting memory.
 pub(crate) fn collect_saved_results(root: &Path) -> HermesResult<Vec<SavedResultFile>> {
     let root = canonical_home_root(root)?;
     let mut collected = Vec::new();
@@ -359,46 +359,73 @@ pub(crate) fn collect_saved_results(root: &Path) -> HermesResult<Vec<SavedResult
             if !metadata.is_dir() {
                 continue;
             }
-            for entry in fs::read_dir(&directory)? {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
-                if file_type.is_symlink() || !file_type.is_file() {
-                    continue;
-                }
-                let raw_name = entry.file_name();
-                let Some(name) = raw_name.to_str() else {
-                    continue;
-                };
-                if !is_safe_component(name) {
-                    continue;
-                }
-                let path = entry.path();
-                let Some((_file, opened)) =
-                    hermes_core::paths::open_regular_nofollow(&path, "saved tool result", false)?
-                else {
-                    continue;
-                };
-                if opened.len() > u64::try_from(MAX_SAVED_RESULT_BYTES).unwrap_or(u64::MAX) {
-                    return Err(HermesError::Validation(format!(
-                        "saved tool result '{}' exceeds the {MAX_SAVED_RESULT_BYTES}-byte cap",
-                        path.display()
-                    )));
-                }
-                let rel = if prefix.is_empty() {
-                    format!("{CACHE_DIR}/{subdir}/{name}")
-                } else {
-                    format!("{prefix}/{CACHE_DIR}/{subdir}/{name}")
-                };
-                collected.push(SavedResultFile {
-                    rel,
-                    path,
-                    len: opened.len(),
-                });
-            }
+            let archive_prefix = if prefix.is_empty() {
+                format!("{CACHE_DIR}/{subdir}")
+            } else {
+                format!("{prefix}/{CACHE_DIR}/{subdir}")
+            };
+            collect_saved_result_entries(
+                &directory,
+                &archive_prefix,
+                subdir == "pruned",
+                &mut collected,
+            )?;
         }
     }
     collected.sort_by_key(|file| file.rel.clone());
     Ok(collected)
+}
+
+/// Collect regular files below one saved-result directory, with at most one
+/// session level below `pruned`. Directory entries are never followed as links.
+fn collect_saved_result_entries(
+    directory: &Path,
+    archive_prefix: &str,
+    allow_session: bool,
+    collected: &mut Vec<SavedResultFile>,
+) -> HermesResult<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            continue;
+        };
+        if !is_safe_component(name) {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            if allow_session {
+                let nested_relative = format!("{archive_prefix}/{name}");
+                collect_saved_result_entries(&path, &nested_relative, false, collected)?;
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some((_file, opened)) =
+            hermes_core::paths::open_regular_nofollow(&path, "saved tool result", false)?
+        else {
+            continue;
+        };
+        if opened.len() > u64::try_from(MAX_SAVED_RESULT_BYTES).unwrap_or(u64::MAX) {
+            return Err(HermesError::Validation(format!(
+                "saved tool result '{}' exceeds the {MAX_SAVED_RESULT_BYTES}-byte cap",
+                path.display()
+            )));
+        }
+        collected.push(SavedResultFile {
+            rel: format!("{archive_prefix}/{name}"),
+            path,
+            len: opened.len(),
+        });
+    }
+    Ok(())
 }
 
 /// Whether a path is inside one of the kept cache subdirectories.
@@ -455,8 +482,17 @@ fn is_saved_result_target(target: &Path) -> bool {
     };
     let parent_name = parent.file_name().and_then(|name| name.to_str());
     let grandparent_name = grandparent.file_name().and_then(|name| name.to_str());
-    parent_name.is_some_and(|name| SAVED_TOOL_RESULTS.contains(&name))
+    if parent_name.is_some_and(|name| SAVED_TOOL_RESULTS.contains(&name))
         && grandparent_name == Some(CACHE_DIR)
+    {
+        return true;
+    }
+    grandparent_name == Some("pruned")
+        && grandparent
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some(CACHE_DIR)
 }
 
 /// Resolve and validate the home root shared by restore and collection.
@@ -843,6 +879,10 @@ mod tests {
             ("cache/spillover/call_1_0123456789abcdef.txt", "root spill"),
             ("cache/pruned/s1_0123456789abcdef.json", "root pruned"),
             (
+                "cache/pruned/session-a/s3_0123456789abcdef.txt",
+                "session pruned",
+            ),
+            (
                 "profiles/sage/cache/pruned/s2_0123456789abcdef.txt",
                 "profile pruned",
             ),
@@ -862,7 +902,7 @@ mod tests {
                 (file.rel.as_str(), content)
             })
             .collect();
-        assert_eq!(by_rel.len(), 3);
+        assert_eq!(by_rel.len(), 4);
         assert_eq!(
             by_rel
                 .get("cache/spillover/call_1_0123456789abcdef.txt")
@@ -874,6 +914,12 @@ mod tests {
                 .get("cache/pruned/s1_0123456789abcdef.json")
                 .map(Vec::as_slice),
             Some(&b"root pruned"[..])
+        );
+        assert_eq!(
+            by_rel
+                .get("cache/pruned/session-a/s3_0123456789abcdef.txt")
+                .map(Vec::as_slice),
+            Some(&b"session pruned"[..])
         );
         assert_eq!(
             by_rel
@@ -1142,6 +1188,9 @@ mod tests {
         )));
         assert!(!restore_requires_flush(std::path::Path::new(
             "profiles/sage/cache/spillover/call_1_0123456789abcdef.txt"
+        )));
+        assert!(!restore_requires_flush(std::path::Path::new(
+            "cache/pruned/session-a/s1_0123456789abcdef.txt"
         )));
         assert!(restore_requires_flush(std::path::Path::new("config.yaml")));
         assert!(restore_requires_flush(std::path::Path::new(

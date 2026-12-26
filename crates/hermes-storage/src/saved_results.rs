@@ -20,12 +20,16 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use hermes_core::HermesResult;
+use hermes_core::{HermesError, HermesHome, HermesResult, SessionId};
 
 /// Cache subdirectories under a home root that hold full tool outputs named by `state.db` rows.
 pub const SAVED_TOOL_RESULTS: [&str; 2] = ["spillover", "pruned"];
 /// Directory holding saved result subdirectories below a home root.
 const CACHE_DIR: &str = "cache";
+/// Directory holding archived tool results replaced by projection.
+const PRUNED_DIR: &str = "pruned";
+/// Maximum bytes of the readable session prefix retained in its directory name.
+const SESSION_DIRECTORY_PREFIX_BYTES: usize = 32;
 /// Hex characters of the content digest carried by a saved result's name.
 const RESULT_DIGEST_HEX_LEN: usize = 16;
 /// Hex characters of the optional retry suffix a repeated save appends.
@@ -33,10 +37,64 @@ const RETRY_DIGEST_HEX_LEN: usize = 32;
 /// Extensions a saved result may carry.
 const RESULT_EXTENSIONS: [&str; 2] = ["txt", "json"];
 
+/// Return the session-scoped directory used for recoverable projection archives.
+#[must_use]
+pub fn projection_archive_dir(home: &Path, session_id: &SessionId) -> PathBuf {
+    let mut prefix: String = session_id
+        .as_str()
+        .bytes()
+        .take(SESSION_DIRECTORY_PREFIX_BYTES)
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                char::from(byte)
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if prefix.is_empty() || prefix.starts_with('-') {
+        prefix.insert(0, 's');
+    }
+    let digest = Sha256::digest(session_id.as_str().as_bytes());
+    let suffix = decode_hex_prefix(digest.as_slice());
+    home.join(CACHE_DIR)
+        .join(PRUNED_DIR)
+        .join(format!("{prefix}-{suffix}"))
+}
+
+/// Remove one session's projection archives without traversing linked directories.
+///
+/// Missing path components are already clean. A linked or non-directory path
+/// component refuses deletion so session removal cannot cross its archive root.
+pub fn delete_session_projection_archives(
+    home: &HermesHome,
+    session_id: &SessionId,
+) -> HermesResult<()> {
+    let cache = home.cache_dir();
+    let pruned = cache.join(PRUNED_DIR);
+    let archive = projection_archive_dir(home.root(), session_id);
+    for directory in [home.root().to_path_buf(), cache, pruned, archive.clone()] {
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(HermesError::Security(
+                        "projection archive path must contain only plain directories".to_owned(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // `remove_dir_all` unlinks nested symbolic links instead of following them.
+    fs::remove_dir_all(archive)?;
+    Ok(())
+}
+
 /// A saved tool result pointer parsed from a transcript path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedResultPointer {
-    /// Home-relative path, `cache/<subdir>/<file>`, with `/` separators.
+    /// Home-relative path, optionally with a projection session component.
     pub relative: String,
     /// Lowercase digest recorded in the filename.
     pub digest: String,
@@ -106,8 +164,8 @@ pub fn open_relocated_saved_result(
 /// Parse the saved-result path out of a transcript pointer, if it carries one.
 ///
 /// Both separator styles are accepted, and the `cache/` segment may follow an
-/// older home's absolute prefix. Anything that does not end in a
-/// `cache/{spillover,pruned}/<name>_<digest>.<txt|json>` member is refused.
+/// older home's absolute prefix. Pruned results may additionally carry one
+/// session directory between the saved-result subdirectory and the file.
 #[must_use]
 pub fn saved_result_pointer(pointer: &Path) -> Option<SavedResultPointer> {
     let text = pointer.to_str()?;
@@ -126,15 +184,21 @@ pub fn saved_result_pointer(pointer: &Path) -> Option<SavedResultPointer> {
     None
 }
 
-/// Parse one already-normalized `cache/<subdir>/<file>` member.
+/// Parse one normalized saved-result member with an optional projection session.
 fn parse_saved_result_relative(relative: &str) -> Option<SavedResultPointer> {
     let rest = relative.strip_prefix("cache/")?;
-    let (subdir, file) = rest.split_once('/')?;
-    if !SAVED_TOOL_RESULTS.contains(&subdir)
-        || file.is_empty()
-        || file.contains('/')
-        || !file.bytes().all(is_result_filename_char)
-    {
+    let mut parts = rest.split('/');
+    let subdir = parts.next()?;
+    let first = parts.next()?;
+    let second = parts.next();
+    let (session, file) = match (second, parts.next()) {
+        (Some(file), None) if subdir == PRUNED_DIR && is_result_component(first) => {
+            (Some(first), file)
+        }
+        (None, None) => (None, first),
+        _ => return None,
+    };
+    if !SAVED_TOOL_RESULTS.contains(&subdir) || !is_result_component(file) {
         return None;
     }
     let (stem, extension) = file.rsplit_once('.')?;
@@ -142,8 +206,12 @@ fn parse_saved_result_relative(relative: &str) -> Option<SavedResultPointer> {
         return None;
     }
     let digest = digest_from_stem(stem)?;
+    let relative = session.map_or_else(
+        || format!("{CACHE_DIR}/{subdir}/{file}"),
+        |session| format!("{CACHE_DIR}/{subdir}/{session}/{file}"),
+    );
     Some(SavedResultPointer {
-        relative: format!("{CACHE_DIR}/{subdir}/{file}"),
+        relative,
         digest: digest.to_owned(),
     })
 }
@@ -164,6 +232,11 @@ fn is_lower_hex(value: &str, length: usize) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+/// Whether a saved-result or session component is nonempty and filename-safe.
+fn is_result_component(value: &str) -> bool {
+    !value.is_empty() && !matches!(value, "." | "..") && value.bytes().all(is_result_filename_char)
 }
 
 /// Characters a saved result filename may contain before its extension.
@@ -192,34 +265,39 @@ fn content_digest(content: &[u8]) -> String {
 
 /// Validate every relocated component, then return the canonical candidate path.
 ///
-/// `home`, `cache`, the saved-result subdirectory, and the leaf file are all
-/// checked with `symlink_metadata`; a symlinked ancestor is refused before the
-/// candidate is hashed or opened. The canonical candidate must also stay under
-/// the canonical home root.
+/// `home`, every directory below it, and the leaf file are checked with
+/// `symlink_metadata`; a linked ancestor is refused before the candidate is
+/// hashed or opened. The canonical candidate must stay under the canonical home.
 fn validate_relocated_candidate(home: &Path, relative: &str) -> Option<PathBuf> {
-    let mut parts = relative.split('/');
-    let cache = parts.next()?;
-    let subdir = parts.next()?;
-    let leaf = parts.next()?;
-    if parts.next().is_some()
-        || cache != CACHE_DIR
-        || !SAVED_TOOL_RESULTS.contains(&subdir)
-        || leaf.is_empty()
-    {
+    let parts: Vec<_> = relative.split('/').collect();
+    let valid_shape = match parts.as_slice() {
+        [cache, subdir, file] => {
+            *cache == CACHE_DIR && SAVED_TOOL_RESULTS.contains(subdir) && is_result_component(file)
+        }
+        [cache, subdir, session, file] => {
+            *cache == CACHE_DIR
+                && *subdir == PRUNED_DIR
+                && is_result_component(session)
+                && is_result_component(file)
+        }
+        _ => false,
+    };
+    if !valid_shape {
         return None;
     }
     let home_meta = fs::symlink_metadata(home).ok()?;
     if home_meta.file_type().is_symlink() || !home_meta.is_dir() {
         return None;
     }
+    let part_count = parts.len();
     let mut candidate = home.to_path_buf();
-    for (index, part) in [cache, subdir, leaf].into_iter().enumerate() {
+    for (index, part) in parts.into_iter().enumerate() {
         candidate.push(part);
         let metadata = fs::symlink_metadata(&candidate).ok()?;
         if metadata.file_type().is_symlink() {
             return None;
         }
-        let valid = if index + 1 == 3 {
+        let valid = if index + 1 == part_count {
             metadata.is_file()
         } else {
             metadata.is_dir()
@@ -320,9 +398,11 @@ mod tests {
     use std::io::Read;
     use std::path::{Path, PathBuf};
 
+    use hermes_core::SessionId;
+
     use super::{
         content_digest, content_named_filename, current_archive_path, open_relocated_saved_result,
-        saved_result_pointer,
+        projection_archive_dir, saved_result_pointer,
     };
 
     fn digest_of(content: &[u8]) -> String {
@@ -436,6 +516,31 @@ mod tests {
             assert_eq!(found, std::fs::canonicalize(new.join(&relative)).unwrap());
             assert_eq!(std::fs::read_to_string(found).unwrap(), body);
         }
+    }
+
+    #[test]
+    fn a_session_scoped_projection_result_reads_back_after_a_home_move() {
+        let base = tempfile::tempdir().unwrap();
+        let old = base.path().join("old-home");
+        let new = base.path().join("new-home");
+        let body = b"projection output\n";
+        let name = content_named_filename("tool-result-1.txt", body);
+        let session = SessionId("projection/session".to_owned());
+        let relative = projection_archive_dir(Path::new(""), &session)
+            .join(&name)
+            .to_string_lossy()
+            .into_owned();
+        let path = old.join(&relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        let pointer = path.clone();
+
+        let parsed = saved_result_pointer(&pointer).unwrap();
+        assert_eq!(parsed.relative, relative);
+        std::fs::rename(&old, &new).unwrap();
+        let found = current_archive_path(&pointer, &pointer, &new);
+        assert_eq!(found, std::fs::canonicalize(new.join(&relative)).unwrap());
+        assert_eq!(std::fs::read(found).unwrap(), body);
     }
 
     #[test]

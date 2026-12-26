@@ -2172,6 +2172,65 @@ impl StateStore {
         Ok(())
     }
 
+    /// Read and decode the provider-usage anchor stored for a session.
+    ///
+    /// Missing sessions and null anchors both read as `None`. Malformed stored
+    /// JSON is a storage error so the agent can explicitly fail closed to an
+    /// unanchored reading instead of trusting partial state.
+    pub fn session_usage_anchor(&self, id: &SessionId) -> HermesResult<Option<serde_json::Value>> {
+        let connection = self.lock()?;
+        let stored = connection
+            .query_row(
+                "SELECT usage_anchor FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .storage()?
+            .flatten();
+        stored
+            .map(|raw| {
+                serde_json::from_str(&raw).map_err(|_| {
+                    HermesError::Storage("session usage anchor contains malformed JSON".to_owned())
+                })
+            })
+            .transpose()
+    }
+
+    /// Persist or clear a session's provider-usage anchor in one statement.
+    ///
+    /// A route is supplied only beside a fresh provider reading. Repricing and
+    /// clearing pass no route, preserving the provider and model that produced
+    /// the stored reading even after a runtime fallback.
+    pub fn persist_usage_anchor(
+        &self,
+        id: &SessionId,
+        anchor: Option<&serde_json::Value>,
+        route: Option<(&str, &str)>,
+    ) -> HermesResult<()> {
+        let encoded = anchor
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        let connection = self.lock()?;
+        let changed = match route {
+            Some((provider, model)) => connection.execute(
+                "UPDATE sessions SET usage_anchor = ?2, provider = ?3, model = ?4 \
+                 WHERE id = ?1",
+                params![id.as_str(), encoded, provider, model],
+            ),
+            None => connection.execute(
+                "UPDATE sessions SET usage_anchor = ?2 WHERE id = ?1",
+                params![id.as_str(), encoded],
+            ),
+        }
+        .storage()?;
+        if changed == 0 {
+            return Err(HermesError::NotFound(format!("session {id}")));
+        }
+        Ok(())
+    }
+
     /// Delete a session and all cascaded messages, FTS rows, and compressions.
     ///
     /// Session-scoped detached-result dedupe rows are removed in the same
@@ -10482,6 +10541,65 @@ mod tests {
 
     use super::isolation_bounds_tests::session;
     use super::*;
+
+    #[test]
+    fn usage_anchor_round_trip_preserves_route_for_repricing_and_clearing() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let id = SessionId("usage-anchor-roundtrip".to_owned());
+        store.create_session(&session(&id.0, None))?;
+        let fresh = serde_json::json!({"prompt_tokens": 120, "base_count": 1});
+        store.persist_usage_anchor(&id, Some(&fresh), Some(("provider-a", "model-a")))?;
+
+        assert_eq!(store.session_usage_anchor(&id)?, Some(fresh));
+        let repriced = serde_json::json!({"prompt_tokens": 80, "base_count": 1});
+        store.persist_usage_anchor(&id, Some(&repriced), None)?;
+        let metadata = store
+            .get_session(&id)?
+            .ok_or_else(|| HermesError::NotFound(id.0.clone()))?;
+        assert_eq!(metadata.provider, "provider-a");
+        assert_eq!(metadata.model, "model-a");
+        assert_eq!(store.session_usage_anchor(&id)?, Some(repriced));
+
+        store.persist_usage_anchor(
+            &id,
+            Some(&serde_json::json!({"prompt_tokens": 40})),
+            Some(("provider-b", "model-b")),
+        )?;
+        let metadata = store
+            .get_session(&id)?
+            .ok_or_else(|| HermesError::NotFound(id.0.clone()))?;
+        assert_eq!(metadata.provider, "provider-b");
+        assert_eq!(metadata.model, "model-b");
+        store.persist_usage_anchor(&id, None, None)?;
+        let metadata = store
+            .get_session(&id)?
+            .ok_or_else(|| HermesError::NotFound(id.0.clone()))?;
+        assert_eq!(metadata.provider, "provider-b");
+        assert_eq!(metadata.model, "model-b");
+        assert_eq!(store.session_usage_anchor(&id)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_usage_anchor_json_is_a_storage_error() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let id = SessionId("usage-anchor-malformed".to_owned());
+        store.create_session(&session(&id.0, None))?;
+        store
+            .with_writer_locked_for_test(|connection| {
+                connection.execute(
+                    "UPDATE sessions SET usage_anchor = ?2 WHERE id = ?1",
+                    params![id.as_str(), "{not-json"],
+                )
+            })?
+            .storage()?;
+
+        assert!(matches!(
+            store.session_usage_anchor(&id),
+            Err(HermesError::Storage(message)) if message.contains("malformed JSON")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn compression_cas_ignores_transient_display_kind() -> HermesResult<()> {

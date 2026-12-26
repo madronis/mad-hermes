@@ -2125,7 +2125,7 @@ mod tests {
             .matching_running_pass(&snapshot, &session_id)
             .expect("running prepared pass");
 
-        fixture.main.push(Ok(response("turn1-done", 100)));
+        fixture.main.push(Ok(response("turn1-done", 10_000)));
         let outcome = run_turn(
             &fixture.agent,
             &session_id,
@@ -2192,7 +2192,7 @@ mod tests {
         let error = run_turn(
             &fixture.agent,
             &session_id,
-            &format!("turn 1 wire unfit {}", "payload ".repeat(5_000)),
+            &format!("turn 1 wire unfit {}", "payload ".repeat(2_000)),
         )
         .await
         .expect_err("wire guard refusal");

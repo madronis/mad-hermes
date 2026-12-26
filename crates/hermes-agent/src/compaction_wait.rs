@@ -199,6 +199,20 @@ impl CompactionVerdict {
         }
     }
 
+    /// Credit a committed projection against the last genuine prompt reading.
+    ///
+    /// The credit is the provider-token reduction from a re-priced usage anchor,
+    /// so the provider-versus-estimate gap remains intact. An absent reading
+    /// stays absent, and a positive reading never becomes zero.
+    pub fn note_projection_committed(&mut self, credit: u64) {
+        if credit == 0 {
+            return;
+        }
+        if let Some(tokens) = self.last_prompt_tokens {
+            self.last_prompt_tokens = Some(tokens.saturating_sub(credit).max(1));
+        }
+    }
+
     /// Feed an accepted response to any engine and consume the host latch.
     pub fn accept_usage(
         &mut self,
@@ -311,6 +325,22 @@ mod tests {
         let mut updates = Vec::new();
         let settlement = verdict.settle_turn(&turn, |usage| updates.push(usage));
         (settlement.usage_less_response, updates)
+    }
+
+    #[test]
+    fn projection_credit_updates_only_a_known_real_reading() {
+        let mut absent = CompactionVerdict::default();
+        absent.note_projection_committed(50);
+        assert_eq!(absent.last_prompt_tokens, None);
+
+        let mut verdict = CompactionVerdict {
+            last_prompt_tokens: Some(100),
+            ..CompactionVerdict::default()
+        };
+        verdict.note_projection_committed(30);
+        assert_eq!(verdict.last_prompt_tokens, Some(70));
+        verdict.note_projection_committed(100);
+        assert_eq!(verdict.last_prompt_tokens, Some(1));
     }
 
     #[test]
