@@ -732,6 +732,44 @@ pub enum StepErrorKind {
 pub trait StepDispatcher: Send + Sync {
     /// Dispatch one preflighted step and return its narrow verdict.
     async fn dispatch(&self, step: &BatchStep) -> Result<StepVerdict, StepErrorKind>;
+
+    /// Dispatch one preflighted step and keep the delivery facts it reported.
+    ///
+    /// The default wraps [`Self::dispatch`] with no metadata, so dispatchers
+    /// that only classify a step keep working. A dispatcher whose action
+    /// reports counts or a `set_value` recommendation overrides this to carry
+    /// those facts into the batch receipt and its follow-up decision.
+    async fn dispatch_outcome(&self, step: &BatchStep) -> Result<StepOutcome, StepErrorKind> {
+        self.dispatch(step).await.map(StepOutcome::from_verdict)
+    }
+}
+
+/// One step's verdict together with the bounded delivery facts it reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepOutcome {
+    /// Narrow outcome classification.
+    pub verdict: StepVerdict,
+    /// Delivery facts such as `requested_chars` and a nested `verdict`.
+    ///
+    /// Dispatchers only place bounded, redacted fields here.
+    pub metadata: Map<String, Value>,
+}
+
+impl StepOutcome {
+    /// Outcome with no delivery facts beyond its verdict.
+    #[must_use]
+    pub fn from_verdict(verdict: StepVerdict) -> Self {
+        Self {
+            verdict,
+            metadata: Map::new(),
+        }
+    }
+
+    /// Outcome carrying the action's bounded delivery facts.
+    #[must_use]
+    pub fn with_metadata(verdict: StepVerdict, metadata: Map<String, Value>) -> Self {
+        Self { verdict, metadata }
+    }
 }
 
 /// Compact, payload-free result for one attempted step.
@@ -760,6 +798,13 @@ pub struct BatchReceipt {
     pub verdict: Option<StepVerdict>,
     /// Bounded error category for a dispatcher failure.
     pub error_kind: Option<StepErrorKind>,
+    /// Delivery facts reported by the last attempted step.
+    ///
+    /// A one-step batch therefore keeps the action's `delivered_chars`,
+    /// `requested_chars`, `code`, and nested recommendation so a missing
+    /// follow-up can tell whether nothing landed. Only bounded, redacted
+    /// fields are kept, and the batch's own `verdict` always wins a collision.
+    pub last_step_metadata: Map<String, Value>,
 }
 
 impl BatchReceipt {
@@ -806,6 +851,13 @@ impl BatchReceipt {
         if let Some(error_kind) = self.error_kind {
             output.insert("error_kind".to_owned(), serde_json::json!(error_kind));
         }
+        for key in ["delivered_chars", "requested_chars", "code", "verdict"] {
+            if let Some(value) = self.last_step_metadata.get(key)
+                && !output.contains_key(key)
+            {
+                output.insert(key.to_owned(), value.clone());
+            }
+        }
         Value::Object(output)
     }
 }
@@ -846,6 +898,7 @@ where
     let batch_deadline = tokio::time::Instant::now() + max_batch_duration;
     let mut completed = 0;
     let mut receipts = Vec::with_capacity(batch.steps.len());
+    let mut last_step_metadata = Map::new();
     for (index, step) in batch.steps.iter().enumerate() {
         let failed_step = index + 1;
         fence
@@ -859,14 +912,17 @@ where
                 failed_step: Some(failed_step),
                 verdict: None,
                 error_kind: Some(StepErrorKind::Timeout),
+                last_step_metadata,
             });
         }
         let step_deadline = std::cmp::min(
             tokio::time::Instant::now() + max_step_duration,
             batch_deadline,
         );
-        match tokio::time::timeout_at(step_deadline, dispatcher.dispatch(step)).await {
-            Ok(Ok(verdict)) => {
+        match tokio::time::timeout_at(step_deadline, dispatcher.dispatch_outcome(step)).await {
+            Ok(Ok(outcome)) => {
+                let verdict = outcome.verdict;
+                last_step_metadata = outcome.metadata;
                 let stopping = verdict.stops_batch();
                 receipts.push(StepReceipt {
                     step: failed_step,
@@ -881,6 +937,7 @@ where
                         failed_step: Some(failed_step),
                         verdict: Some(verdict),
                         error_kind: None,
+                        last_step_metadata,
                     });
                 }
                 completed += 1;
@@ -893,6 +950,7 @@ where
                     failed_step: Some(failed_step),
                     verdict: None,
                     error_kind: Some(error_kind),
+                    last_step_metadata: Map::new(),
                 });
             }
             Err(_) => {
@@ -913,6 +971,7 @@ where
                     failed_step: Some(failed_step),
                     verdict: Some(verdict),
                     error_kind: None,
+                    last_step_metadata: Map::new(),
                 });
             }
         }
@@ -924,6 +983,7 @@ where
         failed_step: None,
         verdict: None,
         error_kind: None,
+        last_step_metadata,
     })
 }
 
@@ -1680,7 +1740,7 @@ mod tests {
 
         let schema = tool.parameters_schema();
         let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
-        assert_eq!(actions.len(), 10);
+        assert_eq!(actions.len(), 12);
         assert!(actions.contains(&json!("run_steps")));
         assert_eq!(schema["properties"]["steps"]["maxItems"], MAX_BATCH_STEPS);
         assert_eq!(schema["properties"]["steps"]["minItems"], 1);

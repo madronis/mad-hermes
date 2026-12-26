@@ -283,10 +283,7 @@ mod tests {
         ];
         assert_eq!(categories, expected);
         assert_eq!(
-            failure_category(&HermesError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "detail",
-            ))),
+            failure_category(&HermesError::Io(std::io::Error::other("detail"))),
             "Io"
         );
     }

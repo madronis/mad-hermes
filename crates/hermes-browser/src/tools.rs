@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::cdp::{BrowserContextRegistry, CDP_CLOSE_TIMEOUT, dom_snapshot_untruncated};
 use crate::computer_use_controls::{
-    CaptureRoute, CaptureSize, CaptureView, CapturedControls, Control, DEFAULT_MAX_CONTROLS,
+    CaptureRoute, CaptureSize, CaptureView, CapturedControls, Control, DEFAULT_MAX_CONTROLS, Frame,
     MAX_REMEMBERED_CONTROLS, RecoveryStore, control_rows,
 };
 use crate::computer_use_followup::{InputDelivery, MissingObservation, missing_observation};
@@ -35,7 +35,8 @@ use crate::cua_driver::{capture_executable_fingerprint, verify_executable_finger
 use crate::real_profile::ensure_real_profile_route;
 use crate::run_steps::{
     BatchStep, LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepBatch,
-    StepDispatcher, StepErrorKind, StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps as execute_steps,
+    StepDispatcher, StepErrorKind, StepOutcome, StepVerdict, UNCERTAIN_OUTCOME_NOTE,
+    run_steps as execute_steps,
 };
 use crate::screenshot_dedup::{DeliveryTicket, FrameKey, ScreenshotDelivery, ScreenshotLedger};
 use crate::{
@@ -68,6 +69,16 @@ const SCREEN_UNCHANGED_NOTE: &str = "Screen unchanged since the previous capture
 
 /// Longest redacted failure detail carried by an uncertain input outcome.
 const MAX_UNCERTAIN_DETAIL_CHARS: usize = 512;
+
+/// Strict character cap on a CDP-returned control role.
+const MAX_CAPTURED_CONTROL_ROLE_CHARS: usize = 32;
+
+/// Strict character cap on a CDP-returned control label.
+///
+/// This safety cap sits far above the preview and listing caps so recovery
+/// files keep labels untruncated beyond what a clipped preview shows, while a
+/// page-tampered projection still cannot return an unbounded string.
+const MAX_CAPTURED_CONTROL_LABEL_CHARS: usize = 4 * 1024;
 
 /// Argument asking an input action for a capture of the screen once its input
 /// is on its way.
@@ -1120,6 +1131,21 @@ impl BrowserDesktopBackend {
         }
         result
     }
+
+    /// Measure the focused editable element's text length through the page.
+    ///
+    /// Returns `None` when there is no editable target or the observation is
+    /// unavailable, so delivery falls back to zero instead of being guessed.
+    async fn active_text_length(&self) -> Option<usize> {
+        let response = self
+            .transport
+            .evaluate_js(BROWSER_ACTIVE_TEXT_LENGTH_EXPRESSION)
+            .await
+            .ok()?;
+        let value = browser_evaluation_value(&response).ok()?;
+        let length = value.as_u64()?;
+        usize::try_from(length).ok()
+    }
 }
 
 impl std::fmt::Debug for BrowserDesktopBackend {
@@ -1191,6 +1217,19 @@ impl DesktopBackend for BrowserDesktopBackend {
         self.note_input_reply(self.transport.type_text(text).await)
     }
 
+    async fn type_text_delivery(&self, text: &str) -> HermesResult<TextDelivery> {
+        required_text_value(text, "text", MAX_DOM_SNAPSHOT_CHARS)?;
+        let requested = text.chars().count();
+        let before = self.active_text_length().await;
+        self.type_text(text).await?;
+        let after = self.active_text_length().await;
+        let delivered = match (before, after) {
+            (Some(before), Some(after)) => after.saturating_sub(before).min(requested),
+            _ => 0,
+        };
+        Ok(TextDelivery::new(delivered, requested))
+    }
+
     async fn key(&self, key: &str) -> HermesResult<()> {
         self.begin_input();
         let key = KeyStroke::parse(key)?;
@@ -1255,6 +1294,12 @@ impl DesktopBackend for BrowserDesktopBackend {
         self.transport.screenshot_png_base64(full_page).await
     }
 
+    async fn capture_controls(&self, full_page: bool) -> HermesResult<CapturedControls> {
+        let expression = browser_control_capture_expression(full_page);
+        let response = self.transport.evaluate_js(&expression).await?;
+        captured_controls_from_evaluation(&response)
+    }
+
     async fn annotate_preview(&self, annotation: &str, full_page: bool) -> HermesResult<String> {
         let annotation = required_text_value(annotation, "annotation", MAX_ANNOTATION_CHARS)?;
         let encoded = serde_json::to_string(annotation)?;
@@ -1274,6 +1319,20 @@ impl DesktopBackend for BrowserDesktopBackend {
         }
     }
 
+    async fn set_value(&self, text: &str) -> HermesResult<TextDelivery> {
+        self.begin_input();
+        required_text_value(text, "text", MAX_DOM_SNAPSHOT_CHARS)?;
+        let requested = text.chars().count();
+        let expression = browser_set_value_expression(text)?;
+        let response = self.note_input_reply(self.transport.evaluate_js(&expression).await)?;
+        let delivered = browser_evaluation_value(&response)?
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0)
+            .min(requested);
+        Ok(TextDelivery::new(delivered, requested))
+    }
+
     fn take_last_verdict(&self) -> StepVerdict {
         if self.lost_input_reply.swap(0, Ordering::SeqCst) == 1 {
             StepVerdict::Uncertain
@@ -1281,6 +1340,210 @@ impl DesktopBackend for BrowserDesktopBackend {
             StepVerdict::Ok
         }
     }
+}
+
+/// In-page projection of the interactive controls a CDP page shows.
+///
+/// The expression returns the capture size in CSS pixels and one row per
+/// visible control. The row count and roles are bounded in the page, while
+/// labels are returned whole and bounded by the Rust capture boundary so a
+/// label longer than the preview and listing caps still reaches recovery
+/// files. It never marks a control as clickable: the tool applies
+/// [`crate::computer_use_controls::click_center`] to each frame so an
+/// off-window midpoint is omitted instead of clamped.
+const BROWSER_CONTROL_CAPTURE_EXPRESSION: &str = r#"(()=>{
+const full=__HERMES_FULL_PAGE__;
+const maxControls=__HERMES_MAX_CONTROLS__;
+const roleLimit=__HERMES_ROLE_CHARS__;
+const selector='a[href],area[href],button,input,select,textarea,summary,[contenteditable="true"],[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="textbox"],[role="combobox"],[role="searchbox"],[tabindex]:not([tabindex="-1"])';
+const clean=(value)=>String(value==null?'':value).replace(/\s+/g,' ').trim();
+const labelOf=(element)=>{
+const aria=clean(element.getAttribute('aria-label'));
+if(aria)return aria;
+const labelledBy=clean(element.getAttribute('aria-labelledby'));
+if(labelledBy){
+const labelled=clean(labelledBy.split(/\s+/).map((id)=>{const node=document.getElementById(id);return node?node.textContent:'';}).join(' '));
+if(labelled)return labelled;
+}
+if(element.tagName==='INPUT'||element.tagName==='TEXTAREA'||element.tagName==='SELECT'){
+const value=clean(element.value);
+if(value)return value;
+}
+const text=clean(element.innerText||element.textContent);
+if(text)return text;
+return clean(element.getAttribute('title')||element.getAttribute('placeholder')||element.getAttribute('name')||element.getAttribute('alt')||'');
+};
+const roleOf=(element)=>{
+const explicit=clean(element.getAttribute('role'));
+if(explicit)return explicit;
+const tag=element.tagName.toLowerCase();
+if(tag==='a'||tag==='area')return 'link';
+if(tag==='button'||tag==='summary')return 'button';
+if(tag==='select')return 'combobox';
+if(tag==='textarea')return 'textbox';
+if(tag==='input'){
+const type=(element.getAttribute('type')||'text').toLowerCase();
+if(type==='checkbox')return 'checkbox';
+if(type==='radio')return 'radio';
+if(type==='range')return 'slider';
+if(type==='button'||type==='submit'||type==='reset'||type==='image')return 'button';
+if(type==='search')return 'searchbox';
+return 'textbox';
+}
+if(element.isContentEditable)return 'textbox';
+return 'control';
+};
+const viewportWidth=Math.max(0,Math.floor(window.innerWidth||0));
+const viewportHeight=Math.max(0,Math.floor(window.innerHeight||0));
+const root=document.documentElement;
+const body=document.body;
+const documentWidth=Math.max(root?root.scrollWidth:0,body?body.scrollWidth:0,viewportWidth);
+const documentHeight=Math.max(root?root.scrollHeight:0,body?body.scrollHeight:0,viewportHeight);
+const width=full?Math.min(4096,documentWidth):viewportWidth;
+const height=full?Math.min(8192,documentHeight):viewportHeight;
+const scrollX=full?Math.floor(window.scrollX||window.pageXOffset||0):0;
+const scrollY=full?Math.floor(window.scrollY||window.pageYOffset||0):0;
+const rows=[];
+const seen=new Set();
+for(const element of document.querySelectorAll(selector)){
+if(rows.length>=maxControls)break;
+if(seen.has(element))continue;
+seen.add(element);
+if(element.getAttribute('aria-hidden')==='true')continue;
+let style;
+try{style=window.getComputedStyle(element);}catch(_){continue;}
+if(!style||style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse')continue;
+if(Number.parseFloat(style.opacity)===0)continue;
+const rect=element.getBoundingClientRect();
+if(!rect||!Number.isFinite(rect.width)||!Number.isFinite(rect.height)||rect.width<=0||rect.height<=0)continue;
+const frameWidth=Math.round(rect.width);
+const frameHeight=Math.round(rect.height);
+if(frameWidth<=0||frameHeight<=0)continue;
+rows.push({
+index:rows.length+1,
+role:roleOf(element).slice(0,roleLimit),
+label:labelOf(element),
+frame:{x:Math.round(rect.left+scrollX),y:Math.round(rect.top+scrollY),width:frameWidth,height:frameHeight},
+enabled:!element.disabled&&element.getAttribute('aria-disabled')!=='true'
+});
+}
+return {width,height,controls:rows};
+})()"#;
+
+/// Length in characters of the focused editable element's text.
+///
+/// Returns `null` when there is no active element or it cannot receive text,
+/// so a non-editable target never reports an increase.
+const BROWSER_ACTIVE_TEXT_LENGTH_EXPRESSION: &str = r"(()=>{const element=document.activeElement;if(!element)return null;if(element.isContentEditable){return Array.from(element.textContent||'').length;}if(element.tagName==='INPUT'||element.tagName==='TEXTAREA'){return Array.from(String(element.value||'')).length;}return null;})()";
+
+/// In-page replacement of the focused control's value.
+///
+/// The text is inserted as a JSON string literal, so page content can never
+/// change the expression's shape. The returned count is what the control holds
+/// after the event handlers ran, not what the caller asked to write.
+const BROWSER_SET_VALUE_EXPRESSION: &str = r"(()=>{const element=document.activeElement;if(!element)return 0;const text=__HERMES_TEXT__;if(element.isContentEditable){element.textContent=text;element.dispatchEvent(new Event('input',{bubbles:true}));return Array.from(element.textContent||'').length;}if('value' in element){try{element.value=text;}catch(_){return 0;}element.dispatchEvent(new Event('input',{bubbles:true}));element.dispatchEvent(new Event('change',{bubbles:true}));return Array.from(String(element.value||'')).length;}return 0;})()";
+
+fn browser_control_capture_expression(full_page: bool) -> String {
+    let full_page = if full_page { "true" } else { "false" };
+    let max_controls = MAX_REMEMBERED_CONTROLS.to_string();
+    let role_chars = MAX_CAPTURED_CONTROL_ROLE_CHARS.to_string();
+    BROWSER_CONTROL_CAPTURE_EXPRESSION
+        .replace("__HERMES_FULL_PAGE__", full_page)
+        .replace("__HERMES_MAX_CONTROLS__", max_controls.as_str())
+        .replace("__HERMES_ROLE_CHARS__", role_chars.as_str())
+}
+
+fn browser_set_value_expression(text: &str) -> HermesResult<String> {
+    let encoded = serde_json::to_string(text)?;
+    Ok(BROWSER_SET_VALUE_EXPRESSION.replace("__HERMES_TEXT__", encoded.as_str()))
+}
+
+fn browser_evaluation_value(response: &Value) -> HermesResult<Value> {
+    if response.get("exceptionDetails").is_some() {
+        return Err(HermesError::Protocol(
+            "browser control projection evaluation failed".to_owned(),
+        ));
+    }
+    response
+        .get("result")
+        .and_then(|result| result.get("value"))
+        .cloned()
+        .ok_or_else(|| HermesError::Protocol("CDP evaluation returned no plain value".to_owned()))
+}
+
+fn captured_controls_from_evaluation(response: &Value) -> HermesResult<CapturedControls> {
+    let value = browser_evaluation_value(response)?;
+    let object = value.as_object().ok_or_else(|| {
+        HermesError::Protocol("CDP control projection did not return an object".to_owned())
+    })?;
+    let size = CaptureSize::from_wire(
+        object.get("width").unwrap_or(&Value::Null),
+        object.get("height").unwrap_or(&Value::Null),
+    );
+    let controls: Vec<Control> = object
+        .get("controls")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |rows| {
+            rows.iter()
+                .take(MAX_REMEMBERED_CONTROLS)
+                .enumerate()
+                .filter_map(|(position, row)| {
+                    let fallback = u32::try_from(position.saturating_add(1)).ok()?;
+                    captured_control_from_wire(row, fallback)
+                })
+                .collect()
+        });
+    Ok(CapturedControls { controls, size })
+}
+
+fn captured_control_from_wire(row: &Value, fallback_index: u32) -> Option<Control> {
+    let object = row.as_object()?;
+    let index = object
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|index| u32::try_from(index).ok())
+        .filter(|index| *index > 0)
+        .unwrap_or(fallback_index);
+    let role = bounded_control_text(
+        object.get("role"),
+        "control",
+        MAX_CAPTURED_CONTROL_ROLE_CHARS,
+    );
+    let label = bounded_control_text(object.get("label"), "", MAX_CAPTURED_CONTROL_LABEL_CHARS);
+    let enabled = object
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let frame = object.get("frame").and_then(frame_from_wire);
+    Some(Control {
+        index,
+        role,
+        label,
+        frame,
+        enabled,
+    })
+}
+
+/// Copy one CDP-returned control string, capped at `maximum` characters.
+fn bounded_control_text(value: Option<&Value>, fallback: &str, maximum: usize) -> String {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or(fallback)
+        .chars()
+        .take(maximum)
+        .collect()
+}
+
+fn frame_from_wire(value: &Value) -> Option<Frame> {
+    let object = value.as_object()?;
+    let x = object.get("x")?.as_i64()?;
+    let y = object.get("y")?.as_i64()?;
+    let width = object.get("width")?.as_i64()?;
+    let height = object.get("height")?.as_i64()?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(Frame::new(x, y, width, height))
 }
 
 /// Return a process-unique overlay element ID so concurrent previews cannot
@@ -2143,7 +2406,7 @@ impl ComputerUseTool {
                     "note".to_owned(),
                     Value::String(SCREEN_UNCHANGED_NOTE.to_owned()),
                 );
-                fields.extend(self.capture_control_fields(
+                fields.extend(Self::capture_control_fields(
                     &controls,
                     size,
                     CaptureRoute::UnchangedScreen,
@@ -2166,7 +2429,7 @@ impl ComputerUseTool {
                     Value::String("image/png".to_owned()),
                 );
                 fields.insert("image_base64".to_owned(), Value::String(image));
-                fields.extend(self.capture_control_fields(
+                fields.extend(Self::capture_control_fields(
                     &controls,
                     size,
                     CaptureRoute::NativeImage,
@@ -2457,7 +2720,7 @@ impl ComputerUseTool {
             "action": "controls",
             "total_controls": controls.len(),
         });
-        let fields = self.capture_control_fields(&controls, size, CaptureRoute::TextOnly, ctx);
+        let fields = Self::capture_control_fields(&controls, size, CaptureRoute::TextOnly, ctx);
         if let Value::Object(object) = &mut value {
             object.extend(fields);
         }
@@ -2523,7 +2786,7 @@ impl ComputerUseTool {
                     "screen_unchanged": true,
                     "note": SCREEN_UNCHANGED_NOTE,
                 });
-                let fields = self.capture_control_fields(
+                let fields = Self::capture_control_fields(
                     &controls,
                     size,
                     CaptureRoute::UnchangedScreen,
@@ -2541,7 +2804,7 @@ impl ComputerUseTool {
                     None
                 };
                 let controls_fields =
-                    self.capture_control_fields(&controls, size, CaptureRoute::NativeImage, ctx);
+                    Self::capture_control_fields(&controls, size, CaptureRoute::NativeImage, ctx);
                 match screenshot_output(
                     "screenshot",
                     None,
@@ -2631,7 +2894,6 @@ impl ComputerUseTool {
     }
 
     fn capture_control_fields(
-        &self,
         controls: &[Control],
         size: CaptureSize,
         route: CaptureRoute,
@@ -2675,6 +2937,12 @@ struct ComputerUseStepDispatcher<'a> {
 #[async_trait]
 impl StepDispatcher for ComputerUseStepDispatcher<'_> {
     async fn dispatch(&self, step: &BatchStep) -> Result<StepVerdict, StepErrorKind> {
+        self.dispatch_outcome(step)
+            .await
+            .map(|outcome| outcome.verdict)
+    }
+
+    async fn dispatch_outcome(&self, step: &BatchStep) -> Result<StepOutcome, StepErrorKind> {
         let result = match self
             .tool
             .execute_action_inner(step.action.as_str(), &step.arguments(), self.ctx)
@@ -2686,13 +2954,30 @@ impl StepDispatcher for ComputerUseStepDispatcher<'_> {
                 // already have landed. Surface that verdict instead of
                 // collapsing it into a retryable transport error.
                 if self.tool.backend.take_last_verdict() == StepVerdict::Uncertain {
-                    return Ok(StepVerdict::Uncertain);
+                    return Ok(StepOutcome::from_verdict(StepVerdict::Uncertain));
                 }
                 return Err(step_error_kind(&error));
             }
         };
-        step_verdict(&result, self.tool.backend.as_ref())
+        let verdict = step_verdict(&result, self.tool.backend.as_ref())?;
+        Ok(StepOutcome::with_metadata(
+            verdict,
+            batch_delivery_metadata(&result.metadata),
+        ))
     }
+}
+
+/// Keep only bounded delivery facts a batch receipt may expose.
+fn batch_delivery_metadata(metadata: &Value) -> Map<String, Value> {
+    let mut fields = Map::new();
+    if let Some(object) = metadata.as_object() {
+        for key in ["delivered_chars", "requested_chars", "code", "verdict"] {
+            if let Some(value) = object.get(key).cloned() {
+                fields.insert(key.to_owned(), value);
+            }
+        }
+    }
+    fields
 }
 
 fn step_error_kind(error: &HermesError) -> StepErrorKind {
@@ -3519,7 +3804,7 @@ mod tests {
     use hermes_terminal::{BackgroundProcessRegistry, LocalTerminal, TerminalBackend};
     use tempfile::TempDir;
 
-    use crate::computer_use_controls::Frame;
+    use crate::computer_use_controls::{Frame, MAX_CONTROL_LABEL_CHARS};
     use crate::computer_use_followup::{MISSING_OBSERVATION_HINT, NOTHING_DELIVERED_HINT};
     use crate::run_steps::{AllowAllLease, StepAbort};
 
@@ -3703,6 +3988,74 @@ mod tests {
         async fn command(&self, method: &str, _params: Value) -> HermesResult<Value> {
             match method {
                 "Page.captureScreenshot" => Ok(json!({"data": self.data.clone()})),
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    /// CDP transport serving one real screenshot and one control projection.
+    struct ProductionCaptureTransport {
+        data: String,
+        controls: Value,
+    }
+
+    #[async_trait]
+    impl CdpTransport for ProductionCaptureTransport {
+        async fn command(&self, method: &str, _params: Value) -> HermesResult<Value> {
+            match method {
+                "Page.captureScreenshot" => Ok(json!({"data": self.data.clone()})),
+                "Runtime.evaluate" => Ok(json!({
+                    "result": {"type": "object", "value": self.controls.clone()}
+                })),
+                _ => Ok(json!({})),
+            }
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    /// CDP transport scripting active-element lengths around text insertion.
+    struct TypingProbeTransport {
+        lengths: std::sync::Mutex<std::collections::VecDeque<Option<u64>>>,
+        evaluations: AtomicUsize,
+        inserted: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TypingProbeTransport {
+        fn new(lengths: impl IntoIterator<Item = Option<u64>>) -> Self {
+            Self {
+                lengths: std::sync::Mutex::new(lengths.into_iter().collect()),
+                evaluations: AtomicUsize::new(0),
+                inserted: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CdpTransport for TypingProbeTransport {
+        async fn command(&self, method: &str, params: Value) -> HermesResult<Value> {
+            match method {
+                "Runtime.evaluate" => {
+                    self.evaluations.fetch_add(1, Ordering::SeqCst);
+                    let length = self.lengths.lock().unwrap().pop_front().flatten();
+                    let value = length.map_or(Value::Null, Value::from);
+                    Ok(json!({"result": {"type": "object", "value": value}}))
+                }
+                "Input.insertText" => {
+                    let text = params
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.inserted.lock().unwrap().push(text);
+                    Ok(json!({}))
+                }
                 _ => Ok(json!({})),
             }
         }
@@ -5110,6 +5463,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn production_cdp_backend_populates_guarded_controls_previews_and_recovery() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let mut controls = dense_controls_for_tests(41, "x");
+        // The first control straddles the right edge, fits in no preview, and
+        // carries a label beyond the listing cap; the second one fits.
+        controls[0].frame = Some(Frame::new(180, 10, 100, 20));
+        controls[0].label = format!("{}tail", "A".repeat(MAX_CONTROL_LABEL_CHARS + 5));
+        controls[1].frame = Some(Frame::new(0, 0, 200, 100));
+        let first_label = controls[0].label.clone();
+        let projection = json!({
+            "width": 200,
+            "height": 100,
+            "controls": controls,
+        });
+        let transport = Arc::new(ProductionCaptureTransport {
+            data: PNG_FRAME_A.to_owned(),
+            controls: projection,
+        });
+        let backend = BrowserDesktopBackend::new(Arc::clone(&transport) as Arc<dyn CdpTransport>);
+        let tool = ComputerUseTool::new(Arc::new(backend), Viewport::default());
+
+        let screenshot = tool
+            .execute(json!({"action": "screenshot"}), &ctx)
+            .await
+            .unwrap();
+        let rows = screenshot.metadata["controls"].as_array().unwrap();
+        assert_eq!(rows.len(), 41);
+        let clipped = &rows[0];
+        assert_eq!(clipped.get("center"), None, "{clipped}");
+        assert_eq!(
+            clipped["label"].as_str().unwrap().chars().count(),
+            MAX_CONTROL_LABEL_CHARS
+        );
+        assert_eq!(clipped["label_truncated"], true);
+        assert_eq!(rows[1]["center"], json!([100, 50]));
+        let preview = screenshot.metadata["controls_preview"].as_str().unwrap();
+        assert_eq!(preview.matches("[label cut]").count(), 1, "{preview}");
+        assert!(preview.contains("... +1 more"), "{preview}");
+
+        let recovery = PathBuf::from(screenshot.metadata["recovery_file"].as_str().unwrap());
+        assert!(recovery.exists());
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&recovery).unwrap()).unwrap();
+        assert_eq!(saved["total_controls"], 41);
+        assert_eq!(saved["controls"][0]["label"], first_label);
+        assert!(
+            saved["controls"][0]["label"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                > MAX_CONTROL_LABEL_CHARS
+        );
+    }
+
+    #[test]
+    fn control_capture_expression_keeps_labels_beyond_the_listing_cap() {
+        let expression = browser_control_capture_expression(false);
+        const { assert!(MAX_CAPTURED_CONTROL_LABEL_CHARS > MAX_CONTROL_LABEL_CHARS) };
+        assert!(expression.contains("label:labelOf(element),"));
+        assert!(!expression.contains("labelOf(element).slice"));
+        assert!(expression.contains(&format!(
+            "const roleLimit={MAX_CAPTURED_CONTROL_ROLE_CHARS};"
+        )));
+    }
+
+    #[tokio::test]
+    async fn browser_control_capture_bounds_wire_strings_and_rows() {
+        let mut rows = vec![json!({
+            "index": 1,
+            "role": "R".repeat(MAX_CAPTURED_CONTROL_ROLE_CHARS + 100),
+            "label": "L".repeat(MAX_CAPTURED_CONTROL_LABEL_CHARS + 100),
+            "frame": {"x": 1, "y": 1, "width": 5, "height": 5},
+            "enabled": true,
+        })];
+        for index in 2..=MAX_REMEMBERED_CONTROLS + 10 {
+            rows.push(json!({
+                "index": index,
+                "role": "button",
+                "label": "ok",
+                "frame": {"x": 1, "y": 1, "width": 5, "height": 5},
+                "enabled": true,
+            }));
+        }
+        let transport = ProductionCaptureTransport {
+            data: String::new(),
+            controls: json!({"width": 100, "height": 100, "controls": rows}),
+        };
+        let backend = BrowserDesktopBackend::new(Arc::new(transport));
+
+        let captured = backend.capture_controls(false).await.unwrap();
+        assert_eq!(captured.controls.len(), MAX_REMEMBERED_CONTROLS);
+        assert_eq!(
+            captured.controls[0].role.chars().count(),
+            MAX_CAPTURED_CONTROL_ROLE_CHARS
+        );
+        assert_eq!(
+            captured.controls[0].label.chars().count(),
+            MAX_CAPTURED_CONTROL_LABEL_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_desktop_backend_type_delivery_requires_observed_growth() {
+        let non_editable = Arc::new(TypingProbeTransport::new([None, None]));
+        let backend =
+            BrowserDesktopBackend::new(Arc::clone(&non_editable) as Arc<dyn CdpTransport>);
+        assert_eq!(
+            backend.type_text_delivery("abc").await.unwrap(),
+            TextDelivery::new(0, 3)
+        );
+        assert_eq!(non_editable.evaluations.load(Ordering::SeqCst), 2);
+        {
+            let inserted = non_editable.inserted.lock().unwrap();
+            assert_eq!(inserted.len(), 1);
+            assert_eq!(inserted[0], "abc");
+        }
+
+        let unchanged =
+            BrowserDesktopBackend::new(Arc::new(TypingProbeTransport::new([Some(4), Some(4)])));
+        assert_eq!(
+            unchanged.type_text_delivery("abc").await.unwrap(),
+            TextDelivery::new(0, 3)
+        );
+
+        let grown =
+            BrowserDesktopBackend::new(Arc::new(TypingProbeTransport::new([Some(2), Some(5)])));
+        assert_eq!(
+            grown.type_text_delivery("abcde").await.unwrap(),
+            TextDelivery::new(3, 5)
+        );
+    }
+
+    #[tokio::test]
     async fn zero_landed_type_keeps_set_value_advice_when_capture_is_missing() {
         let directory = TempDir::new().unwrap();
         let ctx = test_context(directory.path(), SecretScope::in_memory());
@@ -5155,6 +5643,51 @@ mod tests {
         assert_eq!(replaced.metadata["action"], "set_value");
         assert_eq!(replaced.metadata["requested_chars"], 3);
         assert_eq!(replaced.metadata["delivered_chars"], 3);
+    }
+
+    #[tokio::test]
+    async fn zero_landed_type_batch_keeps_counts_and_set_value_advice_when_followup_missing() {
+        let directory = TempDir::new().unwrap();
+        let ctx = test_context(directory.path(), SecretScope::in_memory());
+        let backend = Arc::new(FollowUpBackend::default());
+        backend.set_delivered_chars(Some(0));
+        backend.set_capture(Capture::Fails);
+        let tool = follow_up_tool(&backend);
+
+        let batch = tool
+            .execute(
+                json!({
+                    "action": "run_steps",
+                    "steps": [{"action": "type", "text": "abc"}],
+                    "capture_after": true,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        assert!(!batch.is_error);
+        assert_eq!(batch.metadata["action"], "run_steps");
+        assert_eq!(batch.metadata["completed"], 1);
+        assert_eq!(batch.metadata["of"], 1);
+        assert_eq!(batch.metadata["requested_chars"], 3);
+        assert_eq!(batch.metadata["delivered_chars"], 0);
+        assert_eq!(batch.metadata["code"], "type_text_incomplete");
+        assert_eq!(batch.metadata["verdict"]["recommended"], "set_value");
+        assert!(
+            batch.metadata["verdict"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("0 characters landed")
+        );
+        let hint = batch.metadata["hint"].as_str().unwrap();
+        assert!(hint.contains("set_value"), "{hint}");
+        assert!(hint.contains("do not type again"), "{hint}");
+        assert_eq!(batch.metadata["hint"], NOTHING_DELIVERED_HINT);
+        assert_eq!(
+            batch.metadata["observation_error"],
+            "Follow-up capture failed (Provider)"
+        );
     }
 
     #[tokio::test]

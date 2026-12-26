@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use hermes_agent::{
     AIAgent, AgentConfig, AllowAllApprovalHandler, ApprovalHandler, DenyAllApprovalHandler,
 };
+use hermes_browser::computer_use_controls::CapturedControls;
 use hermes_browser::exec_harness::{BrowserExecTool, ExecApprovalGate};
+use hermes_browser::tools::TextDelivery;
 use hermes_browser::{
     BrowserDesktopBackend, BrowserDialogTool, BrowserSessionManager, BrowserTool, BrowserUrlPolicy,
     CdpClient, CdpConfig, ComputerUseTool, DesktopBackend, DialogRegistry, MouseButton, Viewport,
@@ -451,6 +453,14 @@ impl DesktopBackend for LazyCdpDesktopBackend {
         self.backend().await?.type_text(text).await
     }
 
+    async fn type_text_delivery(&self, text: &str) -> HermesResult<TextDelivery> {
+        self.backend().await?.type_text_delivery(text).await
+    }
+
+    async fn set_value(&self, text: &str) -> HermesResult<TextDelivery> {
+        self.backend().await?.set_value(text).await
+    }
+
     async fn key(&self, key: &str) -> HermesResult<()> {
         self.backend().await?.key(key).await
     }
@@ -461,6 +471,10 @@ impl DesktopBackend for LazyCdpDesktopBackend {
 
     async fn screenshot(&self, full_page: bool) -> HermesResult<String> {
         self.backend().await?.screenshot(full_page).await
+    }
+
+    async fn capture_controls(&self, full_page: bool) -> HermesResult<CapturedControls> {
+        self.backend().await?.capture_controls(full_page).await
     }
 
     async fn annotate_preview(&self, annotation: &str, full_page: bool) -> HermesResult<String> {
@@ -2055,9 +2069,11 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use async_trait::async_trait;
+    use hermes_browser::{CdpTransport, DesktopBackend};
     use hermes_core::{
-        HermesConfig, HermesError, HermesHome, Message, SecretScope, SessionId, SessionMetadata,
-        ThemeName, TokenUsage, ToolsetsConfig,
+        HermesConfig, HermesError, HermesHome, HermesResult, Message, SecretScope, SessionId,
+        SessionMetadata, ThemeName, TokenUsage, ToolsetsConfig,
     };
     use hermes_storage::StateStore;
     use hermes_tui::AppState;
@@ -3500,5 +3516,83 @@ mod tests {
             state.session_title.contains("chat about") && state.session_title.contains("settings"),
             "{state:?}"
         );
+    }
+
+    /// CDP transport for the lazy wrapper forwarding test.
+    struct LazyCaptureTransport;
+
+    #[async_trait]
+    impl CdpTransport for LazyCaptureTransport {
+        async fn command(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> HermesResult<serde_json::Value> {
+            match method {
+                "Runtime.evaluate" => {
+                    let expression = params
+                        .get("expression")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if expression.contains("document.activeElement") {
+                        Ok(serde_json::json!({"result": {"type": "number", "value": 3}}))
+                    } else {
+                        Ok(serde_json::json!({
+                            "result": {"type": "object", "value": {
+                                "width": 200,
+                                "height": 100,
+                                "controls": [
+                                    {
+                                        "index": 1,
+                                        "role": "button",
+                                        "label": "inside",
+                                        "frame": {"x": 0, "y": 0, "width": 200, "height": 100},
+                                        "enabled": true
+                                    },
+                                    {
+                                        "index": 2,
+                                        "role": "button",
+                                        "label": "clipped",
+                                        "frame": {"x": 180, "y": 10, "width": 100, "height": 20},
+                                        "enabled": true
+                                    }
+                                ]
+                            }}
+                        }))
+                    }
+                }
+                _ => Ok(serde_json::json!({})),
+            }
+        }
+
+        async fn close(&self) -> HermesResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_cdp_wrapper_forwards_control_and_value_hooks() {
+        let transport: Arc<dyn CdpTransport> = Arc::new(LazyCaptureTransport);
+        let lazy = super::LazyCdpDesktopBackend {
+            config: hermes_browser::CdpConfig::new("http://127.0.0.1:9222"),
+            inner: tokio::sync::Mutex::new(Some(hermes_browser::BrowserDesktopBackend::new(
+                transport,
+            ))),
+        };
+
+        let captured = lazy.capture_controls(false).await.unwrap();
+        assert_eq!(captured.size.width, 200);
+        assert_eq!(captured.size.height, 100);
+        assert_eq!(captured.controls.len(), 2);
+        assert_eq!(
+            captured.controls[0].frame,
+            Some(hermes_browser::computer_use_controls::Frame::new(
+                0, 0, 200, 100
+            ))
+        );
+
+        let delivery = lazy.set_value("abc").await.unwrap();
+        assert_eq!(delivery.requested_chars, 3);
+        assert_eq!(delivery.delivered_chars, 3);
     }
 }

@@ -47,7 +47,8 @@ pub use real_profile::{
 pub use run_steps::{
     AllowAllLease, BatchReceipt, BatchStep, BatchValidationError, BatchValidationErrorKind,
     LeaseFence, LostReply, MAX_BATCH_STEPS, SessionLeaseFence, StepAbort, StepAction, StepBatch,
-    StepDispatcher, StepErrorKind, StepReceipt, StepVerdict, UNCERTAIN_OUTCOME_NOTE, run_steps,
+    StepDispatcher, StepErrorKind, StepOutcome, StepReceipt, StepVerdict, UNCERTAIN_OUTCOME_NOTE,
+    run_steps,
 };
 pub use screenshot_dedup::{
     DeliveryTicket, FrameKey, MAX_CONSECUTIVE_OMISSIONS, MAX_TRACKED_SESSIONS, ScreenshotDelivery,

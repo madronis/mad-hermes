@@ -456,11 +456,8 @@ impl RecoveryStore {
         let allowed_regular = room.saturating_sub(occupied_non_regular);
         let excess = regular.len().saturating_sub(allowed_regular);
         for (_, path) in regular.into_iter().take(excess) {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {}
-            }
+            // A file that will not go stays put; the count below rejects it.
+            let _ = std::fs::remove_file(&path);
         }
         let remaining = self.matching_entries()?.into_iter().filter(|entry| {
             match std::fs::symlink_metadata(entry.path()) {
@@ -624,17 +621,18 @@ mod tests {
     #[test]
     fn only_the_edges_of_the_capture_bound_a_center() {
         let control = control(1, 0, 0, 200, 100);
+        let controls = std::slice::from_ref(&control);
         let center = Some((100, 50));
-        assert_eq!(centers(&[control], CaptureSize::new(101, 51))[&1], center);
-        assert_eq!(centers(&[control], CaptureSize::new(100, 51))[&1], None);
-        assert_eq!(centers(&[control], CaptureSize::new(101, 50))[&1], None);
+        assert_eq!(centers(controls, CaptureSize::new(101, 51))[&1], center);
+        assert_eq!(centers(controls, CaptureSize::new(100, 51))[&1], None);
+        assert_eq!(centers(controls, CaptureSize::new(101, 50))[&1], None);
         assert_eq!(
-            centers(&[control], CaptureSize::new(0, 0))[&1],
+            centers(controls, CaptureSize::new(0, 0))[&1],
             center,
             "an unknown axis accepts any coordinate"
         );
         assert_eq!(
-            centers(&[control], CaptureSize::new(-1, 100))[&1],
+            centers(controls, CaptureSize::new(-1, 100))[&1],
             center,
             "a size the driver got wrong is treated as unknown"
         );
