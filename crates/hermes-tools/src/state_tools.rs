@@ -16,7 +16,8 @@ use hermes_skills::{
     SkillFrontmatter, SkillLoadOutcome, SkillViewDedup, SkillViewOutcome, serve_skill_file,
 };
 use hermes_storage::{
-    CronJobRecord, CronRunRecord, MemoryScope, SenderScope, SessionOrigin, StateStore,
+    AnchoredView, CronJobRecord, CronRunRecord, MemoryScope, RowVisibility, SearchHit, SearchSort,
+    SenderScope, SessionOrigin, StateStore, StoredMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,6 +31,14 @@ use crate::trait_def::{Tool, ToolContext, ToolResult};
 const DEFAULT_SEARCH_LIMIT: usize = 20;
 const MAX_SEARCH_LIMIT: usize = 100;
 const MAX_SEARCH_QUERY_BYTES: usize = 512;
+const DEFAULT_SCROLL_WINDOW: usize = 5;
+const MAX_SCROLL_WINDOW: usize = 100;
+const LATER_PROMPTS: usize = 8;
+const LATER_PROMPT_CHARS: usize = 300;
+const HYDRATED_WINDOW_CHARS: usize = 4_000;
+const BOOKEND_CHARS: usize = 1_200;
+const SCROLL_TOTAL_CHARS: usize = 8_000;
+const SCROLL_MESSAGE_CHARS: usize = 4_000;
 const MAX_SESSION_ID_ARG_BYTES: usize = 256;
 const DEFAULT_MEMORY_LIST_LIMIT: usize = 50;
 const MAX_MEMORY_LIST_LIMIT: usize = 100;
@@ -627,6 +636,504 @@ fn redact_search_hit_snippets(
     }
 }
 
+fn optional_sort(args: &Value) -> HermesResult<Option<SearchSort>> {
+    let Some(raw) = optional_string(args, "sort")? else {
+        return Ok(None);
+    };
+    validate_inline_text("session_search", "sort", raw, 32)?;
+    SearchSort::parse(raw).map(Some).ok_or_else(|| {
+        HermesError::Validation("'sort' must be relevance, newest, or oldest".to_owned())
+    })
+}
+
+fn optional_role_filter(args: &Value) -> HermesResult<Option<Vec<String>>> {
+    let Some(value) = args.get("role_filter").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    if let Some(raw) = value.as_str() {
+        validate_inline_text("session_search", "role_filter", raw, 64)?;
+        let trimmed = raw.trim();
+        return Ok((!trimmed.is_empty()).then(|| vec![trimmed.to_owned()]));
+    }
+    let roles = string_array(Some(value))?;
+    Ok((!roles.is_empty()).then_some(roles))
+}
+
+fn optional_message_id(args: &Value) -> HermesResult<Option<i64>> {
+    match args.get("around_message_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let parsed = value.as_i64().filter(|value| *value > 0).ok_or_else(|| {
+                HermesError::Validation("'around_message_id' must be a positive integer".to_owned())
+            })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn sort_search_hits(hits: &mut [SearchHit], sort: SearchSort) {
+    match sort {
+        SearchSort::Relevance => hits.sort_by(|left, right| {
+            left.rank
+                .total_cmp(&right.rank)
+                .then_with(|| {
+                    right
+                        .timestamp
+                        .unwrap_or(0)
+                        .cmp(&left.timestamp.unwrap_or(0))
+                })
+                .then_with(|| left.message_id.cmp(&right.message_id))
+        }),
+        SearchSort::Newest => hits.sort_by(|left, right| {
+            right
+                .timestamp
+                .unwrap_or(0)
+                .cmp(&left.timestamp.unwrap_or(0))
+                .then_with(|| left.rank.total_cmp(&right.rank))
+                .then_with(|| right.message_id.cmp(&left.message_id))
+        }),
+        SearchSort::Oldest => hits.sort_by(|left, right| {
+            left.timestamp
+                .unwrap_or(0)
+                .cmp(&right.timestamp.unwrap_or(0))
+                .then_with(|| left.rank.total_cmp(&right.rank))
+                .then_with(|| left.message_id.cmp(&right.message_id))
+        }),
+    }
+}
+
+fn search_hits_for_session(
+    store: &StateStore,
+    session_id: &SessionId,
+    query: &str,
+    role_filter: Option<&[String]>,
+    limit: usize,
+    sort: SearchSort,
+    scope: Option<&SenderScope>,
+) -> HermesResult<Vec<SearchHit>> {
+    let own = [session_id.clone()];
+    let mut hits = store.search_messages(
+        query,
+        Some(own.as_slice()),
+        role_filter,
+        limit,
+        0,
+        sort,
+        scope,
+        false,
+    )?;
+    if hits.len() >= limit {
+        return Ok(hits);
+    }
+    let lineage = store
+        .session_compression_lineage(session_id.as_str())
+        .unwrap_or_else(|_| vec![session_id.as_str().to_owned()]);
+    let others: Vec<SessionId> = lineage
+        .into_iter()
+        .filter(|id| id.as_str() != session_id.as_str())
+        .map(SessionId)
+        .collect();
+    if others.is_empty() {
+        return Ok(hits);
+    }
+    let archived = store.search_messages(
+        query,
+        Some(&others),
+        role_filter,
+        limit,
+        0,
+        sort,
+        scope,
+        true,
+    )?;
+    for hit in archived {
+        if !hits.iter().any(|existing| {
+            existing.message_id == hit.message_id && existing.session_id == hit.session_id
+        }) {
+            hits.push(hit);
+        }
+    }
+    sort_search_hits(&mut hits, sort);
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+fn shaped_stored_message(
+    stored: &StoredMessage,
+    secrets: &hermes_core::SecretScope,
+    max_chars: Option<usize>,
+    anchor: bool,
+) -> Value {
+    let redacted = Redactor::redact_text(&stored.message.content, Some(secrets));
+    let total_chars = redacted.chars().count();
+    let (content, truncated) = match max_chars {
+        Some(max) if total_chars > max => {
+            let mut cut: String = redacted.chars().take(max).collect();
+            if max > 0 {
+                cut.push('…');
+            }
+            (cut, true)
+        }
+        _ => (redacted, false),
+    };
+    let mut entry = json!({
+        "id": stored.id,
+        "role": stored.message.role,
+        "content": content,
+        "timestamp": stored.message.created_at.unix_timestamp(),
+    });
+    if truncated {
+        entry["content_truncated"] = json!(true);
+        entry["original_content_chars"] = json!(total_chars);
+    }
+    if let Some(tool_name) = stored
+        .message
+        .name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+    {
+        entry["tool_name"] = json!(redacted_read_field(tool_name, secrets));
+    }
+    if let Some(call_id) = stored
+        .message
+        .tool_call_id
+        .as_deref()
+        .filter(|call_id| !call_id.is_empty())
+    {
+        entry["tool_call_id"] = json!(redacted_read_field(call_id, secrets));
+    }
+    if !stored.message.tool_calls.is_empty() {
+        entry["tool_calls"] = json!(
+            stored
+                .message
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    let arguments = redacted_json_strings(&call.arguments, secrets).to_string();
+                    let mut arguments = redacted_read_field(&arguments, secrets);
+                    if arguments.chars().count() > 1_000 {
+                        let mut cut: String = arguments.chars().take(1_000).collect();
+                        cut.push('…');
+                        arguments = cut;
+                    }
+                    json!({
+                        "id": redacted_read_field(&call.id, secrets),
+                        "name": redacted_read_field(&call.name, secrets),
+                        "arguments": arguments,
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    if anchor {
+        entry["anchor"] = json!(true);
+    }
+    entry
+}
+
+fn build_search_entry(
+    ctx: &ToolContext,
+    hit: &SearchHit,
+    view: &AnchoredView,
+    full: bool,
+    first: bool,
+    sort: SearchSort,
+    scope_is_none: bool,
+) -> Value {
+    let detail_label = if full { "full" } else { "compact" };
+    let mut entry = json!({
+        "message_id": hit.message_id,
+        "match_message_id": hit.message_id,
+        "session_id": hit.session_id,
+        "session_title": hit.session_title,
+        "role": hit.role,
+        "matched_role": hit.role,
+        "timestamp": hit.timestamp,
+        "snippet": hit.snippet,
+        "rank": hit.rank,
+        "messages_before": view.before,
+        "messages_after": view.after,
+        "detail": detail_label,
+    });
+    entry["messages"] = Value::Array(
+        view.window
+            .iter()
+            .map(|stored| {
+                shaped_stored_message(
+                    stored,
+                    ctx.secrets.as_ref(),
+                    Some(HYDRATED_WINDOW_CHARS),
+                    stored.id == hit.message_id,
+                )
+            })
+            .collect(),
+    );
+    let bookend_start: &[StoredMessage] = if full {
+        view.bookend_start.as_slice()
+    } else {
+        &[]
+    };
+    let bookend_end: &[StoredMessage] = if full {
+        view.bookend_end.as_slice()
+    } else {
+        &[]
+    };
+    entry["bookend_start"] = Value::Array(
+        bookend_start
+            .iter()
+            .map(|stored| {
+                shaped_stored_message(stored, ctx.secrets.as_ref(), Some(BOOKEND_CHARS), false)
+            })
+            .collect(),
+    );
+    entry["bookend_end"] = Value::Array(
+        bookend_end
+            .iter()
+            .map(|stored| {
+                shaped_stored_message(
+                    stored,
+                    ctx.secrets.as_ref(),
+                    Some(BOOKEND_CHARS),
+                    stored.id == hit.message_id,
+                )
+            })
+            .collect(),
+    );
+    if first
+        && hit.role == "user"
+        && sort == SearchSort::Relevance
+        && scope_is_none
+        && view.after >= DEFAULT_SCROLL_WINDOW
+    {
+        let later_after_id = view
+            .window
+            .last()
+            .map_or(hit.message_id, |stored| stored.id);
+        let mut later = ctx
+            .store
+            .read_later_prompts(&hit.session_id, later_after_id, LATER_PROMPTS + 1)
+            .unwrap_or_default();
+        if ctx.session_id.as_str() == hit.session_id.as_str()
+            && later
+                .iter()
+                .any(|stored| stored.visibility == RowVisibility::Active)
+        {
+            later.retain(|stored| stored.visibility != RowVisibility::Active);
+        }
+        let shown: HashSet<i64> = view
+            .window
+            .iter()
+            .chain(view.bookend_end.iter())
+            .map(|stored| stored.id)
+            .collect();
+        let listed: Vec<Value> = later
+            .iter()
+            .take(LATER_PROMPTS)
+            .filter(|stored| !shown.contains(&stored.id))
+            .map(|stored| {
+                let mut value = shaped_stored_message(
+                    stored,
+                    ctx.secrets.as_ref(),
+                    Some(LATER_PROMPT_CHARS),
+                    false,
+                );
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("role");
+                    object.remove("timestamp");
+                }
+                value
+            })
+            .collect();
+        if !listed.is_empty() {
+            entry["later_user_messages"] = Value::Array(listed);
+        }
+        if later.len() > LATER_PROMPTS
+            && later
+                .last()
+                .is_some_and(|stored| !shown.contains(&stored.id))
+            && let Some(last) = later.last()
+        {
+            entry["later_user_messages_continue_at"] = json!(last.id);
+        }
+    }
+    entry
+}
+
+fn search_payload(
+    ctx: &ToolContext,
+    query: &str,
+    session_id: Option<&str>,
+    mut hits: Vec<SearchHit>,
+    sort: SearchSort,
+    detail: &str,
+    scope_is_none: bool,
+) -> Value {
+    redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref());
+    let total = hits.len();
+    let keep_roles = ["user".to_owned(), "assistant".to_owned()];
+    let mut full_keys: HashSet<(String, i64)> = HashSet::new();
+    let mut grouped: HashMap<String, (SessionId, Vec<i64>, bool)> = HashMap::new();
+    for (index, hit) in hits.iter().enumerate() {
+        let full = detail == "full" || index == 0;
+        if full {
+            full_keys.insert((hit.session_id.as_str().to_owned(), hit.message_id));
+        }
+        let group = grouped
+            .entry(hit.session_id.as_str().to_owned())
+            .or_insert_with(|| (hit.session_id.clone(), Vec::new(), false));
+        group.1.push(hit.message_id);
+        if full {
+            group.2 = true;
+        }
+    }
+    let mut views: HashMap<(String, i64), AnchoredView> = HashMap::new();
+    for (session_key, (session_id, anchors, wants_bookends)) in grouped {
+        let bookend = if wants_bookends { 3 } else { 0 };
+        let loaded = ctx
+            .store
+            .read_anchored_views(
+                &session_id,
+                &anchors,
+                DEFAULT_SCROLL_WINDOW,
+                bookend,
+                Some(&keep_roles),
+                true,
+            )
+            .unwrap_or_default();
+        for (anchor, view) in loaded {
+            views.insert((session_key.clone(), anchor), view);
+        }
+    }
+    let values: Vec<Value> = hits
+        .iter()
+        .enumerate()
+        .map(|(index, hit)| {
+            let first = index == 0;
+            let key = (hit.session_id.as_str().to_owned(), hit.message_id);
+            let full = full_keys.contains(&key);
+            let view = views.remove(&key).unwrap_or_default();
+            build_search_entry(ctx, hit, &view, full, first, sort, scope_is_none)
+        })
+        .collect();
+    let mut payload = json!({
+        "query": query,
+        "hits": values,
+        "count": total,
+    });
+    if let Some(session_id) = session_id {
+        payload["session_id"] = json!(session_id);
+    }
+    payload
+}
+
+fn lineage_related(store: &StateStore, left: &SessionId, right: &SessionId) -> bool {
+    if left == right {
+        return true;
+    }
+    let contains = |from: &SessionId, needle: &SessionId| {
+        store
+            .session_compression_lineage(from.as_str())
+            .is_ok_and(|lineage| lineage.iter().any(|id| id.as_str() == needle.as_str()))
+    };
+    contains(left, right) || contains(right, left)
+}
+
+fn scroll_result(
+    ctx: &ToolContext,
+    requested_id: &SessionId,
+    anchor: i64,
+    window: usize,
+    scope: Option<&SenderScope>,
+) -> HermesResult<ToolResult> {
+    let mut target = requested_id.clone();
+    let mut warning: Option<String> = None;
+    let mut view = ctx.store.read_around(&target, anchor, window, true)?;
+    if view.window.is_empty()
+        && let Some(owner) = ctx.store.message_owner(anchor)?
+        && owner != target
+        && lineage_related(&ctx.store, &target, &owner)
+        && session_in_scope(ctx, scope, owner.as_str())
+    {
+        warning = Some(format!(
+            "around_message_id {anchor} lives in {owner} (child of {requested_id}); rebound transparently"
+        ));
+        target = owner;
+        view = ctx.store.read_around(&target, anchor, window, true)?;
+    }
+    let mut around = anchor;
+    if (view.window.is_empty() || !view.window.iter().any(|stored| stored.id == anchor))
+        && let Some(nearest) = ctx.store.nearest_recall_id(&target, anchor)?
+    {
+        let snapped = ctx.store.read_around(&target, nearest, window, true)?;
+        if !snapped.window.is_empty() {
+            around = nearest;
+            view = snapped;
+            let message = format!(
+                "around_message_id {anchor} not in session_id {requested_id}; showing nearest message {nearest}"
+            );
+            warning = Some(match warning {
+                Some(existing) => format!("{existing}; {message}"),
+                None => message,
+            });
+        }
+    }
+    if view.window.is_empty() {
+        return Ok(ToolResult {
+            output: format!("around_message_id {anchor} not in session_id {requested_id}"),
+            is_error: true,
+            metadata: json!({
+                "error": "message_not_found",
+                "session_id": requested_id.as_str(),
+                "around_message_id": anchor,
+            }),
+        });
+    }
+    let messages = shaped_scroll_messages(&view.window, ctx.secrets.as_ref(), around);
+    let mut payload = json!({
+        "success": true,
+        "mode": "scroll",
+        "action": "scroll",
+        "session_id": target.as_str(),
+        "around_message_id": around,
+        "messages": messages,
+        "messages_before": view.before,
+        "messages_after": view.after,
+    });
+    if let Some(warning) = warning {
+        payload["warning"] = json!(warning);
+    }
+    json_output(payload)
+}
+
+/// Shape scroll rows within one shared character budget so a long window can
+/// never return unbounded transcript content.
+fn shaped_scroll_messages(
+    window: &[StoredMessage],
+    secrets: &SecretScope,
+    anchor: i64,
+) -> Vec<Value> {
+    let total = window.len();
+    let mut remaining = SCROLL_TOTAL_CHARS;
+    let mut messages = Vec::with_capacity(total);
+    for (index, stored) in window.iter().enumerate() {
+        let slots_left = total.saturating_sub(index).max(1);
+        let share = remaining / slots_left;
+        let max_chars = if share > 1 {
+            (share - 1).min(SCROLL_MESSAGE_CHARS)
+        } else {
+            0
+        };
+        let value = shaped_stored_message(stored, secrets, Some(max_chars), stored.id == anchor);
+        let used = value
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or(0, |content| content.chars().count());
+        remaining = remaining.saturating_sub(used);
+        messages.push(value);
+    }
+    messages
+}
+
 fn session_not_found(session_id: &str) -> ToolResult {
     ToolResult {
         output: format!("session_id not found: {session_id}"),
@@ -749,7 +1256,17 @@ impl Tool for SessionSearchTool {
             "properties": {
                 "query": {"type": "string", "maxLength": MAX_SEARCH_QUERY_BYTES},
                 "session_id": {"type": "string", "maxLength": MAX_SESSION_ID_ARG_BYTES},
-                "limit": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_LIMIT}
+                "limit": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_LIMIT},
+                "sort": {"type": "string", "enum": ["relevance", "newest", "oldest"]},
+                "role_filter": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}}
+                    ]
+                },
+                "detail": {"type": "string", "enum": ["adaptive", "full"]},
+                "around_message_id": {"type": "integer", "minimum": 1},
+                "window": {"type": "integer", "minimum": 0, "maximum": MAX_SCROLL_WINDOW}
             },
             "additionalProperties": false
         })
@@ -759,6 +1276,21 @@ impl Tool for SessionSearchTool {
         let query = optional_search_query(&args)?;
         let session_id = optional_session_id(&args)?;
         let limit = search_limit(&args)?;
+        let sort = optional_sort(&args)?.unwrap_or_default();
+        let role_filter = optional_role_filter(&args)?;
+        let around_message_id = optional_message_id(&args)?;
+        let window = optional_usize(&args, "window", DEFAULT_SCROLL_WINDOW, MAX_SCROLL_WINDOW)?;
+        let detail = optional_string(&args, "detail")?.unwrap_or("adaptive");
+        if !matches!(detail, "adaptive" | "full") {
+            return Err(HermesError::Validation(
+                "'detail' must be adaptive or full".to_owned(),
+            ));
+        }
+        if around_message_id.is_some() && session_id.is_none() {
+            return Err(HermesError::Validation(
+                "'around_message_id' requires 'session_id'".to_owned(),
+            ));
+        }
         let scope = match recall_config(ctx) {
             RecallConfig::Shared => None,
             RecallConfig::Sender { operators } => sender_recall_scope(ctx, &operators),
@@ -768,17 +1300,38 @@ impl Tool for SessionSearchTool {
             if !session_in_scope(ctx, scope.as_ref(), session_id) {
                 return Ok(session_not_found(session_id));
             }
+            if query.is_none()
+                && let Some(anchor) = around_message_id
+            {
+                return scroll_result(
+                    ctx,
+                    &SessionId(session_id.to_owned()),
+                    anchor,
+                    window,
+                    scope.as_ref(),
+                );
+            }
             if let Some(query) = query.as_deref() {
-                let mut hits =
-                    ctx.store
-                        .search_session(&SessionId(session_id.to_owned()), query, limit)?;
-                redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref());
-                return json_output(json!({
-                    "query": query,
-                    "session_id": session_id,
-                    "hits": hits,
-                    "count": hits.len()
-                }));
+                let target = SessionId(session_id.to_owned());
+                let hits = search_hits_for_session(
+                    &ctx.store,
+                    &target,
+                    query,
+                    role_filter.as_deref(),
+                    limit,
+                    sort,
+                    scope.as_ref(),
+                )?;
+                let payload = search_payload(
+                    ctx,
+                    query,
+                    Some(session_id),
+                    hits,
+                    sort,
+                    detail,
+                    scope.is_none(),
+                );
+                return json_output(payload);
             }
             // Read shape: the session's stored summary plus the visible ends
             // of its transcript, so a long session's reply never loads the
@@ -822,9 +1375,17 @@ impl Tool for SessionSearchTool {
             if scope.is_some() && !session_in_scope(ctx, scope.as_ref(), ctx.session_id.as_str()) {
                 return json_output(json!({"query": query, "hits": [], "count": 0}));
             }
-            let mut hits = ctx.store.search_session(&ctx.session_id, query, limit)?;
-            redact_search_hit_snippets(&mut hits, ctx.secrets.as_ref());
-            return json_output(json!({"query": query, "hits": hits, "count": hits.len()}));
+            let hits = search_hits_for_session(
+                &ctx.store,
+                &ctx.session_id,
+                query,
+                role_filter.as_deref(),
+                limit,
+                sort,
+                scope.as_ref(),
+            )?;
+            let payload = search_payload(ctx, query, None, hits, sort, detail, scope.is_none());
+            return json_output(payload);
         }
         // Browse shape: recent sessions the caller may recall. The current
         // session's lineage root is already in the caller's live context, so it

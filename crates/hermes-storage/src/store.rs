@@ -20,12 +20,13 @@ use std::thread;
 
 use hermes_core::{
     HermesError, HermesResult, MemoryConfig, Message, Role, STEER_DISPLAY_KIND, SessionId,
-    SessionMetadata, TokenUsage, ensure_private_dir, is_hidden_display_kind,
-    is_machinery_display_kind,
+    SessionMetadata, TokenUsage, UserRowInput, classify_user_row_provenance, ensure_private_dir,
+    is_hidden_display_kind, is_machinery_display_kind,
 };
-use rusqlite::types::Type;
+use rusqlite::types::{Type, Value as SqlValue};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -36,9 +37,9 @@ use uuid::Uuid;
 
 use crate::history_identity::{DisplayDigest, HistoryCopy, resolve_history};
 use crate::models::{
-    CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry, MemoryScope, MessageEnds,
-    MessagePage, SearchHit, SenderScope, SessionOrigin, SessionStop, SteerEvidence, StoredResponse,
-    ToolPin,
+    AnchoredView, AnchoredWindow, CompressionRecord, CronJobRecord, CronRunRecord, MemoryEntry,
+    MemoryScope, MessageEnds, MessagePage, RowVisibility, SearchHit, SearchSort, SenderScope,
+    SessionOrigin, SessionStop, SteerEvidence, StoredMessage, StoredResponse, ToolPin,
 };
 use crate::schema;
 
@@ -164,6 +165,14 @@ const MAX_LOST_TURN_TEXT_BYTES: usize = 64 * 1024;
 /// the session row; the bound keeps a pathological compaction history from
 /// growing one session's ledger without limit.
 const MAX_ABSORBED_IDENTITIES_PER_SESSION: usize = 4096;
+/// Maximum raw rows one search source query materializes before paging.
+///
+/// Search ranks at the SQL layer and applies its logical-message dedupe and
+/// pagination afterwards, so the scan itself must stay bounded even when a
+/// caller asks for a small page from a large transcript set.
+const MAX_SEARCH_SOURCE_ROWS: usize = 4096;
+/// Maximum approximate payload bytes one search source query materializes.
+const MAX_SEARCH_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The lowercase SHA-256 hex digest of `text`.
 pub(crate) fn sha256_hex_of(text: &str) -> String {
@@ -316,6 +325,26 @@ pub struct RemovedMessageRow {
     pub display_metadata: Option<String>,
 }
 
+/// One archived row removed alongside a live message removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchivedMessageRow {
+    archive_id: i64,
+    original_id: i64,
+    session_id: String,
+    seq: i64,
+    role: String,
+    content: String,
+    reasoning: Option<String>,
+    tool_calls_json: Option<String>,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    created_at: String,
+    message_uid: Option<String>,
+    display_kind: Option<String>,
+    display_metadata: Option<String>,
+    archived_at: String,
+}
+
 /// Outcome of taking back the last user turn for `/retry`.
 ///
 /// The replaced exchange is removed from the live transcript, so an archived or
@@ -336,6 +365,8 @@ pub struct RetryTakeback {
     pub takeback_seq: i64,
     /// Exact stored rows the takeback removed, in transcript order.
     pub snapshot: Vec<RemovedMessageRow>,
+    /// Archived copies deleted by the takeback, restored with the snapshot.
+    archived_snapshot: Vec<ArchivedMessageRow>,
 }
 
 /// State of a durable lost-turn admission row.
@@ -2122,16 +2153,21 @@ impl StateStore {
             return Err(HermesError::NotFound(format!("session {session_id}")));
         }
         // Record the identities the rewind is about to remove, so display
-        // reads can keep resolving which live lookalikes stay hidden.
+        // reads can keep resolving which live lookalikes stay hidden, and
+        // delete matching archived copies so a pruned tombstone cannot revive
+        // them later.
+        let removed_seq = keep_through_seq.saturating_add(1);
+        let removed_rows = snapshot_removed_rows_with_ids(&transaction, session_id, removed_seq)?;
         let removed_at = wall_unix_millis(OffsetDateTime::now_utc())?;
         let takeback_seq = next_removed_identity_takeback_seq(&transaction, session_id)?;
-        write_removed_identities(
+        write_removed_identity_rows(
             &transaction,
             session_id,
-            keep_through_seq.saturating_add(1),
+            &removed_rows,
             removed_at,
             takeback_seq,
         )?;
+        delete_matching_archived_copies(&transaction, session_id, &removed_rows, None)?;
         let deleted = transaction
             .execute(
                 "DELETE FROM messages WHERE session_id = ?1 AND seq > ?2",
@@ -2189,35 +2225,61 @@ impl StateStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .storage()?;
+        let live_rows = snapshot_removed_rows_by_uid(&transaction, session_id, message_uid)?;
+        let archived_deleted = delete_matching_archived_copies(
+            &transaction,
+            session_id,
+            &live_rows,
+            Some(message_uid),
+        )?;
+        if live_rows.is_empty() && archived_deleted.is_empty() {
+            return Ok(false);
+        }
+        let tombstone_rows: Vec<(i64, RemovedMessageRow)> = if live_rows.is_empty() {
+            archived_deleted
+                .iter()
+                .map(archived_row_as_removed)
+                .collect()
+        } else {
+            live_rows
+        };
+        let removed_at = wall_unix_millis(OffsetDateTime::now_utc())?;
+        let takeback_seq = next_removed_identity_takeback_seq(&transaction, session_id)?;
+        write_removed_identity_rows(
+            &transaction,
+            session_id,
+            &tombstone_rows,
+            removed_at,
+            takeback_seq,
+        )?;
         let deleted = transaction
             .execute(
                 "DELETE FROM messages WHERE session_id = ?1 AND message_uid = ?2",
                 params![session_id.as_str(), message_uid],
             )
             .storage()?;
-        if deleted == 0 {
-            return Ok(false);
-        }
-        // `messages_fts_after_delete` removes the deleted row from `messages_fts` atomically.
-        let remaining: i64 = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
-                params![session_id.as_str()],
-                |row| row.get(0),
-            )
-            .storage()?;
-        let changed = transaction
-            .execute(
-                "UPDATE sessions SET message_count = ?2, updated_at = ?3 WHERE id = ?1",
-                params![
-                    session_id.as_str(),
-                    remaining,
-                    encode_time(OffsetDateTime::now_utc()),
-                ],
-            )
-            .storage()?;
-        if changed == 0 {
-            return Err(HermesError::NotFound(format!("session {session_id}")));
+        if deleted > 0 {
+            // `messages_fts_after_delete` removes the deleted row from `messages_fts` atomically.
+            let remaining: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+                    params![session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            let changed = transaction
+                .execute(
+                    "UPDATE sessions SET message_count = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![
+                        session_id.as_str(),
+                        remaining,
+                        encode_time(OffsetDateTime::now_utc()),
+                    ],
+                )
+                .storage()?;
+            if changed == 0 {
+                return Err(HermesError::NotFound(format!("session {session_id}")));
+            }
         }
         transaction.commit().storage()?;
         Ok(true)
@@ -2344,14 +2406,18 @@ impl StateStore {
             .storage()?;
         let removed_at = wall_unix_millis(OffsetDateTime::now_utc())?;
         let takeback_seq = next_removed_identity_takeback_seq(&transaction, session_id)?;
-        let snapshot = snapshot_removed_rows(&transaction, session_id, target_seq)?;
-        write_removed_identities(
+        let snapshot_rows = snapshot_removed_rows_with_ids(&transaction, session_id, target_seq)?;
+        let snapshot: Vec<RemovedMessageRow> =
+            snapshot_rows.iter().map(|(_, row)| row.clone()).collect();
+        write_removed_identity_rows(
             &transaction,
             session_id,
-            target_seq,
+            &snapshot_rows,
             removed_at,
             takeback_seq,
         )?;
+        let archived_snapshot =
+            delete_matching_archived_copies(&transaction, session_id, &snapshot_rows, None)?;
         let removed_rows = transaction
             .execute(
                 "DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2",
@@ -2386,6 +2452,7 @@ impl StateStore {
             keep_through_seq,
             takeback_seq,
             snapshot,
+            archived_snapshot,
         }))
     }
 
@@ -2453,6 +2520,33 @@ impl StateStore {
                         row.message_uid,
                         row.display_kind,
                         row.display_metadata,
+                    ],
+                )
+                .storage()?;
+        }
+        for row in &takeback.archived_snapshot {
+            transaction
+                .execute(
+                    "INSERT INTO messages_archive (
+                        original_id, session_id, seq, role, content, reasoning,
+                        tool_calls_json, tool_call_id, tool_name, created_at, message_uid,
+                        display_kind, display_metadata, archived_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    params![
+                        row.original_id,
+                        row.session_id,
+                        row.seq,
+                        row.role,
+                        row.content,
+                        row.reasoning,
+                        row.tool_calls_json,
+                        row.tool_call_id,
+                        row.tool_name,
+                        row.created_at,
+                        row.message_uid,
+                        row.display_kind,
+                        row.display_metadata,
+                        row.archived_at,
                     ],
                 )
                 .storage()?;
@@ -3293,6 +3387,7 @@ impl StateStore {
                 .storage()?;
             count_to_usize(count)?
         };
+        archive_session_live_rows(&transaction, session_id)?;
         transaction
             .execute(
                 "DELETE FROM messages WHERE session_id = ?1",
@@ -3521,6 +3616,7 @@ impl StateStore {
 
         let mut archived_rows = 0_usize;
         for row in covered.iter().filter(|row| !claimed.contains(&row.id)) {
+            archive_live_message_row(&transaction, row.id)?;
             transaction
                 .execute("DELETE FROM messages WHERE id = ?1", params![row.id])
                 .storage()?;
@@ -4162,7 +4258,8 @@ impl StateStore {
         let connection = self.lock()?;
         let mut statement = connection
             .prepare(&format!(
-                "SELECT m.session_id, s.title, substr(m.content, 1, ?4), 0.0
+                "SELECT m.id, m.session_id, s.title, m.role, m.created_at,
+                        substr(m.content, 1, ?4), 0.0
                  FROM messages m
                  JOIN sessions s ON s.id = m.session_id
                  WHERE m.content LIKE ?1 ESCAPE '\\'
@@ -4183,6 +4280,384 @@ impl StateStore {
             truncate_snippet_in_place(&mut hit.snippet, MAX_LIKE_SNIPPET_CHARS);
         }
         Ok(hits)
+    }
+
+    /// Search transcript messages across one or more sessions.
+    ///
+    /// With `compacted_only` true, only compaction-archived originals are
+    /// searched; each owner gets its own page (`limit` / `offset`) and the
+    /// pages are joined in owner order after one grouped full-text pass.
+    /// Otherwise live rows and archived originals are searched together, one
+    /// hit per logical message, ordered by `sort`.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for failed reads or malformed stored rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_messages(
+        &self,
+        query: &str,
+        session_ids: Option<&[SessionId]>,
+        role_filter: Option<&[String]>,
+        limit: usize,
+        offset: usize,
+        sort: SearchSort,
+        scope: Option<&SenderScope>,
+        compacted_only: bool,
+    ) -> HermesResult<Vec<SearchHit>> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let connection = self.lock()?;
+        let mut visibility_cache: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+        if compacted_only {
+            let Some(owners) = session_ids else {
+                return Ok(Vec::new());
+            };
+            if owners.is_empty() {
+                return Ok(Vec::new());
+            }
+            let raw = query_search_source(
+                &connection,
+                true,
+                query,
+                SearchOwners::List(owners),
+                role_filter,
+                scope,
+                false,
+            )?;
+            let mut grouped: BTreeMap<String, Vec<RawSearchHit>> = BTreeMap::new();
+            for candidate in raw {
+                let visible = recall_visible_id_cached(
+                    &connection,
+                    &candidate.hit.session_id,
+                    &mut visibility_cache,
+                )?;
+                if !visible.contains(&candidate.hit.message_id) {
+                    continue;
+                }
+                grouped
+                    .entry(candidate.hit.session_id.as_str().to_owned())
+                    .or_default()
+                    .push(candidate);
+            }
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            for owner in owners {
+                if !seen.insert(owner.as_str().to_owned()) {
+                    continue;
+                }
+                if !grouped.contains_key(owner.as_str()) {
+                    let single = std::slice::from_ref(owner);
+                    let retry = query_search_source(
+                        &connection,
+                        true,
+                        query,
+                        SearchOwners::List(single),
+                        role_filter,
+                        scope,
+                        true,
+                    )?;
+                    for candidate in retry {
+                        let visible = recall_visible_id_cached(
+                            &connection,
+                            &candidate.hit.session_id,
+                            &mut visibility_cache,
+                        )?;
+                        if visible.contains(&candidate.hit.message_id) {
+                            grouped
+                                .entry(candidate.hit.session_id.as_str().to_owned())
+                                .or_default()
+                                .push(candidate);
+                        }
+                    }
+                }
+                let page = grouped.remove(owner.as_str()).unwrap_or_default();
+                let mut page = dedupe_raw_hits(page);
+                sort_raw_hits(&mut page, sort);
+                out.extend(
+                    page.into_iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|candidate| candidate.hit),
+                );
+            }
+            return Ok(out);
+        }
+        let raw = match session_ids {
+            Some(owners) => {
+                if owners.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut combined = query_search_source(
+                    &connection,
+                    false,
+                    query,
+                    SearchOwners::List(owners),
+                    role_filter,
+                    scope,
+                    false,
+                )?;
+                combined.extend(query_search_source(
+                    &connection,
+                    true,
+                    query,
+                    SearchOwners::List(owners),
+                    role_filter,
+                    scope,
+                    false,
+                )?);
+                combined
+            }
+            None => query_search_source(
+                &connection,
+                false,
+                query,
+                SearchOwners::Roots,
+                role_filter,
+                scope,
+                false,
+            )?,
+        };
+        let mut visible_raw = Vec::new();
+        for candidate in raw {
+            let visible = recall_visible_id_cached(
+                &connection,
+                &candidate.hit.session_id,
+                &mut visibility_cache,
+            )?;
+            if visible.contains(&candidate.hit.message_id) {
+                visible_raw.push(candidate);
+            }
+        }
+        let mut deduped = dedupe_raw_hits(visible_raw);
+        sort_raw_hits(&mut deduped, sort);
+        Ok(deduped
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|candidate| candidate.hit)
+            .collect())
+    }
+
+    /// Recall rows on both sides of an anchor row id, optionally excluding
+    /// undone messages before counting while keeping compaction-retired
+    /// originals.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for failed reads or malformed stored rows.
+    pub fn read_around(
+        &self,
+        session_id: &SessionId,
+        anchor: i64,
+        window: usize,
+        exclude_rewound: bool,
+    ) -> HermesResult<AnchoredWindow> {
+        let connection = self.lock()?;
+        let rows = if exclude_rewound {
+            visible_recall_rows_on(&connection, session_id)?
+        } else {
+            load_recall_rows_on(&connection, session_id)?
+        };
+        let Some(anchor_index) = rows.iter().position(|row| row.id == anchor) else {
+            return Ok(AnchoredWindow::default());
+        };
+        let before_start = anchor_index.saturating_sub(window);
+        let after_end = anchor_index
+            .saturating_add(1)
+            .saturating_add(window)
+            .min(rows.len());
+        let window_rows = rows[before_start..after_end]
+            .iter()
+            .map(RecallRow::stored)
+            .collect();
+        Ok(AnchoredWindow {
+            window: window_rows,
+            before: anchor_index.saturating_sub(before_start),
+            after: after_end.saturating_sub(anchor_index.saturating_add(1)),
+        })
+    }
+
+    /// Anchored window filtered to `keep_roles` (the anchor is always kept)
+    /// plus leading and trailing session bookends.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for failed reads or malformed stored rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_anchored_view(
+        &self,
+        session_id: &SessionId,
+        anchor: i64,
+        window: usize,
+        bookend: usize,
+        keep_roles: Option<&[String]>,
+        exclude_rewound: bool,
+    ) -> HermesResult<AnchoredView> {
+        let connection = self.lock()?;
+        let rows = if exclude_rewound {
+            visible_recall_rows_on(&connection, session_id)?
+        } else {
+            load_recall_rows_on(&connection, session_id)?
+        };
+        Ok(anchored_view_from_rows(
+            &rows, anchor, window, bookend, keep_roles,
+        ))
+    }
+
+    /// Hydrate several anchors of one session from a single visibility and
+    /// transcript load.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for failed reads or malformed stored rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_anchored_views(
+        &self,
+        session_id: &SessionId,
+        anchors: &[i64],
+        window: usize,
+        bookend: usize,
+        keep_roles: Option<&[String]>,
+        exclude_rewound: bool,
+    ) -> HermesResult<BTreeMap<i64, AnchoredView>> {
+        let mut views = BTreeMap::new();
+        if anchors.is_empty() {
+            return Ok(views);
+        }
+        let connection = self.lock()?;
+        let rows = if exclude_rewound {
+            visible_recall_rows_on(&connection, session_id)?
+        } else {
+            load_recall_rows_on(&connection, session_id)?
+        };
+        for anchor in anchors {
+            views.insert(
+                *anchor,
+                anchored_view_from_rows(&rows, *anchor, window, bookend, keep_roles),
+            );
+        }
+        Ok(views)
+    }
+
+    /// First recallable id after the missing anchor, otherwise the last
+    /// recallable id; `None` when the session has no recallable row.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for failed reads or malformed stored rows.
+    pub fn nearest_recall_id(
+        &self,
+        session_id: &SessionId,
+        anchor: i64,
+    ) -> HermesResult<Option<i64>> {
+        let connection = self.lock()?;
+        let rows = visible_recall_rows_on(&connection, session_id)?;
+        Ok(rows
+            .iter()
+            .find(|row| row.id > anchor)
+            .or_else(|| rows.last())
+            .map(|row| row.id))
+    }
+
+    /// The session owning a stored or taken-back row id, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for a failed lookup.
+    pub fn message_owner(&self, message_id: i64) -> HermesResult<Option<SessionId>> {
+        let connection = self.lock()?;
+        let owner: Option<String> = connection
+            .query_row(
+                "SELECT session_id FROM messages WHERE id = ?1
+                 UNION ALL
+                 SELECT session_id FROM messages_archive WHERE original_id = ?1
+                 UNION ALL
+                 SELECT session_id FROM removed_message_identities WHERE row_id = ?1
+                 LIMIT 1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        Ok(owner.map(SessionId))
+    }
+
+    /// The human prompts first stored after `message_id`'s message, oldest
+    /// first and once each, through compaction copies, with the user's own
+    /// words as content. Prompts whose newest stored copy was undone are left
+    /// out; a foreign message yields an empty result.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors for failed reads or malformed stored rows.
+    pub fn read_later_prompts(
+        &self,
+        session_id: &SessionId,
+        message_id: i64,
+        limit: usize,
+    ) -> HermesResult<Vec<StoredMessage>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let connection = self.lock()?;
+        let rows = visible_recall_rows_on(&connection, session_id)?;
+        let mut groups: BTreeMap<String, Vec<&RecallRow>> = BTreeMap::new();
+        for row in &rows {
+            let key = row
+                .message
+                .uid
+                .as_deref()
+                .filter(|uid| !uid.is_empty())
+                .map_or_else(|| format!("row:{}", row.id), |uid| format!("uid:{uid}"));
+            groups.entry(key).or_default().push(row);
+        }
+        let Some(anchor_group) = groups
+            .values()
+            .find(|group| group.iter().any(|row| row.id == message_id))
+        else {
+            return Ok(Vec::new());
+        };
+        let anchor_first = anchor_group
+            .iter()
+            .map(|row| row.id)
+            .min()
+            .unwrap_or(message_id);
+        let mut ordered: Vec<(i64, &Vec<&RecallRow>)> = groups
+            .values()
+            .filter_map(|group| {
+                let first = group.iter().map(|row| row.id).min()?;
+                (first > anchor_first).then_some((first, group))
+            })
+            .collect();
+        ordered.sort_by_key(|(first, _)| *first);
+        let mut out = Vec::new();
+        for (_, group) in ordered {
+            let Some(newest) = group.iter().max_by_key(|row| row.id) else {
+                continue;
+            };
+            if newest.message.role != Role::User {
+                continue;
+            }
+            let text = user_prompt_text(&newest.message);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let mut message = newest.message.clone();
+            message.content = text;
+            out.push(StoredMessage {
+                id: newest.id,
+                session_id: session_id.clone(),
+                message,
+                visibility: newest.visibility,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Insert or update a memory entry, returning its canonical stored form.
@@ -5678,28 +6153,21 @@ fn parent_session_id_on(
         .map(SessionId))
 }
 
-/// Snapshot the stored rows a takeback is about to remove, in transcript
-/// order, so a failed re-run can restore the exact prior exchange.
-fn snapshot_removed_rows(
+/// Snapshot live rows selected by one fixed query, with their row ids, in
+/// transcript order.
+fn snapshot_removed_rows_query(
     transaction: &Transaction<'_>,
-    session_id: &SessionId,
-    from_seq: i64,
-) -> HermesResult<Vec<RemovedMessageRow>> {
+    sql: &str,
+    values: &[SqlValue],
+) -> HermesResult<Vec<(i64, RemovedMessageRow)>> {
     let mut snapshot = Vec::new();
     let mut used_bytes = 0_usize;
-    let mut statement = transaction
-        .prepare(
-            "SELECT seq, role, content, reasoning, tool_calls_json, tool_call_id, \
-                    tool_name, created_at, message_uid, display_kind, display_metadata \
-             FROM messages WHERE session_id = ?1 AND seq >= ?2 ORDER BY seq ASC, id ASC",
-        )
-        .storage()?;
-    let mut rows = statement
-        .query(params![session_id.as_str(), from_seq])
-        .storage()?;
+    let mut statement = transaction.prepare(sql).storage()?;
+    let mut rows = statement.query(params_from_iter(values.iter())).storage()?;
     while let Some(row) = rows.next().storage()? {
-        let content: String = row.get(2).storage()?;
-        let tool_calls_json: Option<String> = row.get(4).storage()?;
+        let row_id: i64 = row.get(0).storage()?;
+        let content: String = row.get(3).storage()?;
+        let tool_calls_json: Option<String> = row.get(5).storage()?;
         let row_bytes = content
             .len()
             .saturating_add(tool_calls_json.as_deref().map_or(0, str::len));
@@ -5711,21 +6179,62 @@ fn snapshot_removed_rows(
             ));
         }
         used_bytes = used_bytes.saturating_add(row_bytes);
-        snapshot.push(RemovedMessageRow {
-            seq: row.get(0).storage()?,
-            role: row.get(1).storage()?,
-            content,
-            reasoning: row.get(3).storage()?,
-            tool_calls_json,
-            tool_call_id: row.get(5).storage()?,
-            tool_name: row.get(6).storage()?,
-            created_at: row.get(7).storage()?,
-            message_uid: row.get(8).storage()?,
-            display_kind: row.get(9).storage()?,
-            display_metadata: row.get(10).storage()?,
-        });
+        snapshot.push((
+            row_id,
+            RemovedMessageRow {
+                seq: row.get(1).storage()?,
+                role: row.get(2).storage()?,
+                content,
+                reasoning: row.get(4).storage()?,
+                tool_calls_json,
+                tool_call_id: row.get(6).storage()?,
+                tool_name: row.get(7).storage()?,
+                created_at: row.get(8).storage()?,
+                message_uid: row.get(9).storage()?,
+                display_kind: row.get(10).storage()?,
+                display_metadata: row.get(11).storage()?,
+            },
+        ));
     }
     Ok(snapshot)
+}
+
+/// Snapshot the stored rows a takeback is about to remove, in transcript
+/// order, so a failed re-run can restore the exact prior exchange.
+fn snapshot_removed_rows_with_ids(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    from_seq: i64,
+) -> HermesResult<Vec<(i64, RemovedMessageRow)>> {
+    snapshot_removed_rows_query(
+        transaction,
+        "SELECT id, seq, role, content, reasoning, tool_calls_json, tool_call_id, \
+                tool_name, created_at, message_uid, display_kind, display_metadata \
+         FROM messages WHERE session_id = ?1 AND seq >= ?2 ORDER BY seq ASC, id ASC",
+        &[
+            SqlValue::Text(session_id.as_str().to_owned()),
+            SqlValue::Integer(from_seq),
+        ],
+    )
+}
+
+/// Snapshot the live rows carrying one durable identity.
+fn snapshot_removed_rows_by_uid(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    message_uid: &str,
+) -> HermesResult<Vec<(i64, RemovedMessageRow)>> {
+    snapshot_removed_rows_query(
+        transaction,
+        "SELECT id, seq, role, content, reasoning, tool_calls_json, tool_call_id, \
+                tool_name, created_at, message_uid, display_kind, display_metadata \
+         FROM messages WHERE session_id = ?1 AND message_uid = ?2 \
+         ORDER BY seq ASC, id ASC",
+        &[
+            SqlValue::Text(session_id.as_str().to_owned()),
+            SqlValue::Text(message_uid.to_owned()),
+        ],
+    )
 }
 
 /// The next per-session takeback sequence, one above the newest recorded.
@@ -5755,68 +6264,46 @@ fn next_removed_identity_takeback_seq(
 /// its `takeback_seq`; the retention prune keeps the newest
 /// [`MAX_REMOVED_IDENTITIES_PER_SESSION`] entries ordered by whole takebacks,
 /// so the boundary never drops part of a single takeback.
-fn write_removed_identities(
+fn write_removed_identity_rows(
     transaction: &Transaction<'_>,
     session_id: &SessionId,
-    from_seq: i64,
+    rows: &[(i64, RemovedMessageRow)],
     removed_at: i64,
     takeback_seq: i64,
 ) -> HermesResult<()> {
-    {
-        let mut statement = transaction
-            .prepare(
-                "SELECT id, message_uid, role, content, tool_call_id, tool_name, \
-                        tool_calls_json, created_at \
-                 FROM messages WHERE session_id = ?1 AND seq >= ?2 ORDER BY seq ASC, id ASC",
+    for (row_id, row) in rows {
+        let identity = match row.message_uid.as_deref() {
+            Some(uid) if !uid.is_empty() => uid.to_owned(),
+            _ => format!("row:{row_id}"),
+        };
+        let content_sha256 = sha256_hex_of(&row.content);
+        let tool_calls_sha256 = row
+            .tool_calls_json
+            .as_deref()
+            .map_or_else(|| sha256_hex_of(""), sha256_hex_of);
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO removed_message_identities \
+                    (session_id, identity, row_id, message_uid, takeback_seq, role, \
+                     content_sha256, tool_call_id, tool_name, tool_calls_sha256, \
+                     created_at, removed_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    session_id.as_str(),
+                    identity,
+                    row_id,
+                    row.message_uid.as_deref().filter(|uid| !uid.is_empty()),
+                    takeback_seq,
+                    Some(row.role.as_str()),
+                    content_sha256,
+                    row.tool_call_id.as_deref(),
+                    row.tool_name.as_deref(),
+                    tool_calls_sha256,
+                    Some(row.created_at.as_str()),
+                    removed_at
+                ],
             )
             .storage()?;
-        let mut rows = statement
-            .query(params![session_id.as_str(), from_seq])
-            .storage()?;
-        while let Some(row) = rows.next().storage()? {
-            let row_id: i64 = row.get(0).storage()?;
-            let message_uid: Option<String> = row.get(1).storage()?;
-            let role: Option<String> = row.get(2).storage()?;
-            let content: Option<String> = row.get(3).storage()?;
-            let tool_call_id: Option<String> = row.get(4).storage()?;
-            let tool_name: Option<String> = row.get(5).storage()?;
-            let tool_calls_json: Option<String> = row.get(6).storage()?;
-            let created_at: Option<String> = row.get(7).storage()?;
-            let identity = match message_uid.as_deref() {
-                Some(uid) if !uid.is_empty() => uid.to_owned(),
-                _ => format!("row:{row_id}"),
-            };
-            let content_sha256 = content.as_deref().map_or_else(
-                || sha256_hex_of(&format!("removed-row:{row_id}")),
-                sha256_hex_of,
-            );
-            let tool_calls_sha256 = tool_calls_json
-                .as_deref()
-                .map_or_else(|| sha256_hex_of(""), sha256_hex_of);
-            transaction
-                .execute(
-                    "INSERT OR REPLACE INTO removed_message_identities \
-                        (session_id, identity, row_id, message_uid, takeback_seq, role, \
-                         content_sha256, tool_call_id, tool_name, tool_calls_sha256, \
-                         created_at, removed_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![
-                        session_id.as_str(),
-                        identity,
-                        row_id,
-                        message_uid.filter(|uid| !uid.is_empty()),
-                        takeback_seq,
-                        role,
-                        content_sha256,
-                        tool_call_id,
-                        tool_name,
-                        tool_calls_sha256,
-                        created_at,
-                        removed_at
-                    ],
-                )
-                .storage()?;
-        }
     }
     let retained = i64::try_from(MAX_REMOVED_IDENTITIES_PER_SESSION).unwrap_or(i64::MAX);
     // Prune to the newest compact entries, ordered by whole takebacks: the
@@ -5832,6 +6319,142 @@ fn write_removed_identities(
         )
         .storage()?;
     Ok(())
+}
+
+/// The display digest of one removed live row for archive matching.
+fn removed_row_digest(row: &RemovedMessageRow) -> Option<DisplayDigest> {
+    let timestamp = parse_time(7, &row.created_at).ok()?.unix_timestamp();
+    Some(
+        DisplayDigest::text(row.role.clone(), row.content.clone(), timestamp).with_tools(
+            row.tool_call_id.clone(),
+            row.tool_name.clone(),
+            row.tool_calls_json.clone().unwrap_or_default(),
+        ),
+    )
+}
+
+/// The display digest of one archived row for archive matching.
+fn archived_row_digest(row: &ArchivedMessageRow) -> Option<DisplayDigest> {
+    let timestamp = parse_time(9, &row.created_at).ok()?.unix_timestamp();
+    Some(
+        DisplayDigest::text(row.role.clone(), row.content.clone(), timestamp).with_tools(
+            row.tool_call_id.clone(),
+            row.tool_name.clone(),
+            row.tool_calls_json.clone().unwrap_or_default(),
+        ),
+    )
+}
+
+/// Reinterpret one deleted archived row as a live removal snapshot so its
+/// identity can still be tombstoned when no live row carried it.
+fn archived_row_as_removed(row: &ArchivedMessageRow) -> (i64, RemovedMessageRow) {
+    (
+        row.original_id,
+        RemovedMessageRow {
+            seq: row.seq,
+            role: row.role.clone(),
+            content: row.content.clone(),
+            reasoning: row.reasoning.clone(),
+            tool_calls_json: row.tool_calls_json.clone(),
+            tool_call_id: row.tool_call_id.clone(),
+            tool_name: row.tool_name.clone(),
+            created_at: row.created_at.clone(),
+            message_uid: row.message_uid.clone(),
+            display_kind: row.display_kind.clone(),
+            display_metadata: row.display_metadata.clone(),
+        },
+    )
+}
+
+/// Delete archived copies matching a removal, across the session and its
+/// descendants, returning the deleted rows so a failed retry can restore them.
+fn delete_matching_archived_copies(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    live_rows: &[(i64, RemovedMessageRow)],
+    extra_uid: Option<&str>,
+) -> HermesResult<Vec<ArchivedMessageRow>> {
+    let mut ids = BTreeSet::new();
+    let mut uids = BTreeSet::new();
+    let mut digests = BTreeSet::new();
+    for (row_id, row) in live_rows {
+        ids.insert(*row_id);
+        if let Some(uid) = row.message_uid.as_deref().filter(|uid| !uid.is_empty()) {
+            uids.insert(uid.to_owned());
+        }
+        if let Some(digest) = removed_row_digest(row) {
+            digests.insert(digest);
+        }
+    }
+    if let Some(uid) = extra_uid.filter(|uid| !uid.is_empty()) {
+        uids.insert(uid.to_owned());
+    }
+    let candidates: Vec<ArchivedMessageRow> = {
+        let mut statement = transaction
+            .prepare(
+                "WITH RECURSIVE descendants(id) AS (
+                     SELECT ?1
+                     UNION
+                     SELECT s.id FROM sessions s
+                     JOIN descendants d ON s.parent_session_id = d.id
+                 )
+                 SELECT a.archive_id, a.original_id, a.session_id, a.seq, a.role,
+                        a.content, a.reasoning, a.tool_calls_json, a.tool_call_id,
+                        a.tool_name, a.created_at, a.message_uid, a.display_kind,
+                        a.display_metadata, a.archived_at
+                 FROM messages_archive a
+                 JOIN descendants d ON d.id = a.session_id
+                 ORDER BY a.archive_id",
+            )
+            .storage()?;
+        let mapped = statement
+            .query_map(params![session_id.as_str()], |row| {
+                Ok(ArchivedMessageRow {
+                    archive_id: row.get(0)?,
+                    original_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    seq: row.get(3)?,
+                    role: row.get(4)?,
+                    content: row.get(5)?,
+                    reasoning: row.get(6)?,
+                    tool_calls_json: row.get(7)?,
+                    tool_call_id: row.get(8)?,
+                    tool_name: row.get(9)?,
+                    created_at: row.get(10)?,
+                    message_uid: row.get(11)?,
+                    display_kind: row.get(12)?,
+                    display_metadata: row.get(13)?,
+                    archived_at: row.get(14)?,
+                })
+            })
+            .storage()?;
+        let mut candidates = Vec::new();
+        for row in mapped {
+            candidates.push(row.storage()?);
+        }
+        candidates
+    };
+    let mut deleted = Vec::new();
+    for row in candidates {
+        let uid_matches = row
+            .message_uid
+            .as_deref()
+            .filter(|uid| !uid.is_empty())
+            .is_some_and(|uid| uids.contains(uid));
+        let digest_matches =
+            archived_row_digest(&row).is_some_and(|digest| digests.contains(&digest));
+        if !(ids.contains(&row.original_id) || uid_matches || digest_matches) {
+            continue;
+        }
+        transaction
+            .execute(
+                "DELETE FROM messages_archive WHERE archive_id = ?1",
+                params![row.archive_id],
+            )
+            .storage()?;
+        deleted.push(row);
+    }
+    Ok(deleted)
 }
 
 fn load_connection_messages(
@@ -6547,12 +7170,565 @@ fn cron_run_from_row(row: &Row<'_>) -> rusqlite::Result<CronRunRecord> {
 }
 
 fn search_hit_from_row(row: &Row<'_>) -> rusqlite::Result<SearchHit> {
+    let created_at = column_time(row, 4)?;
     Ok(SearchHit {
-        session_id: SessionId(row.get(0)?),
-        session_title: row.get(1)?,
-        snippet: row.get(2)?,
-        rank: row.get(3)?,
+        message_id: row.get(0)?,
+        session_id: SessionId(row.get(1)?),
+        session_title: row.get(2)?,
+        role: row.get(3)?,
+        timestamp: Some(created_at.unix_timestamp()),
+        snippet: row.get(5)?,
+        rank: row.get(6)?,
     })
+}
+
+/// Session scope for a direct message-table search.
+#[derive(Clone, Copy)]
+enum SearchOwners<'a> {
+    /// Root sessions only.
+    Roots,
+    /// The named sessions, in the caller's order.
+    List(&'a [SessionId]),
+}
+
+/// One raw search candidate before logical-message deduplication.
+struct RawSearchHit {
+    hit: SearchHit,
+    uid: Option<String>,
+    content: String,
+    tool_calls: String,
+    tool_name: String,
+    archived: bool,
+}
+
+fn bind_text(values: &mut Vec<SqlValue>, text: String) -> String {
+    values.push(SqlValue::Text(text));
+    format!("?{}", values.len())
+}
+
+fn bind_integer(values: &mut Vec<SqlValue>, value: i64) -> String {
+    values.push(SqlValue::Integer(value));
+    format!("?{}", values.len())
+}
+
+fn query_search_source(
+    connection: &Connection,
+    archived: bool,
+    query: &str,
+    owners: SearchOwners<'_>,
+    role_filter: Option<&[String]>,
+    scope: Option<&SenderScope>,
+    relaxed: bool,
+) -> HermesResult<Vec<RawSearchHit>> {
+    if let SearchOwners::List(list) = owners
+        && list.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let mut values: Vec<SqlValue> = Vec::new();
+    let mut where_parts: Vec<String> = Vec::new();
+    match owners {
+        SearchOwners::Roots => where_parts.push("+s.parent_session_id IS NULL".to_owned()),
+        SearchOwners::List(list) => {
+            let mut placeholders = Vec::with_capacity(list.len());
+            for session_id in list {
+                placeholders.push(bind_text(&mut values, session_id.as_str().to_owned()));
+            }
+            where_parts.push(format!("m.session_id IN ({})", placeholders.join(",")));
+        }
+    }
+    if let Some(roles) = role_filter.filter(|roles| !roles.is_empty()) {
+        let mut placeholders = Vec::with_capacity(roles.len());
+        for role in roles {
+            placeholders.push(bind_text(&mut values, role.clone()));
+        }
+        where_parts.push(format!("m.role IN ({})", placeholders.join(",")));
+    }
+    where_parts.push("COALESCE(m.display_kind, '') <> 'hidden'".to_owned());
+    let (scope_sql, scope_params) =
+        sender_scope_predicate(scope, "s", values.len().saturating_add(1));
+    where_parts.push(scope_sql);
+    values.extend(scope_params.into_iter().map(SqlValue::Text));
+
+    let query_expression = if relaxed {
+        relaxed_fts_query(query)
+    } else {
+        sanitize_fts_query(query)
+    };
+    let (fts_table, row_table, id_expr, fts_query) = if archived {
+        (
+            "messages_archive_fts",
+            "messages_archive",
+            "m.original_id",
+            query_expression,
+        )
+    } else {
+        ("messages_fts", "messages", "m.id", query_expression)
+    };
+    let snippet_source = if let Some(fts_query) = fts_query.as_deref() {
+        let placeholder = bind_text(&mut values, fts_query.to_owned());
+        where_parts.push(format!("{fts_table} MATCH {placeholder}"));
+        format!(
+            "substr(snippet({fts_table}, 1, '', '', '...', 16), 1, {})",
+            MAX_LIKE_SNIPPET_CHARS.saturating_add(1)
+        )
+    } else {
+        let pattern = format!("%{}%", escape_like(query));
+        let placeholder = bind_text(&mut values, pattern);
+        where_parts.push(format!("m.content LIKE {placeholder} ESCAPE '\\'"));
+        format!(
+            "substr(m.content, 1, {})",
+            MAX_LIKE_SNIPPET_CHARS.saturating_add(1)
+        )
+    };
+    let (from_sql, rank_expr) = if fts_query.is_some() {
+        (
+            format!(
+                "{fts_table} JOIN {row_table} m ON m.{id_column} = {fts_table}.rowid \
+                 JOIN sessions s ON s.id = m.session_id",
+                id_column = if archived { "archive_id" } else { "id" }
+            ),
+            format!("bm25({fts_table})"),
+        )
+    } else {
+        (
+            format!("{row_table} m JOIN sessions s ON s.id = m.session_id"),
+            "0.0".to_owned(),
+        )
+    };
+    let limit_placeholder = bind_integer(
+        &mut values,
+        i64::try_from(MAX_SEARCH_SOURCE_ROWS).unwrap_or(i64::MAX),
+    );
+    let sql = format!(
+        "SELECT {id_expr}, m.session_id, s.title, m.role, m.created_at, m.content,
+                {snippet_source}, {rank_expr}, m.message_uid,
+                COALESCE(m.tool_calls_json, ''), COALESCE(m.tool_name, ''),
+                COALESCE(m.display_kind, '')
+         FROM {from_sql}
+         WHERE {}
+         ORDER BY {rank_expr}, {id_expr}
+         LIMIT {limit_placeholder}",
+        where_parts.join(" AND ")
+    );
+    let mut statement = connection.prepare(&sql).storage()?;
+    let rows = statement
+        .query_map(params_from_iter(values.iter()), |row| {
+            let created_at = column_time(row, 4)?;
+            let role: String = row.get(3)?;
+            Ok(RawSearchHit {
+                hit: SearchHit {
+                    message_id: row.get(0)?,
+                    session_id: SessionId(row.get(1)?),
+                    session_title: row.get(2)?,
+                    role,
+                    timestamp: Some(created_at.unix_timestamp()),
+                    snippet: row.get(6)?,
+                    rank: row.get(7)?,
+                },
+                uid: row.get(8)?,
+                content: row.get(5)?,
+                tool_calls: row.get(9)?,
+                tool_name: row.get(10)?,
+                archived,
+            })
+        })
+        .storage()?;
+    let mut out = Vec::new();
+    let mut used_bytes = 0_usize;
+    for row in rows {
+        let hit = row.storage()?;
+        let row_bytes = hit
+            .content
+            .len()
+            .saturating_add(hit.tool_calls.len())
+            .saturating_add(hit.tool_name.len());
+        if !out.is_empty() && used_bytes.saturating_add(row_bytes) > MAX_SEARCH_SOURCE_BYTES {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(row_bytes);
+        out.push(hit);
+    }
+    Ok(out)
+}
+
+fn dedupe_raw_hits(hits: Vec<RawSearchHit>) -> Vec<RawSearchHit> {
+    let mut kept: BTreeMap<(String, String, String, String, String), RawSearchHit> =
+        BTreeMap::new();
+    let mut anonymous = Vec::new();
+    for candidate in hits {
+        let Some(uid) = candidate
+            .uid
+            .as_deref()
+            .filter(|uid| !uid.is_empty())
+            .map(str::to_owned)
+        else {
+            anonymous.push(candidate);
+            continue;
+        };
+        let key = (
+            candidate.hit.session_id.as_str().to_owned(),
+            uid,
+            candidate.content.clone(),
+            candidate.tool_calls.clone(),
+            candidate.tool_name.clone(),
+        );
+        let replace = kept.get(&key).is_some_and(|existing| {
+            (!candidate.archived && existing.archived)
+                || (candidate.archived == existing.archived
+                    && candidate.hit.message_id < existing.hit.message_id)
+        });
+        if replace || !kept.contains_key(&key) {
+            kept.insert(key, candidate);
+        }
+    }
+    anonymous.extend(kept.into_values());
+    anonymous
+}
+
+fn sort_raw_hits(hits: &mut [RawSearchHit], sort: SearchSort) {
+    match sort {
+        SearchSort::Relevance => hits.sort_by(|left, right| {
+            left.hit
+                .rank
+                .total_cmp(&right.hit.rank)
+                .then_with(|| {
+                    right
+                        .hit
+                        .timestamp
+                        .unwrap_or(0)
+                        .cmp(&left.hit.timestamp.unwrap_or(0))
+                })
+                .then_with(|| left.hit.message_id.cmp(&right.hit.message_id))
+        }),
+        SearchSort::Newest => hits.sort_by(|left, right| {
+            right
+                .hit
+                .timestamp
+                .unwrap_or(0)
+                .cmp(&left.hit.timestamp.unwrap_or(0))
+                .then_with(|| left.hit.rank.total_cmp(&right.hit.rank))
+                .then_with(|| right.hit.message_id.cmp(&left.hit.message_id))
+        }),
+        SearchSort::Oldest => hits.sort_by(|left, right| {
+            left.hit
+                .timestamp
+                .unwrap_or(0)
+                .cmp(&right.hit.timestamp.unwrap_or(0))
+                .then_with(|| left.hit.rank.total_cmp(&right.hit.rank))
+                .then_with(|| left.hit.message_id.cmp(&right.hit.message_id))
+        }),
+    }
+}
+
+struct RecallRow {
+    id: i64,
+    session_id: SessionId,
+    message: Message,
+    visibility: RowVisibility,
+    digest: DisplayDigest,
+}
+
+impl RecallRow {
+    fn stored(&self) -> StoredMessage {
+        StoredMessage {
+            id: self.id,
+            session_id: self.session_id.clone(),
+            message: self.message.clone(),
+            visibility: self.visibility,
+        }
+    }
+}
+
+/// Build one anchored view from already loaded recall rows.
+fn anchored_view_from_rows(
+    rows: &[RecallRow],
+    anchor: i64,
+    window: usize,
+    bookend: usize,
+    keep_roles: Option<&[String]>,
+) -> AnchoredView {
+    let Some(anchor_index) = rows.iter().position(|row| row.id == anchor) else {
+        return AnchoredView::default();
+    };
+    let before_start = anchor_index.saturating_sub(window);
+    let after_end = anchor_index
+        .saturating_add(1)
+        .saturating_add(window)
+        .min(rows.len());
+    let raw_window = &rows[before_start..after_end];
+    let Some(first_id) = raw_window.first().map(|row| row.id) else {
+        return AnchoredView::default();
+    };
+    let last_id = raw_window.last().map_or(first_id, |row| row.id);
+    let role_kept = |row: &RecallRow| {
+        keep_roles.is_none_or(|roles| {
+            let role = role_to_str(row.message.role);
+            roles.iter().any(|candidate| candidate.as_str() == role)
+        })
+    };
+    let projected = raw_window
+        .iter()
+        .filter(|row| row.id == anchor || role_kept(row))
+        .map(RecallRow::stored)
+        .collect();
+    let mut bookend_start = Vec::new();
+    let mut bookend_end = Vec::new();
+    if bookend > 0 {
+        let eligible: Vec<&RecallRow> = rows
+            .iter()
+            .filter(|row| role_kept(row) && !row.message.content.is_empty())
+            .collect();
+        for row in eligible
+            .iter()
+            .copied()
+            .filter(|row| row.id < first_id)
+            .take(bookend)
+        {
+            bookend_start.push(row.stored());
+        }
+        let trailing: Vec<&RecallRow> = eligible
+            .iter()
+            .copied()
+            .filter(|row| row.id > last_id)
+            .collect();
+        let start = trailing.len().saturating_sub(bookend);
+        bookend_end.extend(trailing[start..].iter().map(|row| row.stored()));
+    }
+    AnchoredView {
+        window: projected,
+        before: anchor_index.saturating_sub(before_start),
+        after: after_end.saturating_sub(anchor_index.saturating_add(1)),
+        bookend_start,
+        bookend_end,
+    }
+}
+
+fn recall_row_from_row(row: &Row<'_>, session_id: &SessionId) -> rusqlite::Result<RecallRow> {
+    let raw_role: String = row.get(0)?;
+    let raw_tool_calls: Option<String> = row.get(3)?;
+    let message = message_from_row(row)?;
+    let id: i64 = row.get(10)?;
+    let digest = DisplayDigest::text(
+        raw_role,
+        message.content.clone(),
+        message.created_at.unix_timestamp(),
+    )
+    .with_tools(
+        message.tool_call_id.clone(),
+        message.name.clone(),
+        raw_tool_calls.unwrap_or_default(),
+    );
+    Ok(RecallRow {
+        id,
+        session_id: session_id.clone(),
+        message,
+        visibility: RowVisibility::Active,
+        digest,
+    })
+}
+
+fn load_recall_rows_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<Vec<RecallRow>> {
+    let mut rows = Vec::new();
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
+                        tool_name, message_uid, display_kind, display_metadata,
+                        created_at, id
+                 FROM messages WHERE session_id = ?1",
+            )
+            .storage()?;
+        let mapped = statement
+            .query_map(params![session_id.as_str()], |row| {
+                recall_row_from_row(row, session_id)
+            })
+            .storage()?;
+        for row in mapped {
+            rows.push(row.storage()?);
+        }
+    }
+    {
+        let mut statement = connection
+            .prepare(
+                "SELECT role, content, reasoning, tool_calls_json, tool_call_id,
+                        tool_name, message_uid, display_kind, display_metadata,
+                        created_at, original_id
+                 FROM messages_archive WHERE session_id = ?1",
+            )
+            .storage()?;
+        let mapped = statement
+            .query_map(params![session_id.as_str()], |row| {
+                let mut row = recall_row_from_row(row, session_id)?;
+                row.visibility = RowVisibility::CompactionArchived;
+                Ok(row)
+            })
+            .storage()?;
+        for row in mapped {
+            rows.push(row.storage()?);
+        }
+    }
+    rows.sort_by_key(|row| row.id);
+    Ok(rows)
+}
+
+fn visible_recall_rows_on(
+    connection: &Connection,
+    session_id: &SessionId,
+) -> HermesResult<Vec<RecallRow>> {
+    let rows = load_recall_rows_on(connection, session_id)?;
+    let mut copies: Vec<HistoryCopy> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut copy =
+            HistoryCopy::display(row.id, session_id.as_str().to_owned(), row.digest.clone());
+        if let Some(uid) = row.message.uid.as_deref().filter(|uid| !uid.is_empty()) {
+            copy = copy.with_uid(uid.to_owned());
+        }
+        if is_hidden_display_kind(row.message.display_kind.as_deref()) {
+            copy = copy.model_only();
+        }
+        copies.push(copy);
+    }
+    for ancestor in session_lineage_on(connection, session_id)? {
+        append_removed_identity_copies(connection, &ancestor, ancestor.as_str(), &mut copies)?;
+    }
+    let visible: BTreeSet<i64> = resolve_history(&copies).visible_ids.into_iter().collect();
+    Ok(rows
+        .into_iter()
+        .filter(|row| visible.contains(&row.id))
+        .collect())
+}
+
+fn recall_visible_id_cached(
+    connection: &Connection,
+    session_id: &SessionId,
+    cache: &mut BTreeMap<String, BTreeSet<i64>>,
+) -> HermesResult<BTreeSet<i64>> {
+    if let Some(visible) = cache.get(session_id.as_str()) {
+        return Ok(visible.clone());
+    }
+    let visible: BTreeSet<i64> = visible_recall_rows_on(connection, session_id)?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    cache.insert(session_id.as_str().to_owned(), visible.clone());
+    Ok(visible)
+}
+
+fn steer_marker_text(text: &str) -> Option<String> {
+    const LEAD: &str = "[OUT-OF-BAND USER MESSAGE";
+    const CLOSE: &str = "[/OUT-OF-BAND USER MESSAGE]";
+    let start = text.find(LEAD)?;
+    let after_lead = start.saturating_add(LEAD.len());
+    let body_start = text
+        .get(after_lead..)
+        .and_then(|rest| rest.find('\n'))
+        .map_or(after_lead, |offset| {
+            after_lead.saturating_add(offset).saturating_add(1)
+        });
+    let end = text
+        .get(body_start..)?
+        .find(CLOSE)
+        .map(|offset| body_start.saturating_add(offset))?;
+    let body = text.get(body_start..end)?.trim();
+    (!body.is_empty()).then(|| body.to_owned())
+}
+
+fn describe_skill_invocation(content: &str, separator: &str) -> Option<String> {
+    const PREFIX: &str = "[IMPORTANT: The user has invoked the ";
+    const SINGLE_SKILL_MARKER: &str = "The full skill content is loaded below.]";
+    const INSTRUCTION: &str =
+        "The user has provided the following instruction alongside the skill invocation: ";
+    const RUNTIME_NOTE: &str = "\n\n[Runtime note:";
+    const BUNDLE_MARKER: &str = " skill bundle,";
+    const BUNDLE_INSTRUCTION: &str = "\nUser instruction: ";
+    const BUNDLE_FIRST_SKILL_BLOCK: &str = "\n\n[Loaded as part of the ";
+    const EXCERPT_JOINT: char = '\x1e';
+
+    let rest = content.strip_prefix(PREFIX)?;
+    let name = rest
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.find('"').and_then(|end| quoted.get(..end)))
+        .unwrap_or_default()
+        .trim();
+    let cut_after = |marker: &str, stop_marker: &str, find: fn(&str, &str) -> Option<usize>| {
+        let index = find(content, marker)?;
+        let after = content.get(index + marker.len()..)?;
+        let body = after.split(stop_marker).next().unwrap_or(after).trim();
+        (!body.is_empty()).then(|| body.to_owned())
+    };
+    let instruction = if content.contains(BUNDLE_MARKER) {
+        cut_after(
+            BUNDLE_INSTRUCTION,
+            BUNDLE_FIRST_SKILL_BLOCK,
+            |text, marker| text.find(marker),
+        )
+    } else if content.contains(SINGLE_SKILL_MARKER) {
+        cut_after(INSTRUCTION, RUNTIME_NOTE, |text, marker| text.rfind(marker))
+    } else {
+        None
+    };
+    if let Some(instruction) = instruction
+        && instruction != content
+    {
+        let collapsed = instruction
+            .split(EXCERPT_JOINT)
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !collapsed.is_empty() {
+            return Some(if name.is_empty() {
+                collapsed
+            } else {
+                format!("{}{separator}{collapsed}", skill_label(name))
+            });
+        }
+    }
+    (!name.is_empty()).then(|| skill_label(name))
+}
+
+fn skill_label(name: &str) -> String {
+    if name.starts_with('/') {
+        name.to_owned()
+    } else {
+        format!("/{name}")
+    }
+}
+
+fn user_prompt_text(message: &Message) -> String {
+    if message.role != Role::User {
+        return String::new();
+    }
+    let kind = message.display_kind.as_deref();
+    if is_hidden_display_kind(kind) || is_machinery_display_kind(kind) {
+        return String::new();
+    }
+    if kind == Some(STEER_DISPLAY_KIND) {
+        return steer_marker_text(&message.content)
+            .unwrap_or_else(|| message.content.clone())
+            .trim()
+            .to_owned();
+    }
+    let input = UserRowInput::from_message(message);
+    let verdict = classify_user_row_provenance(&input, false);
+    if verdict.is_summary || verdict.is_synthetic {
+        return String::new();
+    }
+    let text = if verdict.human_text.is_empty() {
+        message.content.as_str()
+    } else {
+        verdict.human_text.as_str()
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    describe_skill_invocation(text, " ").unwrap_or_else(|| text.to_owned())
 }
 
 fn column_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
@@ -6734,6 +7910,25 @@ fn sanitize_fts_query(raw: &str) -> Option<String> {
         None
     } else {
         Some(clauses.join(" AND "))
+    }
+}
+
+/// A relaxed any-word FTS query used only when an exact pass matched
+/// nothing, as the per-session zero-result retry.
+fn relaxed_fts_query(raw: &str) -> Option<String> {
+    let mut clauses = Vec::new();
+    for token in raw
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .take(16)
+    {
+        let escaped = token.replace('"', "\"\"");
+        clauses.push(format!("\"{escaped}\""));
+    }
+    if clauses.len() < 2 {
+        None
+    } else {
+        Some(clauses.join(" OR "))
     }
 }
 
@@ -7173,9 +8368,11 @@ fn write_compacted_transcript(
     for (index, message) in retained.iter().enumerate() {
         let seq = bump_compaction_seq(&mut next_seq)?;
         if let Some(row_id) = claims[index] {
-            // A claimed row is rewritten in place to stand for its carried
-            // copy, repositioned to the retained order.
-            rewrite_message_row(transaction, row_id, message, seq)?;
+            // A claimed row stands for its carried copy, repositioned to the
+            // retained order. An unchanged copy is rewritten in place; when
+            // compaction rewrites its body, the original is kept in the
+            // recall archive under its original id first.
+            rewrite_claimed_message_row(transaction, session_id, row_id, message, seq)?;
         } else {
             insert_message_at_seq(transaction, session_id, message, seq)?;
             inserted += 1;
@@ -7191,6 +8388,135 @@ fn write_compacted_transcript(
             .storage()?;
     }
     Ok(inserted)
+}
+
+/// Archive every live row of one session before a transcript replacement
+/// deletes them, preserving original row ids and full payloads for recall.
+fn archive_session_live_rows(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+) -> HermesResult<()> {
+    let row_ids: Vec<i64> = {
+        let mut statement = transaction
+            .prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY id ASC")
+            .storage()?;
+        let mapped = statement
+            .query_map(params![session_id.as_str()], |row| row.get(0))
+            .storage()?;
+        let mut ids = Vec::new();
+        for row_id in mapped {
+            ids.push(row_id.storage()?);
+        }
+        ids
+    };
+    for row_id in row_ids {
+        archive_live_message_row(transaction, row_id)?;
+    }
+    Ok(())
+}
+
+/// Archive one live message row before an in-place compaction retires or
+/// rewrites it, preserving its original row id and full payload for recall.
+fn archive_live_message_row(transaction: &Transaction<'_>, row_id: i64) -> HermesResult<()> {
+    transaction
+        .execute(
+            "INSERT INTO messages_archive (
+                original_id, session_id, seq, role, content, reasoning,
+                tool_calls_json, tool_call_id, tool_name, created_at, message_uid,
+                display_kind, display_metadata, archived_at
+             )
+             SELECT id, session_id, seq, role, content, reasoning,
+                    tool_calls_json, tool_call_id, tool_name, created_at, message_uid,
+                    display_kind, display_metadata, ?2
+             FROM messages WHERE id = ?1",
+            params![row_id, encode_time(OffsetDateTime::now_utc())],
+        )
+        .storage()?;
+    Ok(())
+}
+
+/// Make a claimed row stand for a retained compression carry.
+///
+/// An unchanged carry keeps the same row id. When compaction rewrites the
+/// message body (a demoted tool result, a rewritten assistant turn), the
+/// original is archived under its original id and a fresh live row carries
+/// the rewrite, so recall can still reach the original full text.
+fn rewrite_claimed_message_row(
+    transaction: &Transaction<'_>,
+    session_id: &SessionId,
+    row_id: i64,
+    message: &Message,
+    seq: i64,
+) -> HermesResult<()> {
+    type StoredClaim = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let stored: Option<StoredClaim> = transaction
+        .query_row(
+            "SELECT role, content, reasoning, tool_calls_json, tool_call_id, \
+                    tool_name, message_uid, display_kind FROM messages WHERE id = ?1",
+            params![row_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()
+        .storage()?;
+    let Some((
+        role,
+        content,
+        reasoning,
+        tool_calls_json,
+        tool_call_id,
+        tool_name,
+        stored_uid,
+        display_kind,
+    )) = stored
+    else {
+        insert_message_at_seq(transaction, session_id, message, seq)?;
+        return Ok(());
+    };
+    let next_tool_calls_json = if message.tool_calls.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&message.tool_calls)?)
+    };
+    let unchanged = role == role_to_str(message.role)
+        && content == message.content
+        && reasoning == message.reasoning
+        && tool_calls_json == next_tool_calls_json
+        && tool_call_id == message.tool_call_id
+        && tool_name == message.name
+        && display_kind == message.display_kind;
+    if unchanged {
+        return rewrite_message_row(transaction, row_id, message, seq);
+    }
+    archive_live_message_row(transaction, row_id)?;
+    transaction
+        .execute("DELETE FROM messages WHERE id = ?1", params![row_id])
+        .storage()?;
+    let mut replacement = message.clone();
+    if replacement.uid.as_deref().is_none_or(str::is_empty) {
+        replacement.uid = stored_uid.filter(|uid| !uid.is_empty());
+    }
+    insert_message_at_seq(transaction, session_id, &replacement, seq)?;
+    Ok(())
 }
 
 /// Rewrite one message row in place so a retained compression carry stands in
@@ -7523,7 +8849,7 @@ fn is_transient_schema_race(error: &HermesError) -> bool {
 /// [`truncate_snippet_in_place`] only appends the trailing ellipsis.
 fn fts_search_sql(scope_sql: &str) -> String {
     format!(
-        "SELECT m.session_id, s.title,
+        "SELECT m.id, m.session_id, s.title, m.role, m.created_at,
                 substr(snippet(messages_fts, 1, '', '', '...', 16), 1, ?4),
                 bm25(messages_fts)
          FROM messages_fts
@@ -16297,6 +17623,45 @@ mod sender_scope_tests {
         }
     }
 
+    fn session(id: &str, parent: Option<&str>) -> SessionMetadata {
+        let now = OffsetDateTime::now_utc();
+        SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("Session {id}"),
+            platform: "test".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+            cwd: String::new(),
+            parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn latest_message_row_id(store: &StateStore, session_id: &SessionId) -> HermesResult<i64> {
+        let connection = store.lock()?;
+        connection
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))
+    }
+
+    fn archive_row_count(store: &StateStore, session_id: &SessionId) -> HermesResult<i64> {
+        let connection = store.lock()?;
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM messages_archive WHERE session_id = ?1",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|error| HermesError::Storage(error.to_string()))
+    }
+
     fn seeded_store() -> StateStore {
         let store = StateStore::open_in_memory().unwrap();
         // Alice and Bob each have a per-user session in one Telegram group,
@@ -16972,5 +18337,511 @@ mod sender_scope_tests {
                 .len(),
             2
         );
+    }
+
+    fn archive_all_live_messages(
+        store: &StateStore,
+        session_id: &SessionId,
+        note: &str,
+    ) -> HermesResult<()> {
+        let holder = "archival-fixture";
+        assert!(store.try_acquire_compression_lock(session_id, holder, 60)?);
+        let watermark = store.active_transcript_watermark(session_id)?;
+        let summary = vec![Message::assistant(
+            format!("summary {note}"),
+            None,
+            Vec::new(),
+        )];
+        store.replace_messages_in_place_compressed(
+            session_id,
+            &summary,
+            &[],
+            watermark,
+            holder,
+            note,
+        )?;
+        store.release_compression_lock(session_id, holder)?;
+        Ok(())
+    }
+
+    #[test]
+    fn archived_copies_dedupe_and_grouped_pages_keep_each_owner() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        for id in ["seg-a", "seg-b", "seg-c"] {
+            store.create_session(&session(id, None))?;
+        }
+        let a = SessionId("seg-a".to_owned());
+        let b = SessionId("seg-b".to_owned());
+        let c = SessionId("seg-c".to_owned());
+        let mut repeated = Message::user("kraken alpha point");
+        repeated.uid = Some("repeat-uid".to_owned());
+        store.append_imported_messages(
+            &a,
+            std::slice::from_ref(&repeated),
+            OffsetDateTime::now_utc(),
+        )?;
+        let first_id = latest_message_row_id(&store, &a)?;
+        archive_all_live_messages(&store, &a, "first pass")?;
+        store.append_imported_messages(
+            &a,
+            std::slice::from_ref(&repeated),
+            OffsetDateTime::now_utc(),
+        )?;
+        archive_all_live_messages(&store, &a, "second pass")?;
+        for (sid, text) in [(&b, "kraken beta point"), (&c, "kraken gamma point")] {
+            let mut message = Message::user(text);
+            message.uid = Some(format!("{}-uid", sid.as_str()));
+            store.append_imported_messages(sid, &[message], OffsetDateTime::now_utc())?;
+            archive_all_live_messages(&store, sid, "archive pass")?;
+        }
+
+        let hits = store.search_messages(
+            "kraken",
+            Some(std::slice::from_ref(&a)),
+            None,
+            10,
+            0,
+            SearchSort::Relevance,
+            None,
+            true,
+        )?;
+        assert_eq!(hits.len(), 1, "equal archived copies count once");
+        assert_eq!(hits[0].message_id, first_id);
+
+        let owners = [c.clone(), a.clone(), b.clone()];
+        let pages = store.search_messages(
+            "kraken",
+            Some(owners.as_slice()),
+            None,
+            1,
+            0,
+            SearchSort::Relevance,
+            None,
+            true,
+        )?;
+        assert_eq!(
+            pages
+                .iter()
+                .map(|hit| hit.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["seg-c", "seg-a", "seg-b"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_archive_search_keeps_each_owners_zero_result_retry() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let exact = SessionId("exact".to_owned());
+        let partial = SessionId("partial".to_owned());
+        for (sid, text) in [(&exact, "kraken reef"), (&partial, "kraken only")] {
+            store.create_session(&session(sid.as_str(), None))?;
+            let mut message = Message::user(text);
+            message.uid = Some(format!("{}-uid", sid.as_str()));
+            store.append_imported_messages(sid, &[message], OffsetDateTime::now_utc())?;
+            archive_all_live_messages(&store, sid, "retry pass")?;
+        }
+        let owners = [partial.clone(), exact.clone()];
+        let hits = store.search_messages(
+            "kraken reef",
+            Some(owners.as_slice()),
+            None,
+            10,
+            0,
+            SearchSort::Relevance,
+            None,
+            true,
+        )?;
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["partial", "exact"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn later_prompts_extract_user_words_and_skip_undone_rows() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("later-prompts".to_owned());
+        store.create_session(&session("later-prompts", None))?;
+        let anchor = store.append_message(&sid, &Message::user("set up fixture host"))?;
+        store.append_message(&sid, &Message::assistant("ready", None, Vec::new()))?;
+        let mut steer = Message::user(
+            "[OUT-OF-BAND USER MESSAGE]\nActually use port 9090.\n[/OUT-OF-BAND USER MESSAGE]",
+        );
+        steer.display_kind = Some(STEER_DISPLAY_KIND.to_owned());
+        store.append_message(&sid, &steer)?;
+        store.append_message(
+            &sid,
+            &Message::user(
+                "[IMPORTANT: The user has invoked the \"review\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]\n\nBody.\n\nThe user has provided the following instruction alongside the skill invocation: use 9933",
+            ),
+        )?;
+        store.append_message(
+            &sid,
+            &Message::user("[CONTEXT COMPACTION - REFERENCE ONLY] Earlier turns were compacted"),
+        )?;
+        store.append_message(&sid, &Message::user("part one"))?;
+        store.append_message(&sid, &Message::user("undone secret plan"))?;
+        let takeback = store
+            .retry_last_user_turn(&sid)?
+            .ok_or_else(|| HermesError::Storage("later prompt takeback missing".to_owned()))?;
+        assert_eq!(takeback.prompt, "undone secret plan");
+        let later = store.read_later_prompts(&sid, anchor, 9)?;
+        let contents: Vec<&str> = later
+            .iter()
+            .map(|stored| stored.message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["Actually use port 9090.", "/review use 9933", "part one"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recall_windows_keep_compaction_originals_and_hide_undone_copies() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("recall-window".to_owned());
+        store.create_session(&session("recall-window", None))?;
+        let first_id = store.append_message(&sid, &Message::user("launch checklist"))?;
+        let mut tool = Message::tool_result("call-fixture", "fixture_op", "original log");
+        tool.uid = Some("tool-uid".to_owned());
+        let original_id = store.append_message(&sid, &tool)?;
+        let mut reply = Message::assistant("original reply", None, Vec::new());
+        reply.uid = Some("reply-uid".to_owned());
+        let reply_id = store.append_message(&sid, &reply)?;
+
+        let holder = "recall-compaction";
+        assert!(store.try_acquire_compression_lock(&sid, holder, 60)?);
+        let watermark = store.active_transcript_watermark(&sid)?;
+        let mut rewritten = Message::tool_result("call-fixture", "fixture_op", "stub log");
+        rewritten.uid = Some("tool-uid".to_owned());
+        let summary = vec![Message::assistant("summary", None, Vec::new())];
+        store.replace_messages_in_place_compressed(
+            &sid,
+            &summary,
+            &[rewritten],
+            watermark,
+            holder,
+            "rewrite",
+        )?;
+        store.release_compression_lock(&sid, holder)?;
+
+        let window = store.read_around(&sid, first_id, 2, true)?;
+        let ids: Vec<i64> = window.window.iter().map(|row| row.id).collect();
+        assert_eq!(ids, vec![first_id, original_id, reply_id]);
+        assert_eq!(window.window[1].message.content, "original log");
+        let view = store.read_anchored_view(&sid, first_id, 0, 5, None, true)?;
+        let bookend_ids: Vec<i64> = view.bookend_end.iter().map(|row| row.id).collect();
+        assert!(
+            bookend_ids.starts_with(&[original_id, reply_id]),
+            "compaction originals stay in bookends: {bookend_ids:?}"
+        );
+        assert_eq!(store.nearest_recall_id(&sid, first_id)?, Some(original_id));
+
+        let undone = SessionId("undone-copy".to_owned());
+        store.create_session(&session("undone-copy", None))?;
+        let mut original = Message::user("undone secret phrase");
+        original.uid = Some("undone-uid".to_owned());
+        let seeded = original.clone();
+        store.append_imported_messages(&undone, &[seeded], OffsetDateTime::now_utc())?;
+        let archived_id = latest_message_row_id(&store, &undone)?;
+        archive_all_live_messages(&store, &undone, "archive secret")?;
+        let mut live_copy = original;
+        live_copy.uid = Some("undone-uid".to_owned());
+        store.append_message(&undone, &live_copy)?;
+        let takeback = store
+            .retry_last_user_turn(&undone)?
+            .ok_or_else(|| HermesError::Storage("undo takeback missing".to_owned()))?;
+        assert_eq!(takeback.prompt, "undone secret phrase");
+        let hits = store.search_messages(
+            "secret",
+            Some(std::slice::from_ref(&undone)),
+            None,
+            10,
+            0,
+            SearchSort::Relevance,
+            None,
+            false,
+        )?;
+        assert!(
+            hits.iter().all(|hit| hit.message_id != archived_id),
+            "undone archived copy must not be a search hit: {hits:?}"
+        );
+        assert!(
+            store
+                .read_around(&undone, archived_id, 2, true)?
+                .window
+                .iter()
+                .all(|row| row.id != archived_id),
+            "undone archived copy must not appear in recall windows"
+        );
+        assert_ne!(
+            store.nearest_recall_id(&undone, 0)?,
+            Some(archived_id),
+            "nearest recall must skip the undone copy"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn production_compaction_replacement_archives_retired_rows() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("production-archive".to_owned());
+        store.create_session(&session("production-archive", None))?;
+        let mut retired = Message::assistant("zephyr retired original", None, Vec::new());
+        retired.uid = Some("retired-uid".to_owned());
+        let retired_id = store.append_message(&sid, &retired)?;
+        let expected = store.load_messages(&sid)?;
+        let holder = "production-compaction";
+        assert!(store.try_acquire_compression_lock(&sid, holder, 60)?);
+        let summary = vec![Message::assistant("summary production", None, Vec::new())];
+        assert!(store.replace_messages_compressed_if_unchanged_leased(
+            &sid,
+            &expected,
+            &summary,
+            "production note",
+            holder,
+        )?);
+        store.release_compression_lock(&sid, holder)?;
+
+        let archived: i64 = {
+            let connection = store.lock()?;
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM messages_archive \
+                     WHERE session_id = ?1 AND original_id = ?2",
+                    params![sid.as_str(), retired_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?
+        };
+        assert_eq!(archived, 1, "the retired row is archived before deletion");
+        let hits = store.search_messages(
+            "zephyr",
+            Some(std::slice::from_ref(&sid)),
+            None,
+            10,
+            0,
+            SearchSort::Relevance,
+            None,
+            false,
+        )?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, retired_id);
+        let window = store.read_around(&sid, retired_id, 1, true)?;
+        assert!(window.window.iter().any(|row| {
+            row.id == retired_id && row.message.content == "zephyr retired original"
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn withdrawn_archived_message_is_deleted_with_tombstone() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("withdrawn-archive".to_owned());
+        store.create_session(&session("withdrawn-archive", None))?;
+        let mut withdrawn = Message::user("zephyr withdrawn correction");
+        withdrawn.uid = Some("withdrawn-uid".to_owned());
+        let original_id = store.append_message(&sid, &withdrawn)?;
+        archive_all_live_messages(&store, &sid, "withdraw archive")?;
+        assert_eq!(archive_row_count(&store, &sid)?, 1);
+
+        assert!(store.delete_message_by_uid(&sid, "withdrawn-uid")?);
+        assert_eq!(
+            archive_row_count(&store, &sid)?,
+            0,
+            "the archived copy is deleted, not left to a prunable tombstone"
+        );
+        {
+            let connection = store.lock()?;
+            let tombstones: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM removed_message_identities \
+                     WHERE session_id = ?1 AND identity = ?2",
+                    params![sid.as_str(), "withdrawn-uid"],
+                    |row| row.get(0),
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+            assert_eq!(tombstones, 1, "withdrawal records a removal tombstone");
+        }
+        let hits = store.search_messages(
+            "zephyr",
+            Some(std::slice::from_ref(&sid)),
+            None,
+            10,
+            0,
+            SearchSort::Relevance,
+            None,
+            false,
+        )?;
+        assert!(hits.is_empty(), "withdrawn text must not be a search hit");
+        assert!(
+            store
+                .read_around(&sid, original_id, 3, false)?
+                .window
+                .is_empty(),
+            "withdrawn archived copy must not appear in recall"
+        );
+        assert!(
+            store
+                .read_around(&sid, original_id, 3, true)?
+                .window
+                .is_empty(),
+            "withdrawn archived copy must not appear in visible recall"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn undone_archived_message_stays_gone_after_tombstone_pruning() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("pruned-archive".to_owned());
+        store.create_session(&session("pruned-archive", None))?;
+        let mut original = Message::user("zephyr pruned secret");
+        original.uid = Some("prune-uid".to_owned());
+        let original_id = store.append_message(&sid, &original)?;
+        archive_all_live_messages(&store, &sid, "prune archive")?;
+        let mut live_copy = original;
+        live_copy.uid = Some("prune-uid".to_owned());
+        store.append_message(&sid, &live_copy)?;
+        let takeback = store
+            .retry_last_user_turn(&sid)?
+            .ok_or_else(|| HermesError::Storage("prune takeback missing".to_owned()))?;
+        assert_eq!(takeback.prompt, "zephyr pruned secret");
+        assert_eq!(archive_row_count(&store, &sid)?, 0);
+
+        {
+            let connection = store.lock()?;
+            let mut insert = connection
+                .prepare(
+                    "INSERT INTO removed_message_identities (
+                        session_id, identity, row_id, message_uid, takeback_seq, role,
+                        content_sha256, tool_call_id, tool_name, tool_calls_sha256,
+                        created_at, removed_at
+                    ) VALUES (?1, ?2, ?3, NULL, ?4, 'user', ?5, NULL, NULL, NULL, NULL, ?6)",
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+            for index in 0..4096_i64 {
+                insert
+                    .execute(params![
+                        sid.as_str(),
+                        format!("synthetic-prune-{index}"),
+                        index,
+                        2_i64,
+                        format!("{index:064x}"),
+                        1_000_i64 + index,
+                    ])
+                    .map_err(|error| HermesError::Storage(error.to_string()))?;
+            }
+        }
+        store.append_message(&sid, &Message::user("cap question"))?;
+        let second = store
+            .retry_last_user_turn(&sid)?
+            .ok_or_else(|| HermesError::Storage("cap takeback missing".to_owned()))?;
+        assert_eq!(second.takeback_seq, 3);
+        {
+            let connection = store.lock()?;
+            let old_tombstones: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM removed_message_identities \
+                     WHERE session_id = ?1 AND takeback_seq = 1",
+                    params![sid.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+            assert_eq!(old_tombstones, 0, "the old tombstone is pruned");
+        }
+        let hits = store.search_messages(
+            "zephyr",
+            Some(std::slice::from_ref(&sid)),
+            None,
+            10,
+            0,
+            SearchSort::Relevance,
+            None,
+            false,
+        )?;
+        assert!(hits.is_empty(), "pruned tombstone must not revive archive");
+        assert_eq!(archive_row_count(&store, &sid)?, 0);
+        assert_eq!(
+            store.read_around(&sid, original_id, 3, true)?.window,
+            Vec::<StoredMessage>::new()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_views_batch_matches_single_reads() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("batch-views".to_owned());
+        store.create_session(&session("batch-views", None))?;
+        let first = store.append_message(&sid, &Message::user("first note"))?;
+        let second =
+            store.append_message(&sid, &Message::assistant("second note", None, Vec::new()))?;
+        let keep_roles = ["user".to_owned(), "assistant".to_owned()];
+        let batch =
+            store.read_anchored_views(&sid, &[first, second], 1, 2, Some(&keep_roles), true)?;
+        for anchor in [first, second] {
+            assert_eq!(
+                batch.get(&anchor),
+                Some(&store.read_anchored_view(&sid, anchor, 1, 2, Some(&keep_roles), true,)?),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_source_scan_is_bounded_by_sql_limit() -> HermesResult<()> {
+        let store = StateStore::open_in_memory()?;
+        let sid = SessionId("scan-limit".to_owned());
+        store.create_session(&session("scan-limit", None))?;
+        let stamp = encode_time(OffsetDateTime::UNIX_EPOCH);
+        let mut connection = store.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        {
+            let mut insert = transaction
+                .prepare(
+                    "INSERT INTO messages_archive (
+                        original_id, session_id, seq, role, content, created_at,
+                        message_uid, archived_at
+                    ) VALUES (?1, ?2, ?3, 'user', ?4, ?5, ?6, ?5)",
+                )
+                .map_err(|error| HermesError::Storage(error.to_string()))?;
+            for index in 0..=MAX_SEARCH_SOURCE_ROWS {
+                let id = i64::try_from(index).unwrap_or(i64::MAX) + 1_000;
+                insert
+                    .execute(params![
+                        id,
+                        sid.as_str(),
+                        id,
+                        format!("overflowtoken entry {index}"),
+                        stamp,
+                        format!("overflow-uid-{index}"),
+                    ])
+                    .map_err(|error| HermesError::Storage(error.to_string()))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|error| HermesError::Storage(error.to_string()))?;
+        drop(connection);
+        let hits = store.search_messages(
+            "overflowtoken",
+            Some(std::slice::from_ref(&sid)),
+            None,
+            MAX_SEARCH_SOURCE_ROWS + 10,
+            0,
+            SearchSort::Relevance,
+            None,
+            true,
+        )?;
+        assert_eq!(hits.len(), MAX_SEARCH_SOURCE_ROWS);
+        Ok(())
     }
 }

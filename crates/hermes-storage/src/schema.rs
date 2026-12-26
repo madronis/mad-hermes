@@ -18,7 +18,7 @@ use hermes_core::{HermesError, HermesResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Current on-disk SQLite schema version.
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 /// SQLite `PRAGMA application_id` magic for Rust `hermes-storage` databases.
 ///
@@ -54,6 +54,13 @@ const RUST_USER_TABLES: &[&str] = &[
     "messages_fts_data",
     "messages_fts_docsize",
     "messages_fts_idx",
+    "messages_archive",
+    "messages_archive_fts",
+    "messages_archive_fts_config",
+    "messages_archive_fts_content",
+    "messages_archive_fts_data",
+    "messages_archive_fts_docsize",
+    "messages_archive_fts_idx",
     "session_compressions",
     "session_compression_locks",
     "removed_message_identities",
@@ -556,6 +563,64 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_origin_completed
     ON async_delegations(origin_ui_session_id, completed_at DESC);
 ";
 
+/// Compaction-retired originals kept for recall and search.
+///
+/// Rows removed from the live transcript by an in-place compaction are copied
+/// here with their original row id, so recall windows and nearest-id lookups
+/// can still reach their full text while live reads stay unchanged. The
+/// matching FTS5 index keeps archived words searchable without crowding live
+/// hits.
+const MIGRATION_V21_RECALL_ARCHIVE: &str = "
+CREATE TABLE IF NOT EXISTS messages_archive (
+    archive_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    original_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    reasoning TEXT NULL,
+    tool_calls_json TEXT NULL,
+    tool_call_id TEXT NULL,
+    tool_name TEXT NULL,
+    created_at TEXT NOT NULL,
+    message_uid TEXT NULL,
+    display_kind TEXT NULL,
+    display_metadata TEXT NULL,
+    archived_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_archive_session_original
+    ON messages_archive(session_id, original_id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_archive_session_uid
+    ON messages_archive(session_id, message_uid);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_archive_fts USING fts5(
+    session_id UNINDEXED,
+    content,
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_archive_fts_after_insert
+AFTER INSERT ON messages_archive
+BEGIN
+    INSERT INTO messages_archive_fts(rowid, session_id, content)
+    VALUES (new.archive_id, new.session_id, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_archive_fts_after_delete
+AFTER DELETE ON messages_archive
+BEGIN
+    DELETE FROM messages_archive_fts WHERE rowid = old.archive_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_archive_fts_after_update
+AFTER UPDATE OF session_id, content ON messages_archive
+BEGIN
+    DELETE FROM messages_archive_fts WHERE rowid = old.archive_id;
+    INSERT INTO messages_archive_fts(rowid, session_id, content)
+    VALUES (new.archive_id, new.session_id, new.content);
+END;
+";
+
 /// Configure connection-local pragmas and apply pending schema migrations.
 ///
 /// The application-id and schema-version checks are repeated inside an
@@ -644,6 +709,12 @@ fn classify_migration_failure(conn: &Connection, error: HermesError) -> HermesEr
 /// Apply every forward migration above `current` inside the caller's
 /// `IMMEDIATE` transaction.
 fn apply_pending_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
+    apply_early_migrations(tx, current)?;
+    apply_late_migrations(tx, current)
+}
+
+/// Apply the original schema and v2 through v10 migrations.
+fn apply_early_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 1 {
         tx.execute_batch(&migration_v1_sql())
             .map_err(|error| HermesError::Storage(error.to_string()))?;
@@ -753,6 +824,11 @@ fn apply_pending_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Her
         .map_err(|error| HermesError::Storage(error.to_string()))?;
     }
 
+    Ok(())
+}
+
+/// Apply the v11 through v21 additive migrations.
+fn apply_late_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> HermesResult<()> {
     if current < 11 {
         migrate_v11(tx)?;
     }
@@ -799,6 +875,22 @@ fn apply_pending_migrations(tx: &rusqlite::Transaction<'_>, current: i64) -> Her
         migrate_v20(tx)?;
     }
 
+    if current < 21 {
+        migrate_v21(tx)?;
+    }
+
+    Ok(())
+}
+
+/// Apply the recall archive table, FTS index, and triggers.
+fn migrate_v21(tx: &rusqlite::Transaction<'_>) -> HermesResult<()> {
+    tx.execute_batch(MIGRATION_V21_RECALL_ARCHIVE)
+        .map_err(|error| HermesError::Storage(error.to_string()))?;
+    tx.execute(
+        "INSERT INTO schema_version(version) VALUES (?1)",
+        params![21],
+    )
+    .map_err(|error| HermesError::Storage(error.to_string()))?;
     Ok(())
 }
 
