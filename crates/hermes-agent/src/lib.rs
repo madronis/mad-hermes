@@ -8,6 +8,7 @@
 
 pub mod checkpoints;
 pub mod compaction_state;
+pub mod compaction_wait;
 pub mod compressor;
 pub mod deferred_send;
 pub mod delegate;
@@ -20,6 +21,7 @@ pub mod hooks;
 pub mod image_replay;
 pub mod inline_images;
 pub mod interceptor;
+pub mod memory_delta;
 pub mod model_guidance;
 pub mod native_video;
 pub mod observer;
@@ -48,13 +50,18 @@ pub use compaction_state::{
     ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
     RequestSettlement, RequestState, ToolRefresh, ToolSnapshot,
 };
+pub use compaction_wait::{
+    CompactionTurn, CompactionVerdict, ContractUsage, HygieneGate, ThreadUsage, TurnSettlement,
+    names_context_overflow,
+};
 pub use compressor::{
     CHILD_BRIEF_CLOSE, CHILD_BRIEF_OPEN, COMPRESSION_TASK_ID, CompressionDeadline,
     CompressionOutcome, ContextCompressor, MAX_CHILD_BRIEF_CHARS, MAX_HARD_CEILING,
-    MAX_TOOL_ARCHIVE_BYTES, PruneReport, RefillWatch, extract_child_brief, format_child_brief,
-    hard_ceiling_from_seconds, hard_ceiling_from_value, pressure_demote_tail,
-    prune_old_tool_results, prune_old_tool_results_with_pressure,
+    MAX_TOOL_ARCHIVE_BYTES, PruneReport, RefillWatch, archive_pointer_path, extract_child_brief,
+    format_child_brief, hard_ceiling_from_seconds, hard_ceiling_from_value, has_archive_pointer,
+    pressure_demote_tail, prune_old_tool_results, prune_old_tool_results_with_pressure,
     prune_old_tool_results_with_pressure_and_secrets, prune_tool_results_to_budget,
+    pruned_archive_refs,
 };
 pub use deferred_send::{
     DeferredCompression, DeferredRoute, DeferredSendDecision, deferred_request_fits,
@@ -110,6 +117,11 @@ pub use inline_images::{
 pub use interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, DenyAllApprovalHandler,
     NoopToolInterceptor, ToolInterceptor,
+};
+pub use memory_delta::{
+    KnownEntries, MEMORY_DELTA_HEAD, MEMORY_DELTA_METADATA_KEY, SavedMemoryStore, apply_delta_note,
+    apply_own_write, drop_superseded_notes, entries_in_prompt, known_entries,
+    prompt_block_for_entries, render_delta, stage_memory_note, wire_content, without_memory_note,
 };
 pub use native_video::{
     MAX_VIDEO_DECISIONS, MAX_VIDEO_ROUTES, NOUS_REQUEST_BODY_BYTES, NOUS_REQUEST_VIDEO_BYTES,
