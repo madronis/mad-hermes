@@ -2,11 +2,14 @@
 title = "Hermes Rust Port"
 language = "en"
 src = "src"
+description = "Build, verify, and secure mad-hermes, an unofficial independent MIT-licensed Rust port of Hermes Agent."
 
 [build]
 build-dir = "book"
 
 [output.html]
+theme = "theme"
 no-section-label = true
 default-theme = "navy"
 preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/madronis/mad-hermes"

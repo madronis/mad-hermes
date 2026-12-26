@@ -1,7 +1,8 @@
 # Validation and build check for the mdBook documentation site under docs/site/.
 #
 # On every pull request and push touching docs/site/**, xtask/** (which holds
-# the checker), or this workflow, and on manual runs, it checks that:
+# the checker), .github/workflows/docs.yml, llms.txt, CITATION.cff, or
+# codemeta.json, and on manual runs, it checks that:
 #   - docs/site/book.toml parses, points at an existing source directory, and
 #     keeps build-dir in its proper [build] table,
 #   - every chapter listed in docs/site/src/SUMMARY.md resolves to a real,
@@ -9,7 +10,11 @@
 #   - every relative link in SUMMARY.md and in every chapter resolves to a
 #     real, non-empty file inside docs/site/ (external URLs and pure anchors
 #     are out of scope), and
-#   - the site actually builds with a digest-pinned mdBook release.
+#   - the site actually builds with a digest-pinned mdBook release, copies
+#     llms.txt, CITATION.cff, and codemeta.json into the built site root,
+#     verifies the six site-root artifacts (index.html, robots.txt, sitemap.xml,
+#     llms.txt, CITATION.cff, and codemeta.json), and checks index.html for the
+#     required metadata markers.
 #
 # This workflow validates and builds but deliberately does NOT deploy
 # anything. Publishing the site to GitHub Pages stays disabled until the
@@ -25,16 +30,21 @@ on:
       - 'docs/site/**'
       - 'xtask/**'
       - '.github/workflows/docs.yml'
+      - 'llms.txt'
+      - 'CITATION.cff'
+      - 'codemeta.json'
   push:
     branches: [main]
     paths:
       - 'docs/site/**'
       - 'xtask/**'
       - '.github/workflows/docs.yml'
+      - 'llms.txt'
+      - 'CITATION.cff'
+      - 'codemeta.json'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 # Same rule as rust-workspace.yml: runs on main, release, and version tags are
 # never cancelled; elsewhere the newest run replaces the older ones.
@@ -53,7 +63,9 @@ jobs:
     name: Validate docs site
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions: { contents: read }
     env:
+      CARGO_HOME: ${{ runner.temp }}/cargo-home
       # Digest-pinned prebuilt mdBook archive (x86_64-linux), following the
       # same pinning rules as the supply-chain tools in
       # rust-workspace.yml; the archive is verified against its SHA-256 on
@@ -81,9 +93,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
+            ${{ runner.temp }}/cargo-home/registry/index
+            ${{ runner.temp }}/cargo-home/registry/cache
+            ${{ runner.temp }}/cargo-home/git/db
             xtask/target
           key: xtask-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('xtask/Cargo.lock') }}
           restore-keys: |
@@ -95,13 +107,13 @@ jobs:
       - name: Restore pinned mdBook archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.mdbook-tools
+          path: ${{ runner.temp }}/mdbook-tools
           key: mdbook-tools-${{ runner.os }}-mdbook-${{ env.MDBOOK_VERSION }}
 
       - name: Install pinned mdBook
         run: |
           set -euo pipefail
-          tools_home="${HOME}/.mdbook-tools"
+          tools_home="${RUNNER_TEMP}/mdbook-tools"
           tools_bin="${tools_home}/bin"
           archive="${tools_home}/archives/$(basename "${MDBOOK_URL}")"
           mkdir -p "${tools_home}/archives" "${tools_bin}"
@@ -131,4 +143,16 @@ jobs:
         run: |
           set -euo pipefail
           mdbook build docs/site
-          test -s "docs/site/book/index.html"
+          cp llms.txt CITATION.cff codemeta.json docs/site/book/
+          for artifact in index.html robots.txt sitemap.xml llms.txt CITATION.cff codemeta.json; do
+              if [ ! -s "docs/site/book/${artifact}" ]; then
+                  printf 'missing or empty built-site artifact: %s\n' "${artifact}" >&2
+                  exit 1
+              fi
+          done
+          for marker in 'og:title' 'twitter:card' 'rel="canonical"' 'SoftwareSourceCode'; do
+              if ! grep -Fq -- "${marker}" docs/site/book/index.html; then
+                  printf 'missing metadata marker in index.html: %s\n' "${marker}" >&2
+                  exit 1
+              fi
+          done

@@ -491,6 +491,17 @@ This is a commit-pinned capture, not a published-release-tag claim.
 Release-artifact measurements and published artifacts remain `UNVERIFIED`
 until independently captured and verified at a published tag.
 
+### Capture constraint at the current upstream pin
+
+A fresh same-host capture against the current upstream pin
+`5436459f7695e7f2541a11167c3b6dda72d80c4c` was not run in the current
+verification environment. Commit `5436459f7695` is present in git history and
+Python `3.14.10` is available, but the pinned upstream runtime dependencies
+listed in its `pyproject.toml` are not installed on this Rust-only host.
+The measured comparison above therefore remains commit-pinned at
+`54b5ea7527be` versus `c7b0f5bd2c06`, and no benchmark numbers are inferred or
+fabricated for `5436459f7695`.
+
 ### Matched 100-string redaction capture
 
 The same session compared 100 identical strings, in identical order, through
