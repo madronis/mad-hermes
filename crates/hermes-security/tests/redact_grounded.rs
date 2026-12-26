@@ -365,3 +365,84 @@ fn repeated_scoped_secrets_and_bearer_tokens_redact_exactly() {
         expected
     );
 }
+
+#[test]
+fn quoted_assignments_redact_content_that_continues_after_the_first_line() {
+    let cases = [
+        (
+            "password = \"first_secret\nsecond_secret\"\nnext=ok",
+            "password = [REDACTED]\nnext=ok",
+        ),
+        (
+            "{\"token\": \"first_secret\nsecond_secret\"}\nnext=ok",
+            "{\"token\": \"[REDACTED]\"}\nnext=ok",
+        ),
+        (
+            "token = 'first_secret\nsecond_secret'",
+            "token = [REDACTED]",
+        ),
+        (
+            "password: \"first_secret\r\nsecond_secret\"\r\nnext=ok",
+            "password: \"[REDACTED]\"\r\nnext=ok",
+        ),
+        (
+            "password = \"first_secret\nsecond_secret",
+            "password = [REDACTED]",
+        ),
+    ];
+
+    for (input, expected) in cases {
+        assert_eq!(Redactor::redact_text(input, None), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn three_line_quoted_assignments_redact_every_physical_line() {
+    let cases = [
+        (
+            "password = \"alpha_secret\nbravo_secret\ncharlie_secret\"\nnext=ok",
+            "password = [REDACTED]\nnext=ok",
+        ),
+        (
+            "password: \"alpha_secret\r\nbravo_secret\r\ncharlie_secret\"\r\nnext=ok",
+            "password: \"[REDACTED]\"\r\nnext=ok",
+        ),
+        (
+            "{\"token\": \"alpha_secret\nbravo_secret\ncharlie_secret\"}\nnext=ok",
+            "{\"token\": \"[REDACTED]\"}\nnext=ok",
+        ),
+        (
+            "token = 'alpha_secret\nbravo_secret\ncharlie_secret'",
+            "token = [REDACTED]",
+        ),
+        (
+            "password = \"alpha_secret\nbravo_secret\ncharlie_secret",
+            "password = [REDACTED]",
+        ),
+        (
+            "password = \"alpha_secret\nbravo_\\\"quoted\\\"_secret\ncharlie_secret\"\nnext=ok",
+            "password = [REDACTED]\nnext=ok",
+        ),
+        (
+            "password = 'alpha_secret\nbravo_\\'_secret\ncharlie_secret'\nnext=ok",
+            "password = [REDACTED]\nnext=ok",
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let redacted = Redactor::redact_text(input, None);
+        assert_eq!(redacted, expected, "{input:?}");
+        assert!(
+            !redacted.contains("alpha_secret"),
+            "line one leaked: {redacted:?}"
+        );
+        assert!(
+            !redacted.contains("bravo_secret"),
+            "line two leaked: {redacted:?}"
+        );
+        assert!(
+            !redacted.contains("charlie_secret"),
+            "line three leaked: {redacted:?}"
+        );
+    }
+}

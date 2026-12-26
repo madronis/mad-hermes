@@ -18,8 +18,9 @@
 //! returned addresses.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hermes_core::HermesResult;
+use hermes_core::{HermesError, HermesResult};
 use url::{Host, Url};
 
 use crate::SecurityViolation;
@@ -52,6 +53,7 @@ const IPV4_BLOCKS: &[(Ipv4Addr, u8, &str)] = &[
 const IPV6_BLOCKS: &[(Ipv6Addr, u8, &str)] = &[
     (Ipv6Addr::LOCALHOST, 128, "IPv6 loopback"),
     (Ipv6Addr::UNSPECIFIED, 128, "IPv6 unspecified"),
+    (Ipv6Addr::UNSPECIFIED, 96, "IPv4-compatible"),
     (
         Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0),
         7,
@@ -66,6 +68,11 @@ const IPV6_BLOCKS: &[(Ipv6Addr, u8, &str)] = &[
         Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0),
         8,
         "IPv6 multicast",
+    ),
+    (
+        Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0),
+        23,
+        "IPv6 IETF protocol assignments",
     ),
     (
         Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0),
@@ -87,6 +94,11 @@ const IPV6_BLOCKS: &[(Ipv6Addr, u8, &str)] = &[
         Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0),
         20,
         "IPv6 documentation",
+    ),
+    (
+        Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 0),
+        16,
+        "IPv6 segment-routing",
     ),
     // NAT64 well-known prefix: the embedded IPv4 address is attacker-influenceable.
     (
@@ -289,21 +301,42 @@ impl SsrfPolicy {
         Ok(())
     }
 
-    /// Validate `raw_url` and resolve its host, checking every resolved address.
+    /// Validate `raw_url` and resolve its host with a ten-second wait bound,
+    /// checking every resolved address.
     ///
     /// Combines [`SsrfPolicy::validate_url`] with actual host resolution
     /// (`std::net::ToSocketAddrs`): the URL is parsed and checked as usual, the host
     /// is resolved to concrete [`std::net::SocketAddr`]s, and - unless `allow_private`
     /// is set - every resolved address is passed through [`SsrfPolicy::validate_ip`].
-    /// This closes the DNS rebinding window between "URL looks public" and "connection
-    /// goes somewhere else": a host that resolves to no address, or to any non-public
-    /// address, is rejected with [`hermes_core::HermesError::Security`].
+    /// A host that resolves to no address, exceeds the wait bound, or has any
+    /// non-public address is rejected.
     pub fn resolve_and_validate_url(
         raw_url: &str,
         allow_private: bool,
     ) -> HermesResult<(Url, Vec<std::net::SocketAddr>)> {
-        use std::net::ToSocketAddrs;
+        Self::resolve_and_validate_url_with_timeout(
+            raw_url,
+            allow_private,
+            std::time::Duration::from_secs(10),
+        )
+    }
 
+    /// [`SsrfPolicy::resolve_and_validate_url`] with a caller-selected wait bound.
+    ///
+    /// The operating-system resolver cannot be cancelled portably. `timeout`
+    /// bounds only how long the caller waits; a worker that is still running
+    /// afterwards stays detached and its later result is discarded. Detached
+    /// workers are bounded by a process-wide in-flight cap
+    /// (`MAX_INFLIGHT_DNS_LOOKUPS`, 32); when the cap is reached the lookup
+    /// fails closed with an SSRF/DNS saturation error before a worker starts.
+    /// Each worker releases its slot when the resolver returns or unwinds.
+    /// Literal IP addresses are validated immediately without starting a
+    /// worker.
+    pub fn resolve_and_validate_url_with_timeout(
+        raw_url: &str,
+        allow_private: bool,
+        timeout: std::time::Duration,
+    ) -> HermesResult<(Url, Vec<std::net::SocketAddr>)> {
         let url = Self::validate_url(raw_url, allow_private)?;
         let port = url.port_or_known_default().ok_or_else(|| {
             SecurityViolation::Ssrf(format!(
@@ -314,12 +347,15 @@ impl SsrfPolicy {
         let addrs: Vec<std::net::SocketAddr> = match url.host() {
             Some(Host::Ipv4(ip)) => vec![std::net::SocketAddr::new(IpAddr::V4(ip), port)],
             Some(Host::Ipv6(ip)) => vec![std::net::SocketAddr::new(IpAddr::V6(ip), port)],
-            Some(Host::Domain(domain)) => (domain, port)
-                .to_socket_addrs()
-                .map_err(|err| {
-                    SecurityViolation::Ssrf(format!("cannot resolve host '{domain}': {err}"))
+            Some(Host::Domain(domain)) => {
+                resolve_domain_with_timeout(domain, port, timeout, |domain, port| {
+                    use std::net::ToSocketAddrs as _;
+
+                    (domain, port)
+                        .to_socket_addrs()
+                        .map(|addrs| addrs.collect())
                 })?
-                .collect(),
+            }
             None => {
                 return Err(SecurityViolation::Ssrf(format!(
                     "URL '{}' has no host component",
@@ -335,12 +371,30 @@ impl SsrfPolicy {
             ))
             .into());
         }
+        Self::validate_resolved_addrs(&addrs, allow_private)?;
+        Ok((url, addrs))
+    }
+
+    /// Validate DNS results before a client pins its connection to them.
+    ///
+    /// Empty results fail closed. Unless `allow_private` is set, every address
+    /// must independently pass [`SsrfPolicy::validate_ip`], so one loopback or
+    /// private result rejects the complete set.
+    pub fn validate_resolved_addrs(
+        addrs: &[std::net::SocketAddr],
+        allow_private: bool,
+    ) -> HermesResult<()> {
+        if addrs.is_empty() {
+            return Err(
+                SecurityViolation::Ssrf("destination resolved to no addresses".to_owned()).into(),
+            );
+        }
         if !allow_private {
-            for addr in &addrs {
+            for addr in addrs {
                 Self::validate_ip(addr.ip())?;
             }
         }
-        Ok((url, addrs))
+        Ok(())
     }
 
     /// Human-readable rejection reason when `ip` is not safely reachable.
@@ -367,8 +421,8 @@ impl SsrfPolicy {
         {
             return Some((*reason).to_owned());
         }
-        // IPv4-mapped (::ffff:0:0/96) and deprecated IPv4-compatible (::a.b.c.d)
-        // addresses are recursively checked as their embedded IPv4 address.
+        // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96) addresses recurse
+        // into IPv4 checks; NAT64, 6to4, and Teredo are handled by IPV6_BLOCKS above.
         let embedded = embedded_ipv4(addr);
         if let Some(v4) = embedded
             && let Some(reason) = Self::rejection_for_ipv4(v4)
@@ -376,6 +430,112 @@ impl SsrfPolicy {
             return Some(format!("IPv4-mapped {reason}"));
         }
         None
+    }
+}
+
+/// Maximum number of detached DNS resolution workers allowed in flight.
+const MAX_INFLIGHT_DNS_LOOKUPS: usize = 32;
+
+/// Process-wide count of detached DNS resolution workers that are still running.
+static INFLIGHT_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII permit for one in-flight DNS resolution worker.
+///
+/// The permit is acquired before the worker is spawned and moved into the
+/// worker closure. Dropping it, including while a worker unwinds from a panic,
+/// returns the slot to the process-wide counter.
+struct DnsLookupSlot {
+    inflight: &'static AtomicUsize,
+}
+
+impl DnsLookupSlot {
+    fn try_acquire(inflight: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < limit).then_some(active.saturating_add(1))
+            })
+            .ok()
+            .map(|_| Self { inflight })
+    }
+}
+
+impl Drop for DnsLookupSlot {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn resolve_domain_with_timeout<F>(
+    domain: &str,
+    port: u16,
+    timeout: std::time::Duration,
+    resolver: F,
+) -> HermesResult<Vec<std::net::SocketAddr>>
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
+{
+    resolve_domain_with_slots(
+        domain,
+        port,
+        timeout,
+        resolver,
+        &INFLIGHT_DNS_LOOKUPS,
+        MAX_INFLIGHT_DNS_LOOKUPS,
+    )
+}
+
+fn resolve_domain_with_slots<F>(
+    domain: &str,
+    port: u16,
+    timeout: std::time::Duration,
+    resolver: F,
+    inflight: &'static AtomicUsize,
+    limit: usize,
+) -> HermesResult<Vec<std::net::SocketAddr>>
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>> + Send + 'static,
+{
+    let owned_domain = domain.to_owned();
+    let display_domain = owned_domain.clone();
+    let Some(slot) = DnsLookupSlot::try_acquire(inflight, limit) else {
+        return Err(SecurityViolation::Ssrf(format!(
+            "DNS resolution for host '{display_domain}' refused: worker pool saturated at {limit} concurrent in-flight lookups"
+        ))
+        .into());
+    };
+    let slot = std::sync::Arc::new(slot);
+    let worker_slot = std::sync::Arc::clone(&slot);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let spawn_result = std::thread::Builder::new()
+        .name("ssrf-dns".to_owned())
+        .spawn(move || {
+            let _slot = worker_slot;
+            let result = resolver(&owned_domain, port);
+            let _ = sender.send(result);
+        });
+    // Drop this side of the permit once spawn returns. If the operating system
+    // refused the thread, the closure and its permit are dropped too, so this
+    // drop releases the slot immediately; if spawn succeeded, the worker keeps
+    // the slot until it finishes or unwinds.
+    drop(slot);
+    let _worker = spawn_result.map_err(|err| {
+        SecurityViolation::Ssrf(format!(
+            "cannot start DNS resolution for host '{display_domain}': {err}"
+        ))
+    })?;
+    match receiver.recv_timeout(timeout) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(err)) => Err(SecurityViolation::Ssrf(format!(
+            "cannot resolve host '{display_domain}': {err}"
+        ))
+        .into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(HermesError::Timeout(format!(
+            "DNS resolution for host '{display_domain}' timed out"
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(SecurityViolation::Ssrf(
+            format!("DNS resolution for host '{display_domain}' ended without a result"),
+        )
+        .into()),
     }
 }
 
@@ -570,5 +730,108 @@ mod tests {
             assert!(SsrfPolicy::validate_url(url, false).is_err(), "{url}");
         }
         assert!(SsrfPolicy::validate_url("http://notlocalhost.example/", false).is_ok());
+    }
+
+    #[test]
+    fn resolved_addr_sets_require_nonempty_public_results() {
+        let public = std::net::SocketAddr::from(([8, 8, 8, 8], 443));
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 443));
+        assert!(SsrfPolicy::validate_resolved_addrs(&[public], false).is_ok());
+        assert!(
+            SsrfPolicy::validate_resolved_addrs(&[public, loopback], false).is_err(),
+            "one loopback result must reject the complete DNS result set"
+        );
+        assert!(SsrfPolicy::validate_resolved_addrs(&[public, loopback], true).is_ok());
+        assert!(SsrfPolicy::validate_resolved_addrs(&[], false).is_err());
+        assert!(SsrfPolicy::validate_resolved_addrs(&[], true).is_err());
+    }
+
+    #[test]
+    fn ipv6_special_purpose_ranges_fail_closed_without_blocking_public_controls() {
+        for raw in ["::8.8.8.8", "2001:1::1", "2001:20::1", "5f00::1"] {
+            let address = raw.parse::<std::net::IpAddr>().unwrap();
+            assert!(SsrfPolicy::validate_ip(address).is_err(), "{address}");
+        }
+        for raw in ["::ffff:8.8.8.8", "2001:4860:4860::8888"] {
+            let address = raw.parse::<std::net::IpAddr>().unwrap();
+            assert!(SsrfPolicy::validate_ip(address).is_ok(), "{address}");
+        }
+    }
+
+    #[test]
+    fn dns_lookup_slot_guard_releases_capacity_on_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+        INFLIGHT.store(0, Ordering::Release);
+
+        let first = super::DnsLookupSlot::try_acquire(&INFLIGHT, 2).unwrap();
+        assert_eq!(INFLIGHT.load(Ordering::Acquire), 1);
+        let second = super::DnsLookupSlot::try_acquire(&INFLIGHT, 2).unwrap();
+        assert_eq!(INFLIGHT.load(Ordering::Acquire), 2);
+        assert!(super::DnsLookupSlot::try_acquire(&INFLIGHT, 2).is_none());
+
+        std::thread::spawn(move || drop(first)).join().unwrap();
+        assert_eq!(INFLIGHT.load(Ordering::Acquire), 1);
+
+        let replacement = super::DnsLookupSlot::try_acquire(&INFLIGHT, 2).unwrap();
+        assert_eq!(INFLIGHT.load(Ordering::Acquire), 2);
+        drop(second);
+        drop(replacement);
+        assert_eq!(INFLIGHT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dns_resolution_fails_closed_when_the_inflight_cap_is_saturated() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static INFLIGHT: AtomicUsize = AtomicUsize::new(2);
+
+        let resolver_called = Arc::new(AtomicBool::new(false));
+        let called = Arc::clone(&resolver_called);
+        let error = super::resolve_domain_with_slots(
+            "saturated.invalid",
+            443,
+            std::time::Duration::from_millis(5),
+            move |_, _| {
+                called.store(true, Ordering::Release);
+                Ok(Vec::new())
+            },
+            &INFLIGHT,
+            2,
+        )
+        .unwrap_err();
+        assert!(!resolver_called.load(Ordering::Acquire));
+        assert!(
+            matches!(&error, hermes_core::HermesError::Security(_)),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("SSRF policy violation"), "{message}");
+        assert!(message.contains("saturated"), "{message}");
+        assert_eq!(
+            INFLIGHT.load(Ordering::Acquire),
+            2,
+            "saturation must not consume a slot"
+        );
+    }
+
+    #[test]
+    fn domain_resolution_wait_is_bounded() {
+        let error = super::resolve_domain_with_timeout(
+            "timeout.invalid",
+            443,
+            std::time::Duration::from_millis(2),
+            |_, _| {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                Ok(Vec::new())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, hermes_core::HermesError::Timeout(_)),
+            "{error}"
+        );
     }
 }

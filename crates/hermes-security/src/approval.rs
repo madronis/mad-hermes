@@ -13986,6 +13986,27 @@ mod tests {
     }
 
     #[test]
+    fn file_writing_heredocs_preserve_followup_threat_classification() {
+        let smart = engine();
+        for command in [
+            "cat <<'EOF' > target\nreboot\nEOF\nsh target\n",
+            "cat >target <<'EOF'\nsystemd-run --scope true\nEOF\ncat target | sh\n",
+            "echo preparation\ncat <<'EOF' > target\nsu\nEOF\n",
+        ] {
+            assert!(
+                matches!(
+                    smart.evaluate_command(command),
+                    ApprovalDecision::RequireApproval {
+                        risk: RiskLevel::High,
+                        ..
+                    }
+                ),
+                "file-writing heredoc lost high-risk classification: {command:?}"
+            );
+        }
+    }
+
+    #[test]
     fn heredoc_bypass_payloads_are_never_allowed_in_safe_or_smart_mode() {
         let smart = engine();
         let safe = ApprovalEngine::new(ApprovalConfig {
