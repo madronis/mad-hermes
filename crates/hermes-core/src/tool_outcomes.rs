@@ -221,7 +221,240 @@ pub fn is_unfinished_tool_result(content: &str, effect_disposition: Option<&str>
 
 /// Return whether a stored message fails to prove its tool call finished.
 pub fn is_unfinished_message_result(message: &Message) -> bool {
-    is_unfinished_tool_result(&message.content, None)
+    let disposition = message_effect_disposition(message);
+    is_unfinished_tool_result(&message.content, disposition.as_deref())
+}
+
+/// Stable warning attached when a call may have acted before its result was lost.
+pub const EFFECT_UNKNOWN_ADVICE: &str = "effect unknown; check before repeating";
+/// Separator between a compact outcome and the archived original payload.
+pub const ARCHIVE_POINTER_SEP: &str = " \u{2014} full result: ";
+
+fn result_payload(content: &str) -> Option<Map<String, Value>> {
+    leading_envelope(content).or_else(|| match serde_json::from_str::<Value>(content) {
+        Ok(Value::Object(payload)) => Some(payload),
+        _ => None,
+    })
+}
+
+/// Return the tool-owned body inside the standard untrusted-result envelope.
+fn unwrapped_result(content: &str) -> &str {
+    const PREFIX: &str = "<untrusted_tool_result source=\"";
+    const SUFFIX: &str = "\n</untrusted_tool_result>";
+    let Some(rest) = content.strip_prefix(PREFIX) else {
+        return content;
+    };
+    let Some((source, rest)) = rest.split_once("\">\n") else {
+        return content;
+    };
+    if source.contains(['"', '\n', '\r']) {
+        return content;
+    }
+    let Some((_heading, body)) = rest.split_once("\n\n") else {
+        return content;
+    };
+    body.strip_suffix(SUFFIX).unwrap_or(content)
+}
+
+fn outcome_from_payload(tool_name: &str, payload: &Map<String, Value>) -> Option<String> {
+    let status = payload.get("status").and_then(Value::as_str);
+    if status == Some("blocked") {
+        let error = payload.get("error").and_then(Value::as_str).unwrap_or("");
+        return Some(if error.contains("NOT consented") {
+            "BLOCKED, not run; the user did NOT consent, do not retry or reach the same outcome another way".to_owned()
+        } else {
+            "BLOCKED, not run".to_owned()
+        });
+    }
+    if status == Some("pending_approval") {
+        return Some("awaiting the user's approval, not run".to_owned());
+    }
+    if tool_name == "execute_code" && status == Some("timeout") {
+        return Some(format!("TIMED OUT, {EFFECT_UNKNOWN_ADVICE}"));
+    }
+    if tool_name == "execute_code" && status == Some("interrupted") {
+        return Some(format!("INTERRUPTED, {EFFECT_UNKNOWN_ADVICE}"));
+    }
+    let error = payload.get("error").and_then(Value::as_str)?;
+    if error == "tool_dispatch_interrupted" {
+        return Some("CANCELLED, not run".to_owned());
+    }
+    let human_interrupted = tool_name.starts_with("browser_")
+        && payload.get("code").and_then(Value::as_str) == Some("human_has_control")
+        && error.starts_with("A human took over");
+    if error.starts_with(MCP_TIMEOUT_ERROR_PREFIX)
+        || error.starts_with("MCP call failed: MCPError: Request 'tools/call' timed out")
+        || error.contains(" timed out after ")
+        || error.starts_with("CDP call via supervisor failed: TimeoutError:")
+    {
+        return Some(format!("TIMED OUT, {EFFECT_UNKNOWN_ADVICE}"));
+    }
+    if payload.get("outcome_uncertain").and_then(Value::as_bool) == Some(true)
+        || unfinished_mcp_error(payload.get("error"))
+        || human_interrupted
+        || error.starts_with("MCP call interrupted: ")
+        || error.starts_with("Tool execution cancelled. ")
+    {
+        return Some(format!("INTERRUPTED, {EFFECT_UNKNOWN_ADVICE}"));
+    }
+    None
+}
+
+fn outcome_from_text(tool_name: &str, content: &str) -> Option<String> {
+    let body = unwrapped_result(content);
+    if body.starts_with("[Tool execution skipped") {
+        return Some("CANCELLED, not run".to_owned());
+    }
+    if body.starts_with("Error executing tool: ") {
+        return Some(format!("FAILED, {EFFECT_UNKNOWN_ADVICE}"));
+    }
+    if body.starts_with(CANCELLED_LINE_PREFIX) {
+        let header = body.split(']').next().unwrap_or(body);
+        if !header.contains(" was abandoned: ") {
+            return Some("CANCELLED, not run".to_owned());
+        }
+    }
+    if body.starts_with(ORPHAN_RECOVERY_PREFIX)
+        && body
+            .split(']')
+            .next()
+            .is_some_and(|header| header.contains("read-only tool"))
+    {
+        return Some("INTERRUPTED, did not complete".to_owned());
+    }
+    if body.starts_with("[Tool execution interrupted")
+        || body.starts_with(CANCELLED_LINE_PREFIX)
+        || body.starts_with(ORPHAN_RECOVERY_PREFIX)
+    {
+        return Some(format!("INTERRUPTED, {EFFECT_UNKNOWN_ADVICE}"));
+    }
+    if body.starts_with("Error executing tool '") {
+        let prefix = body
+            .char_indices()
+            .nth(200)
+            .map_or(body, |(index, _)| &body[..index]);
+        return Some(if prefix.contains("': timed out after ") {
+            format!("TIMED OUT, {EFFECT_UNKNOWN_ADVICE}")
+        } else {
+            "FAILED".to_owned()
+        });
+    }
+    outcome_from_payload(tool_name, &result_payload(body)?)
+}
+
+/// Classify a result that did not complete, without trusting quoted output.
+///
+/// `effect_disposition` is authoritative when the same executor text describes
+/// both a worker that never started and one whose effect is unknown.
+#[must_use]
+pub fn unfinished_outcome(
+    tool_name: &str,
+    content: &str,
+    effect_disposition: Option<&str>,
+) -> Option<String> {
+    let outcome = outcome_from_text(tool_name, content);
+    let label = outcome.as_deref().map_or("", |outcome| {
+        outcome.split_once(',').map_or(outcome, |(label, _)| label)
+    });
+    match effect_disposition {
+        Some("unknown") => Some(if label.is_empty() {
+            EFFECT_UNKNOWN_ADVICE.to_owned()
+        } else {
+            format!("{label}, {EFFECT_UNKNOWN_ADVICE}")
+        }),
+        Some("none")
+            if outcome.as_deref().is_some_and(|outcome| {
+                outcome == "FAILED" || outcome.ends_with(EFFECT_UNKNOWN_ADVICE)
+            }) =>
+        {
+            Some(format!("{label}, not run"))
+        }
+        _ => outcome,
+    }
+}
+
+/// Recognize a compact verdict even when no archive pointer was retained.
+#[must_use]
+pub fn is_outcome_stub(content: &str) -> bool {
+    let summary = content.split(ARCHIVE_POINTER_SEP).next().unwrap_or(content);
+    summary.starts_with('[')
+        && summary.contains("] ")
+        && summary.chars().count() < 400
+        && (summary.ends_with(" FAILED")
+            || summary.ends_with(", not run")
+            || summary.ends_with(" INTERRUPTED, did not complete")
+            || summary.ends_with(EFFECT_UNKNOWN_ADVICE)
+            || summary.contains(" BLOCKED, not run; the user did NOT consent"))
+}
+
+/// Render a bounded one-line non-completion summary before success-specific logic.
+#[must_use]
+pub fn summarize_unfinished_tool_result(
+    tool_name: &str,
+    arguments: &Value,
+    content: &str,
+    effect_disposition: Option<&str>,
+) -> Option<String> {
+    let outcome = unfinished_outcome(tool_name, content, effect_disposition)?;
+    let mut target = ["command", "path"]
+        .iter()
+        .find_map(|key| arguments.get(*key).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+    if target.is_empty() && !outcome.starts_with("BLOCKED") && !outcome.starts_with("awaiting") {
+        target = serde_json::to_string(arguments).unwrap_or_default();
+    }
+    if target.chars().count() > 60 {
+        target = format!("{}...", target.chars().take(57).collect::<String>());
+    }
+    let target = if target.is_empty() {
+        String::new()
+    } else {
+        format!(" `{target}`")
+    };
+    Some(
+        format!("[{tool_name}]{target} {outcome}")
+            .chars()
+            .take(399)
+            .collect(),
+    )
+}
+
+/// Append the row's execution verdict to summarizer input when it is not visible.
+#[must_use]
+pub fn tool_result_with_outcome(
+    tool_name: &str,
+    content: &str,
+    effect_disposition: Option<&str>,
+) -> String {
+    let Some(disposition) = effect_disposition else {
+        return content.to_owned();
+    };
+    let Some(outcome) = unfinished_outcome(tool_name, content, Some(disposition)) else {
+        return content.to_owned();
+    };
+    if content.contains(&outcome) {
+        content.to_owned()
+    } else {
+        format!("{content}\n[{outcome}]")
+    }
+}
+
+/// Read an effect disposition from presentation metadata or serialized result content.
+#[must_use]
+pub fn message_effect_disposition(message: &Message) -> Option<String> {
+    if let Some(disposition) = message
+        .display_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("effect_disposition"))
+        .and_then(Value::as_str)
+    {
+        return Some(disposition.to_owned());
+    }
+    result_payload(unwrapped_result(&message.content))?
+        .get("effect_disposition")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -391,5 +624,139 @@ mod tests {
         assert!(is_unfinished_message_result(&message));
         let finished = Message::tool_result("c1", "terminal", "é🦀 complete");
         assert!(!is_unfinished_message_result(&finished));
+    }
+
+    #[test]
+    fn interruption_timeout_and_failure_verdicts_stay_explicit() {
+        for (body, expected) in [
+            (
+                "[Tool execution skipped - not started]",
+                "CANCELLED, not run",
+            ),
+            (
+                "Error executing tool: worker unavailable",
+                "FAILED, effect unknown; check before repeating",
+            ),
+            (
+                "[Tool execution interrupted - already running]",
+                "INTERRUPTED, effect unknown; check before repeating",
+            ),
+            (
+                "[Tool execution cancelled - writer was abandoned: user correction]",
+                "INTERRUPTED, effect unknown; check before repeating",
+            ),
+            (
+                "[Tool execution cancelled - writer was skipped]",
+                "CANCELLED, not run",
+            ),
+            (
+                "Error executing tool 'writer': timed out after 3s",
+                "TIMED OUT, effect unknown; check before repeating",
+            ),
+            ("Error executing tool 'writer': no result", "FAILED"),
+            (
+                r#"{"error":"MCP call interrupted: user correction"}"#,
+                "INTERRUPTED, effect unknown; check before repeating",
+            ),
+            (
+                r#"{"error":"MCP call failed: TimeoutError: deadline"}"#,
+                "TIMED OUT, effect unknown; check before repeating",
+            ),
+        ] {
+            assert_eq!(
+                unfinished_outcome("executor", body, None).as_deref(),
+                Some(expected),
+                "{body}"
+            );
+        }
+        let timeout = r#"{"status":"timeout"}"#;
+        assert_eq!(
+            unfinished_outcome("execute_code", timeout, None).as_deref(),
+            Some("TIMED OUT, effect unknown; check before repeating")
+        );
+        assert_eq!(unfinished_outcome("executor", timeout, None), None);
+        let human = r#"{"code":"human_has_control","error":"A human took over"}"#;
+        assert_eq!(
+            unfinished_outcome("browser_use", human, None).as_deref(),
+            Some("INTERRUPTED, effect unknown; check before repeating")
+        );
+        assert_eq!(unfinished_outcome("executor", human, None), None);
+        assert_eq!(
+            unfinished_outcome("executor", r#"{"error":"plain failure"}"#, None),
+            None
+        );
+    }
+
+    #[test]
+    fn own_disposition_distinguishes_never_run_from_unknown_effect() {
+        let body = "Error executing tool 'writer': thread did not return a result";
+        assert_eq!(
+            unfinished_outcome("writer", body, Some("unknown")).as_deref(),
+            Some("FAILED, effect unknown; check before repeating")
+        );
+        assert_eq!(
+            unfinished_outcome("writer", body, Some("none")).as_deref(),
+            Some("FAILED, not run")
+        );
+    }
+
+    #[test]
+    fn compact_verdicts_survive_without_archives_and_arguments_stay_bounded() {
+        let body = serde_json::json!({"status": "blocked", "error": "BLOCKED: policy"});
+        let Some(stub) = summarize_unfinished_tool_result(
+            "executor",
+            &serde_json::json!({"command": "x".repeat(200)}),
+            &body.to_string(),
+            None,
+        ) else {
+            panic!("expected a compact blocked verdict");
+        };
+        assert!(stub.ends_with(" BLOCKED, not run"));
+        assert!(stub.chars().count() < 400);
+        assert!(is_outcome_stub(&stub));
+        assert!(is_outcome_stub(&format!(
+            "{stub}{ARCHIVE_POINTER_SEP}archive"
+        )));
+        assert!(is_outcome_stub(
+            "[executor] awaiting the user's approval, not run"
+        ));
+    }
+
+    #[test]
+    fn quoted_markers_do_not_rewrite_a_completed_call() {
+        for body in [
+            serde_json::json!({"result": "log: [Tool execution cancelled - skipped]", "error": null}),
+            serde_json::json!({"result": "log: Error executing tool 'writer': timed out after 1s"}),
+        ] {
+            let body = body.to_string();
+            assert_eq!(unfinished_outcome("executor", &body, None), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn disposition_is_visible_in_summary_metadata_and_result_json() {
+        let content = "Error executing tool 'writer': no result";
+        let summary = tool_result_with_outcome("writer", content, Some("unknown"));
+        assert!(summary.ends_with("\n[FAILED, effect unknown; check before repeating]"));
+        let mut message = Message::tool_result("c", "writer", content);
+        message.display_metadata = Some(serde_json::Map::from_iter([(
+            "effect_disposition".to_owned(),
+            Value::String("none".to_owned()),
+        )]));
+        assert_eq!(
+            message_effect_disposition(&message).as_deref(),
+            Some("none")
+        );
+
+        let from_json = Message::tool_result(
+            "c",
+            "writer",
+            serde_json::json!({"effect_disposition": "unknown"}).to_string(),
+        );
+        assert_eq!(
+            message_effect_disposition(&from_json).as_deref(),
+            Some("unknown")
+        );
+        assert!(is_unfinished_message_result(&from_json));
     }
 }

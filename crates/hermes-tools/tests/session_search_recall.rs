@@ -48,6 +48,7 @@ fn context(root: &Path, store: StateStore) -> ToolContext {
         delegation_depth: 0,
         max_delegation_depth: 2,
         subagent_runner: None,
+        cancel_rx: None,
     }
 }
 

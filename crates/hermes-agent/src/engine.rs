@@ -65,6 +65,9 @@ use crate::compaction_state::{
     ArchivePromptShape, CompactionOwnerCapability, CompactionWorkerStore, PostCommitAnnotations,
     RequestSettlement, RequestState, ToolRefresh, ToolSnapshot,
 };
+use crate::compaction_wait::{
+    CompactionTurn, CompactionVerdict, HygieneGate, ThreadUsage, TurnSettlement,
+};
 use crate::compressor::{
     AutomationCarryBundle, AutomationCarryKind, COMPRESSION_TASK_ID, CompressionOutcome,
     ContextCompressor, collect_automation_carry_records_with_secrets, prune_old_tool_results,
@@ -78,6 +81,7 @@ use crate::delegate::{DelegateRegistry, DelegationStop, DeliveryGate, SubagentSp
 use crate::interceptor::{
     AllowAllApprovalHandler, ApprovalHandler, ApprovalRequest, ToolInterceptor,
 };
+use crate::memory_delta::{MEMORY_DELTA_METADATA_KEY, drop_superseded_notes, stage_memory_note};
 use crate::observer::{ActiveTurnObservation, TurnExit, TurnObserver};
 use crate::plan::{PlanMode, PlanModeInterceptor};
 use crate::prepared_compaction::{
@@ -561,6 +565,8 @@ struct TurnCheckpointState<'a> {
     /// because their write targets live in the agent's sandbox, never this
     /// host, so they are never resolved or stat'd here.
     landed_writes: &'a mut Vec<PathBuf>,
+    /// Effect knowledge recorded when a tool begins executing, if it begins.
+    effect_disposition: Option<&'static str>,
 }
 
 struct ConnectorExecutionApproval {
@@ -625,11 +631,53 @@ fn resolve_turn_anchor_index(messages: &[Message], snapshot: &TurnAnchorSnapshot
     })
 }
 
-/// Drop display-only rows from a provider-bound transcript.
-///
-/// The turn transcript mirrors stored rows exactly, because compaction and
-/// tool-call repair compare against and rewrite the persisted transcript, so
-/// exclusions are applied at the request boundary instead of at load time.
+fn memory_delta_note(message: &Message) -> Option<&str> {
+    if message.role != Role::User {
+        return None;
+    }
+    message
+        .display_metadata
+        .as_ref()?
+        .get(MEMORY_DELTA_METADATA_KEY)?
+        .as_str()
+        .filter(|note| !note.is_empty())
+}
+
+fn memory_delta_sidecar(message: &Message) -> Option<String> {
+    memory_delta_note(message).map(|note| format!("{}\n\n{note}", message.content))
+}
+
+fn memory_delta_values(messages: &[Message]) -> Option<Vec<serde_json::Value>> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut value = serde_json::to_value(message).ok()?;
+            let object = value.as_object_mut()?;
+            if !message.tool_calls.is_empty() {
+                let calls = message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        serde_json::json!({
+                            "id": call.id,
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.arguments,
+                            }
+                        })
+                    })
+                    .collect();
+                object.insert("tool_calls".to_owned(), serde_json::Value::Array(calls));
+            }
+            if let Some(sidecar) = memory_delta_sidecar(message) {
+                object.insert("api_content".to_owned(), serde_json::Value::String(sidecar));
+            }
+            Some(value)
+        })
+        .collect()
+}
+
+/// Drop display-only rows and apply generated memory sidecars to provider-bound copies.
 fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
     messages.retain(|message| {
         !is_refused_ask_row(message)
@@ -637,8 +685,11 @@ fn model_context_messages(mut messages: Vec<Message>) -> Vec<Message> {
             && !hermes_core::is_machinery_no_reply(message)
     });
     for message in &mut messages {
-        // Presentation metadata identifies the client send; it is never model
-        // context and must not reach a provider payload.
+        if let Some(note) = memory_delta_note(message).map(str::to_owned) {
+            message.content.push_str("\n\n");
+            message.content.push_str(&note);
+        }
+        // Presentation metadata itself never reaches a provider payload.
         message.display_metadata = None;
     }
     messages
@@ -658,6 +709,11 @@ fn turn_model_messages(
         model_user_input.clone_into(&mut user.content);
     }
     model_messages
+}
+
+fn compaction_thread_usage(usage: TokenUsage) -> Option<ThreadUsage> {
+    (usage != TokenUsage::default())
+        .then_some(ThreadUsage::new(usage.input_tokens, usage.output_tokens))
 }
 
 fn is_interrupted_stream_row(message: &Message) -> bool {
@@ -1162,6 +1218,8 @@ pub struct AgentInner {
     session_fork_notify: Arc<Notify>,
     /// Bounded prepared compaction state isolated by session.
     prepared_compactions: Mutex<PreparedCompactionSessions>,
+    /// Post-compaction usage verdicts isolated by session.
+    compaction_verdicts: Mutex<BoundedSessionMap<CompactionVerdict>>,
     /// Test-only pause point for checkpoint capture cancellation coverage.
     #[cfg(test)]
     checkpoint_capture_hook: Mutex<Option<CheckpointCaptureHook>>,
@@ -1597,6 +1655,9 @@ impl AIAgent {
                 session_activity: Arc::new(Mutex::new(SessionActivity::default())),
                 session_fork_notify: Arc::new(Notify::new()),
                 prepared_compactions: Mutex::new(PreparedCompactionSessions::default()),
+                compaction_verdicts: Mutex::new(BoundedSessionMap::new(
+                    MAX_TRACKED_APPROVAL_SESSIONS,
+                )),
                 #[cfg(test)]
                 checkpoint_capture_hook: Mutex::new(None),
                 next_steer_ticket_id: AtomicU64::new(1),
@@ -2401,6 +2462,7 @@ impl AIAgent {
         let refresh = self.refresh_request_tools(session_id);
         request.rebuilt(rebuilt_prompt.clone(), refresh.published.clone());
         request.note_tool_refresh(refresh);
+        Self::drop_superseded_memory_notes(&snapshot, &mut outcome.messages);
         // The compacted transcript archives through the session's compaction
         // store: the rebuilt prompt travels inside the transcript receipt, so
         // the prompt and the summary commit in one leased compare-and-swap.
@@ -2432,6 +2494,7 @@ impl AIAgent {
             }
         };
         let _settlement = self.settle_request_state(session_id, &request, false);
+        self.note_compaction_boundary(session_id);
         // The transcript is durable now: post-commit annotation failures are
         // recorded and logged, and never abort the committed compaction or
         // repeat its rows.
@@ -3226,6 +3289,16 @@ impl AIAgent {
         if let Some(prepared) = prepared {
             prepared.discard();
         }
+        let retirement = CompactionTurn {
+            retire_thread: true,
+            threshold_tokens: self.compaction_threshold_tokens(),
+            ..CompactionTurn::default()
+        };
+        let _ = self.settle_compaction_turn(session_id, &retirement);
+        match self.compaction_verdicts.lock() {
+            Ok(mut states) => states.remove(session_id),
+            Err(poisoned) => poisoned.into_inner().remove(session_id),
+        }
         self.preapproved.clear(session_id.as_str());
         self.connector_approvals.clear_session(session_id.as_str());
         match self.session_approvals.lock() {
@@ -3887,6 +3960,10 @@ impl AIAgent {
             .ok_or_else(|| HermesError::NotFound(format!("session {session_id}")))?;
         let mut messages = self.load_or_init_messages(session_id)?;
         let mut retry_receipt_log = RetryReceiptLog::new();
+        let mut compaction_turn = CompactionTurn {
+            threshold_tokens: self.compaction_threshold_tokens(),
+            ..CompactionTurn::default()
+        };
         let result = async {
             let completed_history = messages
                 .iter()
@@ -3941,6 +4018,13 @@ impl AIAgent {
                 resolved_notice: None,
                 steer_notice: None,
             });
+            self.stage_saved_memory_delta(
+                session_id,
+                &mut messages,
+                turn_anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.current_turn_user_idx),
+            )?;
         if let Some(trace) = &trace {
             trace.prompt_built(prompt_started);
         }
@@ -4003,21 +4087,22 @@ impl AIAgent {
                 .as_ref()
                 .and_then(|anchor| anchored_context_tokens(&messages, anchor));
             let mut prepared_deferral = None;
-            let was_compressed = compressed;
-            self.maybe_compress_in_turn(
-                session_id,
-                &mut messages,
-                &mut compressed,
-                &mut cancel,
-                anchored_reading,
-                &mut prepared_deferral,
-                &mut turn_compaction_guard,
-            )
-            .await?;
-            if compressed && !was_compressed {
+            let committed_compaction = self
+                .maybe_compress_in_turn(
+                    session_id,
+                    &mut messages,
+                    &mut compressed,
+                    &mut cancel,
+                    anchored_reading,
+                    &mut prepared_deferral,
+                    &mut turn_compaction_guard,
+                )
+                .await?;
+            if committed_compaction {
                 // Compaction rewrote the priced prefix; the next provider reading
-                // must anchor a fresh one.
+                // must anchor a fresh one and must replace pre-compaction usage.
                 usage_anchor = None;
+                compaction_turn.usage = None;
             }
             if let Some(anchor) = turn_anchor.as_mut() {
                 anchor.current_turn_user_idx = turn_anchor_snapshot
@@ -4063,6 +4148,7 @@ impl AIAgent {
                     let metered_partial = take_stream_usage(&stream_usage);
                     if let Some(interrupted_usage) = metered_partial {
                         usage.add_assign(interrupted_usage);
+                        compaction_turn.usage = compaction_thread_usage(interrupted_usage);
                     }
                     let verdict = handle_outer_loop_error(&error);
                     outer_loop_errors = outer_loop_errors.saturating_add(1);
@@ -4139,6 +4225,7 @@ impl AIAgent {
                 continue;
             }
             blank_stop_retries = 0;
+            compaction_turn.usage = compaction_thread_usage(response.usage);
             let mut assistant = Self::assistant_message(&response.message, metadata);
             if silent_no_reply {
                 hermes_core::MACHINERY_NO_REPLY_ROW.clone_into(&mut assistant.content);
@@ -4366,7 +4453,12 @@ impl AIAgent {
             let tool_rows_start = messages.len();
             for (index, call) in calls.iter().enumerate() {
                 if let Err(error) = Self::ensure_not_cancelled(&cancel) {
-                    self.persist_cancelled_tool_calls(session_id, &mut messages, &calls[index..])?;
+                    self.persist_cancelled_tool_calls(
+                        session_id,
+                        &mut messages,
+                        &calls[index..],
+                        None,
+                    )?;
                     return Err(error);
                 }
                 if let Some(mut tool_message) =
@@ -4384,6 +4476,7 @@ impl AIAgent {
                     attempted: &mut checkpoint_attempted,
                     checkpoint: &mut turn_checkpoint,
                     landed_writes: &mut turn_landed_writes,
+                    effect_disposition: None,
                 };
                 // `execute_tool_call` races every internal await against its
                 // own cancel receiver and always pairs the emitted
@@ -4406,6 +4499,7 @@ impl AIAgent {
                             session_id,
                             &mut messages,
                             &calls[index..],
+                            checkpoint_state.effect_disposition,
                         )?;
                         return Err(error);
                     }
@@ -4452,16 +4546,20 @@ impl AIAgent {
                 .as_ref()
                 .and_then(|anchor| anchored_context_tokens(&messages, anchor));
             let mut prepared_deferral = None;
-            self.maybe_compress_in_turn(
-                session_id,
-                &mut messages,
-                &mut compressed,
-                &mut cancel,
-                anchored_reading,
-                &mut prepared_deferral,
-                &mut turn_compaction_guard,
-            )
-            .await?;
+            let committed_compaction = self
+                .maybe_compress_in_turn(
+                    session_id,
+                    &mut messages,
+                    &mut compressed,
+                    &mut cancel,
+                    anchored_reading,
+                    &mut prepared_deferral,
+                    &mut turn_compaction_guard,
+                )
+                .await?;
+            if committed_compaction {
+                compaction_turn.usage = None;
+            }
             if let Some(anchor) = turn_anchor.as_mut() {
                 anchor.current_turn_user_idx = turn_anchor_snapshot
                     .as_ref()
@@ -4496,6 +4594,7 @@ impl AIAgent {
                     // billable even though no response was returned.
                     if let Some(interrupted_usage) = take_stream_usage(&stream_usage) {
                         usage.add_assign(interrupted_usage);
+                        compaction_turn.usage = compaction_thread_usage(interrupted_usage);
                     }
                     self.persist_turn_usage(session_id, session.usage, usage)?;
                     return Err(error);
@@ -4507,6 +4606,7 @@ impl AIAgent {
             iterations = iterations.saturating_add(1);
             usage.add_assign(response.usage);
             latest_prompt_tokens = response.usage.input_tokens;
+            compaction_turn.usage = compaction_thread_usage(response.usage);
 
             let content = response.message.content.trim();
             final_response = if content.is_empty() {
@@ -4623,6 +4723,17 @@ impl AIAgent {
         {
             anchor.steer_notice = steer_notice;
         }
+        match &result {
+            Ok(_) => {}
+            Err(HermesError::Cancelled(_)) => compaction_turn.observe_interrupted(),
+            Err(error) if is_request_deferred_error(error) => {
+                compaction_turn.completion_unconfirmed = true;
+            }
+            Err(error) => compaction_turn.observe_error(&serde_json::json!({
+                "message": error.to_string(),
+            })),
+        }
+        let _ = self.settle_compaction_turn(session_id, &compaction_turn);
         result
     }
 
@@ -4882,6 +4993,81 @@ impl AIAgent {
             }
         };
         Ok(build_user_message_injection(&record, &body, task).rendered_user_message)
+    }
+
+    fn stage_saved_memory_delta(
+        &self,
+        session_id: &SessionId,
+        messages: &mut [Message],
+        current_turn_user_idx: Option<usize>,
+    ) -> HermesResult<()> {
+        if !self.config.config.memory.enabled {
+            return Ok(());
+        }
+        let Some(system) = messages
+            .first()
+            .filter(|message| message.role == Role::System)
+        else {
+            return Ok(());
+        };
+        let Some(values) = memory_delta_values(messages) else {
+            return Ok(());
+        };
+        let Some(note) =
+            stage_memory_note(self.store.as_ref(), &system.content, &values, false, false)
+        else {
+            return Ok(());
+        };
+        let Some(message) = current_turn_user_idx.and_then(|index| messages.get_mut(index)) else {
+            return Ok(());
+        };
+        if memory_delta_note(message) == Some(note.as_str()) {
+            return Ok(());
+        }
+        message
+            .display_metadata
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(
+                MEMORY_DELTA_METADATA_KEY.to_owned(),
+                serde_json::Value::String(note),
+            );
+        self.store.replace_messages_compressed(
+            session_id,
+            messages,
+            "staged saved-memory delta for the next provider request",
+        )
+    }
+
+    fn drop_superseded_memory_notes(snapshot: &[Message], compacted: &mut [Message]) {
+        fn system_prompt(messages: &[Message]) -> Option<&str> {
+            messages
+                .first()
+                .filter(|message| message.role == Role::System)
+                .map(|message| message.content.as_str())
+        }
+        if system_prompt(snapshot) == system_prompt(compacted) {
+            return;
+        }
+        let Some(mut values) = memory_delta_values(compacted) else {
+            return;
+        };
+        drop_superseded_notes(&mut values);
+        for (message, value) in compacted.iter_mut().zip(values.iter()) {
+            let Some(previous_sidecar) = memory_delta_sidecar(message) else {
+                continue;
+            };
+            let current_sidecar = value.get("api_content").and_then(serde_json::Value::as_str);
+            if current_sidecar == Some(previous_sidecar.as_str()) {
+                continue;
+            }
+            let empty = message.display_metadata.as_mut().is_some_and(|metadata| {
+                metadata.remove(MEMORY_DELTA_METADATA_KEY);
+                metadata.is_empty()
+            });
+            if empty {
+                message.display_metadata = None;
+            }
+        }
     }
 
     /// Append a user message, merging only anonymous text into a trailing user message.
@@ -5934,6 +6120,64 @@ impl AIAgent {
             &mut deferred,
         )
         .await
+        .map(|_committed| ())
+    }
+
+    fn update_compaction_verdict<R>(
+        &self,
+        session_id: &SessionId,
+        update: impl FnOnce(&mut CompactionVerdict) -> R,
+    ) -> R {
+        let mut states = match self.compaction_verdicts.lock() {
+            Ok(states) => states,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(verdict) = states.get_mut(session_id) {
+            return update(verdict);
+        }
+        let mut verdict = CompactionVerdict::default();
+        let result = update(&mut verdict);
+        states.insert(session_id.clone(), verdict);
+        result
+    }
+
+    fn compaction_threshold_tokens(&self) -> u64 {
+        u64::try_from(self.config.context_window)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::from(self.config.config.compression.threshold_pct))
+            / 100
+    }
+
+    fn settle_compaction_turn(
+        &self,
+        session_id: &SessionId,
+        turn: &CompactionTurn,
+    ) -> TurnSettlement {
+        let settlement =
+            self.update_compaction_verdict(session_id, |verdict| verdict.settle_turn(turn, |_| {}));
+        if settlement.cleared_compaction {
+            self.prepared_compaction_for(session_id).discard();
+        }
+        settlement
+    }
+
+    fn note_compaction_boundary(&self, session_id: &SessionId) {
+        let turn = CompactionTurn {
+            compact_only: true,
+            threshold_tokens: self.compaction_threshold_tokens(),
+            ..CompactionTurn::default()
+        };
+        let _ = self.settle_compaction_turn(session_id, &turn);
+    }
+
+    fn compaction_awaits_real_usage(&self, session_id: &SessionId, hard_limit: bool) -> bool {
+        let mut states = match self.compaction_verdicts.lock() {
+            Ok(states) => states,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        states
+            .get_mut(session_id)
+            .is_some_and(|verdict| verdict.hygiene_gate(hard_limit) != HygieneGate::Evaluate)
     }
 
     /// Return the session's concrete prepared-compaction state. The handle is
@@ -6006,6 +6250,10 @@ impl AIAgent {
         else {
             return false;
         };
+        let hard_limit = compressor.estimated_tokens(messages) >= self.config.context_window;
+        if self.compaction_awaits_real_usage(session_id, hard_limit) {
+            return false;
+        }
         let compressor = compressor.with_automation_carry(
             self.collect_automation_carry_bundle(session_id.as_str()),
             Arc::clone(&self.secrets),
@@ -6061,6 +6309,7 @@ impl AIAgent {
     /// The threshold decision runs first. A concrete matching running pass then
     /// defers only a fitting request, returning before pruning or foreground work.
     /// Its marker outlives worker completion for this completion attempt cycle.
+    /// Returns whether a new compaction committed over the preceding usage reading.
     #[cfg(test)]
     pub(crate) async fn maybe_compress_with_reading(
         &self,
@@ -6070,7 +6319,7 @@ impl AIAgent {
         cancel: &mut watch::Receiver<bool>,
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
-    ) -> HermesResult<()> {
+    ) -> HermesResult<bool> {
         self.compress_with_reading(
             session_id,
             messages,
@@ -6101,7 +6350,7 @@ impl AIAgent {
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
         turn_guard: &mut TurnCompactionGuard,
-    ) -> HermesResult<()> {
+    ) -> HermesResult<bool> {
         self.compress_with_reading(
             session_id,
             messages,
@@ -6123,7 +6372,7 @@ impl AIAgent {
         anchored_reading: Option<usize>,
         deferred: &mut Option<PreparedDeferral>,
         turn_guard: Option<&mut TurnCompactionGuard>,
-    ) -> HermesResult<()> {
+    ) -> HermesResult<bool> {
         let Some(CompressionPreflight {
             compressor,
             prepared_outcome,
@@ -6138,7 +6387,7 @@ impl AIAgent {
             )
             .await?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let compressor = compressor.with_automation_carry(
             self.collect_automation_carry_bundle(session_id.as_str()),
@@ -6171,7 +6420,7 @@ impl AIAgent {
                     task = COMPRESSION_TASK_ID,
                     "skipping turn compression; {reason}"
                 );
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => return Err(error),
         };
@@ -6185,7 +6434,7 @@ impl AIAgent {
         outcome = tag_compression_task_note(outcome);
         if !outcome.compressed {
             if pruned_count == 0 {
-                return Ok(());
+                return Ok(false);
             }
             outcome.note = format!(
                 "proactive tool-result pruning; pruned={pruned_count}; bytes_saved={bytes_saved} [task=compression]"
@@ -6209,7 +6458,7 @@ impl AIAgent {
                 },
             );
         }
-        Ok(())
+        Ok(committed && did_compress)
     }
 
     /// Run the threshold, elective-skip, and prepared-pass checks for one
@@ -6228,6 +6477,10 @@ impl AIAgent {
         Self::ensure_not_cancelled(cancel)?;
         *deferred = None;
         let compressor = ContextCompressor::new(self.config.config.compression.clone());
+        let hard_limit = compressor.estimated_tokens(messages) >= self.config.context_window;
+        if self.compaction_awaits_real_usage(session_id, hard_limit) {
+            return Ok(None);
+        }
         if !compressor.should_compress_with_reading(
             messages,
             self.config.context_window,
@@ -6323,10 +6576,12 @@ impl AIAgent {
         candidate: &[Message],
     ) -> HermesResult<CompressionOutcome> {
         let Some((ref provider, ref model)) = self.compression_provider else {
-            return Ok(compressor.compress(candidate, self.config.context_window));
+            return Ok(
+                compressor.compress_deterministic(candidate, compressor.config().keep_recent_turns)
+            );
         };
         match compressor
-            .compress_with_provider(
+            .compress_prepared_with_provider(
                 provider.as_ref(),
                 model,
                 candidate,
@@ -6341,7 +6596,8 @@ impl AIAgent {
                     task = COMPRESSION_TASK_ID,
                     "auxiliary compression failed; using deterministic fallback"
                 );
-                Ok(compressor.compress(candidate, self.config.context_window))
+                Ok(compressor
+                    .compress_deterministic(candidate, compressor.config().keep_recent_turns))
             }
         }
     }
@@ -6407,6 +6663,10 @@ impl AIAgent {
         lease: &CompressionLeaseGuard,
     ) -> HermesResult<bool> {
         let did_compress = outcome.compressed;
+        let mut outcome = outcome;
+        if did_compress {
+            Self::drop_superseded_memory_notes(snapshot, &mut outcome.messages);
+        }
         let before_messages = outcome.before_messages;
         let after_messages = outcome.after_messages;
         let note = outcome.note;
@@ -6431,6 +6691,7 @@ impl AIAgent {
         *messages = outcome.messages;
         if did_compress {
             *compressed = true;
+            self.note_compaction_boundary(session_id);
             self.emit_for_session(
                 session_id,
                 AgentEvent::ContextCompressed {
@@ -7521,6 +7782,43 @@ impl AIAgent {
         arguments
     }
 
+    async fn execute_with_before_interceptors(
+        &self,
+        session_id: &SessionId,
+        call: &ToolCall,
+        (interceptor_call, plan_gate): (&ToolCall, Option<&PlanModeGate>),
+        (delegation_depth, max_delegation_depth): (usize, usize),
+        cancel: &mut watch::Receiver<bool>,
+        checkpoint_state: &mut TurnCheckpointState<'_>,
+    ) -> HermesResult<ToolResult> {
+        if let Some(gate) = plan_gate {
+            Self::await_with_cancel(
+                cancel,
+                gate.interceptor
+                    .before_tool_call(interceptor_call, session_id),
+            )
+            .await
+            .and_then(std::convert::identity)?;
+        }
+        for interceptor in &self.interceptors {
+            Self::await_with_cancel(
+                cancel,
+                interceptor.before_tool_call(interceptor_call, session_id),
+            )
+            .await
+            .and_then(std::convert::identity)?;
+        }
+        self.execute_with_approval(
+            session_id,
+            call,
+            delegation_depth,
+            max_delegation_depth,
+            cancel,
+            checkpoint_state,
+        )
+        .await
+    }
+
     /// Evaluate approval, invoke interceptors, and execute one tool call.
     async fn execute_tool_call(
         &self,
@@ -7562,48 +7860,21 @@ impl AIAgent {
             });
         let interceptor_call = owned_interceptor_call.as_ref().unwrap_or(call);
 
-        let mut outcome: HermesResult<ToolResult> = Ok(ToolResult::ok(String::new()));
-        let mut blocked_by_interceptor = false;
-        if let Some(gate) = plan_gate
-            && let Err(error) = Self::await_with_cancel(
+        let outcome = self
+            .execute_with_before_interceptors(
+                session_id,
+                call,
+                (interceptor_call, plan_gate),
+                (delegation_depth, max_delegation_depth),
                 &mut cancel,
-                gate.interceptor
-                    .before_tool_call(interceptor_call, session_id),
+                checkpoint_state,
             )
-            .await
-            .and_then(std::convert::identity)
-        {
-            outcome = Err(error);
-            blocked_by_interceptor = true;
-        }
-        if !blocked_by_interceptor {
-            for interceptor in &self.interceptors {
-                if let Err(error) = Self::await_with_cancel(
-                    &mut cancel,
-                    interceptor.before_tool_call(interceptor_call, session_id),
-                )
-                .await
-                .and_then(std::convert::identity)
-                {
-                    outcome = Err(error);
-                    blocked_by_interceptor = true;
-                    break;
-                }
-            }
-        }
-        if !blocked_by_interceptor {
-            outcome = self
-                .execute_with_approval(
-                    session_id,
-                    call,
-                    delegation_depth,
-                    max_delegation_depth,
-                    &mut cancel,
-                    checkpoint_state,
-                )
-                .await;
-        }
+            .await;
 
+        let outcome_error = outcome
+            .as_ref()
+            .err()
+            .is_some_and(|error| !matches!(error, HermesError::Cancelled(_)));
         let result = match outcome {
             Ok(result) => result,
             Err(error @ HermesError::Cancelled(_)) => {
@@ -7641,6 +7912,27 @@ impl AIAgent {
             None => Redactor::redact_text(&result.output, Some(self.secrets.as_ref())),
         };
         let model_output = format_tool_result_for_model(&result, &output);
+        let existing_disposition = result
+            .metadata
+            .get("effect_disposition")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let denied = tool_metadata_denied(&result.metadata);
+        let unfinished = hermes_core::is_unfinished_tool_result(&model_output, None);
+        let effect_disposition = existing_disposition.or_else(|| {
+            let disposition = if tool_failure_status(&result) == Some(ToolFailureStatus::Timeout)
+                || (unfinished && !denied)
+            {
+                Some(EFFECT_UNKNOWN)
+            } else if denied {
+                Some(EFFECT_NONE)
+            } else if outcome_error {
+                Some(checkpoint_state.effect_disposition.unwrap_or(EFFECT_NONE))
+            } else {
+                None
+            };
+            disposition.map(str::to_owned)
+        });
         if !self.interceptors.is_empty() {
             let mut metadata = result.metadata;
             redact_json_value(&mut metadata, Some(self.secrets.as_ref()));
@@ -7666,7 +7958,10 @@ impl AIAgent {
                 preview: truncate_head_tail(&output, 240),
             },
         );
-        let message = Message::tool_result(call.id.clone(), call.name.clone(), model_output);
+        let mut message = Message::tool_result(call.id.clone(), call.name.clone(), model_output);
+        if let Some(disposition) = effect_disposition {
+            stamp_message_effect_disposition(&mut message, &disposition);
+        }
         Ok((message, ok))
     }
 
@@ -8366,6 +8661,7 @@ impl AIAgent {
         let runtime = self.tool_runtime_for_session(session_id);
         let registry = runtime.registry();
         let execution = async {
+            checkpoint_state.effect_disposition = Some(EFFECT_UNKNOWN);
             if let Some(provider) = runtime.memory_executor(&call.name) {
                 provider
                     .execute(&call.name, call.arguments.clone(), &context)
@@ -8607,14 +8903,21 @@ impl AIAgent {
         session_id: &SessionId,
         messages: &mut Vec<Message>,
         calls: &[ToolCall],
+        current_disposition: Option<&str>,
     ) -> HermesResult<()> {
         validate_tool_call_count(calls.len())?;
-        for call in calls {
+        for (index, call) in calls.iter().enumerate() {
             let mut message = Message::tool_result(
                 call.id.clone(),
                 call.name.clone(),
                 "Turn cancelled before tool execution completed.",
             );
+            let disposition = if index == 0 {
+                current_disposition.unwrap_or(EFFECT_NONE)
+            } else {
+                EFFECT_NONE
+            };
+            stamp_message_effect_disposition(&mut message, disposition);
             message.ensure_uid();
             self.store.append_message(session_id, &message)?;
             messages.push(message);
@@ -8732,6 +9035,18 @@ impl TerminalBackend for NullTerminal {
 /// Tool output persisted when a turn stops after declaring calls without
 /// recording every result.
 const INTERRUPTED_TOOL_OUTPUT: &str = "Tool execution was interrupted before completing.";
+const EFFECT_UNKNOWN: &str = "unknown";
+const EFFECT_NONE: &str = "none";
+
+fn stamp_message_effect_disposition(message: &mut Message, disposition: &str) {
+    message
+        .display_metadata
+        .get_or_insert_with(serde_json::Map::new)
+        .insert(
+            "effect_disposition".to_owned(),
+            serde_json::Value::String(disposition.to_owned()),
+        );
+}
 
 /// Return whether tool metadata marks a deadline failure.
 fn tool_metadata_timeout(metadata: &serde_json::Value) -> bool {
@@ -8911,6 +9226,7 @@ fn repair_tool_call_pairing(messages: &[Message]) -> (Vec<Message>, bool) {
                     call.name.clone(),
                     INTERRUPTED_TOOL_OUTPUT,
                 );
+                stamp_message_effect_disposition(&mut synthetic, EFFECT_UNKNOWN);
                 synthetic.ensure_uid();
                 repaired.push(synthetic);
                 changed = true;
@@ -10049,7 +10365,7 @@ mod tests {
     use hermes_terminal::{BackgroundProcessRegistry, TerminalBackend};
     use hermes_tools::deferred::TOOL_CALL_NAME;
     use hermes_tools::registry::ToolRegistry;
-    use hermes_tools::state_tools::DelegateTaskTool;
+    use hermes_tools::state_tools::{DelegateTaskTool, MemoryTool};
     use hermes_tools::trait_def::{
         ApprovalGrantHandle, PreparedApproval, Tool, ToolContext, ToolResult,
     };
@@ -10297,6 +10613,36 @@ mod tests {
         }
     }
 
+    struct TimeoutTool;
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    #[async_trait::async_trait]
+    impl Tool for TimeoutTool {
+        fn name(&self) -> &str {
+            "lookup"
+        }
+
+        fn description(&self) -> &str {
+            "Fail after dispatch with a timeout."
+        }
+
+        fn toolset(&self) -> &str {
+            "test"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "additionalProperties": false})
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> HermesResult<ToolResult> {
+            Err(HermesError::Timeout("tool deadline".to_owned()))
+        }
+    }
+
     struct DropSignal(Arc<AtomicUsize>);
 
     impl Drop for DropSignal {
@@ -10370,6 +10716,7 @@ mod tests {
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
                 landed_writes: &mut landed_writes,
+                effect_disposition: None,
             };
             running_agent
                 .run_registered_tool(
@@ -10435,6 +10782,7 @@ mod tests {
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
             landed_writes: &mut landed_writes,
+            effect_disposition: None,
         };
 
         // The operator stops the turn while the prompt is on screen; even a
@@ -10512,6 +10860,7 @@ mod tests {
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
                 landed_writes: &mut landed_writes,
+                effect_disposition: None,
             };
             task_agent
                 .execute_tool_call(
@@ -10620,6 +10969,7 @@ mod tests {
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
                 landed_writes: &mut landed_writes,
+                effect_disposition: None,
             };
             task_agent
                 .execute_tool_call(
@@ -10866,7 +11216,7 @@ mod tests {
 
         let mut cancelled_messages = Vec::new();
         let cancel_err = agent
-            .persist_cancelled_tool_calls(&session.id, &mut cancelled_messages, &calls)
+            .persist_cancelled_tool_calls(&session.id, &mut cancelled_messages, &calls, None)
             .unwrap_err();
         assert!(
             matches!(cancel_err, HermesError::Protocol(_)),
@@ -12848,6 +13198,7 @@ mod tests {
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
             landed_writes: &mut landed_writes,
+            effect_disposition: None,
         };
         agent
             .execute_with_approval(session_id, call, 0, 2, &mut cancel, &mut state)
@@ -13510,6 +13861,7 @@ mod tests {
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
             landed_writes: &mut landed_writes,
+            effect_disposition: None,
         };
         agent
             .run_registered_tool(session_id, &call, 0, 2, &cancel, None, &mut state)
@@ -14740,6 +15092,7 @@ mod tests {
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
             landed_writes: &mut landed_writes,
+            effect_disposition: None,
         };
 
         let (_, ok) = agent
@@ -14921,6 +15274,7 @@ mod tests {
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
             landed_writes: &mut landed_writes,
+            effect_disposition: None,
         };
         let (_, ok) = agent
             .execute_tool_call(
@@ -15078,6 +15432,7 @@ mod tests {
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
             landed_writes: &mut landed_writes,
+            effect_disposition: None,
         };
         let error = agent
             .execute_with_approval(&session, &call, 0, 2, &mut cancel, &mut state)
@@ -15145,6 +15500,7 @@ mod tests {
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
                 landed_writes: &mut landed_writes,
+                effect_disposition: None,
             };
             running_agent
                 .run_registered_tool(
@@ -17231,6 +17587,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_out_tool_result_is_persisted_with_unknown_effect() {
+        let call = ToolCall {
+            id: "timeout-effect".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let responses = vec![
+            ChatResponse {
+                message: Message::assistant("", None, vec![call]),
+                usage: TokenUsage::default(),
+                finish_reason: "tool_calls".to_owned(),
+                model: "mock-model".to_owned(),
+            },
+            stop_response(),
+        ];
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Yolo;
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(TimeoutTool));
+        let (agent, _directory) = agent_with_tools(config, registry, responses);
+        let session = agent.new_session("timeout disposition", "test").unwrap();
+
+        agent
+            .run_turn(&session.id, "run timeout", watch::channel(false).1)
+            .await
+            .unwrap();
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let result = stored
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("timeout-effect"))
+            .unwrap();
+        assert!(result.content.starts_with("[tool status: timeout]"));
+        assert_eq!(
+            hermes_core::message_effect_disposition(result).as_deref(),
+            Some(super::EFFECT_UNKNOWN)
+        );
+        assert!(hermes_core::is_unfinished_message_result(result));
+    }
+
+    #[test]
+    fn cancellation_and_orphan_persistence_distinguish_unknown_from_unstarted() {
+        let (agent, _directory) =
+            agent_with_provider_handle(Arc::new(MockProvider::new(Vec::new())));
+        let session = agent.new_session("effect dispositions", "test").unwrap();
+        let calls = ["started", "sibling"]
+            .into_iter()
+            .map(|id| ToolCall {
+                id: id.to_owned(),
+                name: "lookup".to_owned(),
+                arguments: serde_json::json!({"path": id}),
+            })
+            .collect::<Vec<_>>();
+        let mut messages = Vec::new();
+        agent
+            .persist_cancelled_tool_calls(
+                &session.id,
+                &mut messages,
+                &calls,
+                Some(super::EFFECT_UNKNOWN),
+            )
+            .unwrap();
+
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let results = stored
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            hermes_core::message_effect_disposition(results[0]).as_deref(),
+            Some(super::EFFECT_UNKNOWN)
+        );
+        assert_eq!(
+            hermes_core::message_effect_disposition(results[1]).as_deref(),
+            Some(super::EFFECT_NONE)
+        );
+        assert!(
+            hermes_core::unfinished_outcome(
+                "lookup",
+                &results[0].content,
+                hermes_core::message_effect_disposition(results[0]).as_deref(),
+            )
+            .is_some_and(|outcome| outcome.contains("effect unknown"))
+        );
+        assert_eq!(
+            hermes_core::unfinished_outcome(
+                "lookup",
+                &results[1].content,
+                hermes_core::message_effect_disposition(results[1]).as_deref(),
+            ),
+            None
+        );
+
+        let assistant = Message::assistant("", None, calls);
+        let (repaired, changed) = repair_tool_call_pairing(&[assistant]);
+        assert!(changed);
+        let orphan = &repaired[1];
+        assert_eq!(orphan.content, INTERRUPTED_TOOL_OUTPUT);
+        assert_eq!(
+            hermes_core::message_effect_disposition(orphan).as_deref(),
+            Some(super::EFFECT_UNKNOWN)
+        );
+        assert!(hermes_core::is_unfinished_message_result(orphan));
+    }
+
+    #[tokio::test]
     async fn blank_stop_is_billed_but_never_becomes_request_context() {
         let blank = ChatResponse {
             message: Message::assistant(" \n\t", Some(" \n".to_owned()), Vec::new()),
@@ -18216,6 +18678,7 @@ mod tests {
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
                 landed_writes: &mut landed_writes,
+                effect_disposition: None,
             };
             let result = agent
                 .run_registered_tool(
@@ -19112,6 +19575,7 @@ mod tests {
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
             landed_writes: &mut landed_writes,
+            effect_disposition: None,
         };
 
         let (message, ok) = agent
@@ -19389,6 +19853,7 @@ mod tests {
                 attempted: &mut attempted,
                 checkpoint: &mut checkpoint,
                 landed_writes: &mut landed_writes,
+                effect_disposition: None,
             };
             let result = agent
                 .run_registered_tool(&session.id, &call, 0, 2, &cancel, None, &mut state)
@@ -19542,6 +20007,7 @@ mod tests {
             attempted: &mut attempted,
             checkpoint: &mut checkpoint,
             landed_writes: &mut landed_writes,
+            effect_disposition: None,
         };
         let (_message, ok) = agent
             .execute_tool_call(session_id, &call, 0, 2, cancel, &mut state)
@@ -19787,5 +20253,427 @@ mod tests {
         assert!(next_b.sent_native());
         assert_eq!(after_b[0].videos.len(), 1);
         assert_eq!(route_a.provider(), route_b.provider());
+    }
+
+    fn compaction_verdict(
+        agent: &AIAgent,
+        session_id: &SessionId,
+    ) -> crate::compaction_wait::CompactionVerdict {
+        agent
+            .compaction_verdicts
+            .lock()
+            .unwrap()
+            .get_mut(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn background_preparation_waits_for_real_usage() {
+        let mut config = HermesConfig::default();
+        config.compression.enabled = true;
+        config.compression.prepare_ahead = true;
+        let (agent, _directory) = agent_with_tools(config, ToolRegistry::new(), Vec::new());
+        let session = agent.new_session("prepared verdict gate", "test").unwrap();
+        agent.update_compaction_verdict(&session.id, |verdict| {
+            verdict.awaiting_real_usage = true;
+        });
+        let messages = vec![
+            Message::system("system"),
+            Message::user("earlier request"),
+            Message::assistant("historical detail ".repeat(2_000), None, Vec::new()),
+            Message::user("recent request"),
+            Message::assistant("recent reply", None, Vec::new()),
+        ];
+        let prompt_tokens = u64::try_from(agent.config.context_window - 1).unwrap();
+
+        assert!(!agent.maybe_prepare_compaction(&session.id, &messages, prompt_tokens, 0));
+    }
+
+    fn seed_compressible_history(agent: &AIAgent, session_id: &SessionId) {
+        agent
+            .store
+            .append_message(session_id, &Message::user("earlier request"))
+            .unwrap();
+        for _ in 0..3 {
+            agent
+                .store
+                .append_message(
+                    session_id,
+                    &Message::assistant("historical detail ".repeat(600), None, Vec::new()),
+                )
+                .unwrap();
+        }
+        agent
+            .store
+            .append_message(session_id, &Message::user("recent turn"))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn production_compaction_cycles_strike_pause_clear_and_retire() {
+        let responses = [30_000, 30_000, 30_000, 100]
+            .into_iter()
+            .map(|input_tokens| ChatResponse {
+                usage: TokenUsage {
+                    input_tokens,
+                    output_tokens: 5,
+                    ..TokenUsage::default()
+                },
+                ..stop_response()
+            })
+            .collect();
+        let mut config = HermesConfig::default();
+        config.compression.enabled = false;
+        config.compression.keep_recent_turns = 1;
+        let (agent, _directory) = agent_with_tools(config, ToolRegistry::new(), responses);
+        let session = agent.new_session("compaction strikes", "test").unwrap();
+
+        for expected_strikes in 1_u64..=3 {
+            seed_compressible_history(&agent, &session.id);
+            let _ = agent
+                .compact_session(&session.id, watch::channel(false).1)
+                .await
+                .unwrap();
+            let armed = compaction_verdict(&agent, &session.id);
+            assert!(armed.awaiting_real_usage);
+            assert!(armed.verify_compaction_cleared);
+            assert_eq!(armed.compression_count, expected_strikes);
+
+            agent
+                .run_turn(&session.id, "high reading", watch::channel(false).1)
+                .await
+                .unwrap();
+            let judged = compaction_verdict(&agent, &session.id);
+            assert!(!judged.awaiting_real_usage);
+            assert!(!judged.verify_compaction_cleared);
+            assert_eq!(judged.last_prompt_tokens, Some(30_000));
+            assert_eq!(judged.compression_count, expected_strikes);
+            assert_eq!(judged.ineffective_compaction_strikes, expected_strikes);
+        }
+        let paused = compaction_verdict(&agent, &session.id);
+        assert_eq!(
+            paused.hygiene_gate(false),
+            crate::compaction_wait::HygieneGate::IneffectiveCompaction
+        );
+        assert!(agent.compaction_awaits_real_usage(&session.id, false));
+
+        let before = agent.store.load_messages(&session.id).unwrap();
+        let mut after = before.clone();
+        let mut compressed = false;
+        agent
+            .maybe_compress(
+                &session.id,
+                &mut after,
+                &mut compressed,
+                &mut watch::channel(false).1,
+            )
+            .await
+            .unwrap();
+        assert!(!compressed);
+        assert_eq!(after, before);
+
+        seed_compressible_history(&agent, &session.id);
+        let _ = agent
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap();
+        agent
+            .run_turn(&session.id, "low reading", watch::channel(false).1)
+            .await
+            .unwrap();
+        let recovered = compaction_verdict(&agent, &session.id);
+        assert_eq!(recovered.ineffective_compaction_strikes, 0);
+        assert_eq!(recovered.last_prompt_tokens, Some(100));
+        assert!(!recovered.awaiting_real_usage);
+
+        agent.evict_session_state(&session.id);
+        assert!(
+            agent
+                .compaction_verdicts
+                .lock()
+                .unwrap()
+                .get_mut(&session.id)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_keeps_wait_until_accepted_usage_less_completion() {
+        let call = ToolCall {
+            id: "interrupt-memory-wait".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let responses = vec![
+            ChatResponse {
+                message: Message::assistant("", None, vec![call]),
+                usage: TokenUsage::default(),
+                finish_reason: "tool_calls".to_owned(),
+                model: "mock-model".to_owned(),
+            },
+            stop_response(),
+        ];
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CountingTool {
+            calls: Arc::clone(&invocations),
+        }));
+        let mut config = HermesConfig::default();
+        config.approval.mode = ApprovalMode::Smart;
+        config.compression.keep_recent_turns = 1;
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(CancellingApprovalHandler {
+            requests: Arc::clone(&prompts),
+            cancel_sender,
+        });
+        let (agent, _directory) = agent_with_tools_and_handler(
+            config,
+            registry,
+            responses,
+            handler,
+            SecretScope::in_memory(),
+        );
+        let session = agent.new_session("interrupted wait", "test").unwrap();
+        seed_compressible_history(&agent, &session.id);
+        let _ = agent
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let interrupted = agent
+            .run_turn(&session.id, "interrupt", cancel_receiver)
+            .await
+            .unwrap_err();
+        assert!(matches!(interrupted, HermesError::Cancelled(_)));
+        let waiting = compaction_verdict(&agent, &session.id);
+        assert!(waiting.awaiting_real_usage);
+        assert!(waiting.verify_compaction_cleared);
+        assert_eq!(waiting.last_prompt_tokens, None);
+
+        agent
+            .run_turn(&session.id, "accepted", watch::channel(false).1)
+            .await
+            .unwrap();
+        let settled = compaction_verdict(&agent, &session.id);
+        assert!(!settled.awaiting_real_usage);
+        assert!(!settled.verify_compaction_cleared);
+        assert_eq!(settled.last_prompt_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn post_compaction_failure_discards_stale_pre_compaction_usage() {
+        let call = ToolCall {
+            id: "stale-usage".to_owned(),
+            name: "lookup".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let responses = vec![ChatResponse {
+            message: Message::assistant("calling", None, vec![call]),
+            usage: TokenUsage {
+                input_tokens: 40_000,
+                output_tokens: 5,
+                ..TokenUsage::default()
+            },
+            finish_reason: "tool_calls".to_owned(),
+            model: "mock-model".to_owned(),
+        }];
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CountingTool {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let mut config = HermesConfig::default();
+        config.compression.keep_recent_turns = 1;
+        let (agent, _provider, _directory) =
+            agent_with_recorded_provider(config, registry, responses);
+        let session = agent.new_session("stale compaction usage", "test").unwrap();
+        agent
+            .store
+            .append_message(&session.id, &Message::user("earlier request"))
+            .unwrap();
+        for _ in 0..3 {
+            agent
+                .store
+                .append_message(
+                    &session.id,
+                    &Message::assistant("historical detail ".repeat(600), None, Vec::new()),
+                )
+                .unwrap();
+        }
+
+        let _ = agent
+            .run_turn(&session.id, "continue", watch::channel(false).1)
+            .await
+            .unwrap_err();
+
+        let waiting = compaction_verdict(&agent, &session.id);
+        assert_eq!(waiting.compression_count, 1);
+        assert!(waiting.awaiting_real_usage);
+        assert!(waiting.verify_compaction_cleared);
+        assert_eq!(waiting.ineffective_compaction_strikes, 0);
+        assert_eq!(waiting.last_prompt_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn live_overflow_error_settles_pending_compaction_wait() {
+        let provider = Arc::new(DeterministicErrorProvider {
+            error: || HermesError::Provider("The request exceeded the context window.".to_owned()),
+            calls: AtomicUsize::new(0),
+            tracker: Mutex::new(None),
+        });
+        let (agent, _directory) = agent_with_provider_handle(provider);
+        let session = agent.new_session("overflow wait", "test").unwrap();
+        let _ = agent
+            .compact_session(&session.id, watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let _ = agent
+            .run_turn(&session.id, "overflow", watch::channel(false).1)
+            .await
+            .unwrap_err();
+        let settled = compaction_verdict(&agent, &session.id);
+        assert!(!settled.awaiting_real_usage);
+        assert!(!settled.verify_compaction_cleared);
+        assert_eq!(settled.last_prompt_tokens, None);
+    }
+
+    async fn upsert_live_memory(
+        agent: &AIAgent,
+        session_id: &SessionId,
+        content: &str,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let arguments = serde_json::json!({
+            "action": "upsert",
+            "scope": "agent",
+            "key": "release_note",
+            "content": content,
+        });
+        let call = ToolCall {
+            id: "memory-write".to_owned(),
+            name: "memory".to_owned(),
+            arguments: arguments.clone(),
+        };
+        let cancel = watch::channel(false).1;
+        let turn_ctx = agent
+            .build_tool_context(session_id, &call, 0, 2, &cancel)
+            .unwrap();
+        let result = MemoryTool::new()
+            .execute(arguments.clone(), &turn_ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["action"], "upsert");
+        assert_eq!(result.metadata["entry"]["content"], content);
+        (arguments, result.metadata)
+    }
+
+    #[tokio::test]
+    async fn live_sqlite_memory_edit_between_turns_produces_exact_delta_sidecar() {
+        let (agent, provider, _directory) = agent_with_recorded_provider(
+            HermesConfig::default(),
+            ToolRegistry::new(),
+            vec![stop_response(), stop_response(), stop_response()],
+        );
+        let seed_id = SessionId::generate();
+        let seed_ctx = agent
+            .build_tool_context(
+                &seed_id,
+                &ToolCall {
+                    id: "memory-seed".to_owned(),
+                    name: "memory".to_owned(),
+                    arguments: serde_json::json!({}),
+                },
+                0,
+                2,
+                &watch::channel(false).1,
+            )
+            .unwrap();
+        MemoryTool::new()
+            .execute(
+                serde_json::json!({
+                    "action": "upsert",
+                    "scope": "agent",
+                    "key": "baseline",
+                    "content": "unchanged baseline project context kept across turns for compact delta emission",
+                }),
+                &seed_ctx,
+            )
+            .await
+            .unwrap();
+        let _ = upsert_live_memory(&agent, &seed_id, "old fact").await;
+        let session = agent.new_session("memory delta", "test").unwrap();
+        let system_before = agent.store.load_messages(&session.id).unwrap()[0]
+            .content
+            .clone();
+        assert!(system_before.contains("- **release note**: old fact"));
+        agent
+            .run_turn(&session.id, "first turn", watch::channel(false).1)
+            .await
+            .unwrap();
+
+        let (arguments, result) = upsert_live_memory(&agent, &session.id, "new fact").await;
+        let mut replay = crate::memory_delta::KnownEntries {
+            memory: crate::memory_delta::entries_in_prompt(
+                &system_before,
+                hermes_tools::memory_store::MemoryTarget::Memory,
+            )
+            .unwrap(),
+            ..crate::memory_delta::KnownEntries::default()
+        };
+        assert!(crate::memory_delta::apply_own_write(
+            &mut replay,
+            &arguments,
+            &result,
+            agent.store.as_ref(),
+        ));
+        assert!(
+            replay
+                .memory
+                .iter()
+                .any(|entry| entry == "- **release note**: new fact")
+        );
+
+        agent
+            .run_turn(&session.id, "second turn", watch::channel(false).1)
+            .await
+            .unwrap();
+        let expected = format!(
+            "{}\nChanged in memory: \"- **release note**: old fact\" -> \"- **release note**: new fact\"",
+            crate::memory_delta::MEMORY_DELTA_HEAD,
+        );
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let second_user = stored
+            .iter()
+            .find(|message| message.content == "second turn")
+            .unwrap();
+        assert_eq!(
+            super::memory_delta_note(second_user),
+            Some(expected.as_str())
+        );
+        let requests = provider.recorded_requests();
+        let second_wire_user = requests[1]
+            .messages
+            .iter()
+            .find(|message| message.content.starts_with("second turn"))
+            .unwrap();
+        assert_eq!(
+            second_wire_user.content,
+            format!("second turn\n\n{expected}")
+        );
+        assert_eq!(requests[1].messages[0].content, system_before);
+
+        agent
+            .run_turn(&session.id, "third turn", watch::channel(false).1)
+            .await
+            .unwrap();
+        let stored = agent.store.load_messages(&session.id).unwrap();
+        let third_user = stored
+            .iter()
+            .find(|message| message.content == "third turn")
+            .unwrap();
+        assert_eq!(super::memory_delta_note(third_user), None);
+        let requests = provider.recorded_requests();
+        assert_eq!(requests[1].messages[0], requests[2].messages[0]);
     }
 }
