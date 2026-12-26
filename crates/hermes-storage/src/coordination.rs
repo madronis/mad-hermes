@@ -960,9 +960,15 @@ impl StateStore {
     }
 
     /// The stored ids of one session's conversation: the session and the
-    /// ancestors it continues (a rotating compression moves a conversation to
-    /// a new id while calls dispatched before it stay stamped with the old
-    /// one). The walk is bounded and cycle-safe.
+    /// ancestors it continues through verified compression links (a rotating
+    /// compression moves a conversation to a new id while calls dispatched
+    /// before it stay stamped with the old one). Each hop requires the parent
+    /// to have ended with the durable `compression` stop reason, so branch,
+    /// reset, and delegation parents are never traversed. The walk is bounded
+    /// and cycle-safe.
+    ///
+    /// Each hop reads only the ancestor's `parent_session_id` and stop reason,
+    /// once, never the rest of the session row.
     ///
     /// # Errors
     ///
@@ -970,25 +976,30 @@ impl StateStore {
     pub fn session_compression_lineage(&self, session_id: &str) -> HermesResult<Vec<String>> {
         let connection = self.lock()?;
         let mut lineage = vec![session_id.to_owned()];
-        let mut current = session_id.to_owned();
+        let mut current_row = lineage_row_on(&connection, session_id)?;
         while lineage.len() < MAX_SESSION_LINEAGE_IDS {
-            let parent: Option<Option<String>> = connection
-                .query_row(
-                    "SELECT parent_session_id FROM sessions WHERE id = ?1",
-                    params![current],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| storage_error(&e))?;
-            let Some(Some(parent)) = parent else {
+            let Some(row) = current_row.take() else {
                 break;
             };
-            let parent = parent.trim();
-            if parent.is_empty() || lineage.iter().any(|id| id == parent) {
+            let Some(parent) = row
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|parent| !parent.is_empty())
+            else {
+                break;
+            };
+            if lineage.iter().any(|id| id == parent) {
+                break;
+            }
+            let Some(parent_row) = lineage_row_on(&connection, parent)? else {
+                break;
+            };
+            if parent_row.end_reason.as_deref().map(str::trim) != Some("compression") {
                 break;
             }
             lineage.push(parent.to_owned());
-            parent.clone_into(&mut current);
+            current_row = Some(parent_row);
         }
         Ok(lineage)
     }
@@ -1105,6 +1116,32 @@ impl StateStore {
         let rows = self.list_finished_delegations(selectors, DELEGATION_OUTCOME_ROW_LIMIT, now)?;
         Ok(uncut_finished_calls(rows, &running))
     }
+}
+
+/// One lineage hop's minimal session columns.
+struct LineageRow {
+    parent_session_id: Option<String>,
+    end_reason: Option<String>,
+}
+
+/// Read only the columns a lineage hop needs, never a full session row.
+fn lineage_row_on(connection: &Connection, session_id: &str) -> HermesResult<Option<LineageRow>> {
+    connection
+        .query_row(
+            "SELECT s.parent_session_id, st.reason
+             FROM sessions s
+             LEFT JOIN session_stops st ON st.session_id = s.id
+             WHERE s.id = ?1",
+            params![session_id],
+            |row| {
+                Ok(LineageRow {
+                    parent_session_id: row.get(0)?,
+                    end_reason: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| storage_error(&error))
 }
 
 fn list_finished_delegations_on(
@@ -1723,7 +1760,13 @@ mod tests {
         };
         store.create_session(&session("grandparent", None)).unwrap();
         store
+            .stop_session(&SessionId("grandparent".to_owned()), "compression")
+            .unwrap();
+        store
             .create_session(&session("parent", Some("grandparent")))
+            .unwrap();
+        store
+            .stop_session(&SessionId("parent".to_owned()), "compression")
             .unwrap();
         store
             .create_session(&session("child", Some("parent")))
@@ -1745,6 +1788,70 @@ mod tests {
             store.session_compression_lineage("missing").unwrap(),
             vec!["missing".to_owned()]
         );
+
+        // A deep compression chain reads each ancestor once and stays ordered
+        // root-to-tip when collected without loading session prompts.
+        for depth in 0..12 {
+            let id = format!("deep-{depth:02}");
+            let parent = (depth > 0).then(|| format!("deep-{:02}", depth - 1));
+            store
+                .create_session(&session(&id, parent.as_deref()))
+                .unwrap();
+            if depth < 11 {
+                store
+                    .stop_session(&SessionId(id.clone()), "compression")
+                    .unwrap();
+            }
+        }
+        let deep = store.session_compression_lineage("deep-11").unwrap();
+        assert_eq!(deep.len(), 12);
+        assert_eq!(deep.first().map(String::as_str), Some("deep-11"));
+        assert_eq!(deep.last().map(String::as_str), Some("deep-00"));
+        assert_eq!(
+            deep.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            deep.len(),
+            "every ancestor appears once"
+        );
+    }
+
+    #[test]
+    fn a_compression_lineage_walk_rejects_non_compression_parents() {
+        let store = StateStore::open_in_memory().unwrap();
+        let session = |id: &str, parent: Option<&str>| SessionMetadata {
+            id: SessionId(id.to_owned()),
+            title: format!("session {id}"),
+            platform: "fixture".to_owned(),
+            provider: "fixture".to_owned(),
+            model: "fixture".to_owned(),
+            cwd: String::new(),
+            parent_session_id: parent.map(|parent| SessionId(parent.to_owned())),
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        for (parent, reason) in [
+            ("plain-parent", None),
+            ("reset-parent", Some("session_reset")),
+            ("branch-parent", Some("branched")),
+            ("delegate-parent", Some("delegated")),
+        ] {
+            store.create_session(&session(parent, None)).unwrap();
+            if let Some(reason) = reason {
+                store
+                    .stop_session(&SessionId(parent.to_owned()), reason)
+                    .unwrap();
+            }
+            let child = format!("child-of-{parent}");
+            store
+                .create_session(&session(&child, Some(parent)))
+                .unwrap();
+            assert_eq!(
+                store.session_compression_lineage(&child).unwrap(),
+                vec![child.clone()],
+                "{reason:?} parent must not join a compression lineage"
+            );
+        }
     }
 
     /// One session row of a continuation fixture.

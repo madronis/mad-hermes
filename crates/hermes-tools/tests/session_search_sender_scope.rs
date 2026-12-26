@@ -344,7 +344,11 @@ async fn shared_scope_and_plain_search_keep_today_s_behavior() {
 async fn assert_recall_fails_closed(ctx: &ToolContext) {
     let own = search(ctx, json!({"query": "budget", "limit": 10})).await;
     assert_eq!(own["count"], 0, "{own}");
-    assert!(own["hits"].as_array().unwrap().is_empty(), "{own}");
+    assert_eq!(
+        own["hits"].as_array().unwrap().as_slice(),
+        &[] as &[serde_json::Value],
+        "{own}"
+    );
 
     let explicit = SessionSearchTool::new()
         .execute(json!({"session_id": "alice_group", "query": "budget"}), ctx)
@@ -355,6 +359,82 @@ async fn assert_recall_fails_closed(ctx: &ToolContext) {
 
     let browsed = search(ctx, json!({"limit": 10})).await;
     assert_eq!(browsed_ids(&browsed), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn sender_scoped_child_never_reads_cross_sender_compression_parent_archive() {
+    let directory = TempDir::new().unwrap();
+    let mut ctx = context(directory.path());
+    ctx.session_id = SessionId("bob_child".to_owned());
+    seed_root(
+        &ctx,
+        "alice_parent",
+        "telegram",
+        Some("111"),
+        Some(GROUP_CHAT),
+        Some("group"),
+    );
+    let parent_id = SessionId("alice_parent".to_owned());
+    ctx.store
+        .append_message(&parent_id, &Message::user("crosslineage alice-only phrase"))
+        .unwrap();
+    let holder = "mixed-scope-archive";
+    assert!(
+        ctx.store
+            .try_acquire_compression_lock(&parent_id, holder, 60)
+            .unwrap()
+    );
+    let watermark = ctx.store.active_transcript_watermark(&parent_id).unwrap();
+    let summary = vec![Message::assistant("summary alice parent", None, Vec::new())];
+    ctx.store
+        .replace_messages_in_place_compressed(
+            &parent_id,
+            &summary,
+            &[],
+            watermark,
+            holder,
+            "mixed scope archive",
+        )
+        .unwrap();
+    ctx.store
+        .release_compression_lock(&parent_id, holder)
+        .unwrap();
+    ctx.store.stop_session(&parent_id, "compression").unwrap();
+    seed_session(
+        &ctx,
+        "bob_child",
+        "telegram",
+        Some("222"),
+        Some(GROUP_CHAT),
+        Some("group"),
+        Some("alice_parent"),
+    );
+    assert_eq!(
+        ctx.store.session_compression_lineage("bob_child").unwrap(),
+        vec!["bob_child".to_owned(), "alice_parent".to_owned()]
+    );
+
+    set_config(directory.path(), "");
+    let shared = search(
+        &ctx,
+        json!({"session_id": "bob_child", "query": "crosslineage"}),
+    )
+    .await;
+    assert_eq!(shared["count"], 1, "{shared}");
+
+    set_config(directory.path(), SENDER);
+    let explicit = search(
+        &ctx,
+        json!({"session_id": "bob_child", "query": "crosslineage"}),
+    )
+    .await;
+    assert_eq!(explicit["count"], 0, "{explicit}");
+    assert_eq!(
+        explicit["hits"].as_array().unwrap().as_slice(),
+        &[] as &[serde_json::Value]
+    );
+    let implicit = search(&ctx, json!({"query": "crosslineage"})).await;
+    assert_eq!(implicit["count"], 0, "{implicit}");
 }
 
 #[tokio::test]
