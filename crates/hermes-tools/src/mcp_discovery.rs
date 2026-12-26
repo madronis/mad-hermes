@@ -207,7 +207,9 @@ impl BootDiscovery {
     /// Tell this discovery to end, and every body still holding it to connect no server.
     fn tell_to_end(&self) {
         self.told_to_end.store(true, Ordering::Release);
-        let _ = self.stop.send(true);
+        // A plain send is dropped while nobody has subscribed, and a body that only
+        // looks later must still see the stop at once, so the flag is latched in.
+        self.stop.send_replace(true);
     }
 
     /// Resolve once this discovery has ended, however it ended.
@@ -257,6 +259,9 @@ impl<D: ?Sized + ProfileDiscovery> DiscoveryState<D> {
 struct CoordinatorInner<D: ?Sized + ProfileDiscovery> {
     discovery: Arc<D>,
     slots: Arc<Semaphore>,
+    /// The gateway has stopped this coordinator for good: a wait that has not looked
+    /// yet ends interrupted instead of going on, and no discovery starts afterwards.
+    interrupted: AtomicBool,
     state: Mutex<DiscoveryState<D>>,
 }
 
@@ -265,32 +270,35 @@ impl<D: ?Sized + ProfileDiscovery> CoordinatorInner<D> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// End every owed discovery: forget them, mark them interrupted, and return the ones
-    /// still running so their caller tells them to end.
+    /// Whether the gateway has ended this coordinator's discoveries for good.
+    fn is_interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::Acquire)
+    }
+
+    /// End every owed discovery: forget them, mark every owed or running record
+    /// interrupted, and return the running records so their caller tells them to end.
     ///
     /// Whatever waited for them is released by the mark, and a discovery still waiting,
-    /// for another process's lock, connects no server once it has been told.
+    /// for another process's lock, connects no server once it has been told. The stop is
+    /// also kept for waits that have not looked yet, so nothing that was waiting when
+    /// the gateway stopped, or only looks afterwards, goes on to start work.
     fn interrupt(&self) -> Vec<Arc<BootDiscovery>> {
+        self.interrupted.store(true, Ordering::Release);
         let mut state = self.lock();
         let owed = std::mem::take(&mut state.owed);
-        let mut told = Vec::new();
-        for (key, record) in owed {
+        let running = std::mem::take(&mut state.running);
+        for record in owed.values().chain(running.values()) {
             record.interrupted.store(true, Ordering::Release);
-            let in_slot = state
-                .running
-                .get(&key)
-                .is_some_and(|running| Arc::ptr_eq(running, &record));
-            if in_slot {
-                told.extend(state.running.remove(&key));
-            }
         }
-        told
+        running.into_values().collect()
     }
 
     /// Forget the discoveries a batch queued that are still its own. One queued for the
-    /// same home by a later batch is left alone.
-    fn drop_owed(&self, records: &[(ProfileKey, Arc<BootDiscovery>)]) {
+    /// same home by a later batch is left alone. Return any still running so the caller
+    /// can tell them to end without holding the state lock.
+    fn drop_owed(&self, records: &[(ProfileKey, Arc<BootDiscovery>)]) -> Vec<Arc<BootDiscovery>> {
         let mut state = self.lock();
+        let mut running_records = Vec::new();
         for (key, record) in records {
             if state
                 .owed
@@ -298,8 +306,16 @@ impl<D: ?Sized + ProfileDiscovery> CoordinatorInner<D> {
                 .is_some_and(|owed| Arc::ptr_eq(owed, record))
             {
                 let _ = state.owed.remove(key);
+                if state
+                    .running
+                    .get(key)
+                    .is_some_and(|running| Arc::ptr_eq(running, record))
+                {
+                    running_records.extend(state.running.remove(key));
+                }
             }
         }
+        running_records
     }
 }
 
@@ -309,18 +325,19 @@ where
 {
     /// The home's running discovery, started now if `record` is still what the home owes.
     ///
-    /// `None` when the home owes another discovery in its place, so no caller waits for
-    /// that one in place of its own.
+    /// `None` when the gateway is stopping or the home owes another discovery in its
+    /// place, so no caller waits for that one in place of its own.
     fn start_boot_discovery(
         self: &Arc<Self>,
         key: &ProfileKey,
         record: &Arc<BootDiscovery>,
     ) -> Option<Arc<BootDiscovery>> {
         let mut state = self.lock();
-        if !state
-            .owed
-            .get(key)
-            .is_some_and(|owed| Arc::ptr_eq(owed, record))
+        if self.is_interrupted()
+            || !state
+                .owed
+                .get(key)
+                .is_some_and(|owed| Arc::ptr_eq(owed, record))
         {
             return None;
         }
@@ -419,7 +436,10 @@ where
         drop(state);
         drop(released);
         drop(previous);
-        let _ = record.ended.send(true);
+        // The end is latched in for the same reason as the stop: a plain send is dropped
+        // while nobody has subscribed, and a discovery that ends before its first waiter
+        // looks would otherwise leave every later wait_ended waiting forever.
+        record.ended.send_replace(true);
     }
 
     /// The text a long wait shows: which of the profile's servers are still connecting.
@@ -484,6 +504,7 @@ where
             inner: Arc::new(CoordinatorInner {
                 discovery,
                 slots: Arc::new(Semaphore::new(slots.max(1))),
+                interrupted: AtomicBool::new(false),
                 state: Mutex::new(DiscoveryState {
                     owed: BTreeMap::new(),
                     running: BTreeMap::new(),
@@ -502,9 +523,13 @@ where
     /// before its adapters start and again after them is owed one discovery, not two.
     pub fn queue(&self, profiles: impl IntoIterator<Item = DiscoveryProfile>) -> DiscoveryBatch<D> {
         let mut records = Vec::new();
+        let mut stale_servers = Vec::new();
         let mut state = self.inner.lock();
         for profile in profiles {
             let key = profile.key();
+            if !state.owed.contains_key(&key) {
+                stale_servers.extend(state.servers.remove(&key));
+            }
             let record = state
                 .owed
                 .entry(key.clone())
@@ -512,6 +537,8 @@ where
                 .clone();
             records.push((key, record));
         }
+        drop(state);
+        drop(stale_servers);
         DiscoveryBatch {
             inner: Arc::clone(&self.inner),
             records,
@@ -554,12 +581,21 @@ where
         S: Future<Output = ()>,
     {
         let key = profile.key();
-        let owed = self.inner.lock().owed.get(&key).cloned();
+        let owed = {
+            let state = self.inner.lock();
+            // A wait that first runs after the gateway's stop took its record has no way
+            // to tell a stopping gateway from a home that owes nothing, so the stop is
+            // kept here: nothing that was waiting when the gateway stopped starts work.
+            if self.inner.is_interrupted() {
+                return DiscoveryWait::Interrupted;
+            }
+            state.owed.get(&key).cloned()
+        };
         let Some(record) = owed else {
             return DiscoveryWait::Ready;
         };
         let Some(running) = self.inner.start_boot_discovery(&key, &record) else {
-            return settled(&record);
+            return settled(&self.inner, &record);
         };
         let notice = tokio::time::sleep(self.notice_after);
         let told = running.wait_stop();
@@ -572,7 +608,7 @@ where
                 biased;
                 () = &mut told, if !told_seen => {
                     told_seen = true;
-                    if running.is_interrupted() {
+                    if self.inner.is_interrupted() || running.is_interrupted() {
                         return DiscoveryWait::Interrupted;
                     }
                 }
@@ -584,7 +620,7 @@ where
                 }
             }
         }
-        settled(&running)
+        settled(&self.inner, &running)
     }
 
     /// A home is no longer served: forget the discovery it is owed and end the one running.
@@ -626,6 +662,9 @@ where
     /// so it connects no server afterwards.
     pub async fn shutdown(&self, grace: Duration) -> bool {
         let told = self.inner.interrupt();
+        for record in &told {
+            record.tell_to_end();
+        }
         self.inner.shutdown_all_servers();
         tokio::time::timeout(grace, async {
             for record in &told {
@@ -644,8 +683,11 @@ where
 }
 
 /// The caller goes on unless the gateway stopped the discovery it waited for.
-fn settled(record: &BootDiscovery) -> DiscoveryWait {
-    if record.is_interrupted() {
+fn settled<D: ?Sized + ProfileDiscovery>(
+    inner: &CoordinatorInner<D>,
+    record: &BootDiscovery,
+) -> DiscoveryWait {
+    if inner.is_interrupted() || record.is_interrupted() {
         DiscoveryWait::Interrupted
     } else {
         DiscoveryWait::Ready
@@ -677,15 +719,16 @@ where
         };
         async move {
             guard.wait_for_records().await;
-            guard.finished = true;
-            assert!(guard.finished);
+            guard.finish();
         }
     }
 
-    /// Forget the discoveries this batch queued that have not started, as for a profile
-    /// that cannot be served now. One a later batch queued for the same home stays owed.
+    /// Forget the discoveries this batch queued that are still its own, ending any that
+    /// another caller already started. One a later batch queued for the same home stays owed.
     pub fn discard(self) {
-        self.inner.drop_owed(&self.records);
+        for record in self.inner.drop_owed(&self.records) {
+            record.tell_to_end();
+        }
     }
 }
 
@@ -712,6 +755,13 @@ where
         }
         while waiting.join_next().await.is_some() {}
     }
+
+    /// Mark the batch as ended, so dropping it forgets its records without ending
+    /// discoveries the way a gateway stop does.
+    fn finish(mut self) {
+        self.finished = true;
+        drop(self);
+    }
 }
 
 /// Ends every owed discovery when the batch it belongs to is dropped before it ran to the
@@ -731,7 +781,9 @@ impl<D: ?Sized + ProfileDiscovery> Drop for BatchGuard<D> {
                 record.tell_to_end();
             }
         }
-        self.inner.drop_owed(&self.records);
+        for record in self.inner.drop_owed(&self.records) {
+            record.tell_to_end();
+        }
     }
 }
 
