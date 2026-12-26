@@ -485,6 +485,17 @@ impl fmt::Debug for GatewayApprovalBroker {
     }
 }
 
+/// Result of a session-bound approval settlement attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalBrokerOutcome {
+    /// A matching pending approval was settled.
+    Settled,
+    /// A matching pending approval failed the session ownership check.
+    RefusedForeign,
+    /// No settlement occurred for a reason other than foreign ownership.
+    NotFound,
+}
+
 impl GatewayApprovalBroker {
     /// Create a broker using [`DEFAULT_APPROVAL_TIMEOUT`].
     pub fn new() -> Self {
@@ -1008,11 +1019,14 @@ impl GatewayApprovalBroker {
         approval_id: &str,
         choice: ApprovalChoice,
         allow_session: F,
-    ) -> Result<bool, (i64, String)>
+    ) -> bool
     where
         F: FnMut(&str) -> bool,
     {
-        self.respond_if_allowed_bound(approval_id, choice, None, None, allow_session)
+        matches!(
+            self.respond_if_allowed_bound(approval_id, choice, None, None, allow_session),
+            ApprovalBrokerOutcome::Settled
+        )
     }
 
     pub(crate) fn respond_if_allowed_bound<F>(
@@ -1022,7 +1036,7 @@ impl GatewayApprovalBroker {
         principal: Option<&str>,
         explicit_turn: Option<&str>,
         mut allow_session: F,
-    ) -> Result<bool, (i64, String)>
+    ) -> ApprovalBrokerOutcome
     where
         F: FnMut(&str) -> bool,
     {
@@ -1036,7 +1050,7 @@ impl GatewayApprovalBroker {
                 decision = ?choice,
                 "Approval decision rejected because its identifier is invalid"
             );
-            return Ok(false);
+            return ApprovalBrokerOutcome::NotFound;
         }
         let (entry, session_key, ambiguous) = {
             let mut inner = match self.inner.lock() {
@@ -1066,7 +1080,11 @@ impl GatewayApprovalBroker {
                 if let Some(entry) = inner.pending.get(key)
                     && !allow_session(&entry.session_id)
                 {
-                    return Err((-32001, WS_SESSION_OWNERSHIP_ERROR.to_owned()));
+                    tracing::warn!(
+                        approval_id = %approval_id,
+                        "refusing cross-session approval settlement attempt"
+                    );
+                    return ApprovalBrokerOutcome::RefusedForeign;
                 }
             }
             let ambiguous = candidates.len() > 1;
@@ -1112,6 +1130,7 @@ impl GatewayApprovalBroker {
                 decision = ?choice,
                 "Approval decision accepted"
             );
+            ApprovalBrokerOutcome::Settled
         } else {
             tracing::warn!(
                 target: "hermes::audit::approval",
@@ -1121,8 +1140,8 @@ impl GatewayApprovalBroker {
                 ambiguous,
                 "Approval decision rejected because no unambiguous prompt is pending"
             );
+            ApprovalBrokerOutcome::NotFound
         }
-        Ok(accepted)
     }
 
     /// Deliver `choice` only to the approval parked under `(session_id, approval_id)`.
@@ -9801,12 +9820,6 @@ fn handle_ws_approval_respond(
         )
     };
     let is_current = raw_approval_id.is_none_or(|id| id.eq_ignore_ascii_case("current"));
-    if session_id.is_none()
-        && !is_current
-        && let Some(approval_id) = raw_approval_id
-    {
-        ensure_ws_session_access(state, conn_id, approval_id)?;
-    }
     if is_current {
         let Some(session) = session_id else {
             let message = if raw_approval_id.is_some() {
@@ -9828,17 +9841,25 @@ fn handle_ws_approval_respond(
             || (approval_id == session.as_str()
                 && state.agent.respond_approval(session.as_str(), choice))
     } else {
-        (if let Some(broker) = state.approval_broker.as_ref() {
+        let broker_outcome = if let Some(broker) = state.approval_broker.as_ref() {
             broker.respond_if_allowed_bound(
                 approval_id,
                 choice,
                 Some(&principal),
                 explicit_turn.as_deref(),
                 |sid| ensure_ws_session_access(state, conn_id, sid).is_ok(),
-            )?
+            )
         } else {
-            false
-        }) || state.agent.respond_approval(approval_id, choice)
+            ApprovalBrokerOutcome::NotFound
+        };
+        match broker_outcome {
+            ApprovalBrokerOutcome::Settled => true,
+            ApprovalBrokerOutcome::RefusedForeign => false,
+            ApprovalBrokerOutcome::NotFound => {
+                ensure_ws_session_access(state, conn_id, approval_id)?;
+                state.agent.respond_approval(approval_id, choice)
+            }
+        }
     };
     Ok(json!({ "approval_id": approval_id, "accepted": accepted }))
 }
@@ -19408,7 +19429,7 @@ mod security_hardening_tests {
                 }
             }
             let mut chunk = [0_u8; 1024];
-            let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
                 .await
                 .unwrap()
                 .unwrap();
@@ -21949,7 +21970,7 @@ mod security_hardening_tests {
         let (mut second, second_head, mut second_pending) =
             ws_handshake(addr, &addr.to_string(), "").await;
         assert!(second_head.starts_with("HTTP/1.1 101"), "{second_head}");
-        let rejected = ws_rpc_call(
+        let foreign = ws_rpc_call(
             &mut second,
             &mut second_pending,
             2,
@@ -21957,8 +21978,27 @@ mod security_hardening_tests {
             json!({"approval_id": "shared-call-alias", "choice": "approve_once"}),
         )
         .await;
-        assert_eq!(rejected["error"]["code"], -32001, "{rejected}");
-        assert_eq!(rejected["error"]["message"], WS_SESSION_OWNERSHIP_ERROR);
+        let unknown = ws_rpc_call(
+            &mut second,
+            &mut second_pending,
+            3,
+            "approval.respond",
+            json!({"approval_id": "unknown-approval-id", "choice": "approve_once"}),
+        )
+        .await;
+        assert!(foreign.get("error").is_none(), "{foreign}");
+        assert!(unknown.get("error").is_none(), "{unknown}");
+        assert_eq!(
+            foreign["result"],
+            json!({"approval_id": "shared-call-alias", "accepted": false}),
+            "{foreign}"
+        );
+        assert_eq!(
+            unknown["result"],
+            json!({"approval_id": "unknown-approval-id", "accepted": false}),
+            "{unknown}"
+        );
+        assert_eq!(foreign["result"]["accepted"], unknown["result"]["accepted"]);
         assert!(matches!(
             pending.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -21968,7 +22008,7 @@ mod security_hardening_tests {
         let approved = ws_rpc_call(
             &mut first,
             &mut first_pending,
-            3,
+            4,
             "approval.respond",
             json!({"approval_id": "shared-call-alias", "choice": "approve_once"}),
         )

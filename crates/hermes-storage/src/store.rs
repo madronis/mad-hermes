@@ -2180,13 +2180,94 @@ impl StateStore {
         Ok(changed > 0)
     }
 
-    /// Replace a session's cumulative token usage and message count.
+    /// Replace a session's cumulative token usage and message count, creating
+    /// a missing row from a fallback placeholder.
+    ///
+    /// The fallback seed uses `"unknown"` as the platform and empty provider,
+    /// model, and working-directory metadata. Callers that already hold session
+    /// metadata should use [`StateStore::update_session_usage_with_seed`] for
+    /// first-writer atomic creation, or
+    /// [`StateStore::update_existing_session_usage`] when an update must not
+    /// resurrect a deleted row.
     pub fn update_session_usage(
         &self,
         id: &SessionId,
         usage: TokenUsage,
         message_count: usize,
     ) -> HermesResult<()> {
+        let now = OffsetDateTime::now_utc();
+        let placeholder = SessionMetadata {
+            id: id.clone(),
+            title: format!("Session {id}"),
+            platform: "unknown".to_owned(),
+            provider: String::new(),
+            model: String::new(),
+            cwd: String::new(),
+            parent_session_id: None,
+            usage: TokenUsage::default(),
+            message_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        self.update_session_usage_with_seed(&placeholder, usage, message_count)
+    }
+
+    /// Replace cumulative usage, atomically creating a missing session from
+    /// its real metadata seed when the first writer has not created it yet.
+    ///
+    /// The seed supplies the title, platform, provider, model, working
+    /// directory, parent, and creation time. Creation and the counter update
+    /// share one `IMMEDIATE` transaction, so a failed counter write rolls back
+    /// the new row and a successful call commits once.
+    pub fn update_session_usage_with_seed(
+        &self,
+        seed: &SessionMetadata,
+        usage: TokenUsage,
+        message_count: usize,
+    ) -> HermesResult<()> {
+        let input_tokens = u64_to_i64(usage.input_tokens)?;
+        let output_tokens = u64_to_i64(usage.output_tokens)?;
+        let cache_read_tokens = u64_to_i64(usage.cache_read_tokens)?;
+        let cache_write_tokens = u64_to_i64(usage.cache_write_tokens)?;
+        let reasoning_tokens = u64_to_i64(usage.reasoning_tokens)?;
+        let message_count = usize_to_i64(message_count)?;
+        let updated_at = encode_time(OffsetDateTime::now_utc());
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .storage()?;
+        insert_session_row(&transaction, seed, true)?;
+        transaction
+            .execute(
+                "UPDATE sessions SET input_tokens = ?2, output_tokens = ?3, \
+                 cache_read_tokens = ?4, cache_write_tokens = ?5, reasoning_tokens = ?6, \
+                 message_count = ?7, updated_at = ?8 WHERE id = ?1",
+                params![
+                    seed.id.as_str(),
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    reasoning_tokens,
+                    message_count,
+                    updated_at,
+                ],
+            )
+            .storage()?;
+        transaction.commit().storage()?;
+        Ok(())
+    }
+
+    /// Replace cumulative usage only for an existing session.
+    ///
+    /// Returns `false` without inserting a row when the session is missing or
+    /// was deleted concurrently.
+    pub fn update_existing_session_usage(
+        &self,
+        id: &SessionId,
+        usage: TokenUsage,
+        message_count: usize,
+    ) -> HermesResult<bool> {
         let input_tokens = u64_to_i64(usage.input_tokens)?;
         let output_tokens = u64_to_i64(usage.output_tokens)?;
         let cache_read_tokens = u64_to_i64(usage.cache_read_tokens)?;
@@ -2212,10 +2293,7 @@ impl StateStore {
                 ],
             )
             .storage()?;
-        if changed == 0 {
-            return Err(HermesError::NotFound(format!("session {id}")));
-        }
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Read and decode the provider-usage anchor stored for a session.

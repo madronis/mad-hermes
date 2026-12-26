@@ -1327,6 +1327,8 @@ pub struct InstalledRevocations {
     ancestor_cache: RefCell<BTreeMap<PathBuf, Rc<BTreeSet<FolderIdentity>>>>,
     tree_cache: RefCell<BTreeMap<PathBuf, Rc<[PathBuf]>>>,
     install_cache: RefCell<BTreeMap<PathBuf, Rc<[InstalledSkill]>>>,
+    #[cfg(test)]
+    install_lookups: RefCell<usize>,
 }
 
 impl InstalledRevocations {
@@ -1342,6 +1344,8 @@ impl InstalledRevocations {
             ancestor_cache: RefCell::new(BTreeMap::new()),
             tree_cache: RefCell::new(BTreeMap::new()),
             install_cache: RefCell::new(BTreeMap::new()),
+            #[cfg(test)]
+            install_lookups: RefCell::new(0),
         }
     }
 
@@ -1593,6 +1597,11 @@ impl InstalledRevocations {
         if let Some(found) = self.install_cache.borrow().get(tree) {
             return Rc::clone(found);
         }
+        #[cfg(test)]
+        {
+            let mut lookups = self.install_lookups.borrow_mut();
+            *lookups = lookups.saturating_add(1);
+        }
         let owner = tree.parent().map(Path::to_path_buf);
         let mut extra_homes: Vec<PathBuf> = Vec::new();
         if let Some(owner) = &owner {
@@ -1740,4 +1749,93 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> HermesResult<()> {
         let _ = std::fs::remove_file(&temp);
         HermesError::Io(error)
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn write_shared_install(root: &Path) -> PathBuf {
+        let skill_md = root.join("alpha/SKILL.md");
+        fs::create_dir_all(skill_md.parent().unwrap()).unwrap();
+        fs::write(
+            &skill_md,
+            "---\nname: alpha\ndescription: fixture\n---\nbody\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".hub")).unwrap();
+        let lock = serde_json::json!({
+            "version": 1,
+            "installed": {
+                "alpha": {
+                    "source": "github",
+                    "identifier": "invented/pack/alpha",
+                    "install_path": "alpha"
+                }
+            }
+        });
+        fs::write(
+            root.join(".hub/lock.json"),
+            serde_json::to_vec(&lock).unwrap(),
+        )
+        .unwrap();
+        skill_md
+    }
+
+    fn revoke_invented_pack(home: &Path) {
+        let list = serde_json::json!({
+            "revoked": [{
+                "repo": "invented/pack",
+                "reason": "fixture",
+                "date": "2026-12-24"
+            }]
+        });
+        save_feed_bytes(home, &serde_json::to_vec(&list).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn revocation_lookups_dedupe_per_home_per_pass_and_refresh_between_passes() {
+        let directory = tempdir().unwrap();
+        let shared = directory.path().join("shared");
+        let skill_md = write_shared_install(&shared);
+        let home_one = directory.path().join("one");
+        let home_two = directory.path().join("two");
+        for home in [&home_one, &home_two] {
+            fs::create_dir_all(home.join("skills")).unwrap();
+        }
+        let files = || vec![skill_md.clone(), skill_md.clone()];
+
+        let first_pass = InstalledRevocations::new(&home_one);
+        let before = first_pass.revoked_skill_files(&files());
+        assert!(before.is_empty());
+        let first_lookups = *first_pass.install_lookups.borrow();
+        assert!(first_lookups > 0);
+        assert!(first_pass.revoked_skill_files(&files()).is_empty());
+        assert_eq!(*first_pass.install_lookups.borrow(), first_lookups);
+
+        revoke_invented_pack(&home_two);
+        let second_home_pass = InstalledRevocations::new(&home_two);
+        let second_home = second_home_pass.revoked_skill_files(&files());
+        assert_eq!(second_home.len(), 1, "the second home revokes its copy");
+        let second_lookups = *second_home_pass.install_lookups.borrow();
+        assert!(second_lookups > 0);
+        assert_eq!(second_home_pass.revoked_skill_files(&files()).len(), 1);
+        assert_eq!(*second_home_pass.install_lookups.borrow(), second_lookups);
+        assert!(before.is_empty(), "the first home remains isolated");
+
+        revoke_invented_pack(&home_one);
+        let after = InstalledRevocations::new(&home_one).revoked_skill_files(&files());
+        assert_ne!(before, after, "a new pass sees the new revocation");
+        assert_eq!(after.len(), 1);
+        assert!(
+            first_pass.revoked_skill_files(&files()).is_empty(),
+            "an existing pass keeps its consistent snapshot"
+        );
+        assert_eq!(*first_pass.install_lookups.borrow(), first_lookups);
+    }
 }

@@ -5143,8 +5143,16 @@ impl AIAgent {
     ) -> HermesResult<()> {
         let message_count = self.store.load_messages(session_id)?.len();
         cumulative.add_assign(turn_usage);
-        self.store
-            .update_session_usage(session_id, cumulative, message_count)
+        if !self
+            .store
+            .update_existing_session_usage(session_id, cumulative, message_count)?
+        {
+            tracing::debug!(
+                session_id = %session_id,
+                "skipping usage persistence for a session deleted during the turn"
+            );
+        }
+        Ok(())
     }
 
     /// Install a turn's usage anchor and mirror it to durable session state.
